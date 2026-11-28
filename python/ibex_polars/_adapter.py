@@ -266,6 +266,28 @@ class Adapter:
             raise NotImplementedError("unsupported rolling operation or frame")
         return Expr("window_rolling", (child, "rolling_" + name, size, minimum))
 
+    def _window_row_number(self, call):
+        # Match only the two frame-sized ranges. Other endpoints or steps
+        # can change the output length and Polars' window shape checks.
+        view = self.visitor.view_expression
+        begin, end = map(view, call.input)
+        if (call.function_data[1:] != (1, pl.Int64) or type(begin).__name__ != "Literal"
+                or begin.dtype != pl.Int64 or begin.value not in (0, 1)):
+            raise NotImplementedError("unsupported window integer range")
+        if type(end).__name__ == "Cast" and end.dtype == pl.Int64:
+            end = view(end.expr)
+        if begin.value == 1 and type(end).__name__ == "BinaryExpr" and str(end.op) == "Operator.Plus":
+            offset = view(end.right)
+            if type(offset).__name__ == "Literal" and offset.value == 1:
+                end = view(end.left)
+            else:
+                raise NotImplementedError("unsupported window range offset")
+        elif begin.value == 1:
+            raise NotImplementedError("unsupported window range endpoint")
+        if type(end).__name__ != "Len":
+            raise NotImplementedError("window range must span its partition")
+        return Expr("window_row_number", (begin.value,))
+
     def expression(self, node):
         # Dtypes and proofs of frame-sized lengths belong to the current input
         # node: a filter can change the height without changing the schema.
@@ -358,6 +380,8 @@ class Adapter:
                     function = Expr("window_cumsum", (child, input_type == pl.Float64))
                 else:
                     raise NotImplementedError("unsupported cumulative window input")
+            elif type(call).__name__ == "Function" and str(call.function_data[0]) == "RangeFunction.IntRange":
+                function = self._window_row_number(call)
             elif type(call).__name__ == "Function" and call.function_data[0] == "rank":
                 _, method, descending, seed = call.function_data
                 child = self.expression(call.input[0])

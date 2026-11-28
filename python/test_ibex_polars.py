@@ -76,6 +76,17 @@ class EngineTests(unittest.TestCase):
                                                   other=v.shift().over("g", order_by=keys,
                                                                        descending=not descending)))
 
+    def test_window_ordered_row_number(self):
+        data = pl.DataFrame({"g": [0, 1, 0, 0, 1], "a": [1, 1, 1, None, 1], "b": [2, 0, 1, 2, 1]})
+        for frame in (data.lazy(), data.clear().lazy()):
+            for keys in (["a", "b"], ["b", pl.lit(None)], ["b", pl.len()]):
+                self.equal(frame.select(
+                    zero=pl.int_range(pl.len()).over("g", order_by=keys),
+                    one=pl.int_range(1, pl.len() + 1).over("g", order_by=keys, descending=True),
+                ))
+        with self.assertRaises(NotImplementedError):
+            self.engine.explain(data.lazy().select(pl.int_range(1, pl.len()).over("g", order_by="a")))
+
     def test_window_cumulative_sums(self):
         frame = pl.LazyFrame({"g": [0, 1, 0, 1, 0], "k": [2, 3, None, 2, 1],
                               "x": pl.Series([2**31 - 1, None, 1, None, 3], dtype=pl.Int32)})

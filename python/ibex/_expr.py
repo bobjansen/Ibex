@@ -100,7 +100,7 @@ class Expr:
 
     @property
     def _row_reference(self):
-        if self._op in ("repeat", "repeat_null", "broadcast_length"):
+        if self._op in ("repeat", "repeat_null", "broadcast_length", "window_row_number"):
             return True
         if self._op in _REDUCTIONS:
             return False

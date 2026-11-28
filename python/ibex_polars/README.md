@@ -180,7 +180,8 @@ coercion to Float64 and null predicates are supported. Scalar reductions inside 
 updates, and filters. Partition keys can be row expressions. Windows with matching
 partition and ordering keys share a grouped native update. `order_by` accepts one or more keys, including computed row expressions.
 Keys sort lexicographically with the requested direction and null placement.
-Ties keep their input order. Results return to their original row positions. Numeric columns
+Ties keep their input order. Windows also support zero-based row numbers with
+`pl.int_range(pl.len())` and one-based row numbers with `pl.int_range(1, pl.len() + 1)`. Results return to their original row positions. Numeric columns
 support forward cumulative sums (integer and Float64) and literal-offset shifts.
 Ranks support average, min, max, dense and ordinal ties. Unweighted fixed-size
 sums and means support Boolean, integer, Float32 and Float64 columns, trailing

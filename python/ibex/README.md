@@ -142,7 +142,7 @@ remain unsupported. Every joined pipeline executes in one native call.
 `check_pdsh_q06.py` and `check_pdsh_q01.py` run the original upstream
 `polars-benchmark` query functions twice, through real Polars and through
 this package, changing only the query module's `pl` binding. They need
-Polars 2.1, a [polars-benchmark](https://github.com/pola-rs/polars-benchmark)
+Polars 2.2, a [polars-benchmark](https://github.com/pola-rs/polars-benchmark)
 checkout and its generated data:
 
 ```bash

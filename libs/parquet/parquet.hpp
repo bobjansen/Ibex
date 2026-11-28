@@ -6021,7 +6021,9 @@ class Writer {
                     throw std::invalid_argument(
                         "parquet::write: Time64 output requires nanoseconds");
                 arrow::Time64Builder builder(type, arrow::default_memory_pool());
-                return {build_values<std::int64_t>(group, index, builder, std::identity{})};
+                auto clock = build_values<std::int64_t>(group, index, builder, std::identity{});
+                check(clock->ValidateFull());
+                return {std::move(clock)};
             }
             case arrow::Type::TIMESTAMP: {
                 const auto unit = static_cast<const arrow::TimestampType&>(*type).unit();

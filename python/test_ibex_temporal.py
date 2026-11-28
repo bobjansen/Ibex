@@ -169,6 +169,16 @@ class TemporalTests(unittest.TestCase):
             self.assertEqual(pq.read_schema(path).field("x").type, pa.time64("ns"))
             assert_frame_equal(data, pl.read_parquet(path))
 
+    @unittest.skipUnless(hasattr(ibex_pyarrow, "execute_pipeline_parquet"), "native writer disabled")
+    def test_clock_sink_rejects_invalid_physical_ticks(self):
+        schema = pa.schema([("x", pa.time64("ns"))])
+        with tempfile.TemporaryDirectory() as directory:
+            for tick in (-1, 86_400_000_000_000):
+                with self.assertRaisesRegex(RuntimeError, "acceptable range"):
+                    ibex_pyarrow.execute_pipeline_parquet(
+                        "t;", str(Path(directory) / "bad.parquet"), schema.__arrow_c_schema__(),
+                        tables={"t": pa.table({"x": [tick]})})
+
     def test_temporal_parquet_is_explicitly_unsupported(self):
         with tempfile.TemporaryDirectory() as directory:
             for dtype in (pa.timestamp("us"), pa.duration("us")):

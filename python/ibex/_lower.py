@@ -423,14 +423,17 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         elif operation == "window":
             keys, fields, ordering = expressions
             if ordering is not None:
-                order, reverse, last = ordering
                 row = internal(f"window_row_{index}")
                 while row in schemas[index]:
                     row += "_"
-                direction = "desc" if reverse else "asc"
-                null_order = direction if last else direction + "_nulls_first"
+                terms = []
+                for order, reverse, last in ordering:
+                    direction = "desc" if reverse else "asc"
+                    null_order = direction if last else direction + "_nulls_first"
+                    terms.append(f"{_identifier(order)} {null_order}")
+                terms.append(f"{row} asc")
                 source += (f"[update {{ {row} = seq() }}]"
-                           f"[order {{ {_identifier(order)} {null_order}, {row} asc }}]")
+                           f"[order {{ {', '.join(terms)} }}]")
             assignments = ", ".join(f"{_identifier(expr._name)} = {render(expr)}" for expr in fields)
             partition = ", ".join(_identifier(key) for key in keys)
             by = f", by {{ {partition} }}" if keys else ""

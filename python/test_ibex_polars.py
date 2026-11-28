@@ -60,6 +60,22 @@ class EngineTests(unittest.TestCase):
         self.equal(frame.select(a=pl.col("v").first().over("g", order_by="k"),
                                 b=pl.col("v").first().over("g", order_by="v", descending=True)))
 
+    def test_window_order_by_multiple_keys(self):
+        data = pl.DataFrame({"g": [0, 1, 0, 1, 0, 0, 0, 0],
+                             "a": ["x", "y", None, "y", "x", None, "x", "x"],
+                             "b": [1, None, 3, 2, None, 1, 2, 2], "v": range(8)})
+        v = pl.col("v")
+        for frame in (data.lazy(), data.clear().lazy()):
+            for descending in (False, True):
+                for last in (False, True):
+                    keys = ["a", pl.col("b") + 1]
+                    opts = dict(order_by=keys, descending=descending, nulls_last=last)
+                    self.equal(frame.with_columns(running=v.cum_sum().over("g", **opts),
+                                                  prev=v.shift().over("g", **opts),
+                                                  first=v.first().over(**opts),
+                                                  other=v.shift().over("g", order_by=keys,
+                                                                       descending=not descending)))
+
     def test_window_cumulative_sums(self):
         frame = pl.LazyFrame({"g": [0, 1, 0, 1, 0], "k": [2, 3, None, 2, 1],
                               "x": pl.Series([2**31 - 1, None, 1, None, 3], dtype=pl.Int32)})

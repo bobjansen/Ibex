@@ -178,9 +178,9 @@ String, Date and Categorical. Resident Time, Datetime and Duration columns are a
 supported as described below. Numeric
 coercion to Float64 and null predicates are supported. Scalar reductions inside `.over(...)` broadcast to the input rows in projections,
 updates, and filters. Partition keys can be row expressions. Windows with matching
-partition and ordering keys share a grouped native update. A single-column
-`order_by` supports descending order and null placement, with ties broken in
-input order. Results return to their original row positions. Numeric columns
+partition and ordering keys share a grouped native update. `order_by` accepts one or more keys, including computed row expressions.
+Keys sort lexicographically with the requested direction and null placement.
+Ties keep their input order. Results return to their original row positions. Numeric columns
 support forward cumulative sums (integer and Float64) and literal-offset shifts.
 Ranks support average, min, max, dense and ordinal ties. Unweighted fixed-size
 sums and means support Boolean, integer, Float32 and Float64 columns, trailing

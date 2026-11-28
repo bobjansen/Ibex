@@ -21,6 +21,7 @@ import pyarrow as pa
 import ibex
 from ibex._expr import Expr
 from ibex._lower import _WIDENED_NUMERIC_TYPES, lower
+from ._window_order import OpaqueWindowOrder
 from . import _categories
 from ._temporal import NANOS_PER_DAY, NANOS_PER_UNIT, TIME_PARTS, TEMPORAL_TYPES, is_temporal, literal_ticks, prepare_column
 
@@ -162,7 +163,8 @@ def flag_key(flags):
 
 
 class Adapter:
-    def __init__(self, lf, optimizations):
+    def __init__(self, lf, optimizations, order_markers=()):
+        self.order_markers = order_markers
         check_version()
         self.visitor = lf._ldf.with_optimizations(optimizations._pyoptflags).visit()
         if self.visitor.version() != VISITOR_VERSION:
@@ -321,10 +323,26 @@ class Adapter:
                 raise NotImplementedError("window partitions require row expressions")
             ordering = None
             if value.order_by is not None:
-                order = self.expression(value.order_by)
-                if order._op != "col":
-                    raise NotImplementedError("window ordering requires a column key")
-                ordering = (order._name, value.order_by_descending, value.order_by_nulls_last)
+                try:
+                    order = self.visitor.view_expression(value.order_by)
+                except NotImplementedError as error:
+                    if str(error) == "row_encode":
+                        raise OpaqueWindowOrder("row-encoded window order") from error
+                    raise
+                nodes = [value.order_by]
+                if (self.order_markers and getattr(order, "function_data", None) == ("as_struct",)
+                        and tuple(self.visitor.get_dtype(value.order_by).to_schema()) in self.order_markers):
+                    nodes = order.input
+                ordering = []
+                for child in nodes:
+                    if type(self.visitor.view_expression(child)).__name__ == "Len":
+                        continue  # Constant within a partition.
+                    key_expr = self.expression(child)
+                    if key_expr._aggregate:
+                        raise NotImplementedError("window ordering requires row expressions")
+                    if not key_expr._row_reference:
+                        continue
+                    ordering.append((key_expr, value.order_by_descending, value.order_by_nulls_last))
             call = self.visitor.view_expression(value.function)
             if type(call).__name__ == "Function" and str(call.function_data[0]).startswith(("RollingFunction.", "RollingFunctionBy.")):
                 function = self._rolling_function(call)
@@ -740,6 +758,7 @@ class Adapter:
                 if id(expr) not in columns:
                     function, keys, ordering = expr._args
                     partition = tuple(input_column(key) for key in keys)
+                    ordering = tuple((input_column(key), reverse, last) for key, reverse, last in ordering) if ordering else None
                     name = fresh()
                     result = ibex.col(name)
                     if function._op == "window_cumsum":

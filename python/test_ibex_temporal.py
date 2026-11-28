@@ -50,6 +50,8 @@ class TemporalTests(unittest.TestCase):
                               "y": pl.Series(ticks[::-1], dtype=pl.Time)})
         self.equal(frame)
         self.equal(frame.select(pl.col("x").cast(pl.Int64)))
+        self.equal(frame.select((pl.col("x") - pl.col("y")).alias("elapsed")))
+        self.equal(frame.select(pl.col("x").max().dt.hour()))
         self.equal(frame.filter(pl.col("x") < pl.col("y")).sort("x", descending=True))
         self.equal(frame.select(lo=pl.col("x").min(), hi=pl.col("x").max()))
         self.equal(frame.group_by("x", maintain_order=True).agg(pl.len()))

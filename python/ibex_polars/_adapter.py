@@ -296,7 +296,8 @@ class Adapter:
             operator = operators[name]
             left_type, right_type = self.visitor.get_dtype(value.left), self.visitor.get_dtype(value.right)
             if is_temporal(left_type) or is_temporal(right_type):
-                if operator not in ("==", "!=", "<", "<=", ">", ">="):
+                clock_difference = left_type == right_type == pl.Time and operator == "-"
+                if operator not in ("==", "!=", "<", "<=", ">", ">=") and not clock_difference:
                     raise NotImplementedError("temporal arithmetic is not supported yet")
                 if left_type.base_type() != right_type.base_type():
                     raise NotImplementedError("comparison between these temporal types is unsupported")
@@ -796,7 +797,7 @@ class Adapter:
     def _aggregate_projection(self, frame, fields, *, keys=None, maintain_order=False):
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
-                            "string_length", "byte_length", "is_nan", "==", ">"):
+                            "string_length", "byte_length", "is_nan", "time_part", "time_of_day", "==", ">"):
                 return expr._aggregate
             return any(needs_projection(arg) for arg in expr._args if isinstance(arg, Expr))
         if not any(expr._aggregate and needs_projection(expr) for expr in fields):

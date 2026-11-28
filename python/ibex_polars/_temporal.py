@@ -47,7 +47,9 @@ def literal_ticks(value, dtype):
     if value is None:
         raise NotImplementedError("null temporal literals are not supported yet")
     if dtype == pl.Time:
-        raise NotImplementedError("Time literal precision is not exposed by the Polars visitor")
+        raise NotImplementedError(
+            "Time literal precision is not exposed by the Polars visitor. For a cutoff, "
+            "compare column.to_physical() with pl.lit(cutoff).cast(pl.Int64).")
     if dtype.base_type() == pl.Datetime:
         # Python datetime cannot carry sub-microsecond precision. The pinned
         # visitor has already discarded those bits; do not guess their value.

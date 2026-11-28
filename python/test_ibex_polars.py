@@ -82,6 +82,15 @@ class EngineTests(unittest.TestCase):
         self.equal(frame.select(pl.col("v").shift().over("g", order_by=keys, descending=True)),
                    options=pl.QueryOptFlags.none())
 
+    def test_scalar_only_encoded_window_order(self):
+        frame = pl.LazyFrame({"v": [4, 3, 2]})
+        query = frame.select(pl.col("v").shift().over(order_by=[pl.lit(1), pl.lit(2)]))
+        self.equal(query)
+        with self.assertRaises(pl.exceptions.ShapeError):
+            query.collect(engine="streaming", optimizations=pl.QueryOptFlags.none())
+        with self.assertRaisesRegex(NotImplementedError, "row-sized key"):
+            query.collect(engine=self.engine, optimizations=pl.QueryOptFlags.none())
+
     def test_window_ordered_row_number(self):
         data = pl.DataFrame({"g": [0, 1, 0, 0, 1], "a": [1, 1, 1, None, 1], "b": [2, 0, 1, 2, 1]})
         for frame in (data.lazy(), data.clear().lazy()):

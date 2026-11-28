@@ -352,8 +352,10 @@ class Adapter:
                         raise OpaqueWindowOrder("row-encoded window order") from error
                     raise
                 nodes = [value.order_by]
-                if (self.order_prefix and getattr(order, "function_data", None) == ("as_struct",)
-                        and all(field.name.startswith(self.order_prefix) for field in self.visitor.get_dtype(value.order_by).fields)):
+                encoded = (self.order_prefix and getattr(order, "function_data", None) == ("as_struct",)
+                           and all(field.name.startswith(self.order_prefix)
+                                   for field in self.visitor.get_dtype(value.order_by).fields))
+                if encoded:
                     nodes = order.input
                 ordering = []
                 for child in nodes:
@@ -365,6 +367,10 @@ class Adapter:
                     if not key_expr._row_reference:
                         continue
                     ordering.append((key_expr, value.order_by_descending, value.order_by_nulls_last))
+                if encoded and not ordering:
+                    # With simplification off, Polars checks the length of
+                    # the single encoded row against the actual frame height.
+                    raise NotImplementedError("row-encoded window order requires a row-sized key")
             call = self.visitor.view_expression(value.function)
             if type(call).__name__ == "Function" and str(call.function_data[0]).startswith(("RollingFunction.", "RollingFunctionBy.")):
                 function = self._rolling_function(call)

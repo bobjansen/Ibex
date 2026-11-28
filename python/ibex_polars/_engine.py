@@ -299,8 +299,8 @@ def _compile(lf, optimizations):
         try:
             return Adapter(lf, optimizations).compile()
         except OpaqueWindowOrder:
-            frame, markers = expose_window_orders(lf)
-            return Adapter(frame, optimizations, markers).compile()
+            frame, prefix = expose_window_orders(lf)
+            return Adapter(frame, optimizations, prefix).compile()
     except pl.exceptions.PanicException as panic:
         # Polars' visitor panics on nodes it cannot convert to Python (2.1.0:
         # the row-encoded key of a multi-column min_by). A panic is a

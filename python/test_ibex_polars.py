@@ -76,6 +76,12 @@ class EngineTests(unittest.TestCase):
                                                   other=v.shift().over("g", order_by=keys,
                                                                        descending=not descending)))
 
+    def test_window_order_by_selector(self):
+        frame = pl.LazyFrame({"g": [0, 1, 0, 0], "a": [1, 0, 1, None], "b": [1, 1, 2, 0], "v": [5, 1, 3, 2]})
+        keys = [pl.selectors.by_name("a", "b"), "a"]
+        self.equal(frame.select(pl.col("v").shift().over("g", order_by=keys, descending=True)),
+                   options=pl.QueryOptFlags.none())
+
     def test_window_ordered_row_number(self):
         data = pl.DataFrame({"g": [0, 1, 0, 0, 1], "a": [1, 1, 1, None, 1], "b": [2, 0, 1, 2, 1]})
         for frame in (data.lazy(), data.clear().lazy()):

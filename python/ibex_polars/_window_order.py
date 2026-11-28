@@ -32,9 +32,11 @@ def expose_window_orders(frame):
     else:
         raise NotImplementedError("missing Polars DSL plan table")
 
-    markers = set()
-    prefix = "_ibex_order_" + uuid4().hex
+    windows = 0
+    prefix = f"_ibex_order_{uuid4().hex}_"
+
     def visit(value):
+        nonlocal windows
         if isinstance(value, dict):
             window = value.get("Over")
             if isinstance(window, dict) and window.get("order_by"):
@@ -46,9 +48,13 @@ def expose_window_orders(frame):
                     if (flags.get("broadcast_nulls") is not None or options["descending"]
                             or any(len(flags.get(k, [])) != 1 for k in ("descending", "nulls_last"))):
                         raise NotImplementedError("unsupported row-encoded window options")
-                    names = tuple(f"{prefix}_{len(markers)}_{i}" for i in range(len(func["input"])))
-                    markers.add(names)
-                    func["input"] = [{"Alias": [key, name]} for key, name in zip(func["input"], names)]
+                    # Prefix each expanded field separately. A fixed alias
+                    # would give every column in a selector the same name.
+                    func["input"] = [
+                        {"RenameAlias": {"expr": key, "function": {"Prefix": f"{prefix}{windows}_{i}_"}}}
+                        for i, key in enumerate(func["input"])
+                    ]
+                    windows += 1
                     func["function"] = "AsStruct"
                     for k in ("descending", "nulls_last"):
                         options[k] = flags[k][0]
@@ -59,7 +65,7 @@ def expose_window_orders(frame):
                 visit(child)
 
     visit(plans)
-    if not markers:
+    if not windows:
         raise NotImplementedError("missing row-encoded window ordering")
     original = source.getbuffer()
     rewritten = io.BytesIO()
@@ -67,4 +73,4 @@ def expose_window_orders(frame):
     rewritten.write(msgpack.packb(plans))
     rewritten.write(original[end:])
     rewritten.seek(0)
-    return pl.LazyFrame.deserialize(rewritten), markers
+    return pl.LazyFrame.deserialize(rewritten), prefix

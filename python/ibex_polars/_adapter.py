@@ -163,8 +163,8 @@ def flag_key(flags):
 
 
 class Adapter:
-    def __init__(self, lf, optimizations, order_markers=()):
-        self.order_markers = order_markers
+    def __init__(self, lf, optimizations, order_prefix=None):
+        self.order_prefix = order_prefix
         check_version()
         self.visitor = lf._ldf.with_optimizations(optimizations._pyoptflags).visit()
         if self.visitor.version() != VISITOR_VERSION:
@@ -352,8 +352,8 @@ class Adapter:
                         raise OpaqueWindowOrder("row-encoded window order") from error
                     raise
                 nodes = [value.order_by]
-                if (self.order_markers and getattr(order, "function_data", None) == ("as_struct",)
-                        and tuple(self.visitor.get_dtype(value.order_by).to_schema()) in self.order_markers):
+                if (self.order_prefix and getattr(order, "function_data", None) == ("as_struct",)
+                        and all(field.name.startswith(self.order_prefix) for field in self.visitor.get_dtype(value.order_by).fields)):
                     nodes = order.input
                 ordering = []
                 for child in nodes:

@@ -21,7 +21,11 @@ using namespace ibex;
 namespace {
 const std::vector<ir::AggSpec> kPaired{
     {.func = ir::AggFunc::Corr, .column = {.name = "x"}, .alias = "r", .paired = {.name = "y"}},
-    {.func = ir::AggFunc::Cov, .column = {.name = "x"}, .alias = "c", .paired = {.name = "y"}}};
+    {.func = ir::AggFunc::Cov, .column = {.name = "x"}, .alias = "c", .paired = {.name = "y"}},
+    {.func = ir::AggFunc::CorrOrNan,
+     .column = {.name = "x"},
+     .alias = "n",
+     .paired = {.name = "y"}}};
 }  // namespace
 
 TEST_CASE("global paired moments are stable and independent of compute budget",
@@ -81,6 +85,13 @@ TEST_CASE("global paired moments are stable and independent of compute budget",
     if (reference.size() < 2) {
         check("c", std::nullopt);
         check("r", std::nullopt);
+        if (reference.empty()) {
+            check("n", std::nullopt);
+        } else {
+            const auto* entry = serial->find_entry("n");
+            REQUIRE(!runtime::is_null(*entry, 0));
+            CHECK(std::isnan(std::get<Column<double>>(*entry->column)[0]));
+        }
     } else {
         // Independent two-pass oracle. Translate before summing so it stays
         // accurate when long double has only double precision (Apple Silicon).
@@ -110,6 +121,7 @@ TEST_CASE("global paired moments are stable and independent of compute budget",
             }
             check("c", static_cast<double>(xy / (count - 1)));
             check("r", static_cast<double>(xy / std::sqrt(xx * yy)));
+            check("n", static_cast<double>(xy / std::sqrt(xx * yy)));
         };
         check_reference.template operator()<double>();
         check_reference.template operator()<long double>();
@@ -120,7 +132,7 @@ TEST_CASE("global paired moments are stable and independent of compute budget",
         exec.parallel_min_rows = 0;
         const auto result = runtime::aggregate_table(t, {}, kPaired, &exec);
         REQUIRE(result.has_value());
-        for (const auto* name : {"c", "r"}) {
+        for (const auto* name : {"c", "r", "n"}) {
             const auto* a = serial->find_entry(name);
             const auto* b = result->find_entry(name);
             REQUIRE(runtime::is_null(*a, 0) == runtime::is_null(*b, 0));
@@ -155,6 +167,10 @@ TEST_CASE("global paired moments preserve undefined and non-finite results", "[a
         return;
     }
     CHECK(runtime::is_null(*out->find_entry("r"), 0));
+    // corr_or_nan is NaN wherever corr is undefined over at least one pair.
+    const auto* nan_corr = out->find_entry("n");
+    REQUIRE(!runtime::is_null(*nan_corr, 0));
+    CHECK(std::isnan(std::get<Column<double>>(*nan_corr->column)[0]));
     const auto* cov = out->find_entry("c");
     CHECK(runtime::is_null(*cov, 0) == (kind == 1));
     if (kind >= 2) {

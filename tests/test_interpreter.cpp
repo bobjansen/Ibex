@@ -7045,6 +7045,79 @@ TEST_CASE("Interpret grouped corr and cov against a two-pass reference",
     CHECK(bad.error().find("Int64 or Float64") != std::string::npos);
 }
 
+TEST_CASE("Interpret corr_or_nan is NaN where corr is undefined and null without a pair",
+          "[interpreter][aggregate][corr]") {
+    // Groups: 0 one pair, 1 no complete pair, 2 constant x, 3 NaN input,
+    // 4 an ordinary correlation (0.5).
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    runtime::Table table;
+    table.add_column("g", Column<std::int64_t>{0, 1, 1, 2, 2, 3, 3, 4, 4, 4});
+    runtime::ValidityBitmap xv;
+    runtime::ValidityBitmap yv;
+    for (std::size_t row = 0; row < 10; ++row) {
+        xv.push_back(row != 2);  // group 1: (1, null), (null, 2)
+        yv.push_back(row != 1);
+    }
+    table.add_column("x", Column<double>{1.0, 1.0, 0.0, 1.0, 1.0, nan, 2.0, 1.0, 2.0, 3.0}, xv);
+    table.add_column("y", Column<double>{2.0, 0.0, 2.0, 2.0, 3.0, 1.0, 3.0, 1.0, 3.0, 2.0}, yv);
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    // nullopt: null; NaN: NaN; otherwise the value.
+    const std::vector<std::optional<double>> want{nan, std::nullopt, nan, nan, 0.5};
+    const auto check = [&](const runtime::ColumnEntry& entry, std::size_t row,
+                           std::optional<double> expected) {
+        REQUIRE(runtime::is_null(entry, row) == !expected.has_value());
+        if (!expected.has_value()) {
+            return;
+        }
+        const double value = std::get<Column<double>>(*entry.column)[row];
+        if (std::isnan(*expected)) {
+            CHECK(std::isnan(value));
+        } else {
+            CHECK(value == Catch::Approx(*expected).epsilon(1e-12));
+        }
+    };
+    auto ir =
+        require_ir("t[select { r = corr_or_nan(x, y), c = corr(x, y) }, by g][order { g asc }];");
+    runtime::ExecutionContext parallel;
+    parallel.parallel_threads = 8;
+    parallel.parallel_min_rows = 0;
+    for (const bool fan_out : {false, true}) {
+        INFO("fan_out " << fan_out);
+        auto result = fan_out
+                          ? runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, parallel)
+                          : runtime::interpret(*ir, registry);
+        REQUIRE(result.has_value());
+        REQUIRE(result->rows() == want.size());
+        for (std::size_t g = 0; g < want.size(); ++g) {
+            INFO("group " << g);
+            check(*result->find_entry("r"), g, want[g]);
+            // corr stays SQL's: null wherever corr_or_nan is not a number.
+            check(*result->find_entry("c"), g,
+                  want[g].has_value() && !std::isnan(*want[g]) ? want[g] : std::nullopt);
+        }
+    }
+    auto upd =
+        runtime::interpret(*require_ir("t[update { r = corr_or_nan(x, y) }, by g];"), registry);
+    REQUIRE(upd.has_value());
+    const auto& upd_g = std::get<Column<std::int64_t>>(*upd->find("g"));
+    for (std::size_t row = 0; row < upd->rows(); ++row) {
+        INFO("row " << row);
+        check(*upd->find_entry("r"), row, want[static_cast<std::size_t>(upd_g[row])]);
+    }
+    // Ungrouped: no complete pair is null, one pair NaN.
+    for (const auto& [query, expected] : std::vector<std::pair<const char*, std::optional<double>>>{
+             {"t[filter g == 1][select { r = corr_or_nan(x, y) }];", std::nullopt},
+             {"t[filter g == 0][select { r = corr_or_nan(x, y) }];", nan},
+             {"t[filter g == 4][select { r = corr_or_nan(x, y) }];", 0.5}}) {
+        INFO(query);
+        auto out = runtime::interpret(*require_ir(query), registry);
+        REQUIRE(out.has_value());
+        REQUIRE(out->rows() == 1);
+        check(*out->find_entry("r"), 0, expected);
+    }
+}
+
 TEST_CASE("Interpret stddev single element is null") {
     runtime::Table table;
     table.add_column("v", Column<double>{5.0});

@@ -852,7 +852,7 @@ auto validate_builtin(std::string_view name, const BuiltinFn& fn) -> void {
     }
     if (const auto* aggregate = std::get_if<AggregateExec>(&fn.exec);
         aggregate != nullptr && static_cast<std::uint8_t>(aggregate->func) >
-                                    static_cast<std::uint8_t>(ir::AggFunc::SqlMax)) {
+                                    static_cast<std::uint8_t>(ir::AggFunc::CorrOrNan)) {
         builtin_invariant(name, "AggregateExec has an invalid aggregate function id");
     }
 }
@@ -1950,9 +1950,10 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                 }
                 return a[0];
             }
-            return ExprType::Double;  // mean/median/std/ewma/quantile/skew/kurtosis/cov/corr
+            return ExprType::
+                Double;  // mean/median/std/ewma/quantile/skew/kurtosis/cov/corr/corr_or_nan
         };
-        constexpr std::array<std::pair<std::string_view, ir::AggFunc>, 20> agg_funcs{{
+        constexpr std::array<std::pair<std::string_view, ir::AggFunc>, 21> agg_funcs{{
             {"sum", ir::AggFunc::Sum},
             {"mean", ir::AggFunc::Mean},
             {"min", ir::AggFunc::Min},
@@ -1973,6 +1974,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             {"kurtosis", ir::AggFunc::Kurtosis},
             {"cov", ir::AggFunc::Cov},
             {"corr", ir::AggFunc::Corr},
+            {"corr_or_nan", ir::AggFunc::CorrOrNan},
         }};
         for (const auto& [name, func] : agg_funcs) {
             m.emplace(name, BuiltinFn{

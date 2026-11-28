@@ -100,13 +100,10 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         if op == "polars_std":
             return f"std({render(args[0])})"
         if op == "polars_corr":
-            # Native corr follows SQL: null for fewer than two complete pairs,
-            # a constant column or NaN input. Polars returns NaN for each,
-            # except null when no pair is complete.
-            # The fallback is NaN when some pair is complete, else null.
-            x, y = render(args[0]), render(args[1])
-            nan = f"max(case {{ !is_null({x}) && !is_null({y}) => {bind(float('nan'))}, else => NULL }})"
-            return f"coalesce(corr({x}, {y}), {nan})"
+            # Polars' corr is NaN where it is undefined (one complete pair, a
+            # constant column, NaN input) and null only without any complete
+            # pair: native corr_or_nan, which stays one fused paired aggregate.
+            return f"corr_or_nan({render(args[0])}, {render(args[1])})"
         if op == "square":
             value = render(args[0])
             return f"({value} * {value})"

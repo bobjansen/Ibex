@@ -174,7 +174,9 @@ auto global_paired_aggregate(const Table& input, const std::vector<ir::AggSpec>&
         std::optional<ValidityBitmap> validity;
         if (input.rows() != 0) {
             const auto result = agg.func == ir::AggFunc::Corr ? co_moment_corr(pair->moment)
-                                                              : co_moment_cov(pair->moment);
+                                : agg.func == ir::AggFunc::Cov
+                                    ? co_moment_cov(pair->moment)
+                                    : co_moment_corr_or_nan(pair->moment);
             value.push_back(result.value_or(0.0));
             if (!result.has_value()) {
                 validity.emplace(1, false);

@@ -284,6 +284,7 @@ auto agg_result_type(const AggSpec& agg, const SchemaInfo& input) -> std::option
         case AggFunc::Kurtosis:
         case AggFunc::Cov:
         case AggFunc::Corr:
+        case AggFunc::CorrOrNan:
             // Always produce a Float64 result.
             return ColumnType::Float64;
         case AggFunc::Sum:

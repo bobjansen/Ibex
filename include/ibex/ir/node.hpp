@@ -320,11 +320,13 @@ enum class AggFunc : std::uint8_t {
     FirstNull,  ///< First row value, including null; null for empty input.
     LastNull,   ///< Last row value, including null; null for empty input.
     SqlMax,     ///< sql_max(col): as Max, but NaN ranks above every number, so any NaN wins.
+    CorrOrNan,  ///< corr_or_nan(x, y): as Corr, but NaN where Corr is undefined over at least
+                ///< one complete pair; null only without any (Polars, NumPy).
 };
 
 /// Whether `func` reads two columns (`AggSpec::column` and `AggSpec::paired`).
 [[nodiscard]] constexpr auto agg_is_paired(AggFunc func) noexcept -> bool {
-    return func == AggFunc::Cov || func == AggFunc::Corr;
+    return func == AggFunc::Cov || func == AggFunc::Corr || func == AggFunc::CorrOrNan;
 }
 
 /// Join type.

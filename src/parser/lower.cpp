@@ -6871,6 +6871,9 @@ class Lowerer {
         if (name == "corr") {
             return ir::AggFunc::Corr;
         }
+        if (name == "corr_or_nan") {
+            return ir::AggFunc::CorrOrNan;
+        }
         return std::nullopt;
     }
 

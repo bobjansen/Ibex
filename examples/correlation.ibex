@@ -34,6 +34,13 @@ print(trades[select { r2 = corr(qty * 100.0, pnl) * corr(qty * 100.0, pnl) }, by
 print("══════════ 3. update + by ══════════");
 print(trades[update { desk_r = corr(qty, pnl) }, by desk]);
 
-// ── 4. Contrast: the matrix clause over all numeric columns ─────────────────
-print("══════════ 4. [corr] matrix ══════════");
+// ── 4. NaN instead of null: corr_or_nan ─────────────────────────────────────
+// corr follows SQL: null wherever the correlation is undefined. corr_or_nan
+// follows Polars and NumPy: NaN there (fx's constant spread), and null only
+// for a group without a single complete pair.
+print("══════════ 4. corr_or_nan by desk ══════════");
+print(trades[select { r_spread = corr_or_nan(qty, spread) }, by desk]);
+
+// ── 5. Contrast: the matrix clause over all numeric columns ─────────────────
+print("══════════ 5. [corr] matrix ══════════");
 print(trades[filter desk == "fx", select { qty, spread, pnl }][corr]);

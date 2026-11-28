@@ -140,6 +140,7 @@ auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) 
         case AggFunc::Kurtosis:
         case AggFunc::Cov:
         case AggFunc::Corr:
+        case AggFunc::CorrOrNan:
             // Under-claimed on purpose: each is undefined for a group below
             // some size and this pass has no bound on group size (and corr
             // for a constant column).

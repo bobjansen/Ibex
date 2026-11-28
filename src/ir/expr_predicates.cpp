@@ -86,6 +86,7 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"kurtosis", {.kind = FnKind::Aggregate}},
     {"cov", {.kind = FnKind::Aggregate}},
     {"corr", {.kind = FnKind::Aggregate}},
+    {"corr_or_nan", {.kind = FnKind::Aggregate}},
     {"abs", {.kind = FnKind::Scalar}},
     {"__interp", {.kind = FnKind::Scalar}},
     // `case { ... }` lowers to `__case`. Unlisted, every case expression was an

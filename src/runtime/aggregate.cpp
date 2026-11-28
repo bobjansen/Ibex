@@ -283,8 +283,10 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             };
             if (!numeric(*agg_columns[i]) || !numeric(*paired_entries[i]->column)) {
                 return std::unexpected(
-                    std::string(agg.func == ir::AggFunc::Cov ? "cov" : "corr") + "(" +
-                    agg.column.name + ", " + agg.paired.name +
+                    std::string(agg.func == ir::AggFunc::Cov    ? "cov"
+                                : agg.func == ir::AggFunc::Corr ? "corr"
+                                                                : "corr_or_nan") +
+                    "(" + agg.column.name + ", " + agg.paired.name +
                     "): both columns must be Int64 or Float64 (convert with Float64(x) first)");
             }
             item.kind = ExprType::Double;
@@ -527,6 +529,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                     case ir::AggFunc::Kurtosis:
                     case ir::AggFunc::Cov:
                     case ir::AggFunc::Corr:
+                    case ir::AggFunc::CorrOrNan:
                         break;
                 }
                 slot.has_value = true;
@@ -569,6 +572,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                     case ir::AggFunc::Kurtosis:
                     case ir::AggFunc::Cov:
                     case ir::AggFunc::Corr:
+                    case ir::AggFunc::CorrOrNan:
                         break;
                 }
                 slot.has_value = true;
@@ -648,6 +652,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                     case ir::AggFunc::Kurtosis:
                     case ir::AggFunc::Cov:
                     case ir::AggFunc::Corr:
+                    case ir::AggFunc::CorrOrNan:
                         break;
                 }
                 slot.has_value = true;
@@ -689,6 +694,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                     case ir::AggFunc::Kurtosis:
                     case ir::AggFunc::Cov:
                     case ir::AggFunc::Corr:
+                    case ir::AggFunc::CorrOrNan:
                         break;
                 }
                 slot.has_value = true;
@@ -726,6 +732,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                 case ir::AggFunc::Kurtosis:
                 case ir::AggFunc::Cov:
                 case ir::AggFunc::Corr:
+                case ir::AggFunc::CorrOrNan:
                 case ir::AggFunc::SqlMax:  // Float64 only, see the top
                     column = Column<double>{};
                     break;
@@ -843,6 +850,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                 case ir::AggFunc::Kurtosis:
                 case ir::AggFunc::Cov:
                 case ir::AggFunc::Corr:
+                case ir::AggFunc::CorrOrNan:
                     append_scalar(*column, slot.double_value);
                     break;
             }
@@ -881,6 +889,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             // defined (two pairs, and for corr neither side constant).
             case ir::AggFunc::Cov:
             case ir::AggFunc::Corr:
+            case ir::AggFunc::CorrOrNan:
                 return slot.has_value;
             case ir::AggFunc::Count:
             case ir::AggFunc::CountDistinct:
@@ -1601,10 +1610,12 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                 } else {
                     fold(acc, 0, rows);
                 }
-                const bool corr = plan[ai].func == ir::AggFunc::Corr;
+                const ir::AggFunc func = plan[ai].func;
                 for (std::size_t g = 0; g < n_groups; ++g) {
                     AggSlot& slot = states[g].slots[ai];
-                    const auto result = corr ? co_moment_corr(acc[g]) : co_moment_cov(acc[g]);
+                    const auto result = func == ir::AggFunc::Corr  ? co_moment_corr(acc[g])
+                                        : func == ir::AggFunc::Cov ? co_moment_cov(acc[g])
+                                                                   : co_moment_corr_or_nan(acc[g]);
                     slot.count = static_cast<std::int64_t>(acc[g].n);
                     slot.has_value = result.has_value();
                     slot.double_value = result.value_or(0.0);

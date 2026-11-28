@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <optional>
 
 namespace ibex::runtime {
@@ -117,6 +118,17 @@ inline void co_moment_merge(CoMoment& a, const CoMoment& b) noexcept {
         return std::nullopt;
     }
     return std::clamp(m.cxy / std::sqrt(m.m2x * m.m2y), -1.0, 1.0);
+}
+
+/// corr_or_nan: as co_moment_corr, but NaN where that is undefined over at
+/// least one pair (one pair, a constant side, NaN input), as Polars and NumPy
+/// return; none only without any pair.
+[[nodiscard]] inline auto co_moment_corr_or_nan(const CoMoment& m) noexcept
+    -> std::optional<double> {
+    if (m.n < 1.0) {
+        return std::nullopt;
+    }
+    return co_moment_corr(m).value_or(std::numeric_limits<double>::quiet_NaN());
 }
 
 }  // namespace ibex::runtime

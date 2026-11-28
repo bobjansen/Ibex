@@ -81,6 +81,8 @@ auto agg_name(ir::AggFunc func) -> std::string_view {
             return "cov";
         case ir::AggFunc::Corr:
             return "corr";
+        case ir::AggFunc::CorrOrNan:
+            return "corr_or_nan";
     }
     return "aggregate";
 }

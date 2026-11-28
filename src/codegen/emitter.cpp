@@ -2058,6 +2058,8 @@ auto Emitter::emit_agg_func(ir::AggFunc func) -> std::string {
             return "Cov";
         case ir::AggFunc::Corr:
             return "Corr";
+        case ir::AggFunc::CorrOrNan:
+            return "CorrOrNan";
     }
     return "Sum";
 }

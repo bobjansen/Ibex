@@ -799,6 +799,7 @@ std(col)    // ignores null rows; returns null if fewer than 2 non-null values
 ewma(col, alpha)  // ignores null rows; returns null for an empty group
 cov(x, y)   // only rows where both x and y are non-null; null if fewer than 2 such rows
 corr(x, y)  // as cov, and null when either column is constant over those rows
+corr_or_nan(x, y)  // as corr, but NaN where corr is undefined; null only without a complete pair
 ```
 
 Over a `Decimal(p, s)` column, `sum` is `Decimal(38, s)` (exact, and an error
@@ -806,7 +807,7 @@ past 38 digits); `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `first_nul
 `mean` divides the exact sum in decimal (without capping the quotient's scale at 38) and only then
 converts to `Float64`, so `mean` of `0.10, 0.20, 0.30` is exactly `0.2`; `count` and
 `count_distinct` are `Int64`. The statistical aggregates (`median`, `std`,
-`quantile`, `ewma`, `skew`, `kurtosis`, `cov`, `corr`) are not defined for `Decimal` — convert
+`quantile`, `ewma`, `skew`, `kurtosis`, `cov`, `corr`, `corr_or_nan`) are not defined for `Decimal` — convert
 explicitly with `Float64(x)`, which states the rounding rather than hiding it.
 
 A null aggregate result behaves like any other null downstream: it broadcasts
@@ -820,6 +821,10 @@ automatically by aggregate functions, with one exception: `min` and `max` skip
 `NaN` unless every present value in the group is `NaN`, which is Polars' rule.
 `sql_min` and `sql_max` rank `NaN` above every number, as DuckDB and PostgreSQL
 do, so `sql_max` is `NaN` when any value is and `sql_min` agrees with `min`.
+`corr` follows SQL's `CORR` and is null wherever the correlation is undefined;
+`corr_or_nan` follows Polars and NumPy and is `NaN` there instead (one complete
+pair, a constant side, or a `NaN` input), keeping null for a group without any
+complete pair.
 
 #### Null Keys
 
@@ -2955,6 +2960,7 @@ The following built-in functions are **aggregate functions**. They consume a
 | `ewma(col, alpha)`    | `Series<Numeric>`  | `Float64`  | Exponentially weighted moving average. `alpha` ∈ (0, 1] is a numeric literal; rows are processed in storage order within each group. Returns null if the group is empty. |
 | `cov(x, y)`           | `Series<Numeric>` × 2 | `Float64` | Sample covariance (denominator n − 1) over the rows where **both** `x` and `y` are non-null. Returns null for groups with fewer than 2 such rows. Either argument may be an expression. |
 | `corr(x, y)`          | `Series<Numeric>` × 2 | `Float64` | Pearson correlation over the same rows as `cov`. Returns null for groups with fewer than 2 such rows, or where `x` or `y` is constant (SQL's `CORR` rule). |
+| `corr_or_nan(x, y)`   | `Series<Numeric>` × 2 | `Float64` | As `corr`, but `NaN` wherever `corr` is undefined over at least one complete pair (a single pair, a constant `x` or `y`, a `NaN` input), as Polars and NumPy return; null only for a group without any complete pair. |
 
 `Numeric` denotes `Int32 | Int64 | Float32 | Float64`.
 

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Bob Jansen
 """Temporal storage, precision, range and public dtype checks."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import os
 import tempfile
 from pathlib import Path
@@ -56,6 +56,14 @@ class TemporalTests(unittest.TestCase):
         self.equal(frame.select(lo=pl.col("x").min(), hi=pl.col("x").max()))
         self.equal(frame.group_by("x", maintain_order=True).agg(pl.len()))
         self.equal(frame.with_columns(pl.lit(None).cast(pl.Time).alias("x")))
+
+    def test_clock_filter_with_exact_literal_ticks(self):
+        frame = pl.LazyFrame({"x": pl.Series([1, 2, 34_200_000_000_000, None], dtype=pl.Time)})
+        for cutoff in (pl.lit(time(9, 30)), pl.lit(2).cast(pl.Time)):
+            query = frame.filter(pl.col("x").to_physical() >= cutoff.cast(pl.Int64))
+            self.equal(query)
+        with self.assertRaisesRegex(NotImplementedError, "Time literal precision"):
+            frame.filter(pl.col("x") >= pl.lit(2).cast(pl.Time)).collect(engine=IbexEngine())
 
     def test_clock_components(self):
         day = 86_400_000_000_000

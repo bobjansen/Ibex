@@ -174,7 +174,7 @@ filter read its current input, before any predicate is applied; a later filter
 reduces its own input. The complete query still executes in one native call.
 Supported resident
 types are Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, Float32, Float64, Boolean,
-String, Date and Categorical. Resident Datetime and Duration columns are also
+String, Date and Categorical. Resident Time, Datetime and Duration columns are also
 supported as described below. Numeric
 coercion to Float64 and null predicates are supported. Scalar reductions inside `.over(...)` broadcast to the input rows in projections,
 updates, and filters. Partition keys can be row expressions. Windows with matching
@@ -194,7 +194,7 @@ out as the frame advances. Numeric extrema support trailing frames and positive
 including peers with the same index. Supported index types and durations
 match indexed rolling sums. The interval must be closed on the right
 (`closed="right"` or `"both"`). Both functions support the engine's numeric,
-Boolean, Date, Datetime and Duration columns, and work per partition with
+Boolean, Date, Time, Datetime and Duration columns, and work per partition with
 `.over(...)`. A null value or index produces a null rank for that row.
 Average ties produce Float64. Min, max, dense and random ties produce the
 Polars index dtype. Pass `seed` for reproducible random ties.
@@ -248,6 +248,24 @@ example, a Float32 input `x = 2**24` followed by `y = x + 1` and `y - x` yields
 group keys and explicit narrowing casts from Float64 to Float32 remain
 unsupported. Float32-to-Float64 widening casts are supported.
 
+Polars `Time` columns retain nanoseconds since midnight, including nulls.
+They support sorting, grouping, comparisons between columns, subtraction
+to a Duration, and rolling ranks. `.dt.hour()` through `.dt.nanosecond()`
+extract clock components. `.dt.time()` also extracts the clock from naive
+and UTC timestamps. Local Parquet scans read millisecond, microsecond and
+nanosecond TIME fields. Native sinks write TIME(NANOS).
+
+For a clock literal, cast the cutoff to physical ticks in the Polars
+expression. Polars 2.1 exposes a bare Time literal to the plan visitor as
+a Python `time` with only microsecond precision.
+
+```python
+from datetime import time
+
+cutoff = pl.lit(time(9, 30)).cast(pl.Int64)
+morning_session = trades.filter(pl.col("clock").to_physical() >= cutoff)
+```
+
 Resident Datetime and Duration columns use Int64 nanosecond ticks internally,
 with their logical units and timestamp timezones retained in the plan schema
 and restored at export. Conversion to nanoseconds is checked; values outside
@@ -268,7 +286,7 @@ and must remain within its nanosecond range.
 Millisecond/microsecond timestamp literals and exact duration literals are
 supported. Nanosecond timestamp literals reject explicitly because the pinned
 Polars visitor converts them to microsecond-resolution Python datetimes.
-Temporal Parquet scans are also explicitly unsupported for now: the native
+Datetime and Duration Parquet scans are also explicitly unsupported for now: the native
 reader needs checked temporal rescaling and duration/zone handling first.
 There is no fallback to a Polars or PyArrow data read.
 

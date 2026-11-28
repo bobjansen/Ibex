@@ -16,7 +16,6 @@ import numpy as np
 
 from ibex._execute import execute_table, join_chunks
 
-from ._window_order import OpaqueWindowOrder, expose_window_orders
 from . import _categories
 from ._adapter import Adapter, check_version, flag_key
 from ._temporal import is_temporal, storage_type
@@ -296,11 +295,7 @@ _RETRY_WITHOUT = {
 def _compile(lf, optimizations):
     """The adapter's plan for `lf`; NotImplementedError for any plan it cannot take."""
     try:
-        try:
-            return Adapter(lf, optimizations).compile()
-        except OpaqueWindowOrder:
-            frame, prefix = expose_window_orders(lf)
-            return Adapter(frame, optimizations, prefix).compile()
+        return Adapter(lf, optimizations).compile()
     except pl.exceptions.PanicException as panic:
         # Polars' visitor panics on nodes it cannot convert to Python (2.1.0:
         # the row-encoded key of a multi-column min_by). A panic is a

@@ -5300,8 +5300,8 @@ engine: real Polars lazy plans are optimized by Polars, translated through its
 private visitor, and executed as one native pipeline. Collection returns real
 Polars DataFrames. It runs all 22 upstream PDS-H queries and supports
 resident inputs, simultaneous row-local updates, null predicates and Polars
-floating-point comparison/sort ordering. It pins Polars 2.1.0 and visitor
-version `(16, 0)`; unsupported plans fail without automatic fallback.
+floating-point comparison/sort ordering. It pins Polars 2.2.0 and visitor
+version `(16, 2)`; unsupported plans fail without automatic fallback.
 A bounded, weakly owned plan cache retains prepared resident inputs and respects
 optimization flags; each collection executes again. See
 `python/ibex_polars/README.md` for scope, ownership and preparation costs.

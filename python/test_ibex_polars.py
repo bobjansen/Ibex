@@ -1088,8 +1088,9 @@ class EngineTests(unittest.TestCase):
 
     def test_median_std_and_corr_follow_polars_nan_and_null_rules(self):
         # Polars ranks NaN above every number in a median (so [1, NaN, 3]
-        # has median 3), and corr is NaN, not SQL's null, for fewer than two
-        # complete pairs, a constant column or NaN input. std is the sample
+        # has median 3), and corr is NaN, not SQL's null, for a single complete
+        # pair, a constant column or NaN input; null only without any complete
+        # pair (Polars 2.2; 2.1 disagreed between paths). std is the sample
         # standard deviation, null for one value. h2o q6 and q9 use these.
         nan, inf = float("nan"), float("inf")
         groups = {"one": ([1.0], [2.0]), "const": ([1.0, 1.0, 1.0], [2.0, 3.0, 4.0]),
@@ -1097,7 +1098,8 @@ class EngineTests(unittest.TestCase):
                   "nan_half": ([nan, nan, 1.0], [1.0, 2.0, 3.0]), "all_nan": ([nan, nan], [1.0, 2.0]),
                   "inf": ([inf, 1.0, nan], [1.0, 2.0, 3.0]), "nulls": ([1.0, None, 3.0, 4.0], [2.0, 5.0, None, 1.0]),
                   "all_null": ([None, None], [1.0, 2.0]), "y_null": ([1.0, 2.0, 3.0], [None, None, 4.0]),
-                  "signed_zero": ([-0.0, 0.0, 1.0], [1.0, 2.0, 3.0]), "nan_null": ([nan, None, 2.0, 3.0], [1.0, 2.0, 3.0, 4.0])}
+                  "signed_zero": ([-0.0, 0.0, 1.0], [1.0, 2.0, 3.0]), "nan_null": ([nan, None, 2.0, 3.0], [1.0, 2.0, 3.0, 4.0]),
+                  "disjoint": ([1.0, None], [None, 2.0])}
         frame = pl.DataFrame({"g": [g for g, (xs, _) in groups.items() for _ in xs],
                               "x": [x for xs, _ in groups.values() for x in xs],
                               "y": [y for _, ys in groups.values() for y in ys]}).lazy()
@@ -1198,7 +1200,7 @@ class EngineTests(unittest.TestCase):
             frame = pl.scan_parquet(path)
             self.equal(frame.select("x"))
             # x + 1 wraps to negative for 2^31 - 1, as Polars computes it in
-            # memory and without statistics. Polars 2.1.0's row-group pruning
+            # memory and without statistics. Polars 2.2.0's row-group pruning
             # evaluates the predicate on the statistics without wrapping and
             # drops the group, so the reference reads without statistics.
             query = frame.filter((pl.col("x") + 1) < 0).select("y")
@@ -1967,7 +1969,8 @@ class EngineTests(unittest.TestCase):
             for query in (base.select(pl.lit(None)), base.select(pl.col("x").quantile(0.3)),
                           base.join(base, on="x", validate="1:1"),
                           base.with_columns(pl.col("x").mean().alias("average")),
-                          base.group_by(pl.col("x") + 1).agg(pl.len()).head(1)):
+                          base.group_by(pl.col("x") + 1).agg(pl.len()).head(1),
+                          pl.LazyFrame({"u8": [1, 2]}, schema={"u8": pl.UInt8}).select(pl.lit(-1) & pl.col("u8"))):
                 with self.assertRaises(NotImplementedError):
                     query.collect(engine=self.engine)
             with patch.object(pl, "__version__", "9.0.0"):

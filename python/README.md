@@ -16,7 +16,7 @@ pip install --pre ibex-polars --find-links https://github.com/bobjansen/Ibex/rel
 That installs the current `main`; pip needs `--pre` for its development
 versions. To install a tagged release (v0.5.0 onwards, for example), replace
 `wheels-latest` with the release tag and drop `--pre`. The wheel pulls in
-`polars==2.1.0`, `pyarrow` and `numpy`; the engine only works with that exact
+`polars==2.2.0`, `pyarrow` and `numpy`; the engine only works with that exact
 Polars release.
 
 ## Use
@@ -50,7 +50,7 @@ numbers, other benchmarks, and how to rerun them.
 ## Building from source
 
 To work on the bridge itself, build the extension with a Python that has
-development headers, PyArrow and Polars 2.1.0 installed:
+development headers, PyArrow and Polars 2.2.0 installed:
 
 ```bash
 cmake -S . -B build-release -G Ninja \

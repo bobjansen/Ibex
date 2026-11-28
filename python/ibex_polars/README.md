@@ -46,7 +46,7 @@ macOS (Apple silicon) wheels are built only on request, by running the
 "Python wheels" workflow by hand with the macOS option.
 
 The wheel bundles the native bridge and its Arrow/Parquet libraries and pulls
-in `polars==2.1.0`, `pyarrow` and `numpy`. To build one from a checkout
+in `polars==2.2.0`, `pyarrow` and `numpy`. To build one from a checkout
 (compiles Arrow, so the first build takes a while):
 
 ```bash
@@ -257,7 +257,7 @@ and UTC timestamps. Local Parquet scans read millisecond, microsecond and
 nanosecond TIME fields. Native sinks write TIME(NANOS).
 
 For a clock literal, cast the cutoff to physical ticks in the Polars
-expression. Polars 2.1 exposes a bare Time literal to the plan visitor as
+expression. Polars 2.2 exposes a bare Time literal to the plan visitor as
 a Python `time` with only microsecond precision.
 
 ```python
@@ -326,7 +326,7 @@ Native evaluation currently holds the GIL; concurrent use is serialized during
 preparation/execution.
 
 The implementation depends on private plan visitor APIs and requires exactly
-Polars 2.1.0 and visitor version `(16, 0)`. Other versions fail explicitly. This
+Polars 2.2.0 and visitor version `(16, 2)`. Other versions fail explicitly. This
 pin is an integration risk to resolve before distributing a general backend;
 it is not a claim of full Polars compatibility.
 

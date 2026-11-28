@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Bob Jansen
-"""Pinned adapter for Polars 2.1.0's private logical-plan visitor.
+"""Pinned adapter for Polars 2.2.0's private logical-plan visitor.
 
 Visitor node/expression IDs drive translation. Original plan metadata supplies
 join validation flags omitted by the visitor. Unknown nodes/options fail before
@@ -21,13 +21,12 @@ import pyarrow as pa
 import ibex
 from ibex._expr import Expr
 from ibex._lower import _WIDENED_NUMERIC_TYPES, lower
-from ._window_order import OpaqueWindowOrder
 from . import _categories
 from ._temporal import NANOS_PER_DAY, NANOS_PER_UNIT, TIME_PARTS, TEMPORAL_TYPES, is_temporal, literal_ticks, prepare_column
 
 
-VISITOR_VERSION = (16, 0)
-POLARS_VERSION = "2.1.0"
+VISITOR_VERSION = (16, 2)
+POLARS_VERSION = "2.2.0"
 
 # These logical integer types all fit native Int64 storage. UInt64 needs a wider representation.
 _INTEGER_LAYOUTS = {
@@ -163,8 +162,7 @@ def flag_key(flags):
 
 
 class Adapter:
-    def __init__(self, lf, optimizations, order_prefix=None):
-        self.order_prefix = order_prefix
+    def __init__(self, lf, optimizations):
         check_version()
         self.visitor = lf._ldf.with_optimizations(optimizations._pyoptflags).visit()
         if self.visitor.version() != VISITOR_VERSION:
@@ -319,6 +317,8 @@ class Adapter:
                 raise NotImplementedError(f"unsupported binary operator {value.op}")
             operator = operators[name]
             left_type, right_type = self.visitor.get_dtype(value.left), self.visitor.get_dtype(value.right)
+            if operator in ("&&", "||") and not left_type == right_type == pl.Boolean:
+                raise NotImplementedError("bitwise operators on non-Boolean inputs are not supported yet")
             if is_temporal(left_type) or is_temporal(right_type):
                 clock_difference = left_type == right_type == pl.Time and operator == "-"
                 if operator not in ("==", "!=", "<", "<=", ">", ">=") and not clock_difference:
@@ -345,20 +345,23 @@ class Adapter:
                 raise NotImplementedError("window partitions require row expressions")
             ordering = None
             if value.order_by is not None:
-                try:
-                    order = self.visitor.view_expression(value.order_by)
-                except NotImplementedError as error:
-                    if str(error) == "row_encode":
-                        raise OpaqueWindowOrder("row-encoded window order") from error
-                    raise
+                order = self.visitor.view_expression(value.order_by)
                 nodes = [value.order_by]
-                encoded = (self.order_prefix and getattr(order, "function_data", None) == ("as_struct",)
-                           and all(field.name.startswith(self.order_prefix)
-                                   for field in self.visitor.get_dtype(value.order_by).fields))
+                directions = [(value.order_by_descending, value.order_by_nulls_last)]
+                # Polars row-encodes multiple order keys into one binary key,
+                # with the sort options moved per key into the encoding.
+                function_data = getattr(order, "function_data", None) or ()
+                encoded = type(order).__name__ == "Function" and function_data[:1] == ("row_encode_ordered",)
                 if encoded:
+                    _, descending, nulls_last, output, encode_nulls, propagate_nulls = function_data
+                    if (output != "always_binary_offset" or encode_nulls is not None or propagate_nulls
+                            or value.order_by_descending or value.order_by_nulls_last
+                            or not len(descending) == len(nulls_last) == len(order.input)):
+                        raise NotImplementedError("unsupported row-encoded window options")
                     nodes = order.input
+                    directions = list(zip(descending, nulls_last))
                 ordering = []
-                for child in nodes:
+                for child, (descending, nulls_last) in zip(nodes, directions):
                     if type(self.visitor.view_expression(child)).__name__ == "Len":
                         continue  # Constant within a partition.
                     key_expr = self.expression(child)
@@ -366,7 +369,7 @@ class Adapter:
                         raise NotImplementedError("window ordering requires row expressions")
                     if not key_expr._row_reference:
                         continue
-                    ordering.append((key_expr, value.order_by_descending, value.order_by_nulls_last))
+                    ordering.append((key_expr, descending, nulls_last))
                 if encoded and not ordering:
                     # With simplification off, Polars checks the length of
                     # the single encoded row against the actual frame height.
@@ -1304,10 +1307,10 @@ class Adapter:
             if policy != default_policy:
                 raise NotImplementedError("unsupported Parquet cast policy")
             scan_options = json.loads(node.scan_type[1])
-            # Polars 2.1 adds `decryption_properties`; Ibex reads no encrypted
-            # files, so only its unset value is accepted.
+            # Polars 2.2 renames `decryption_properties` to `decryption`; Ibex
+            # reads no encrypted files, so only its unset value is accepted.
             if scan_options != {"schema": None, "parallel": "Auto", "low_memory": False, "use_statistics": True,
-                                "decryption_properties": None}:
+                                "decryption": None}:
                 raise NotImplementedError("unsupported Parquet scan configuration")
             cloud = json.loads(node.scan_type[2])
             if cloud.get("config") is not None or cloud.get("credential_provider") is not None:

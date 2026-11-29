@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -533,6 +534,17 @@ auto eval_int_tree_node(const NumericTreeNode& node,
                 case ir::ArithmeticOp::Div:
                     invariant_violation("numeric tree: Int division widens to Double");
                 case ir::ArithmeticOp::Mod:
+                    if (left.data != nullptr && right.data == nullptr && right.scalar > 0 &&
+                        std::has_single_bit(static_cast<std::uint64_t>(right.scalar))) {
+                        const auto mask = right.scalar - 1;
+                        for (std::size_t i = 0; i < count; ++i) {
+                            const auto value = left.data[i];
+                            // Bias negative dividends so the remainder rounds toward zero.
+                            const auto bias = value < 0 ? mask : 0;
+                            dst[i] = ((value + bias) & mask) - bias;
+                        }
+                        return {.data = dst, .scalar = 0};
+                    }
                     return combine_tree_blocks(
                         left, right, dst, count,
                         [](std::int64_t a, std::int64_t b) { return safe_imod(a, b); });

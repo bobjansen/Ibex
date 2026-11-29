@@ -377,3 +377,38 @@ The runtime enables early endpoint candidate selection only for one grouping
 key. With two keys it assigns group IDs and builds grouped row lists for
 the full input before selecting the endpoint payloads. The two-key sum
 uses the aggregate path and shows a smaller increase.
+
+### Composite group keys for ordered endpoints
+
+At `6984e387`, each worker retains the first row and both ends of tied
+extrema for each pair of grouping keys in its range. This reduces the rows
+passed to final group discovery and preserves first-appearance order.
+The runtime compares both key components on a lookup collision. Pairs with
+a validity bitmap, groups of three or more keys and high-cardinality inputs
+use the existing grouping path.
+
+The benchmark compares `ce132936` with `6984e387` on one million resident
+rows. With NumPy seed 771, draw symbol IDs uniformly from 0 through 255,
+derive desk as the ID modulo five, permute the row numbers for the order
+key and draw a standard normal Float64 payload. Group by desk and symbol,
+then select the payload at the minimum and maximum order keys. Each build
+ran twice in ABBA order. The table reports the mean of the two process
+medians, each measured over 18 warm collections per route. The streaming
+times are from the runs paired with the new build.
+
+| P-cores | Public Ibex before, ms | Public Ibex after, ms | Direct Ibex after, ms | Polars streaming, ms |
+|---:|---:|---:|---:|---:|
+| 1 | 57.60 | 7.66 | 7.07 | 12.41 |
+| 8 | 13.40 | 3.47 | 2.85 | 2.73 |
+
+Grouping only by symbol took 3.09 ms on one core and 1.93 ms on eight,
+down from 4.03 and 2.20 ms. The small dictionary lets Ibex index an
+endpoint slot directly by code. The eight-core two-key sum control took
+1.80 ms before and 1.85 ms after.
+
+At the composite-key commit `092302ea`, a second fixture drew the two
+keys independently over 100,000 rows. For
+four desks and 256 possible symbols, public eight-core collection went
+from 3.47 to 2.00 ms with string symbols, and from 2.45 to 1.61 ms with
+integer symbols. With four desks and 32,768 possible symbols, integer,
+string and categorical key timings each stayed within 4% of baseline.

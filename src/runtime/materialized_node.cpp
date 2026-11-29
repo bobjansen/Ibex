@@ -342,6 +342,9 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             const ir::Node& child_node = *agg.children().front();
             // A scan the registry does not hold (a deferred lazy source) takes
             // the ordinary input path below.
+            if (auto result =
+                    try_reduce_grouped_endpoints(agg, child_node, registry, scalars, externs, exec))
+                return std::move(*result);
             if (auto result = try_ordered_endpoints(agg, child_node, registry, exec)) {
                 return std::move(*result);
             }

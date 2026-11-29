@@ -36,6 +36,7 @@
 #include <mutex>
 #include <optional>
 #include <robin_hood.h>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -6214,6 +6215,119 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
 }
 
 }  // namespace
+
+auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& child,
+                                  const TableRegistry& registry, const ScalarRegistry* scalars,
+                                  const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::optional<std::expected<Table, std::string>> {
+    const auto* project =
+        child.kind() == ir::NodeKind::Project ? &ir::node_cast<ir::ProjectNode>(child) : nullptr;
+    const auto& source =
+        project && child.children().size() == 1 ? *child.children().front() : child;
+    if (source.kind() != ir::NodeKind::Update || agg.group_by().empty())
+        return std::nullopt;
+    const auto& update = ir::node_cast<ir::UpdateNode>(source);
+    const auto& fields = update.fields();
+    if (update.children().size() != 1 || update.guard() || !update.tuple_fields().empty() ||
+        fields.empty() || fields.size() != agg.aggregations().size() ||
+        !std::ranges::equal(agg.group_by(), update.group_by(), {}, &ir::ColumnRef::name,
+                            &ir::ColumnRef::name))
+        return std::nullopt;
+
+    std::set<std::string> keys;
+    for (const auto& key : agg.group_by())
+        keys.insert(key.name);
+    if (keys.size() != agg.group_by().size())
+        return std::nullopt;
+    auto outputs = keys;
+    std::set<std::string> written;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto& field = fields[i];
+        const auto& spec = agg.aggregations()[i];
+        const auto* call = std::get_if<ir::CallExpr>(&field.expr.node);
+        if (!call || call->callee != "__ibex_grouped_endpoint" || !call->named_args.empty() ||
+            spec.func != ir::AggFunc::FirstNull || spec.column.name != field.alias ||
+            keys.contains(field.alias) || !outputs.insert(spec.alias).second)
+            return std::nullopt;
+        // Update assignments are sequential. A later endpoint reading a
+        // previous result needs its broadcast values on every input row.
+        for (const auto& arg : call->args) {
+            const auto* ref = ir::as_column_ref(*arg);
+            if (ref && written.contains(ref->name))
+                return std::nullopt;
+        }
+        if (!written.insert(field.alias).second)
+            return std::nullopt;
+    }
+    if (project) {
+        auto needed = keys;
+        needed.insert(written.begin(), written.end());
+        for (const auto& col : project->columns()) {
+            if (!needed.erase(col.name))
+                return std::nullopt;
+        }
+        if (!needed.empty())
+            return std::nullopt;
+    }
+    auto input = materialize_plan(*update.children().front(), registry, scalars, externs, exec);
+    if (!input)
+        return std::unexpected(input.error());
+
+    // Direct gathers reproduce the aggregate representation for these keys
+    // and payloads. Dictionary reconstruction and decimal finalization remain
+    // with the existing aggregate kernel.
+    const bool eligible_keys = std::ranges::all_of(agg.group_by(), [&](const auto& key) {
+        const auto* entry = input->find_entry(key.name);
+        return entry && (std::holds_alternative<Column<std::int64_t>>(*entry->column) ||
+                         std::holds_alternative<Column<std::string>>(*entry->column));
+    });
+    const bool eligible_payloads = std::ranges::all_of(fields, [&](const auto& field) {
+        const auto& call = std::get<ir::CallExpr>(field.expr.node);
+        const auto* ref = call.args.empty() ? nullptr : ir::as_column_ref(*call.args.front());
+        const auto* col = ref ? input->find(ref->name) : nullptr;
+        return col && !std::holds_alternative<Column<Categorical>>(*col) &&
+               !std::holds_alternative<Column<Decimal>>(*col);
+    });
+    if (!eligible_keys || !eligible_payloads || input->time_index() ||
+        !exec.operator_grain_policy.valid()) {
+        auto updated = grouped_update_table(std::move(*input), fields, update.group_by(), scalars,
+                                            externs, exec);
+        if (!updated)
+            return std::unexpected(updated.error());
+        return aggregate_table(*updated, agg.group_by(), agg.aggregations(), &exec);
+    }
+    auto grouped = make_grouped_row_plan(*input, update.group_by(), exec);
+    if (!grouped)
+        return std::unexpected(grouped.error());
+    const auto& rows = grouped->rows;
+    std::vector<std::size_t> first(rows.group_count());
+    for (std::size_t g = 0; g < first.size(); ++g)
+        first[g] = rows[g].front();
+    Table out;
+    for (const auto& key : agg.group_by()) {
+        const auto& entry = *input->find_entry(key.name);
+        auto values = gather_column(*entry.column, first.data(), first.size(), &exec);
+        if (entry.validity &&
+            std::ranges::any_of(first, [&](auto row) { return is_null(entry, row); })) {
+            ValidityBitmap valid(first.size(), false);
+            gather_validity_range(valid, *entry.validity, std::span<const std::size_t>{first}, 0,
+                                  first.size());
+            out.add_column(key.name, std::move(values), std::move(valid));
+        } else {
+            out.add_column(key.name, std::move(values));
+        }
+    }
+    const auto workers = grouped_reduction_worker_count(exec, rows.group_count(), input->rows());
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        auto col = grouped_endpoint(std::get<ir::CallExpr>(fields[i].expr.node), *input,
+                                    {rows.flat.get(), input->rows()}, rows.offsets, workers,
+                                    EndpointOutput::PerGroup);
+        if (!col)
+            return std::unexpected(col.error());
+        add_computed_column(out, agg.aggregations()[i].alias, std::move(*col));
+    }
+    return out;
+}
 
 auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                           const std::vector<ir::ColumnRef>& group_by, const ScalarRegistry* scalars,

@@ -115,7 +115,8 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
 
 auto grouped_endpoint(const ir::CallExpr& call, const Table& input,
                       std::span<const std::size_t> rows, std::span<const std::size_t> offsets,
-                      std::size_t workers) -> std::expected<ComputedColumn, std::string> {
+                      std::size_t workers, EndpointOutput output)
+    -> std::expected<ComputedColumn, std::string> {
     if (call.args.size() < 4 || call.args.size() % 2 != 0)
         return std::unexpected("expected a payload, endpoint and pairs of order keys and flags");
     const auto column = [&](std::size_t i) {
@@ -164,8 +165,8 @@ auto grouped_endpoint(const ir::CallExpr& call, const Table& input,
     }
 
     const auto n = input.rows();
-    std::vector<std::size_t> winners(n);
     const auto groups = offsets.empty() ? std::size_t{1} : offsets.size() - 1;
+    std::vector<std::size_t> winners(output == EndpointOutput::PerGroup ? groups : n);
     const auto row_at = [&](std::size_t pos) { return offsets.empty() ? pos : rows[pos]; };
     const auto scan = [&](std::size_t group) {
         const auto begin = offsets.empty() ? 0 : offsets[group];
@@ -187,8 +188,12 @@ auto grouped_endpoint(const ir::CallExpr& call, const Table& input,
         }
         if (is_null(*payload, winner))
             winner = n;
-        for (auto pos = begin; pos < end; ++pos)
-            winners[row_at(pos)] = winner;
+        if (output == EndpointOutput::PerGroup) {
+            winners[group] = winner;
+        } else {
+            for (auto pos = begin; pos < end; ++pos)
+                winners[row_at(pos)] = winner;
+        }
     };
     workers = std::min(workers, groups);
     if (workers > 1) {
@@ -202,7 +207,7 @@ auto grouped_endpoint(const ir::CallExpr& call, const Table& input,
             scan(g);
     }
     auto [out, validity] =
-        gather_column_with_nulls(*payload->column, winners.data(), n,
+        gather_column_with_nulls(*payload->column, winners.data(), winners.size(),
                                  payload->validity ? std::optional{n} : std::nullopt, nullptr);
     return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
 }

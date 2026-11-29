@@ -817,6 +817,16 @@ TEST_CASE("grouped ordered endpoints match a full stable sort across worker rang
     const auto broadcast_mismatch = runtime::compare_tables(by_sort, by_scan);
     INFO((broadcast_mismatch ? broadcast_mismatch->message() : ""));
     CHECK_FALSE(broadcast_mismatch.has_value());
+
+    const auto update = "t[update {lo = __ibex_grouped_endpoint(v, 0, k, " + flags +
+                        "), hi = __ibex_grouped_endpoint(v, 1, k, " + flags + ")}, by g]";
+    const auto collect = "[select {g, a = first_null(lo), b = first_null(hi)}, by g];";
+    const auto compact = evaluate(update + collect);
+    registry["broadcast"] = evaluate(update + ";");
+    const auto expanded = evaluate(std::string{"broadcast"} + collect);
+    const auto compact_mismatch = runtime::compare_tables(expanded, compact);
+    INFO((compact_mismatch ? compact_mismatch->message() : ""));
+    CHECK_FALSE(compact_mismatch.has_value());
 }
 
 TEST_CASE("null-preserving aggregates compose and broadcast nulls", "[aggregate][first_null]") {

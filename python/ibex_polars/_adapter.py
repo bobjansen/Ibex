@@ -805,7 +805,7 @@ class Adapter:
             raise NotImplementedError("join cardinality validation is not supported by this visitor adapter")
         self.checked_join_validation = True
 
-    def _window_fields(self, frame, fields, output_names, *, group_keys=()):
+    def _window_fields(self, frame, fields, output_names, *, group_keys=(), reduction=False, maintain_order=False):
         if not self.has_windows:
             return frame, fields
         occupied = set(self.visitor.get_schema()) | set(output_names)
@@ -834,6 +834,46 @@ class Adapter:
                 inputs.append(expr.alias(name))
                 prepared[id(expr)] = name
             return prepared[id(expr)]
+
+        # If the whole projection reads the same ordering, reorder just once.
+        # A single requested endpoint becomes Order + Head/Tail, which Ibex
+        # fuses to TopK(1). Other aggregates must see the original input.
+        if reduction and fields and all(f._op == "alias" and f._args[0]._op == "ordered_edge" for f in fields):
+            orders = []
+            edges = []
+            for field in fields:
+                function, ordering = field._args[0]._args
+                orders.append(tuple((input_column(k), d, nl) for k, d, nl in ordering))
+                child = ibex.col(input_column(function._args[0]))
+                edges.append(Expr(function._op, (child,)).alias(field._name))
+            same_end = all(e._args[0]._op == edges[0]._args[0]._op for e in edges)
+            last_end = same_end and edges[0]._args[0]._op == "last"
+            if all(order == orders[0] for order in orders):
+                order = list(orders[0])
+                if group_keys and (maintain_order or last_end):
+                    row = input_column(Expr("window_row_number", (0,)))
+                if inputs:
+                    frame = frame._append("hstack", tuple(inputs))
+                if group_keys and maintain_order:
+                    # Group order is the first occurrence before sorting.
+                    first_row = fresh()
+                    frame = frame._append("window", (tuple(group_keys), (Expr("min", (ibex.col(row),)).alias(first_row),), None))
+                    if not same_end:
+                        order.insert(0, (first_row, False, False))
+                if group_keys and last_end:
+                    # Grouped head reads the other end when every key and the
+                    # original position tiebreaker are reversed.
+                    order = [(k, not d, not nl) for k, d, nl in order] + [(row, True, False)]
+                names, descending, nulls_last = zip(*order)
+                frame = frame.sort(names, descending=descending, nulls_last=nulls_last, maintain_order=True)
+                if same_end:
+                    if group_keys:
+                        frame = frame.group_by(*group_keys).head(1)
+                        if maintain_order:
+                            frame = frame.sort(first_row)
+                    else:
+                        frame = frame.tail(1) if last_end else frame.head(1)
+                return frame, edges
 
         def rewrite(expr):
             if expr._op in ("window", "ordered_edge"):
@@ -1492,7 +1532,7 @@ class Adapter:
                     frame = frame.select(child.alias(node.expr[0].output_name)).unique(
                         maintain_order=value.function_data[1])
                 else:
-                    frame, fields = self._window_fields(frame, [self.named(expr) for expr in node.expr], schema)
+                    frame, fields = self._window_fields(frame, [self.named(expr) for expr in node.expr], schema, reduction=True)
                     frame = self._aggregate_projection(frame, fields)
             elif kind == "HStack":
                 expressions = tuple(self.named(expr) for expr in node.exprs)
@@ -1511,7 +1551,8 @@ class Adapter:
                     # each group keeps its first row's key value.
                     keys.append(expr._name)
                 fields = [self.named(expr) for expr in node.aggs]
-                frame, fields = self._window_fields(frame, fields, schema, group_keys=keys)
+                frame, fields = self._window_fields(frame, fields, schema, group_keys=keys,
+                                                   reduction=True, maintain_order=node.maintain_order)
                 frame = self._aggregate_projection(frame, fields, keys=keys, maintain_order=node.maintain_order)
                 if node.options.slice is not None:
                     frame = frame.slice(*node.options.slice)

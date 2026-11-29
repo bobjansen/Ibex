@@ -74,6 +74,18 @@ class EngineTests(unittest.TestCase):
                     lo=e.first(), hi=e.last(), other=f.first(), original=v.first()), options=opts)
                 self.equal(frame.select("g", lo=e.first().over("g"), hi=e.last().over("g")), options=opts)
 
+    def test_ordered_single_endpoint(self):
+        frame = pl.LazyFrame({"g": [2, 1, 2, 1, 3, 3], "t": [1, None, 1, 2, None, None],
+                              "v": ["a", None, None, "d", "e", "f"], "_ibex_window_0": range(6)})
+        e = pl.col("v").sort_by("t", maintain_order=True)
+        for edge in (e.first(), e.last()):
+            self.equal(frame.select(edge))
+            self.equal(frame.head(0).select(edge))
+            query = frame.group_by("g", maintain_order=True).agg(edge)
+            self.equal(query)
+            self.assertIn("[head 1, by", self.engine.explain(query))
+        self.equal(frame.group_by("g", maintain_order=True).agg(lo=e.first(), hi=e.last()))
+
     def test_window_order_by_multiple_keys(self):
         data = pl.DataFrame({"g": [0, 1, 0, 1, 0, 0, 0, 0],
                              "a": ["x", "y", None, "y", "x", None, "x", "x"],

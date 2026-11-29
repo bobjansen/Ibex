@@ -2411,7 +2411,9 @@
         2
       ],
       "reason": "Upstream compares these group_by results with check_row_order=False."
-    }
+    },
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_reduction_30823[cols0-False-in-memory]": "Upstream groups with maintain_order=False and sorts eagerly by g after collection. Compare the full row multiset at the collection boundary.",
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_reduction_30823[cols0-False-streaming]": "Upstream groups with maintain_order=False and sorts eagerly by g after collection. Compare the full row multiset at the collection boundary."
   },
   "unordered_selection_tests": {
     "tests/unit/operations/test_group_by.py::test_unique_head_tail_26429[0]": {

@@ -197,8 +197,10 @@ group, or broadcast over a partition. For example,
 `pl.col("price").sort_by("time", maintain_order=True).last()` picks the last input row at the latest
 time, with the default nulls-first ordering. A null price on that row stays
 null. When a reduction requests a single endpoint under one shared ordering,
-Ibex can use native top-one selection. Explicit single-key `min_by` and
-`max_by` skip null keys.
+Ibex can use native top-one selection. When endpoint expressions need different
+orders over the same partition, Ibex compares the keys within each group and
+returns the winning payload for each expression. This also applies to paired
+explicit `min_by` and `max_by`, which skip null keys.
 
 Ranks support average, min, max, dense and ordinal ties. Unweighted fixed-size
 sums and means support Boolean, integer, Float32 and Float64 columns, trailing

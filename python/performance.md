@@ -87,6 +87,52 @@ Ibex/Polars time ratio was 1.36× through the adapter and 0.69× direct.
 The 128 mixed-order endpoint comparisons measured 4.70× and 3.37×.
 Their generated plans still perform separate sorts for different orders.
 
+### Mixed-order grouped endpoints
+
+At `0bd5a066`, independent endpoint expressions over the same partition
+share group discovery. Each expression scans the group's rows under its own
+lexicographic order. Of the 128 comparisons in upstream
+`test_sort_first_last_to_total_min_max`, 96 went from 24 order clauses to
+zero. The other 32 use trailing rolling windows and already had zero sorts.
+
+The table gives geometric mean **before/after speedup** on matched queries,
+using `ab08eb37` as the baseline and six timing orders per query after warmup.
+Direct execution uses the generated Ibex source and returns Arrow.
+
+| Upstream sorting comparisons | 1 P-core, adapter | 1 P-core, direct | 8 P-cores, adapter | 8 P-cores, direct |
+|---|---:|---:|---:|---:|
+| 96 previously issuing 24 order clauses | 5.11× | 7.80× | 4.89× | 7.31× |
+| All 128 mixed endpoints | 3.41× | 4.67× | 3.30× | 4.44× |
+| All 636 sorting comparisons | 1.31× | 1.39× | 1.28× | 1.36× |
+
+Across all 636, the new eight-core Ibex/Polars time ratio was 1.10× through
+the adapter and 0.53× direct. The 32 rolling comparisons changed by less
+than 2% on either budget.
+
+For an explicit `group_by("g").agg(lo=x.min_by("k"), hi=x.max_by("k"))`,
+the scale check used one million rows, 256 random Int64 groups, a permuted
+unique Int64 order key and a Float64 payload. Each build ran twice in ABBA
+order with seven interleaved warm collections per process, pinned at 3.2 GHz.
+The Polars medians below come from runs paired with the new adapter.
+
+| P-cores | Ibex before, ms | Ibex after, ms | Polars streaming, ms |
+|---:|---:|---:|---:|
+| 1 | 301.36 | 88.08 | 9.41 |
+| 8 | 109.59 | 27.01 | 2.32 |
+
+Cold first collection on eight cores, including preparation, took 144 ms
+before and 42 ms after across two fresh processes per build. In a separate
+warm run, the adapter took 26.09 ms, direct execution took 25.72 ms and
+Polars streaming took 2.24 ms. The native grouped update broadcasts two
+million payload values before a second aggregation reduces them to 256 rows.
+A corresponding native operator profile spent 14.7 ms on that grouped update
+and 7.3 ms on the final aggregation.
+
+A separate 15-repeat interleaved native group-aggregation control on one core
+measured median by symbol 1.7% slower and quantile by symbol 2.2% slower
+than the baseline. Standard deviation changed by 0.1%. The cause of the
+control differences is unresolved.
+
 ## PDS-H through `IbexEngine` (scale 10)
 
 Upstream `polars-benchmark` query functions, unchanged, on upstream-generated

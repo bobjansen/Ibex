@@ -205,6 +205,16 @@ def _to_polars(result, expected, output, categories=(), left_rows=None):
         # loses that height. Drop a null-only carrier after conversion; its
         # Arrow array needs no per-row value buffers or Python objects.
         return pl.from_arrow(pa.table({"_ibex_height": pa.nulls(result.num_rows)})).drop("_ibex_height")
+    if len(expected) == 1 and result.num_rows < (1 << 16):
+        name, target = next(iter(expected.items()))
+        if target.is_numeric() and not target.is_decimal():
+            column = result[name]
+            # Arithmetic results often carry a wider native integer. Convert
+            # the single column directly, preserving Polars' strict narrowing.
+            if ((target.is_integer() and pa.types.is_integer(column.type)
+                 and pa.types.is_integer(output[name])) or column.type == output[name]):
+                series = pl.from_arrow(column).alias(name)
+                return (series if series.dtype == target else series.cast(target)).to_frame()
     result = result.select(list(expected))
     metadata = dict(result.schema.metadata or {})
     metadata.pop(b"ibex.ordering", None)

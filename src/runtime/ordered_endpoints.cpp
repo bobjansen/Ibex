@@ -353,30 +353,29 @@ auto try_ordered_endpoints(const ir::AggregateNode& agg, const ir::Node& child,
     if (!group || !ordered) {
         return std::nullopt;
     }
-    const auto scan_keys =
-        [&](const auto& values,
-            const auto& before_value) -> std::optional<std::vector<std::size_t>> {
-        const auto less = [&](std::size_t a, std::size_t b) {
-            if (ordered->validity) {
-                const bool a_null = is_null(*ordered, a);
-                const bool b_null = is_null(*ordered, b);
-                if (a_null || b_null) {
-                    return a_null != b_null && a_null == key.nulls_first;
-                }
-            }
-            return key.ascending ? before_value(values[a], values[b])
-                                 : before_value(values[b], values[a]);
-        };
-        if (const auto* ids = std::get_if<Column<std::int64_t>>(group->column.get())) {
+    const auto scan_groups = [&](const auto& less) -> std::optional<std::vector<std::size_t>> {
+        if (const auto* ids = std::get_if<Column<std::int64_t>>(group->column.get()))
             return endpoint_candidates(input, *group, value_reader(*ids), exec, less);
-        }
-        if (const auto* cats = std::get_if<Column<Categorical>>(group->column.get())) {
+        if (const auto* cats = std::get_if<Column<Categorical>>(group->column.get()))
             return endpoint_candidates(input, *group, IntegerView(cats->codes_data()), exec, less);
-        }
-        if (const auto* strings = std::get_if<Column<std::string>>(group->column.get())) {
+        if (const auto* strings = std::get_if<Column<std::string>>(group->column.get()))
             return endpoint_candidates(input, *group, *strings, exec, less);
-        }
         return std::nullopt;
+    };
+    const auto scan_keys = [&](const auto& values, const auto& before_value) {
+        const auto less = [&, ascending = key.ascending](std::size_t a, std::size_t b) {
+            return ascending ? before_value(values[a], values[b])
+                             : before_value(values[b], values[a]);
+        };
+        if (!ordered->validity)
+            return scan_groups(less);
+        return scan_groups([&, nulls_first = key.nulls_first](std::size_t a, std::size_t b) {
+            const bool a_null = is_null(*ordered, a);
+            const bool b_null = is_null(*ordered, b);
+            if (a_null || b_null)
+                return a_null != b_null && a_null == nulls_first;
+            return less(a, b);
+        });
     };
     auto candidates = std::visit(
         [&](const auto& column) {

@@ -28,6 +28,7 @@ using Info = BuiltinFunctionInfo;
 // its executable entries against this table at startup.
 constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, Info>>({
     {"__ibex_temporal_quantile", {.kind = FnKind::Transform}},
+    {"__ibex_grouped_endpoint", {.kind = FnKind::Transform, .order_dependent = true}},
     {"__ibex_rolling_edge", {.kind = FnKind::Transform, .order_dependent = true}},
     {"__ibex_rolling_rank", {.kind = FnKind::Transform, .order_dependent = true}},
     {"__ibex_rolling_rank_by", {.kind = FnKind::Transform, .order_dependent = true}},

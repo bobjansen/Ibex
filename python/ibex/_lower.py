@@ -197,6 +197,12 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return f"rank({render(child)}, method = {method}, ascending = {ascending}, na_option = keep)"
         if op in ("lag", "lead", "rolling_mean", "rolling_sum", "rolling_min", "rolling_max", "rolling_count"):
             return f"{op}({render(args[0])}, {args[1]})"
+        if op == "grouped_endpoint":
+            child, last, *ordering = args
+            operands = [render(child), str(int(last))]
+            for key, descending, nulls_last in ordering:
+                operands.extend((render(key), str(int(descending) + 2 * int(nulls_last))))
+            return f"__ibex_grouped_endpoint({', '.join(operands)})"
         if op == "polars_rolling_edge":
             payload, key, width, flags, *mask = args
             operands = [render(payload), render(key), str(width), str(flags), *map(render, mask)]
@@ -919,6 +925,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             dtype(args[1])
             if len(args) == 5 and dtype(args[4]) != pa.bool_():
                 raise TypeError("rolling filter requires a Boolean predicate")
+            return dtype(args[0])
+        if op == "grouped_endpoint":
+            for key, _, _ in args[2:]:
+                dtype(key)
             return dtype(args[0])
         if op == "window_rank":
             dtype(args[0])

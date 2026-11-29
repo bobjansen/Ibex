@@ -228,7 +228,8 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
         if (auto target = cast_target(call->callee)) {
             return target;
         }
-        if (call->callee == "__ibex_rolling_edge" && !call->args.empty())
+        if ((call->callee == "__ibex_rolling_edge" || call->callee == "__ibex_grouped_endpoint") &&
+            !call->args.empty())
             return expr_type(*call->args.front(), input);
         // Functions that always return Float64.
         if (call->callee == "sqrt" || call->callee == "log" || call->callee == "exp" ||

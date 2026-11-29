@@ -60,6 +60,7 @@
 #include "interpreter_internal.hpp"
 #include "kernel_gather.hpp"
 #include "numeric_math.hpp"
+#include "ordered_endpoints.hpp"
 #include "polars_quantile.hpp"
 #include "polars_rolling.hpp"
 #include "runtime_internal.hpp"
@@ -1916,6 +1917,12 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             .column_eval = [](const ir::CallExpr& call, const Table& input, std::size_t,
                               const ColumnEvalCtx&) { return polars_rolling_edge(call, input); }};
         m.emplace("__ibex_rolling_edge", edge);
+        auto endpoint = edge;
+        endpoint.max_args = -1;
+        endpoint.exec = TransformExec{
+            .column_eval = [](const ir::CallExpr& call, const Table& input, std::size_t,
+                              const ColumnEvalCtx&) { return grouped_endpoint(call, input); }};
+        m.emplace("__ibex_grouped_endpoint", endpoint);
         auto rank = polars_rolling;
         rank.max_args += 2;
         m.emplace("__ibex_rolling_rank", rank);

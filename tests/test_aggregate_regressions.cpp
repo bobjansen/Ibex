@@ -780,12 +780,12 @@ TEST_CASE("grouped ordered endpoints match a full stable sort across worker rang
          {.func = ir::AggFunc::LastNull, .column = {.name = "v"}, .alias = "hi"}},
         &exec);
     REQUIRE(reference.has_value());
-    std::string source = ascending ? "t[order k asc" : "t[order k desc";
+    std::string direction = ascending ? "asc" : "desc";
     if (nulls_first) {
-        source += "_nulls_first";
+        direction += "_nulls_first";
     }
-    auto parsed =
-        parser::parse(source + "][select { g, lo = first_null(v), hi = last_null(v) }, by g];");
+    auto parsed = parser::parse("t[order k " + direction +
+                                "][select { g, lo = first_null(v), hi = last_null(v) }, by g];");
     REQUIRE(parsed.has_value());
     auto lowered = parser::lower(*parsed);
     REQUIRE(lowered.has_value());
@@ -794,6 +794,29 @@ TEST_CASE("grouped ordered endpoints match a full stable sort across worker rang
     const auto mismatch = runtime::compare_tables(*reference, *result);
     INFO((mismatch ? mismatch->message() : ""));
     CHECK_FALSE(mismatch.has_value());
+
+    // Broadcast both endpoints to each original row, as required by over().
+    // Compare buffers and validity against a stable sort followed by restore.
+    const auto evaluate = [&](const std::string& program) {
+        auto ast = parser::parse(program);
+        REQUIRE(ast.has_value());
+        auto plan = parser::lower(*ast);
+        REQUIRE(plan.has_value());
+        auto table = runtime::interpret(**plan, registry, nullptr, nullptr, nullptr, exec);
+        REQUIRE(table.has_value());
+        return std::move(*table);
+    };
+    const auto by_sort =
+        evaluate("t[update orig = seq()][order {k " + direction +
+                 ", orig asc}][update {lo = first_null(v), hi = last_null(v)}, by g]"
+                 "[order orig asc][select {lo, hi}];");
+    const auto flags = std::to_string((ascending ? 0 : 1) + (nulls_first ? 0 : 2));
+    const auto by_scan = evaluate("t[update {lo = __ibex_grouped_endpoint(v, 0, k, " + flags +
+                                  "), hi = __ibex_grouped_endpoint(v, 1, k, " + flags +
+                                  ")}, by g][select {lo, hi}];");
+    const auto broadcast_mismatch = runtime::compare_tables(by_sort, by_scan);
+    INFO((broadcast_mismatch ? broadcast_mismatch->message() : ""));
+    CHECK_FALSE(broadcast_mismatch.has_value());
 }
 
 TEST_CASE("null-preserving aggregates compose and broadcast nulls", "[aggregate][first_null]") {

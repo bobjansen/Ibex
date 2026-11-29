@@ -7,6 +7,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/table_properties.hpp>
+#include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <robin_hood.h>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -110,6 +112,100 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
 }
 
 }  // namespace
+
+auto grouped_endpoint(const ir::CallExpr& call, const Table& input,
+                      std::span<const std::size_t> rows, std::span<const std::size_t> offsets,
+                      std::size_t workers) -> std::expected<ComputedColumn, std::string> {
+    if (call.args.size() < 4 || call.args.size() % 2 != 0)
+        return std::unexpected("expected a payload, endpoint and pairs of order keys and flags");
+    const auto column = [&](std::size_t i) {
+        const auto* ref = ir::as_column_ref(*call.args[i]);
+        return ref ? input.find_entry(ref->name) : nullptr;
+    };
+    const auto integer = [&](std::size_t i) {
+        const auto* lit = std::get_if<ir::Literal>(&call.args[i]->node);
+        return lit ? std::get_if<std::int64_t>(&lit->value) : nullptr;
+    };
+    const auto* payload = column(0);
+    const auto* last = integer(1);
+    if (!payload || !last || (*last != 0 && *last != 1))
+        return std::unexpected("invalid ordered endpoint payload or direction");
+
+    using Compare = std::function<int(std::size_t, std::size_t)>;
+    std::vector<Compare> keys;
+    for (std::size_t i = 2; i < call.args.size(); i += 2) {
+        const auto* key = column(i);
+        const auto* flags = integer(i + 1);
+        if (!key || !flags || *flags < 0 || *flags > 3)
+            return std::unexpected("invalid ordered endpoint key or sort options");
+        const bool descending = (*flags & 1) != 0;
+        const bool nulls_last = (*flags & 2) != 0;
+        std::visit(
+            [&](const auto& values) {
+                keys.emplace_back(
+                    [&values, key, descending, nulls_last](std::size_t a, std::size_t b) {
+                        if (key->validity) {
+                            const bool an = is_null(*key, a);
+                            const bool bn = is_null(*key, b);
+                            if (an || bn)
+                                return an == bn ? 0 : (an == nulls_last ? 1 : -1);
+                        }
+                        const auto lhs = values[a];
+                        const auto rhs = values[b];
+                        int cmp = 0;
+                        if constexpr (std::is_same_v<decltype(lhs), const double>)
+                            cmp = order_compare_double(lhs, rhs);
+                        else
+                            cmp = (lhs > rhs) - (lhs < rhs);
+                        return descending ? -cmp : cmp;
+                    });
+            },
+            std::as_const(*key->column));
+    }
+
+    const auto n = input.rows();
+    std::vector<std::size_t> winners(n);
+    const auto groups = offsets.empty() ? std::size_t{1} : offsets.size() - 1;
+    const auto row_at = [&](std::size_t pos) { return offsets.empty() ? pos : rows[pos]; };
+    const auto scan = [&](std::size_t group) {
+        const auto begin = offsets.empty() ? 0 : offsets[group];
+        const auto end = offsets.empty() ? n : offsets[group + 1];
+        if (begin == end)
+            return;
+        auto winner = row_at(begin);
+        for (auto pos = begin + 1; pos < end; ++pos) {
+            const auto row = row_at(pos);
+            int cmp = 0;
+            for (const auto& key : keys) {
+                cmp = key(row, winner);
+                if (cmp != 0)
+                    break;
+            }
+            // CSR rows retain input order, so the last endpoint replaces a tie.
+            if (*last ? cmp >= 0 : cmp < 0)
+                winner = row;
+        }
+        if (is_null(*payload, winner))
+            winner = n;
+        for (auto pos = begin; pos < end; ++pos)
+            winners[row_at(pos)] = winner;
+    };
+    workers = std::min(workers, groups);
+    if (workers > 1) {
+        auto batch = process_worker_pool().submit(workers, [&](std::size_t w) {
+            for (auto g = w; g < groups; g += workers)
+                scan(g);
+        });
+        batch.wait();
+    } else {
+        for (std::size_t g = 0; g < groups; ++g)
+            scan(g);
+    }
+    auto [out, validity] =
+        gather_column_with_nulls(*payload->column, winners.data(), n,
+                                 payload->validity ? std::optional{n} : std::nullopt, nullptr);
+    return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+}
 
 auto try_ordered_endpoints(const ir::AggregateNode& agg, const ir::Node& child,
                            const TableRegistry& registry, const ExecutionContext& exec)

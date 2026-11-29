@@ -11,6 +11,7 @@ import functools
 import json
 import re
 import warnings
+from collections import Counter
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -1329,7 +1330,22 @@ class Adapter:
                 steps.append(("window", (keys, tuple(values), ordering)))
             if derived:
                 steps.append(("hstack", tuple(derived)))
+        # Different endpoint orders can share a group plan: compare the order
+        # keys within each partition and broadcast the winning payloads.
+        endpoints = {(keys, ordering) for (keys, ordering), values in partitions.items()
+                     if ordering and all(v._args[0]._op in ("first", "last") for v in values)}
+        order_counts = Counter(keys for keys, _ in endpoints)
+        broadcasts = {}
         for (keys, ordering), values in partitions.items():
+            if (keys, ordering) in endpoints and order_counts[keys] > 1:
+                order = tuple((ibex.col(key), desc, last) for key, desc, last in ordering)
+                for value in values:
+                    edge = value._args[0]
+                    args = (edge._args[0], edge._op == "last", *order)
+                    broadcasts.setdefault((keys, None), []).append(Expr("grouped_endpoint", args).alias(value._name))
+            else:
+                broadcasts.setdefault((keys, ordering), []).extend(values)
+        for (keys, ordering), values in broadcasts.items():
             steps.append(("window", (keys, tuple(values), ordering)))
 
         def row_local(expr):

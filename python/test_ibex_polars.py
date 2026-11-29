@@ -334,6 +334,26 @@ class EngineTests(unittest.TestCase):
                     lo=e.first(), hi=e.last(), other=f.first(), original=v.first()), options=opts)
                 self.equal(frame.select("g", lo=e.first().over("g"), hi=e.last().over("g")), options=opts)
 
+    def test_mixed_order_endpoints_share_groups(self):
+        # Distinguish the first tied maximum (max_by) from the last stable
+        # sorted row. Include an all-null key group and a null winning payload.
+        data = pl.DataFrame({"g": [1, None, 1, 2, None, 1, 1, 2],
+                             "k": [2., float("nan"), 2., None, -0., None, -1., None],
+                             "t": [2, 0, 1, 0, 1, 3, 0, 0],
+                             "x": ["A", "B", "C", "D", None, "F", "G", "H"]})
+        x = pl.col("x")
+        edges = [x.min_by("k").alias("minimum"), x.max_by("k").alias("maximum"),
+                 x.sort_by("k", nulls_last=False, maintain_order=True).last().alias("last_tie"),
+                 x.sort_by(["k", "t"], descending=[True, False], nulls_last=True, maintain_order=True).first().alias("two_keys")]
+        for frame in (data.lazy(), data.clear().lazy()):
+            queries = [frame.group_by("g", maintain_order=True).agg(edges), frame.select(edges),
+                       frame.with_columns(e.over("g") for e in edges)]
+            for query in queries:
+                self.equal(query)
+                plan = self.engine.explain(query)
+                self.assertIn("__ibex_grouped_endpoint(", plan)
+                self.assertNotIn("[order {", plan)
+
     def test_temporal_quantiles(self):
         for dtype, ticks in (
                 (pl.Duration("ns"), [2**63 - 1, -2**63, None, 4, 10, None]),

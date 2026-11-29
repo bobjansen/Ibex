@@ -1251,6 +1251,11 @@ class Adapter:
                         if group_keys:
                             raise NotImplementedError("nested windows in grouped aggregations are unsupported")
                         function, keys, ordering, _ = expr._args
+                        # A literal mapped back to rows has the input height,
+                        # including zero. Materialize it before projection.
+                        if (function._op == "lit" and all(k._op in ("col", "lit") for k in keys)
+                                and all(k._op == "col" for k, _, _ in ordering or ())):
+                            return ibex.col(input_column(function))
                     partition = tuple(input_column(key) for key in keys)
                     ordering = tuple((input_column(key), reverse, last) for key, reverse, last in ordering) if ordering else None
                     name = fresh()

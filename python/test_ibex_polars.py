@@ -60,6 +60,20 @@ class EngineTests(unittest.TestCase):
         self.equal(frame.select(a=pl.col("v").first().over("g", order_by="k"),
                                 b=pl.col("v").first().over("g", order_by="v", descending=True)))
 
+    def test_ordered_first_last(self):
+        data = pl.DataFrame({"g": [2, 1, 2, 1, 2, 1], "v": [None, 5, 7, None, 9, 11],
+                             "a": [2, None, 2, 3, 1, 3], "b": ["x", "q", "x", "y", "z", "y"]})
+        for frame in (data.lazy(), data.clear().lazy()):
+            v = pl.col("v")
+            e = v.sort_by(["a", "b"], descending=[False, True], nulls_last=[True, False],
+                          maintain_order=True)
+            f = (v + 1).sort_by(pl.col("a") + 2, maintain_order=True)
+            for opts in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                self.equal(frame.select(lo=e.first(), hi=e.last(), other=f.first()), options=opts)
+                self.equal(frame.group_by("g", maintain_order=True).agg(
+                    lo=e.first(), hi=e.last(), other=f.first(), original=v.first()), options=opts)
+                self.equal(frame.select("g", lo=e.first().over("g"), hi=e.last().over("g")), options=opts)
+
     def test_window_order_by_multiple_keys(self):
         data = pl.DataFrame({"g": [0, 1, 0, 1, 0, 0, 0, 0],
                              "a": ["x", "y", None, "y", "x", None, "x", "x"],

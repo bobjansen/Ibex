@@ -264,6 +264,35 @@ class Adapter:
             raise NotImplementedError("unsupported rolling operation or frame")
         return Expr("window_rolling", (child, "rolling_" + name, size, minimum))
 
+    @staticmethod
+    def _encoded_order(order):
+        data = getattr(order, "function_data", ())
+        if data[:1] != ("row_encode_ordered",):
+            return None
+        _, descending, nulls_last, output, encode_nulls, propagate_nulls = data
+        if (output != "always_binary_offset" or encode_nulls is not None or propagate_nulls
+                or not len(descending) == len(nulls_last) == len(order.input)):
+            raise NotImplementedError("unsupported row encoding for sort keys")
+        return order.input, descending, nulls_last
+
+    def _ordered_edge(self, edge, payload, nodes, descending, nulls_last):
+        child = self.expression(payload)
+        if not child._row_reference or child._aggregate:
+            raise NotImplementedError("ordered first/last requires row values")
+        # SortBy may broadcast one option across all keys.
+        if len(descending) == 1:
+            descending = descending * len(nodes)
+        if len(nulls_last) == 1:
+            nulls_last = nulls_last * len(nodes)
+        ordering = []
+        for node, reverse, last in zip(nodes, descending, nulls_last, strict=True):
+            key = self.expression(node)
+            if not key._row_reference or key._aggregate:
+                raise NotImplementedError("ordered first/last requires row-sized sort keys")
+            ordering.append((key, reverse, last))
+        self.has_windows = True
+        return Expr("ordered_edge", (Expr(edge, (child,)), tuple(ordering)))
+
     def _window_row_number(self, call):
         # Match only the two frame-sized ranges. Other endpoints or steps
         # can change the output length and Polars' window shape checks.
@@ -350,16 +379,12 @@ class Adapter:
                 directions = [(value.order_by_descending, value.order_by_nulls_last)]
                 # Polars row-encodes multiple order keys into one binary key,
                 # with the sort options moved per key into the encoding.
-                function_data = getattr(order, "function_data", None) or ()
-                encoded = type(order).__name__ == "Function" and function_data[:1] == ("row_encode_ordered",)
+                encoded = self._encoded_order(order)
                 if encoded:
-                    _, descending, nulls_last, output, encode_nulls, propagate_nulls = function_data
-                    if (output != "always_binary_offset" or encode_nulls is not None or propagate_nulls
-                            or value.order_by_descending or value.order_by_nulls_last
-                            or not len(descending) == len(nulls_last) == len(order.input)):
+                    if value.order_by_descending or value.order_by_nulls_last:
                         raise NotImplementedError("unsupported row-encoded window options")
-                    nodes = order.input
-                    directions = list(zip(descending, nulls_last))
+                    nodes, descending, nulls_last = encoded
+                    directions = zip(descending, nulls_last)
                 ordering = []
                 for child, (descending, nulls_last) in zip(nodes, directions):
                     if type(self.visitor.view_expression(child)).__name__ == "Len":
@@ -408,6 +433,10 @@ class Adapter:
                 function = Expr("window_shift", (child, offset.value))
             else:
                 function = self.expression(value.function)
+            if function._op == "ordered_edge":
+                if ordering:
+                    raise NotImplementedError("ordered reduction inside an independently ordered window")
+                function, ordering = function._args
             if value.options.kind == "join" and function._row_reference:
                 raise NotImplementedError("list-valued window joins are unsupported")
             self.has_windows = True
@@ -421,6 +450,18 @@ class Adapter:
             if len(value.arguments) != 1:
                 raise NotImplementedError(f"unsupported aggregate {value.name}")
             input_type = self.visitor.get_dtype(value.arguments[0])
+            if value.name in ("first", "last") and value.options in (None, False):
+                child = self.visitor.view_expression(value.arguments[0])
+                if type(child).__name__ in ("SortBy", "Sort"):
+                    if type(child).__name__ == "SortBy":
+                        _, nulls_last, descending = child.sort_options
+                        nodes = child.by
+                    else:
+                        _, last, reverse = child.options
+                        nodes, descending, nulls_last = [child.expr], [reverse], [last]
+                    expr = self._ordered_edge(value.name, child.expr, nodes, descending, nulls_last)
+                    self.expressions[key] = expr
+                    return expr
             if value.name in ("min", "max") and input_type in (pl.Float32, pl.Float64):
                 if value.options not in (None, False):
                     raise NotImplementedError("unsupported extrema options")
@@ -497,6 +538,13 @@ class Adapter:
                 raise NotImplementedError(f"unsupported cast to {value.dtype} with options {value.options}")
         elif kind == "Function":
             name = str(value.function_data[0]).split(".")[-1]
+            if name in ("min_by", "max_by") and len(value.input) == 2:
+                encoded = self._encoded_order(self.visitor.view_expression(value.input[1]))
+                if encoded:
+                    edge = "first" if name == "min_by" else "last"
+                    expr = self._ordered_edge(edge, value.input[0], *encoded)
+                    self.expressions[key] = expr
+                    return expr
             if str(value.function_data[0]).startswith(("RollingFunction.", "RollingFunctionBy.")):
                 function = self._rolling_function(value)
                 self.has_windows = True
@@ -757,11 +805,12 @@ class Adapter:
             raise NotImplementedError("join cardinality validation is not supported by this visitor adapter")
         self.checked_join_validation = True
 
-    def _window_fields(self, frame, fields, output_names):
+    def _window_fields(self, frame, fields, output_names, *, group_keys=()):
         if not self.has_windows:
             return frame, fields
         occupied = set(self.visitor.get_schema()) | set(output_names)
         partitions = {}
+        global_key = ibex.lit(1)
         columns = {}
 
         inputs = []
@@ -787,14 +836,23 @@ class Adapter:
             return prepared[id(expr)]
 
         def rewrite(expr):
-            if expr._op == "window":
+            if expr._op in ("window", "ordered_edge"):
                 if id(expr) not in columns:
-                    function, keys, ordering = expr._args
+                    if expr._op == "ordered_edge":
+                        function, ordering = expr._args
+                        keys = tuple(ibex.col(k) for k in group_keys) or (global_key,)
+                    else:
+                        if group_keys:
+                            raise NotImplementedError("nested windows in grouped aggregations are unsupported")
+                        function, keys, ordering = expr._args
                     partition = tuple(input_column(key) for key in keys)
                     ordering = tuple((input_column(key), reverse, last) for key, reverse, last in ordering) if ordering else None
                     name = fresh()
                     result = ibex.col(name)
-                    if function._op == "window_cumsum":
+                    if function._op in ("first", "last"):
+                        child, = function._args
+                        function = Expr(function._op, (ibex.col(input_column(child)),))
+                    elif function._op == "window_cumsum":
                         child, floating = function._args
                         # A null contributes zero to the running total but
                         # stays null in the output at its original position.
@@ -834,7 +892,9 @@ class Adapter:
                             values.append(Expr(direction, (flag_column, abs(offset))).alias(flag_name))
                             result = Expr("case", (ibex.col(flag_name) == 1, Expr("null", ()), result))
                         function = Expr(direction, (child, abs(offset)))
-                    columns[id(expr)] = result
+                    # Each row now has its partition's winning payload. A
+                    # standalone reduction must still return one scalar/group.
+                    columns[id(expr)] = result.first() if expr._op == "ordered_edge" else result
                     partitions.setdefault((partition, ordering), []).append(function.alias(name))
                 return columns[id(expr)]
             return Expr(expr._op, tuple(rewrite(arg) if isinstance(arg, Expr) else arg for arg in expr._args))
@@ -1450,9 +1510,9 @@ class Adapter:
                     # NaN in one group and -0.0 with 0.0, as Polars does, and
                     # each group keeps its first row's key value.
                     keys.append(expr._name)
-                frame = self._aggregate_projection(
-                    frame, [self.named(expr) for expr in node.aggs],
-                    keys=keys, maintain_order=node.maintain_order)
+                fields = [self.named(expr) for expr in node.aggs]
+                frame, fields = self._window_fields(frame, fields, schema, group_keys=keys)
+                frame = self._aggregate_projection(frame, fields, keys=keys, maintain_order=node.maintain_order)
                 if node.options.slice is not None:
                     frame = frame.slice(*node.options.slice)
             elif kind == "Sort":

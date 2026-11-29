@@ -199,7 +199,11 @@ time, with the default nulls-first ordering. A null price on that row stays
 null. When a reduction requests a single endpoint under one shared ordering,
 Ibex can use native top-one selection. When endpoint expressions need different
 orders over the same partition, Ibex compares the keys within each group and
-returns the winning payload for each expression. This also applies to paired
+returns the winning payload for each expression. A grouped aggregation can
+emit one payload per group directly, while an `over` window broadcasts it
+to every row. For a shared numeric order key without nulls and relatively few
+groups, each worker retains the first group occurrence and the first and last
+rows tied at each extreme. This also applies to paired
 explicit `min_by` and `max_by`, which skip null keys.
 
 Ranks support average, min, max, dense and ordinal ties. Unweighted fixed-size

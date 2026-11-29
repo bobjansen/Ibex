@@ -130,8 +130,60 @@ and 7.3 ms on the final aggregation.
 
 A separate 15-repeat interleaved native group-aggregation control on one core
 measured median by symbol 1.7% slower and quantile by symbol 2.2% slower
-than the baseline. Standard deviation changed by 0.1%. The cause of the
-control differences is unresolved.
+than the baseline. Standard deviation changed by 0.1%.
+
+A follow-up isolated executable layout. The aggregate object file was
+byte-identical in the two builds. Relinking the earlier binary with 4,256
+bytes of unused padding placed its aggregate function at the same address as
+the later binary. Twelve balanced one-core rounds gave the following medians
+in milliseconds.
+
+| Control query | Earlier binary | Earlier binary with padding | Later binary |
+|---|---:|---:|---:|
+| Median by symbol | 53.35 | 54.46 | 54.66 |
+| Quantile by symbol | 46.56 | 47.54 | 47.59 |
+
+Moving the unchanged code reproduced most of both gaps. These two queries
+read the prices table directly and do not invoke a grouped endpoint.
+
+### Direct output for grouped endpoints
+
+When the final aggregation takes the broadcast payloads by the same keys,
+Ibex can write the winners directly in group order. This removes two
+million intermediate payload values in the million-row `min_by`/`max_by`
+pair above. For a single integer, string or categorical group key and one
+shared numeric order key without nulls, workers can first prune to a few
+candidate rows per group. Keeping both ends of ties and the first occurrence
+of each group preserves stable ordering. The general group scan handles
+multiple sort keys and cases where pruning would retain too many rows.
+
+The same resident benchmark, pinned at 3.2 GHz, compared `3fbfd467` with
+the direct reduction at `de1b0254`. Each release build ran twice in ABBA order,
+with seven alternating warm collections per process and exact output checks.
+Polars streaming times are from the new build's paired runs.
+
+| P-cores | Ibex before, ms | Ibex after, ms | Polars streaming, ms |
+|---:|---:|---:|---:|
+| 1 | 89.97 | 3.86 | 9.38 |
+| 8 | 26.72 | 1.93 | 1.93 |
+
+Fresh-process first collection, including preparation, fell from 40.34 to
+8.00 ms on eight cores. The existing shared-order `sort_by(k).first()/last()`
+query went from 1.83 to 1.51 ms. Larger group counts still matter: for
+100,000 rows drawn from 10,000 possible integer groups, paired extrema took
+8.36 ms versus 1.67 ms for Polars on eight cores.
+
+With one million rows and 256 string symbols, the eight-core paired extrema
+took 2.18 ms against 23.29 ms before and 2.99 ms for Polars. Adding a desk
+column to the grouping keys, with each symbol assigned to one desk, kept the
+same 256 output rows. That query took 10.55 ms against 32.11 ms before and
+2.70 ms for Polars. It takes the general multi-key group scan.
+
+Across all 636 upstream sorting comparisons, eight-core adapter timings
+changed by less than 1% on geometric mean. The resulting Ibex/Polars time
+ratios were 1.11× via the adapter and 0.52× direct. The one-core native
+group-aggregation controls changed by +0.44% for median, +0.25% for
+quantile and +0.06% for standard deviation in 15 interleaved runs.
 
 ## PDS-H through `IbexEngine` (scale 10)
 

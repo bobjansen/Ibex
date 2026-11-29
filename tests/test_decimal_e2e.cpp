@@ -266,6 +266,22 @@ TEST_CASE("Decimal cumulative and rolling kernels skip null payloads safely",
     CHECK(texts(out, "rs") == std::vector<std::string>{"1.00", "1.00", "2.00"});
 }
 
+TEST_CASE("Empty mixed Decimal and integer global reductions share one row", "[decimal][e2e]") {
+    runtime::Table t;
+    t.add_column("x", dec_col(dec_type(38, 8), {}));
+    t.add_column("v", Column<std::int64_t>{});
+    runtime::TableRegistry tables;
+    tables.emplace("t", std::move(t));
+    const auto out =
+        run_ok("t[select { a = first_null(x), b = last_null(v), n = count() }];", tables);
+    REQUIRE(out.rows() == 1);
+    CHECK(type_of(out, "a") == dec_type(38, 8));
+    CHECK(texts(out, "a") == std::vector<std::string>{"null"});
+    REQUIRE(out.find_entry("b")->validity.has_value());
+    CHECK_FALSE((*out.find_entry("b")->validity)[0]);
+    CHECK(std::get<Column<std::int64_t>>(*out.find("n"))[0] == 0);
+}
+
 TEST_CASE("Decimal aggregates work in broadcasts and scalar series reduction",
           "[decimal][e2e][aggregate]") {
     runtime::Table t;

@@ -449,6 +449,11 @@ auto aggregate_table_decimal(const Table& input, const std::vector<ir::ColumnRef
         std::vector<std::uint32_t> order(groups, 0);
         if (group_by.empty()) {
             rest = aggregate_table(input, group_by, delegated, exec);
+            // Ungrouped Decimal reductions emit one row on empty input. Apply
+            // the same empty-aggregate semantics to the delegated columns.
+            if (rest && input.rows() == 0 && rest->rows() == 0) {
+                rest->columns = global_aggregate_of_empty(rest->columns, delegated);
+            }
         } else {
             Table working = input;
             Column<std::int64_t> gid_col;

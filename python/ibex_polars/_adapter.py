@@ -513,6 +513,11 @@ class Adapter:
                         or abs(offset.value) >= 2**63):
                     raise NotImplementedError(f"window {operation} requires a numeric column and literal offset")
                 function = Expr("window_" + operation, (child, offset.value))
+                if ordering:
+                    # A partition column cannot distinguish two rows in that partition.
+                    group_names = {key._name for key in keys if key._op == "col"}
+                    ordering = [term for term in ordering
+                                if term[0]._op != "col" or term[0]._name not in group_names] or None
             else:
                 function = self.expression(value.function)
             if function._op == "ordered_edge":

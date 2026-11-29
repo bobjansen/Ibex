@@ -474,7 +474,8 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
                     direction = "desc" if reverse else "asc"
                     null_order = direction if last else direction + "_nulls_first"
                     terms.append(f"{_identifier(order)} {null_order}")
-                terms.append(f"{row} asc")
+                # Native order is stable. This is the first sort in this window,
+                # so input order already breaks ties. Keep row for the restore.
                 source += (f"[update {{ {row} = seq() }}]"
                            f"[order {{ {', '.join(terms)} }}]")
             assignments = ", ".join(f"{_identifier(expr._name)} = {render(expr)}" for expr in fields)

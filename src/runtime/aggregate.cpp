@@ -809,10 +809,21 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                         append_scalar(*column, slot.int_value);
                     }
                     break;
-                case ir::AggFunc::First:
-                case ir::AggFunc::Last:
                 case ir::AggFunc::FirstNull:
                 case ir::AggFunc::LastNull:
+                    // A null last row can follow a valid row. Never emit
+                    // that earlier payload under the selected row's null bit.
+                    if (!slot.has_value) {
+                        if (slot.kind == ExprType::String) {
+                            append_scalar(*column, ScalarValue{std::string{}});
+                        } else {
+                            append_default(*column);
+                        }
+                        break;
+                    }
+                    [[fallthrough]];
+                case ir::AggFunc::First:
+                case ir::AggFunc::Last:
                     if (slot.kind == ExprType::Int) {
                         append_scalar(*column, slot.int_value);
                     } else if (slot.kind == ExprType::Double) {

@@ -728,6 +728,12 @@ TEST_CASE("null-preserving edge aggregates select rows rather than present value
         CHECK(std::get<Column<std::string>>(*result->find("sf"))[0] == "a");
         CHECK(std::get<Column<Categorical>>(*result->find("cf"))[0] == "a");
     }
+    if (!empty && (!grouped || !last_valid)) {
+        CHECK(ints(*result, "il")[0] == 0);
+        CHECK(std::get<Column<double>>(*result->find("dl"))[0] == 0.0);
+        CHECK(std::get<Column<std::string>>(*result->find("sl"))[0].empty());
+        CHECK(std::get<Column<Categorical>>(*result->find("cl"))[0].empty());
+    }
     if (grouped && !empty && last_valid) {
         CHECK(ints(*result, "il")[0] == 30);
         CHECK(std::get<Column<std::string>>(*result->find("sl"))[0] == "c");

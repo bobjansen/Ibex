@@ -38,7 +38,10 @@ struct StableEnds {
     std::size_t first;
     std::size_t last;
 
-    explicit StableEnds(std::size_t row = no_row) : first(row), last(row) {}
+    // A separate non-explicit default constructor: MSVC's std::array<T, 0>
+    // copy-list-initializes its placeholder element.
+    StableEnds() : StableEnds(no_row) {}
+    explicit StableEnds(std::size_t row) : first(row), last(row) {}
 
     void observe(std::size_t row, const auto& less) {
         if (less(row, first))
@@ -62,7 +65,8 @@ struct MixedEnds {
     std::size_t max_first;
     std::size_t max_last;
 
-    explicit MixedEnds(std::size_t row = no_row)
+    MixedEnds() : MixedEnds(no_row) {}
+    explicit MixedEnds(std::size_t row)
         : first(row), min_first(row), min_last(row), max_first(row), max_last(row) {}
 
     void observe(std::size_t row, const auto& compare) {

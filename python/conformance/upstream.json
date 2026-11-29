@@ -2329,6 +2329,16 @@
     ],
     "tests/unit/operations/test_window.py::test_window_and_cse_10152": [
       1
+    ],
+    "tests/unit/operations/test_over.py::test_agg_after_scalar_over[in-memory]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_over.py::test_agg_after_scalar_over[streaming]": [
+      1,
+      2,
+      3
     ]
   },
   "unordered_tests": {

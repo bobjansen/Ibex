@@ -50,6 +50,44 @@ class EngineTests(unittest.TestCase):
         source = self.engine.explain(data.lazy().select(a=x.min().over("g"), b=x.max().over("g")))
         self.assertEqual(source.count("by { `g` }"), 1)
 
+    def test_reducing_a_scalar_window_within_an_outer_group(self):
+        frame = pl.LazyFrame({"book": ["a", "b", "a", "a", "b", None, None],
+                              "symbol": [1, 1, 1, 2, 2, None, None],
+                              "price": [2., 90., 4., None, 9., 7., None],
+                              "_ibex_window_0": [2, 1, 0, 3, 2, 2, 1]})
+        price = pl.col("price")
+        peak = price.max().over("symbol")
+        last = price.last().over("symbol", order_by="_ibex_window_0")
+        for source in (frame, frame.head(0)):
+            for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                query = source.group_by("book", maintain_order=True).agg(
+                    total=peak.sum(), average=peak.mean(), last_total=last.sum(), rows=pl.len())
+                self.equal(query, options=flags)
+                self.equal(source.select(
+                    total=peak.sum().over("book"), by_symbol=peak.mean().over("symbol"),
+                    spread=peak.std().over("book"), twos=pl.lit(2).over("symbol").sum().over("book")),
+                    options=flags)
+        totals = frame.group_by("book", maintain_order=True).agg(total=peak.sum())
+        self.assertEqual(totals.collect(engine=self.engine)["total"].to_list(), [8., 99., 14.])
+
+    def test_nested_integer_sums_and_counts(self):
+        source = pl.LazyFrame({"book": [0, 0, 1, 0, 1], "symbol": [1, 1, 1, 2, 2],
+                               "lots": pl.Series([2**31 - 1, 1, 4, None, 3], dtype=pl.Int32)})
+        lots = pl.col("lots")
+        for frame in (source, source.head(0)):
+            self.equal(frame.group_by("book", maintain_order=True).agg(
+                lowest_total=lots.sum().over("symbol").min(), rows=pl.len().over("symbol").sum(),
+                first_count=lots.count().over("symbol").first(),
+                average_distinct=lots.n_unique().over("symbol").mean()))
+
+    def test_nested_window_requires_float32_intermediate_rounding(self):
+        source = pl.LazyFrame({"book": [0] * 4, "symbol": [1, 1, 1, 2],
+                               "x": pl.Series([2**24, 1, 0, -3 * 2**24], dtype=pl.Float32)})
+        query = source.group_by("book").agg(pl.col("x").sum().over("symbol").sum())
+        self.assertEqual(query.collect(engine="streaming")["x"].item(), 0.)
+        with self.assertRaisesRegex(NotImplementedError, "Float32"):
+            query.collect(engine=self.engine)
+
     def test_string_extrema(self):
         data = pl.DataFrame({"g": [2, 1, 2, 1, 3, 2], "s": ["é", "", "z", None, None, "aa"]})
         for frame in (data.lazy(), data.clear().lazy()):

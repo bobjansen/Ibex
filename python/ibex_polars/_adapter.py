@@ -487,13 +487,14 @@ class Adapter:
             if value.options.kind == "join" and function._row_reference:
                 raise NotImplementedError("list-valued window joins are unsupported")
             self.has_windows = True
-            expr = Expr("window", (function, tuple(keys), ordering))
+            dtype = self.visitor.get_dtype(node)
+            expr = Expr("window", (function, tuple(keys), ordering, dtype))
             wraps = function._op in ("window_cumsum", "window_rolling", "polars_rolling_sum", "polars_rolling_sum_by")
             if function._op == "window_diff":
                 # Unsigned diff promotes to a signed type wide enough for the difference.
                 wraps = input_type in (pl.Int8, pl.Int16, pl.Int32)
-            if wraps and self.visitor.get_dtype(node) in _INTEGER_LAYOUTS:
-                expr = _wrap_integer(expr, self.visitor.get_dtype(node))
+            if wraps and dtype in _INTEGER_LAYOUTS:
+                expr = _wrap_integer(expr, dtype)
         elif kind == "Ternary":
             expr = Expr("case", (self.expression(value.predicate), self.expression(value.truthy),
                                  self.expression(value.falsy)))
@@ -655,9 +656,10 @@ class Adapter:
             if str(value.function_data[0]).startswith(("RollingFunction.", "RollingFunctionBy.")):
                 function = self._rolling_function(value)
                 self.has_windows = True
-                expr = Expr("window", (function, (), None))
-                if self.visitor.get_dtype(node) in _INTEGER_LAYOUTS:
-                    expr = _wrap_integer(expr, self.visitor.get_dtype(node))
+                dtype = self.visitor.get_dtype(node)
+                expr = Expr("window", (function, (), None, dtype))
+                if dtype in _INTEGER_LAYOUTS:
+                    expr = _wrap_integer(expr, dtype)
                 self.expressions[key] = expr
                 return expr
             if str(value.function_data[0]) == "BooleanFunction.All":
@@ -997,7 +999,47 @@ class Adapter:
                 return Expr(expr._op, (ibex.col(input_column(expr._args[0])),))
             return expr
 
+        # Scalar windows used by a second reduction run inside the outer
+        # group. Broadcast by the combined keys first, keeping every source row
+        # so the outer reduction sees the right multiplicities.
+        inner_partitions = {}
+        inner_columns = {}
+        scalar_reductions = ("sum", "nullable_sum", "mean", "min", "max", "polars_min", "polars_max",
+                             "polars_median", "polars_std", "first", "last", "count", "column_len", "n_unique")
+
+        def stage_window_operand(reduction, scope, outer_order=None):
+            if reduction._op == "wrap_integer":
+                child, bits, signed = reduction._args
+                staged = stage_window_operand(child, scope, outer_order)
+                return reduction if staged is child else Expr("wrap_integer", (staged, bits, signed))
+            if reduction._op not in scalar_reductions or reduction._args[0]._op != "window":
+                return reduction
+            window = reduction._args[0]
+            function, keys, order, dtype = window._args
+            kernel = function._args[0] if function._op == "wrap_integer" else function
+            if (outer_order or any(k._op not in ("col", "lit") for k in keys)
+                    or kernel._op not in (*scalar_reductions, "len", "lit", "typed_null", "decimal_literal")
+                    or (kernel._op in scalar_reductions and kernel._args[0]._op != "col")):
+                raise NotImplementedError("unsupported nested window reduction, partition keys or outer ordering")
+            if dtype == pl.Float32:
+                # A second reduction can observe the Float32 rounding lost in native Float64.
+                raise NotImplementedError("nested Float32 reductions require intermediate Float32 semantics")
+            cache_key = (id(window), scope)
+            if cache_key not in inner_columns:
+                partition = tuple(dict.fromkeys((*scope, *(input_column(k) for k in keys))))
+                ordering = tuple((input_column(k), desc, last) for k, desc, last in order) if order else None
+                name = fresh()
+                if dtype == pl.UInt32 and function._op in ("count", "column_len", "len", "n_unique", "sum", "nullable_sum"):
+                    # These kernels report logical UInt32. The next operator
+                    # reads integers in native Int64 storage.
+                    function = Expr("cast", (function, pa.int64()))
+                inner_partitions.setdefault((partition, ordering), []).append(function.alias(name))
+                inner_columns[cache_key] = ibex.col(name)
+            return Expr(reduction._op, (inner_columns[cache_key],))
+
         def rewrite(expr):
+            if group_keys:
+                expr = stage_window_operand(expr, tuple(group_keys))
             if expr._op in ("window", "ordered_edge", "temporal_quantile"):
                 if id(expr) not in columns:
                     if expr._op == "temporal_quantile":
@@ -1008,12 +1050,12 @@ class Adapter:
                     else:
                         if group_keys:
                             raise NotImplementedError("nested windows in grouped aggregations are unsupported")
-                        function, keys, ordering = expr._args
+                        function, keys, ordering, _ = expr._args
                     partition = tuple(input_column(key) for key in keys)
                     ordering = tuple((input_column(key), reverse, last) for key, reverse, last in ordering) if ordering else None
                     name = fresh()
                     result = ibex.col(name)
-                    function = prepare_sum(function)
+                    function = stage_window_operand(prepare_sum(function), partition, ordering)
                     if function._op in ("first", "last"):
                         child, = function._args
                         function = Expr(function._op, (ibex.col(input_column(child)),))
@@ -1070,8 +1112,9 @@ class Adapter:
         fields = [rewrite(expr) for expr in fields]
         if inputs:
             frame = frame._append("hstack", tuple(inputs))
-        for (keys, ordering), values in partitions.items():
-            frame = frame._append("window", (keys, tuple(values), ordering))
+        for stage in (inner_partitions, partitions):
+            for (keys, ordering), values in stage.items():
+                frame = frame._append("window", (keys, tuple(values), ordering))
         return frame, fields
 
     def _rolling_group_edges(self, frame, node, schema):

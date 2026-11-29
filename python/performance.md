@@ -412,3 +412,48 @@ four desks and 256 possible symbols, public eight-core collection went
 from 3.47 to 2.00 ms with string symbols, and from 2.45 to 1.61 ms with
 integer symbols. With four desks and 32,768 possible symbols, integer,
 string and categorical key timings each stayed within 4% of baseline.
+
+### Arithmetic fixtures and narrow integer addition
+
+At `aa8f7460`, the pinned Polars arithmetic module produced 177 matching
+query comparisons and 179 unsupported comparisons. The timing harness
+measured the 133 frame-producing comparisons, including 59 collections of
+resident frames without arithmetic (primarily the expected frames in
+upstream assertions). With those 59 omitted, Ibex won 67 of 74 on eight
+P-cores. The following ratios are geometric means of per-comparison public
+Ibex collection time divided by the Polars time for the engine selected by
+the test.
+
+| P-cores | Before at `fc2896f1` | After | Ibex wins before | Ibex wins after |
+|---:|---:|---:|---:|---:|
+| 1 | 1.47× | 0.72× | 26 / 133 | 122 / 133 |
+| 8 | 1.46× | 0.71× | 24 / 133 | 124 / 133 |
+
+Preparation was outside the timer. Baseline and final builds ran in ABBA
+order. For each fixture, each process measured all six orders of public
+collection, direct Ibex execution and native Polars collection. Ibex now
+reads the current optimizer flag values using a cached attribute list and
+converts small single-column numeric results directly to a Polars Series
+with the declared type.
+
+For the scale check, add two resident columns of one million independent
+values. With NumPy seed 713, draw Int8 and Int32 uniformly across their full
+ranges, Int64 from the interval from −2³² inclusive to 2³² exclusive, and
+Float64 from a standard normal distribution. The benchmark checks exact
+equality with Polars streaming and times all 24 orders of the three execution
+routes and standalone conversion. Entries are means of two process medians
+in milliseconds on eight P-cores.
+
+| Output | Public Ibex before | Public Ibex after | Direct Ibex after | Conversion alone | Polars streaming |
+|---|---:|---:|---:|---:|---:|
+| Int8 | 1.982 | 0.887 | 0.360 | 0.477 | 0.172 |
+| Int32 | 1.853 | 0.874 | 0.369 | 0.484 | 0.195 |
+| Int64 | 0.353 | 0.332 | 0.241 | 0.076 | 0.334 |
+| Float64 | 0.342 | 0.333 | 0.229 | 0.065 | 0.321 |
+
+Ibex uses Int64 intermediates and wraps narrow arithmetic at expression
+boundaries. The numeric expression kernel now vectorizes signed remainder
+by a positive power-of-two scalar, the operation used by that wrapping.
+On one P-core, public Int8 collection fell from 10.33 to 3.88 ms and Int32
+from 9.94 to 3.96 ms. Narrowing the result back to its declared type took
+about 2 ms on that core.

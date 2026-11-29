@@ -105,6 +105,23 @@ class EngineTests(unittest.TestCase):
         q = data.lazy().select(pl.col("b").sort().slice(-3, 2))
         self.assertIn("[order { `b` asc_nulls_first }][tail 3]", self.engine.explain(q))
 
+    def test_reverse_sorted_projection_and_topk(self):
+        data = pl.DataFrame({"a": [1, None, 1, 2, 1, None, 1], "b": [4, 1, 4, None, None, 1, 4],
+                             "_ibex_sorted_slice_0": range(7), "price": [8, 7, 6, 5, 4, None, 2]})
+        opts = dict(descending=[False, True], nulls_last=[False, True], maintain_order=True)
+        row = pl.col("_ibex_sorted_slice_0").sort_by(["a", "b"], **opts).reverse()
+        price = pl.col("price").sort_by(["a", "b"], **opts).reverse()
+        for frame in (data.lazy(), data.clear().lazy()):
+            for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                self.equal(frame.select(row, price), options=flags)
+                self.equal(frame.select(row.head(3), price.head(3)), options=flags)
+                self.equal(frame.select(row.slice(-5, 3)), options=flags)
+                self.equal(frame.select(x=row.head(3), y=row.head(3)), options=flags)
+        query = data.lazy().select(row.head(3))
+        self.assertEqual(query.collect(engine=self.engine).to_series().to_list(), [3, 4, 6])
+        self.assertIn("][head 3]", self.engine.explain(query))
+        self.assertEqual(self.engine.explain(query).count("[order {"), 1)
+
     def test_sorted_slice_preserves_independent_projections(self):
         frame = pl.LazyFrame({"a": [3, 4, 2], "b": [7, 0, 1]})
         a = pl.col("a").sort_by("b").head(2)

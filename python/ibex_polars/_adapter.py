@@ -794,6 +794,8 @@ class Adapter:
                 expr = ibex.lit(0) - args[0]
             else:
                 raise NotImplementedError(f"unsupported function {value.function_data}")
+        elif kind in ("Sort", "SortBy"):
+            raise NotImplementedError("expression sort outside a shared projection")
         elif kind == "Slice" and type(self.visitor.view_expression(value.input)).__name__ in ("Sort", "SortBy"):
             raise NotImplementedError("sorted expression slice outside a shared projection")
         else:
@@ -1023,8 +1025,8 @@ class Adapter:
             frame = frame._append("hstack", expressions)
         return frame.select(output_names)
 
-    def _sorted_slice_projection(self, frame, fields):
-        """Select one permutation of rows shared by all sliced sort expressions."""
+    def _sorted_projection(self, frame, fields):
+        """Apply one shared sort, optional reversal and slice to projected values."""
         view = self.visitor.view_expression
         occupied = set(self.visitor.get_schema()) | {field.output_name for field in fields}
         inputs = []
@@ -1057,10 +1059,13 @@ class Adapter:
         shared = None
         outputs = []
         for field in fields:
-            sliced = view(field.node)
-            if type(sliced).__name__ != "Slice":
-                return None
-            sort = view(sliced.input)
+            sort = view(field.node)
+            sliced = sort if type(sort).__name__ == "Slice" else None
+            if sliced is not None:
+                sort = view(sliced.input)
+            flipped = getattr(sort, "function_data", ()) == ("reverse",)
+            if flipped:
+                sort = view(sort.input[0])
             if type(sort).__name__ == "SortBy":
                 _, last, reverse = sort.sort_options
                 order = self._sort_keys(sort.by, reverse, last)
@@ -1069,14 +1074,21 @@ class Adapter:
                 order = self._sort_keys([sort.expr], [reverse], [last])
             else:
                 return None
-            offset, length = view(sliced.offset), view(sliced.length)
-            if (type(offset).__name__ != "Literal" or type(offset.value) is not int
-                    or offset.dtype not in _INTEGER_LAYOUTS or type(length).__name__ != "Literal"
-                    or (length.value is not None and (length.dtype not in _INTEGER_LAYOUTS
-                        or type(length.value) is not int or length.value < 0))):
-                raise NotImplementedError("sorted slices require a literal offset and length")
+            offset, length = 0, None
+            if sliced is not None:
+                start, size = view(sliced.offset), view(sliced.length)
+                if (type(start).__name__ != "Literal" or type(start.value) is not int
+                        or start.dtype not in _INTEGER_LAYOUTS or type(size).__name__ != "Literal"
+                        or (size.value is not None and (size.dtype not in _INTEGER_LAYOUTS
+                            or type(size.value) is not int or size.value < 0))):
+                    raise NotImplementedError("sorted slices require a literal offset and length")
+                offset, length = start.value, size.value
             order = tuple((column(k), d, nl) for k, d, nl in order)
-            spec = order, offset.value, length.value
+            if flipped:
+                # Reverse the sorted rows, including their order within a tie.
+                row = column(Expr("window_row_number", (0,)))
+                order = tuple((k, not d, not nl) for k, d, nl in order) + ((row, True, False),)
+            spec = order, offset, length
             if shared is not None and shared != spec:
                 raise NotImplementedError("sorted projections require the same ordering and slice")
             shared = spec
@@ -1122,6 +1134,8 @@ class Adapter:
                     return None
                 if operation is not None and data != operation:
                     return None
+                if data == ("reverse",) and type(self.visitor.view_expression(value.input[0])).__name__ in ("Sort", "SortBy"):
+                    return None  # The sorted projection reverses the tie breaker too.
                 operation = data
                 operands.append((value.input[0], named.output_name))
             # LazyFrame.gather_every inserts an empty struct solely to carry
@@ -1633,9 +1647,13 @@ class Adapter:
                 frame = frame.select(list(schema))
             elif kind == "Select":
                 value = self.visitor.view_expression(node.expr[0].node) if node.expr else None
-                sliced = self._sorted_slice_projection(frame, node.expr) if type(value).__name__ == "Slice" else None
-                if sliced is not None:
-                    frame = sliced
+                if (type(value).__name__ in ("Slice", "Sort", "SortBy")
+                        or getattr(value, "function_data", ()) == ("reverse",)):
+                    ordered = self._sorted_projection(frame, node.expr)
+                else:
+                    ordered = None
+                if ordered is not None:
+                    frame = ordered
                 elif (len(node.expr) == 1 and type(value).__name__ == "Function" and len(value.input) == 1
                         and len(value.function_data) == 2 and value.function_data[0] == "unique"
                         and type(value.function_data[1]) is bool):

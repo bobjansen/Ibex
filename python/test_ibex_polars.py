@@ -102,6 +102,31 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             source.select(x.var(ddof=0)).collect(engine=self.engine)
 
+    def test_third_aggregation_respects_enclosing_groups_and_order(self):
+        source = pl.LazyFrame({"desk": ["A", "B", "A", "B", "A", "A", "A", None],
+                               "book": [1, 1, 1, 1, 2, 2, 2, 2], "symbol": [1, 1, 1, 2, 1, 2, 2, None],
+                               "time": [2, 2, 1, 1, 2, 2, 1, None], "_ibex_window_0": range(8),
+                               "price": [1, 9, 5, 8, 2, 4, 10, None]})
+        price = pl.col("price")
+        peak = price.max().over("symbol")
+        book_peak = peak.max().over("book")
+        total = book_peak.sum().alias("total")
+        # Within desk A the two book maxima are 5 and 10. The first
+        # contributes twice, the second three times.
+        result = source.group_by("desk", maintain_order=True).agg(total).collect(engine=self.engine)
+        self.assertEqual(result.rows(), [("A", 40), ("B", 18), (None, 0)])
+        first = price.first().over("symbol", order_by="time", nulls_last=True)
+        movement = (first - price).sum().over("book", order_by="time", descending=True)
+        for frame in (source, source.head(0)):
+            for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                self.equal(frame.group_by("desk", maintain_order=True).agg(
+                    total, risk=movement.var(), combined=(book_peak + peak).sum()), options=flags)
+                self.equal(frame.select(
+                    risk=movement.var().over("desk", order_by="_ibex_window_0", descending=True),
+                    opening=movement.first().over("desk", order_by="_ibex_window_0"),
+                    total=total.over("desk")), options=flags)
+                self.equal(frame.select(movement.sum()), options=flags)
+
     def test_nested_integer_sums_and_counts(self):
         source = pl.LazyFrame({"book": [0, 0, 1, 0, 1], "symbol": [1, 1, 1, 2, 2],
                                "lots": pl.Series([2**31 - 1, 1, 4, None, 3], dtype=pl.Int32)})

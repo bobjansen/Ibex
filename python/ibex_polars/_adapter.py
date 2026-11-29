@@ -1091,24 +1091,29 @@ class Adapter:
         # Scalar windows used by a second reduction run inside the outer
         # group. Broadcast by the combined keys first, keeping every source row
         # so the outer reduction sees the right multiplicities.
-        inner_partitions = {}
+        # At each nesting depth, broadcast the scalar reductions, then
+        # evaluate any row expressions that use their results.
+        stages = {}
+
+        def stage(depth):
+            if depth not in stages:
+                stages[depth] = ({}, [])
+            return stages[depth]
+
         inner_columns = {}
         scalar_reductions = ("sum", "nullable_sum", "mean", "min", "max", "polars_min", "polars_max",
                              "polars_median", "polars_std", "polars_var", "first", "last", "count", "column_len", "n_unique")
 
-        staged_inputs = []
-
-        def materialize_window(window, scope, outer_order):
+        def materialize_window(window, scope, outer_order, depth):
             function, keys, order, dtype = window._args
             kernel = function._args[0] if function._op == "wrap_integer" else function
             if (any(k._op not in ("col", "lit") for k in keys)
-                    or kernel._op not in (*scalar_reductions, "len", "lit", "typed_null", "decimal_literal")
-                    or (kernel._op in scalar_reductions and kernel._args[0]._op != "col")):
+                    or kernel._op not in (*scalar_reductions, "len", "lit", "typed_null", "decimal_literal")):
                 raise NotImplementedError("unsupported nested window reduction or partition keys")
             if dtype == pl.Float32:
                 # A second reduction can observe the Float32 rounding lost in native Float64.
                 raise NotImplementedError("nested Float32 reductions require intermediate Float32 semantics")
-            cache_key = (id(window), scope, outer_order)
+            cache_key = (id(window), scope, outer_order, depth)
             if cache_key not in inner_columns:
                 partition = tuple(dict.fromkeys((*scope, *(input_column(k) for k in keys))))
                 # The inner window sees rows in the enclosing window's order.
@@ -1116,41 +1121,48 @@ class Adapter:
                 # enclosing order among tied inner keys.
                 inner_order = tuple((input_column(k), desc, last) for k, desc, last in order or ())
                 ordering = (inner_order + (outer_order or ())) or None
+                if kernel._op in scalar_reductions and kernel._args[0]._op != "col":
+                    staged = stage_window_operand(function, partition, ordering, depth + 1)
+                    if staged is function:
+                        raise NotImplementedError("nested reduction requires a column or a scalar window operand")
+                    function = staged
                 name = fresh()
                 if dtype == pl.UInt32 and function._op in ("count", "column_len", "len", "n_unique", "sum", "nullable_sum"):
                     # These kernels report logical UInt32. The next operator
                     # reads integers in native Int64 storage.
                     function = Expr("cast", (function, pa.int64()))
-                inner_partitions.setdefault((partition, ordering), []).append(function.alias(name))
+                broadcasts, _ = stage(depth)
+                broadcasts.setdefault((partition, ordering), []).append(function.alias(name))
                 inner_columns[cache_key] = ibex.col(name)
             return inner_columns[cache_key]
 
-        def stage_row_operand(operand, scope, outer_order):
+        def stage_row_operand(operand, scope, outer_order, depth):
             if operand._op == "window":
-                return materialize_window(operand, scope, outer_order)
+                return materialize_window(operand, scope, outer_order, depth)
             if operand._op not in ("cast", "wrap_integer", "+", "-", "*", "/", "polars_==", "polars_!=",
                                    "polars_<", "polars_<=", "polars_>", "polars_>="):
                 return operand
-            args = tuple(stage_row_operand(arg, scope, outer_order) if isinstance(arg, Expr) else arg
+            args = tuple(stage_row_operand(arg, scope, outer_order, depth) if isinstance(arg, Expr) else arg
                          for arg in operand._args)
             return operand if all(a is b for a, b in zip(args, operand._args)) else Expr(operand._op, args)
 
-        def stage_window_operand(reduction, scope, outer_order=None):
+        def stage_window_operand(reduction, scope, outer_order=None, depth=0):
             if reduction._op == "wrap_integer":
                 child, bits, signed = reduction._args
-                staged = stage_window_operand(child, scope, outer_order)
+                staged = stage_window_operand(child, scope, outer_order, depth)
                 return reduction if staged is child else Expr("wrap_integer", (staged, bits, signed))
             if reduction._op not in scalar_reductions:
                 return reduction
             operand = reduction._args[0]
-            staged = stage_row_operand(operand, scope, outer_order)
+            staged = stage_row_operand(operand, scope, outer_order, depth)
             if staged is operand:
                 return reduction
             if staged._aggregate:
                 raise NotImplementedError("second reduction requires a row-local expression of window results")
             if staged._op != "col":
                 name = fresh()
-                staged_inputs.append(staged.alias(name))
+                _, derived = stage(depth)
+                derived.append(staged.alias(name))
                 staged = ibex.col(name)
             return Expr(reduction._op, (staged,))
 
@@ -1169,7 +1181,8 @@ class Adapter:
             function = expr if directional else expr._args[1]
             partition = partition or (input_column(global_key),)
             name = fresh()
-            inner_partitions.setdefault((partition, ordering), []).append(function.alias(name))
+            broadcasts, _ = stage(0)
+            broadcasts.setdefault((partition, ordering), []).append(function.alias(name))
             result = ibex.col(name)
             return result if directional else Expr("fill_null", (expr._args[0], result))
 
@@ -1227,7 +1240,8 @@ class Adapter:
                             if filled:
                                 if operand._op != "col":
                                     alias = fresh()
-                                    staged_inputs.append(operand.alias(alias))
+                                    _, derived = stage(0)
+                                    derived.append(operand.alias(alias))
                                     operand = ibex.col(alias)
                                 kernel = Expr(kernel._op, (operand,))
                                 if function._op == "wrap_integer":
@@ -1300,10 +1314,12 @@ class Adapter:
         fields = [rewrite(expr) for expr in fields]
         if inputs:
             frame = frame._append("hstack", tuple(inputs))
-        for (keys, ordering), values in inner_partitions.items():
-            frame = frame._append("window", (keys, tuple(values), ordering))
-        if staged_inputs:
-            frame = frame._append("hstack", tuple(staged_inputs))
+        for depth in sorted(stages, reverse=True):
+            broadcasts, derived = stages[depth]
+            for (keys, ordering), values in broadcasts.items():
+                frame = frame._append("window", (keys, tuple(values), ordering))
+            if derived:
+                frame = frame._append("hstack", tuple(derived))
         for (keys, ordering), values in partitions.items():
             frame = frame._append("window", (keys, tuple(values), ordering))
         return frame, fields

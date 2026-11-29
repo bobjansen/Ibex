@@ -88,6 +88,24 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "Float32"):
             query.collect(engine=self.engine)
 
+    def test_drop_nans_keeps_nulls_in_grouped_reductions(self):
+        for dtype in (pl.Float32, pl.Float64):
+            nan = float("nan")
+            data = pl.DataFrame({"g": [1, 2, 1, 3, 1, 2, 4, 4],
+                                 "x": pl.Series([nan, nan, 2., nan, nan, nan, -0., 0.], dtype=dtype),
+                                 "y": pl.Series([None, 0., 0., None, 0., 0., -0., 0.], dtype=dtype)})
+            x = pl.col("x").drop_nans()
+            fields = [getattr(x, op)().alias(op) for op in
+                      ("len", "count", "null_count", "first", "last", "n_unique", "min", "max")]
+            if dtype == pl.Float64:
+                fields += [x.sum().alias("total"), x.mean().alias("average")]
+            data = data.with_columns(x=pl.col("x") + pl.col("y"))
+            for frame in (data.lazy(), data.clear().lazy()):
+                self.equal(frame.select(x.alias("clean")))
+                self.equal(frame.group_by("g", maintain_order=True).agg(fields))
+                self.equal(frame.select(fields))
+                self.equal(frame.select([e.over("g") for e in fields]))
+
     def test_string_extrema(self):
         data = pl.DataFrame({"g": [2, 1, 2, 1, 3, 2], "s": ["é", "", "z", None, None, "aa"]})
         for frame in (data.lazy(), data.clear().lazy()):

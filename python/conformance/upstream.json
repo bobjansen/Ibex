@@ -2339,6 +2339,45 @@
       1,
       2,
       3
+    ],
+    "tests/unit/operations/test_filter.py::test_clear_window_cache_after_filter_10499": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_keeps_nan_payload_nulls_30823[False-Float32-in-memory]": [
+      2
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_keeps_nan_payload_nulls_30823[False-Float32-streaming]": [
+      2
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_keeps_nan_payload_nulls_30823[False-Float64-in-memory]": [
+      2
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_keeps_nan_payload_nulls_30823[False-Float64-streaming]": [
+      2
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_keeps_nan_payload_nulls_30823[True-Float32-in-memory]": [
+      2
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_keeps_nan_payload_nulls_30823[True-Float32-streaming]": [
+      2
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_keeps_nan_payload_nulls_30823[True-Float64-in-memory]": [
+      2
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_keeps_nan_payload_nulls_30823[True-Float64-streaming]": [
+      2
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_reduction_30823[cols0-False-in-memory]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_reduction_30823[cols0-False-streaming]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_reduction_30823[cols0-True-in-memory]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_reduction_30823[cols0-True-streaming]": [
+      1
     ]
   },
   "unordered_tests": {

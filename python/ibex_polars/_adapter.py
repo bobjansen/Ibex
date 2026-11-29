@@ -351,6 +351,30 @@ class Adapter:
             "first", "last", "first_non_null", "last_non_null",
         ))
 
+    def _drop_nans_reduction(self, operation, options, node):
+        child = self.expression(node)
+        if child._aggregate or not child._row_reference:
+            raise NotImplementedError("drop_nans reductions require row values")
+        missing = Expr("is_null", (child,))
+        # A null slot can carry NaN in its value buffer. Keep it regardless
+        # of the payload: it counts for len and can be the first/last value.
+        keep = Expr("case", (missing, ibex.lit(True), ~Expr("is_nan", (child,))))
+        clean = Expr("case", (keep, child, Expr("null", ())))
+        if operation == "count":
+            return Expr("sum", (keep,)) if options else Expr("count", (clean,))
+        if operation == "n_unique":
+            return Expr("filtered_n_unique", (child, keep))
+        if operation in ("first", "last") and not options:
+            self.has_windows = True
+            return Expr("ordered_edge", (Expr(operation, (clean,)), ((keep, operation == "first", False),)))
+        if operation in ("sum", "mean") and self.visitor.get_dtype(node) == pl.Float32:
+            raise NotImplementedError("Float32 drop_nans arithmetic requires Float32 accumulation")
+        if operation == "sum":
+            return Expr("nullable_sum" if options else "sum", (clean,))
+        if operation in ("min", "max", "mean") and not options:
+            return Expr(operation, (clean,))
+        raise NotImplementedError(f"unsupported drop_nans reduction {operation}")
+
     def expression(self, node):
         # Dtypes and proofs of frame-sized lengths belong to the current input
         # node: a filter can change the height without changing the schema.
@@ -502,6 +526,12 @@ class Adapter:
             if len(value.arguments) != 1:
                 raise NotImplementedError(f"unsupported aggregate {value.name}")
             input_type = self.visitor.get_dtype(value.arguments[0])
+            operand_node = self.visitor.view_expression(value.arguments[0])
+            if (getattr(operand_node, "function_data", ()) == ("drop_nans",)
+                    and input_type in (pl.Float32, pl.Float64)):
+                expr = self._drop_nans_reduction(value.name, value.options, operand_node.input[0])
+                self.expressions[key] = expr
+                return expr
             if value.name in ("first", "last") and value.options in (None, False):
                 child = self.visitor.view_expression(value.arguments[0])
                 if type(child).__name__ in ("SortBy", "Sort"):
@@ -625,6 +655,21 @@ class Adapter:
                 raise NotImplementedError(f"unsupported cast to {value.dtype} with options {value.options}")
         elif kind == "Function":
             name = str(value.function_data[0]).split(".")[-1]
+            if name == "null_count" and len(value.input) == 1:
+                operand = self.visitor.view_expression(value.input[0])
+                if getattr(operand, "function_data", ()) == ("drop_nans",):
+                    child = self.expression(operand.input[0])
+                else:
+                    child = self.expression(value.input[0])
+                if child._aggregate or not child._row_reference:
+                    raise NotImplementedError("null_count requires row values")
+                expr = Expr("sum", (Expr("is_null", (child,)),))
+                self.expressions[key] = expr
+                return expr
+            if name == "drop_nans" and len(value.input) == 1:
+                operand = self.visitor.view_expression(value.input[0])
+                if type(operand).__name__ == "Column" and self.visitor.get_dtype(value.input[0]) not in (pl.Float32, pl.Float64):
+                    return self.expression(value.input[0])
             if name == "quantile" and len(value.input) == 2:
                 dtype = self.visitor.get_dtype(value.input[0])
                 if dtype == pl.Date or is_temporal(dtype):
@@ -1059,6 +1104,15 @@ class Adapter:
                     if function._op in ("first", "last"):
                         child, = function._args
                         function = Expr(function._op, (ibex.col(input_column(child)),))
+                    elif function._op == "filtered_n_unique":
+                        child, keep = function._args
+                        selected = Expr("case", (keep, child, Expr("null", ())))
+                        missing = Expr("case", (keep & Expr("is_null", (child,)), ibex.lit(1), ibex.lit(0)))
+                        flag = ibex.col(input_column(missing))
+                        flag_name = fresh()
+                        partitions.setdefault((partition, ordering), []).append(Expr("max", (flag,)).alias(flag_name))
+                        function = Expr("count_distinct", (ibex.col(input_column(selected)),))
+                        result = result + ibex.col(flag_name)
                     elif function._op == "window_cumsum":
                         child, floating = function._args
                         # A null contributes zero to the running total but
@@ -1907,6 +1961,13 @@ class Adapter:
                     ordered = None
                 if ordered is not None:
                     frame = ordered
+                elif (len(node.expr) == 1 and getattr(value, "function_data", ()) == ("drop_nans",)
+                      and self.visitor.get_dtype(value.input[0]) in (pl.Float32, pl.Float64)):
+                    child = self.expression(value.input[0])
+                    if child._op != "col":
+                        raise NotImplementedError("standalone drop_nans projection requires a column")
+                    frame = frame.filter(Expr("is_null", (child,)) | ~Expr("is_nan", (child,))).select(
+                        child.alias(node.expr[0].output_name))
                 elif type(value).__name__ == "Window" and getattr(value.options, "kind", None) == "explode":
                     frame = self._exploded_scalar_projection(frame, node.expr)
                 elif (len(node.expr) == 1 and type(value).__name__ == "Function" and len(value.input) == 1

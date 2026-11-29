@@ -129,6 +129,8 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             selected = f"case {{ {predicate} => {value}, else => NULL }}"
             selected_null = f"case {{ {predicate} => Int64(is_null({value})), else => 0 }}"
             return f"(count_distinct({selected}) + coalesce(max({selected_null}), {bind(0)}))"
+        if op == "count_distinct":
+            return f"count_distinct({render(args[0])})"
         if op in ("min", "max"):
             return f"{op}({render(args[0])})"
         if op in ("len", "column_len"):
@@ -808,8 +810,11 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) not in (pa.int64(), pa.bool_(), pa.string(), pa.large_string()) or not args[0]._row_reference:
                 raise NotImplementedError("distinct count currently requires integer, Boolean or string rows")
             return pa.uint32()
+        if op == "count_distinct":
+            dtype(args[0])
+            return pa.int64()
         if op == "filtered_n_unique":
-            if (dtype(args[0]) not in (pa.int64(), pa.bool_(), pa.string(), pa.large_string()) or
+            if (dtype(args[0]) not in (pa.int64(), pa.float64(), pa.bool_(), pa.string(), pa.large_string()) or
                     not args[0]._row_reference or args[0]._aggregate or
                     dtype(args[1]) != pa.bool_() or args[1]._aggregate):
                 raise NotImplementedError("filtered distinct count requires row values and a row-local Boolean predicate")

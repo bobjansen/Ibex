@@ -518,6 +518,10 @@ class Adapter:
                     group_names = {key._name for key in keys if key._op == "col"}
                     ordering = [term for term in ordering
                                 if term[0]._op != "col" or term[0]._name not in group_names] or None
+                    if (ordering and operation == "diff" and input_type == pl.Float64 and offset.value == 1
+                            and any(key._row_reference for key in keys)
+                            and all(t == pl.Int64 or is_temporal(t) for t in map(self.visitor.get_dtype, nodes))):
+                        function = Expr("window_ordered_diff", (child, offset.value))
             else:
                 function = self.expression(value.function)
             if function._op == "ordered_edge":
@@ -1265,6 +1269,13 @@ class Adapter:
                             return ibex.col(input_column(function))
                     partition = tuple(input_column(key) for key in keys)
                     ordering = tuple((input_column(key), reverse, last) for key, reverse, last in ordering) if ordering else None
+                    if (function._op == "window_ordered_diff" and len(fields) == 1
+                            and fields[0]._op == "alias" and fields[0]._args[0] is expr):
+                        # A standalone diff can write directly to input positions.
+                        # Windows sharing an ordering keep their common table sort.
+                        order = tuple((ibex.col(k), desc, last) for k, desc, last in ordering)
+                        function = Expr("ordered_diff", (function._args[0], *order))
+                        ordering = None
                     name = fresh()
                     result = ibex.col(name)
                     if fill_reduction(function):
@@ -1329,7 +1340,7 @@ class Adapter:
                             count_name = fresh()
                             partitions.setdefault((partition, ordering), []).append(count.alias(count_name))
                             result = Expr("case", (ibex.col(count_name) >= minimum, result, Expr("null", ())))
-                    elif function._op in ("window_shift", "window_diff"):
+                    elif function._op in ("window_shift", "window_diff", "window_ordered_diff"):
                         child, offset = function._args
                         direction = "lag" if offset >= 0 else "lead"
                         if may_have_nulls(child):
@@ -1340,7 +1351,7 @@ class Adapter:
                             values = partitions.setdefault((partition, ordering), [])
                             values.append(Expr(direction, (flag_column, abs(offset))).alias(flag_name))
                             result = Expr("case", (ibex.col(flag_name) == 1, Expr("null", ()), result))
-                        if function._op == "window_diff":
+                        if function._op != "window_shift":
                             result = child - result
                         function = Expr(direction, (child, abs(offset)))
                     # Windows keep the broadcast result. Standalone reductions

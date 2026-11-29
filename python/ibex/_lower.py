@@ -197,12 +197,15 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return f"rank({render(child)}, method = {method}, ascending = {ascending}, na_option = keep)"
         if op in ("lag", "lead", "rolling_mean", "rolling_sum", "rolling_min", "rolling_max", "rolling_count"):
             return f"{op}({render(args[0])}, {args[1]})"
-        if op == "grouped_endpoint":
-            child, last, *ordering = args
-            operands = [render(child), str(int(last))]
+        if op in ("grouped_endpoint", "ordered_diff"):
+            operands = [render(args[0])]
+            ordering = args[1:]
+            if op == "grouped_endpoint":
+                operands.append(str(int(args[1])))
+                ordering = args[2:]
             for key, descending, nulls_last in ordering:
                 operands.extend((render(key), str(int(descending) + 2 * int(nulls_last))))
-            return f"__ibex_grouped_endpoint({', '.join(operands)})"
+            return f"__ibex_{op}({', '.join(operands)})"
         if op == "polars_rolling_edge":
             payload, key, width, flags, *mask = args
             operands = [render(payload), render(key), str(width), str(flags), *map(render, mask)]
@@ -465,7 +468,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             source += f"[select {{ {', '.join(fields)} }}]"
         elif operation == "window":
             keys, fields, ordering = expressions
-            if ordering is not None:
+            if ordering:
                 row = internal(f"window_row_{index}")
                 while row in schemas[index]:
                     row += "_"
@@ -482,7 +485,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             partition = ", ".join(_identifier(key) for key in keys)
             by = f", by {{ {partition} }}" if keys else ""
             source += f"[update {{ {assignments} }}{by}]"
-            if ordering is not None:
+            if ordering:
                 columns = ", ".join(_identifier(name) for name in schemas[index])
                 source += f"[order {{ {row} asc }}][select {{ {columns} }}]"
         elif operation == "aggregate":
@@ -927,8 +930,8 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if len(args) == 5 and dtype(args[4]) != pa.bool_():
                 raise TypeError("rolling filter requires a Boolean predicate")
             return dtype(args[0])
-        if op == "grouped_endpoint":
-            for key, _, _ in args[2:]:
+        if op in ("grouped_endpoint", "ordered_diff"):
+            for key, _, _ in (args[2:] if op == "grouped_endpoint" else args[1:]):
                 dtype(key)
             return dtype(args[0])
         if op == "window_rank":

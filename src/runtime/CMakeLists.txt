@@ -20,6 +20,7 @@ add_library(ibex_runtime STATIC
     extern_registry.cpp
     filter.cpp
     interpreter.cpp
+    ordered_diff.cpp
     ordered_endpoints.cpp
     materialized_node.cpp
     rank_window.cpp

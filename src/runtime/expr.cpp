@@ -1923,6 +1923,15 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             .column_eval = [](const ir::CallExpr& call, const Table& input, std::size_t,
                               const ColumnEvalCtx&) { return grouped_endpoint(call, input); }};
         m.emplace("__ibex_grouped_endpoint", endpoint);
+        auto diff = endpoint;
+        diff.min_args = 3;
+        diff.infer = [](std::string_view, const std::vector<ExprType>&) -> IT {
+            return ExprType::Double;
+        };
+        diff.exec = TransformExec{
+            .column_eval = [](const ir::CallExpr& call, const Table& input, std::size_t,
+                              const ColumnEvalCtx&) { return ordered_diff_column(call, input); }};
+        m.emplace("__ibex_ordered_diff", diff);
         auto rank = polars_rolling;
         rank.max_args += 2;
         m.emplace("__ibex_rolling_rank", rank);

@@ -3160,9 +3160,10 @@ auto try_native_grouped_ordered_field(const Table& input, const std::vector<ir::
     if (call == nullptr || !call->named_args.empty()) {
         return false;
     }
-    if (call->callee == "__ibex_grouped_endpoint" || call->callee == "__ibex_temporal_quantile" ||
-        is_polars_rolling(call->callee) || call->callee == "lag" || call->callee == "lead" ||
-        call->callee == "cumsum" || call->callee == "cumprod" || call->callee == "fill_forward" ||
+    if (call->callee == "__ibex_ordered_diff" || call->callee == "__ibex_grouped_endpoint" ||
+        call->callee == "__ibex_temporal_quantile" || is_polars_rolling(call->callee) ||
+        call->callee == "lag" || call->callee == "lead" || call->callee == "cumsum" ||
+        call->callee == "cumprod" || call->callee == "fill_forward" ||
         call->callee == "fill_backward") {
         return true;
     }
@@ -5798,13 +5799,15 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         const auto& field = fields.front();
         const auto* call = std::get_if<ir::CallExpr>(&field.expr.node);
         if (call &&
-            (call->callee == "__ibex_grouped_endpoint" ||
+            (call->callee == "__ibex_ordered_diff" || call->callee == "__ibex_grouped_endpoint" ||
              call->callee == "__ibex_temporal_quantile" || is_polars_rolling(call->callee))) {
             const RollingPartitions partitions{
                 .rows = {group_rows.flat.get(), rows},
                 .offsets = group_rows.offsets,
                 .workers = grouped_reduction_worker_count(exec, group_count, rows)};
             auto result = [&] {
+                if (call->callee == "__ibex_ordered_diff")
+                    return ordered_diff_column(*call, input, partitions);
                 if (call->callee == "__ibex_grouped_endpoint")
                     return grouped_endpoint(*call, input, partitions.rows, partitions.offsets,
                                             partitions.workers);

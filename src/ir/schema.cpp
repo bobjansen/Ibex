@@ -233,7 +233,7 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             return expr_type(*call->args.front(), input);
         // Functions that always return Float64.
         if (call->callee == "sqrt" || call->callee == "log" || call->callee == "exp" ||
-            call->callee == "__ibex_rolling_avg_rank" ||
+            call->callee == "__ibex_ordered_diff" || call->callee == "__ibex_rolling_avg_rank" ||
             call->callee == "__ibex_rolling_avg_rank_by" ||
             call->callee == "__ibex_rolling_mean_by" || call->callee == "__ibex_rolling_mean" ||
             call->callee == "rolling_mean" || call->callee == "rolling_median" ||

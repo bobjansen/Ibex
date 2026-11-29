@@ -577,6 +577,25 @@ class EngineTests(unittest.TestCase):
                 self.equal(frame.head(0).with_columns(change=change))
         self.equal(frame.filter(price.diff().over("symbol", order_by="time") > 0))
 
+    def test_ordered_diff_preserves_rows_and_time_ties(self):
+        # Each group crosses the small-sort cutoff, with tied compound keys
+        # and nulls in both keys and prices.
+        n = 603
+        quotes = pl.DataFrame({
+            "g": [None if i % 3 == 0 else i % 3 for i in range(n)],
+            "t": pl.Series([None if i % 11 == 0 else i % 7 for i in range(n)]).cast(pl.Datetime("ns")),
+            "s": [None if i % 17 == 0 else i % 5 for i in range(n)],
+            "x": [None if i % 13 == 0 else float(i * i) for i in range(n)],
+        })
+        for frame in (quotes.lazy(), quotes.clear().lazy()):
+            for descending in (False, True):
+                for nulls_last in (False, True):
+                    delta = pl.col("x").diff().over("g", order_by=["t", "s"],
+                                                   descending=descending, nulls_last=nulls_last)
+                    query = frame.select(delta.alias("change"))
+                    self.equal(query)
+                    self.assertIn("__ibex_ordered_diff(", self.engine.explain(query))
+
     def test_integer_price_changes(self):
         price = pl.col("price")
         for dtype, low, high in ((pl.Int8, -128, 127), (pl.Int16, -(2**15), 2**15 - 1),

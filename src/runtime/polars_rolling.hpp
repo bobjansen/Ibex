@@ -19,6 +19,10 @@ struct RollingPartitions {
     std::span<const std::size_t> offsets;
     std::size_t workers;
 };
+[[nodiscard]] auto ordered_diff_column(const ir::CallExpr& call, const Table& input,
+                                       RollingPartitions partitions = {})
+    -> std::expected<ComputedColumn, std::string>;
+
 [[nodiscard]] auto polars_rolling_column(const ir::CallExpr& call, const Table& input,
                                          RollingPartitions partitions = {})
     -> std::expected<ComputedColumn, std::string>;

@@ -76,6 +76,16 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             self.engine.explain(data.lazy().select(pl.col("x").filter(pl.col("keep").first()).sum()))
 
+    def test_grouped_literal_outputs(self):
+        data = pl.DataFrame({"g": [2, None, 2, 1, None], "h": ["a", "b", "a", "a", "a"],
+                             "x": [5, 1, None, 3, 9]})
+        for frame in (data.lazy(), data.clear().lazy()):
+            groups = frame.group_by("g", "h", maintain_order=True)
+            self.equal(groups.agg(x=pl.lit(1).sort(), missing=pl.lit(None, dtype=pl.String)))
+            mixed = groups.agg(label=pl.lit("group"), total=pl.col("x").sum(), x=pl.lit(False))
+            self.equal(mixed)
+            self.equal(mixed.slice(1, 2))
+
     def test_sort_of_scalar_reduction(self):
         data = pl.DataFrame({"g": [2, 1, 2, 3], "x": [4, None, 2, None]})
         total = pl.col("x").sum()

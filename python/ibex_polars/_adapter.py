@@ -1764,10 +1764,22 @@ class Adapter:
                     # NaN in one group and -0.0 with 0.0, as Polars does, and
                     # each group keeps its first row's key value.
                     keys.append(expr._name)
-                fields = [self.named(expr) for expr in node.aggs]
-                frame, fields = self._window_fields(frame, fields, schema, group_keys=keys,
-                                                   reduction=True, maintain_order=node.maintain_order)
-                frame = self._aggregate_projection(frame, fields, keys=keys, maintain_order=node.maintain_order)
+                literals = []
+                fields = []
+                for agg in node.aggs:
+                    field = self.named(agg)
+                    if field._args[0]._op in ("lit", "typed_null"):
+                        literals.append(field)
+                    else:
+                        fields.append(field)
+                if literals and not fields:
+                    frame = frame.select(keys).unique(maintain_order=node.maintain_order)
+                else:
+                    frame, fields = self._window_fields(frame, fields, schema, group_keys=keys,
+                                                       reduction=True, maintain_order=node.maintain_order)
+                    frame = self._aggregate_projection(frame, fields, keys=keys, maintain_order=node.maintain_order)
+                if literals:
+                    frame = frame._append("hstack", tuple(literals)).select(list(schema))
                 if node.options.slice is not None:
                     frame = frame.slice(*node.options.slice)
             elif kind == "Sort":

@@ -1233,6 +1233,8 @@ class Adapter:
                 return Expr(expr._op, tuple(ibex.col(input_column(arg)) for arg in expr._args))
             return expr
 
+        broadcast_edges = set()
+
         def rewrite(expr):
             expr = prepare_counts(expr)
             filled = stage_fill(expr, tuple(group_keys), None)
@@ -1282,6 +1284,8 @@ class Adapter:
                     if function._op in ("first", "last"):
                         child, = function._args
                         function = Expr(function._op, (ibex.col(input_column(child)),))
+                        if expr._op == "window":
+                            broadcast_edges.add(name)
                     elif function._op == "filtered_n_unique":
                         child, keep = function._args
                         selected = Expr("case", (keep, child, Expr("null", ())))
@@ -1358,7 +1362,10 @@ class Adapter:
         order_counts = Counter(keys for keys, _ in endpoints)
         broadcasts = {}
         for (keys, ordering), values in partitions.items():
-            if (keys, ordering) in endpoints and order_counts[keys] > 1:
+            # A row-mapped endpoint can scan even a single ordering. Nested
+            # stages may reuse their sorted rows in the following window.
+            if (keys, ordering) in endpoints and (order_counts[keys] > 1 or
+                    (not stages and all(v._name in broadcast_edges for v in values))):
                 order = tuple((ibex.col(key), desc, last) for key, desc, last in ordering)
                 for value in values:
                     edge = value._args[0]

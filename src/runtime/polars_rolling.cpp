@@ -314,7 +314,7 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
                 if (--counts[id] != 0 && dense)
                     return;
             }
-            for (auto j = id; j <= distinct; j += j & -j) {
+            for (auto j = id; j <= distinct; j += j & (std::size_t{0} - j)) {
                 if (add)
                     ++tree[j];
                 else

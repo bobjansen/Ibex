@@ -2183,7 +2183,7 @@ auto compute_grouped_reduction_broadcast(const NativeGroupedReductionField& item
         Column<Result> result;
         result.resize(rows);
         for_each_group([&](std::size_t group) noexcept {
-            Result value{};
+            Result accumulator{};
             std::size_t count = 0;
             for (const auto row : group_rows[group]) {
                 if (validity != nullptr && !(*validity)[row]) {
@@ -2192,21 +2192,21 @@ auto compute_grouped_reduction_broadcast(const NativeGroupedReductionField& item
                 const auto next = static_cast<Result>(source[row]);
                 if (item.reduction == NativeGroupedReduction::MinInt ||
                     item.reduction == NativeGroupedReduction::MinDouble) {
-                    value = count == 0 ? next : fold_min(value, next);
+                    accumulator = count == 0 ? next : fold_min(accumulator, next);
                 } else if (item.reduction == NativeGroupedReduction::MaxInt ||
                            item.reduction == NativeGroupedReduction::MaxDouble) {
-                    value = count == 0 ? next : fold_max(value, next);
+                    accumulator = count == 0 ? next : fold_max(accumulator, next);
                 } else {
-                    value += next;
+                    accumulator += next;
                 }
                 ++count;
             }
             if (item.reduction == NativeGroupedReduction::Mean && count != 0) {
-                value /= static_cast<Result>(count);
+                accumulator /= static_cast<Result>(count);
             }
             all_null[group] = count == 0 ? 1U : 0U;
             for (const auto row : group_rows[group]) {
-                result[row] = value;
+                result[row] = accumulator;
             }
         });
         return ColumnValue{std::move(result)};

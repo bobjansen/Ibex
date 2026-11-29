@@ -1128,7 +1128,7 @@ class Adapter:
                 # Its own stable ordering takes precedence, retaining that
                 # enclosing order among tied inner keys.
                 inner_order = tuple((input_column(k), desc, last) for k, desc, last in order or ())
-                ordering = (inner_order + (outer_order or ())) or None
+                ordering = tuple(dict.fromkeys(inner_order + (outer_order or ()))) or None
                 if kernel._op in scalar_reductions and kernel._args[0]._op != "col":
                     staged = stage_window_operand(function, partition, ordering, depth + 1)
                     if staged is function:
@@ -1322,14 +1322,51 @@ class Adapter:
         fields = [rewrite(expr) for expr in fields]
         if inputs:
             frame = frame._append("hstack", tuple(inputs))
+        steps = []
         for depth in sorted(stages, reverse=True):
             broadcasts, derived = stages[depth]
             for (keys, ordering), values in broadcasts.items():
-                frame = frame._append("window", (keys, tuple(values), ordering))
+                steps.append(("window", (keys, tuple(values), ordering)))
             if derived:
-                frame = frame._append("hstack", tuple(derived))
+                steps.append(("hstack", tuple(derived)))
         for (keys, ordering), values in partitions.items():
-            frame = frame._append("window", (keys, tuple(values), ordering))
+            steps.append(("window", (keys, tuple(values), ordering)))
+
+        def row_local(expr):
+            # Only commute elementwise intermediates past the order restore.
+            return (expr._op in ("col", "lit", "alias", "cast", "wrap_integer", "+", "-", "*", "/",
+                                 "polars_==", "polars_!=", "polars_<", "polars_<=", "polars_>", "polars_>=")
+                    and all(row_local(arg) for arg in expr._args if isinstance(arg, Expr)))
+
+        i = 0
+        while i < len(steps):
+            op, args = steps[i]
+            end = i
+            if op == "window" and args[2]:
+                keys, _, ordering = args
+                for j in range(i + 1, len(steps)):
+                    next_op, next_args = steps[j]
+                    if next_op == "hstack" and all(row_local(expr) for expr in next_args):
+                        continue
+                    if next_op != "window" or next_args[0] != keys or next_args[2] != ordering:
+                        break
+                    end = j
+            if end == i:
+                frame = frame._append(op, args)
+            else:
+                # All staged fields have fresh names. Save the original position
+                # once, both to break ties and to undo the shared sort.
+                row = fresh()
+                frame = frame._append("hstack", (Expr("window_row_number", (0,)).alias(row),))
+                names, descending, nulls_last = zip(*ordering, (row, False, True))
+                frame = frame.sort(names, descending=descending, nulls_last=nulls_last)
+                for op, args in steps[i:end + 1]:
+                    if op == "window":
+                        keys, values, _ = args
+                        args = (keys, values, None)
+                    frame = frame._append(op, args)
+                frame = frame.sort(row, nulls_last=True)
+            i = end + 1
         return frame, fields
 
     def _rolling_group_edges(self, frame, node, schema):

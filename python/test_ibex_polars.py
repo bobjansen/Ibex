@@ -143,6 +143,28 @@ class EngineTests(unittest.TestCase):
                 self.equal(frame.group_by("symbol", maintain_order=True).agg(value.mean()))
                 self.equal(frame.select(value.mean().over("book")))
 
+    def test_nested_windows_reuse_stable_order(self):
+        data = pl.DataFrame({"g": [1, None, 1, None, 1, None, 1, None],
+                             "t": [2, None, 2, None, None, 2, 2, 2],
+                             "k": [0, 1, 0, 1, 0, None, 0, None],
+                             "x": [7, 2, 5, 9, 1, 3, 8, 4],
+                             "_ibex_window_0": range(8)})
+        x = pl.col("x")
+        for descending in (False, True):
+            for nulls_last in (False, True):
+                order = dict(order_by=["t", "k"], descending=descending, nulls_last=nulls_last)
+                inner = x.last().over("g", **order)
+                outer = (inner + x).first().over("g", **order)
+                for frame in (data.lazy(), data.clear().lazy()):
+                    query = frame.with_columns(result=outer)
+                    self.equal(query)
+                    self.assertEqual(self.engine.explain(query).count("[order {"), 2)
+                for other in ({**order, "descending": not descending},
+                              {**order, "nulls_last": not nulls_last}):
+                    query = data.lazy().select(result=(inner + x).first().over("g", **other))
+                    self.equal(query)
+                    self.assertEqual(self.engine.explain(query).count("[order {"), 4)
+
     def test_nested_integer_sums_and_counts(self):
         source = pl.LazyFrame({"book": [0, 0, 1, 0, 1], "symbol": [1, 1, 1, 2, 2],
                                "lots": pl.Series([2**31 - 1, 1, 4, None, 3], dtype=pl.Int32)})

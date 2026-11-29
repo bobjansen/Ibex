@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "interpreter_internal.hpp"
 
@@ -26,6 +27,13 @@ enum class EndpointOutput { Broadcast, PerGroup };
                                     std::size_t workers = 1,
                                     EndpointOutput output = EndpointOutput::Broadcast)
     -> std::expected<ComputedColumn, std::string>;
+
+/// Retain each group's first appearance and tied extremes when all endpoint
+/// calls share one numeric order key. The caller has validated the payloads.
+[[nodiscard]] auto prune_shared_endpoint_key(const Table& input,
+                                             const std::vector<ir::FieldSpec>& fields,
+                                             const ir::ColumnRef& group_key,
+                                             const ExecutionContext& exec) -> std::optional<Table>;
 
 /// Match a grouped endpoint update whose results are immediately collapsed
 /// by the same keys. The update input is evaluated exactly once.

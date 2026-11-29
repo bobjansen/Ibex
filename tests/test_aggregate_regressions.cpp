@@ -765,7 +765,11 @@ TEST_CASE("grouped ordered endpoints match a full stable sort across worker rang
     runtime::TableRegistry registry;
     auto& input = registry["t"];
     input.add_column("g", std::move(groups), std::move(group_valid));
-    input.add_column("k", std::move(keys), std::move(key_valid));
+    if (GENERATE(false, true)) {
+        input.add_column("k", std::move(keys), std::move(key_valid));
+    } else {
+        input.add_column("k", std::move(keys));
+    }
     input.add_column("v", std::move(values), std::move(value_valid));
     runtime::ExecutionContext exec;
     exec.parallel_threads = workers;

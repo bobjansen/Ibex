@@ -32,17 +32,62 @@
 namespace ibex::runtime {
 namespace {
 
-// Keep both ends of each group's stable order in each worker range. Ordering
-// only these candidates gives the same first/last payloads AND the same
-// order of first group occurrences as ordering the complete input.
-template <typename Groups, typename Less>
+constexpr auto no_row = std::numeric_limits<std::size_t>::max();
+
+struct StableEnds {
+    std::size_t first;
+    std::size_t last;
+
+    explicit StableEnds(std::size_t row = no_row) : first(row), last(row) {}
+
+    void observe(std::size_t row, const auto& less) {
+        if (less(row, first))
+            first = row;
+        else if (!less(row, last))
+            last = row;
+    }
+    void append(std::vector<std::size_t>& rows) const {
+        rows.push_back(first);
+        if (last != first)
+            rows.push_back(last);
+    }
+};
+
+// The group result is in original first-appearance order. Either end of a
+// tied extremum can win when reductions choose their directions independently.
+struct MixedEnds {
+    std::size_t first;
+    std::size_t min_first;
+    std::size_t min_last;
+    std::size_t max_first;
+    std::size_t max_last;
+
+    explicit MixedEnds(std::size_t row = no_row)
+        : first(row), min_first(row), min_last(row), max_first(row), max_last(row) {}
+
+    void observe(std::size_t row, const auto& compare) {
+        const int lo = compare(row, min_first);
+        if (lo <= 0) {
+            min_last = row;
+            if (lo < 0)
+                min_first = row;
+        }
+        const int hi = compare(row, max_first);
+        if (hi >= 0) {
+            max_last = row;
+            if (hi > 0)
+                max_first = row;
+        }
+    }
+    void append(std::vector<std::size_t>& rows) const {
+        rows.insert(rows.end(), {first, min_first, min_last, max_first, max_last});
+    }
+};
+
+template <typename Ends = StableEnds, typename Groups, typename Compare>
 auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Groups& groups,
-                         const ExecutionContext& exec, const Less& less)
+                         const ExecutionContext& exec, const Compare& compare)
     -> std::optional<std::vector<std::size_t>> {
-    struct Ends {
-        std::size_t first = std::numeric_limits<std::size_t>::max();
-        std::size_t last = 0;
-    };
     using GroupValue = std::remove_cvref_t<decltype(groups[0])>;
     std::vector<std::size_t> candidates;
     std::mutex mutex;
@@ -52,7 +97,7 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
         // directly. Other keys share the ordinary hash path.
         // Only integral-key instantiations write the direct slots.
         // NOLINTNEXTLINE(misc-const-correctness)
-        std::array<Ends, std::is_integral_v<GroupValue> ? 256 : 0> dense{};
+        std::array<Ends, std::is_integral_v<GroupValue> ? 256 : 0> dense;
         robin_hood::unordered_flat_map<GroupValue, Ends> sparse;
         Ends null_group;
         std::size_t distinct = 0;
@@ -67,7 +112,7 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
         };
         for (auto row = begin; row < end; ++row) {
             auto& ends = is_null(group, row) ? null_group : slot(groups[row]);
-            if (ends.first == std::numeric_limits<std::size_t>::max()) {
+            if (ends.first == no_row) {
                 // High cardinality leaves little to prune. Use the regular
                 // sort before spending a full table's worth of hash state.
                 if (++distinct > (end - begin) / 8) {
@@ -75,24 +120,17 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
                     declined = true;
                     return;
                 }
-                ends = Ends{.first = row, .last = row};
+                ends = Ends(row);
                 continue;
             }
-            if (less(row, ends.first)) {
-                ends.first = row;
-            } else if (!less(row, ends.last)) {
-                ends.last = row;
-            }
+            ends.observe(row, compare);
         }
         const std::scoped_lock lock(mutex);
         const auto append = [&](const Ends& ends) {
-            if (ends.first == std::numeric_limits<std::size_t>::max()) {
+            if (ends.first == no_row) {
                 return;
             }
-            candidates.push_back(ends.first);
-            if (ends.last != ends.first) {
-                candidates.push_back(ends.last);
-            }
+            ends.append(candidates);
         };
         for (const auto& ends : dense) {
             append(ends);
@@ -108,10 +146,57 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
     // The subsequent stable sort must see tied candidates in input order,
     // regardless of hash iteration order and worker completion order.
     std::ranges::sort(candidates);
+    if constexpr (std::is_same_v<Ends, MixedEnds>)
+        candidates.erase(std::ranges::unique(candidates).begin(), candidates.end());
     return candidates;
 }
 
 }  // namespace
+
+auto prune_shared_endpoint_key(const Table& input, const std::vector<ir::FieldSpec>& fields,
+                               const ir::ColumnRef& group_key, const ExecutionContext& exec)
+    -> std::optional<Table> {
+    const auto* group = input.find_entry(group_key.name);
+    const auto* ids = std::get_if<Column<std::int64_t>>(group->column.get());
+    if (!ids || input.rows() < exec.parallel_min_rows)
+        return std::nullopt;
+    const ColumnEntry* key = nullptr;
+    std::vector<ir::ColumnRef> needed{group_key};
+    const auto keep = [&](const ir::ColumnRef& col) {
+        if (std::ranges::find(needed, col.name, &ir::ColumnRef::name) == needed.end())
+            needed.push_back(col);
+    };
+    for (const auto& field : fields) {
+        const auto& call = std::get<ir::CallExpr>(field.expr.node);
+        if (call.args.size() != 4)
+            return std::nullopt;
+        const auto* ordered = ir::as_column_ref(*call.args[2]);
+        const auto* col = ordered ? input.find_entry(ordered->name) : nullptr;
+        if (!col || col->validity || (key && key != col))
+            return std::nullopt;
+        key = col;
+        keep(*ordered);
+        keep(*ir::as_column_ref(*call.args[0]));
+    }
+    const auto scan = [&](const auto& values, const auto& cmp) {
+        return endpoint_candidates<MixedEnds>(
+            input, *group, value_reader(*ids), exec,
+            [&](std::size_t a, std::size_t b) { return cmp(values[a], values[b]); });
+    };
+    std::optional<std::vector<std::size_t>> candidates;
+    if (const auto* ints = std::get_if<Column<std::int64_t>>(key->column.get())) {
+        candidates = scan(value_reader(*ints), [](auto a, auto b) { return (a > b) - (a < b); });
+    } else if (const auto* floats = std::get_if<Column<double>>(key->column.get())) {
+        candidates = scan(value_reader(*floats), order_compare_double);
+    }
+    if (!candidates)
+        return std::nullopt;
+    // Each retained column was resolved by the endpoint matcher.
+    Table selected;
+    for (const auto& col : needed)
+        selected.add_column_from(col.name, *input.find_entry(col.name));
+    return gather_rows(selected, *candidates);
+}
 
 auto grouped_endpoint(const ir::CallExpr& call, const Table& input,
                       std::span<const std::size_t> rows, std::span<const std::size_t> offsets,

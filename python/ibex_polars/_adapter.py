@@ -340,6 +340,9 @@ class Adapter:
         if kind == "Literal":
             # A series literal can have any length, including one.
             return operand.value is None or isinstance(operand.value, (bool, int, float, str))
+        if kind == "Function" and operand.function_data[0] == "quantile" and len(operand.input) == 2:
+            fraction = self.visitor.view_expression(operand.input[1])
+            return type(fraction).__name__ == "Literal" and type(fraction.value) in (float, int)
         return kind == "Len" or (kind == "Agg" and operand.name in (
             "sum", "min", "max", "mean", "median", "std", "count", "n_unique",
             "first", "last", "first_non_null", "last_non_null",
@@ -585,6 +588,24 @@ class Adapter:
                 raise NotImplementedError(f"unsupported cast to {value.dtype} with options {value.options}")
         elif kind == "Function":
             name = str(value.function_data[0]).split(".")[-1]
+            if name == "quantile" and len(value.input) == 2:
+                dtype = self.visitor.get_dtype(value.input[0])
+                if dtype == pl.Date or is_temporal(dtype):
+                    methods = ("nearest", "lower", "higher", "linear")
+                    probability = self.visitor.view_expression(value.input[1])
+                    if (len(value.function_data) != 2 or value.function_data[1] not in methods
+                            or type(probability).__name__ != "Literal" or type(probability.value) not in (float, int)
+                            or not 0 <= probability.value <= 1):
+                        raise NotImplementedError("unsupported temporal quantile probability or interpolation")
+                    child = self.expression(value.input[0])
+                    if child._aggregate or not child._row_reference:
+                        raise NotImplementedError("temporal quantiles require row values")
+                    unit = 1000 if dtype == pl.Date else NANOS_PER_UNIT[getattr(dtype, "time_unit", "ns")]
+                    expr = Expr("temporal_quantile", (child, float(probability.value),
+                                                      methods.index(value.function_data[1]), unit))
+                    self.has_windows = True
+                    self.expressions[key] = expr
+                    return expr
             if name in ("min_by", "max_by") and len(value.input) == 2:
                 encoded = self._encoded_order(self.visitor.view_expression(value.input[1]))
                 if encoded:
@@ -941,9 +962,11 @@ class Adapter:
             return expr
 
         def rewrite(expr):
-            if expr._op in ("window", "ordered_edge"):
+            if expr._op in ("window", "ordered_edge", "temporal_quantile"):
                 if id(expr) not in columns:
-                    if expr._op == "ordered_edge":
+                    if expr._op == "temporal_quantile":
+                        function, keys, ordering = expr, tuple(ibex.col(k) for k in group_keys), None
+                    elif expr._op == "ordered_edge":
                         function, ordering = expr._args
                         keys = tuple(ibex.col(k) for k in group_keys) or (global_key,)
                     else:
@@ -968,7 +991,8 @@ class Adapter:
                             child = ibex.col(input_column(clean))
                             result = Expr("case", (missing, Expr("null", ()), result))
                         function = Expr("cumsum", (child,))
-                    elif function._op in ("polars_rolling_sum", "polars_rolling_mean", "polars_rolling_rank", "polars_rolling_avg_rank"):
+                    elif function._op in ("temporal_quantile", "polars_rolling_sum", "polars_rolling_mean",
+                                          "polars_rolling_rank", "polars_rolling_avg_rank"):
                         child, *params = function._args
                         function = Expr(function._op, (ibex.col(input_column(child)), *params))
                     elif function._op in ("polars_rolling_sum_by", "polars_rolling_mean_by", "polars_rolling_rank_by", "polars_rolling_avg_rank_by"):
@@ -998,9 +1022,9 @@ class Adapter:
                             values.append(Expr(direction, (flag_column, abs(offset))).alias(flag_name))
                             result = Expr("case", (ibex.col(flag_name) == 1, Expr("null", ()), result))
                         function = Expr(direction, (child, abs(offset)))
-                    # Each row now has its partition's winning payload. A
-                    # standalone reduction must still return one scalar/group.
-                    columns[id(expr)] = result.first() if expr._op == "ordered_edge" else result
+                    # Windows keep the broadcast result. Standalone reductions
+                    # collapse the identical values back to one per group.
+                    columns[id(expr)] = result if expr._op == "window" else result.first()
                     partitions.setdefault((partition, ordering), []).append(function.alias(name))
                 return columns[id(expr)]
             return Expr(expr._op, tuple(rewrite(arg) if isinstance(arg, Expr) else arg for arg in expr._args))
@@ -1107,6 +1131,8 @@ class Adapter:
 
         if reductions:
             # Explode emits groups in order of first appearance.
+            frame, reductions = self._window_fields(frame, reductions, occupied, group_keys=keys,
+                                                    reduction=True, maintain_order=True)
             frame = self._aggregate_projection(frame, reductions, keys=keys, maintain_order=True)
         else:
             # Literal-only explode emits one row for any nonempty input.

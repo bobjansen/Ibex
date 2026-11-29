@@ -60,6 +60,7 @@
 #include "interpreter_internal.hpp"
 #include "kernel_gather.hpp"
 #include "numeric_math.hpp"
+#include "polars_quantile.hpp"
 #include "polars_rolling.hpp"
 #include "runtime_internal.hpp"
 
@@ -1896,6 +1897,19 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                           return polars_rolling_column(call, input, partitions);
                                       }},
         };
+        m.emplace("__ibex_temporal_quantile",
+                  BuiltinFn{
+                      .min_args = 4,
+                      .max_args = 4,
+                      .infer = [](std::string_view, const std::vector<ExprType>&) -> IT {
+                          return ExprType::Int;
+                      },
+                      .exec = TransformExec{.column_eval =
+                                                [](const ir::CallExpr& call, const Table& input,
+                                                   std::size_t, const ColumnEvalCtx&) {
+                                                    return polars_temporal_quantile(call, input);
+                                                }},
+                  });
         auto edge = polars_rolling;
         edge.min_args = 4;
         edge.exec = TransformExec{

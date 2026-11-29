@@ -146,6 +146,23 @@ class EngineTests(unittest.TestCase):
                     lo=e.first(), hi=e.last(), other=f.first(), original=v.first()), options=opts)
                 self.equal(frame.select("g", lo=e.first().over("g"), hi=e.last().over("g")), options=opts)
 
+    def test_temporal_quantiles(self):
+        for dtype, ticks in (
+                (pl.Duration("ns"), [2**63 - 1, -2**63, None, 4, 10, None]),
+                (pl.Date, [-3, 2, None, 0, 8, None]),
+                (pl.Datetime("ns", "Asia/Tokyo"), [1700000000000000001, -5, None, 7, -8, None]),
+                (pl.Duration("ms"), [-9, 0, None, 2, 7, None]),
+                (pl.Time, [9, 1, None, 3, 5, None])):
+            data = pl.DataFrame({"g": [2, 1, 3, 2, 1, 3], "v": pl.Series(ticks, dtype=dtype)})
+            for frame in (data.lazy(), data.clear().lazy()):
+                for q in (0, 0.25, 0.5, 1, 1e-5):
+                    reductions = [pl.col("v").quantile(q, mode).alias(mode)
+                                  for mode in ("nearest", "lower", "higher", "linear")]
+                    self.equal(frame.group_by("g", maintain_order=True).agg(reductions))
+                    self.equal(frame.select([e.over("g") for e in reductions]))
+                    self.equal(frame.select([e.over("g", mapping_strategy="explode") for e in reductions]))
+                    self.equal(frame.select(reductions))
+
     def test_decimal_sort_keys_and_endpoints(self):
         # Adjacent 38-digit values differ in the last fractional digit.
         high = Decimal("123456789012345678901234567890.12345679")

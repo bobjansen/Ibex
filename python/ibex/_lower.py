@@ -99,6 +99,9 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             # Native min/max follow Polars: NaN is skipped unless every value
             # in the group is NaN.
             return f"{op.removeprefix('polars_')}({render(args[0])})"
+        if op == "temporal_quantile":
+            child, probability, method, unit = args
+            return f"__ibex_temporal_quantile({render(child)}, {bind(probability)}, {method}, {unit})"
         if op == "polars_median":
             return f"median({render(args[0])})"
         if op == "polars_std":
@@ -770,6 +773,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if result == pa.date32() and op.endswith("_non_null"):
                 raise NotImplementedError("null-skipping Date edge reductions are unsupported by Ibex")
             return result
+        if op == "temporal_quantile":
+            if dtype(args[0]) not in (pa.date32(), pa.int64()):
+                raise NotImplementedError("temporal quantiles require dates or integer ticks")
+            return pa.int64()
         if op in ("polars_median", "polars_std"):
             if dtype(args[0]) not in (pa.int64(), pa.float64()) or not args[0]._row_reference:
                 raise NotImplementedError(f"{op.removeprefix('polars_')} requires a numeric row expression")

@@ -1921,6 +1921,72 @@
       6,
       7,
       8
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_date": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_datetime[Asia/Tokyo-ms]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_datetime[Asia/Tokyo-ns]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_datetime[Asia/Tokyo-us]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_datetime[None-ms]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_datetime[None-ns]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_datetime[None-us]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_duration[ms]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_duration[ns]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_duration[us]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_quantile_time": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_date": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_datetime[Asia/Tokyo-ms]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_datetime[Asia/Tokyo-ns]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_datetime[Asia/Tokyo-us]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_datetime[None-ms]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_datetime[None-ns]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_datetime[None-us]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_duration[ms]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_duration[ns]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_duration[us]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_quantile_as_window_time": [
+      1
     ]
   },
   "unordered_tests": {

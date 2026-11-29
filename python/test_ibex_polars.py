@@ -86,6 +86,14 @@ class EngineTests(unittest.TestCase):
             self.assertIn("[head 1, by", self.engine.explain(query))
         self.equal(frame.group_by("g", maintain_order=True).agg(lo=e.first(), hi=e.last()))
 
+    def test_sorted_nonnumeric_endpoints(self):
+        for values in (["z", None, "a"], [True, None, False], [date(2000, 1, 1), None, date(2011, 1, 1)]):
+            frame = pl.LazyFrame({"v": values})
+            for last in (True, False):
+                e = pl.col("v").sort(nulls_last=last)
+                self.equal(frame.select(e.first()))
+                self.equal(frame.select(e.last()))
+
     def test_ordered_edges_filtered_and_skipping_null_keys(self):
         frame = pl.LazyFrame({"g": [1, 2, 1, 2, 3, 3, 4], "v": [1, 2, None, 4, 5, 6, 7],
                               "k": [None, float("nan"), 1., 4., None, None, float("nan")]})

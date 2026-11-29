@@ -285,6 +285,10 @@ def _to_polars(result, expected, output, categories=(), left_rows=None):
 _RETRY_WITHOUT = {
     # Visitor 16.2 omits the total-order null policy. Read the original sort.
     "total order min_by/max_by": "simplify_expression",
+    # Sorting a String, Boolean or Date and reading one end can also
+    # become an ordinary extremum whose native reduction requires numbers.
+    "min currently requires an Int64 or Float64 row expression": "simplify_expression",
+    "max currently requires an Int64 or Float64 row expression": "simplify_expression",
     "filtered extremum": "simplify_expression",
     "unsupported extrema options": "simplify_expression",
     "min with propagate_nulls": "simplify_expression",

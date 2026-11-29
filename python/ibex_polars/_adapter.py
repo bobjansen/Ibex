@@ -559,8 +559,10 @@ class Adapter:
                 expr = Expr("polars_" + value.name, (self.expression(value.arguments[0]),))
                 self.expressions[key] = expr
                 return expr
-            if value.name in ("median", "std") and input_type in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64):
-                # Polars' std option is ddof; native std is the sample (ddof 1).
+            if value.name == "var" and input_type == pl.Float32:
+                raise NotImplementedError("Float32 variance requires intermediate Float32 semantics")
+            if value.name in ("median", "std", "var") and input_type in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64):
+                # Polars supplies ddof for std and var; the native sample kernels use 1.
                 if value.options != (None if value.name == "median" else 1):
                     raise NotImplementedError(f"unsupported {value.name} options {value.options!r}")
                 # Native median ranks NaN above every number, as Polars does.
@@ -1092,16 +1094,11 @@ class Adapter:
         inner_partitions = {}
         inner_columns = {}
         scalar_reductions = ("sum", "nullable_sum", "mean", "min", "max", "polars_min", "polars_max",
-                             "polars_median", "polars_std", "first", "last", "count", "column_len", "n_unique")
+                             "polars_median", "polars_std", "polars_var", "first", "last", "count", "column_len", "n_unique")
 
-        def stage_window_operand(reduction, scope, outer_order=None):
-            if reduction._op == "wrap_integer":
-                child, bits, signed = reduction._args
-                staged = stage_window_operand(child, scope, outer_order)
-                return reduction if staged is child else Expr("wrap_integer", (staged, bits, signed))
-            if reduction._op not in scalar_reductions or reduction._args[0]._op != "window":
-                return reduction
-            window = reduction._args[0]
+        staged_inputs = []
+
+        def materialize_window(window, scope, outer_order):
             function, keys, order, dtype = window._args
             kernel = function._args[0] if function._op == "wrap_integer" else function
             if (any(k._op not in ("col", "lit") for k in keys)
@@ -1126,7 +1123,36 @@ class Adapter:
                     function = Expr("cast", (function, pa.int64()))
                 inner_partitions.setdefault((partition, ordering), []).append(function.alias(name))
                 inner_columns[cache_key] = ibex.col(name)
-            return Expr(reduction._op, (inner_columns[cache_key],))
+            return inner_columns[cache_key]
+
+        def stage_row_operand(operand, scope, outer_order):
+            if operand._op == "window":
+                return materialize_window(operand, scope, outer_order)
+            if operand._op not in ("cast", "wrap_integer", "+", "-", "*", "/", "polars_==", "polars_!=",
+                                   "polars_<", "polars_<=", "polars_>", "polars_>="):
+                return operand
+            args = tuple(stage_row_operand(arg, scope, outer_order) if isinstance(arg, Expr) else arg
+                         for arg in operand._args)
+            return operand if all(a is b for a, b in zip(args, operand._args)) else Expr(operand._op, args)
+
+        def stage_window_operand(reduction, scope, outer_order=None):
+            if reduction._op == "wrap_integer":
+                child, bits, signed = reduction._args
+                staged = stage_window_operand(child, scope, outer_order)
+                return reduction if staged is child else Expr("wrap_integer", (staged, bits, signed))
+            if reduction._op not in scalar_reductions:
+                return reduction
+            operand = reduction._args[0]
+            staged = stage_row_operand(operand, scope, outer_order)
+            if staged is operand:
+                return reduction
+            if staged._aggregate:
+                raise NotImplementedError("second reduction requires a row-local expression of window results")
+            if staged._op != "col":
+                name = fresh()
+                staged_inputs.append(staged.alias(name))
+                staged = ibex.col(name)
+            return Expr(reduction._op, (staged,))
 
         def fill_reduction(expr):
             if expr._op != "fill_null":
@@ -1146,8 +1172,6 @@ class Adapter:
             inner_partitions.setdefault((partition, ordering), []).append(function.alias(name))
             result = ibex.col(name)
             return result if directional else Expr("fill_null", (expr._args[0], result))
-
-        filled_inputs = []
 
         def window_fill_operand(expr, partition, ordering):
             # A reduction of a filled expression needs the filled *rows*
@@ -1203,7 +1227,7 @@ class Adapter:
                             if filled:
                                 if operand._op != "col":
                                     alias = fresh()
-                                    filled_inputs.append(operand.alias(alias))
+                                    staged_inputs.append(operand.alias(alias))
                                     operand = ibex.col(alias)
                                 kernel = Expr(kernel._op, (operand,))
                                 if function._op == "wrap_integer":
@@ -1278,8 +1302,8 @@ class Adapter:
             frame = frame._append("hstack", tuple(inputs))
         for (keys, ordering), values in inner_partitions.items():
             frame = frame._append("window", (keys, tuple(values), ordering))
-        if filled_inputs:
-            frame = frame._append("hstack", tuple(filled_inputs))
+        if staged_inputs:
+            frame = frame._append("hstack", tuple(staged_inputs))
         for (keys, ordering), values in partitions.items():
             frame = frame._append("window", (keys, tuple(values), ordering))
         return frame, fields

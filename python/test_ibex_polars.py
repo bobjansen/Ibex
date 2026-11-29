@@ -85,6 +85,23 @@ class EngineTests(unittest.TestCase):
                                last.first().over("book", **ordering).alias(f"first_{desc}")])
             self.equal(frame.select(fields))
 
+    def test_variance_and_expressions_of_grouped_window_results(self):
+        source = pl.LazyFrame({"book": [0, 0, 1, 0, 1, 2, 3], "symbol": [1, 2, 1, 2, 2, 3, 4],
+                               "x": [1, 3, 100, 5, None, None, 4], "_ibex_window_0": range(7)})
+        x = pl.col("x")
+        peak = x.max().over("symbol")
+        score = peak.cast(pl.Float64) - x
+        for frame in (source, source.head(0)):
+            fields = [score.var().alias("variance"), (peak > 3).sum().alias("hits"),
+                      (peak * x).mean().alias("weighted"), x.var().over("symbol").max().alias("max_var")]
+            self.equal(frame.group_by("book", maintain_order=True).agg(fields))
+            self.equal(frame.select([field.over("book", order_by="_ibex_window_0") for field in fields]))
+        special = pl.LazyFrame({"x": [float("nan"), 2., None, float("inf"), -1e308, 1e308],
+                               "g": [1, 1, 2, 2, 3, 3]})
+        self.equal(special.group_by("g", maintain_order=True).agg(x.var()))
+        with self.assertRaises(NotImplementedError):
+            source.select(x.var(ddof=0)).collect(engine=self.engine)
+
     def test_nested_integer_sums_and_counts(self):
         source = pl.LazyFrame({"book": [0, 0, 1, 0, 1], "symbol": [1, 1, 1, 2, 2],
                                "lots": pl.Series([2**31 - 1, 1, 4, None, 3], dtype=pl.Int32)})

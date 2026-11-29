@@ -340,3 +340,40 @@ pinning above:
 
 Use `IbexEngine(cache_size=0)` for an engine that must not reuse a prepared
 plan, and never compare against a Polars number from an earlier sitting.
+
+### Group-by adapter and runtime costs
+
+At `945795b4`, the pinned upstream `test_group_by.py` produced 486 timed
+frame comparisons. The median result had five rows, and 384 comparisons
+came from `test_group_by_first_last`. Each comparison used a prepared engine
+and all six timing orders for Polars, public Ibex collection and direct Ibex
+execution of the same source and bindings. Direct execution returns Arrow.
+The ratios below are geometric means of per-query time ratios against the
+Polars engine requested by each fixture.
+
+| P-cores | Public Ibex / Polars | Direct Ibex / Polars | Median paired public minus direct |
+|---:|---:|---:|---:|
+| 1 | 1.48× | 0.46× | 284 µs |
+| 8 | 1.20× | 0.38× | 278 µs |
+
+On a separate Int32 first-value query with 60 input rows and five groups,
+200 warm eight-core samples gave 414 µs for public collection, 159 µs
+for direct execution and 217 µs to convert its Arrow result to the
+declared Polars frame. A cached preparation lookup took 35 µs.
+
+For the million-row endpoint fixture, a control replaced the paired
+`min_by` and `max_by` with a Float64 sum over the same input. The desk
+is derived from the symbol, so both groupings yield 256 groups. Each
+reported eight-core median includes 18 warm collections per route.
+
+| Group keys | Aggregation | Public Ibex, ms | Direct Ibex, ms | Polars streaming, ms |
+|---|---|---:|---:|---:|
+| symbol | endpoints | 2.63 | 2.01 | 4.59 |
+| desk, symbol | endpoints | 17.29 | 17.70 | 4.34 |
+| symbol | sum | 1.27 | 0.70 | 3.51 |
+| desk, symbol | sum | 3.27 | 2.44 | 5.44 |
+
+The runtime enables early endpoint candidate selection only for one grouping
+key. With two keys it assigns group IDs and builds grouped row lists for
+the full input before selecting the endpoint payloads. The two-key sum
+uses the aggregate path and shows a smaller increase.

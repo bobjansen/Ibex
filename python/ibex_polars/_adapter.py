@@ -12,6 +12,7 @@ import json
 import re
 import warnings
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -80,6 +81,8 @@ def _integer_bounds(dtype):
 def _null_literal(dtype):
     if dtype == pl.Null:
         return Expr("null", ())
+    if dtype.base_type() == pl.Decimal:
+        return Expr("decimal_literal", (None, dtype.precision, dtype.scale))
     if dtype in _INTEGER_LAYOUTS:
         placeholder = 0
     elif dtype in (pl.Float32, pl.Float64):
@@ -339,7 +342,7 @@ class Adapter:
         kind = type(operand).__name__
         if kind == "Literal":
             # A series literal can have any length, including one.
-            return operand.value is None or isinstance(operand.value, (bool, int, float, str))
+            return operand.value is None or isinstance(operand.value, (bool, int, float, str, Decimal))
         if kind == "Function" and operand.function_data[0] == "quantile" and len(operand.input) == 2:
             fraction = self.visitor.view_expression(operand.input[1])
             return type(fraction).__name__ == "Literal" and type(fraction.value) in (float, int)
@@ -361,6 +364,10 @@ class Adapter:
         elif kind == "Literal":
             if value.value is None:
                 expr = _null_literal(value.dtype)
+                self.expressions[key] = expr
+                return expr
+            if value.dtype.base_type() == pl.Decimal and isinstance(value.value, Decimal):
+                expr = Expr("decimal_literal", (format(value.value, "f"), value.dtype.precision, value.dtype.scale))
                 self.expressions[key] = expr
                 return expr
             if is_temporal(value.dtype):
@@ -560,6 +567,24 @@ class Adapter:
             original = self.visitor.get_dtype(value.expr)
             if original == pl.Null:
                 expr = _null_literal(value.dtype)
+            elif value.dtype.base_type() == pl.Decimal and value.options in (0, 1):
+                target = value.dtype
+                child = self.expression(value.expr)
+                digits = target.precision - target.scale
+                if original in _INTEGER_LAYOUTS:
+                    low, high = _integer_bounds(original)
+                    fits = max(-low, high) < 10 ** digits
+                elif original.base_type() == pl.Decimal and original.scale <= target.scale:
+                    fits = original.precision - original.scale <= digits
+                else:
+                    raise NotImplementedError(f"unsupported cast from {original} to {target}")
+                if value.options == 1 and not fits:
+                    # With no fractional digits discarded, the valid range is
+                    # exactly (-10**digits, 10**digits) in the source domain.
+                    limit = 10 ** digits
+                    bounds = [Expr("decimal_literal", (str(n), digits + 1, 0)) for n in (-limit, limit)]
+                    child = Expr("case", ((child > bounds[0]) & (child < bounds[1]), child, Expr("null", ())))
+                expr = Expr("decimal_cast", (child, target.precision, target.scale))
             elif original == pl.Time and value.dtype in (pl.Time, pl.Int64):
                 expr = self.expression(value.expr)
             elif value.dtype == pl.Time and original.base_type() == pl.Datetime and original.time_zone in (None, "UTC"):
@@ -1863,7 +1888,7 @@ class Adapter:
                 fields = []
                 for agg in node.aggs:
                     field = self.named(agg)
-                    if field._args[0]._op in ("lit", "typed_null"):
+                    if field._args[0]._op in ("lit", "typed_null", "decimal_literal"):
                         literals.append(field)
                     else:
                         fields.append(field)

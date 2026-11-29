@@ -3,6 +3,7 @@
 """Engine entry point and bounded, weakly owned prepared-plan cache."""
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import os
 import queue
@@ -317,6 +318,16 @@ def _compile(lf, optimizations):
         raise NotImplementedError(f"the Polars plan visitor cannot convert this plan: {panic}") from None
 
 
+@contextmanager
+def _polars_cast_errors():
+    try:
+        yield
+    except RuntimeError as error:
+        if str(error).startswith("Decimal(): decimal overflow:"):
+            raise pl.exceptions.InvalidOperationError(str(error)) from error
+        raise
+
+
 class _Stopped(Exception):
     """The consumer of a streamed result went away; the query stops."""
 
@@ -350,8 +361,9 @@ class _StreamedResult:
     def _run(self, source, bindings, scalars):
         import ibex_pyarrow
         try:
-            ibex_pyarrow.execute_pipeline_stream(source, lambda batch: self._put((True, batch)),
-                                                 tables=bindings, scalars=scalars)
+            with _polars_cast_errors():
+                ibex_pyarrow.execute_pipeline_stream(source, lambda batch: self._put((True, batch)),
+                                                     tables=bindings, scalars=scalars)
             self._put((False, None))
         except _Stopped:
             pass
@@ -504,7 +516,8 @@ class IbexEngine(pl.Engine):
             # The chunks as Ibex produces them, kept as they are: Polars frames
             # are chunked anyway, and joining 9.9M rows into one table first
             # cost 70 ms on one thread.
-            result = execute_table(source, tables=bindings, scalars=scalars)
+            with _polars_cast_errors():
+                result = execute_table(source, tables=bindings, scalars=scalars)
         # Conversion/casting constructs the public Polars result; the query's
         # filters, arithmetic and reductions have already executed in Ibex.
         return _to_polars(result, expected, output, categories, left_rows)
@@ -535,8 +548,9 @@ class IbexEngine(pl.Engine):
         if writer_options is not None:
             schema = _native_parquet_schema(expected)
             if schema is not None:
-                return native(source, os.fsdecode(path), schema.__arrow_c_schema__(),
-                              tables=bindings, scalars=scalars, **writer_options)
+                with _polars_cast_errors():
+                    return native(source, os.fsdecode(path), schema.__arrow_c_schema__(),
+                                  tables=bindings, scalars=scalars, **writer_options)
 
         # Polars' streaming sink writes each batch as Ibex produces it, so
         # encoding overlaps the query instead of following it.

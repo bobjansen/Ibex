@@ -163,6 +163,32 @@ class EngineTests(unittest.TestCase):
                     self.equal(frame.select([e.over("g", mapping_strategy="explode") for e in reductions]))
                     self.equal(frame.select(reductions))
 
+    def test_decimal_literal_comparisons_and_casts(self):
+        high = Decimal("123456789012345678901234567890.12345679")
+        low = Decimal("123456789012345678901234567890.12345678")
+        data = pl.DataFrame({"d": [low, high, None], "i": [2**63 - 1, -(2**63), None]})
+        d, i = pl.col("d"), pl.col("i")
+        null = pl.lit(None, pl.Decimal(38, 8))
+        for frame in (data.lazy(), data.clear().lazy()):
+            self.equal(frame.select(d < high, rev=pl.lit(low) < d, eq=d.eq_missing(high),
+                                    missing=d.eq_missing(null), between=d.is_between(low, high)))
+            self.equal(frame.with_columns(null=null, bound=pl.lit(high), exact=i.cast(pl.Decimal(38, 19))))
+
+    def test_checked_decimal_casts(self):
+        for values, source in (([99, -99, 100, -100, None], pl.Int64),
+                               ([Decimal(v) for v in ("99.9", "-99.9", "100.0", "-100.0")] + [None],
+                                pl.Decimal(5, 1))):
+            frame = pl.LazyFrame({"x": values}, schema={"x": source})
+            self.equal(frame.select(pl.col("x").cast(pl.Decimal(4, 2), strict=False)))
+            query = frame.select(pl.col("x").cast(pl.Decimal(4, 2)))
+            with self.assertRaises(pl.exceptions.InvalidOperationError):
+                query.collect(engine=self.engine)
+        # Polars rounds ties to even when dropping scale. Native Decimal
+        # rounds ties away from zero, so this path must stay unsupported.
+        frame = pl.LazyFrame({"x": [Decimal("1.25")]})
+        with self.assertRaises(NotImplementedError):
+            frame.select(pl.col("x").cast(pl.Decimal(3, 1))).collect(engine=self.engine)
+
     def test_decimal_sort_keys_and_endpoints(self):
         # Adjacent 38-digit values differ in the last fractional digit.
         high = Decimal("123456789012345678901234567890.12345679")

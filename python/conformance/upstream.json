@@ -1987,6 +1987,345 @@
     ],
     "tests/unit/operations/test_window.py::test_quantile_as_window_time": [
       1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-0.01-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-0.01-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-0.01-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-0.01-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-0.01-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-0.01-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-0.01-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-1.50-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-1.50-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-1.50-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-1.50-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-1.50-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-1.50-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-1.50-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-100000000000000000000-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-100000000000000000000-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-100000000000000000000-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-100000000000000000000-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-100000000000000000000-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-100000000000000000000-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-100000000000000000000-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-128.50-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-128.50-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-128.50-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-128.50-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-128.50-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-128.50-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[-128.50-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[0.99-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[0.99-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[0.99-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[0.99-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[0.99-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[0.99-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[0.99-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[1.50-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[1.50-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[1.50-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[1.50-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[1.50-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[1.50-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[1.50-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[100000000000000000000-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[100000000000000000000-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[100000000000000000000-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[100000000000000000000-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[100000000000000000000-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[100000000000000000000-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[100000000000000000000-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[127.50-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[127.50-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[127.50-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[127.50-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[127.50-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[127.50-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[127.50-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[128.00-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[128.00-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[128.00-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[128.00-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[128.00-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[128.00-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[128.00-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[2.00-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[2.00-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[2.00-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[2.00-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[2.00-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[2.00-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[2.00-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[255.99-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[255.99-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[255.99-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[255.99-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[255.99-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[255.99-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[255.99-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[256.00-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[256.00-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[256.00-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[256.00-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[256.00-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[256.00-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_decimal_literal_matches_nonliteral[256.00-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_is_between_keeps_bound_cast_error": [
+      1
     ]
   },
   "unordered_tests": {

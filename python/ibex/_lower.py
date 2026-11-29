@@ -50,6 +50,13 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return _identifier(args[0])
         if op == "lit":
             return bind(args[0])
+        if op in ("decimal_literal", "decimal_cast"):
+            value, precision, scale = args
+            if op == "decimal_literal":
+                value = "NULL" if value is None else bind(value)
+            else:
+                value = render(value)
+            return f"Decimal({value}, {precision}, {scale})"
         if op == "alias":
             return render(args[0])
         if op == "broadcast_length":
@@ -747,6 +754,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             return result
         if op == "lit":
             return pa.large_string() if isinstance(args[0], str) else pa.scalar(args[0]).type
+        if op in ("decimal_literal", "decimal_cast"):
+            if op == "decimal_cast":
+                dtype(args[0])
+            return pa.decimal128(args[1], args[2])
         if op == "alias":
             return dtype(args[0])
         if op == "null":
@@ -904,6 +915,8 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
                 raise TypeError("logical operators require Boolean expressions")
             return pa.bool_()
         if op.removeprefix("polars_") in ("==", "!=", "<", "<=", ">", ">="):
+            if all(t == pa.int64() or _native_decimal(t) for t in (left, right)):
+                return pa.bool_()
             if left != right and not (left in (*numeric, pa.uint32()) and right in (*numeric, pa.uint32())):
                 raise NotImplementedError("comparison between these types is not supported yet")
             return pa.bool_()

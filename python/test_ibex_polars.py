@@ -354,6 +354,32 @@ class EngineTests(unittest.TestCase):
             self.equal(frame.select(shift.over("g"), ordered=shift.over("g", order_by="x")))
             self.equal(frame.head(0).select(shift.over("g")))
 
+    def test_ordered_price_changes(self):
+        prices = [11., 80., None, 85., 10., float("nan"), float("inf"), 10.]
+        frame = pl.LazyFrame({"symbol": ["a", "b", "a", "b", "a", "a", None, "a"],
+                              "time": [2, None, 2, 1, 1, 3, None, 1],
+                              "seq": [2, 0, 1, 0, 0, 4, 0, 0], "price": prices})
+        price = pl.col("price")
+        for descending in (True, False):
+            for n in (1, -1, 0, 2, 20):
+                change = price.diff(n).over("symbol", order_by=["time", "seq"],
+                                            descending=descending, nulls_last=True)
+                self.equal(frame.select("symbol", change=change, positive=change > 0))
+                self.equal(frame.head(0).with_columns(change=change))
+        self.equal(frame.filter(price.diff().over("symbol", order_by="time") > 0))
+
+    def test_integer_price_changes(self):
+        price = pl.col("price")
+        for dtype, low, high in ((pl.Int8, -128, 127), (pl.Int16, -(2**15), 2**15 - 1),
+                                 (pl.Int32, -(2**31), 2**31 - 1), (pl.UInt8, 0, 255),
+                                 (pl.UInt16, 0, 65535), (pl.UInt32, 0, 2**32 - 1)):
+            frame = pl.LazyFrame({"price": [high, low, high, None], "time": [0, 1, 2, 3]},
+                                 schema_overrides={"price": dtype})
+            change = price.diff().over(order_by="time")
+            self.equal(frame.select(delta=change, negative=change < 0))
+        with self.assertRaises(NotImplementedError):
+            frame.select(price.diff(null_behavior="drop").over(order_by="time")).collect(engine=self.engine)
+
     def test_source_null_counts_apply_only_to_unmodified_window_inputs(self):
         frame = pl.LazyFrame({"g": [1, 1, 1], "x": [2, 3, 4]})
         x = pl.col("x")

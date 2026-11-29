@@ -463,14 +463,21 @@ class Adapter:
                         or seed is not None):
                     raise NotImplementedError("rank requires a column and a deterministic tie method")
                 function = Expr("window_rank", (child, "first" if method == "ordinal" else method, descending))
-            elif type(call).__name__ == "Function" and call.function_data == ("shift",) and len(call.input) == 2:
+            elif (type(call).__name__ == "Function" and call.function_data in (("shift",), ("diff", "ignore"))
+                    and len(call.input) == 2):
                 child = self.expression(call.input[0])
                 offset = self.visitor.view_expression(call.input[1])
-                if (child._op != "col" or self.visitor.get_dtype(call.input[0]) not in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64)
+                operation = call.function_data[0]
+                input_type = self.visitor.get_dtype(call.input[0])
+                if operation == "diff" and input_type in (pl.Float32, pl.Int64):
+                    # Native subtraction widens Float32 and signed Int64 subtraction
+                    # cannot represent every difference. Both are visible downstream.
+                    raise NotImplementedError(f"window diff does not yet support {input_type}")
+                if (child._op != "col" or input_type not in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64)
                         or type(offset).__name__ != "Literal" or type(offset.value) is not int
                         or abs(offset.value) >= 2**63):
-                    raise NotImplementedError("window shift requires a numeric column and literal offset")
-                function = Expr("window_shift", (child, offset.value))
+                    raise NotImplementedError(f"window {operation} requires a numeric column and literal offset")
+                function = Expr("window_" + operation, (child, offset.value))
             else:
                 function = self.expression(value.function)
             if function._op == "ordered_edge":
@@ -481,7 +488,11 @@ class Adapter:
                 raise NotImplementedError("list-valued window joins are unsupported")
             self.has_windows = True
             expr = Expr("window", (function, tuple(keys), ordering))
-            if function._op in ("window_cumsum", "window_rolling", "polars_rolling_sum", "polars_rolling_sum_by") and self.visitor.get_dtype(node) in _INTEGER_LAYOUTS:
+            wraps = function._op in ("window_cumsum", "window_rolling", "polars_rolling_sum", "polars_rolling_sum_by")
+            if function._op == "window_diff":
+                # Unsigned diff promotes to a signed type wide enough for the difference.
+                wraps = input_type in (pl.Int8, pl.Int16, pl.Int32)
+            if wraps and self.visitor.get_dtype(node) in _INTEGER_LAYOUTS:
                 expr = _wrap_integer(expr, self.visitor.get_dtype(node))
         elif kind == "Ternary":
             expr = Expr("case", (self.expression(value.predicate), self.expression(value.truthy),
@@ -1035,7 +1046,7 @@ class Adapter:
                             count_name = fresh()
                             partitions.setdefault((partition, ordering), []).append(count.alias(count_name))
                             result = Expr("case", (ibex.col(count_name) >= minimum, result, Expr("null", ())))
-                    elif function._op == "window_shift":
+                    elif function._op in ("window_shift", "window_diff"):
                         child, offset = function._args
                         direction = "lag" if offset >= 0 else "lead"
                         if may_have_nulls(child):
@@ -1046,6 +1057,8 @@ class Adapter:
                             values = partitions.setdefault((partition, ordering), [])
                             values.append(Expr(direction, (flag_column, abs(offset))).alias(flag_name))
                             result = Expr("case", (ibex.col(flag_name) == 1, Expr("null", ()), result))
+                        if function._op == "window_diff":
+                            result = child - result
                         function = Expr(direction, (child, abs(offset)))
                     # Windows keep the broadcast result. Standalone reductions
                     # collapse the identical values back to one per group.

@@ -2326,6 +2326,9 @@
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_int_is_between_keeps_bound_cast_error": [
       1
+    ],
+    "tests/unit/operations/test_window.py::test_window_and_cse_10152": [
+      1
     ]
   },
   "unordered_tests": {

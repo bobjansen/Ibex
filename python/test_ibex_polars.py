@@ -50,6 +50,16 @@ class EngineTests(unittest.TestCase):
         source = self.engine.explain(data.lazy().select(a=x.min().over("g"), b=x.max().over("g")))
         self.assertEqual(source.count("by { `g` }"), 1)
 
+    def test_sort_of_scalar_reduction(self):
+        data = pl.DataFrame({"g": [2, 1, 2, 3], "x": [4, None, 2, None]})
+        total = pl.col("x").sum()
+        ordered = total.sort(descending=True, nulls_last=True)
+        for frame in (data.lazy(), data.clear().lazy()):
+            for opts in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                self.equal(frame.select(ordered), options=opts)
+                self.equal(frame.group_by("g", maintain_order=True).agg(ordered), options=opts)
+                self.equal(frame.select(ordered.over("g")), options=opts)
+
     def test_window_order_restores_input_positions(self):
         frame = pl.LazyFrame({"g": [1, 2, 1, 1, 2], "k": [2, 3, None, 2, 1], "v": range(5)})
         for descending in (False, True):

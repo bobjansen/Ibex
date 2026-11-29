@@ -334,6 +334,17 @@ class Adapter:
             raise NotImplementedError("window range must span its partition")
         return Expr("window_row_number", (begin.value,))
 
+    def _scalar_sort_operand(self, node):
+        operand = self.visitor.view_expression(node)
+        kind = type(operand).__name__
+        if kind == "Literal":
+            # A series literal can have any length, including one.
+            return operand.value is None or isinstance(operand.value, (bool, int, float, str))
+        return kind == "Len" or (kind == "Agg" and operand.name in (
+            "sum", "min", "max", "mean", "median", "std", "count", "n_unique",
+            "first", "last", "first_non_null", "last_non_null",
+        ))
+
     def expression(self, node):
         # Dtypes and proofs of frame-sized lengths belong to the current input
         # node: a filter can change the height without changing the schema.
@@ -794,6 +805,8 @@ class Adapter:
                 expr = ibex.lit(0) - args[0]
             else:
                 raise NotImplementedError(f"unsupported function {value.function_data}")
+        elif kind == "Sort" and self._scalar_sort_operand(value.expr):
+            expr = self.expression(value.expr)
         elif kind in ("Sort", "SortBy"):
             raise NotImplementedError("expression sort outside a shared projection")
         elif kind == "Slice" and type(self.visitor.view_expression(value.input)).__name__ in ("Sort", "SortBy"):
@@ -1070,6 +1083,8 @@ class Adapter:
                 _, last, reverse = sort.sort_options
                 order = self._sort_keys(sort.by, reverse, last)
             elif type(sort).__name__ == "Sort":
+                if self._scalar_sort_operand(sort.expr):
+                    return None
                 _, last, reverse = sort.options
                 order = self._sort_keys([sort.expr], [reverse], [last])
             else:

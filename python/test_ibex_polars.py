@@ -1257,7 +1257,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(source.count("= parquet::read("), 1)
             # A cache over a computation still shares the computed table.
             computed = pl.scan_parquet(path).with_columns(twice=pl.col("value") * 2).cache()
-            query = computed.join(computed.select("key", "twice"), on="key").sort("key", "value")
+            query = computed.join(computed.select("key", "twice"), on="key").sort("key", "value", "twice_right")
             self.equal(query)
             self.assertIn("let _ibex_cache_0 = parquet::read(^_ibex_scalar_0)[", self.engine.explain(query))
 

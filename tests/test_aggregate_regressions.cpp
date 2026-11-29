@@ -842,6 +842,28 @@ TEST_CASE("grouped ordered endpoints match a full stable sort across worker rang
     CHECK_FALSE(compact_mismatch.has_value());
 }
 
+TEST_CASE("an endpoint can read a previous grouped assignment", "[aggregate][ordered_endpoints]") {
+    runtime::TableRegistry registry;
+    auto& input = registry["t"];
+    input.add_column("g", Column<std::int64_t>{2, 1, 2, 1});
+    input.add_column("k", Column<std::int64_t>{3, 4, 1, 2});
+    input.add_column("x", Column<std::int64_t>{30, 40, 10, 20});
+    auto parsed = parser::parse(
+        "t[update {x = __ibex_grouped_endpoint(x, 0, k, 0), "
+        "y = __ibex_grouped_endpoint(x, 1, k, 0)}, by g]"
+        "[select {g, a = first_null(x), b = first_null(y)}, by g];");
+    REQUIRE(parsed.has_value());
+    auto plan = parser::lower(*parsed);
+    REQUIRE(plan.has_value());
+    const auto result = runtime::interpret(**plan, registry);
+    REQUIRE(result.has_value());
+    REQUIRE(result->rows() == 2);
+    CHECK(ints(*result, "a")[0] == 10);
+    CHECK(ints(*result, "b")[0] == 10);
+    CHECK(ints(*result, "a")[1] == 20);
+    CHECK(ints(*result, "b")[1] == 20);
+}
+
 TEST_CASE("null-preserving aggregates compose and broadcast nulls", "[aggregate][first_null]") {
     runtime::Table t;
     t.add_column("k", Column<std::int64_t>{1, 1, 1});

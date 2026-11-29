@@ -106,6 +106,12 @@ class EngineTests(unittest.TestCase):
                 self.equal(frame.select(fields))
                 self.equal(frame.select([e.over("g") for e in fields]))
 
+    def test_grouped_float_extrema_skip_initial_nan(self):
+        nan = float("nan")
+        frame = pl.LazyFrame({"g": [0, 1, 0, 2, 1, 0, 3],
+                              "x": [nan, nan, 5., None, None, -2., nan]})
+        self.equal(frame.select(lo=pl.col("x").min().over("g"), hi=pl.col("x").max().over("g")))
+
     def test_string_extrema(self):
         data = pl.DataFrame({"g": [2, 1, 2, 1, 3, 2], "s": ["é", "", "z", None, None, "aa"]})
         for frame in (data.lazy(), data.clear().lazy()):

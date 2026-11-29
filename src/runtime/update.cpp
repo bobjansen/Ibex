@@ -44,6 +44,7 @@
 #include <variant>
 #include <vector>
 
+#include "float_extrema.hpp"
 #include "interpreter_internal.hpp"
 #include "kernel_update.hpp"
 #include "numeric_math.hpp"
@@ -2191,10 +2192,10 @@ auto compute_grouped_reduction_broadcast(const NativeGroupedReductionField& item
                 const auto next = static_cast<Result>(source[row]);
                 if (item.reduction == NativeGroupedReduction::MinInt ||
                     item.reduction == NativeGroupedReduction::MinDouble) {
-                    value = count == 0 ? next : std::min(value, next);
+                    value = count == 0 ? next : fold_min(value, next);
                 } else if (item.reduction == NativeGroupedReduction::MaxInt ||
                            item.reduction == NativeGroupedReduction::MaxDouble) {
-                    value = count == 0 ? next : std::max(value, next);
+                    value = count == 0 ? next : fold_max(value, next);
                 } else {
                     value += next;
                 }

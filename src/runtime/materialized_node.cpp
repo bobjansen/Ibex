@@ -41,6 +41,7 @@
 #include "interpreter_internal.hpp"
 #include "join_internal.hpp"
 #include "model_internal.hpp"
+#include "ordered_endpoints.hpp"
 #include "reshape_internal.hpp"
 #include "runtime_internal.hpp"
 
@@ -341,6 +342,9 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             const ir::Node& child_node = *agg.children().front();
             // A scan the registry does not hold (a deferred lazy source) takes
             // the ordinary input path below.
+            if (auto result = try_ordered_endpoints(agg, child_node, registry, exec)) {
+                return std::move(*result);
+            }
             if (child_node.kind() == ir::NodeKind::Scan) {
                 const auto& scan = ir::node_cast<ir::ScanNode>(child_node);
                 if (const auto it = registry.find(scan.source_name()); it != registry.end()) {

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
+#include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/table_compare.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -738,6 +739,61 @@ TEST_CASE("null-preserving edge aggregates select rows rather than present value
         CHECK(ints(*result, "il")[0] == 30);
         CHECK(std::get<Column<std::string>>(*result->find("sl"))[0] == "c");
     }
+}
+
+TEST_CASE("grouped ordered endpoints match a full stable sort across worker ranges",
+          "[aggregate][ordered_endpoints]") {
+    const bool ascending = GENERATE(false, true);
+    const bool nulls_first = GENERATE(false, true);
+    const unsigned workers = GENERATE(1U, 4U);
+    constexpr std::size_t rows = 4096;
+    Column<std::int64_t> groups;
+    Column<double> keys;
+    Column<std::int64_t> values;
+    runtime::ValidityBitmap group_valid(rows, true);
+    runtime::ValidityBitmap key_valid(rows, true);
+    runtime::ValidityBitmap value_valid(rows, true);
+    const std::array samples{-0.0, 0.0, 2.0, -1.0, std::numeric_limits<double>::quiet_NaN()};
+    for (std::size_t i = 0; i < rows; ++i) {
+        groups.push_back(static_cast<std::int64_t>(i % 7) - 2);
+        keys.push_back(samples[i % samples.size()]);
+        values.push_back(static_cast<std::int64_t>(i));
+        group_valid.set(i, i % 13 != 0);
+        key_valid.set(i, i % 11 != 0);
+        value_valid.set(i, i % 3 != 0);
+    }
+    runtime::TableRegistry registry;
+    auto& input = registry["t"];
+    input.add_column("g", std::move(groups), std::move(group_valid));
+    input.add_column("k", std::move(keys), std::move(key_valid));
+    input.add_column("v", std::move(values), std::move(value_valid));
+    runtime::ExecutionContext exec;
+    exec.parallel_threads = workers;
+    exec.parallel_min_rows = 256;
+    const std::vector<ir::OrderKey> order{
+        {.name = "k", .ascending = ascending, .nulls_first = nulls_first}};
+    auto sorted = runtime::order_table(input, order, exec);
+    REQUIRE(sorted.has_value());
+    const auto reference = runtime::aggregate_table(
+        *sorted, {{.name = "g"}},
+        {{.func = ir::AggFunc::FirstNull, .column = {.name = "v"}, .alias = "lo"},
+         {.func = ir::AggFunc::LastNull, .column = {.name = "v"}, .alias = "hi"}},
+        &exec);
+    REQUIRE(reference.has_value());
+    std::string source = ascending ? "t[order k asc" : "t[order k desc";
+    if (nulls_first) {
+        source += "_nulls_first";
+    }
+    auto parsed =
+        parser::parse(source + "][select { g, lo = first_null(v), hi = last_null(v) }, by g];");
+    REQUIRE(parsed.has_value());
+    auto lowered = parser::lower(*parsed);
+    REQUIRE(lowered.has_value());
+    const auto result = runtime::interpret(**lowered, registry, nullptr, nullptr, nullptr, exec);
+    REQUIRE(result.has_value());
+    const auto mismatch = runtime::compare_tables(*reference, *result);
+    INFO((mismatch ? mismatch->message() : ""));
+    CHECK_FALSE(mismatch.has_value());
 }
 
 TEST_CASE("null-preserving aggregates compose and broadcast nulls", "[aggregate][first_null]") {

@@ -86,6 +86,14 @@ class EngineTests(unittest.TestCase):
             self.equal(mixed)
             self.equal(mixed.slice(1, 2))
 
+    def test_resident_row_index(self):
+        data = pl.DataFrame({"x": [None, 12, 7]})
+        for frame in (data.lazy(), data.clear().lazy()):
+            self.equal(frame.with_row_index("position", offset=11))
+            self.equal(frame.with_row_index("position").select("position"))
+        with self.assertRaises(pl.exceptions.ComputeError):
+            self.engine.explain(data.lazy().with_row_index("position", offset=2**32 - 2))
+
     def test_sort_of_scalar_reduction(self):
         data = pl.DataFrame({"g": [2, 1, 2, 3], "x": [4, None, 2, None]})
         total = pl.col("x").sum()

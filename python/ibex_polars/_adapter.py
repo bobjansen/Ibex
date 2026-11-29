@@ -1566,6 +1566,14 @@ class Adapter:
                 return frame
         if kind == "MapFunction" and node.function and node.function[0] == "explode":
             frame = self._exploded_group_head(node)
+        elif kind == "MapFunction" and len(node.function) == 3 and node.function[0] == "row_index":
+            _, name, offset = node.function
+            frame = self.frame(node.input)
+            if frame._source[0] != "table" or frame._steps:
+                raise NotImplementedError("row index requires a resident scan with known height")
+            if offset + frame._source[1].num_rows > _integer_bounds(schema[name])[1]:
+                raise pl.exceptions.ComputeError("row index overflows on dataframe with this height")
+            frame = frame._append("hstack", (Expr("window_row_number", (offset,)).alias(name),)).select(list(schema))
         elif kind == "MapFunction" and len(node.function) == 2 and node.function[0] == "hint_sorted":
             # A sortedness assertion leaves rows unchanged. Ignore the claim
             # until native metadata propagation is implemented; existing native

@@ -102,7 +102,9 @@ zero passing comparisons, or regressions of previously passing queries in
 
 Row order is checked by default. `unordered_tests` names individual tests whose
 upstream assertions explicitly ignore order, with the reason recorded in each
-report. This covers `test_group_by_cse_alias_26423` (its assertion sets
+report. For tests that mix unordered groups with ordered windows or projections,
+the entry lists only the one-based collection ordinals that compare unordered groups.
+This covers `test_group_by_cse_alias_26423` (its assertion sets
 `check_row_order=False`) and `test_group_by_first_nondet_24278` (it compares only
 the sum of collected group indices). The harness still checks the full row
 multiset in both cases; unordered grouping can change group order on each run.

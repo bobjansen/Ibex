@@ -39,12 +39,14 @@ class Plugin:
             random_rank = item.nodeid in self.random_rank_tests
             if random_rank:
                 row["comparison_policy"] = {"random_rank": "unseeded ties within exact min/max bounds"}
-            probe = Probe(pl.LazyFrame.collect, check_row_order=unordered is None,
+            probe = Probe(pl.LazyFrame.collect, check_row_order=not isinstance(unordered, str),
+                          unordered_queries=unordered["queries"] if isinstance(unordered, dict) else (),
                           allowed_rows=selection["allowed_rows"] if selection else None, random_rank=random_rank)
             if selection:
                 row["comparison_policy"] = {"unordered_selection": selection}
             if unordered is not None:
-                row["comparison_policy"] = {"check_row_order": False, "reason": unordered}
+                row["comparison_policy"] = ({"unordered_queries": unordered["queries"], "reason": unordered["reason"]}
+                                            if isinstance(unordered, dict) else {"check_row_order": False, "reason": unordered})
             def collect(frame, *args, **kwargs):
                 return probe.collect(frame, *args, **kwargs)
             with patch.object(pl.LazyFrame, "collect", collect):

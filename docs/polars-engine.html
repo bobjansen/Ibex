@@ -245,7 +245,7 @@ pl.Config.<span class="fn-name">set_engine_affinity</span>(<span class="str">"au
           <li>Column-key <code>group_by</code> with <code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>count</code>, <code>len</code>, <code>n_unique</code>, <code>first</code>/<code>last</code>, <code>median</code>, <code>std</code> (ddof 1), Pearson <code>corr</code> and its square, including the null-on-empty sum <code>pl.when(x.count() &gt; 0).then(x.sum())</code>.</li>
           <li>Equality joins (<code>inner</code>, <code>left</code>, <code>right</code>, <code>full</code>, <code>semi</code>, <code>anti</code>), cross joins, composite keys and suffixes.</li>
           <li>Per-group rows: <code>group_by(...).head(n)</code>, and <code>agg(pl.col(x).top_k(k)).explode(...)</code> on a numeric column.</li>
-          <li>Sorting, <code>unique</code>, <code>slice</code>/<code>head</code>/<code>tail</code>, rounding, string slicing and <code>starts_with</code>/<code>ends_with</code>/<code>contains</code>, Date years.</li>
+          <li>Sorting, scalar <code>sort_by(...).first()</code> and <code>.last()</code> globally or per group, <code>unique</code>, <code>slice</code>/<code>head</code>/<code>tail</code>, rounding, string slicing and <code>starts_with</code>/<code>ends_with</code>/<code>contains</code>, Date years.</li>
           <li>Integer, float, Boolean, String, Categorical, Date, Time, Datetime and Duration columns. Time-of-day columns preserve nanoseconds in rolling ranks, clock components and local Parquet reads and writes.</li>
         </ul>
       </article>

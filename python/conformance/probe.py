@@ -12,9 +12,10 @@ from ibex_polars import IbexEngine
 
 
 class Probe:
-    def __init__(self, original, *, check_row_order=True, allowed_rows=None, random_rank=False):
+    def __init__(self, original, *, check_row_order=True, unordered_queries=(), allowed_rows=None, random_rank=False):
         self.original = original
         self.check_row_order = check_row_order
+        self.unordered_queries = unordered_queries
         self.allowed_rows = allowed_rows
         self.random_rank = random_rank
         self.events = []
@@ -83,7 +84,8 @@ class Probe:
                                     assert draw is not None and low <= draw <= high, "random rank outside tie"
                         result = "matching_random_rank_contract"
                     elif self.allowed_rows is None:
-                        assert_frame_equal(candidate, reference, check_row_order=self.check_row_order,
+                        ordered = self.check_row_order and event["query"] not in self.unordered_queries
+                        assert_frame_equal(candidate, reference, check_row_order=ordered,
                                            rel_tol=1e-12, abs_tol=1e-9)
                     else:
                         # An explicitly pinned unordered unique+slice test may

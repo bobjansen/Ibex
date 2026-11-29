@@ -15,7 +15,7 @@ from conformance.run import support_regressions, upstream_digest
 
 
 class ProbeTests(unittest.TestCase):
-    def compare(self, *, reference=None, candidate=None, error=None, calls=1, reference_error=None, check_row_order=True, allowed_rows=None, random_rank=False):
+    def compare(self, *, reference=None, candidate=None, error=None, calls=1, reference_error=None, check_row_order=True, unordered_queries=(), allowed_rows=None, random_rank=False):
         import ibex_pyarrow
         reference = pl.DataFrame({"x": [1]}) if reference is None else reference
         candidate = reference if candidate is None else candidate
@@ -32,7 +32,8 @@ class ProbeTests(unittest.TestCase):
                 raise reference_error
             return reference
 
-        probe = Probe(collect, check_row_order=check_row_order, allowed_rows=allowed_rows, random_rank=random_rank)
+        probe = Probe(collect, check_row_order=check_row_order, unordered_queries=unordered_queries,
+                      allowed_rows=allowed_rows, random_rank=random_rank)
         with patch("conformance.probe.IbexEngine", return_value=engine), \
                 patch.object(ibex_pyarrow, "execute_pipeline", return_value=None):
             try:
@@ -69,6 +70,13 @@ class ProbeTests(unittest.TestCase):
         for values, status in (([2, 1], "pass"), ([3, 1], "mismatch")):
             event, _ = self.compare(reference=pl.DataFrame({"x": [1, 2]}),
                                     candidate=pl.DataFrame({"x": values}), check_row_order=False)
+            self.assertEqual(event["status"], status)
+
+    def test_row_order_exception_applies_only_to_named_query(self):
+        for ordinals, values, status in (([1], [2, 1], "pass"), ([2], [2, 1], "mismatch"),
+                                         ([1], [2, 3], "mismatch")):
+            event, _ = self.compare(reference=pl.DataFrame({"x": [1, 2]}),
+                                    candidate=pl.DataFrame({"x": values}), unordered_queries=ordinals)
             self.assertEqual(event["status"], status)
 
     def test_pinned_unseeded_rolling_ranks(self):

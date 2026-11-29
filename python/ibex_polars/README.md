@@ -183,6 +183,14 @@ Keys sort lexicographically with the requested direction and null placement.
 Ties keep their input order. Windows also support zero-based row numbers with
 `pl.int_range(pl.len())` and one-based row numbers with `pl.int_range(1, pl.len() + 1)`. Results return to their original row positions. Numeric columns
 support forward cumulative sums (integer and Float64) and literal-offset shifts.
+Scalar `sort_by(...).first()` and `.last()` can return a payload globally, per
+group, or broadcast over a partition. For example,
+`pl.col("price").sort_by("time", maintain_order=True).last()` picks the last input row at the latest
+time, with the default nulls-first ordering. A null price on that row stays
+null. When a reduction requests a single endpoint under one shared ordering,
+Ibex can use native top-one selection. Explicit single-key `min_by` and
+`max_by` skip null keys.
+
 Ranks support average, min, max, dense and ordinal ties. Unweighted fixed-size
 sums and means support Boolean, integer, Float32 and Float64 columns, trailing
 or centered frames, and `min_samples` from zero to the window size. Only

@@ -16,6 +16,27 @@ those cores, and both engines get the same budget (`IBEX_CORES` and
 `POLARS_MAX_THREADS`). Every result is checked against Polars before timing.
 Raw samples stay on the measuring machine; they are not versioned.
 
+## Full suite at `136b9880` (2026-11-29)
+
+All 77 cases passed validation on one and eight P-cores with Polars 2.2.0
+and the 3.2 GHz frequency lock. Ratios below are geometric means of per-case
+IbexEngine time divided by Polars streaming time. Preparation is outside the
+timed collections. H2O uses each query's minimum of five runs after warmup.
+PDS-H uses medians over six interleaved rounds.
+
+| Suite | Cases | 1 core ratio | Ibex faster | 8 cores ratio | Ibex faster |
+|---|---:|---:|---:|---:|---:|
+| H2O groupby, 10M rows, five data shapes | 50 | 0.45× | 45/50 | 0.61× | 41/50 |
+| H2O joins, 10M rows | 5 | 0.78× | 4/5 | 1.10× | 2/5 |
+| PDS-H, scale 10 | 22 | 0.92× | 15/22 | 0.95× | 12/22 |
+
+The PDS-H checkout was `401908a3` with the Q16 prefix correction
+`str.starts_with("MEDIUM POLISHED")` applied for both engines. Across the
+22 queries the summed medians were 43.30 s for Ibex and 48.27 s for Polars
+on one core, and 6.61 s and 6.95 s on eight. Q16 took 85.7 ms and 64.8 ms
+on eight cores. H2O groupby Q10 was slower in Ibex on all five data shapes
+on both core budgets.
+
 ## PDS-H through `IbexEngine` (scale 10)
 
 Upstream `polars-benchmark` query functions, unchanged, on upstream-generated

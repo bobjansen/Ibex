@@ -1037,7 +1037,8 @@ class Adapter:
 
         def may_have_nulls(column):
             kind, table = frame._source
-            return bool(frame._steps or kind != "table" or table[column._name].null_count)
+            return bool(frame._steps or kind != "table" or column._name not in table.column_names
+                        or table[column._name].null_count)
 
         def input_column(expr):
             # Explicit min_by/max_by masks the payload for an all-null key.

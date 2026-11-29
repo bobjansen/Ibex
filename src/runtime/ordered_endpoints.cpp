@@ -84,6 +84,8 @@ struct MixedEnds {
     }
 };
 
+constexpr std::size_t dense_group_slots = 256;
+
 // A pair of physical category codes may distinguish two equal labels. This
 // only retains extra candidates: final grouping compares the gathered labels.
 struct EndpointPairHash {
@@ -94,7 +96,7 @@ struct EndpointPairHash {
     }
 };
 
-template <typename Ends, typename KeyAt, typename Compare,
+template <typename Ends, bool DenseCodes = false, typename KeyAt, typename Compare,
           typename GroupValue = std::invoke_result_t<KeyAt, std::size_t>,
           typename Hash = robin_hood::hash<GroupValue>>
 auto endpoint_candidates(const Table& input, const ValidityBitmap* validity, const KeyAt& key_at,
@@ -109,7 +111,7 @@ auto endpoint_candidates(const Table& input, const ValidityBitmap* validity, con
         constexpr bool integer_pair =
             std::is_same_v<GroupValue, std::pair<std::int64_t, std::int64_t>>;
         constexpr std::size_t dense_slots =
-            integer_pair ? 1024 : (std::is_integral_v<GroupValue> ? 256 : 0);
+            integer_pair ? 1024 : (std::is_integral_v<GroupValue> ? dense_group_slots : 0);
         // NOLINTNEXTLINE(misc-const-correctness)
         std::array<Ends, dense_slots> dense;
         // NOLINTNEXTLINE(misc-const-correctness)
@@ -118,7 +120,9 @@ auto endpoint_candidates(const Table& input, const ValidityBitmap* validity, con
         Ends null_group;
         std::size_t distinct = 0;
         const auto slot = [&](GroupValue key) -> Ends& {
-            if constexpr (std::is_integral_v<GroupValue>) {
+            if constexpr (DenseCodes) {
+                return dense[static_cast<std::size_t>(key)];
+            } else if constexpr (std::is_integral_v<GroupValue>) {
                 const auto index = static_cast<std::uint64_t>(key);
                 if (index < dense.size()) {
                     return dense[static_cast<std::size_t>(index)];
@@ -196,6 +200,15 @@ template <typename Ends, typename Compare>
 auto scan_endpoint_groups(const Table& input, const ColumnEntry& group,
                           const ExecutionContext& exec, const Compare& compare)
     -> std::optional<std::vector<std::size_t>> {
+    // A small resident dictionary proves that every valid code fits a slot.
+    // Null rows bypass the lookup before their code is read.
+    if (const auto* cats = std::get_if<Column<Categorical>>(group.column.get());
+        cats && cats->dictionary_size() != 0 && cats->dictionary_size() <= dense_group_slots) {
+        const auto* codes = cats->codes_data();
+        return endpoint_candidates<Ends, true>(
+            input, group.validity ? &*group.validity : nullptr,
+            [codes](std::size_t row) { return codes[row]; }, exec, compare);
+    }
     return with_endpoint_group(group, [&](const auto& groups) {
         return endpoint_candidates<Ends>(
             input, group.validity ? &*group.validity : nullptr,

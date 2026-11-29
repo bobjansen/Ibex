@@ -334,7 +334,7 @@ class Adapter:
             raise NotImplementedError("window range must span its partition")
         return Expr("window_row_number", (begin.value,))
 
-    def _scalar_sort_operand(self, node):
+    def _scalar_operand(self, node):
         operand = self.visitor.view_expression(node)
         kind = type(operand).__name__
         if kind == "Literal":
@@ -805,7 +805,7 @@ class Adapter:
                 expr = ibex.lit(0) - args[0]
             else:
                 raise NotImplementedError(f"unsupported function {value.function_data}")
-        elif kind == "Sort" and self._scalar_sort_operand(value.expr):
+        elif kind == "Sort" and self._scalar_operand(value.expr):
             expr = self.expression(value.expr)
         elif kind in ("Sort", "SortBy"):
             raise NotImplementedError("expression sort outside a shared projection")
@@ -992,6 +992,52 @@ class Adapter:
             frame = frame._append("window", (keys, tuple(values), ordering))
         return frame, fields
 
+    def _exploded_scalar_projection(self, frame, fields):
+        view = self.visitor.view_expression
+        keys = None
+        reductions = []
+        literals = []
+        projected = []
+        occupied = set(self.visitor.get_schema()) | {field.output_name for field in fields}
+        for i, field in enumerate(fields):
+            window = view(field.node)
+            if (type(window).__name__ != "Window" or getattr(window.options, "kind", None) != "explode"
+                    or window.order_by is not None):
+                raise NotImplementedError("scalar explode projection requires unordered explode windows")
+            partition = [view(key) for key in window.partition_by]
+            if not partition or any(type(key).__name__ != "Column" for key in partition):
+                raise NotImplementedError("scalar explode windows require column partition keys")
+            names = [key.name for key in partition]
+            if keys is not None and names != keys:
+                raise NotImplementedError("scalar explode windows require a shared partition")
+            keys = names
+            node = window.function
+            child = view(node)
+            if type(child).__name__ == "Sort":
+                node = child.expr
+            if not self._scalar_operand(node):
+                raise NotImplementedError("explode window requires a scalar reduction or literal")
+            expr = self.expression(node)
+            name = f"_ibex_explode_{i}"
+            while name in occupied:
+                name += "_"
+            occupied.add(name)
+            if type(view(node)).__name__ == "Literal":
+                literals.append(expr.alias(name))
+            else:
+                reductions.append(expr.alias(name))
+            projected.append(ibex.col(name).alias(field.output_name))
+
+        if reductions:
+            # Explode emits groups in order of first appearance.
+            frame = self._aggregate_projection(frame, reductions, keys=keys, maintain_order=True)
+        else:
+            # Literal-only explode emits one row for any nonempty input.
+            frame = frame.head(1)
+        if literals:
+            frame = frame._append("hstack", tuple(literals))
+        return frame.select(projected)
+
     def _aggregate_projection(self, frame, fields, *, keys=None, maintain_order=False):
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
@@ -1083,7 +1129,7 @@ class Adapter:
                 _, last, reverse = sort.sort_options
                 order = self._sort_keys(sort.by, reverse, last)
             elif type(sort).__name__ == "Sort":
-                if self._scalar_sort_operand(sort.expr):
+                if self._scalar_operand(sort.expr):
                     return None
                 _, last, reverse = sort.options
                 order = self._sort_keys([sort.expr], [reverse], [last])
@@ -1669,6 +1715,8 @@ class Adapter:
                     ordered = None
                 if ordered is not None:
                     frame = ordered
+                elif type(value).__name__ == "Window" and getattr(value.options, "kind", None) == "explode":
+                    frame = self._exploded_scalar_projection(frame, node.expr)
                 elif (len(node.expr) == 1 and type(value).__name__ == "Function" and len(value.input) == 1
                         and len(value.function_data) == 2 and value.function_data[0] == "unique"
                         and type(value.function_data[1]) is bool):

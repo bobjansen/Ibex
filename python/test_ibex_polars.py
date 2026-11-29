@@ -60,6 +60,24 @@ class EngineTests(unittest.TestCase):
                 self.equal(frame.group_by("g", maintain_order=True).agg(ordered), options=opts)
                 self.equal(frame.select(ordered.over("g")), options=opts)
 
+    def test_exploded_scalar_window_projection(self):
+        data = pl.DataFrame({"g": [2, None, 2, 2, None, 1], "h": [0, 0, 1, 0, 0, 1],
+                             "x": [5, 1, None, 3, 9, None], "_ibex_explode_0": range(6)})
+        def explode(expr):
+            return expr.over(["g", "h"], mapping_strategy="explode")
+        for frame in (data.lazy(), data.clear().lazy()):
+            for opts in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                self.equal(frame.select(g=explode(pl.col("x").first()), n=explode(pl.len()),
+                                        k=explode(pl.lit(7))), options=opts)
+                self.equal(frame.select(a=explode(pl.lit("v")), b=explode(pl.lit(4).sort())),
+                           options=opts)
+        for query in (data.lazy().select(explode(pl.col("x"))),
+                      data.lazy().select(explode(pl.len()), pl.col("x")),
+                      data.lazy().select(explode(pl.len()), pl.col("x").max().over("g", mapping_strategy="explode")),
+                      data.lazy().select(pl.col("x").first().over("g", order_by="h", mapping_strategy="explode"))):
+            with self.assertRaises(NotImplementedError):
+                self.engine.explain(query)
+
     def test_window_order_restores_input_positions(self):
         frame = pl.LazyFrame({"g": [1, 2, 1, 1, 2], "k": [2, 3, None, 2, 1], "v": range(5)})
         for descending in (False, True):

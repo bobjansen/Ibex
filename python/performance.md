@@ -65,6 +65,28 @@ payload. Warm public collection medians on eight cores, in milliseconds:
 The grouped endpoint query lowered to a full sort followed by a grouped
 first/last reduction. Direct execution took 24.6 ms.
 
+At `eedeab92`, the runtime scans each worker's input range once for the
+first and last payload rows under a shared sort key. It gathers and sorts
+the candidate rows to preserve tie and group order. The same million-row
+query, `group_by("g").agg(first=x.sort_by("k").first(), last=x.sort_by("k").last())`,
+gave the following warm collection medians in milliseconds. The before and
+after builds ran in ABBA order, with eight alternating collections per engine
+in each process. The Polars column uses the runs paired with the new build.
+
+| P-cores | Ibex before | Ibex after | Polars streaming |
+|---:|---:|---:|---:|
+| 1 | 51.07 | 4.49 | 9.55 |
+| 8 | 24.72 | 1.66 | 2.03 |
+
+Group cardinality matters. With 100,000 rows drawn from 100,000 possible
+groups, the runtime falls back to the full sort. On eight cores this took
+26.35 ms against 25.61 ms before and 2.24 ms for Polars.
+
+Across the 636 upstream sorting comparisons, the eight-core geometric mean
+Ibex/Polars time ratio was 1.36× through the adapter and 0.69× direct.
+The 128 mixed-order endpoint comparisons measured 4.70× and 3.37×.
+Their generated plans still perform separate sorts for different orders.
+
 ## PDS-H through `IbexEngine` (scale 10)
 
 Upstream `polars-benchmark` query functions, unchanged, on upstream-generated

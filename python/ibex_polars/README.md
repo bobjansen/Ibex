@@ -128,6 +128,13 @@ Mixed per-column row selections and nondefault scan-limit policies remain
 unsupported. Polars' own LazyFrame indexing restrictions still apply before
 translation; the independent API additionally supports full Python slicing.
 
+Flat projections support `sort()` or `sort_by(...)` followed by `head`, `tail`,
+or a literal `slice`. Multiple projected values can share the same keys,
+directions, null placement, and slice. For example,
+`trades.select(pl.col("price").sort_by("time", descending=True).slice(5, 10))`
+uses native TopK to keep the fifteen latest rows and returns prices from the
+sixth through fifteenth rows. Negative offsets count back from the end.
+
 A select containing only `column.unique(maintain_order=...)` is translated to
 a one-column projection and native distinct. Multiple independently sized
 projection expressions and grouped list-valued uniqueness remain unsupported.

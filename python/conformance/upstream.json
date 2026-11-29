@@ -1158,7 +1158,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Int64-streaming]": [
       1,
@@ -1166,7 +1168,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Float32-in-memory]": [
       1,
@@ -1174,7 +1178,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Float32-streaming]": [
       1,
@@ -1182,7 +1188,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Float64-in-memory]": [
       1,
@@ -1190,7 +1198,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Float64-streaming]": [
       1,
@@ -1198,7 +1208,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[String-in-memory]": [
       1,
@@ -1206,7 +1218,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[String-streaming]": [
       1,
@@ -1214,7 +1228,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Boolean-in-memory]": [
       1,
@@ -1222,7 +1238,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Boolean-streaming]": [
       1,
@@ -1230,7 +1248,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Date-in-memory]": [
       1,
@@ -1238,7 +1258,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Date-streaming]": [
       1,
@@ -1246,7 +1268,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Categorical-in-memory]": [
       1,
@@ -1254,7 +1278,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[Categorical-streaming]": [
       1,
@@ -1262,7 +1288,9 @@
       3,
       4,
       5,
-      6
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_sort.py::test_sort_by_first_last_streaming_evictions[by0]": [
       1,

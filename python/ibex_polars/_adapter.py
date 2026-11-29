@@ -1012,6 +1012,63 @@ class Adapter:
             frame = frame._append("window", (keys, tuple(values), ordering))
         return frame, fields
 
+    def _rolling_group_edges(self, frame, node, schema):
+        rolling = node.options.rolling
+        index = rolling.index_column
+        source = self.visitor.view_current_node()
+        period = rolling.period
+        width = period[3]
+        if (node.keys or type(source).__name__ != "MapFunction" or source.function[:2] != ("row_index", index)
+                or period != (0, 0, 0, width, True, False) or not 0 < width < 2**63
+                or rolling.offset != (0, 0, 0, width, True, True) or rolling.closed_window != "right"):
+            raise NotImplementedError("rolling ordered reductions require a trailing generated row index")
+
+        view = self.visitor.view_expression
+        masks = {}
+        occupied = set(self.visitor.get_schema()) | set(schema)
+        inputs = []
+        fields = [ibex.col(index)]
+        for field in node.aggs:
+            agg = view(field.node)
+            if type(agg).__name__ != "Agg" or agg.name not in ("first", "last"):
+                raise NotImplementedError("rolling group requires explicit sorted endpoints")
+            order = view(agg.arguments[0])
+            if agg.options not in (None, False):
+                raise NotImplementedError("unsupported rolling endpoint options")
+            mask = ()
+            if type(order).__name__ == "Sort":
+                _, nulls_last, descending = order.options
+                payload = view(order.expr)
+                if type(payload).__name__ == "Filter":
+                    predicate = payload.by
+                    if predicate not in masks:
+                        name = f"_ibex_rolling_mask_{len(masks)}"
+                        while name in occupied:
+                            name += "_"
+                        occupied.add(name)
+                        keep = self.expression(predicate)
+                        if keep._aggregate or not keep._row_reference:
+                            raise NotImplementedError("rolling filter requires a row predicate")
+                        inputs.append(keep.alias(name))
+                        masks[predicate] = ibex.col(name)
+                    mask = (masks[predicate],)
+                    payload = view(payload.input)
+                key = payload
+            elif type(order).__name__ == "SortBy" and len(order.by) == 1:
+                _, (nulls_last,), (descending,) = order.sort_options
+                payload = view(order.expr)
+                key = view(order.by[0])
+            else:
+                raise NotImplementedError("rolling group requires explicit sorted endpoints")
+            if type(payload).__name__ != "Column" or type(key).__name__ != "Column":
+                raise NotImplementedError("rolling sorted endpoints require column operands")
+            flags = int(agg.name == "last") | (int(descending) << 1) | (int(nulls_last) << 2)
+            args = (ibex.col(payload.name), ibex.col(key.name), width, flags, *mask)
+            fields.append(Expr("polars_rolling_edge", args).alias(field.output_name))
+        if inputs:
+            frame = frame._append("hstack", tuple(inputs))
+        return frame.select(fields)
+
     def _exploded_scalar_projection(self, frame, fields):
         view = self.visitor.view_expression
         keys = None
@@ -1760,6 +1817,10 @@ class Adapter:
                 expressions = tuple(self.named(expr) for expr in node.exprs)
                 frame, expressions = self._window_fields(frame, expressions, schema)
                 frame = self._hstack(frame, expressions, list(schema), node_id)
+            elif kind == "GroupBy" and node.options.rolling is not None and not node.apply:
+                frame = self._rolling_group_edges(frame, node, schema)
+                if node.options.slice is not None:
+                    frame = frame.slice(*node.options.slice)
             elif kind == "GroupBy":
                 if node.apply or any(getattr(node.options, name) is not None for name in ("dynamic", "rolling")):
                     raise NotImplementedError("group UDFs and dynamic/rolling groups are unsupported")

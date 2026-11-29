@@ -292,6 +292,7 @@ _RETRY_WITHOUT = {
     # become an ordinary extremum whose native reduction requires numbers.
     "min currently requires an Int64 or Float64 row expression": "simplify_expression",
     "max currently requires an Int64 or Float64 row expression": "simplify_expression",
+    "rolling group requires explicit sorted endpoints": "simplify_expression",
     "filtered extremum": "simplify_expression",
     "unsupported extrema options": "simplify_expression",
     "min with propagate_nulls": "simplify_expression",

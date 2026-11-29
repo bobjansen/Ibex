@@ -11,6 +11,9 @@ inline auto is_polars_rolling(std::string_view name) -> bool {
            name == "__ibex_rolling_sum_by" || name == "__ibex_rolling_mean_by";
 }
 
+[[nodiscard]] auto polars_rolling_edge(const ir::CallExpr& call, const Table& input)
+    -> std::expected<ComputedColumn, std::string>;
+
 struct RollingPartitions {
     std::span<const std::size_t> rows;
     std::span<const std::size_t> offsets;

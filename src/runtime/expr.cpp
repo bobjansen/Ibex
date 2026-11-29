@@ -1896,6 +1896,12 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                           return polars_rolling_column(call, input, partitions);
                                       }},
         };
+        auto edge = polars_rolling;
+        edge.min_args = 4;
+        edge.exec = TransformExec{
+            .column_eval = [](const ir::CallExpr& call, const Table& input, std::size_t,
+                              const ColumnEvalCtx&) { return polars_rolling_edge(call, input); }};
+        m.emplace("__ibex_rolling_edge", edge);
         auto rank = polars_rolling;
         rank.max_args += 2;
         m.emplace("__ibex_rolling_rank", rank);

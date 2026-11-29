@@ -3,6 +3,7 @@
 #include "polars_rolling.hpp"
 
 #include <ibex/core/column.hpp>
+#include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <limits>
 #include <optional>
@@ -456,6 +458,81 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
 }
 
 }  // namespace
+
+auto polars_rolling_edge(const ir::CallExpr& call, const Table& input)
+    -> std::expected<ComputedColumn, std::string> {
+    if (call.args.size() != 4 && call.args.size() != 5)
+        return std::unexpected("invalid rolling edge arguments");
+    const auto column = [&](std::size_t i) {
+        const auto* ref = ir::as_column_ref(*call.args[i]);
+        return ref ? input.find_entry(ref->name) : nullptr;
+    };
+    const auto integer = [&](std::size_t i) {
+        const auto* lit = std::get_if<ir::Literal>(&call.args[i]->node);
+        return lit ? std::get_if<std::int64_t>(&lit->value) : nullptr;
+    };
+    const auto* payload = column(0);
+    const auto* key = column(1);
+    const auto* width = integer(2);
+    const auto* options = integer(3);
+    const auto* mask = call.args.size() == 5 ? column(4) : nullptr;
+    const auto* keep = mask ? std::get_if<Column<bool>>(&*mask->column) : nullptr;
+    if (!payload || !key || !width || *width <= 0 || !options || *options < 0 || *options > 7 ||
+        (call.args.size() == 5 && !keep))
+        return std::unexpected("invalid rolling edge columns or options");
+
+    const bool last = (*options & 1) != 0;
+    const bool descending = (*options & 2) != 0;
+    const bool nulls_last = (*options & 4) != 0;
+    const bool prefer_null = last ? nulls_last : !nulls_last;
+    const bool prefer_smaller = last ? descending : !descending;
+    const auto rows = input.rows();
+    const auto span = std::cmp_less(*width, rows) ? static_cast<std::size_t>(*width) : rows;
+    std::vector<std::size_t> winners(rows, rows);
+    if (std::holds_alternative<Column<Decimal>>(*key->column))
+        return std::unexpected("unsupported decimal rolling edge key");
+    std::visit(
+        [&](const auto& values) {
+            if constexpr (!std::is_same_v<std::decay_t<decltype(values)>, Column<Decimal>>) {
+                const auto better = [&](std::size_t a, std::size_t b) {
+                    const bool a_null = key->validity && !(*key->validity)[a];
+                    const bool b_null = key->validity && !(*key->validity)[b];
+                    if (a_null != b_null)
+                        return a_null == prefer_null;
+                    if (a_null)
+                        return last;
+                    const auto lhs = values[a];
+                    const auto rhs = values[b];
+                    int cmp = 0;
+                    if constexpr (std::is_same_v<decltype(lhs), const double>)
+                        cmp = order_compare_double(lhs, rhs);
+                    else
+                        cmp = (lhs > rhs) - (lhs < rhs);
+                    return cmp == 0 ? last : (prefer_smaller ? cmp < 0 : cmp > 0);
+                };
+                // Each candidate enters and leaves the deque at most once.
+                std::deque<std::size_t> candidates;
+                for (std::size_t row = 0; row < rows; ++row) {
+                    if (row >= span && !candidates.empty() && candidates.front() <= row - span)
+                        candidates.pop_front();
+                    if (!keep || ((!mask->validity || (*mask->validity)[row]) && (*keep)[row])) {
+                        while (!candidates.empty() && better(row, candidates.back()))
+                            candidates.pop_back();
+                        candidates.push_back(row);
+                    }
+                    if (!candidates.empty()) {
+                        const auto winner = candidates.front();
+                        if (!payload->validity || (*payload->validity)[winner])
+                            winners[row] = winner;
+                    }
+                }
+            }
+        },
+        *key->column);
+    auto [result, validity] =
+        gather_column_with_nulls(*payload->column, winners.data(), rows, rows, nullptr);
+    return ComputedColumn{.column = std::move(result), .validity = std::move(validity)};
+}
 
 auto polars_rolling_column(const ir::CallExpr& call, const Table& input,
                            RollingPartitions partitions)

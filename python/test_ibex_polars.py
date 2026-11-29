@@ -146,6 +146,24 @@ class EngineTests(unittest.TestCase):
                     lo=e.first(), hi=e.last(), other=f.first(), original=v.first()), options=opts)
                 self.equal(frame.select("g", lo=e.first().over("g"), hi=e.last().over("g")), options=opts)
 
+    def test_sorted_rolling_group_endpoints(self):
+        data = pl.DataFrame({"k": [None, 3., 3., float("nan"), None, -1., -1.],
+                             "v": ["p", "q", None, "s", "t", "u", "v"],
+                             "keep": [True, None, True, False, False, False, True]})
+        for frame in (data.lazy(), data.clear().lazy()):
+            indexed = frame.with_row_index("t", offset=9)
+            for width in (1, 3, 20):
+                ordered = pl.col("v").sort_by("k", maintain_order=True, nulls_last=True)
+                filtered = pl.col("k").filter("keep").sort(descending=True)
+                query = indexed.rolling("t", period=f"{width}i").agg(
+                    lo=ordered.first(), hi=ordered.last(), filtered=filtered.first())
+                for opts in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                    self.equal(query, options=opts)
+        # Gaps change an index-duration window's membership.
+        sparse = data.lazy().with_row_index("t").filter(pl.col("t") != 2)
+        with self.assertRaises(NotImplementedError):
+            self.engine.explain(sparse.rolling("t", period="3i").agg(pl.col("k").sort().last()))
+
     def test_ordered_single_endpoint(self):
         frame = pl.LazyFrame({"g": [2, 1, 2, 1, 3, 3], "t": [1, None, 1, 2, None, None],
                               "v": ["a", None, None, "d", "e", "f"], "_ibex_window_0": range(6)})

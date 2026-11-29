@@ -1040,6 +1040,13 @@ class Adapter:
             return bool(frame._steps or kind != "table" or table[column._name].null_count)
 
         def input_column(expr):
+            # Explicit min_by/max_by masks the payload for an all-null key.
+            # A bound Arrow column with no nulls can use the payload directly.
+            if expr._op == "case":
+                condition, yes, no = expr._args
+                if (condition._op == "is_null" and yes._op == "null"
+                        and condition._args[0]._op == "col" and not may_have_nulls(condition._args[0])):
+                    return input_column(no)
             if expr._op == "col":
                 return expr._name
             if id(expr) not in prepared:

@@ -335,14 +335,15 @@ class EngineTests(unittest.TestCase):
                 self.equal(frame.select("g", lo=e.first().over("g"), hi=e.last().over("g")), options=opts)
 
     def test_mixed_order_endpoints_share_groups(self):
-        # Distinguish the first tied maximum (max_by) from the last stable
-        # sorted row. Include an all-null key group and a null winning payload.
+        # Explicit min_by/max_by may return either tied payload. Give them
+        # equal quotes while the stable sort sees distinguishable rows.
         data = pl.DataFrame({"g": [1, None, 1, 2, None, 1, 1, 2],
                              "k": [2., float("nan"), 2., None, -0., None, -1., None],
                              "t": [2, 0, 1, 0, 1, 3, 0, 0],
-                             "x": ["A", "B", "C", "D", None, "F", "G", "H"]})
+                             "x": ["A", "B", "C", "D", None, "F", "G", "H"],
+                             "quote": ["A", "B", "A", "D", None, "F", "G", "H"]})
         x = pl.col("x")
-        edges = [x.min_by("k").alias("minimum"), x.max_by("k").alias("maximum"),
+        edges = [pl.col("quote").min_by("k").alias("minimum"), pl.col("quote").max_by("k").alias("maximum"),
                  x.sort_by("k", nulls_last=False, maintain_order=True).last().alias("last_tie"),
                  x.sort_by(["k", "t"], descending=[True, False], nulls_last=True, maintain_order=True).first().alias("two_keys")]
         for frame in (data.lazy(), data.clear().lazy()):

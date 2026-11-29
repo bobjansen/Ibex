@@ -67,6 +67,10 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return render(args[0])
         if op == "null":
             return "NULL"
+        if op == "fill_null":
+            return f"coalesce({render(args[0])}, {render(args[1])})"
+        if op in ("fill_forward", "fill_backward"):
+            return f"{op}({render(args[0])})"
         if op == "case":
             predicate, truthy, falsy = args
             left, right = render(truthy), render(falsy)
@@ -764,6 +768,15 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             return dtype(args[0])
         if op == "null":
             return pa.null()
+        if op in ("fill_forward", "fill_backward"):
+            return dtype(args[0])
+        if op == "fill_null":
+            left, right = (dtype(arg) for arg in args)
+            if left == right or pa.types.is_null(right):
+                return left
+            if pa.types.is_null(left):
+                return right
+            raise NotImplementedError("fill_null requires operands of the same native type")
         if op == "case":
             if dtype(args[0]) != pa.bool_():
                 raise TypeError("conditional predicate must be Boolean")

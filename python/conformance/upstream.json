@@ -2378,6 +2378,9 @@
     ],
     "tests/unit/operations/test_group_by.py::test_group_by_drop_nans_reduction_30823[cols0-True-streaming]": [
       1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_22328": [
+      1
     ]
   },
   "unordered_tests": {

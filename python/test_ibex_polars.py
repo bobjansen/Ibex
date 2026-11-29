@@ -112,6 +112,37 @@ class EngineTests(unittest.TestCase):
                               "x": [nan, nan, 5., None, None, -2., nan]})
         self.equal(frame.select(lo=pl.col("x").min().over("g"), hi=pl.col("x").max().over("g")))
 
+    def test_grouped_fill_null(self):
+        data = pl.DataFrame({"g": [1, 2, 1, 3, 1, 2, None, None],
+                             "t": [3, 2, 1, 1, 2, 1, 2, 1],
+                             "x": [float("nan"), None, 2., None, None, 3., -0., 0.]})
+        x = pl.col("x")
+        for frame in (data.lazy(), data.clear().lazy()):
+            self.equal(frame.select(x.fill_null(0), row=x.fill_null(pl.col("t").cast(pl.Float64))))
+            self.equal(frame.select(global_mean=x.fill_null(x.mean()),
+                                    group_mean=x.fill_null(x.mean()).over("g"),
+                                    group_max=x.fill_null(x.max().over("g"))))
+            self.equal(frame.group_by("g", maintain_order=True).agg(
+                total=x.fill_null(x.mean()).sum(), first_filled=x.forward_fill().sum()))
+            for direction in ("forward", "backward"):
+                filled = x.fill_null(strategy=direction)
+                for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                    self.equal(frame.select(filled, by_group=filled.over("g"),
+                                            ordered=filled.over("g", order_by="t")), options=flags)
+                    self.equal(frame.select((filled + 1).mean().over("g", order_by="t")), options=flags)
+            self.equal(frame.select(low=x.fill_null(strategy="min").over("g"),
+                                    high=x.fill_null(strategy="max").over("g"),
+                                    first=x.fill_null(x.first()).over("g", order_by="t")))
+
+    def test_directional_fill_across_chunks(self):
+        data = pl.concat([pl.DataFrame({"g": [1, 2], "x": pl.Series(v, dtype=pl.String)})
+                          for v in (["old", None], [None, None], [None, "new"])], rechunk=False)
+        x = pl.col("x")
+        self.equal(data.lazy().select(x.forward_fill(), back=x.backward_fill(),
+                                      grouped=x.forward_fill().over("g"), next=x.backward_fill().over("g")))
+        with self.assertRaises(NotImplementedError):
+            data.lazy().select(x.forward_fill(limit=1).over("g")).collect(engine=self.engine)
+
     def test_string_extrema(self):
         data = pl.DataFrame({"g": [2, 1, 2, 1, 3, 2], "s": ["é", "", "z", None, None, "aa"]})
         for frame in (data.lazy(), data.clear().lazy()):

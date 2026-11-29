@@ -179,6 +179,7 @@ class Adapter:
         self.nodes = {}
         self.expressions = {}
         self.has_windows = False
+        self.has_fills = False
         self.frame_length_columns = {}
         self.sort_pruning_predicates = set()
 
@@ -655,6 +656,45 @@ class Adapter:
                 raise NotImplementedError(f"unsupported cast to {value.dtype} with options {value.options}")
         elif kind == "Function":
             name = str(value.function_data[0]).split(".")[-1]
+            if name in ("fill_null", "fill_null_with_strategy"):
+                self.has_fills = True
+                child = self.expression(value.input[0])
+                dtype = self.visitor.get_dtype(value.input[0])
+                if value.function_data == ("fill_null",) and len(value.input) == 2:
+                    replacement = self.expression(value.input[1])
+                elif len(value.function_data) == 3 and value.function_data[2] is None:
+                    strategy = value.function_data[1]
+                    if strategy in ("forward", "backward") and child._op == "col" and dtype in (
+                            *_INTEGER_LAYOUTS, pl.Float32, pl.Float64, pl.Boolean, pl.String, pl.Date):
+                        self.has_windows = True
+                        expr = Expr("fill_" + strategy, (child,))
+                        self.expressions[key] = expr
+                        return expr
+                    if strategy == "mean" and dtype == pl.Float64:
+                        replacement = Expr("mean", (child,))
+                    elif strategy in ("min", "max") and dtype in (*_INTEGER_LAYOUTS, pl.Float64):
+                        replacement = Expr(strategy, (child,))
+                    elif strategy in ("zero", "one") and dtype in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64, pl.Boolean):
+                        number = int(strategy == "one")
+                        replacement = ibex.lit(bool(number) if dtype == pl.Boolean else
+                                               float(number) if dtype in (pl.Float32, pl.Float64) else number)
+                    else:
+                        raise NotImplementedError(f"unsupported {dtype} fill strategy {strategy}")
+                else:
+                    raise NotImplementedError(f"unsupported fill options {value.function_data}")
+                if replacement._aggregate:
+                    kernel = replacement._args[0] if replacement._op == "wrap_integer" else replacement
+                    if kernel._op != "window" and (child._op != "col"
+                            or kernel._op not in ("sum", "nullable_sum", "mean", "min", "max", "polars_min",
+                                                 "polars_max", "first", "last", "polars_median", "polars_std")
+                            or kernel._args[0]._op != "col"):
+                        raise NotImplementedError("fill_null requires a row value and a simple replacement reduction")
+                    if dtype == pl.Float32 and kernel._op in ("mean", "sum", "nullable_sum", "polars_median", "polars_std"):
+                        raise NotImplementedError("fill_null requires intermediate Float32 rounding")
+                self.has_windows |= replacement._aggregate
+                expr = Expr("fill_null", (child, replacement))
+                self.expressions[key] = expr
+                return expr
             if name == "null_count" and len(value.input) == 1:
                 operand = self.visitor.view_expression(value.input[0])
                 if getattr(operand, "function_data", ()) == ("drop_nans",):
@@ -1082,7 +1122,47 @@ class Adapter:
                 inner_columns[cache_key] = ibex.col(name)
             return Expr(reduction._op, (inner_columns[cache_key],))
 
+        def fill_reduction(expr):
+            if expr._op != "fill_null":
+                return False
+            value, replacement = expr._args
+            kernel = replacement._args[0] if replacement._op == "wrap_integer" else replacement
+            return (value._row_reference and not value._aggregate and kernel._op in scalar_reductions
+                    and kernel._args[0]._op == "col")
+
+        def stage_fill(expr, partition, ordering):
+            directional = expr._op in ("fill_forward", "fill_backward")
+            if not directional and not fill_reduction(expr):
+                return expr
+            function = expr if directional else expr._args[1]
+            partition = partition or (input_column(global_key),)
+            name = fresh()
+            inner_partitions.setdefault((partition, ordering), []).append(function.alias(name))
+            result = ibex.col(name)
+            return result if directional else Expr("fill_null", (expr._args[0], result))
+
+        filled_inputs = []
+
+        def window_fill_operand(expr, partition, ordering):
+            # A reduction of a filled expression needs the filled *rows*
+            # after the partition's replacement/carry is available.
+            args = []
+            changed = False
+            for arg in expr._args:
+                if isinstance(arg, Expr):
+                    arg, contains_fill = window_fill_operand(arg, partition, ordering)
+                    changed |= contains_fill
+                args.append(arg)
+            if changed:
+                expr = Expr(expr._op, tuple(args))
+            if expr._op in ("fill_null", "fill_forward", "fill_backward"):
+                return stage_fill(expr, partition, ordering), True
+            return expr, changed
+
         def rewrite(expr):
+            filled = stage_fill(expr, tuple(group_keys), None)
+            if filled is not expr:
+                return filled
             if group_keys:
                 expr = stage_window_operand(expr, tuple(group_keys))
             if expr._op in ("window", "ordered_edge", "temporal_quantile"):
@@ -1100,6 +1180,23 @@ class Adapter:
                     ordering = tuple((input_column(key), reverse, last) for key, reverse, last in ordering) if ordering else None
                     name = fresh()
                     result = ibex.col(name)
+                    if fill_reduction(function):
+                        child, function = function._args
+                        result = Expr("fill_null", (child, result))
+                    elif self.has_fills:
+                        kernel = function._args[0] if function._op == "wrap_integer" else function
+                        if kernel._op in scalar_reductions:
+                            operand, filled = window_fill_operand(kernel._args[0], partition, ordering)
+                            if filled:
+                                if operand._op != "col":
+                                    alias = fresh()
+                                    filled_inputs.append(operand.alias(alias))
+                                    operand = ibex.col(alias)
+                                kernel = Expr(kernel._op, (operand,))
+                                if function._op == "wrap_integer":
+                                    # Wrap the broadcast output after the reduction.
+                                    result = Expr("wrap_integer", (result, *function._args[1:]))
+                                function = kernel
                     function = stage_window_operand(prepare_sum(function), partition, ordering)
                     if function._op in ("first", "last"):
                         child, = function._args
@@ -1166,9 +1263,12 @@ class Adapter:
         fields = [rewrite(expr) for expr in fields]
         if inputs:
             frame = frame._append("hstack", tuple(inputs))
-        for stage in (inner_partitions, partitions):
-            for (keys, ordering), values in stage.items():
-                frame = frame._append("window", (keys, tuple(values), ordering))
+        for (keys, ordering), values in inner_partitions.items():
+            frame = frame._append("window", (keys, tuple(values), ordering))
+        if filled_inputs:
+            frame = frame._append("hstack", tuple(filled_inputs))
+        for (keys, ordering), values in partitions.items():
+            frame = frame._append("window", (keys, tuple(values), ordering))
         return frame, fields
 
     def _rolling_group_edges(self, frame, node, schema):

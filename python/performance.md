@@ -457,3 +457,36 @@ by a positive power-of-two scalar, the operation used by that wrapping.
 On one P-core, public Int8 collection fell from 10.33 to 3.88 ms and Int32
 from 9.94 to 3.96 ms. Narrowing the result back to its declared type took
 about 2 ms on that core.
+
+### Row-mapped `over` windows
+
+The pinned `test_over.py` module exercised 43 query comparisons, with 23
+matching frames and 20 unsupported queries. Twelve of the 23 timed queries
+use an ordered literal or cumulative maximum of a literal, on zero or two
+rows. Across all 23, the geometric mean of per-query public Ibex time
+divided by the fixture's Polars time fell from 0.76× at `363de04f` to 0.63×
+at `b9515620` on eight P-cores. Ibex won 21 comparisons, up from 15.
+
+The larger fixture uses one million rows, with 256 random Int64 groups, a
+permutation of the row numbers for order, and Float64 prices drawn as
+integers from 1 through 99,999 (NumPy seed 713). Each process checks exact
+frame equality, then measures all six orders of prepared public collection,
+direct Ibex execution and Polars streaming. The table reports the mean of
+the two process medians in milliseconds from ABBA runs on eight P-cores.
+
+| Window | Public Ibex before | Public Ibex after | Direct Ibex after | Polars streaming |
+|---|---:|---:|---:|---:|
+| Ordered Float64 literal | 24.65 | 0.95 | 0.67 | 13.37 |
+| First price by order | 37.80 | 9.40 | 8.95 | 15.24 |
+| First price and first order value | 45.57 | 12.84 | 12.88 | 16.35 |
+| Standard deviation of group maximum over the same group | 13.36 | 12.95 | 13.26 | 17.88 |
+| Price difference ordered by row key and group | 36.51 | 36.54 | 36.90 | 17.86 |
+| Mean price over group | 6.88 | 6.63 | 6.56 | 2.80 |
+
+For a literal, an update broadcasts the value at the original input height.
+An independent ordered first or last now compares keys within each group
+and broadcasts the winning payload. Nested ordered stages can still reuse
+their sort. On one P-core the first-price query fell from 113.08 to 33.31 ms,
+against 66.71 ms for Polars. A separate 100,000-row last-price check used
+one, 256 and 50,000 possible groups with tied order keys, both shuffled and
+already sorted. All six cases improved and matched Polars exactly.

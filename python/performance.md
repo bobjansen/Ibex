@@ -490,3 +490,33 @@ their sort. On one P-core the first-price query fell from 113.08 to 33.31 ms,
 against 66.71 ms for Polars. A separate 100,000-row last-price check used
 one, 256 and 50,000 possible groups with tied order keys, both shuffled and
 already sorted. All six cases improved and matched Polars exactly.
+
+### Ordered price differences within groups
+
+For a standalone Float64 `diff().over("g", order_by=...)`, Ibex sorts row
+indices within each group and writes each difference to the original row.
+This removes both the full-table sort and the sort that restored input order.
+It applies to a one-row lag with Int64 or Int64-backed temporal order keys.
+A partition column in the ordering is constant within each group.
+
+The table shows elapsed milliseconds for one million rows and 256 groups.
+The price and group assignments are seeded random values. The row key is a
+permutation, and the independent second-key case orders first by a key with
+5,000 possible values, then by the row key to break ties.
+
+| P-cores | Order keys | Ibex before | Ibex after | Direct execution after | Polars streaming |
+|---:|---|---:|---:|---:|---:|
+| 8 | Row key, group | 36.36 | 11.71 | 10.61 | 17.40 |
+| 8 | Row key | 33.61 | 12.03 | 11.15 | 15.29 |
+| 8 | Two independent keys | 38.08 | 13.82 | 13.43 | 18.36 |
+| 1 | Row key, group | 116.84 | 44.81 | 45.48 | 92.79 |
+| 1 | Row key | 107.78 | 43.75 | 42.73 | 70.33 |
+| 1 | Two independent keys | 125.63 | 58.69 | 58.69 | 97.66 |
+
+Release builds at `3782fcb3` and `3c22b6ee` ran in before/after/after/before
+order. Each entry is the mean of two process medians. Each process checked
+the public result against Polars exactly, then timed all six permutations
+of prepared public execution, direct Ibex execution, and Polars streaming.
+The eight-core runs used CPUs 0, 2, 4, 6, 8, 10, 12 and 14. At 100,000 rows
+on the same eight cores, the row-key-plus-group case fell from 6.31 to
+1.80 ms, against 2.28 ms for Polars streaming.

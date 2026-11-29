@@ -9,6 +9,7 @@ native input binding or execution.
 
 import functools
 import json
+import operator
 import re
 import warnings
 from collections import Counter
@@ -154,15 +155,22 @@ def _at_most_one_row(frame):
     return one
 
 
+@functools.cache
+def _flag_reader():
+    # The pinned Rust flag type has a fixed set of Boolean attributes.
+    # Discover them once, including flags absent from the public properties.
+    flags = pl.QueryOptFlags()._pyoptflags
+    names = [name for name in dir(flags)
+             if not name.startswith("_") and type(getattr(flags, name)) is bool]
+    return operator.attrgetter(*names)
+
+
 def flag_key(flags):
-    # QueryOptFlags has no value repr/hash. Its Rust options expose the actual
-    # Boolean settings, including private flags absent from public properties.
-    values = tuple((name, getattr(flags._pyoptflags, name)) for name in dir(flags._pyoptflags)
-                   if not name.startswith("_") and type(getattr(flags._pyoptflags, name)) is bool)
+    raw = flags._pyoptflags
     for name in ("eager", "gpu", "streaming", "query_monitoring"):
-        if dict(values).get(name):
+        if getattr(raw, name):
             raise NotImplementedError(f"IbexEngine does not support the {name} optimization mode")
-    return values
+    return _flag_reader()(raw)
 
 
 class Adapter:

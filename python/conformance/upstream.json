@@ -1467,6 +1467,94 @@
       1,
       3,
       5
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_reverse_preserves_null_placement_27917[False-False]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_reverse_preserves_null_placement_27917[False-True]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_reverse_preserves_null_placement_27917[True-False]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_reverse_preserves_null_placement_27917[True-True]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last0-descending0]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last0-descending1]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last0-descending2]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last0-descending3]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last1-descending0]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last1-descending1]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last1-descending2]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last1-descending3]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last2-descending0]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last2-descending1]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last2-descending2]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last2-descending3]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last3-descending0]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last3-descending1]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last3-descending2]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_null_placement_27917[nulls_last3-descending3]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_tie_order_with_maintain_order_28386[False]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_reverse_preserves_tie_order_with_maintain_order_28386[True]": [
+      1,
+      2
     ]
   },
   "unordered_tests": {

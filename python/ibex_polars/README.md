@@ -134,6 +134,8 @@ directions, null placement, and slice. For example,
 `trades.select(pl.col("price").sort_by("time", descending=True).slice(5, 10))`
 uses native TopK to keep the fifteen latest rows and returns prices from the
 sixth through fifteenth rows. Negative offsets count back from the end.
+A `reverse()` after the sort reverses null placement and the order within
+stable ties. A following `head(k)` can still use native TopK.
 
 A select containing only `column.unique(maintain_order=...)` is translated to
 a one-column projection and native distinct. Multiple independently sized

@@ -238,7 +238,7 @@ auto random_tie_offset(zorro::Xoshiro256pp rng, std::uint32_t count) -> std::uin
     auto result = static_cast<std::uint32_t>(product >> 32);
     if (low > 0U - count) {
         const auto extra = ((rng() >> 32) * count) >> 32;
-        result += (extra + low) >> 32;
+        result += static_cast<std::uint32_t>((extra + low) >> 32);
     }
     return result;
 }

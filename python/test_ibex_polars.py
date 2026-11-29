@@ -163,7 +163,7 @@ class EngineTests(unittest.TestCase):
                               {**order, "nulls_last": not nulls_last}):
                     query = data.lazy().select(result=(inner + x).first().over("g", **other))
                     self.equal(query)
-                    self.assertEqual(self.engine.explain(query).count("[order {"), 4)
+                    self.assertEqual(self.engine.explain(query).count("[order {"), 3)
 
     def test_nested_integer_sums_and_counts(self):
         source = pl.LazyFrame({"book": [0, 0, 1, 0, 1], "symbol": [1, 1, 1, 2, 2],

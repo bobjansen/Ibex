@@ -1343,26 +1343,28 @@ class Adapter:
             op, args = steps[i]
             end = i
             if op == "window" and args[2]:
-                keys, _, ordering = args
                 for j in range(i + 1, len(steps)):
                     next_op, next_args = steps[j]
                     if next_op == "hstack" and all(row_local(expr) for expr in next_args):
                         continue
-                    if next_op != "window" or next_args[0] != keys or next_args[2] != ordering:
+                    if next_op != "window" or not next_args[2]:
                         break
                     end = j
             if end == i:
                 frame = frame._append(op, args)
             else:
-                # All staged fields have fresh names. Save the original position
-                # once, both to break ties and to undo the shared sort.
+                # Break ties in every ordering using the original position.
+                # Only restore it once, after the last ordered window.
                 row = fresh()
                 frame = frame._append("hstack", (Expr("window_row_number", (0,)).alias(row),))
-                names, descending, nulls_last = zip(*ordering, (row, False, True))
-                frame = frame.sort(names, descending=descending, nulls_last=nulls_last)
+                active_order = None
                 for op, args in steps[i:end + 1]:
                     if op == "window":
-                        keys, values, _ = args
+                        keys, values, ordering = args
+                        if ordering != active_order:
+                            names, descending, nulls_last = zip(*ordering, (row, False, True))
+                            frame = frame.sort(names, descending=descending, nulls_last=nulls_last)
+                            active_order = ordering
                         args = (keys, values, None)
                     frame = frame._append(op, args)
                 frame = frame.sort(row, nulls_last=True)

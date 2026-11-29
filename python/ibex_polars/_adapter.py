@@ -275,10 +275,7 @@ class Adapter:
             raise NotImplementedError("unsupported row encoding for sort keys")
         return order.input, descending, nulls_last
 
-    def _ordered_edge(self, edge, payload, nodes, descending, nulls_last, *, predicate=None, skip_nulls=False):
-        child = self.expression(payload)
-        if not child._row_reference or child._aggregate:
-            raise NotImplementedError("ordered first/last requires row values")
+    def _sort_keys(self, nodes, descending, nulls_last):
         # SortBy may broadcast one option across all keys.
         if len(descending) == 1:
             descending = descending * len(nodes)
@@ -288,8 +285,15 @@ class Adapter:
         for node, reverse, last in zip(nodes, descending, nulls_last, strict=True):
             key = self.expression(node)
             if not key._row_reference or key._aggregate:
-                raise NotImplementedError("ordered first/last requires row-sized sort keys")
+                raise NotImplementedError("ordering requires row-sized sort keys")
             ordering.append((key, reverse, last))
+        return ordering
+
+    def _ordered_edge(self, edge, payload, nodes, descending, nulls_last, *, predicate=None, skip_nulls=False):
+        child = self.expression(payload)
+        if not child._row_reference or child._aggregate:
+            raise NotImplementedError("ordered first/last requires row values")
+        ordering = self._sort_keys(nodes, descending, nulls_last)
         if skip_nulls:
             key = ordering[0][0]
             # Explicit min_by/max_by ignores null keys and prefers numbers to
@@ -790,6 +794,8 @@ class Adapter:
                 expr = ibex.lit(0) - args[0]
             else:
                 raise NotImplementedError(f"unsupported function {value.function_data}")
+        elif kind == "Slice" and type(self.visitor.view_expression(value.input)).__name__ in ("Sort", "SortBy"):
+            raise NotImplementedError("sorted expression slice outside a shared projection")
         else:
             raise NotImplementedError(f"unsupported Polars expression {kind} (node {node})")
         # Keep narrow integers as logical types only. Each expression boundary
@@ -1016,6 +1022,85 @@ class Adapter:
         if expressions:
             frame = frame._append("hstack", expressions)
         return frame.select(output_names)
+
+    def _sorted_slice_projection(self, frame, fields):
+        """Select one permutation of rows shared by all sliced sort expressions."""
+        view = self.visitor.view_expression
+        occupied = set(self.visitor.get_schema()) | {field.output_name for field in fields}
+        inputs = []
+        computed = {}
+
+        def signature(value):
+            # Expr equality builds a comparison expression. Compare the typed
+            # operands instead, including the sign of floating-point zero.
+            if isinstance(value, Expr):
+                if value._op == "window":
+                    raise NotImplementedError("window expressions inside a sorted slice are unsupported")
+                return value._op, tuple(signature(a) for a in value._args)
+            return type(value), value.hex() if isinstance(value, float) else value
+
+        def column(expr):
+            if not expr._row_reference or expr._aggregate:
+                raise NotImplementedError("sorted slices require row-sized expressions")
+            if expr._op == "col":
+                return expr._name
+            key = signature(expr)
+            if key not in computed:
+                name = f"_ibex_sorted_slice_{len(inputs)}"
+                while name in occupied:
+                    name += "_"
+                occupied.add(name)
+                inputs.append(expr.alias(name))
+                computed[key] = name
+            return computed[key]
+
+        shared = None
+        outputs = []
+        for field in fields:
+            sliced = view(field.node)
+            if type(sliced).__name__ != "Slice":
+                return None
+            sort = view(sliced.input)
+            if type(sort).__name__ == "SortBy":
+                _, last, reverse = sort.sort_options
+                order = self._sort_keys(sort.by, reverse, last)
+            elif type(sort).__name__ == "Sort":
+                _, last, reverse = sort.options
+                order = self._sort_keys([sort.expr], [reverse], [last])
+            else:
+                return None
+            offset, length = view(sliced.offset), view(sliced.length)
+            if (type(offset).__name__ != "Literal" or type(offset.value) is not int
+                    or offset.dtype not in _INTEGER_LAYOUTS or type(length).__name__ != "Literal"
+                    or (length.value is not None and (length.dtype not in _INTEGER_LAYOUTS
+                        or type(length.value) is not int or length.value < 0))):
+                raise NotImplementedError("sorted slices require a literal offset and length")
+            order = tuple((column(k), d, nl) for k, d, nl in order)
+            spec = order, offset.value, length.value
+            if shared is not None and shared != spec:
+                raise NotImplementedError("sorted projections require the same ordering and slice")
+            shared = spec
+            outputs.append(ibex.col(column(self.expression(sort.expr))).alias(field.output_name))
+
+        if inputs:
+            frame = frame._append("hstack", tuple(inputs))
+        order, offset, length = shared
+        names, descending, nulls_last = zip(*order)
+        frame = frame.sort(names, descending=descending, nulls_last=nulls_last, maintain_order=True)
+        # Adjacent Order + Head/Tail fuses to native TopK. Keep the signed
+        # offset for negative slices: their start can precede a short input.
+        if length == 0:
+            frame = frame.head(0)
+        elif offset < 0:
+            frame = frame.tail(-offset)
+            if length is not None and length < -offset:
+                frame = frame.slice(offset, length)
+        else:
+            if length is not None:
+                frame = frame.head(offset + length)
+            if offset:
+                frame = frame.slice(offset, None)
+        return frame.select(outputs)
 
     def _row_selection(self, node_id, *, drop_height=False):
         """Recognize uniform gather/reverse projections as a single row operation."""
@@ -1547,8 +1632,11 @@ class Adapter:
             elif kind == "SimpleProjection":
                 frame = frame.select(list(schema))
             elif kind == "Select":
-                value = self.visitor.view_expression(node.expr[0].node) if len(node.expr) == 1 else None
-                if (type(value).__name__ == "Function" and len(value.input) == 1
+                value = self.visitor.view_expression(node.expr[0].node) if node.expr else None
+                sliced = self._sorted_slice_projection(frame, node.expr) if type(value).__name__ == "Slice" else None
+                if sliced is not None:
+                    frame = sliced
+                elif (len(node.expr) == 1 and type(value).__name__ == "Function" and len(value.input) == 1
                         and len(value.function_data) == 2 and value.function_data[0] == "unique"
                         and type(value.function_data[1]) is bool):
                     child = self.expression(value.input[0])

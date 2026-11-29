@@ -86,6 +86,32 @@ class EngineTests(unittest.TestCase):
             self.assertIn("[head 1, by", self.engine.explain(query))
         self.equal(frame.group_by("g", maintain_order=True).agg(lo=e.first(), hi=e.last()))
 
+    def test_sorted_slice_projection(self):
+        data = pl.DataFrame({"a": [1, None, 1, 2, 1, None], "b": [4, 0, 4, 3, None, 0],
+                             "v": ["z", None, "q", "x", "t", "u"], "_ibex_sorted_slice_0": range(6)})
+        for frame in (data.lazy(), data.clear().lazy()):
+            keys = [pl.col("a") + 1, "b"]
+            opts = dict(descending=[True, False], nulls_last=[False, True], maintain_order=True)
+            v = pl.col("v").sort_by(keys, **opts)
+            b = (pl.col("b") + 3).sort_by(keys, **opts)
+            for offset, length in ((0, 0), (0, 2), (2, 3), (9, 2), (1, None),
+                                   (-3, 2), (-8, 3), (-8, 1), (-4, None)):
+                query = frame.select(v.slice(offset, length), a=b.slice(offset, length))
+                for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                    self.equal(query, options=flags)
+            self.equal(frame.select(x=v.head(2), y=v.head(2)))
+        q = data.lazy().select(pl.col("v").sort_by("b", maintain_order=True).slice(2, 3))
+        self.assertIn("[order { `b` asc_nulls_first }][head 5]", self.engine.explain(q))
+        q = data.lazy().select(pl.col("b").sort().slice(-3, 2))
+        self.assertIn("[order { `b` asc_nulls_first }][tail 3]", self.engine.explain(q))
+
+    def test_sorted_slice_preserves_independent_projections(self):
+        frame = pl.LazyFrame({"a": [3, 4, 2], "b": [7, 0, 1]})
+        a = pl.col("a").sort_by("b").head(2)
+        for other in (pl.col("b").sort_by("a").head(2), pl.col("b").sort().tail(2), pl.col("b")):
+            with self.assertRaises(NotImplementedError):
+                self.engine.explain(frame.select(a, other))
+
     def test_sorted_nonnumeric_endpoints(self):
         for values in (["z", None, "a"], [True, None, False], [date(2000, 1, 1), None, date(2011, 1, 1)]):
             frame = pl.LazyFrame({"v": values})

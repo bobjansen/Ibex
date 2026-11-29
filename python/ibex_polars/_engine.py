@@ -283,6 +283,8 @@ def _to_polars(result, expected, output, categories=(), left_rows=None):
 # Plans a Polars optimization produces that Ibex cannot take, but whose query
 # it can: revisit with that optimization off (Ibex optimizes the result itself).
 _RETRY_WITHOUT = {
+    # Repeated sliced expressions may be hoisted out of their Select.
+    "sorted expression slice outside a shared projection": "comm_subexpr_elim",
     # Visitor 16.2 omits the total-order null policy. Read the original sort.
     "total order min_by/max_by": "simplify_expression",
     # Sorting a String, Boolean or Date and reading one end can also

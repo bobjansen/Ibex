@@ -59,6 +59,23 @@ class EngineTests(unittest.TestCase):
                 self.equal(frame.select(expr.over("g")))
                 self.equal(frame.select(expr.over("g", mapping_strategy="explode")))
 
+    def test_filtered_sum(self):
+        data = pl.DataFrame({"g": [2, 1, 2, 1, 3, 4], "x": [1, 1, None, 0, None, 1],
+                             "keep": [True, None, True, True, True, False]})
+        for dtype in (pl.Int32, pl.Int64, pl.Float64, pl.Boolean):
+            values = data.with_columns(pl.col("x").cast(dtype))
+            expr = pl.col("x").filter(pl.col("keep")).sum()
+            for frame in (values.lazy(), values.clear().lazy()):
+                self.equal(frame.select(expr))
+                self.equal(frame.group_by("g", maintain_order=True).agg(expr))
+                self.equal(frame.select(expr.over("g")))
+                self.equal(frame.select(expr.over("g", mapping_strategy="explode")))
+        filtered = pl.col("x").filter(pl.col("keep"))
+        nullable = pl.when(filtered.count() > 0).then(filtered.sum())
+        self.equal(data.lazy().select(nullable.over("g")))
+        with self.assertRaises(NotImplementedError):
+            self.engine.explain(data.lazy().select(pl.col("x").filter(pl.col("keep").first()).sum()))
+
     def test_sort_of_scalar_reduction(self):
         data = pl.DataFrame({"g": [2, 1, 2, 3], "x": [4, None, 2, None]})
         total = pl.col("x").sum()

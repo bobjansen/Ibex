@@ -537,7 +537,17 @@ class Adapter:
                 operation = "nullable_sum"
             elif value.options not in (None, False):
                 raise NotImplementedError(f"unsupported {value.name} aggregate options")
-            expr = Expr(operation, (self.expression(value.arguments[0]),))
+            child = self.visitor.view_expression(value.arguments[0])
+            if operation in ("sum", "nullable_sum") and type(child).__name__ == "Filter":
+                values = self.expression(child.input)
+                predicate = self.expression(child.by)
+                if not values._row_reference or values._aggregate or predicate._aggregate:
+                    raise NotImplementedError("filtered sum requires row values and a row-local predicate")
+                # Nulls drop out of the reduction without dropping the group.
+                operand = Expr("case", (predicate, values, Expr("null", ())))
+            else:
+                operand = self.expression(value.arguments[0])
+            expr = Expr(operation, (operand,))
             if input_type == pl.Boolean and operation in ("sum", "nullable_sum"):
                 self.expressions[key] = expr
                 return expr
@@ -921,6 +931,15 @@ class Adapter:
                         frame = frame.tail(1) if last_end else frame.head(1)
                 return frame, edges
 
+        # The grouped update needs a column operand for a masked sum.
+        def prepare_sum(expr):
+            if expr._op == "wrap_integer":
+                child, bits, signed = expr._args
+                return Expr("wrap_integer", (prepare_sum(child), bits, signed))
+            if expr._op in ("sum", "nullable_sum") and expr._args[0]._op == "case":
+                return Expr(expr._op, (ibex.col(input_column(expr._args[0])),))
+            return expr
+
         def rewrite(expr):
             if expr._op in ("window", "ordered_edge"):
                 if id(expr) not in columns:
@@ -935,6 +954,7 @@ class Adapter:
                     ordering = tuple((input_column(key), reverse, last) for key, reverse, last in ordering) if ordering else None
                     name = fresh()
                     result = ibex.col(name)
+                    function = prepare_sum(function)
                     if function._op in ("first", "last"):
                         child, = function._args
                         function = Expr(function._op, (ibex.col(input_column(child)),))

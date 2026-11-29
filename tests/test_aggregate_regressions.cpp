@@ -831,9 +831,24 @@ TEST_CASE("grouped ordered endpoints match a full stable sort across worker rang
     INFO((broadcast_mismatch ? broadcast_mismatch->message() : ""));
     CHECK_FALSE(broadcast_mismatch.has_value());
 
+    // Reuse the tie-heavy data for independent pairs of grouping keys. The
+    // unmasked group values include distinct codes for the same label.
+    std::string group_by = "g";
+    std::string output_keys = "g";
+    if (GENERATE(false, true)) {
+        Column<std::int64_t> desks;
+        for (std::size_t row = 0; row < rows; ++row)
+            desks.push_back(static_cast<std::int64_t>(row % 3) << 34);
+        input.add_column("desk", std::move(desks));
+        input.add_column("symbol", *input.find("g"));
+        group_by = "{desk, symbol}";
+        output_keys = "desk, symbol";
+    }
     const auto update = "t[update {lo = __ibex_grouped_endpoint(v, 0, k, " + flags +
-                        "), hi = __ibex_grouped_endpoint(v, 1, k, " + flags + ")}, by g]";
-    const auto collect = "[select {g, a = first_null(lo), b = first_null(hi)}, by g];";
+                        "), hi = __ibex_grouped_endpoint(v, 1, k, " + flags + ")}, by " + group_by +
+                        "]";
+    const auto collect = "[select {" + output_keys +
+                         ", a = first_null(lo), b = first_null(hi)}, by " + group_by + "];";
     const auto compact = evaluate(update + collect);
     registry["broadcast"] = evaluate(update + ";");
     const auto expanded = evaluate(std::string{"broadcast"} + collect);

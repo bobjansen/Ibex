@@ -84,21 +84,37 @@ struct MixedEnds {
     }
 };
 
-template <typename Ends, typename Groups, typename Compare>
-auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Groups& groups,
-                         const ExecutionContext& exec, const Compare& compare)
+// A pair of physical category codes may distinguish two equal labels. This
+// only retains extra candidates: final grouping compares the gathered labels.
+struct EndpointPairHash {
+    template <typename A, typename B>
+    auto operator()(const std::pair<A, B>& key) const noexcept -> std::size_t {
+        const std::array words{robin_hood::hash<A>{}(key.first), robin_hood::hash<B>{}(key.second)};
+        return robin_hood::hash_bytes(words.data(), sizeof(words));
+    }
+};
+
+template <typename Ends, typename KeyAt, typename Compare,
+          typename GroupValue = std::invoke_result_t<KeyAt, std::size_t>,
+          typename Hash = robin_hood::hash<GroupValue>>
+auto endpoint_candidates(const Table& input, const ValidityBitmap* validity, const KeyAt& key_at,
+                         const ExecutionContext& exec, const Compare& compare, Hash hash = {})
     -> std::optional<std::vector<std::size_t>> {
-    using GroupValue = std::remove_cvref_t<decltype(groups[0])>;
     std::vector<std::size_t> candidates;
     std::mutex mutex;
     bool declined = false;
     for_row_ranges(&exec, input.rows(), [&](std::size_t begin, std::size_t end) {
-        // Small nonnegative integers and category codes can index their slots
-        // directly. Other keys share the ordinary hash path.
-        // Only integral-key instantiations write the direct slots.
+        // Keep frequent integer pairs in a small direct-mapped table. A
+        // colliding pair goes to the exact-key map for the rest of the range.
+        constexpr bool integer_pair =
+            std::is_same_v<GroupValue, std::pair<std::int64_t, std::int64_t>>;
+        constexpr std::size_t dense_slots =
+            integer_pair ? 1024 : (std::is_integral_v<GroupValue> ? 256 : 0);
         // NOLINTNEXTLINE(misc-const-correctness)
-        std::array<Ends, std::is_integral_v<GroupValue> ? 256 : 0> dense;
-        robin_hood::unordered_flat_map<GroupValue, Ends> sparse;
+        std::array<Ends, dense_slots> dense;
+        // NOLINTNEXTLINE(misc-const-correctness)
+        std::array<GroupValue, integer_pair ? dense_slots : 0> tags;
+        robin_hood::unordered_flat_map<GroupValue, Ends, Hash> sparse(0, hash);
         Ends null_group;
         std::size_t distinct = 0;
         const auto slot = [&](GroupValue key) -> Ends& {
@@ -107,15 +123,28 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
                 if (index < dense.size()) {
                     return dense[static_cast<std::size_t>(index)];
                 }
+            } else if constexpr (integer_pair) {
+                const auto index = ((static_cast<std::uint64_t>(key.first) * 257U) +
+                                    static_cast<std::uint64_t>(key.second)) %
+                                   dense_slots;
+                if (dense[index].first == no_row) {
+                    tags[index] = key;
+                    return dense[index];
+                }
+                if (tags[index] == key)
+                    return dense[index];
             }
             return sparse[key];
         };
         for (auto row = begin; row < end; ++row) {
-            auto& ends = is_null(group, row) ? null_group : slot(groups[row]);
+            auto& ends = validity && !(*validity)[row] ? null_group : slot(key_at(row));
             if (ends.first == no_row) {
-                // High cardinality leaves little to prune. Use the regular
-                // sort before spending a full table's worth of hash state.
-                if (++distinct > (end - begin) / 8) {
+                ++distinct;
+                // A nearly unique prefix is enough to decline a composite
+                // scan before populating a map proportional to the range.
+                const bool sparse_pair = std::is_same_v<Hash, EndpointPairHash> &&
+                                         distinct == 1024 && row - begin < 1088;
+                if (distinct > (end - begin) / 8 || sparse_pair) {
                     const std::scoped_lock lock(mutex);
                     declined = true;
                     return;
@@ -151,30 +180,42 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
     return candidates;
 }
 
+// Dispatch the physical reader once, outside the row loop.
+auto with_endpoint_group(const ColumnEntry& group, const auto& scan)
+    -> std::optional<std::vector<std::size_t>> {
+    if (const auto* ids = std::get_if<Column<std::int64_t>>(group.column.get()))
+        return scan(value_reader(*ids));
+    if (const auto* cats = std::get_if<Column<Categorical>>(group.column.get()))
+        return scan(IntegerView(cats->codes_data()));
+    if (const auto* strings = std::get_if<Column<std::string>>(group.column.get()))
+        return scan(*strings);
+    return std::nullopt;
+}
+
 template <typename Ends, typename Compare>
 auto scan_endpoint_groups(const Table& input, const ColumnEntry& group,
                           const ExecutionContext& exec, const Compare& compare)
     -> std::optional<std::vector<std::size_t>> {
-    if (const auto* ids = std::get_if<Column<std::int64_t>>(group.column.get()))
-        return endpoint_candidates<Ends>(input, group, value_reader(*ids), exec, compare);
-    if (const auto* cats = std::get_if<Column<Categorical>>(group.column.get()))
-        return endpoint_candidates<Ends>(input, group, IntegerView(cats->codes_data()), exec,
-                                         compare);
-    if (const auto* strings = std::get_if<Column<std::string>>(group.column.get()))
-        return endpoint_candidates<Ends>(input, group, *strings, exec, compare);
-    return std::nullopt;
+    return with_endpoint_group(group, [&](const auto& groups) {
+        return endpoint_candidates<Ends>(
+            input, group.validity ? &*group.validity : nullptr,
+            [&](std::size_t row) { return groups[row]; }, exec, compare);
+    });
 }
 
 }  // namespace
 
 auto prune_shared_endpoint_key(const Table& input, const std::vector<ir::FieldSpec>& fields,
-                               const ir::ColumnRef& group_key, const ExecutionContext& exec)
-    -> std::optional<Table> {
-    const auto* group = input.find_entry(group_key.name);
-    if (input.rows() < exec.parallel_min_rows)
+                               const std::vector<ir::ColumnRef>& groups,
+                               const ExecutionContext& exec) -> std::optional<Table> {
+    if (groups.empty() || groups.size() > 2 || input.rows() < exec.parallel_min_rows)
+        return std::nullopt;
+    const auto& group = *input.find_entry(groups.front().name);
+    const auto* second = groups.size() == 2 ? input.find_entry(groups.back().name) : nullptr;
+    if (second && (group.validity || second->validity))
         return std::nullopt;
     const ColumnEntry* key = nullptr;
-    std::vector<ir::ColumnRef> needed{group_key};
+    auto needed = groups;
     const auto keep = [&](const ir::ColumnRef& col) {
         if (std::ranges::find(needed, col.name, &ir::ColumnRef::name) == needed.end())
             needed.push_back(col);
@@ -195,7 +236,16 @@ auto prune_shared_endpoint_key(const Table& input, const std::vector<ir::FieldSp
         const auto compare = [&](std::size_t a, std::size_t b) {
             return cmp(values[a], values[b]);
         };
-        return scan_endpoint_groups<MixedEnds>(input, *group, exec, compare);
+        if (!second)
+            return scan_endpoint_groups<MixedEnds>(input, group, exec, compare);
+        return with_endpoint_group(group, [&](const auto& left) {
+            return with_endpoint_group(*second, [&](const auto& right) {
+                return endpoint_candidates<MixedEnds>(
+                    input, nullptr,
+                    [&](std::size_t row) { return std::pair{left[row], right[row]}; }, exec,
+                    compare, EndpointPairHash{});
+            });
+        });
     };
     std::optional<std::vector<std::size_t>> candidates;
     if (const auto* ints = std::get_if<Column<std::int64_t>>(key->column.get())) {

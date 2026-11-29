@@ -32,7 +32,7 @@ enum class EndpointOutput { Broadcast, PerGroup };
 /// calls share one numeric order key. The caller has validated the payloads.
 [[nodiscard]] auto prune_shared_endpoint_key(const Table& input,
                                              const std::vector<ir::FieldSpec>& fields,
-                                             const ir::ColumnRef& group_key,
+                                             const std::vector<ir::ColumnRef>& groups,
                                              const ExecutionContext& exec) -> std::optional<Table>;
 
 /// Match a grouped endpoint update whose results are immediately collapsed

@@ -6297,11 +6297,8 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
             return std::unexpected(updated.error());
         return aggregate_table(*updated, agg.group_by(), agg.aggregations(), &exec);
     }
-    if (update.group_by().size() == 1) {
-        if (auto pruned =
-                prune_shared_endpoint_key(*input, fields, update.group_by().front(), exec))
-            *input = std::move(*pruned);
-    }
+    if (auto pruned = prune_shared_endpoint_key(*input, fields, update.group_by(), exec))
+        *input = std::move(*pruned);
     auto grouped = make_grouped_row_plan(*input, update.group_by(), exec);
     if (!grouped)
         return std::unexpected(grouped.error());

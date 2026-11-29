@@ -520,3 +520,24 @@ of prepared public execution, direct Ibex execution, and Polars streaming.
 The eight-core runs used CPUs 0, 2, 4, 6, 8, 10, 12 and 14. At 100,000 rows
 on the same eight cores, the row-key-plus-group case fell from 6.31 to
 1.80 ms, against 2.28 ms for Polars streaming.
+
+### Full pinned fixture benchmark after the ordered-diff change
+
+The Release rerun at `c22c650a` timed the same 2,158 frame-producing
+comparisons as the saved run at `136b9880`. Both used the ten modules in
+`python/conformance/upstream.json`. Each query used its fixture's requested
+Polars engine. The harness prepared Ibex separately, warmed both engines,
+then alternated execution order for six timed collections per engine.
+The median result had five rows.
+
+| P-cores | Previous Ibex/Polars | Current Ibex/Polars | Previous Ibex wins | Current Ibex wins |
+|---:|---:|---:|---:|---:|
+| 1 | 1.461 | 1.169 | 643 | 819 |
+| 8 even | 1.267 | 0.998 | 732 | 968 |
+
+Ratios are geometric means of the per-query median time ratios. The eight-core
+result reached parity across these fixtures. Group-by had the largest remaining
+eight-core ratio, 1.329 across 486 queries. Sorting reached 1.076 across 636,
+arithmetic 1.004 across 133, and ordered and unordered `over` fixtures together
+reached 0.786 across 23. These figures compare two separate benchmark sessions
+and include all intervening changes.

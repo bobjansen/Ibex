@@ -5793,9 +5793,10 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         const auto& field = fields.front();
         const auto* call = std::get_if<ir::CallExpr>(&field.expr.node);
         if (call && is_polars_rolling(call->callee)) {
-            RollingPartitions partitions{{group_rows.flat.get(), rows},
-                                         group_rows.offsets,
-                                         grouped_reduction_worker_count(exec, group_count, rows)};
+            const RollingPartitions partitions{
+                .rows = {group_rows.flat.get(), rows},
+                .offsets = group_rows.offsets,
+                .workers = grouped_reduction_worker_count(exec, group_count, rows)};
             auto result = polars_rolling_column(*call, input, partitions);
             if (!result)
                 return std::unexpected(result.error());

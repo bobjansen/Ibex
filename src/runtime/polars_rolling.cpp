@@ -2,17 +2,30 @@
 // Copyright (C) 2026 Bob Jansen
 #include "polars_rolling.hpp"
 
+#include <ibex/core/column.hpp>
+#include <ibex/core/time.hpp>
+#include <ibex/ir/node.hpp>
+#include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
 #include <limits>
+#include <optional>
 #include <random>
+#include <string>
 #include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
 #include <zorro.hpp>
 
+#include "interpreter_internal.hpp"
 #include "runtime_internal.hpp"
 
 namespace ibex::runtime {
@@ -42,7 +55,7 @@ struct FloatingTotal {
                 --count;
         }
     }
-    auto value() const -> T {
+    [[nodiscard]] auto value() const -> T {
         if (nan || (positive_inf && negative_inf))
             return std::numeric_limits<T>::quiet_NaN();
         if (positive_inf)
@@ -62,7 +75,7 @@ struct IntegerTotal {
         else
             total -= static_cast<std::uint64_t>(v);
     }
-    auto value() const -> std::int64_t { return std::bit_cast<std::int64_t>(total); }
+    [[nodiscard]] auto value() const -> std::int64_t { return std::bit_cast<std::int64_t>(total); }
 };
 
 struct Frame {
@@ -106,7 +119,8 @@ void visit_windows(std::size_t n, Frame frame, RollingPartitions partitions, Out
         // Advance both bounds over sorted times. Peers at the same time get
         // the same frame, even when they follow the current row.
         const auto ordered = [&](std::size_t len, auto row) {
-            std::size_t start = 0, end = 0;
+            std::size_t start = 0;
+            std::size_t end = 0;
             scan(len, row, mark_null, [&](std::size_t i, std::size_t) {
                 return index_bounds(
                     frame, [&](auto j) { return ticks[row(j)]; }, i, len, start, end);
@@ -125,8 +139,9 @@ void visit_windows(std::size_t n, Frame frame, RollingPartitions partitions, Out
                 if (frame.index_validity && !(*frame.index_validity)[row]) {
                     dest[row] = {};
                     mark_null(row);
-                } else
+                } else {
                     rows.push_back(row);
+                }
             }
             std::stable_sort(rows.begin(), rows.end(),
                              [&](auto a, auto b) { return ticks[a] < ticks[b]; });
@@ -147,7 +162,7 @@ void visit_windows(std::size_t n, Frame frame, RollingPartitions partitions, Out
         std::vector<std::uint8_t> invalid(n, 0);
         const auto groups = partitions.offsets.size() - 1;
         const auto group = [&](std::size_t g) {
-            auto indices = partitions.rows.subspan(
+            const auto indices = partitions.rows.subspan(
                 partitions.offsets[g], partitions.offsets[g + 1] - partitions.offsets[g]);
             scan_partition(
                 indices.size(), [&](std::size_t i) { return indices[i]; },
@@ -192,7 +207,9 @@ auto roll(const Column<T>& col, const std::optional<ValidityBitmap>& validity, F
     const auto values = value_reader(col);
     const auto scan = [&](std::size_t length, auto position, auto mark_null, auto bounds) {
         Total total;
-        std::size_t lo = 0, hi = 0, present = 0;
+        std::size_t lo = 0;
+        std::size_t hi = 0;
+        std::size_t present = 0;
         for (std::size_t i = 0; i < length; ++i) {
             const auto [start, end] = bounds(i, length);
             if (start >= hi) {
@@ -289,7 +306,7 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
         std::visit(
             [&](const auto& order) {
                 std::uint64_t previous = 0;
-                for (auto row : order) {
+                for (const auto row : order) {
                     const auto current = sort_key(row);
                     if (distinct == 0 || current != previous)
                         ++distinct;
@@ -298,9 +315,12 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
                 }
             },
             sorted);
-        std::vector<std::size_t> counts(distinct + 1), tree(distinct + 1);
+        std::vector<std::size_t> counts(distinct + 1);
+        std::vector<std::size_t> tree(distinct + 1);
         const bool dense = method == 3;
-        std::size_t present = 0, lo = 0, hi = 0;
+        std::size_t present = 0;
+        std::size_t lo = 0;
+        std::size_t hi = 0;
         const auto change = [&](std::size_t row, bool add) {
             if (validity && !(*validity)[position(row)])
                 return;
@@ -342,7 +362,7 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
             for (auto j = id - 1; j; j &= j - 1)
                 rank += tree[j];
             if constexpr (std::is_same_v<Out, double>)
-                dest[row] = static_cast<double>(rank) + 0.5 * static_cast<double>(counts[id] - 1);
+                dest[row] = static_cast<double>(rank) + (0.5 * static_cast<double>(counts[id] - 1));
             else if (rng)
                 dest[row] = static_cast<Out>(
                     rank + random_tie_offset(*rng, static_cast<std::uint32_t>(counts[id])));
@@ -353,9 +373,9 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
     // Split deterministic row windows into independent output blocks. Include
     // the neighboring observations needed at each boundary, and emit each row
     // once. Bounding the overlap prevents large windows from multiplying work.
-    constexpr std::size_t block_size = 32 * 1024;
+    constexpr std::size_t block_size = 32'768;
     const bool can_split = partitions.offsets.empty() && method != 4 && n > block_size;
-    const auto blocks = n ? (n - 1) / block_size + 1 : 0;
+    const auto blocks = n ? ((n - 1) / block_size) + 1 : 0;
     const auto ticks = frame.index ? value_reader(*frame.index) : IntegerView{};
     std::vector<std::pair<std::size_t, std::size_t>> spans;
     if (can_split && frame.index && !frame.index_validity && partitions.workers > 1 &&
@@ -391,7 +411,8 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
             const auto row = [&](auto i) { return begin + i; };
             const auto mark_null = [&](auto pos) { invalid[pos] = 1; };
             if (frame.index) {
-                std::size_t lo = 0, hi = 0;
+                std::size_t lo = 0;
+                std::size_t hi = 0;
                 scan(
                     end - begin, row, mark_null,
                     [&](std::size_t i, std::size_t len) {
@@ -466,9 +487,8 @@ auto polars_rolling_column(const ir::CallExpr& call, const Table& input,
     if (seeded) {
         const auto* high = literal(required);
         const auto* low = literal(required + 1);
-        constexpr auto max_word = std::numeric_limits<std::uint32_t>::max();
-        if (!rank || *option != 4 || !high || !low || *high < 0 || *low < 0 || *high > max_word ||
-            *low > max_word)
+        if (!rank || *option != 4 || !high || !low || !std::in_range<std::uint32_t>(*high) ||
+            !std::in_range<std::uint32_t>(*low))
             return std::unexpected("invalid rolling rank seed");
         seed = (static_cast<std::uint64_t>(*high) << 32) | static_cast<std::uint64_t>(*low);
     }
@@ -486,13 +506,15 @@ auto polars_rolling_column(const ir::CallExpr& call, const Table& input,
         if (!key)
             return std::unexpected("rolling index requires a column");
         if (const auto* dates = std::get_if<Column<Date>>(&*key->column)) {
-            const auto values = value_reader(*dates);
+            const auto* values = value_reader(*dates);
             date_days.resize_for_overwrite(dates->size());
             for (std::size_t i = 0; i < dates->size(); ++i)
                 date_days[i] = values[i].days;
             frame.index = &date_days;
-        } else if (!(frame.index = std::get_if<Column<std::int64_t>>(&*key->column))) {
-            return std::unexpected("rolling index requires Int64 or Date storage");
+        } else {
+            frame.index = std::get_if<Column<std::int64_t>>(&*key->column);
+            if (!frame.index)
+                return std::unexpected("rolling index requires Int64 or Date storage");
         }
         if (key->validity)
             frame.index_validity = &*key->validity;

@@ -12,14 +12,13 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
-#include <algorithm>
-#include <bit>
 // `std::chrono::time_zone` is used under `IBEX_HAS_STD_CHRONO_TIME_ZONES`, which
 // an include-what-you-use pass run with that macro off cannot see.
 #include <ibex/core/time_zone.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -773,7 +772,8 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                             if (!is_count && !aligned_dur &&
                                 clean_trailing_total<true>(values, time_vals, rows, dur_val,
                                                            result_values))
-                                return ComputedColumn{std::move(result), std::nullopt};
+                                return ComputedColumn{.column = std::move(result),
+                                                      .validity = std::nullopt};
                         }
                         double sum = 0.0;
                         std::size_t val_cnt = 0;
@@ -1016,7 +1016,8 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         if constexpr (std::is_same_v<T, double>) {
                             if (!has_nulls && clean_trailing_total<false>(col_values, times, rows,
                                                                           dur, result_values))
-                                return ComputedColumn{std::move(result), std::nullopt};
+                                return ComputedColumn{.column = std::move(result),
+                                                      .validity = std::nullopt};
                         }
                         if (has_nulls) {
                             run_rows(pred, std::true_type{});

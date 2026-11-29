@@ -360,9 +360,10 @@ class Adapter:
         # A null slot can carry NaN in its value buffer. Keep it regardless
         # of the payload: it counts for len and can be the first/last value.
         keep = Expr("case", (missing, ibex.lit(True), ~Expr("is_nan", (child,))))
-        clean = Expr("case", (keep, child, Expr("null", ())))
+        clean = Expr("null_if_nan", (child,))
         if operation == "count":
-            return Expr("sum", (keep,)) if options else Expr("count", (clean,))
+            self.has_windows = True
+            return Expr("drop_nans_len", (child, clean)) if options else Expr("count", (clean,))
         if operation == "n_unique":
             return Expr("filtered_n_unique", (child, keep))
         if operation in ("first", "last") and not options:
@@ -703,7 +704,8 @@ class Adapter:
                     child = self.expression(value.input[0])
                 if child._aggregate or not child._row_reference:
                     raise NotImplementedError("null_count requires row values")
-                expr = Expr("sum", (Expr("is_null", (child,)),))
+                self.has_windows = True
+                expr = Expr("null_count", (child,))
                 self.expressions[key] = expr
                 return expr
             if name == "drop_nans" and len(value.input) == 1:
@@ -1080,7 +1082,7 @@ class Adapter:
             if expr._op == "wrap_integer":
                 child, bits, signed = expr._args
                 return Expr("wrap_integer", (prepare_sum(child), bits, signed))
-            if expr._op in ("sum", "nullable_sum") and expr._args[0]._op == "case":
+            if expr._op in ("sum", "nullable_sum") and expr._args[0]._op in ("case", "null_if_nan"):
                 return Expr(expr._op, (ibex.col(input_column(expr._args[0])),))
             return expr
 
@@ -1159,7 +1161,14 @@ class Adapter:
                 return stage_fill(expr, partition, ordering), True
             return expr, changed
 
+        def prepare_counts(expr):
+            if expr._op in ("null_count", "drop_nans_len") or (
+                    expr._op == "count" and expr._args[0]._op == "null_if_nan"):
+                return Expr(expr._op, tuple(ibex.col(input_column(arg)) for arg in expr._args))
+            return expr
+
         def rewrite(expr):
+            expr = prepare_counts(expr)
             filled = stage_fill(expr, tuple(group_keys), None)
             if filled is not expr:
                 return filled
@@ -1197,7 +1206,7 @@ class Adapter:
                                     # Wrap the broadcast output after the reduction.
                                     result = Expr("wrap_integer", (result, *function._args[1:]))
                                 function = kernel
-                    function = stage_window_operand(prepare_sum(function), partition, ordering)
+                    function = stage_window_operand(prepare_counts(prepare_sum(function)), partition, ordering)
                     if function._op in ("first", "last"):
                         child, = function._args
                         function = Expr(function._op, (ibex.col(input_column(child)),))

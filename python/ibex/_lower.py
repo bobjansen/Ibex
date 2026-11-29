@@ -95,6 +95,11 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             if current_types.get(id(args[0])) == pa.bool_():
                 value = f"Int64({value})"
             return f"sum({value})"
+        if op == "null_if_nan":
+            return f"null_if_nan({render(args[0])})"
+        if op in ("null_count", "drop_nans_len"):
+            missing = f"(count() - count({render(args[0])}))"
+            return missing if op == "null_count" else f"({missing} + count({render(args[1])}))"
         if op == "count":
             if args[0]._op == "col":
                 return f"count({render(args[0])})"
@@ -878,6 +883,16 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) != pa.float64():
                 raise TypeError("floating rounding requires a floating-point operand")
             return pa.float64()
+        if op == "null_if_nan":
+            if dtype(args[0]) != pa.float64():
+                raise TypeError("null_if_nan requires a floating-point operand")
+            return pa.float64()
+        if op in ("null_count", "drop_nans_len"):
+            for arg in args:
+                dtype(arg)
+                if arg._op != "col":
+                    raise NotImplementedError("native validity counts require materialized columns")
+            return pa.uint32()
         if op == "is_nan":
             if dtype(args[0]) != pa.float64():
                 raise TypeError("is_nan requires a floating-point operand")

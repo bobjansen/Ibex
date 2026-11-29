@@ -790,6 +790,8 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             return pa.uint32()
         if op in ("sum", "nullable_sum", "mean", "min", "max"):
             result = dtype(args[0])
+            if op in ("min", "max") and result in (pa.string(), pa.large_string()) and args[0]._row_reference:
+                return result
             if op in ("sum", "nullable_sum") and result == pa.bool_() and args[0]._row_reference:
                 return pa.uint32()
             if result not in numeric or not args[0]._row_reference:

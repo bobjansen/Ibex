@@ -50,6 +50,15 @@ class EngineTests(unittest.TestCase):
         source = self.engine.explain(data.lazy().select(a=x.min().over("g"), b=x.max().over("g")))
         self.assertEqual(source.count("by { `g` }"), 1)
 
+    def test_string_extrema(self):
+        data = pl.DataFrame({"g": [2, 1, 2, 1, 3, 2], "s": ["é", "", "z", None, None, "aa"]})
+        for frame in (data.lazy(), data.clear().lazy()):
+            for expr in (pl.col("s").min(), pl.col("s").max()):
+                self.equal(frame.select(expr))
+                self.equal(frame.group_by("g", maintain_order=True).agg(expr))
+                self.equal(frame.select(expr.over("g")))
+                self.equal(frame.select(expr.over("g", mapping_strategy="explode")))
+
     def test_sort_of_scalar_reduction(self):
         data = pl.DataFrame({"g": [2, 1, 2, 3], "x": [4, None, 2, None]})
         total = pl.col("x").sum()

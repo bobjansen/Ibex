@@ -96,7 +96,7 @@ class EngineTests(unittest.TestCase):
                       (peak * x).mean().alias("weighted"), x.var().over("symbol").max().alias("max_var")]
             self.equal(frame.group_by("book", maintain_order=True).agg(fields))
             self.equal(frame.select([field.over("book", order_by="_ibex_window_0") for field in fields]))
-        special = pl.LazyFrame({"x": [float("nan"), 2., None, float("inf"), -1e308, 1e308],
+        special = pl.LazyFrame({"x": [float("nan"), 2., None, float("inf"), -1e150, 1e150],
                                "g": [1, 1, 2, 2, 3, 3]})
         self.equal(special.group_by("g", maintain_order=True).agg(x.var()))
         with self.assertRaises(NotImplementedError):

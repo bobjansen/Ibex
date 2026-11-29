@@ -1104,17 +1104,21 @@ class Adapter:
             window = reduction._args[0]
             function, keys, order, dtype = window._args
             kernel = function._args[0] if function._op == "wrap_integer" else function
-            if (outer_order or any(k._op not in ("col", "lit") for k in keys)
+            if (any(k._op not in ("col", "lit") for k in keys)
                     or kernel._op not in (*scalar_reductions, "len", "lit", "typed_null", "decimal_literal")
                     or (kernel._op in scalar_reductions and kernel._args[0]._op != "col")):
-                raise NotImplementedError("unsupported nested window reduction, partition keys or outer ordering")
+                raise NotImplementedError("unsupported nested window reduction or partition keys")
             if dtype == pl.Float32:
                 # A second reduction can observe the Float32 rounding lost in native Float64.
                 raise NotImplementedError("nested Float32 reductions require intermediate Float32 semantics")
-            cache_key = (id(window), scope)
+            cache_key = (id(window), scope, outer_order)
             if cache_key not in inner_columns:
                 partition = tuple(dict.fromkeys((*scope, *(input_column(k) for k in keys))))
-                ordering = tuple((input_column(k), desc, last) for k, desc, last in order) if order else None
+                # The inner window sees rows in the enclosing window's order.
+                # Its own stable ordering takes precedence, retaining that
+                # enclosing order among tied inner keys.
+                inner_order = tuple((input_column(k), desc, last) for k, desc, last in order or ())
+                ordering = (inner_order + (outer_order or ())) or None
                 name = fresh()
                 if dtype == pl.UInt32 and function._op in ("count", "column_len", "len", "n_unique", "sum", "nullable_sum"):
                     # These kernels report logical UInt32. The next operator

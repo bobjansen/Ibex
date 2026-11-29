@@ -70,6 +70,21 @@ class EngineTests(unittest.TestCase):
         totals = frame.group_by("book", maintain_order=True).agg(total=peak.sum())
         self.assertEqual(totals.collect(engine=self.engine)["total"].to_list(), [8., 99., 14.])
 
+    def test_second_window_inherits_outer_tie_order(self):
+        source = pl.LazyFrame({"book": [0, 1, 0, 0, 1, 0, 0], "symbol": ["a", "a", "a", "b", "a", "a", "b"],
+                               "time": [2, None, None, 3, 1, 0, 1], "priority": [1, 1, 1, 2, 1, 1, 0],
+                               "price": [8., None, 2., 5., 6., 3., 4.]})
+        price = pl.col("price")
+        first = price.first().over("symbol")
+        last = price.last().over("symbol", order_by="priority")
+        for frame in (source, source.head(0)):
+            fields = []
+            for desc in (False, True):
+                ordering = dict(order_by="time", descending=desc, nulls_last=True)
+                fields.extend([first.sum().over("book", **ordering).alias(f"sum_{desc}"),
+                               last.first().over("book", **ordering).alias(f"first_{desc}")])
+            self.equal(frame.select(fields))
+
     def test_nested_integer_sums_and_counts(self):
         source = pl.LazyFrame({"book": [0, 0, 1, 0, 1], "symbol": [1, 1, 1, 2, 2],
                                "lots": pl.Series([2**31 - 1, 1, 4, None, 3], dtype=pl.Int32)})

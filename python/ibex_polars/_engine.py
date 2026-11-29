@@ -287,6 +287,8 @@ _RETRY_WITHOUT = {
     # Repeated sorts and sorted slices may be hoisted out of their Select.
     "expression sort outside a shared projection": "comm_subexpr_elim",
     "sorted expression slice outside a shared projection": "comm_subexpr_elim",
+    # first/last of window arithmetic can push a one-row slice into each operand.
+    "unsupported single-row endpoint slice": "slice_pushdown",
     # Visitor 16.2 omits the total-order null policy. Read the original sort.
     "total order min_by/max_by": "simplify_expression",
     # Sorting a String, Boolean or Date and reading one end can also

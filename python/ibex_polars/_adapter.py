@@ -969,6 +969,14 @@ class Adapter:
             raise NotImplementedError("expression sort outside a shared projection")
         elif kind == "Slice" and type(self.visitor.view_expression(value.input)).__name__ in ("Sort", "SortBy"):
             raise NotImplementedError("sorted expression slice outside a shared projection")
+        elif kind == "Slice":
+            start = self.visitor.view_expression(value.offset)
+            size = self.visitor.view_expression(value.length)
+            if (type(start).__name__ == type(size).__name__ == "Literal"
+                    and type(start.value) is int and start.value in (0, -1)
+                    and type(size.value) is int and size.value == 1):
+                raise NotImplementedError("unsupported single-row endpoint slice")
+            raise NotImplementedError(f"unsupported Polars expression Slice (node {node})")
         else:
             raise NotImplementedError(f"unsupported Polars expression {kind} (node {node})")
         # Keep narrow integers as logical types only. Each expression boundary

@@ -127,6 +127,22 @@ class EngineTests(unittest.TestCase):
                     total=total.over("desk")), options=flags)
                 self.equal(frame.select(movement.sum()), options=flags)
 
+    def test_repeated_ordered_window_reductions(self):
+        frame = pl.LazyFrame({"book": [1, 0, 1, 0, 0, None, 1], "symbol": [2, 2, 1, 1, 2, 1, 1],
+                              "time": [1, 0, 1, 2, 1, 0, 2], "price": [3., 1., 5., 7., None, 2., 8.]})
+        price = pl.col("price")
+        value = price
+        for level in range(1, 16):
+            if level % 3 == 0:
+                # Polars can push last's slice into either side of the sum.
+                value = (price + value if level % 2 else value + price).last()
+            else:
+                value = value.first() if level % 3 == 1 else value.mean()
+            value = value.over("book" if level % 2 else "symbol", order_by="time", descending=level % 2 == 0)
+            if level in (3, 7, 15):
+                self.equal(frame.group_by("symbol", maintain_order=True).agg(value.mean()))
+                self.equal(frame.select(value.mean().over("book")))
+
     def test_nested_integer_sums_and_counts(self):
         source = pl.LazyFrame({"book": [0, 0, 1, 0, 1], "symbol": [1, 1, 1, 2, 2],
                                "lots": pl.Series([2**31 - 1, 1, 4, None, 3], dtype=pl.Int32)})

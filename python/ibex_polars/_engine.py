@@ -285,6 +285,8 @@ def _to_polars(result, expected, output, categories=(), left_rows=None):
 _RETRY_WITHOUT = {
     # Visitor 16.2 omits the total-order null policy. Read the original sort.
     "total order min_by/max_by": "simplify_expression",
+    "filtered extremum": "simplify_expression",
+    "unsupported extrema options": "simplify_expression",
     "min with propagate_nulls": "simplify_expression",
     "max with propagate_nulls": "simplify_expression",
     # The visitor shows the optimized node only as a fused join; without

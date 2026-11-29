@@ -275,7 +275,7 @@ class Adapter:
             raise NotImplementedError("unsupported row encoding for sort keys")
         return order.input, descending, nulls_last
 
-    def _ordered_edge(self, edge, payload, nodes, descending, nulls_last):
+    def _ordered_edge(self, edge, payload, nodes, descending, nulls_last, *, predicate=None, skip_nulls=False):
         child = self.expression(payload)
         if not child._row_reference or child._aggregate:
             raise NotImplementedError("ordered first/last requires row values")
@@ -290,6 +290,21 @@ class Adapter:
             if not key._row_reference or key._aggregate:
                 raise NotImplementedError("ordered first/last requires row-sized sort keys")
             ordering.append((key, reverse, last))
+        if skip_nulls:
+            key = ordering[0][0]
+            # Explicit min_by/max_by ignores null keys and prefers numbers to
+            # NaN in both directions. An all-null key has no winning payload.
+            child = Expr("case", (Expr("is_null", (key,)), Expr("null", ()), child))
+            if self.visitor.get_dtype(nodes[0]) in (pl.Float32, pl.Float64):
+                ordering.insert(0, (Expr("is_nan", (key,)), False, True))
+        if predicate is not None:
+            keep = self.expression(predicate)
+            if not keep._row_reference or keep._aggregate:
+                raise NotImplementedError("filtered ordered reduction requires a row predicate")
+            # Move matching rows to the requested end; an empty selection
+            # yields null while its group still appears in the output.
+            ordering.insert(0, (keep, edge == "first", edge == "first"))
+            child = Expr("case", (keep, child, Expr("null", ())))
         self.has_windows = True
         return Expr("ordered_edge", (Expr(edge, (child,)), tuple(ordering)))
 
@@ -453,15 +468,22 @@ class Adapter:
             if value.name in ("first", "last") and value.options in (None, False):
                 child = self.visitor.view_expression(value.arguments[0])
                 if type(child).__name__ in ("SortBy", "Sort"):
+                    payload = child.expr
+                    predicate = None
                     if type(child).__name__ == "SortBy":
                         _, nulls_last, descending = child.sort_options
                         nodes = child.by
                     else:
                         _, last, reverse = child.options
-                        nodes, descending, nulls_last = [child.expr], [reverse], [last]
-                    expr = self._ordered_edge(value.name, child.expr, nodes, descending, nulls_last)
+                        operand = self.visitor.view_expression(payload)
+                        if type(operand).__name__ == "Filter":
+                            payload, predicate = operand.input, operand.by
+                        nodes, descending, nulls_last = [payload], [reverse], [last]
+                    expr = self._ordered_edge(value.name, payload, nodes, descending, nulls_last, predicate=predicate)
                     self.expressions[key] = expr
                     return expr
+            if value.name in ("min", "max") and type(self.visitor.view_expression(value.arguments[0])).__name__ == "Filter":
+                raise NotImplementedError("filtered extremum")
             if value.name in ("min", "max") and input_type in (pl.Float32, pl.Float64):
                 if value.options not in (None, False):
                     raise NotImplementedError("unsupported extrema options")
@@ -543,8 +565,11 @@ class Adapter:
                 if encoded:
                     edge = "first" if name == "min_by" else "last"
                     expr = self._ordered_edge(edge, value.input[0], *encoded)
-                    self.expressions[key] = expr
-                    return expr
+                else:
+                    expr = self._ordered_edge("first", value.input[0], [value.input[1]],
+                                              [name == "max_by"], [True], skip_nulls=True)
+                self.expressions[key] = expr
+                return expr
             if str(value.function_data[0]).startswith(("RollingFunction.", "RollingFunctionBy.")):
                 function = self._rolling_function(value)
                 self.has_windows = True

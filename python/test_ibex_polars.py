@@ -86,6 +86,16 @@ class EngineTests(unittest.TestCase):
             self.assertIn("[head 1, by", self.engine.explain(query))
         self.equal(frame.group_by("g", maintain_order=True).agg(lo=e.first(), hi=e.last()))
 
+    def test_ordered_edges_filtered_and_skipping_null_keys(self):
+        frame = pl.LazyFrame({"g": [1, 2, 1, 2, 3, 3, 4], "v": [1, 2, None, 4, 5, 6, 7],
+                              "k": [None, float("nan"), 1., 4., None, None, float("nan")]})
+        k, v = pl.col("k"), pl.col("v")
+        filtered = k.filter(pl.col("g") < 3).sort(nulls_last=True)
+        for agg in (frame.select, frame.group_by("g", maintain_order=True).agg):
+            for opts in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+                self.equal(agg(lo=v.min_by(k), hi=v.max_by(k),
+                               first=filtered.first(), last=filtered.last()), options=opts)
+
     def test_window_order_by_multiple_keys(self):
         data = pl.DataFrame({"g": [0, 1, 0, 1, 0, 0, 0, 0],
                              "a": ["x", "y", None, "y", "x", None, "x", "x"],

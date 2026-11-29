@@ -6312,7 +6312,7 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
     Table out;
     for (const auto& key : agg.group_by()) {
         const auto& entry = *input->find_entry(key.name);
-        auto values = [&]() -> ColumnValue {
+        auto values = [&] -> ColumnValue {
             if (const auto* cats = std::get_if<Column<Categorical>>(entry.column.get())) {
                 // Aggregate emits the first key by label. Two dictionary codes
                 // can denote the same label, so copying the first code alone

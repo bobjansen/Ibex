@@ -764,7 +764,16 @@ TEST_CASE("grouped ordered endpoints match a full stable sort across worker rang
     }
     runtime::TableRegistry registry;
     auto& input = registry["t"];
-    input.add_column("g", std::move(groups), std::move(group_valid));
+    if (GENERATE(false, true)) {
+        using Cat = Column<Categorical>;
+        Cat::codes_storage codes(rows);
+        for (std::size_t i = 0; i < rows; ++i)
+            codes[i] = static_cast<Cat::code_type>(i % 4);
+        // Two physical codes represent the same logical group.
+        input.add_column("g", Cat{{"b", "a", "b", "c"}, std::move(codes)}, std::move(group_valid));
+    } else {
+        input.add_column("g", std::move(groups), std::move(group_valid));
+    }
     if (GENERATE(false, true)) {
         input.add_column("k", std::move(keys), std::move(key_valid));
     } else {

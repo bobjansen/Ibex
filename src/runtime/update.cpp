@@ -6279,7 +6279,8 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
     const bool eligible_keys = std::ranges::all_of(agg.group_by(), [&](const auto& key) {
         const auto* entry = input->find_entry(key.name);
         return entry && (std::holds_alternative<Column<std::int64_t>>(*entry->column) ||
-                         std::holds_alternative<Column<std::string>>(*entry->column));
+                         std::holds_alternative<Column<std::string>>(*entry->column) ||
+                         std::holds_alternative<Column<Categorical>>(*entry->column));
     });
     const bool eligible_payloads = std::ranges::all_of(fields, [&](const auto& field) {
         const auto& call = std::get<ir::CallExpr>(field.expr.node);
@@ -6311,7 +6312,19 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
     Table out;
     for (const auto& key : agg.group_by()) {
         const auto& entry = *input->find_entry(key.name);
-        auto values = gather_column(*entry.column, first.data(), first.size(), &exec);
+        auto values = [&]() -> ColumnValue {
+            if (const auto* cats = std::get_if<Column<Categorical>>(entry.column.get())) {
+                // Aggregate emits the first key by label. Two dictionary codes
+                // can denote the same label, so copying the first code alone
+                // can change the output dictionary representation.
+                auto column = cats->with_codes();
+                column.reserve(first.size());
+                for (const auto row : first)
+                    column.push_back((*cats)[row]);
+                return column;
+            }
+            return gather_column(*entry.column, first.data(), first.size(), &exec);
+        }();
         if (entry.validity &&
             std::ranges::any_of(first, [&](auto row) { return is_null(entry, row); })) {
             ValidityBitmap valid(first.size(), false);

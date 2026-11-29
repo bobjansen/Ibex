@@ -84,7 +84,7 @@ struct MixedEnds {
     }
 };
 
-template <typename Ends = StableEnds, typename Groups, typename Compare>
+template <typename Ends, typename Groups, typename Compare>
 auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Groups& groups,
                          const ExecutionContext& exec, const Compare& compare)
     -> std::optional<std::vector<std::size_t>> {
@@ -151,14 +151,27 @@ auto endpoint_candidates(const Table& input, const ColumnEntry& group, const Gro
     return candidates;
 }
 
+template <typename Ends, typename Compare>
+auto scan_endpoint_groups(const Table& input, const ColumnEntry& group,
+                          const ExecutionContext& exec, const Compare& compare)
+    -> std::optional<std::vector<std::size_t>> {
+    if (const auto* ids = std::get_if<Column<std::int64_t>>(group.column.get()))
+        return endpoint_candidates<Ends>(input, group, value_reader(*ids), exec, compare);
+    if (const auto* cats = std::get_if<Column<Categorical>>(group.column.get()))
+        return endpoint_candidates<Ends>(input, group, IntegerView(cats->codes_data()), exec,
+                                         compare);
+    if (const auto* strings = std::get_if<Column<std::string>>(group.column.get()))
+        return endpoint_candidates<Ends>(input, group, *strings, exec, compare);
+    return std::nullopt;
+}
+
 }  // namespace
 
 auto prune_shared_endpoint_key(const Table& input, const std::vector<ir::FieldSpec>& fields,
                                const ir::ColumnRef& group_key, const ExecutionContext& exec)
     -> std::optional<Table> {
     const auto* group = input.find_entry(group_key.name);
-    const auto* ids = std::get_if<Column<std::int64_t>>(group->column.get());
-    if (!ids || input.rows() < exec.parallel_min_rows)
+    if (input.rows() < exec.parallel_min_rows)
         return std::nullopt;
     const ColumnEntry* key = nullptr;
     std::vector<ir::ColumnRef> needed{group_key};
@@ -179,9 +192,10 @@ auto prune_shared_endpoint_key(const Table& input, const std::vector<ir::FieldSp
         keep(*ir::as_column_ref(*call.args[0]));
     }
     const auto scan = [&](const auto& values, const auto& cmp) {
-        return endpoint_candidates<MixedEnds>(
-            input, *group, value_reader(*ids), exec,
-            [&](std::size_t a, std::size_t b) { return cmp(values[a], values[b]); });
+        const auto compare = [&](std::size_t a, std::size_t b) {
+            return cmp(values[a], values[b]);
+        };
+        return scan_endpoint_groups<MixedEnds>(input, *group, exec, compare);
     };
     std::optional<std::vector<std::size_t>> candidates;
     if (const auto* ints = std::get_if<Column<std::int64_t>>(key->column.get())) {
@@ -353,29 +367,21 @@ auto try_ordered_endpoints(const ir::AggregateNode& agg, const ir::Node& child,
     if (!group || !ordered) {
         return std::nullopt;
     }
-    const auto scan_groups = [&](const auto& less) -> std::optional<std::vector<std::size_t>> {
-        if (const auto* ids = std::get_if<Column<std::int64_t>>(group->column.get()))
-            return endpoint_candidates(input, *group, value_reader(*ids), exec, less);
-        if (const auto* cats = std::get_if<Column<Categorical>>(group->column.get()))
-            return endpoint_candidates(input, *group, IntegerView(cats->codes_data()), exec, less);
-        if (const auto* strings = std::get_if<Column<std::string>>(group->column.get()))
-            return endpoint_candidates(input, *group, *strings, exec, less);
-        return std::nullopt;
-    };
     const auto scan_keys = [&](const auto& values, const auto& before_value) {
         const auto less = [&, ascending = key.ascending](std::size_t a, std::size_t b) {
             return ascending ? before_value(values[a], values[b])
                              : before_value(values[b], values[a]);
         };
         if (!ordered->validity)
-            return scan_groups(less);
-        return scan_groups([&, nulls_first = key.nulls_first](std::size_t a, std::size_t b) {
-            const bool a_null = is_null(*ordered, a);
-            const bool b_null = is_null(*ordered, b);
-            if (a_null || b_null)
-                return a_null != b_null && a_null == nulls_first;
-            return less(a, b);
-        });
+            return scan_endpoint_groups<StableEnds>(input, *group, exec, less);
+        return scan_endpoint_groups<StableEnds>(
+            input, *group, exec, [&, nulls_first = key.nulls_first](std::size_t a, std::size_t b) {
+                const bool a_null = is_null(*ordered, a);
+                const bool b_null = is_null(*ordered, b);
+                if (a_null || b_null)
+                    return a_null != b_null && a_null == nulls_first;
+                return less(a, b);
+            });
     };
     auto candidates = std::visit(
         [&](const auto& column) {

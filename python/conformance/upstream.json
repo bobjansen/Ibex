@@ -1898,6 +1898,29 @@
       30,
       31,
       32
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_decimal_schema_28372": [
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[dtype6-in-memory]": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_first_last_to_total_min_max[dtype6-streaming]": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
     ]
   },
   "unordered_tests": {

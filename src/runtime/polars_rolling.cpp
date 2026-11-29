@@ -3,7 +3,6 @@
 #include "polars_rolling.hpp"
 
 #include <ibex/core/column.hpp>
-#include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -489,42 +488,38 @@ auto polars_rolling_edge(const ir::CallExpr& call, const Table& input)
     const auto rows = input.rows();
     const auto span = std::cmp_less(*width, rows) ? static_cast<std::size_t>(*width) : rows;
     std::vector<std::size_t> winners(rows, rows);
-    if (std::holds_alternative<Column<Decimal>>(*key->column))
-        return std::unexpected("unsupported decimal rolling edge key");
     std::visit(
         [&](const auto& values) {
-            if constexpr (!std::is_same_v<std::decay_t<decltype(values)>, Column<Decimal>>) {
-                const auto better = [&](std::size_t a, std::size_t b) {
-                    const bool a_null = key->validity && !(*key->validity)[a];
-                    const bool b_null = key->validity && !(*key->validity)[b];
-                    if (a_null != b_null)
-                        return a_null == prefer_null;
-                    if (a_null)
-                        return last;
-                    const auto lhs = values[a];
-                    const auto rhs = values[b];
-                    int cmp = 0;
-                    if constexpr (std::is_same_v<decltype(lhs), const double>)
-                        cmp = order_compare_double(lhs, rhs);
-                    else
-                        cmp = (lhs > rhs) - (lhs < rhs);
-                    return cmp == 0 ? last : (prefer_smaller ? cmp < 0 : cmp > 0);
-                };
-                // Each candidate enters and leaves the deque at most once.
-                std::deque<std::size_t> candidates;
-                for (std::size_t row = 0; row < rows; ++row) {
-                    if (row >= span && !candidates.empty() && candidates.front() <= row - span)
-                        candidates.pop_front();
-                    if (!keep || ((!mask->validity || (*mask->validity)[row]) && (*keep)[row])) {
-                        while (!candidates.empty() && better(row, candidates.back()))
-                            candidates.pop_back();
-                        candidates.push_back(row);
-                    }
-                    if (!candidates.empty()) {
-                        const auto winner = candidates.front();
-                        if (!payload->validity || (*payload->validity)[winner])
-                            winners[row] = winner;
-                    }
+            const auto better = [&](std::size_t a, std::size_t b) {
+                const bool a_null = key->validity && !(*key->validity)[a];
+                const bool b_null = key->validity && !(*key->validity)[b];
+                if (a_null != b_null)
+                    return a_null == prefer_null;
+                if (a_null)
+                    return last;
+                const auto lhs = values[a];
+                const auto rhs = values[b];
+                int cmp = 0;
+                if constexpr (std::is_same_v<decltype(lhs), const double>)
+                    cmp = order_compare_double(lhs, rhs);
+                else
+                    cmp = (lhs > rhs) - (lhs < rhs);
+                return cmp == 0 ? last : (prefer_smaller ? cmp < 0 : cmp > 0);
+            };
+            // Each candidate enters and leaves the deque at most once.
+            std::deque<std::size_t> candidates;
+            for (std::size_t row = 0; row < rows; ++row) {
+                if (row >= span && !candidates.empty() && candidates.front() <= row - span)
+                    candidates.pop_front();
+                if (!keep || ((!mask->validity || (*mask->validity)[row]) && (*keep)[row])) {
+                    while (!candidates.empty() && better(row, candidates.back()))
+                        candidates.pop_back();
+                    candidates.push_back(row);
+                }
+                if (!candidates.empty()) {
+                    const auto winner = candidates.front();
+                    if (!payload->validity || (*payload->validity)[winner])
+                        winners[row] = winner;
                 }
             }
         },

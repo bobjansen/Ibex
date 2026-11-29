@@ -8,6 +8,7 @@ import os
 import pyarrow as pa
 
 from ._expr import _expressions, _identifier, _into_expr
+from ._lower import _native_decimal
 
 
 @dataclass(frozen=True)
@@ -299,10 +300,10 @@ class DataFrame:
         # Int32 binds as compact storage: the native importer adopts its
         # buffer, and the column is logically Int64.
         supported = (pa.int64(), pa.int32(), pa.float64(), pa.bool_(), pa.string(), pa.large_string(), pa.date32())
-        if any(dtype not in supported and not (
+        if any(dtype not in supported and not _native_decimal(dtype) and not (
             pa.types.is_dictionary(dtype) and dtype.value_type in (pa.string(), pa.large_string())
         ) for dtype in self._table.schema.types):
-            raise NotImplementedError("lazy in-memory inputs currently support Int64, Int32, Float64, Bool, String and Date")
+            raise NotImplementedError("lazy in-memory inputs currently support Int64, Int32, Float64, Bool, String, Date and Decimal128")
         if self._bound_source is None:
             import ibex_pyarrow
             table = self._table

@@ -15,6 +15,10 @@ _WIDENED_NUMERIC_TYPES = {
 }
 
 
+def _native_decimal(dtype):
+    return pa.types.is_decimal128(dtype) and 0 <= dtype.scale <= dtype.precision
+
+
 def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=False,
           _state=None, _namespace="", _return_parts=False):
     state = _state if _state is not None else {"scalars": {}, "tables": {}, "imports": set(), "next_join": 0}
@@ -735,7 +739,7 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if args[0] not in columns:
                 raise ValueError(f"column not found: {args[0]}")
             result = columns[args[0]]
-            if result not in supported:
+            if result not in supported and not _native_decimal(result):
                 raise NotImplementedError(f"column type {result} is not supported yet")
             return result
         if op == "lit":
@@ -794,7 +798,8 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             return pa.uint32()
         if op in ("sum", "nullable_sum", "mean", "min", "max"):
             result = dtype(args[0])
-            if op in ("min", "max") and result in (pa.string(), pa.large_string()) and args[0]._row_reference:
+            if (op in ("min", "max") and args[0]._row_reference
+                    and (result in (pa.string(), pa.large_string()) or _native_decimal(result))):
                 return result
             if op in ("sum", "nullable_sum") and result == pa.bool_() and args[0]._row_reference:
                 return pa.uint32()

@@ -146,6 +146,23 @@ class EngineTests(unittest.TestCase):
                     lo=e.first(), hi=e.last(), other=f.first(), original=v.first()), options=opts)
                 self.equal(frame.select("g", lo=e.first().over("g"), hi=e.last().over("g")), options=opts)
 
+    def test_decimal_sort_keys_and_endpoints(self):
+        # Adjacent 38-digit values differ in the last fractional digit.
+        high = Decimal("123456789012345678901234567890.12345679")
+        low = Decimal("123456789012345678901234567890.12345678")
+        minus = Decimal("-123456789012345678901234567890.12345679")
+        keys = pl.Series("k", [high, low, None, minus, low, None], dtype=pl.Decimal(38, 8))
+        data = pl.DataFrame({"k": keys, "g": [0, 0, 1, 1, 0, 1], "x": range(6)})
+        for frame in (data.lazy(), data.clear().lazy()):
+            edge = pl.col("k").filter(pl.col("g") == 0).sort(nulls_last=True).first()
+            payload = pl.col("x").sort_by("k", maintain_order=True).last()
+            self.equal(frame.sort("k", nulls_last=True, maintain_order=True))
+            self.equal(frame.select(edge, payload))
+            self.equal(frame.select(pl.col("k").min(), maximum=pl.col("k").max()))
+            self.equal(frame.group_by("g", maintain_order=True).agg(edge, payload))
+            self.equal(frame.select(edge.over("g"), payload.over("g")))
+            self.equal(frame.with_row_index("i").rolling("i", period="3i").agg(edge, payload))
+
     def test_sorted_rolling_group_endpoints(self):
         data = pl.DataFrame({"k": [None, 3., 3., float("nan"), None, -1., -1.],
                              "v": ["p", "q", None, "s", "t", "u", "v"],

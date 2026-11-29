@@ -37,6 +37,34 @@ on one core, and 6.61 s and 6.95 s on eight. Q16 took 85.7 ms and 64.8 ms
 on eight cores. H2O groupby Q10 was slower in Ibex on all five data shapes
 on both core budgets.
 
+### Sorting fixtures and resident sort throughput
+
+At the same revision, all 636 frame-producing queries in the pinned
+`test_sort.py` were run through native Polars (each test's selected engine),
+prepared IbexEngine collection and direct execution of the same generated
+Ibex source and bindings. Each query ran once in each of the six possible
+timing orders after warmup. Direct execution includes the native bridge
+and returns Arrow. On eight cores the geometric mean relative to Polars
+was 1.35× through IbexEngine and 0.68× through the direct route. Separate
+instrumentation found a median 66 µs converting the result to Polars and
+24 µs looking up the prepared plan.
+
+The 128 mixed sorted-first/last queries were slow on both routes (4.72×
+public, 3.37× direct). For 96 of them the generated plan contained 24 order
+clauses, including row-order restores. A separate resident benchmark used
+one million rows with a randomly permuted Int64 key, 256 groups and a Float64
+payload. Warm public collection medians on eight cores, in milliseconds:
+
+| Query | IbexEngine | Polars streaming |
+|---|---:|---:|
+| Sort by key | 10.8 | 18.7 |
+| Sort by group and key | 15.2 | 29.0 |
+| Top 32 by key | 0.98 | 1.11 |
+| First and last payload by key in each group | 24.4 | 2.44 |
+
+The grouped endpoint query lowered to a full sort followed by a grouped
+first/last reduction. Direct execution took 24.6 ms.
+
 ## PDS-H through `IbexEngine` (scale 10)
 
 Upstream `polars-benchmark` query functions, unchanged, on upstream-generated

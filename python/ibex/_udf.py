@@ -3,7 +3,7 @@
 """The process-wide table of Python UDFs, shared by every frontend.
 
 A UDF's Ibex name is `__ibex_udf_<id>`, with an id assigned once per
-(function, result type) and never reused. The native bridge registers a name
+(function, result type, frontend, elementwise) and never reused. The native bridge registers a name
 for the life of a session and refuses to rebind it, so a name must mean one
 function for the life of the process, not one per query (see
 plans/extern-series-arguments-plan.md, Slice 3). The table holds strong
@@ -57,28 +57,32 @@ class Udf:
 
     `function` takes and returns what the bridge passes (pyarrow arrays); a
     frontend whose users write functions of other types registers an adapter
-    (see `register`), and `source` is the user's function.
+    (see `register`), and `source` is the user's function. An `elementwise`
+    UDF may be called once per range of rows, concurrently; any other is called
+    once over all the rows a clause evaluates.
     """
 
-    __slots__ = ("id", "function", "source", "arrow_type", "ibex_type")
+    __slots__ = ("id", "function", "source", "arrow_type", "ibex_type", "elementwise")
 
-    def __init__(self, udf_id, function, source, arrow_type, ibex_type):
+    def __init__(self, udf_id, function, source, arrow_type, ibex_type, elementwise):
         self.id = udf_id
         self.function = function
         self.source = source
         self.arrow_type = arrow_type
         self.ibex_type = ibex_type
+        self.elementwise = elementwise
 
     @property
     def name(self):
         return PREFIX + str(self.id)
 
 
-def register(function, return_type, *, frontend="ibex", adapt=None):
+def register(function, return_type, *, frontend="ibex", adapt=None, elementwise=False):
     """The UDF for `function` returning `return_type`, registered once.
 
-    Identity is (function, result type, frontend): the same function used from
-    two frontends gets two ids, because each calls it with its own types.
+    Identity is (function, result type, frontend, elementwise): the same
+    function used from two frontends gets two ids, because each calls it with
+    its own types, and declared elementwise or not it is scheduled differently.
     `adapt(function)` builds what the bridge calls (pyarrow arrays in, an
     Arrow-compatible column out); the default calls `function` directly.
     """
@@ -88,14 +92,15 @@ def register(function, return_type, *, frontend="ibex", adapt=None):
         supported = ", ".join(str(dtype) for dtype in _RESULT_TYPES)
         raise TypeError(f"unsupported UDF result type {return_type!r}; use one of {supported}")
     arrow_type, ibex_type = _RESULT_TYPES[return_type]
-    key = (function, ibex_type, frontend)
+    elementwise = bool(elementwise)
+    key = (function, ibex_type, frontend, elementwise)
     with _lock:
         udf_id = _ids.get(key)
         if udf_id is None:
             udf_id = len(_table) + 1
             _ids[key] = udf_id
             call = function if adapt is None else adapt(function)
-            _table[udf_id] = Udf(udf_id, call, function, arrow_type, ibex_type)
+            _table[udf_id] = Udf(udf_id, call, function, arrow_type, ibex_type, elementwise)
         return _table[udf_id]
 
 

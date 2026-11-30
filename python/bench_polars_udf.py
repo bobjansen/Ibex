@@ -70,7 +70,8 @@ def main():
     engine = IbexEngine()
     print("udf,shape,ibex_udf_ms,polars_map_batches_ms,ibex_without_udf_ms", flush=True)
     for function in (log_abs, identity):
-        native = ibex_polars.udf(function, pl.Float64)
+        # Both sides declare the function elementwise: called per range or batch, in parallel.
+        native = ibex_polars.udf(function, pl.Float64, is_elementwise=True)
         polars = pl.col("x").map_batches(function, return_dtype=pl.Float64, is_elementwise=True)
         shapes = {
             "with_columns_sum": lambda value: frame.with_columns(value.alias("y")).select(

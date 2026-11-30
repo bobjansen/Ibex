@@ -79,9 +79,15 @@ frame.with_columns(capped(pl.col("ret"), 0.05).alias("ret_capped"))
   `pa.string()`, `pa.date32()` and `pa.timestamp("ns")`.
 - Arguments are expressions or column names. A literal is passed as a column
   of that value. Reductions are not allowed as arguments.
-- A row's result must depend on that row alone. Ibex may call the function
-  once per range of rows; today it calls it once over all the rows a clause
-  evaluates, serially.
+- By default the function is called once, over all the rows the clause
+  evaluates, so it may use other rows (`x - pc.mean(x)`). Polars would call
+  such a function per group, so it is refused inside a grouped aggregation or
+  window.
+- `pl.udf(function, return_type, is_elementwise=True)` declares that a row's
+  result depends on that row alone and that concurrent calls are safe, as
+  `map_batches(..., is_elementwise=True)` does in Polars. Ibex may then call it
+  once per range of rows on several threads, which pays off when the function
+  releases the GIL (NumPy, pyarrow compute). It is allowed everywhere.
 - An exception raised by the function is raised from `collect()` as itself.
 - One UDF must be called with the same argument types throughout a query.
 
@@ -115,7 +121,7 @@ are rejected when used; in-memory inputs reject unsupported types at `.lazy()`.
 Backticks, newlines, NUL and `${` in names are rejected by this renderer.
 
 Selectors, computed group/sort keys, nested/list expressions, multi-expression
-updates, reduction broadcasting, Python UDFs, literal-only projections and
+updates, reduction broadcasting, literal-only projections and
 `collect(engine=...)` are not implemented. No operation falls back to Polars.
 Unsupported methods/options fail; implemented APIs reject unsupported
 expression shapes before native execution. Grouping supports scalar reductions

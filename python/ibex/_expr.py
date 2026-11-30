@@ -130,14 +130,20 @@ def _identifier(name):
     return "`" + name + "`"
 
 
-def udf(function, return_type):
+def udf(function, return_type, *, is_elementwise=False):
     """A Python function as a column function (SPEC.md Section 11.3).
 
-    `function` receives each argument as a `pyarrow.Array` of the rows Ibex
-    passes (all of them, today), nulls included, and returns one value per row:
-    a `pyarrow.Array`, a NumPy array, or anything `pyarrow.array` accepts, of
-    `return_type` (a pyarrow type: int64, float64, bool_, string, date32 or
-    timestamp("ns")). Its result for a row must not depend on other rows. The
+    `function` receives each argument as a `pyarrow.Array`, nulls included, and
+    returns one value per row: a `pyarrow.Array`, a NumPy array, or anything
+    `pyarrow.array` accepts, of `return_type` (a pyarrow type: int64, float64,
+    bool_, string, date32 or timestamp("ns")).
+
+    By default it is called once, over all the rows the clause evaluates, so it
+    may use other rows (`x - x.mean()`); it may not be used inside a grouped
+    aggregation or window, where Polars would call it per group. With
+    `is_elementwise=True` it declares that a row's result depends on that row
+    alone and that it may run concurrently: Ibex may then call it once per range
+    of rows, on several threads, as Polars does with `map_batches`. The
     returned callable takes the arguments as expressions::
 
         clipped = ibex.udf(lambda x: pc.min_element_wise(x, 1.0), pa.float64())
@@ -145,7 +151,7 @@ def udf(function, return_type):
     """
     from ._udf import register
 
-    registered = register(function, return_type)
+    registered = register(function, return_type, elementwise=is_elementwise)
 
     def call(*arguments):
         if not arguments:

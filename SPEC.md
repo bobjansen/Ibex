@@ -3817,12 +3817,17 @@ trades[select { total = sum(clamp(price * qty, 0.0, 1e6)) }, by symbol];
   or an expression over them. One that reads a column is an error.
 - The result has exactly as many rows as the call was given, of the declared
   element type; anything else is an error.
-- The runtime may call the function once over all the rows or once per range of
-  them, in row order. A column function must give each row the same value
-  whichever way the rows are split, so a result that depends on other rows
-  (a cumulative sum, a rank, a normalization by the column's mean) is not a
-  column function. Today every call covers all the rows a clause evaluates,
-  serially.
+- By default the function is called once, over all the rows the clause
+  evaluates. A plugin may register it as **elementwise**
+  (`register_column(name, kind, fn, /*elementwise=*/true)`): it then promises
+  that a row's result depends on that row alone and that concurrent calls are
+  safe, and the runtime may call it once per range of rows, on several threads,
+  placing each result at its range's rows. An elementwise function must give
+  each row the same value whichever way the rows are split, so a result that
+  depends on other rows (a cumulative sum, a rank, a normalization by the
+  column's mean) must not be registered elementwise. Today an `update` field
+  that is a single elementwise call with an Int64 or Float64 result is split;
+  everything else is one call.
 - **Nulls.** A plugin's column function receives each column argument's null
   rows (`args.column_validity(i)`) and returns its result's
   (`ExternColumn::validity`), so it decides what a null means.

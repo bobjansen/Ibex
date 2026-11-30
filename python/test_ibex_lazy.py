@@ -64,11 +64,18 @@ class UdfTests(unittest.TestCase):
         out = (self.frame.filter(positive_udf(pl.col("x") * 2.0) > 0.4).select("x")
                .collect().to_arrow().to_pydict())
         self.assertEqual(out["x"], [0.25, 2.0])
-        out = (self.frame.group_by("g").agg(positive_udf(pl.col("x")).sum().alias("t")).sort("g")
+        # Not elementwise: Polars would call it per group, so a grouped
+        # aggregation or window refuses it rather than call it once.
+        with self.assertRaisesRegex(NotImplementedError, "is_elementwise=True"):
+            self.frame.group_by("g").agg(positive_udf(pl.col("x")).sum().alias("t")).collect()
+        rowwise = pl.udf(positive, pa.float64(), is_elementwise=True)
+        out = (self.frame.group_by("g").agg(rowwise(pl.col("x")).sum().alias("t")).sort("g")
                .collect().to_arrow().to_pydict())
         self.assertEqual(out, {"g": [1, 2], "t": [0.25, 2.0]})
-        # One call over the rows each time.
+        # One call over the rows each time (four rows are too few to split).
         self.assertEqual(calls, [4, 4, 4])
+        # Declared elementwise or not, the same function gets its own id.
+        self.assertNotEqual(positive_udf(pl.col("x"))._args[0], rowwise(pl.col("x"))._args[0])
 
     def test_types_and_literals(self):
         is_set = pl.udf(lambda d: self.pc.is_valid(d), pa.bool_())

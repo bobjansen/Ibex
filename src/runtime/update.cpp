@@ -4337,7 +4337,10 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
     // The fallback below evaluates one range at a time, so an expression that
     // is not range-native would re-read the whole table per range; and a result
     // this splitter cannot pre-size a destination for has no window to write.
-    if ((!is_range_native_expr(expr) && !route.has_plan()) ||
+    // An elementwise column function splits too: one call per range.
+    const bool column_call = !is_range_native_expr(expr) && !route.has_plan() &&
+                             is_splittable_column_call(expr, ctx.externs);
+    if ((!is_range_native_expr(expr) && !route.has_plan() && !column_call) ||
         (inferred.value() != ExprType::Int && inferred.value() != ExprType::Double &&
          inferred.value() != ExprType::Bool &&
          (inferred.value() != ExprType::Categorical || !route.categorical.has_value()) &&
@@ -4385,9 +4388,20 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         return std::move(piece->validity);
     };
 
+    // A column function pays a fixed cost per call (for a Python UDF, work under
+    // the GIL that no other call can overlap), so it gets two ranges per worker,
+    // the fewest that still balance load, not cache-sized morsels. An explicit
+    // grain (IBEX_MORSEL_ROWS) is still used as given.
+    ExecutionContext call_exec = exec;
+    if (column_call && call_exec.parallel_grain == 0) {
+        const std::size_t threads =
+            std::max<std::size_t>(std::min(exec.compute_budget(), process_worker_pool().size()), 1);
+        call_exec.parallel_grain =
+            std::max<std::size_t>((rows + (2 * threads) - 1) / (2 * threads), 1);
+    }
     auto windows =
         kernel::evaluate_field_windows(expr, route, direct_input, inferred.value(), ctx.scalars,
-                                       exec, &fallback, &direct_numeric_writer);
+                                       call_exec, &fallback, &direct_numeric_writer);
     if (!windows.has_value()) {
         return std::unexpected(std::move(windows.error()));
     }

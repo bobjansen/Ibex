@@ -695,11 +695,45 @@ exist for later:
    An identity UDF now costs nothing measurable over the query without it. At
    1 thread a NumPy UDF matches Polars, and its grouped form is faster. What
    remains at 8 threads is parallelism (item 2).
-2. **Opt-in parallel calls.** For example `udf(..., parallel=True)`, for
-   functions that are stateless and release the GIL (NumPy ufuncs). This needs
-   decision 6's prerequisites: a flag the expression gates read, and calls per
-   morsel. Re-run `bench_polars_udf.py` at 8 threads to compare with Polars'
-   morsel-parallel `map_batches`.
+2. **Opt-in elementwise calls — DONE 2026-11-30.** `is_elementwise=` on
+   `ibex.udf` and `ibex_polars.udf`, default `False`, as Polars'
+   `map_batches`:
+   - **Default: whole column.** One call over all the rows the clause
+     evaluates, so `x - x.mean()` is fine. Polars calls a non-elementwise
+     `map_batches` once per group in `group_by().agg()` and `over()` (checked
+     on Polars 2.2), so `_lower._check_whole_column_udfs` refuses such a UDF
+     there rather than answer differently. The plugin expression carries the
+     flag, so Polars does not move filters past a whole-column UDF either.
+   - **Elementwise.** `ExternFunction::elementwise`, set by
+     `register_column(..., elementwise)`; the bridge takes a third `udfs=`
+     tuple item. `is_splittable_column_call` is its own classification;
+     `is_range_native_expr` still refuses externs. An `update` field that is
+     one such call with an Int64/Float64 result splits through
+     `evaluate_field_windows`, at two ranges per worker (a call has a fixed,
+     GIL-serialized cost, so cache-sized morsels made about 150 calls on 10M
+     rows: identity at 8 threads was 13.5 ms, with two ranges per worker
+     7.4).
+   - The registry key includes the flag: the same function declared both ways
+     gets two ids.
+   - Re-measured (10M rows, release, both sides `is_elementwise=True`, ms):
+
+     | | Ibex UDF | Polars map_batches | Ibex, no UDF |
+     | --- | ---: | ---: | ---: |
+     | log_abs, with_columns+sum, 1 thread | 150.3 | 149.3 | |
+     | log_abs, group_by sum, 1 thread | 167.9 | 212.7 | |
+     | identity, with_columns+sum, 1 thread | 7.4 | 5.2 | 7.4 |
+     | identity, group_by sum, 1 thread | 24.1 | 68.2 | 24.2 |
+     | log_abs, with_columns+sum, 8 threads | 27.3 (was 146.1) | 22.5 | |
+     | log_abs, group_by sum, 8 threads | 33.7 (was 150.2) | 40.3 | |
+     | identity, with_columns+sum, 8 threads | 7.4 (was 1.6) | 2.3 | 1.6 |
+     | identity, group_by sum, 8 threads | 13.6 (was 7.2) | 14.3 | 6.9 |
+
+   - **Left open.** Each split call gets a gathered copy of its rows, which
+     is the identity rows' remaining ~6 ms at 8 threads; a zero-copy range
+     slice would remove it. Filters, Bool and String results, and UDFs nested
+     inside larger expressions are still one call. Unrelated, found here: a
+     Parquet `filter(...).select(pl.len())` fails with "empty expression
+     lists" because the adapter's projection after the scan is empty.
 
 #### Risks
 

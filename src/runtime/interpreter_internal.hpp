@@ -1969,6 +1969,12 @@ enum class FloatCleanMode : std::uint8_t {
 /// arguments evaluated over the range and converted to their declared element
 /// kind, its scalar arguments evaluated once, one call, and the result checked
 /// against the range's length and the registered element kind.
+/// True when `expr` is a call of an elementwise column function whose column
+/// arguments are range-native: a field of it may be split into ranges, each
+/// its own call, on several threads (`evaluate_field_maybe_parallel`). This is
+/// a classification of its own; `is_range_native_expr` still refuses externs.
+[[nodiscard]] auto is_splittable_column_call(const ir::Expr& expr, const ExternRegistry* externs)
+    -> bool;
 [[nodiscard]] auto eval_extern_column(const ir::CallExpr& call, const Table& input, RowRange range,
                                       const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string>;

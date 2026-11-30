@@ -399,6 +399,10 @@ struct ExternFunction {
     /// Set for a column function (`register_column`); `scalar_kind` is then
     /// its result's element kind.
     ExternColumnFn column_func;
+    /// A column function whose result for a row depends on that row alone and
+    /// that is safe to call concurrently: the runtime may call it once per
+    /// range of rows, on several threads, instead of once over all of them.
+    bool elementwise = false;
     ExternReturnKind kind = ExternReturnKind::Scalar;
     std::optional<ScalarKind> scalar_kind;
     /// True when the first argument is a DataFrame rather than a scalar.
@@ -458,11 +462,15 @@ class ExternRegistry {
     /// Register a column function (SPEC.md Section 11.3): an extern declared
     /// `-> Series<T>`, called inside a clause once per range of rows. `element`
     /// is T's kind; the runtime checks every result against it and against the
-    /// number of rows it passed.
-    void register_column(std::string name, ScalarKind element, ExternColumnFn func) {
+    /// number of rows it passed. By default it is called once over all the rows
+    /// a clause evaluates; `elementwise` lets the runtime split them into
+    /// ranges and call it concurrently (see `ExternFunction::elementwise`).
+    void register_column(std::string name, ScalarKind element, ExternColumnFn func,
+                         bool elementwise = false) {
         use_host_runtime_state();
         ExternFunction ef;
         ef.column_func = std::move(func);
+        ef.elementwise = elementwise;
         ef.kind = ExternReturnKind::Column;
         ef.scalar_kind = element;
         registry_.insert_or_assign(std::move(name), std::move(ef));

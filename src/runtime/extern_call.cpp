@@ -247,6 +247,24 @@ auto as_declared_kind(ColumnValue column, ScalarKind kind) -> std::optional<Colu
 
 }  // namespace
 
+auto is_splittable_column_call(const ir::Expr& expr, const ExternRegistry* externs) -> bool {
+    const auto* call = std::get_if<ir::CallExpr>(&expr.node);
+    if (call == nullptr || externs == nullptr) {
+        return false;
+    }
+    const auto* fn = externs->find(call->callee);
+    if (fn == nullptr || fn->kind != ExternReturnKind::Column || !fn->elementwise ||
+        !fn->column_func) {
+        return false;
+    }
+    // Column arguments are evaluated per range, so each must be range-native;
+    // a scalar argument is evaluated once, without a row.
+    return std::ranges::all_of(call->args, [](const ir::ExprPtr& arg) {
+        const auto* marker = arg == nullptr ? nullptr : ir::as_column_arg(*arg);
+        return marker == nullptr || is_range_native_expr(*marker->args[0]);
+    });
+}
+
 auto eval_extern_column(const ir::CallExpr& call, const Table& input, RowRange range,
                         const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
     const auto* fn = ctx.externs == nullptr ? nullptr : ctx.externs->find(call.callee);

@@ -191,10 +191,12 @@ class UdfErrors {
     PyObject* traceback_ = nullptr;
 };
 
-/// One registered UDF: its callable, result kind, and error holder.
+/// One registered UDF: its callable, result kind, whether it is elementwise
+/// (it may be called per range, concurrently), and its error holder.
 struct UdfSlot {
     std::shared_ptr<SharedPyRef> callable;
     ibex::ScalarKind kind = ibex::ScalarKind::Double;
+    bool elementwise = false;
     std::shared_ptr<UdfErrors> errors;
 };
 
@@ -1298,7 +1300,8 @@ auto udf_result_kind(std::string_view name) -> std::optional<ibex::ScalarKind> {
     return std::nullopt;
 }
 
-/// The `udfs=` argument of an execute entry point, `{name: (callable, type)}`,
+/// The `udfs=` argument of an execute entry point, `{name: (callable, type)}` or
+/// `{name: (callable, type, elementwise)}`,
 /// with each name checked: it must start with `__ibex_udf_` and must not name a
 /// built-in function (the evaluator resolves those first, so the UDF would
 /// never run). Parsed with the GIL held.
@@ -1326,8 +1329,20 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
             ibex::runtime::is_scalar_builtin(*name)) {
             return std::unexpected("udf name '" + *name + "' names a built-in function");
         }
-        if (PyTuple_Check(value) == 0 || PyTuple_GET_SIZE(value) != 2) {
-            return std::unexpected("udf '" + *name + "' must be a (callable, result type) tuple");
+        if (PyTuple_Check(value) == 0 ||
+            (PyTuple_GET_SIZE(value) != 2 && PyTuple_GET_SIZE(value) != 3)) {
+            return std::unexpected("udf '" + *name +
+                                   "' must be a (callable, result type[, elementwise]) tuple");
+        }
+        bool elementwise = false;
+        if (PyTuple_GET_SIZE(value) == 3) {
+            const int flag = PyObject_IsTrue(PyTuple_GET_ITEM(value, 2));
+            if (flag < 0) {
+                const auto message = current_python_error_message();
+                PyErr_Clear();
+                return std::unexpected("udf '" + *name + "': " + message);
+            }
+            elementwise = flag == 1;
         }
         PyObject* callable = PyTuple_GET_ITEM(value, 0);
         if (PyCallable_Check(callable) == 0) {
@@ -1345,6 +1360,7 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
         out.push_back(PythonUdf{.name = std::move(*name),
                                 .slot = UdfSlot{.callable = std::make_shared<SharedPyRef>(callable),
                                                 .kind = *kind,
+                                                .elementwise = elementwise,
                                                 .errors = std::make_shared<UdfErrors>()}});
     }
     return out;
@@ -1456,7 +1472,8 @@ auto register_udfs(std::vector<PythonUdf>& udfs, ibex::runtime::ExternRegistry& 
         if (bound != nullptr) {
             if (const auto it = bound->find(udf.name); it != bound->end()) {
                 if (it->second.callable->get() != udf.slot.callable->get() ||
-                    it->second.kind != udf.slot.kind) {
+                    it->second.kind != udf.slot.kind ||
+                    it->second.elementwise != udf.slot.elementwise) {
                     return std::unexpected("udf name '" + udf.name +
                                            "' is already bound to another function");
                 }
@@ -1506,7 +1523,8 @@ auto register_udfs(std::vector<PythonUdf>& udfs, ibex::runtime::ExternRegistry& 
                 PyGILState_Release(gil);
                 (void)rows;
                 return out;
-            });
+            },
+            udf.slot.elementwise);
         if (bound != nullptr) {
             bound->emplace(udf.name, udf.slot);
         }

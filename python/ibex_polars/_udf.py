@@ -51,16 +51,24 @@ def _series_adapter(function):
     return call
 
 
-def udf(function, return_dtype):
+def udf(function, return_dtype, *, is_elementwise=False):
     """A Python function of `pl.Series` as a column expression IbexEngine runs natively.
 
-    `function` receives each argument as a `pl.Series` of the rows Ibex passes
-    (all of them, today), nulls included, and returns one value per row as a
-    `pl.Series` (or anything `pyarrow.array` accepts) of `return_dtype`: one of
-    pl.Int64, pl.Float64, pl.Boolean, pl.String, pl.Date and
-    pl.Datetime("ns"). A row's result must depend on that row alone. Constants
-    go in through a closure or `functools.partial`. The returned callable takes
-    expressions (or column names)::
+    `function` receives each argument as a `pl.Series`, nulls included, and
+    returns one value per row as a `pl.Series` (or anything `pyarrow.array`
+    accepts) of `return_dtype`: one of pl.Int64, pl.Float64, pl.Boolean,
+    pl.String, pl.Date and pl.Datetime("ns"). Constants go in through a closure
+    or `functools.partial`.
+
+    `is_elementwise` means what it means for `map_batches`. By default the
+    function is called once over all the rows the expression sees, so it may
+    use other rows (`x - x.mean()`), and Polars' optimizer does not move
+    filters past it; it is refused in a grouped aggregation or `over`, where
+    Polars would call it per group. `is_elementwise=True` declares that a row's
+    result depends on that row alone and that the function may run
+    concurrently: IbexEngine may call it once per range of rows on several
+    threads, which pays off for NumPy work that releases the GIL. The returned
+    callable takes expressions (or column names)::
 
         capped = ibex_polars.udf(lambda x: x.clip(-0.05, 0.05), pl.Float64)
         lf.with_columns(capped(pl.col("ret")).alias("ret_capped")).collect(engine=IbexEngine())
@@ -76,7 +84,8 @@ def udf(function, return_dtype):
         supported = ", ".join(str(key) for key in _RESULT_TYPES)
         raise TypeError(f"unsupported UDF return dtype {return_dtype!r}; use one of {supported}")
     function_name, arrow_type = match
-    registered = _udf.register(function, arrow_type, frontend="polars", adapt=_series_adapter)
+    registered = _udf.register(function, arrow_type, frontend="polars", adapt=_series_adapter,
+                               elementwise=is_elementwise)
     kwargs = {"id": registered.id, "process": _udf.PROCESS_TOKEN}
 
     def call(*arguments):
@@ -85,7 +94,8 @@ def udf(function, return_dtype):
         expressions = [pl.col(argument) if isinstance(argument, str) else argument
                        for argument in arguments]
         return register_plugin_function(plugin_path=plugin_path(), function_name=function_name,
-                                        args=expressions, kwargs=kwargs, is_elementwise=True)
+                                        args=expressions, kwargs=kwargs,
+                                        is_elementwise=registered.elementwise)
 
     call.__name__ = getattr(function, "__name__", "udf")
     return call

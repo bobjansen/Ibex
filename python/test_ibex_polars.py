@@ -2746,7 +2746,7 @@ class UdfTests(unittest.TestCase):
             calls.append(type(x))
             return self.cap(x)
 
-        capped = self.udf(cap, pl.Float64)
+        capped = self.udf(cap, pl.Float64, is_elementwise=True)
         length = self.udf(lambda s: s.str.len_chars().cast(pl.Int64), pl.Int64)
         query = self.frame.with_columns(capped(pl.col("x")).alias("c"), length("s").alias("n"))
         reference = self.frame.with_columns(
@@ -2761,6 +2761,58 @@ class UdfTests(unittest.TestCase):
         reference = (self.frame.filter(pl.col("x").mul(2.0).clip(0.0, 1.0) > 0.4)
                      .group_by("g").agg(pl.col("x").clip(0.0, 1.0).sum().alias("t")).sort("g"))
         assert_frame_equal(query.collect(engine=self.engine), reference.collect())
+
+    def test_whole_column_by_default(self):
+        """Not elementwise: one call over every row, as map_batches; refused per group."""
+        calls = []
+
+        def centered(x):
+            calls.append(len(x))
+            return x - x.mean()
+
+        whole = self.udf(centered, pl.Float64)
+        reference = pl.col("x").map_batches(centered, return_dtype=pl.Float64)
+        for build in (lambda value: self.frame.with_columns(value.alias("c")),
+                      # Polars keeps the filter above the UDF, so it sees every row.
+                      lambda value: self.frame.with_columns(value.alias("c")).filter(pl.col("g") == 2)):
+            calls.clear()
+            assert_frame_equal(build(whole(pl.col("x"))).collect(engine=self.engine),
+                               build(reference).collect())
+            self.assertEqual(calls[0], 4)
+        for query in (self.frame.group_by("g").agg(whole("x").sum()),
+                      self.frame.select(whole("x").sum().over("g"))):
+            with self.assertRaisesRegex(NotImplementedError, "per group"):
+                query.collect(engine=self.engine)
+        # The plugin expression carries the flag, so Polars' optimizer agrees.
+        rowwise = self.udf(centered, pl.Float64, is_elementwise=True)
+        flags = []
+        for call in (whole, rowwise):
+            visitor = self.frame.select(call("x"))._ldf.visit()
+            flags.append(visitor.view_expression(visitor.view_current_node().expr[0].node)
+                         .function_data[4])
+        self.assertEqual(flags, [False, True])
+
+    @unittest.skipIf((os.cpu_count() or 1) < 2, "needs two cores to split")
+    def test_elementwise_calls_split_across_threads(self):
+        import threading
+        rows = 1_000_000
+        frame = pl.LazyFrame({"x": pl.int_range(rows, eager=True).cast(pl.Float64)})
+        for elementwise in (False, True):
+            calls = []
+
+            def double(x):
+                calls.append((len(x), threading.get_ident()))
+                return x * 2.0
+
+            udf = self.udf(double, pl.Float64, is_elementwise=elementwise)
+            out = frame.with_columns(udf("x").alias("y")).select(pl.col("y").sum())
+            self.assertEqual(out.collect(engine=self.engine).item(), float(rows * (rows - 1)))
+            self.assertEqual(sum(length for length, _ in calls), rows)
+            if elementwise:
+                self.assertGreater(len(calls), 1)
+                self.assertGreater(len({thread for _, thread in calls}), 1)
+            else:
+                self.assertEqual(len(calls), 1)
 
     def test_result_types(self):
         day = self.udf(lambda x: pl.Series([date(2024, 1, 1)] * len(x)), pl.Date)

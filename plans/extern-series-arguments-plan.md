@@ -480,25 +480,45 @@ the bridge instead of a plugin.
 
 #### Phases
 
-**3.0 Bridge.**
-1. Release the GIL in `execute_pipeline` (and every session entry point) the
-   way `execute_pipeline_stream` does, with exceptions kept inside the released
-   region. Add a test that a UDF called on a worker thread completes.
-2. Add `udfs=` to the execute entry points, with the name check from the
-   decision above, before any registration. The trampoline:
-   `PyGILState_Ensure`; export each column argument as a `pyarrow.Array`;
-   call; import the result into an `ExternColumn` (column plus validity);
-   release; record the first Python exception for re-raise.
-3. Map types both ways: Int64, Float64, Bool, String (string / large_string /
-   string_view in; one string column out), Date (date32), Timestamp
-   (timestamp[ns]). Narrower Arrow integers and floats widen on the way in, as
-   the Polars adapter's inputs already do.
-4. Tests (pytest, `python/test_ibex_pyarrow.py`): values; nulls in and out; a
-   string argument from a categorical column; wrong length or type; an
-   exception propagating with its type; UDFs in update, filter and an
-   aggregate. Name checks: a name without the prefix, a built-in's name and
-   a first-party extern's name are refused; one name bound to two functions in
-   one session is refused; the same function twice is accepted.
+**3.0 Bridge — DONE 2026-11-30.**
+- **GIL.** Every query entry point (`eval_table`, `eval_file`,
+  `session_eval_table`, `session_eval_file`, `execute_pipeline`,
+  `execute_pipeline_stream`, `execute_pipeline_parquet`) runs the query with
+  the GIL released. The non-streaming ones go through `run_without_gil`, which
+  turns a thrown exception into the error before `Py_END_ALLOW_THREADS`. Today
+  a column function always runs on the calling thread (the serial gates keep it
+  off the pool), so the deadlock was latent. The test therefore checks the
+  release itself: a Python thread keeps about 0.9 of its idle pace during a
+  long native query, against under 0.1 with the release removed
+  (mutation-checked).
+- **`udfs={name: (callable, result type)}`** on every entry point.
+  `parse_udfs` takes the result type as an Ibex type name (`Int64`, `Float64`,
+  `Bool`, `String`, `Date`, `Timestamp`). `register_udfs` registers each as a
+  column function. The trampoline takes the GIL, passes column arguments as
+  `pyarrow.Array`s (copied through a one-column Table for now) and scalar
+  arguments as int, float, bool or str. It reads the result through
+  `pyarrow.table({"v": result})` (any Array, ChunkedArray, list or NumPy
+  array), or `pyarrow.array(result)` failing that. Every Python object is
+  released before the GIL: an earlier version let `OwnedPyObject`s die after
+  `PyGILState_Release` and crashed.
+- **Errors.** A UDF's exception is recorded (`UdfErrors`) and re-raised as
+  itself once the query stops, ahead of the stream's `on_batch` error.
+- **Names** (decision above). `__ibex_udf_` prefix only; built-in names
+  refused. In a session, `SessionState::udfs` keeps each name's function: the
+  same function again is kept, another is refused. A name an extern already has
+  is refused. `reset_session` clears them.
+- **Sessions and column functions.** `eval_table_in_session` now keeps every
+  extern declaration (`SessionState::extern_decls`) and passes the ones that
+  take or return a Series to the lowerer (`series_extern_decls`). Without that,
+  a column function declared in a session could not be called there.
+- **Tests.** `check_udfs` in `python/test_ibex_pyarrow.py` (the
+  `ibex_pyarrow_smoke` ctest) covers: nulls in and out; a categorical column
+  passed as strings; a scalar argument; one call over the rows; filter and a
+  grouped aggregate; the stream and eval entry points; wrong length, wrong type
+  and an exception re-raised as itself; the name checks; the session rules; and
+  the GIL rate check.
+- **Not yet.** Zero-copy argument export, and passing a categorical as a
+  dictionary array.
 
 **3.1 `ibex` package.**
 1. `ibex.udf(fn, return_type)` returns a callable that builds

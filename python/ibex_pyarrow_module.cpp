@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/scalar_value.hpp>
 #include <ibex/interop/arrow_c_data.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #if defined(IBEX_HAS_PARQUET_BACKEND)
 #include <ibex/parquet/backend.hpp>
 #endif
@@ -27,13 +29,18 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <robin_hood.h>
 #include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -105,6 +112,103 @@ struct ExportedArrowCapsules {
     }
 };
 
+// ── Python UDFs: column functions backed by a Python callable ────────────────
+//
+// A UDF is registered as a column function (SPEC.md Section 11.3) under a name
+// the caller chose, `__ibex_udf_<id>`. Its column arguments cross as
+// pyarrow.Arrays and its result comes back through Arrow. The query runs with
+// the GIL released (`run_without_gil`); each call takes it.
+
+/// A strong reference to a Python object that can be dropped on any thread:
+/// the registry that holds it may be destroyed without the GIL.
+class SharedPyRef {
+   public:
+    explicit SharedPyRef(PyObject* object) : object_(object) { Py_XINCREF(object_); }
+    SharedPyRef(const SharedPyRef&) = delete;
+    auto operator=(const SharedPyRef&) -> SharedPyRef& = delete;
+    SharedPyRef(SharedPyRef&&) = delete;
+    auto operator=(SharedPyRef&&) -> SharedPyRef& = delete;
+    ~SharedPyRef() {
+        if (object_ == nullptr || Py_IsInitialized() == 0) {
+            return;
+        }
+        const PyGILState_STATE gil = PyGILState_Ensure();
+        Py_DECREF(object_);
+        PyGILState_Release(gil);
+    }
+    [[nodiscard]] auto get() const noexcept -> PyObject* { return object_; }
+
+   private:
+    PyObject* object_ = nullptr;
+};
+
+/// The first Python exception a UDF raised during a query, kept to re-raise
+/// once the query stops. Touched only with the GIL held.
+class UdfErrors {
+   public:
+    UdfErrors() = default;
+    UdfErrors(const UdfErrors&) = delete;
+    auto operator=(const UdfErrors&) -> UdfErrors& = delete;
+    UdfErrors(UdfErrors&&) = delete;
+    auto operator=(UdfErrors&&) -> UdfErrors& = delete;
+    ~UdfErrors() { clear(); }
+
+    /// Take the pending Python error; a later one is dropped.
+    void record() {
+        if (type_ == nullptr) {
+            // PyErr_Fetch, not PyErr_GetRaisedException: the wheel supports 3.11.
+            PyErr_Fetch(&type_, &value_, &traceback_);
+        } else {
+            PyErr_Clear();
+        }
+    }
+    /// Set the recorded error as the current Python error; true when there was one.
+    auto restore() -> bool {
+        if (type_ == nullptr) {
+            return false;
+        }
+        PyErr_Restore(std::exchange(type_, nullptr), std::exchange(value_, nullptr),
+                      std::exchange(traceback_, nullptr));
+        return true;
+    }
+    void clear() {
+        if (type_ == nullptr && value_ == nullptr && traceback_ == nullptr) {
+            return;
+        }
+        if (Py_IsInitialized() == 0) {
+            return;
+        }
+        const PyGILState_STATE gil = PyGILState_Ensure();
+        Py_XDECREF(std::exchange(type_, nullptr));
+        Py_XDECREF(std::exchange(value_, nullptr));
+        Py_XDECREF(std::exchange(traceback_, nullptr));
+        PyGILState_Release(gil);
+    }
+
+   private:
+    PyObject* type_ = nullptr;
+    PyObject* value_ = nullptr;
+    PyObject* traceback_ = nullptr;
+};
+
+/// One registered UDF: its callable, result kind, and error holder.
+struct UdfSlot {
+    std::shared_ptr<SharedPyRef> callable;
+    ibex::ScalarKind kind = ibex::ScalarKind::Double;
+    std::shared_ptr<UdfErrors> errors;
+};
+
+/// A UDF as a call passes it: its name and slot.
+struct PythonUdf {
+    std::string name;
+    UdfSlot slot;
+};
+
+/// Defined with the rest of the UDF bridge, below the Arrow helpers it uses.
+auto register_udfs(std::vector<PythonUdf>& udfs, ibex::runtime::ExternRegistry& externs,
+                   std::map<std::string, UdfSlot>* bound = nullptr)
+    -> std::expected<void, std::string>;
+
 struct SessionState {
     SessionState() { register_first_party_backends(externs); }
 
@@ -114,6 +218,11 @@ struct SessionState {
     ibex::runtime::ExternRegistry externs;
     robin_hood::unordered_set<std::string> loaded_plugins;
     std::vector<std::string> plugin_paths;
+    /// The extern declarations seen so far, kept alive for the lowerer: a
+    /// column function's call is lowered by its declaration.
+    std::map<std::string, std::unique_ptr<ibex::parser::ExternDecl>> extern_decls;
+    /// UDFs registered in `externs`, by name: a name keeps its function.
+    std::map<std::string, UdfSlot> udfs;
 };
 
 auto expand_first_party_imports(ibex::parser::Program program)
@@ -379,7 +488,8 @@ auto session_from_capsule(PyObject* capsule) -> std::expected<SessionState*, std
 
 auto eval_table_impl(const std::string& source, const ibex::runtime::TableRegistry& registry,
                      const ibex::runtime::ScalarRegistry& scalars,
-                     const std::vector<std::string>& plugin_search_paths)
+                     const std::vector<std::string>& plugin_search_paths,
+                     std::vector<PythonUdf>& udfs)
     -> std::expected<std::shared_ptr<const ibex::runtime::Table>, std::string> {
     auto parsed = ibex::parser::parse(source);
     if (!parsed.has_value()) {
@@ -392,6 +502,9 @@ auto eval_table_impl(const std::string& source, const ibex::runtime::TableRegist
 
     ibex::runtime::ExternRegistry externs;
     register_first_party_backends(externs);
+    if (auto registered = register_udfs(udfs, externs); !registered.has_value()) {
+        return std::unexpected(format_ibex_pyarrow_error("udf error", registered.error()));
+    }
     if (!plugin_search_paths.empty()) {
         auto loaded = load_source_plugins(*expanded, plugin_search_paths, externs);
         if (!loaded.has_value()) {
@@ -433,8 +546,13 @@ auto merge_scalars(const ibex::runtime::ScalarRegistry& base,
 
 auto eval_table_in_session(SessionState& session, const std::string& source,
                            const ibex::runtime::TableRegistry& extra_tables,
-                           const ibex::runtime::ScalarRegistry& extra_scalars)
+                           const ibex::runtime::ScalarRegistry& extra_scalars,
+                           std::vector<PythonUdf>& udfs)
     -> std::expected<std::shared_ptr<const ibex::runtime::Table>, std::string> {
+    if (auto registered = register_udfs(udfs, session.externs, &session.udfs);
+        !registered.has_value()) {
+        return std::unexpected(format_ibex_pyarrow_error("udf error", registered.error()));
+    }
     auto parsed = ibex::parser::parse(source);
     if (!parsed.has_value()) {
         return std::unexpected(format_ibex_pyarrow_error("parse error", parsed.error().format()));
@@ -445,13 +563,18 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
     }
 
     std::shared_ptr<const ibex::runtime::Table> last_table;
-    for (const auto& stmt : expanded->statements) {
-        if (const auto* decl = std::get_if<ibex::parser::ExternDecl>(&stmt)) {
+    for (auto& stmt : expanded->statements) {
+        if (auto* decl = std::get_if<ibex::parser::ExternDecl>(&stmt)) {
             auto registered = register_extern_decl(*decl, session);
             if (!registered.has_value()) {
                 return std::unexpected(
                     format_ibex_pyarrow_error("plugin load error", registered.error()));
             }
+            // Kept for the lowerer of later statements: a column function's
+            // call is lowered by its declaration.
+            std::string name = decl->name;
+            session.extern_decls.insert_or_assign(
+                std::move(name), std::make_unique<ibex::parser::ExternDecl>(std::move(*decl)));
             continue;
         }
         if (std::holds_alternative<ibex::parser::FunctionDecl>(stmt)) {
@@ -467,6 +590,14 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
         ibex::parser::LowerContext context;
         context.table_externs = session.table_externs;
         context.sink_externs = session.sink_externs;
+        for (const auto& [name, decl] : session.extern_decls) {
+            if (decl->return_type.kind == ibex::parser::Type::Kind::Series ||
+                std::ranges::any_of(decl->params, [](const ibex::parser::Param& param) {
+                    return param.type.kind == ibex::parser::Type::Kind::Series;
+                })) {
+                context.series_extern_decls.insert_or_assign(name, decl.get());
+            }
+        }
 
         auto runtime_registry = merge_registries(session.tables, extra_tables);
         auto runtime_scalars = merge_scalars({}, extra_scalars);
@@ -1142,6 +1273,268 @@ PyObject* export_result_table_or_none(const std::shared_ptr<const ibex::runtime:
     return py_table;
 }
 
+constexpr std::string_view kUdfPrefix = "__ibex_udf_";
+
+/// The element kind of a UDF's result, from its Ibex type name.
+auto udf_result_kind(std::string_view name) -> std::optional<ibex::ScalarKind> {
+    if (name == "Int64") {
+        return ibex::ScalarKind::Int;
+    }
+    if (name == "Float64") {
+        return ibex::ScalarKind::Double;
+    }
+    if (name == "Bool") {
+        return ibex::ScalarKind::Bool;
+    }
+    if (name == "String") {
+        return ibex::ScalarKind::String;
+    }
+    if (name == "Date") {
+        return ibex::ScalarKind::Date;
+    }
+    if (name == "Timestamp") {
+        return ibex::ScalarKind::Timestamp;
+    }
+    return std::nullopt;
+}
+
+/// The `udfs=` argument of an execute entry point, `{name: (callable, type)}`,
+/// with each name checked: it must start with `__ibex_udf_` and must not name a
+/// built-in function (the evaluator resolves those first, so the UDF would
+/// never run). Parsed with the GIL held.
+auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std::string> {
+    std::vector<PythonUdf> out;
+    if (udfs_obj == nullptr || udfs_obj == Py_None) {
+        return out;
+    }
+    if (PyDict_Check(udfs_obj) == 0) {
+        return std::unexpected("udfs must be a dict of name -> (callable, result type)");
+    }
+    PyObject* key = nullptr;
+    PyObject* value = nullptr;
+    Py_ssize_t position = 0;
+    while (PyDict_Next(udfs_obj, &position, &key, &value) != 0) {
+        auto name = to_utf8_string(key, "udf name");
+        if (!name.has_value()) {
+            return std::unexpected(name.error());
+        }
+        if (!name->starts_with(kUdfPrefix) || name->size() == kUdfPrefix.size()) {
+            return std::unexpected("udf name '" + *name + "' must start with '" +
+                                   std::string(kUdfPrefix) + "'");
+        }
+        if (ibex::ir::fn_kind(*name).has_value() || ibex::ir::is_aggregate_func(*name) ||
+            ibex::runtime::is_scalar_builtin(*name)) {
+            return std::unexpected("udf name '" + *name + "' names a built-in function");
+        }
+        if (PyTuple_Check(value) == 0 || PyTuple_GET_SIZE(value) != 2) {
+            return std::unexpected("udf '" + *name + "' must be a (callable, result type) tuple");
+        }
+        PyObject* callable = PyTuple_GET_ITEM(value, 0);
+        if (PyCallable_Check(callable) == 0) {
+            return std::unexpected("udf '" + *name + "' is not callable");
+        }
+        auto type_name = to_utf8_string(PyTuple_GET_ITEM(value, 1), "udf result type");
+        if (!type_name.has_value()) {
+            return std::unexpected(type_name.error());
+        }
+        const auto kind = udf_result_kind(*type_name);
+        if (!kind.has_value()) {
+            return std::unexpected("udf '" + *name + "': unsupported result type '" + *type_name +
+                                   "' (Int64, Float64, Bool, String, Date or Timestamp)");
+        }
+        out.push_back(PythonUdf{.name = std::move(*name),
+                                .slot = UdfSlot{.callable = std::make_shared<SharedPyRef>(callable),
+                                                .kind = *kind,
+                                                .errors = std::make_shared<UdfErrors>()}});
+    }
+    return out;
+}
+
+/// Argument `index` of a UDF call as a Python object: a column as a
+/// pyarrow.Array of exactly the rows passed (nulls included), a scalar as a
+/// Python int, float, bool or str. A new reference, or null with an error set.
+auto udf_argument(const ibex::runtime::ExternArgs& args, std::size_t index) -> PyObject* {
+    if (const auto column = args.column(index); column != nullptr) {
+        const auto table = std::make_shared<ibex::runtime::Table>();
+        if (const auto* validity = args.column_validity(index); validity != nullptr) {
+            table->add_column("x", *column, *validity);
+        } else {
+            table->add_column("x", *column);
+        }
+        const OwnedPyObject py_table(export_result_table_or_none(table));
+        if (!py_table) {
+            return nullptr;
+        }
+        const OwnedPyObject chunked(PyObject_CallMethod(py_table.get(), "column", "i", 0));
+        if (!chunked) {
+            return nullptr;
+        }
+        return PyObject_CallMethod(chunked.get(), "combine_chunks", nullptr);
+    }
+    return std::visit(
+        [](const auto& value) -> PyObject* {
+            using V = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<V, std::int64_t>) {
+                return PyLong_FromLongLong(value);
+            } else if constexpr (std::is_same_v<V, double>) {
+                return PyFloat_FromDouble(value);
+            } else if constexpr (std::is_same_v<V, bool>) {
+                return PyBool_FromLong(value ? 1 : 0);
+            } else if constexpr (std::is_same_v<V, std::string>) {
+                return PyUnicode_FromStringAndSize(value.data(),
+                                                   static_cast<Py_ssize_t>(value.size()));
+            } else {
+                PyErr_SetString(PyExc_TypeError, "unsupported scalar argument for a Python udf");
+                return nullptr;
+            }
+        },
+        args.at(index));
+}
+
+/// A UDF's result as an Ibex column: anything `pyarrow.table({"v": result})`
+/// accepts (an Array, a ChunkedArray, a list, a NumPy array), or else
+/// `pyarrow.array(result)`. Null with an error set on failure.
+auto udf_result_column(PyObject* result)
+    -> std::expected<ibex::runtime::ExternColumn, std::string> {
+    OwnedPyObject pyarrow(PyImport_ImportModule("pyarrow"));
+    if (!pyarrow) {
+        return std::unexpected(current_python_error_message());
+    }
+    const auto as_table = [&](PyObject* column) -> PyObject* {
+        const OwnedPyObject columns(Py_BuildValue("{s:O}", "v", column));
+        if (!columns) {
+            return nullptr;
+        }
+        return PyObject_CallMethod(pyarrow.get(), "table", "O", columns.get());
+    };
+    OwnedPyObject table(as_table(result));
+    if (!table) {
+        PyErr_Clear();
+        const OwnedPyObject array(PyObject_CallMethod(pyarrow.get(), "array", "O", result));
+        if (!array) {
+            const auto message = current_python_error_message();
+            PyErr_Clear();
+            return std::unexpected("the result is not an Arrow-compatible column: " + message);
+        }
+        table = OwnedPyObject(as_table(array.get()));
+        if (!table) {
+            const auto message = current_python_error_message();
+            PyErr_Clear();
+            return std::unexpected(message);
+        }
+    }
+    auto imported = try_build_runtime_table_from_arrow(table.get());
+    if (!imported.has_value()) {
+        return std::unexpected(imported.error());
+    }
+    if (!imported->has_value() || (*imported)->columns.size() != 1) {
+        return std::unexpected("the result is not one Arrow column");
+    }
+    auto& entry = (*imported)->columns.front();
+    return ibex::runtime::ExternColumn{.column = std::move(*entry.column),
+                                       .validity = std::move(entry.validity)};
+}
+
+/// Register `udfs` as column functions in `externs`. In a session, `bound`
+/// remembers each name's function: the same name with the same function is
+/// already registered and is kept, while the same name with another function,
+/// or a name an extern already has, is refused.
+auto register_udfs(std::vector<PythonUdf>& udfs, ibex::runtime::ExternRegistry& externs,
+                   std::map<std::string, UdfSlot>* bound) -> std::expected<void, std::string> {
+    for (auto& udf : udfs) {
+        if (bound != nullptr) {
+            if (const auto it = bound->find(udf.name); it != bound->end()) {
+                if (it->second.callable->get() != udf.slot.callable->get() ||
+                    it->second.kind != udf.slot.kind) {
+                    return std::unexpected("udf name '" + udf.name +
+                                           "' is already bound to another function");
+                }
+                udf.slot = it->second;  // the registered slot, and its error holder
+                continue;
+            }
+        }
+        if (externs.find(udf.name) != nullptr) {
+            return std::unexpected("udf name '" + udf.name + "' names an existing extern");
+        }
+        const UdfSlot slot = udf.slot;
+        const std::string name = udf.name;
+        externs.register_column(
+            udf.name, udf.slot.kind,
+            [slot, name](const ibex::runtime::ExternArgs& args, std::size_t rows)
+                -> std::expected<ibex::runtime::ExternColumn, std::string> {
+                const PyGILState_STATE gil = PyGILState_Ensure();
+                // Every Python object lives inside this call, so its last
+                // reference drops before the GIL is released.
+                auto out = [&] -> std::expected<ibex::runtime::ExternColumn, std::string> {
+                    const OwnedPyObject call_args(
+                        PyTuple_New(static_cast<Py_ssize_t>(args.size())));
+                    if (!call_args) {
+                        slot.errors->record();
+                        return std::unexpected(name + ": the Python function raised");
+                    }
+                    for (std::size_t i = 0; i < args.size(); ++i) {
+                        PyObject* argument = udf_argument(args, i);
+                        if (argument == nullptr) {
+                            slot.errors->record();
+                            return std::unexpected(name + ": the Python function raised");
+                        }
+                        PyTuple_SET_ITEM(call_args.get(), static_cast<Py_ssize_t>(i), argument);
+                    }
+                    const OwnedPyObject result(
+                        PyObject_CallObject(slot.callable->get(), call_args.get()));
+                    if (!result) {
+                        slot.errors->record();
+                        return std::unexpected(name + ": the Python function raised");
+                    }
+                    auto column = udf_result_column(result.get());
+                    if (!column.has_value()) {
+                        return std::unexpected(name + ": " + column.error());
+                    }
+                    return column;
+                }();
+                PyGILState_Release(gil);
+                (void)rows;
+                return out;
+            });
+        if (bound != nullptr) {
+            bound->emplace(udf.name, udf.slot);
+        }
+    }
+    return {};
+}
+
+/// After a query: re-raise the first exception one of `udfs` raised, clearing
+/// the others. True when one was set as the current Python error.
+auto reraise_udf_error(const std::vector<PythonUdf>& udfs) -> bool {
+    bool raised = false;
+    for (const auto& udf : udfs) {
+        if (!raised) {
+            raised = udf.slot.errors->restore();
+        } else {
+            udf.slot.errors->clear();
+        }
+    }
+    return raised;
+}
+
+/// Run `work` (returning std::expected<T, std::string>) with the GIL released:
+/// a Python UDF may run on an engine worker thread and take the GIL there,
+/// which would deadlock against a caller that kept it. Nothing may throw past
+/// Py_END_ALLOW_THREADS, so an exception becomes the error.
+template <class F>
+auto run_without_gil(F&& work) -> std::invoke_result_t<F> {
+    using Result = std::invoke_result_t<F>;
+    std::optional<Result> result;
+    Py_BEGIN_ALLOW_THREADS;
+    try {
+        result.emplace(std::forward<F>(work)());
+    } catch (const std::exception& error) {
+        result.emplace(std::unexpected(std::string(error.what())));
+    }
+    Py_END_ALLOW_THREADS;
+    return std::move(*result);
+}
+
 PyObject* py_create_session(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
     static const char* kwlist[] = {"plugin_paths", nullptr};
     PyObject* plugin_paths_obj = Py_None;
@@ -1178,18 +1571,25 @@ PyObject* py_reset_session(PyObject* /*self*/, PyObject* args, PyObject* kwargs)
     (*session)->externs = ibex::runtime::ExternRegistry{};
     register_first_party_backends((*session)->externs);
     (*session)->loaded_plugins.clear();
+    (*session)->extern_decls.clear();
+    (*session)->udfs.clear();
     Py_RETURN_NONE;
 }
 
 PyObject* py_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
-    static const char* kwlist[] = {"source", "tables", "scalars", "plugin_paths", nullptr};
+    static const char* kwlist[] = {"source", "tables", "scalars", "plugin_paths", "udfs", nullptr};
     const char* source = nullptr;
     PyObject* tables_obj = Py_None;
     PyObject* scalars_obj = Py_None;
     PyObject* plugin_paths_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|OOO", const_cast<char**>(kwlist), &source,
-                                     &tables_obj, &scalars_obj, &plugin_paths_obj)) {
+    PyObject* udfs_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|OOOO", const_cast<char**>(kwlist), &source,
+                                     &tables_obj, &scalars_obj, &plugin_paths_obj, &udfs_obj)) {
         return nullptr;
+    }
+    auto udfs = parse_udfs(udfs_obj);
+    if (!udfs.has_value()) {
+        return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
 
     auto registry = build_table_registry_from_python(tables_obj);
@@ -1211,7 +1611,11 @@ PyObject* py_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
             format_ibex_pyarrow_error("plugin path error", plugin_paths.error()));
     }
 
-    auto evaluated = eval_table_impl(source, *registry, *scalars, *plugin_paths);
+    auto evaluated = run_without_gil(
+        [&] { return eval_table_impl(source, *registry, *scalars, *plugin_paths, *udfs); });
+    if (reraise_udf_error(*udfs)) {
+        return nullptr;
+    }
     if (!evaluated.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, evaluated.error());
     }
@@ -1220,14 +1624,19 @@ PyObject* py_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
 }
 
 PyObject* py_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
-    static const char* kwlist[] = {"path", "tables", "scalars", "plugin_paths", nullptr};
+    static const char* kwlist[] = {"path", "tables", "scalars", "plugin_paths", "udfs", nullptr};
     const char* path = nullptr;
     PyObject* tables_obj = Py_None;
     PyObject* scalars_obj = Py_None;
     PyObject* plugin_paths_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|OOO", const_cast<char**>(kwlist), &path,
-                                     &tables_obj, &scalars_obj, &plugin_paths_obj)) {
+    PyObject* udfs_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|OOOO", const_cast<char**>(kwlist), &path,
+                                     &tables_obj, &scalars_obj, &plugin_paths_obj, &udfs_obj)) {
         return nullptr;
+    }
+    auto udfs = parse_udfs(udfs_obj);
+    if (!udfs.has_value()) {
+        return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
 
     auto source = read_text_file(path);
@@ -1254,7 +1663,11 @@ PyObject* py_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
             format_ibex_pyarrow_error("plugin path error", plugin_paths.error()));
     }
 
-    auto evaluated = eval_table_impl(*source, *registry, *scalars, *plugin_paths);
+    auto evaluated = run_without_gil(
+        [&] { return eval_table_impl(*source, *registry, *scalars, *plugin_paths, *udfs); });
+    if (reraise_udf_error(*udfs)) {
+        return nullptr;
+    }
     if (!evaluated.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, evaluated.error());
     }
@@ -1263,14 +1676,19 @@ PyObject* py_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
 }
 
 PyObject* py_session_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
-    static const char* kwlist[] = {"session", "source", "tables", "scalars", nullptr};
+    static const char* kwlist[] = {"session", "source", "tables", "scalars", "udfs", nullptr};
     PyObject* session_obj = Py_None;
     const char* source = nullptr;
     PyObject* tables_obj = Py_None;
     PyObject* scalars_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Os|OO", const_cast<char**>(kwlist),
-                                     &session_obj, &source, &tables_obj, &scalars_obj)) {
+    PyObject* udfs_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Os|OOO", const_cast<char**>(kwlist),
+                                     &session_obj, &source, &tables_obj, &scalars_obj, &udfs_obj)) {
         return nullptr;
+    }
+    auto udfs = parse_udfs(udfs_obj);
+    if (!udfs.has_value()) {
+        return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
 
     auto session = session_from_capsule(session_obj);
@@ -1292,7 +1710,12 @@ PyObject* py_session_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kw
             format_ibex_pyarrow_error("scalar import error", extra_scalars.error()));
     }
 
-    auto evaluated = eval_table_in_session(**session, source, *extra_tables, *extra_scalars);
+    auto evaluated = run_without_gil([&] {
+        return eval_table_in_session(**session, source, *extra_tables, *extra_scalars, *udfs);
+    });
+    if (reraise_udf_error(*udfs)) {
+        return nullptr;
+    }
     if (!evaluated.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, evaluated.error());
     }
@@ -1301,14 +1724,19 @@ PyObject* py_session_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kw
 }
 
 PyObject* py_session_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
-    static const char* kwlist[] = {"session", "path", "tables", "scalars", nullptr};
+    static const char* kwlist[] = {"session", "path", "tables", "scalars", "udfs", nullptr};
     PyObject* session_obj = Py_None;
     const char* path = nullptr;
     PyObject* tables_obj = Py_None;
     PyObject* scalars_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Os|OO", const_cast<char**>(kwlist),
-                                     &session_obj, &path, &tables_obj, &scalars_obj)) {
+    PyObject* udfs_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Os|OOO", const_cast<char**>(kwlist),
+                                     &session_obj, &path, &tables_obj, &scalars_obj, &udfs_obj)) {
         return nullptr;
+    }
+    auto udfs = parse_udfs(udfs_obj);
+    if (!udfs.has_value()) {
+        return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
 
     auto session = session_from_capsule(session_obj);
@@ -1335,7 +1763,12 @@ PyObject* py_session_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwa
             format_ibex_pyarrow_error("scalar import error", extra_scalars.error()));
     }
 
-    auto evaluated = eval_table_in_session(**session, *source, *extra_tables, *extra_scalars);
+    auto evaluated = run_without_gil([&] {
+        return eval_table_in_session(**session, *source, *extra_tables, *extra_scalars, *udfs);
+    });
+    if (reraise_udf_error(*udfs)) {
+        return nullptr;
+    }
     if (!evaluated.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, evaluated.error());
     }
@@ -1400,13 +1833,18 @@ PyObject* py_bind_table(PyObject* /*self*/, PyObject* object) {
 }
 
 PyObject* py_execute_pipeline(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
-    static const char* kwlist[] = {"source", "tables", "scalars", nullptr};
+    static const char* kwlist[] = {"source", "tables", "scalars", "udfs", nullptr};
     const char* source = nullptr;
     PyObject* tables_obj = Py_None;
     PyObject* scalars_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|OO", const_cast<char**>(kwlist), &source,
-                                     &tables_obj, &scalars_obj)) {
+    PyObject* udfs_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|OOO", const_cast<char**>(kwlist), &source,
+                                     &tables_obj, &scalars_obj, &udfs_obj)) {
         return nullptr;
+    }
+    auto udfs = parse_udfs(udfs_obj);
+    if (!udfs.has_value()) {
+        return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
     auto tables = build_table_registry_from_python(tables_obj);
     if (!tables.has_value()) {
@@ -1419,6 +1857,9 @@ PyObject* py_execute_pipeline(PyObject* /*self*/, PyObject* args, PyObject* kwar
     try {
         ibex::runtime::ExternRegistry externs;
         register_first_party_backends(externs);
+        if (auto registered = register_udfs(*udfs, externs); !registered.has_value()) {
+            return set_python_error_from_message(PyExc_ValueError, registered.error());
+        }
         ibex::repl::ReplConfig config;
         config.persistent_history = false;
         ibex::repl::ReplSession session(config, externs);
@@ -1427,7 +1868,17 @@ PyObject* py_execute_pipeline(PyObject* /*self*/, PyObject* args, PyObject* kwar
         options.scalars = std::move(*scalars);
         options.render = false;
         options.plan_table_expressions = true;
-        auto result = session.execute(source, std::move(options));
+        auto executed =
+            run_without_gil([&] -> std::expected<ibex::repl::ExecutionResult, std::string> {
+                return session.execute(source, std::move(options));
+            });
+        if (reraise_udf_error(*udfs)) {
+            return nullptr;
+        }
+        if (!executed.has_value()) {
+            return set_python_error_from_message(PyExc_RuntimeError, executed.error());
+        }
+        auto& result = *executed;
         if (!result.ok) {
             return set_python_error_from_message(PyExc_RuntimeError, result.error);
         }
@@ -1453,14 +1904,19 @@ PyObject* py_execute_pipeline(PyObject* /*self*/, PyObject* args, PyObject* kwar
 /// the GIL released; `on_batch` is called with it held, on the calling thread.
 /// An exception `on_batch` raises stops the query and propagates.
 PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
-    static const char* kwlist[] = {"source", "on_batch", "tables", "scalars", nullptr};
+    static const char* kwlist[] = {"source", "on_batch", "tables", "scalars", "udfs", nullptr};
     const char* source = nullptr;
     PyObject* on_batch = nullptr;
     PyObject* tables_obj = Py_None;
     PyObject* scalars_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sO|OO", const_cast<char**>(kwlist), &source,
-                                     &on_batch, &tables_obj, &scalars_obj)) {
+    PyObject* udfs_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sO|OOO", const_cast<char**>(kwlist), &source,
+                                     &on_batch, &tables_obj, &scalars_obj, &udfs_obj)) {
         return nullptr;
+    }
+    auto udfs = parse_udfs(udfs_obj);
+    if (!udfs.has_value()) {
+        return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
     if (PyCallable_Check(on_batch) == 0) {
         return set_python_error_from_message(PyExc_TypeError, "on_batch must be callable");
@@ -1489,6 +1945,9 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
     try {
         ibex::runtime::ExternRegistry externs;
         register_first_party_backends(externs);
+        if (auto registered = register_udfs(*udfs, externs); !registered.has_value()) {
+            return set_python_error_from_message(PyExc_ValueError, registered.error());
+        }
         ibex::repl::ReplConfig config;
         config.persistent_history = false;
         ibex::repl::ReplSession session(config, externs);
@@ -1526,6 +1985,11 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
             thrown = error.what();
         }
         Py_END_ALLOW_THREADS;
+        // A UDF's exception is what stopped the query: raise it first.
+        if (reraise_udf_error(*udfs)) {
+            drop_raised();
+            return nullptr;
+        }
         if (thrown.has_value()) {
             drop_raised();
             return set_python_error_from_message(PyExc_RuntimeError, *thrown);
@@ -1557,6 +2021,7 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
                                    "statistics",
                                    "data_page_size",
                                    "mkdir",
+                                   "udfs",
                                    nullptr};
     const char* source = nullptr;
     const char* path = nullptr;
@@ -1569,11 +2034,16 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
     int statistics = 1;
     long long page_size = 1024 * 1024;
     int mkdir = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "ssO|OOsLLpLp", const_cast<char**>(kwlist),
+    PyObject* udfs_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "ssO|OOsLLpLpO", const_cast<char**>(kwlist),
                                      &source, &path, &schema_capsule, &tables_obj, &scalars_obj,
                                      &compression, &level, &row_group_size, &statistics, &page_size,
-                                     &mkdir)) {
+                                     &mkdir, &udfs_obj)) {
         return nullptr;
+    }
+    auto udfs = parse_udfs(udfs_obj);
+    if (!udfs.has_value()) {
+        return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
     auto* schema = static_cast<ArrowSchema*>(PyCapsule_GetPointer(schema_capsule, "arrow_schema"));
     if (schema == nullptr) {
@@ -1592,6 +2062,9 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
                                                  statistics != 0, page_size, mkdir != 0, schema);
         ibex::runtime::ExternRegistry externs;
         register_first_party_backends(externs);
+        if (auto registered = register_udfs(*udfs, externs); !registered.has_value()) {
+            return set_python_error_from_message(PyExc_ValueError, registered.error());
+        }
         ibex::repl::ReplConfig config;
         config.persistent_history = false;
         ibex::repl::ReplSession session(config, externs);
@@ -1619,6 +2092,9 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
             error = std::current_exception();
         }
         Py_END_ALLOW_THREADS;
+        if (reraise_udf_error(*udfs)) {
+            return nullptr;
+        }
         if (error) {
             std::rethrow_exception(error);
         }

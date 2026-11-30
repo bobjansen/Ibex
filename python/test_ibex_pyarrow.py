@@ -445,6 +445,7 @@ def main() -> int:
             )
 
     check_left_row_mask()
+    check_udfs()
     return 0
 
 
@@ -481,6 +482,152 @@ def check_left_row_mask() -> None:
         pass
     else:
         raise AssertionError("expected an int32 buffer to be rejected")
+
+
+def check_udfs() -> None:
+    """Python column functions through `udfs=` (plans/extern-series-arguments-plan.md, 3.0)."""
+    import threading
+    import time
+
+    import pyarrow.compute as pc
+
+    decl = (
+        'extern fn __ibex_udf_1(x: Series<Float64>) -> Series<Float64> from "";\n'
+        'extern fn __ibex_udf_2(s: Series<String>) -> Series<Int> from "";\n'
+        'extern fn __ibex_udf_3(x: Series<Float64>, k: Float64) -> Series<Float64> from "";\n'
+    )
+    calls: list[int] = []
+
+    def positive_or_null(x):
+        calls.append(len(x))
+        return pc.if_else(pc.greater(x, 0.0), x, pa.scalar(None, pa.float64()))
+
+    def string_length(s):
+        assert pa.types.is_string(s.type) or pa.types.is_large_string(s.type), s.type
+        return pc.utf8_length(s).cast(pa.int64())
+
+    def scaled(x, k):
+        assert isinstance(k, float), k
+        return pc.multiply(x, k)
+
+    udfs = {
+        "__ibex_udf_1": (positive_or_null, "Float64"),
+        "__ibex_udf_2": (string_length, "Int64"),
+        "__ibex_udf_3": (scaled, "Float64"),
+    }
+    table = pa.table({
+        "x": [-0.5, 0.25, None, 2.0],
+        "s": pa.array(["a", "bb", "ccc", "a"]).dictionary_encode(),
+        "g": [1, 1, 2, 2],
+    })
+
+    # update: nulls in (row 2) and out (row 0); a categorical column as strings;
+    # a scalar argument as a Python float.
+    out = ibex_pyarrow.execute_pipeline(
+        decl + "t[update { p = __ibex_udf_1(x), n = __ibex_udf_2(s), y = __ibex_udf_3(x, 2.0) }];",
+        tables={"t": table}, udfs=udfs).to_pydict()
+    assert out["p"] == [None, 0.25, None, 2.0], out["p"]
+    assert out["n"] == [1, 2, 3, 1], out["n"]
+    assert out["y"] == [-1.0, 0.5, None, 4.0], out["y"]
+    # One call over the rows each time.
+    assert calls == [4], calls
+
+    out = ibex_pyarrow.execute_pipeline(
+        decl + "t[filter __ibex_udf_1(x) > 0.0, select { x }];", tables={"t": table},
+        udfs=udfs).to_pydict()
+    assert out["x"] == [0.25, 2.0], out
+    out = ibex_pyarrow.execute_pipeline(
+        decl + "t[select { m = sum(__ibex_udf_1(x)) }, by g, order g];", tables={"t": table},
+        udfs=udfs).to_pydict()
+    assert out["m"] == [0.25, 2.0], out
+
+    # Every entry point takes `udfs`: the streamed and the older eval path.
+    batches: list[pa.Table] = []
+    ibex_pyarrow.execute_pipeline_stream(decl + "t[update { p = __ibex_udf_1(x) }];",
+                                         batches.append, tables={"t": table}, udfs=udfs)
+    assert pa.concat_tables(batches).column("p").to_pylist() == [None, 0.25, None, 2.0]
+    evaluated = ibex_pyarrow.eval_table(decl + "t[update { p = __ibex_udf_1(x) }];",
+                                        tables={"t": table}, udfs=udfs)
+    assert evaluated.column("p").to_pylist() == [None, 0.25, None, 2.0]
+
+    def expect_error(exc_type, needle, run):
+        try:
+            run()
+        except exc_type as error:
+            assert needle in str(error), (needle, str(error))
+        else:
+            raise AssertionError(f"expected {exc_type.__name__} mentioning {needle!r}")
+
+    # A wrong result is the function's error, checked against the call.
+    one = 'extern fn __ibex_udf_9(x: Series<Float64>) -> Series<Float64> from "";\n'
+    query = one + "t[update { p = __ibex_udf_9(x) }];"
+    expect_error(RuntimeError, "returned 1 rows for 4", lambda: ibex_pyarrow.execute_pipeline(
+        query, tables={"t": table}, udfs={"__ibex_udf_9": (lambda x: pa.array([1.0]), "Float64")}))
+    expect_error(RuntimeError, "not of Float64", lambda: ibex_pyarrow.execute_pipeline(
+        query, tables={"t": table},
+        udfs={"__ibex_udf_9": (lambda x: pa.array(["a"] * len(x)), "Float64")}))
+
+    # The function's exception is re-raised as itself.
+    def fail(x):
+        raise ZeroDivisionError("on purpose")
+
+    expect_error(ZeroDivisionError, "on purpose", lambda: ibex_pyarrow.execute_pipeline(
+        query, tables={"t": table}, udfs={"__ibex_udf_9": (fail, "Float64")}))
+
+    # Names: only the generated prefix, never a built-in or another extern.
+    expect_error(ValueError, "must start with", lambda: ibex_pyarrow.execute_pipeline(
+        query, tables={"t": table}, udfs={"abs": (fail, "Float64")}))
+    expect_error(ValueError, "must start with", lambda: ibex_pyarrow.execute_pipeline(
+        query, tables={"t": table}, udfs={"csv::read": (fail, "Float64")}))
+    expect_error(ValueError, "unsupported result type", lambda: ibex_pyarrow.execute_pipeline(
+        query, tables={"t": table}, udfs={"__ibex_udf_9": (fail, "Decimal")}))
+
+    # A session keeps a name's function: the same function again is fine, another
+    # one under the same name is refused.
+    session = ibex_pyarrow.create_session()
+    ibex_pyarrow.session_eval_table(session, one + "let r = t[update { p = __ibex_udf_9(x) }];",
+                                    tables={"t": table},
+                                    udfs={"__ibex_udf_9": (positive_or_null, "Float64")})
+    again = ibex_pyarrow.session_eval_table(
+        session, "t[update { p = __ibex_udf_9(x) }];", tables={"t": table},
+        udfs={"__ibex_udf_9": (positive_or_null, "Float64")})
+    assert again.column("p").to_pylist() == [None, 0.25, None, 2.0]
+    expect_error(RuntimeError, "already bound to another function",
+                 lambda: ibex_pyarrow.session_eval_table(
+                     session, "t[update { p = __ibex_udf_9(x) }];", tables={"t": table},
+                     udfs={"__ibex_udf_9": (scaled, "Float64")}))
+
+    # The query runs with the GIL released: a Python thread keeps its pace
+    # while a long native query runs (about 0.9 of its idle rate; held, it
+    # managed under 0.1). With the GIL held, a UDF called on an engine worker
+    # would deadlock against the caller. The table is bound up front, so the
+    # window is the query, not the import.
+    big = ibex_pyarrow.bind_table(
+        pa.table({"v": pa.array(range(3_000_000), pa.float64())[::-1]}))
+    ticks = 0
+    stop = threading.Event()
+
+    def spin():
+        nonlocal ticks
+        while not stop.is_set():
+            ticks += 1
+
+    spinner = threading.Thread(target=spin)
+    spinner.start()
+    try:
+        time.sleep(0.05)
+        start_ticks, start = ticks, time.perf_counter()
+        time.sleep(0.1)
+        idle_rate = (ticks - start_ticks) / (time.perf_counter() - start)
+        start_ticks, start = ticks, time.perf_counter()
+        ibex_pyarrow.execute_pipeline("t[order { v }][select { s = sum(v) }];",
+                                      tables={"t": big})
+        query_rate = (ticks - start_ticks) / (time.perf_counter() - start)
+    finally:
+        stop.set()
+        spinner.join()
+    assert query_rate > 0.4 * idle_rate, (
+        f"the GIL was held during the query: {query_rate:.0f} ticks/s vs {idle_rate:.0f} idle")
 
 
 if __name__ == "__main__":

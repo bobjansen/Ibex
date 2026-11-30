@@ -442,6 +442,27 @@ the bridge instead of a plugin.
   checked for length and type by `eval_extern_column`. Each frontend wraps the
   user's function to its own types: `ibex` passes pyarrow arrays, and
   `ibex_polars` passes `pl.Series` (`pl.from_arrow`, no copy).
+- **A UDF's name is its process-wide identity.** One table, in a small Python
+  module both frontends share (`ibex._udf`), maps `(function, return type)` to
+  an id. The id is assigned once and never reused, and the table holds strong
+  references, so an id cannot outlive its function. A UDF's Ibex name is
+  `__ibex_udf_<id>`. A name is never numbered per query: the session entry
+  points keep one registry across calls, and `register_*` overwrites
+  (`insert_or_assign`). With per-query numbers, a lazy `let` whose plan calls
+  `__ibex_udf_0` would, after a later query reused that number, silently call
+  another function. With process-wide ids the same name always means the same
+  function, and registering it again is a no-op. The module also draws a
+  random **process token** when it is imported; 3.2 uses it to recognize a plan
+  that came from another process.
+- **The bridge guards the names it registers.** It accepts only names starting
+  with `__ibex_udf_`. It refuses one that names a built-in function (the
+  evaluator resolves built-ins first, so a UDF named `abs` would never run) or
+  one already registered to a different function (a first-party extern such as
+  `csv::read`, or another UDF). The same name with the same function is
+  accepted as is. Leading underscores are reserved only by convention (SPEC.md
+  §2.3), so this check, not the language, keeps generated names apart. A user
+  `fn` with a generated name would shadow the extern; Python-generated source
+  declares no `fn`s, so the prefix is enough while that holds.
 - **Every UDF parameter is a Series.** Polars UDFs take expressions, and
   constants go in through `functools.partial` or a closure. Scalar parameters
   can come later.
@@ -463,7 +484,8 @@ the bridge instead of a plugin.
 1. Release the GIL in `execute_pipeline` (and every session entry point) the
    way `execute_pipeline_stream` does, with exceptions kept inside the released
    region. Add a test that a UDF called on a worker thread completes.
-2. Add `udfs=` to the execute entry points. The trampoline:
+2. Add `udfs=` to the execute entry points, with the name check from the
+   decision above, before any registration. The trampoline:
    `PyGILState_Ensure`; export each column argument as a `pyarrow.Array`;
    call; import the result into an `ExternColumn` (column plus validity);
    release; record the first Python exception for re-raise.
@@ -474,17 +496,22 @@ the bridge instead of a plugin.
 4. Tests (pytest, `python/test_ibex_pyarrow.py`): values; nulls in and out; a
    string argument from a categorical column; wrong length or type; an
    exception propagating with its type; UDFs in update, filter and an
-   aggregate.
+   aggregate. Name checks: a name without the prefix, a built-in's name and
+   a first-party extern's name are refused; one name bound to two functions in
+   one session is refused; the same function twice is accepted.
 
 **3.1 `ibex` package.**
 1. `ibex.udf(fn, return_type)` returns a callable that builds
    `Expr("udf", ...)` from its argument expressions.
-2. `_lower.py` renders a UDF call as `__ibex_udf_<n>(args...)`, declares it
+2. `_lower.py` renders a UDF call as `__ibex_udf_<id>(args...)`, with the id
+   from the shared table, not a per-query counter. It declares it
    (parameter types from the arguments' inferred types, the result from
    `return_type`), and returns the UDF table next to the bindings and scalars.
    `_execute.execute_table` passes it on.
 3. Tests: `python/test_ibex_lazy.py`-style frames covering select, update,
-   filter and grouped aggregates.
+   filter and grouped aggregates. A session test: a lazy binding calling one
+   UDF, then a query with another UDF, then the binding again must still call
+   the first.
 
 **3.2 `ibex_polars`: native UDFs on `IbexEngine`.**
 1. Plugin symbols exported from the `ibex_pyarrow` extension module itself,
@@ -498,21 +525,25 @@ the bridge instead of a plugin.
    (through the Python C API) is a follow-up.
 2. `ibex_polars.udf(fn, return_dtype=...)` returns a function of expressions
    that builds `register_plugin_function(plugin_path=ibex_pyarrow.__file__,
-   function_name="ibex_udf_<t>", args=..., kwargs={"id": n},
-   is_elementwise=True)` and records `n -> (fn, return_dtype)` in a
-   process-wide table. That table holds strong references, de-duplicated by
-   function identity. Document that the table only grows.
+   function_name="ibex_udf_<t>", args=..., kwargs={"id": n, "process":
+   <process token>}, is_elementwise=True)`, with `n` from the shared table.
+   Document that the table only grows.
 3. The adapter recognizes `Function` / `ffi_plugin` whose path is
    `ibex_pyarrow`'s and whose name is `ibex_udf_*`. It reads the kwargs with a
    **restricted unpickler** (a dict of ints and strings, `find_class` refused):
-   a deserialized plan is untrusted input. It then emits `Expr("udf", ...)` and
-   reuses 3.1's lowering. An unknown id is a clear error, before any data runs.
+   a deserialized plan is untrusted input. A token other than this process's
+   is an error ("this UDF was created in another process"), because a
+   serialized `LazyFrame` keeps the plugin expression and its id would name
+   another function here. An unknown id is an error too. Both are raised before
+   any data runs. The adapter then emits `Expr("udf", ...)` and reuses 3.1's
+   lowering.
 4. The return dtype narrows on export, as other results already do (an Int32
    UDF result comes back Int32).
 5. Tests: `python/test_ibex_polars.py`. The same query on `IbexEngine` and on
    Polars with an equivalent `map_batches` gives equal frames. Also: in
    `with_columns`, `filter`, and `group_by().agg(...)`; nulls; a string column;
-   the error on a stock engine.
+   the error on a stock engine. Process tokens: a plan serialized here and
+   deserialized after the token is changed is refused, not run.
 
 **3.3 Plugin ABI guard.** `check_version` already pins Polars 2.2.0 and
 visitor 16.2. Add a startup self-test that builds one `ibex_polars.udf`
@@ -550,6 +581,10 @@ equal to Polars'. The work:
   unpickler.
 - **Process-wide UDF table** lifetimes: an expression may outlive its UDF's
   frame. Strong references avoid dangling ids, at the cost of growth.
+- **Name confusion.** It is ruled out by three rules from the decisions above:
+  a process-wide id per name, the bridge's name check, and the process token
+  for plans from elsewhere. Any later path that registers UDFs must keep all
+  three.
 - **GIL inversion** (3.0.1) is the one way to hang the process. The test must
   force a worker-thread call.
 

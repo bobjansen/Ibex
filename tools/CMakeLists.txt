@@ -12,7 +12,8 @@ set_target_properties(ibex_repl_bin PROPERTIES
 )
 
 # `ibex --version`. The release workflow passes the tag (-DIBEX_VERSION=v0.5.0);
-# otherwise it is `git describe` as of the last configure, so a dev build that
+# otherwise it is `git describe` of the nearest vX.Y.Z tag (not the moving
+# wheels-latest tag) as of the last configure, so a dev build that
 # has not re-run CMake since reports an older commit.
 set(IBEX_VERSION "" CACHE STRING
     "Version reported by `ibex --version`; empty = git describe at configure time")
@@ -21,7 +22,7 @@ if(_ibex_version STREQUAL "")
     find_package(Git QUIET)
     if(GIT_FOUND)
         execute_process(
-            COMMAND "${GIT_EXECUTABLE}" describe --tags --always --dirty
+            COMMAND "${GIT_EXECUTABLE}" describe --tags --match "v[0-9]*" --always --dirty
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
             OUTPUT_VARIABLE _ibex_version
             OUTPUT_STRIP_TRAILING_WHITESPACE

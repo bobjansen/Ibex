@@ -206,14 +206,15 @@ plugin and shows its expressions as expected. If it does not (after a Polars
 upgrade, say), the call raises a `RuntimeError` naming the cause and the
 supported version.
 
-Today a UDF is called once, serially, over all the rows a clause evaluates,
-and passing a column to Python and back costs about 5 ns per row (copies Ibex
-will remove). Polars' own `map_batches` calls an elementwise function per batch
-on several threads, and NumPy releases the GIL, so for a heavy NumPy UDF Polars
-can be several times faster at 8 threads. Measured on 10M rows, `log1p(abs(x))`
-took about 200 ms on IbexEngine against 23 ms on Polars streaming at 8 threads,
-and 207 against 152 ms at 1 thread. What `ibex_polars.udf` buys today is that
-the rest of the query stays native.
+A plain numeric column reaches the function without a copy, so the crossing
+itself costs next to nothing. A categorical column is decoded to String
+first. Today a UDF is called once, serially, over all the rows a clause
+evaluates. Polars' own `map_batches` calls an elementwise function per batch
+on several threads, and NumPy releases the GIL, so a heavy NumPy UDF can still
+run several times faster on Polars at 8 threads. Measured on 10M rows,
+`log1p(abs(x))` took 146 ms on IbexEngine against 23 ms on Polars streaming at
+8 threads; at 1 thread they matched (152 ms both), and in a grouped sum
+IbexEngine was faster (170 against 217 ms).
 
 To compare a NumPy UDF run natively on IbexEngine with the same function under
 Polars streaming `map_batches`, and to see the cost of one call into Python and

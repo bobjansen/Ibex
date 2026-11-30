@@ -541,6 +541,23 @@ def check_udfs() -> None:
         udfs=udfs).to_pydict()
     assert out["m"] == [0.25, 2.0], out
 
+    # A bare Float64 column reaches the function without a copy: the array it
+    # gets is the caller's own buffer (plans/extern-series-arguments-plan.md, 3.6).
+    import numpy as np
+    source = pa.table({"v": pa.array(np.arange(100_000, dtype=np.float64))})
+    addresses: list[int] = []
+
+    def same_buffer(x):
+        addresses.append(x.buffers()[1].address)
+        return x
+
+    out = ibex_pyarrow.execute_pipeline(
+        'extern fn __ibex_udf_7(x: Series<Float64>) -> Series<Float64> from "";\n'
+        "t[update { w = __ibex_udf_7(v) }];", tables={"t": source},
+        udfs={"__ibex_udf_7": (same_buffer, "Float64")})
+    assert addresses == [source.column("v").chunk(0).buffers()[1].address], "argument was copied"
+    assert out.column("w").equals(source.column("v"))
+
     # Every entry point takes `udfs`: the streamed and the older eval path.
     batches: list[pa.Table] = []
     ibex_pyarrow.execute_pipeline_stream(decl + "t[update { p = __ibex_udf_1(x) }];",

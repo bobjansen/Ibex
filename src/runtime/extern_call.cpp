@@ -260,6 +260,23 @@ auto eval_extern_column(const ir::CallExpr& call, const Table& input, RowRange r
     for (std::size_t i = 0; i < call.args.size(); ++i) {
         if (const auto* marker = ir::as_column_arg(*call.args[i])) {
             const auto kind = ir::column_arg_kind(*marker);
+            // A bare column over every row, already stored as the declared
+            // element type, is shared rather than copied: the function only
+            // reads it (columns are copy-on-write, see Table::add_column_shared).
+            // A categorical for a String, or an Int64 for a Float64, still
+            // converts below.
+            if (const auto* ref = ir::as_column_ref(*marker->args[0]);
+                ref != nullptr && kind.has_value() && range.is_whole(input.rows())) {
+                if (const auto* entry = input.find_entry(ref->name);
+                    entry != nullptr && entry->column != nullptr &&
+                    column_size(*entry->column) == rows &&
+                    !std::holds_alternative<Column<Categorical>>(*entry->column) &&
+                    *kind != ScalarKind::Decimal && column_is_kind(*entry->column, *kind)) {
+                    args.push_column(std::shared_ptr<const ColumnValue>(entry->column),
+                                     entry->validity);
+                    continue;
+                }
+            }
             auto value = evaluate_field(*marker->args[0], input, range, ctx);
             if (!value.has_value()) {
                 return std::unexpected(std::move(value.error()));

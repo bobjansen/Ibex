@@ -1355,12 +1355,15 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
 /// Python int, float, bool or str. A new reference, or null with an error set.
 auto udf_argument(const ibex::runtime::ExternArgs& args, std::size_t index) -> PyObject* {
     if (const auto column = args.column(index); column != nullptr) {
+        // Shared, not copied: the export only reads it, and Arrow arrays are
+        // immutable on the Python side (Table::add_column_shared's
+        // copy-on-write invariant holds).
         const auto table = std::make_shared<ibex::runtime::Table>();
-        if (const auto* validity = args.column_validity(index); validity != nullptr) {
-            table->add_column("x", *column, *validity);
-        } else {
-            table->add_column("x", *column);
-        }
+        const auto* validity = args.column_validity(index);
+        table->add_column_shared("x", std::const_pointer_cast<ibex::runtime::ColumnValue>(column),
+                                 validity != nullptr
+                                     ? std::optional<ibex::runtime::ValidityBitmap>(*validity)
+                                     : std::nullopt);
         const OwnedPyObject py_table(export_result_table_or_none(table));
         if (!py_table) {
             return nullptr;
@@ -1368,6 +1371,14 @@ auto udf_argument(const ibex::runtime::ExternArgs& args, std::size_t index) -> P
         const OwnedPyObject chunked(PyObject_CallMethod(py_table.get(), "column", "i", 0));
         if (!chunked) {
             return nullptr;
+        }
+        // One chunk is handed over as is; combine_chunks would copy it.
+        const OwnedPyObject chunks(PyObject_GetAttrString(chunked.get(), "num_chunks"));
+        if (!chunks) {
+            return nullptr;
+        }
+        if (PyLong_AsLong(chunks.get()) == 1) {
+            return PyObject_CallMethod(chunked.get(), "chunk", "i", 0);
         }
         return PyObject_CallMethod(chunked.get(), "combine_chunks", nullptr);
     }

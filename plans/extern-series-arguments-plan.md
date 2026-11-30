@@ -665,13 +665,36 @@ exist for later:
     Ibex's single serial call of about 200 ms.
 
 **3.6 Follow-ups (from 3.5's measurements).**
-1. **Zero-copy crossing.**
-   - Borrow a bare column argument instead of materializing it.
-   - Share the column into the export `Table`; `ColumnEntry` wants
-     `shared_ptr<ColumnValue>`, the slot holds `shared_ptr<const ColumnValue>`.
-   - Take `chunk(0)` instead of `combine_chunks` for a single chunk.
-   - Import the result without a copy where Arrow's layout allows.
-   - Target: identity within a few ms of no UDF.
+1. **Zero-copy crossing — DONE 2026-11-30.** Three copies on the way in are
+   gone:
+   - `eval_extern_column` shares a bare column over every row whose stored
+     type is already the declared element type, instead of materializing it
+     through `evaluate_field`. Categorical-to-String and Int-to-Float64 still
+     convert.
+   - The bridge shares the argument into its export `Table`
+     (`add_column_shared`, under the copy-on-write invariant).
+   - A single exported chunk is passed as `chunk(0)`, not through
+     `combine_chunks`.
+
+   The way back was already zero-copy for Float64. A Float64 argument now
+   reaches the function as the caller's own buffer (tested by address in
+   `check_udfs`). Re-measured with `bench_polars_udf.py`, 10M rows, release
+   build, ms:
+
+   | | Ibex UDF | Polars map_batches | Ibex, no UDF |
+   | --- | ---: | ---: | ---: |
+   | log_abs, with_columns+sum, 1 thread | 152.4 (was 207.0) | 151.9 | |
+   | log_abs, group_by sum, 1 thread | 170.0 (was 224.8) | 217.1 | |
+   | identity, with_columns+sum, 1 thread | 7.7 (was 61.7) | 5.6 | 7.5 |
+   | identity, group_by sum, 1 thread | 25.0 (was 78.6) | 69.7 | 24.8 |
+   | log_abs, with_columns+sum, 8 threads | 146.1 (was 199.6) | 23.4 | |
+   | log_abs, group_by sum, 8 threads | 150.2 (was 203.9) | 41.4 | |
+   | identity, with_columns+sum, 8 threads | 1.6 (was 56.1) | 2.2 | 1.5 |
+   | identity, group_by sum, 8 threads | 7.2 (was 63.5) | 14.8 | 7.4 |
+
+   An identity UDF now costs nothing measurable over the query without it. At
+   1 thread a NumPy UDF matches Polars, and its grouped form is faster. What
+   remains at 8 threads is parallelism (item 2).
 2. **Opt-in parallel calls.** For example `udf(..., parallel=True)`, for
    functions that are stateless and release the GIL (NumPy ufuncs). This needs
    decision 6's prerequisites: a flag the expression gates read, and calls per

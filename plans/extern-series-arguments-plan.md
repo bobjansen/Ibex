@@ -386,23 +386,172 @@ The inventory and findings are under "Where things stand". Baselines:
   `column_functions` (update, filter, a grouped aggregate, a categorical
   string column, a null row).
 
-### Slice 3: Python UDFs (sketch, to be planned once slice 2 lands)
+### Slice 3: Python UDFs
 
-- `ibex_pyarrow` gains a way to register a Python callable as a column
-  function, with declared argument and return types. Data crosses as Arrow
-  arrays through the C data interface, zero-copy where the layout allows. The
-  trampoline takes the GIL for each call. Python column functions therefore
-  default to serial execution, whatever their declared effects.
-- The `ibex` Python package can then offer `ibex.udf(fn, return_dtype=...)` in
-  its own expression API, which it fully controls.
-- **IbexEngine (Polars) caveat:** visitor 16.2 never exposes the callable of a
-  stock `map_batches` / `map_elements` (`NotImplementedError("anonymousfunction")`).
-  Those keep the plan-split route: Ibex runs the subtree below the UDF through
-  `NodeTraverser.set_udf`, and Polars runs the UDF and everything above it.
-  Native execution of Polars-side UDFs would need an Ibex-owned expression
-  constructor that the visitor can see, such as a Polars plugin function
-  (`ffi_plugin`). Polars loads that library at plan time. Spike this before
-  committing to it.
+Goal: a Python function can be a column function. It works from the `ibex`
+Python package, from Polars code collected on `IbexEngine`, and, as a
+fallback, for unmodified Polars `map_batches` / `map_elements`. Slice 2
+already did the engine work: a Python UDF is a column function registered by
+the bridge instead of a plugin.
+
+#### Findings that shape it (2026-11-30)
+
+- **The bridge.** `ibex_pyarrow` runs queries through a fresh
+  `ExternRegistry` per call (`execute_pipeline`, `execute_pipeline_stream`,
+  `execute_pipeline_parquet`, plus the session functions). The stream and
+  Parquet variants release the GIL around the query; **`execute_pipeline` does
+  not**. A column function may run on an engine worker thread, so a Python
+  trampoline that takes the GIL there would deadlock against a caller that
+  still holds it while waiting. Every entry point that can reach a Python UDF
+  must release the GIL around the query.
+- **Arrow crossing.** `export_result_table_or_none` / `wrap_arrow_export`
+  export a `Table` through the C data interface, and
+  `try_build_runtime_table_from_arrow` imports one. A UDF argument is a
+  `shared_ptr<const ColumnValue>` slot while `ColumnEntry::column` is a
+  `shared_ptr<ColumnValue>`: exporting an argument without a copy needs a
+  one-column Table that shares the slot's column. Copying is acceptable for the
+  first version.
+- **The `ibex` package** (`python/ibex/_lower.py`) renders its expressions as
+  Ibex source text, binding literals as `^name` scalars. A UDF can render as a
+  call of a generated `extern fn __ibex_udf_<n>(...) -> Series<T> from "";`
+  declared at the top of the source, registered as a column function in that
+  call's registry. A declaration with an empty `from` loads no plugin.
+- **Polars' visitor and plugin functions (spike).** Visitor 16.2 does expose
+  a Polars plugin-function expression. A minimal C library exporting
+  `_polars_plugin_get_version` (Polars 2.2.0 accepts 0 or 1, major version 0;
+  `0x10000` is "plugin version 1" and rejected),
+  `_polars_plugin_get_last_error_message` (must return "" on success) and
+  `_polars_plugin_field_<name>` (fills an ArrowSchema, and **must set
+  `private_data` non-null**, or Polars reports "the plugin failed") let
+  Polars resolve the schema at plan time. `view_expression` then returns
+  `Function` with
+  `function_data = ('ffi_plugin', '<library path>', '<name>', <kwargs pickled by Polars>, <is_elementwise>)`
+  and `input` = the argument expression nodes. The spike's sources are not
+  kept; this paragraph is the record.
+- **Stock `map_batches` / `map_elements`** stay invisible
+  (`NotImplementedError("anonymousfunction")`). For those, the only route is
+  the plan split (3.4).
+
+#### Decisions
+
+- **One bridge primitive.** `ibex_pyarrow` takes `udfs={name: (callable,
+  return_type)}` on every execute entry point and registers each with
+  `register_column`. Arguments cross as `pyarrow.Array`s of exactly the rows
+  passed, with their nulls. The result is anything Arrow can import (a
+  `pyarrow.Array` / `ChunkedArray`, or an object with `__arrow_c_array__`),
+  checked for length and type by `eval_extern_column`. Each frontend wraps the
+  user's function to its own types: `ibex` passes pyarrow arrays, and
+  `ibex_polars` passes `pl.Series` (`pl.from_arrow`, no copy).
+- **Every UDF parameter is a Series.** Polars UDFs take expressions, and
+  constants go in through `functools.partial` or a closure. Scalar parameters
+  can come later.
+- **Nulls** reach the Python function and come back from it (decision 4). A
+  Polars user's `map_batches` function already sees nulls.
+- **Strings.** The runtime decodes a categorical argument to String before the
+  call (slice 2). Passing dictionary arrays is a later optimization.
+- **Errors.** An exception from the UDF is caught in the trampoline, the call
+  fails, and the bridge re-raises the original exception once the query stops,
+  as `execute_pipeline_stream` does for `on_batch`. KeyboardInterrupt during a
+  UDF stops the query.
+- **Scheduling.** Serial, unchanged. The GIL makes parallel Python pointless
+  anyway, and a Python function may hold state between calls.
+- **No ibex_compile path.** Python UDFs exist only where Python runs the query.
+
+#### Phases
+
+**3.0 Bridge.**
+1. Release the GIL in `execute_pipeline` (and every session entry point) the
+   way `execute_pipeline_stream` does, with exceptions kept inside the released
+   region. Add a test that a UDF called on a worker thread completes.
+2. Add `udfs=` to the execute entry points. The trampoline:
+   `PyGILState_Ensure`; export each column argument as a `pyarrow.Array`;
+   call; import the result into an `ExternColumn` (column plus validity);
+   release; record the first Python exception for re-raise.
+3. Map types both ways: Int64, Float64, Bool, String (string / large_string /
+   string_view in; one string column out), Date (date32), Timestamp
+   (timestamp[ns]). Narrower Arrow integers and floats widen on the way in, as
+   the Polars adapter's inputs already do.
+4. Tests (pytest, `python/test_ibex_pyarrow.py`): values; nulls in and out; a
+   string argument from a categorical column; wrong length or type; an
+   exception propagating with its type; UDFs in update, filter and an
+   aggregate.
+
+**3.1 `ibex` package.**
+1. `ibex.udf(fn, return_type)` returns a callable that builds
+   `Expr("udf", ...)` from its argument expressions.
+2. `_lower.py` renders a UDF call as `__ibex_udf_<n>(args...)`, declares it
+   (parameter types from the arguments' inferred types, the result from
+   `return_type`), and returns the UDF table next to the bindings and scalars.
+   `_execute.execute_table` passes it on.
+3. Tests: `python/test_ibex_lazy.py`-style frames covering select, update,
+   filter and grouped aggregates.
+
+**3.2 `ibex_polars`: native UDFs on `IbexEngine`.**
+1. Plugin symbols exported from the `ibex_pyarrow` extension module itself,
+   with default visibility, so no second library ships: `_polars_plugin_get_version`,
+   `_polars_plugin_get_last_error_message`, and one
+   `_polars_plugin_field_ibex_udf_<t>` per supported result type (int64,
+   float64, bool, string, date, datetime[ns]). The result type is in the
+   symbol name, so the C side never parses kwargs. The execution symbols
+   `_polars_plugin_ibex_udf_<t>` set an error ("runs on IbexEngine only")
+   rather than run. Whether a stock Polars engine should run it in-process
+   (through the Python C API) is a follow-up.
+2. `ibex_polars.udf(fn, return_dtype=...)` returns a function of expressions
+   that builds `register_plugin_function(plugin_path=ibex_pyarrow.__file__,
+   function_name="ibex_udf_<t>", args=..., kwargs={"id": n},
+   is_elementwise=True)` and records `n -> (fn, return_dtype)` in a
+   process-wide table. That table holds strong references, de-duplicated by
+   function identity. Document that the table only grows.
+3. The adapter recognizes `Function` / `ffi_plugin` whose path is
+   `ibex_pyarrow`'s and whose name is `ibex_udf_*`. It reads the kwargs with a
+   **restricted unpickler** (a dict of ints and strings, `find_class` refused):
+   a deserialized plan is untrusted input. It then emits `Expr("udf", ...)` and
+   reuses 3.1's lowering. An unknown id is a clear error, before any data runs.
+4. The return dtype narrows on export, as other results already do (an Int32
+   UDF result comes back Int32).
+5. Tests: `python/test_ibex_polars.py`. The same query on `IbexEngine` and on
+   Polars with an equivalent `map_batches` gives equal frames. Also: in
+   `with_columns`, `filter`, and `group_by().agg(...)`; nulls; a string column;
+   the error on a stock engine.
+
+**3.3 Plugin ABI guard.** `check_version` already pins Polars 2.2.0 and
+visitor 16.2. Add a startup self-test that builds one `ibex_polars.udf`
+expression and checks the visitor shape above, so a Polars upgrade that
+changes the plugin ABI or `function_data` fails loudly.
+
+**3.4 Unmodified Polars UDFs: the plan split (opt-in).** For stock
+`map_batches` / `map_elements`, which the visitor cannot see:
+`IbexEngine(udfs="polars")` collects through Polars with a `post_opt_callback`.
+That callback walks the optimized plan, finds the largest subtrees Ibex can
+translate, and replaces each with an Ibex-executed scan
+(`NodeTraverser.set_udf`). Polars then runs the UDFs and everything above them.
+Measured 2026-11-30: `set_udf` replaced an interior subtree (filter plus
+arithmetic below a `map_batches`) under both Polars engines, with results
+equal to Polars'. The work:
+1. `Adapter` accepts an existing visitor.
+2. One bottom-up pass marks translatable subtrees, instead of recompiling per
+   node.
+3. `explain()` shows the split.
+4. Default stays strict, so benchmarks still prove native execution.
+
+**3.5 Docs and measurement.**
+- `python/ibex/README.md` and `python/ibex_polars/README.md` get a UDF section
+  (contract, nulls, types, the IbexEngine-only rule, the split mode), and
+  `ibex_polars`' "Scope" stops listing UDFs as out of scope.
+- One benchmark compares a numpy UDF in `with_columns` on `IbexEngine` (native
+  UDF) with Polars streaming `map_batches`, at 1 and 8 threads, reporting the
+  crossing cost per call.
+
+#### Risks
+
+- **Polars plugin ABI changes.** It is pinned with Polars (3.3); a Polars
+  bump re-runs the spike's checks.
+- **Pickled kwargs come from the plan.** Read them only with the restricted
+  unpickler.
+- **Process-wide UDF table** lifetimes: an expression may outlive its UDF's
+  frame. Strong references avoid dangling ids, at the cost of growth.
+- **GIL inversion** (3.0.1) is the one way to hang the process. The test must
+  force a worker-thread call.
 
 ## Test matrix
 

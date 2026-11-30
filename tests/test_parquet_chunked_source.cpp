@@ -34,7 +34,11 @@
 #include <parquet/properties.h>
 #include <string>
 #include <system_error>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <utility>
 #include <variant>
 #include <vector>
@@ -44,6 +48,14 @@
 using namespace ibex;
 
 namespace {
+
+auto current_process_id() -> int {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return getpid();
+#endif
+}
 
 using Cat = Column<Categorical>;
 
@@ -55,7 +67,7 @@ class DisagreeingRowGroups {
    public:
     DisagreeingRowGroups()
         : path_(std::filesystem::temp_directory_path() /
-                ("ibex_chunked_parquet_" + std::to_string(::getpid()) + ".parquet")) {
+                ("ibex_chunked_parquet_" + std::to_string(current_process_id()) + ".parquet")) {
         arrow::StringBuilder keys;
         arrow::Int64Builder values;
         REQUIRE(keys.Append("alpha").ok());

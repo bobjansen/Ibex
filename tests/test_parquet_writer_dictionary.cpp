@@ -33,18 +33,30 @@
 #include <parquet/metadata.h>
 #include <string>
 #include <string_view>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 #include "../libs/parquet/parquet.hpp"
 
 namespace {
 
+auto current_process_id() -> int {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return getpid();
+#endif
+}
+
 class TempParquet {
    public:
     TempParquet()
         : path_(std::filesystem::temp_directory_path() /
-                ("ibex_writer_dictionary_" + std::to_string(::getpid()) + ".parquet")) {}
+                ("ibex_writer_dictionary_" + std::to_string(current_process_id()) + ".parquet")) {}
     TempParquet(const TempParquet&) = delete;
     TempParquet(TempParquet&&) = delete;
     auto operator=(const TempParquet&) -> TempParquet& = delete;

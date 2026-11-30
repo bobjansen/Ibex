@@ -277,6 +277,48 @@ inline auto ExprPtr::operator=(ExprPtr&&) noexcept -> ExprPtr& = default;
     return ExprPtr{std::move(expr)};
 }
 
+/// A whole-column `Series<T>` argument of an extern call (SPEC.md Section
+/// 11.2): `__series(e0, e1, ...)`, its elements literals of one kind, with the
+/// named argument `__kind` holding a null of that kind so an empty list keeps
+/// its element type. Lowering produces it only in an extern argument position,
+/// where the runtime and the emitter pass it as one column.
+inline constexpr std::string_view kSeriesArgCallee = "__series";
+inline constexpr std::string_view kSeriesKindArg = "__kind";
+
+[[nodiscard]] inline auto make_series_arg(ScalarKind kind, std::vector<Literal> elements) -> Expr {
+    CallExpr call;
+    call.callee = std::string(kSeriesArgCallee);
+    call.args.reserve(elements.size());
+    for (auto& element : elements) {
+        call.args.push_back(make_expr_ptr(Expr{.node = std::move(element)}));
+    }
+    call.named_args.push_back(
+        NamedArg{.name = std::string(kSeriesKindArg),
+                 .value = make_expr_ptr(Expr{.node = Literal{.value = NullScalar{kind}}})});
+    return Expr{.node = std::move(call)};
+}
+
+/// `expr` as a `Series<T>` argument, or null when it is not one.
+[[nodiscard]] inline auto as_series_arg(const Expr& expr) -> const CallExpr* {
+    const auto* call = std::get_if<CallExpr>(&expr.node);
+    return call != nullptr && call->callee == kSeriesArgCallee ? call : nullptr;
+}
+
+/// The element kind of a `Series<T>` argument (`as_series_arg`).
+[[nodiscard]] inline auto series_arg_kind(const CallExpr& call) -> std::optional<ScalarKind> {
+    for (const auto& named : call.named_args) {
+        if (named.name != kSeriesKindArg || named.value == nullptr) {
+            continue;
+        }
+        if (const auto* literal = std::get_if<Literal>(&named.value->node)) {
+            if (const auto* null = std::get_if<NullScalar>(&literal->value)) {
+                return null->kind;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 /// A computed field: an alias mapped to an expression (represented as
 /// a small expression tree).
 /// See SPEC.md Section 5.3 (select/update field semantics).

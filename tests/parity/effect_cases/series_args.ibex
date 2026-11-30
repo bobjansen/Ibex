@@ -1,0 +1,15 @@
+// Whole `Series<T>` extern arguments: a list literal, a let-bound list, an
+// empty `[]` default typed by the parameter, and named arguments, to a
+// table-returning and a scalar-returning extern. The interpreter calls the
+// parity_scalar plugin; the transpiled program passes `ibex::Column<T>` values
+// to the header's functions.
+extern fn pscalar::joined(parts: Series<String>, sep: String = "-") -> String from "parity_scalar.hpp";
+extern fn pscalar::table_of(values: Series<Int> = [], scale: Int = 1) -> DataFrame from "parity_scalar.hpp";
+
+let parts = ["x", "y,z", "", "w"];
+let joined = pscalar::joined(parts, sep = "+");
+let empty = pscalar::joined([]);
+let both = pscalar::table_of([1, -2, 3], scale = 10)
+    [update { joined = joined, empty = empty, n = 0 }];
+let none = pscalar::table_of()[update { joined = "", empty = "", n = 1 }];
+rbind(both, none);

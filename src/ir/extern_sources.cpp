@@ -45,6 +45,27 @@ auto call_key(const ExternCallNode& call) -> std::optional<std::string> {
     std::string key = call.callee();
     key += '(';
     for (const auto& arg : call.args()) {
+        // A `Series<T>` argument is its elements in order: two calls with equal
+        // lists read the same source.
+        if (const auto* series = as_series_arg(arg)) {
+            const auto kind = series_arg_kind(*series);
+            if (!kind.has_value()) {
+                return std::nullopt;
+            }
+            key += "S" + std::to_string(static_cast<int>(*kind)) + "[";
+            for (const auto& element : series->args) {
+                const auto* literal =
+                    element == nullptr ? nullptr : std::get_if<Literal>(&element->node);
+                const auto encoded = literal == nullptr ? std::string{} : literal_key(*literal);
+                if (encoded.empty()) {
+                    return std::nullopt;
+                }
+                key += encoded;
+                key += ',';
+            }
+            key += "];";
+            continue;
+        }
         const auto* literal = std::get_if<Literal>(&arg.node);
         if (literal == nullptr) {
             return std::nullopt;

@@ -6,6 +6,8 @@
 // leading extern-call statements a Program runs before its plan). Split out of
 // runtime_entry.cpp (formerly chunked.cpp); declared in interpreter_internal.hpp.
 
+#include <ibex/core/column.hpp>
+#include <ibex/core/time.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,24 +38,49 @@ namespace ibex::runtime {
 
 namespace {
 
-// An extern's arguments where there is no row to read: each is a scalar
-// expression. Externs take null-free arguments: a null is rejected here, in
-// front of the call, rather than reaching extern code.
+// The column a `Series<T>` argument stands for: its literal elements, of the
+// kind lowering checked them against.
+auto series_arg_column(const ir::CallExpr& call) -> std::expected<ColumnValue, std::string> {
+    const auto kind = ir::series_arg_kind(call);
+    if (!kind.has_value()) {
+        return std::unexpected("Series argument without an element type");
+    }
+    const auto fill = [&]<typename T>(Column<T> column) -> std::expected<ColumnValue, std::string> {
+        column.reserve(call.args.size());
+        for (const auto& element : call.args) {
+            const auto* literal =
+                element == nullptr ? nullptr : std::get_if<ir::Literal>(&element->node);
+            const T* value = literal == nullptr ? nullptr : std::get_if<T>(&literal->value);
+            if (value == nullptr) {
+                return std::unexpected("Series argument element is not a literal of its type");
+            }
+            column.push_back(*value);
+        }
+        return ColumnValue{std::move(column)};
+    };
+    switch (*kind) {
+        case ScalarKind::Int:
+            return fill(Column<std::int64_t>{});
+        case ScalarKind::Double:
+            return fill(Column<double>{});
+        case ScalarKind::Bool:
+            return fill(Column<bool>{});
+        case ScalarKind::String:
+            return fill(Column<std::string>{});
+        case ScalarKind::Date:
+            return fill(Column<Date>{});
+        case ScalarKind::Timestamp:
+            return fill(Column<Timestamp>{});
+        case ScalarKind::Decimal:
+            break;
+    }
+    return std::unexpected("Series argument of an unsupported element type");
+}
+
+// An extern's arguments where there is no row to read.
 auto eval_extern_args(const std::vector<ir::Expr>& exprs, const ScalarRegistry* scalars,
                       const ExternRegistry* externs) -> std::expected<ExternArgs, std::string> {
-    ExternArgs args;
-    args.reserve(exprs.size());
-    for (const auto& arg : exprs) {
-        auto value = evaluate_scalar_expr(arg, scalars, externs);
-        if (!value.has_value()) {
-            return std::unexpected(std::move(value.error()));
-        }
-        if (is_null_scalar(*value)) {
-            return std::unexpected("null argument in extern function call");
-        }
-        args.push_back(std::move(*value));
-    }
-    return args;
+    return evaluate_extern_args(exprs, scalars, externs);
 }
 
 // The argument columns of an extern call over a field's rows, from `begin`.
@@ -112,6 +140,33 @@ auto call_table_extern(const ExternFunction& fn, const std::string& callee, cons
 }
 
 }  // namespace
+
+auto evaluate_extern_args(const std::vector<ir::Expr>& exprs, const ScalarRegistry* scalars,
+                          const ExternRegistry* externs) -> std::expected<ExternArgs, std::string> {
+    ExternArgs args;
+    args.reserve(exprs.size());
+    for (const auto& arg : exprs) {
+        if (const auto* series = ir::as_series_arg(arg)) {
+            auto column = series_arg_column(*series);
+            if (!column.has_value()) {
+                return std::unexpected(std::move(column.error()));
+            }
+            args.push_column(std::make_shared<const ColumnValue>(std::move(*column)));
+            continue;
+        }
+        auto value = evaluate_scalar_expr(arg, scalars, externs);
+        if (!value.has_value()) {
+            return std::unexpected(std::move(value.error()));
+        }
+        // Externs take null-free arguments: a null is rejected here, in front of
+        // the call, rather than reaching extern code.
+        if (is_null_scalar(*value)) {
+            return std::unexpected("null argument in extern function call");
+        }
+        args.push_back(std::move(*value));
+    }
+    return args;
+}
 
 auto eval_extern_values(const ir::CallExpr& call, const Table& input, RowRange range,
                         const ColumnEvalCtx& ctx)

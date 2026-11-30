@@ -2008,6 +2008,41 @@ auto Emitter::emit_arith_op(ir::ArithmeticOp op) -> std::string {
 }
 
 auto Emitter::emit_raw_expr(const ir::Expr& expr) -> std::string {
+    // A `Series<T>` argument is one whole `ibex::Column<T>`, its elements the
+    // literals lowering checked; the extern's C++ parameter takes it by const&.
+    if (const auto* series = ir::as_series_arg(expr)) {
+        const auto kind = ir::series_arg_kind(*series);
+        if (!kind.has_value() || *kind == ScalarKind::Decimal) {
+            throw std::runtime_error("ibex_compile: unsupported Series argument");
+        }
+        const std::string element = [&] {
+            switch (*kind) {
+                case ScalarKind::Int:
+                    return std::string("std::int64_t");
+                case ScalarKind::Double:
+                    return std::string("double");
+                case ScalarKind::Bool:
+                    return std::string("bool");
+                case ScalarKind::String:
+                    return std::string("std::string");
+                case ScalarKind::Date:
+                    return std::string("ibex::Date");
+                case ScalarKind::Timestamp:
+                    return std::string("ibex::Timestamp");
+                case ScalarKind::Decimal:
+                    break;
+            }
+            return std::string("std::int64_t");
+        }();
+        std::string text = "ibex::Column<" + element + ">{";
+        for (std::size_t i = 0; i < series->args.size(); ++i) {
+            if (i > 0) {
+                text += ", ";
+            }
+            text += element + "(" + emit_raw_expr(*series->args[i]) + ")";
+        }
+        return text + "}";
+    }
     return std::visit(
         [&](const auto& node) -> std::string {
             using T = std::decay_t<decltype(node)>;

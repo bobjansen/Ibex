@@ -125,9 +125,10 @@ using ExternValue = std::variant<Table, ScalarValue, StreamTimeout, ResourcePtr>
 /// Arguments to an extern function, by position. A scalar argument is read with
 /// `args[i]` / `args.at(i)`; a resource argument with `resource(i)` /
 /// `resource_as<T>(i)`; a table argument of a resource function (one that also
-/// takes a resource) with `table(i)`. A resource or table occupies its position
-/// but holds no scalar: reading it as one throws, rather than handing the
-/// plugin a placeholder value.
+/// takes a resource) with `table(i)`; a `Series<T>` argument with `column(i)` /
+/// `column_as<T>(i)`. A resource, table or column occupies its position but
+/// holds no scalar: reading it as one throws, rather than handing the plugin a
+/// placeholder value.
 class ExternArgs {
    public:
     ExternArgs() = default;
@@ -199,6 +200,41 @@ class ExternArgs {
         return nullptr;
     }
 
+    /// A `Series<T>` argument: one whole column, null-free (an extern never
+    /// receives a null, Section 11.2).
+    void push_column(std::shared_ptr<const ColumnValue> value) {
+        columns_.emplace_back(size(), std::move(value));
+        slots_.emplace_back(std::nullopt);
+    }
+
+    /// The column at position `index`, or null when that argument is not a column.
+    [[nodiscard]] auto column(std::size_t index) const -> std::shared_ptr<const ColumnValue> {
+        for (const auto& [position, value] : columns_) {
+            if (position == index) {
+                return value;
+            }
+        }
+        return nullptr;
+    }
+
+    /// The column at position `index` as `Column<T>`, or a message saying why it
+    /// is not one: the argument is not a column, or holds another element type.
+    template <typename T>
+    [[nodiscard]] auto column_as(std::size_t index) const
+        -> std::expected<const Column<T>*, std::string> {
+        const auto value = column(index);
+        if (value == nullptr) {
+            return std::unexpected("extern argument " + std::to_string(index) +
+                                   " is not a Series argument");
+        }
+        const auto* typed = std::get_if<Column<T>>(value.get());
+        if (typed == nullptr) {
+            return std::unexpected("extern argument " + std::to_string(index) +
+                                   " is a Series of another element type");
+        }
+        return typed;
+    }
+
    private:
     /// The scalar at `index`, const exactly when `self` is.
     template <typename Self>
@@ -207,15 +243,16 @@ class ExternArgs {
         auto& slot = self.slots_[index];
         if (!slot.has_value()) {
             throw std::logic_error("extern argument " + std::to_string(index) +
-                                   " is a resource or table, not a scalar");
+                                   " is a resource, table or column, not a scalar");
         }
         return *slot;
     }
 
-    /// One per position; empty where a resource or table sits.
+    /// One per position; empty where a resource, table or column sits.
     std::vector<std::optional<ScalarValue>> slots_;
     std::vector<std::pair<std::size_t, ResourcePtr>> resources_;
     std::vector<std::pair<std::size_t, std::shared_ptr<const Table>>> tables_;
+    std::vector<std::pair<std::size_t, std::shared_ptr<const ColumnValue>>> columns_;
 };
 using ExternFn = std::function<std::expected<ExternValue, std::string>(const ExternArgs&)>;
 

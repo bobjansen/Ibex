@@ -262,6 +262,12 @@ struct DeferredWrap {
             continue;
         }
 
+        // `let xs = [...]`: a list, not a scalar. The lowerer resolves it where it
+        // is used (a `Series<T>` extern argument, a `map` binding).
+        if (std::holds_alternative<ArrayLiteralExpr>(let_stmt->value->node)) {
+            continue;
+        }
+
         auto table_result = lower_expr(*let_stmt->value, lower_ctx);
         if (table_result) {
             // Record the binding's schema so a later scalar(<table>) subquery

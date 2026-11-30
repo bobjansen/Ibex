@@ -1376,6 +1376,15 @@ inline constexpr std::string_view kUntypedNullError =
                                         const ExternRegistry* externs = nullptr)
     -> std::expected<ScalarValue, std::string>;
 
+/// An extern call's arguments where there is no row to read: a scalar
+/// expression becomes a scalar, a `Series<T>` argument (`ir::as_series_arg`)
+/// one whole column. A null scalar is rejected here, as an extern never receives
+/// one (SPEC.md Section 11.2).
+[[nodiscard]] auto evaluate_extern_args(const std::vector<ir::Expr>& exprs,
+                                        const ScalarRegistry* scalars,
+                                        const ExternRegistry* externs)
+    -> std::expected<ExternArgs, std::string>;
+
 /// Merge two validity bitmaps (`a && b`) for the first `n` rows.
 /// Returns nullopt when both inputs are nullopt-equivalent (nullptr).
 /// Exposed for micro-benchmarking and runtime-level utilities.

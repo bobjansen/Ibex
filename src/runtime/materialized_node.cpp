@@ -606,8 +606,9 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             // nulls equal, expect, take, outer kinds, wider keys).
             const ir::Expr* pred = join.predicate().has_value() ? &*join.predicate() : nullptr;
             return join_table_impl(left.value(), right.value(), join.kind(), join.keys(), pred,
-                                   scalars, join_predicate_mask, join.suffix(), join.pending_order(),
-                                   join.null_match(), join.expect(), join.take(), &exec);
+                                   scalars, join_predicate_mask, join.suffix(),
+                                   join.pending_order(), join.null_match(), join.expect(),
+                                   join.take(), &exec);
         }
         case ir::NodeKind::Melt: {
             const auto& mn = ir::node_cast<ir::MeltNode>(node);
@@ -748,21 +749,11 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                                        sn.sink_callee());
             }
 
-            // Pre-evaluate scalar args (literals — no row context needed).
-            // Externs take null-free ScalarValue arguments.
+            // Pre-evaluate the arguments (no row context needed): scalars and
+            // whole Series values, null-free.
             const auto eval_scalar_args =
                 [&](const std::vector<ir::Expr>& exprs) -> std::expected<ExternArgs, std::string> {
-                ExternArgs out;
-                out.reserve(exprs.size());
-                for (const auto& arg : exprs) {
-                    auto val = evaluate_scalar_expr(arg, scalars, externs);
-                    if (!val)
-                        return std::unexpected(val.error());
-                    if (is_null_scalar(*val))
-                        return std::unexpected("null argument in stream extern call");
-                    out.push_back(std::move(*val));
-                }
-                return out;
+                return evaluate_extern_args(exprs, scalars, externs);
             };
             auto source_args_res = eval_scalar_args(sn.source_args());
             if (!source_args_res)

@@ -2656,6 +2656,58 @@ TEST_CASE("E2E: an extern in a filter predicate", "[e2e][extern]") {
                   "e") == std::vector<std::int64_t>{0, 1, 0, 1, 1});
 }
 
+// A `Series<T>` extern argument through lowering and the interpreter: one whole
+// column, from a list literal, a let-bound list, or a typed `[]` default.
+TEST_CASE("E2E: a Series extern argument reaches the extern as one column", "[e2e][extern]") {
+    std::vector<std::vector<std::int64_t>> received;
+    runtime::ExternRegistry externs;
+    externs.register_table(
+        "scaled",
+        [&](const runtime::ExternArgs& args) -> std::expected<runtime::ExternValue, std::string> {
+            auto values = args.column_as<std::int64_t>(0);
+            if (!values.has_value()) {
+                return std::unexpected(values.error());
+            }
+            const auto scale = std::get<std::int64_t>(args.at(1));
+            std::vector<std::int64_t> copy;
+            Column<std::int64_t> out;
+            for (const auto value : **values) {
+                copy.push_back(value);
+                out.push_back(value * scale);
+            }
+            received.push_back(std::move(copy));
+            runtime::Table t;
+            t.add_column("v", std::move(out));
+            return runtime::ExternValue{std::move(t)};
+        });
+    const std::string decl =
+        "extern fn scaled(values: Series<Int> = [], scale: Int = 1) -> DataFrame from "
+        "\"fake.hpp\";\n";
+    const runtime::TableRegistry tables;
+
+    CHECK(col_i64(run(decl + "scaled([1, 2, 3], scale = 10);", tables, nullptr, &externs), "v") ==
+          std::vector<std::int64_t>{10, 20, 30});
+    CHECK(run(decl + "scaled();", tables, nullptr, &externs).rows() == 0);
+    CHECK(col_i64(run(decl + "let xs = [4, 5];\nscaled(xs);", tables, nullptr, &externs), "v") ==
+          std::vector<std::int64_t>{4, 5});
+    REQUIRE(received.size() == 3);
+    CHECK(received[1].empty());
+
+    // Rejected while lowering, before any call.
+    const auto lowering_error = [&](const std::string& src) {
+        auto parsed = parser::parse(decl + src);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE_FALSE(lowered.has_value());
+        return lowered.error().message;
+    };
+    CHECK(lowering_error("scaled([1.5]);").contains("wrong type"));
+    CHECK(lowering_error("scaled([1, null]);").contains("cannot hold a null"));
+    CHECK(lowering_error("scaled(7);").contains("expects a Series argument"));
+    CHECK(lowering_error("scaled([1], scale = [2]);").contains("expects a scalar, not a list"));
+    CHECK(received.size() == 3);
+}
+
 TEST_CASE("E2E: categorical interpolation writes parallel string windows", "[e2e][parallel]") {
     constexpr std::size_t kRows = 1000;
     Column<Categorical>::codes_storage codes;

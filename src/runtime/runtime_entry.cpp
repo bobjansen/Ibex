@@ -1220,19 +1220,10 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
         const auto& ec = ir::node_cast<ir::ExternCallNode>(node);
         const auto* fn = externs->find(ec.callee());
         if (fn != nullptr && fn->chunked_table_func) {
-            ExternArgs args;
-            args.reserve(ec.args().size());
-            bool args_ok = true;
-            for (const auto& arg : ec.args()) {
-                auto val = evaluate_scalar_expr(arg, scalars, externs);
-                if (!val.has_value() || is_null_scalar(*val)) {
-                    args_ok = false;
-                    break;
-                }
-                args.push_back(std::move(*val));
-            }
-            if (args_ok) {
-                auto op = fn->chunked_table_func(args);
+            // Arguments that do not evaluate fall through to the eager call,
+            // which reports why.
+            if (auto args = evaluate_extern_args(ec.args(), scalars, externs); args.has_value()) {
+                auto op = fn->chunked_table_func(*args);
                 if (op.has_value()) {
                     // An extern source may build each chunk over its own
                     // Categorical dictionary; the operators above assume one.

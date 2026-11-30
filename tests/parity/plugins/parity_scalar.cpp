@@ -40,6 +40,22 @@ extern "C" IBEX_PLUGIN_EXPORT void ibex_register(ibex::runtime::ExternRegistry* 
                 ibex::runtime::ScalarValue{p::is_even(std::get<std::int64_t>(args.at(0)))}};
         });
     registry->register_scalar(
+        "pscalar::joined", ibex::ScalarKind::String, [](const ExternArgs& args) -> Result {
+            auto parts = args.column_as<std::string>(0);
+            if (!parts.has_value()) {
+                return std::unexpected("pscalar::joined: " + parts.error());
+            }
+            return ExternValue{
+                ibex::runtime::ScalarValue{p::joined(**parts, std::get<std::string>(args.at(1)))}};
+        });
+    registry->register_table("pscalar::table_of", [](const ExternArgs& args) -> Result {
+        auto values = args.column_as<std::int64_t>(0);
+        if (!values.has_value()) {
+            return std::unexpected("pscalar::table_of: " + values.error());
+        }
+        return ExternValue{p::table_of(**values, std::get<std::int64_t>(args.at(1)))};
+    });
+    registry->register_scalar(
         "pscalar::half_or_null", ibex::ScalarKind::Int, [](const ExternArgs& args) -> Result {
             const auto half = p::half_or_null(std::get<std::int64_t>(args.at(0)));
             if (!half.has_value()) {

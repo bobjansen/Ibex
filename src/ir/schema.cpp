@@ -825,11 +825,7 @@ auto extern_call_site_key(const std::string& callee, const std::vector<Expr>& ar
     -> std::optional<std::string> {
     std::string key = callee;
     key += '(';
-    for (const auto& arg : args) {
-        const auto* literal = std::get_if<Literal>(&arg.node);
-        if (literal == nullptr) {
-            return std::nullopt;
-        }
+    const auto append_literal = [&key](const Literal& literal) {
         std::visit(
             [&](const auto& value) {
                 using T = std::decay_t<decltype(value)>;
@@ -852,8 +848,29 @@ auto extern_call_site_key(const std::string& callee, const std::vector<Expr>& ar
                     key += "t" + std::to_string(value.nanos);
                 }
             },
-            literal->value);
+            literal.value);
         key += ',';
+    };
+    for (const auto& arg : args) {
+        // A `Series<T>` argument is its elements in order.
+        if (const auto* series = as_series_arg(arg)) {
+            key += "S[";
+            for (const auto& element : series->args) {
+                const auto* literal =
+                    element == nullptr ? nullptr : std::get_if<Literal>(&element->node);
+                if (literal == nullptr) {
+                    return std::nullopt;
+                }
+                append_literal(*literal);
+            }
+            key += "],";
+            continue;
+        }
+        const auto* literal = std::get_if<Literal>(&arg.node);
+        if (literal == nullptr) {
+            return std::nullopt;
+        }
+        append_literal(*literal);
     }
     key += ')';
     return key;

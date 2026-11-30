@@ -2636,6 +2636,10 @@ auto eval_extern_arg(const BoundCallArg& arg, std::string_view callee,
                      CompileTimeListRegistry& compile_time_lists,
                      const ExternDeclRegistry& extern_decls, const runtime::ExternRegistry& externs)
     -> std::expected<runtime::ScalarValue, std::string> {
+    if (std::holds_alternative<parser::ArrayLiteralExpr>(arg.expr->node)) {
+        return std::unexpected(std::string(callee) + ": argument '" + arg.param->name +
+                               "' expects a scalar, not a list");
+    }
     auto value = eval_scalar_for(*arg.expr, arg.param->type, tables, lazy_tables, scalars, columns,
                                  models, functions, compile_time_lists, extern_decls, externs);
     if (value && runtime::is_null_scalar(*value)) {
@@ -2952,6 +2956,95 @@ auto eval_expr_value(parser::Expr& expr, runtime::TableRegistry& tables,
         return std::unexpected(table.error());
     }
     return EvalValue{std::move(table.value())};
+}
+
+/// Push one extern argument onto `args`. A `Series<T>` parameter takes one whole
+/// column -- a list literal (an empty `[]` typed by the parameter) or a
+/// let-bound series -- of exactly its element type; any other parameter a
+/// scalar (`eval_extern_arg`). Externs take null-free arguments, so a null
+/// element is rejected too (SPEC.md Section 11.2).
+auto push_extern_arg(runtime::ExternArgs& args, const BoundCallArg& arg, std::string_view callee,
+                     runtime::TableRegistry& tables, LazyTableRegistry& lazy_tables,
+                     runtime::ScalarRegistry& scalars, ColumnRegistry& columns,
+                     ModelRegistry& models, const FunctionRegistry& functions,
+                     CompileTimeListRegistry& compile_time_lists,
+                     const ExternDeclRegistry& extern_decls, const runtime::ExternRegistry& externs)
+    -> std::expected<void, std::string> {
+    if (arg.param->type.kind != parser::Type::Kind::Series) {
+        auto value = eval_extern_arg(arg, callee, tables, lazy_tables, scalars, columns, models,
+                                     functions, compile_time_lists, extern_decls, externs);
+        if (!value) {
+            return std::unexpected(std::move(value.error()));
+        }
+        args.push_back(std::move(*value));
+        return {};
+    }
+    const auto fail = [&](const std::string& why) {
+        return std::unexpected(std::string(callee) + ": argument '" + arg.param->name +
+                               "': " + why);
+    };
+    const auto* element_type = std::get_if<parser::ScalarType>(&arg.param->type.arg);
+    if (element_type == nullptr || *element_type == parser::ScalarType::Decimal) {
+        return fail("this Series element type is not supported for an extern parameter");
+    }
+    const auto any_null = [](const runtime::ValidityBitmap& validity) {
+        for (std::size_t row = 0; row < validity.size(); ++row) {
+            if (!validity[row]) {
+                return true;
+            }
+        }
+        return false;
+    };
+    runtime::ColumnValue column = empty_series_for_type(*element_type);
+    bool has_null = false;
+    if (const auto* array = std::get_if<parser::ArrayLiteralExpr>(&arg.expr->node)) {
+        auto series = eval_series_literal(*array, *element_type);
+        if (!series) {
+            return fail(series.error());
+        }
+        column = std::move(series->column);
+        has_null = series->validity.has_value() && any_null(*series->validity);
+    } else {
+        // A let-bound list, as lowering accepts: the REPL and a compiled program
+        // take the same arguments.
+        if (!std::holds_alternative<parser::IdentifierExpr>(arg.expr->node)) {
+            return fail(
+                "expects a Series argument: a list literal such as [\"a\", \"b\"], "
+                "or a let-bound list");
+        }
+        auto value = eval_expr_value(*arg.expr, tables, lazy_tables, scalars, columns, models,
+                                     functions, compile_time_lists, extern_decls, externs);
+        if (!value) {
+            return std::unexpected(std::move(value.error()));
+        }
+        auto* col = std::get_if<runtime::ColumnValue>(&*value);
+        if (col == nullptr) {
+            return fail(
+                "expects a Series argument: a list literal such as [\"a\", \"b\"], "
+                "or a let-bound list");
+        }
+        column = std::move(*col);
+    }
+    // An integer list for a Float64 parameter widens, as a literal argument does.
+    if (*element_type == parser::ScalarType::Float64 ||
+        *element_type == parser::ScalarType::Float32) {
+        if (const auto* ints = std::get_if<Column<std::int64_t>>(&column)) {
+            Column<double> widened;
+            widened.reserve(ints->size());
+            for (const auto value : *ints) {
+                widened.push_back(static_cast<double>(value));
+            }
+            column = std::move(widened);
+        }
+    }
+    if (auto err = validate_column_type(column, arg.param->type)) {
+        return fail(*err);
+    }
+    if (has_null) {
+        return fail("a Series argument cannot hold a null");
+    }
+    args.push_column(std::make_shared<const runtime::ColumnValue>(std::move(column)));
+    return {};
 }
 
 // A name standing for an already-evaluated operand of a scalar operator.
@@ -3351,13 +3444,13 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                 runtime::ExternArgs scalar_args;
                 scalar_args.reserve(bound_args->size() - 1);
                 for (std::size_t i = 1; i < bound_args->size(); ++i) {
-                    auto value = eval_extern_arg((*bound_args)[i], call->callee, tables,
-                                                 lazy_tables, scalars, columns, models, functions,
-                                                 compile_time_lists, extern_decls, externs);
-                    if (!value) {
-                        return std::unexpected(value.error());
+                    if (auto pushed =
+                            push_extern_arg(scalar_args, (*bound_args)[i], call->callee, tables,
+                                            lazy_tables, scalars, columns, models, functions,
+                                            compile_time_lists, extern_decls, externs);
+                        !pushed) {
+                        return std::unexpected(std::move(pushed.error()));
                     }
-                    scalar_args.push_back(std::move(value.value()));
                 }
                 auto result =
                     table ? fn->table_consumer_func(*table, scalar_args)
@@ -3388,13 +3481,12 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
             runtime::ExternArgs args;
             args.reserve(bound_args->size());
             for (const auto& arg : *bound_args) {
-                auto value =
-                    eval_extern_arg(arg, call->callee, tables, lazy_tables, scalars, columns,
-                                    models, functions, compile_time_lists, extern_decls, externs);
-                if (!value) {
-                    return std::unexpected(value.error());
+                if (auto pushed = push_extern_arg(args, arg, call->callee, tables, lazy_tables,
+                                                  scalars, columns, models, functions,
+                                                  compile_time_lists, extern_decls, externs);
+                    !pushed) {
+                    return std::unexpected(std::move(pushed.error()));
                 }
-                args.push_back(std::move(value.value()));
             }
             auto result = fn->func(args);
             if (!result) {
@@ -3672,13 +3764,12 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
         runtime::ExternArgs args;
         args.reserve(bound_args->size());
         for (const auto& arg : *bound_args) {
-            auto value =
-                eval_extern_arg(arg, call.callee, tables, lazy_tables, scalars, columns, models,
-                                functions, compile_time_lists, extern_decls, externs);
-            if (!value) {
-                return std::unexpected(value.error());
+            if (auto pushed =
+                    push_extern_arg(args, arg, call.callee, tables, lazy_tables, scalars, columns,
+                                    models, functions, compile_time_lists, extern_decls, externs);
+                !pushed) {
+                return std::unexpected(std::move(pushed.error()));
             }
-            args.push_back(std::move(value.value()));
         }
         if (!fn->func) {
             // A lazy-only source consumed whole here (an inline table argument,
@@ -4359,12 +4450,12 @@ auto try_bind_lazy_source(parser::Expr& expr, runtime::TableRegistry& tables,
     runtime::ExternArgs args;
     args.reserve(bound_args->size());
     for (const auto& arg : *bound_args) {
-        auto value = eval_extern_arg(arg, call->callee, tables, lazy_tables, scalars, columns,
-                                     models, functions, compile_time_lists, extern_decls, externs);
-        if (!value) {
-            return std::unexpected(value.error());
+        if (auto pushed =
+                push_extern_arg(args, arg, call->callee, tables, lazy_tables, scalars, columns,
+                                models, functions, compile_time_lists, extern_decls, externs);
+            !pushed) {
+            return std::unexpected(std::move(pushed.error()));
         }
-        args.push_back(std::move(value.value()));
     }
     auto lazy = fn->lazy_table_func(args);
     if (lazy.has_value() && lazy.value() == nullptr) {
@@ -4783,6 +4874,15 @@ class ResourceCalls {
                     return std::unexpected(std::move(table.error()));
                 }
                 args.push_table(std::make_shared<const runtime::Table>(std::move(*table)));
+                continue;
+            }
+            if (arg.param->type.kind == parser::Type::Kind::Series) {
+                if (auto pushed = push_extern_arg(args, arg, call.callee, *tables_, *lazy_tables_,
+                                                  *scalars_, *columns_, *models_, *functions_,
+                                                  *compile_time_lists_, *extern_decls_, *externs_);
+                    !pushed) {
+                    return std::unexpected(std::move(pushed.error()));
+                }
                 continue;
             }
             auto value =
@@ -6082,17 +6182,9 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
 auto literal_args(const std::vector<ir::Expr>& exprs, const runtime::ScalarRegistry& scalars,
                   const runtime::ExternRegistry& externs)
     -> std::expected<runtime::ExternArgs, std::string> {
-    runtime::ExternArgs args;
-    args.reserve(exprs.size());
-    for (const auto& expr : exprs) {
-        auto value = runtime::evaluate_scalar_expr(expr, &scalars, &externs);
-        if (!value.has_value()) {
-            return std::unexpected("whole-script extern argument: " + value.error());
-        }
-        if (runtime::is_null_scalar(*value)) {
-            return std::unexpected("null argument in extern function call");
-        }
-        args.push_back(std::move(*value));
+    auto args = runtime::evaluate_extern_args(exprs, &scalars, &externs);
+    if (!args.has_value()) {
+        return std::unexpected("whole-script extern argument: " + args.error());
     }
     return args;
 }

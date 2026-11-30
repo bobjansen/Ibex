@@ -1765,6 +1765,54 @@ t;
     REQUIRE(ibex::repl::execute_script(src, registry));
 }
 
+// A `Series<String>` extern parameter receives one whole column (SPEC.md
+// Section 11.2): from a list literal, a let-bound list, or a typed `[]` default.
+TEST_CASE("REPL passes a Series extern argument as one column", "[repl][extern]") {
+    std::vector<std::vector<std::string>> received;
+    ibex::runtime::ExternRegistry registry;
+    registry.register_table(
+        "read_tokens",
+        [&](const ibex::runtime::ExternArgs& args)
+            -> std::expected<ibex::runtime::ExternValue, std::string> {
+            auto tokens = args.column_as<std::string>(1);
+            if (!tokens.has_value()) {
+                return std::unexpected(tokens.error());
+            }
+            std::vector<std::string> copy;
+            copy.reserve((*tokens)->size());
+            for (const auto& token : **tokens) {
+                copy.emplace_back(token);
+            }
+            received.push_back(std::move(copy));
+            ibex::runtime::Table t;
+            t.add_column("n",
+                         ibex::Column<std::int64_t>{static_cast<std::int64_t>((*tokens)->size())});
+            return ibex::runtime::ExternValue{std::move(t)};
+        });
+    const std::string decl = R"(
+extern fn read_tokens(path: String, tokens: Series<String> = []) -> DataFrame from "fake.hpp";
+)";
+
+    REQUIRE(ibex::repl::execute_script(decl + R"(read_tokens("a", tokens = ["NA", "x,y", ""]);)",
+                                       registry));
+    REQUIRE(ibex::repl::execute_script(decl + R"(read_tokens("a");)", registry));
+    REQUIRE(ibex::repl::execute_script(decl + R"(let nulls = ["<empty>", "null"];
+read_tokens("a", nulls);)",
+                                       registry));
+    REQUIRE(received.size() == 3);
+    CHECK(received[0] == std::vector<std::string>{"NA", "x,y", ""});
+    CHECK(received[1].empty());
+    CHECK(received[2] == std::vector<std::string>{"<empty>", "null"});
+
+    // Wrong element type, a null element, a scalar for the list and a list for a
+    // scalar parameter are all rejected before the call.
+    CHECK_FALSE(ibex::repl::execute_script(decl + R"(read_tokens("a", [1, 2]);)", registry));
+    CHECK_FALSE(ibex::repl::execute_script(decl + R"(read_tokens("a", ["x", null]);)", registry));
+    CHECK_FALSE(ibex::repl::execute_script(decl + R"(read_tokens("a", "NA");)", registry));
+    CHECK_FALSE(ibex::repl::execute_script(decl + R"(read_tokens(["a"]);)", registry));
+    CHECK(received.size() == 3);
+}
+
 TEST_CASE("REPL rejects duplicate named arguments") {
     ibex::runtime::ExternRegistry registry;
     const char* src = R"(

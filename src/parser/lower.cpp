@@ -1956,7 +1956,7 @@ class Lowerer {
         std::vector<ir::Expr> args;
         args.reserve(bound->size() - 1);
         for (std::size_t i = 1; i < bound->size(); ++i) {
-            auto arg = lower_expr_to_ir(*(*bound)[i]);
+            auto arg = lower_extern_arg(call.callee, extern_param(call.callee, i), *(*bound)[i]);
             if (!arg.has_value()) {
                 return std::unexpected(arg.error());
             }
@@ -2232,6 +2232,11 @@ class Lowerer {
                 } else {
                     compile_time_lists_.erase(let_stmt.name);
                 }
+                if (const auto* list = std::get_if<ArrayLiteralExpr>(&let_stmt.value->node)) {
+                    series_lets_[let_stmt.name] = list;
+                } else {
+                    series_lets_.erase(let_stmt.name);
+                }
                 auto value = lower_expr(*let_stmt.value);
                 if (!value.has_value()) {
                     // Scalar let bindings are handled by the REPL/tooling layer;
@@ -2284,7 +2289,10 @@ class Lowerer {
                     }
                     const auto scalar = lower_expr_to_ir(*let_stmt.value);
                     if (!scalar.has_value()) {
-                        if (infer_compile_time_list(*let_stmt.value).has_value()) {
+                        // A list is resolved where it is used (`series_lets_`,
+                        // `compile_time_lists_`), not lowered here.
+                        if (infer_compile_time_list(*let_stmt.value).has_value() ||
+                            std::holds_alternative<ArrayLiteralExpr>(let_stmt.value->node)) {
                             continue;
                         }
                         return std::unexpected(value.error());
@@ -3019,7 +3027,7 @@ class Lowerer {
                 args.push_back(ir::Expr{.node = ir::ColumnRef{.name = std::move(name)}});
                 continue;
             }
-            auto lowered = lower_expr_to_ir(arg);
+            auto lowered = lower_extern_arg(call.callee, extern_param(call.callee, i), arg);
             if (!lowered.has_value()) {
                 return std::unexpected(lowered.error());
             }
@@ -3081,6 +3089,150 @@ class Lowerer {
                     .emplace(callee, CallableSig{.params = &extern_decl->params,
                                                  .return_type = &extern_decl->return_type})
                     .first->second;
+    }
+
+    /// The declared parameter `index` of `callee`, or null without a declaration.
+    [[nodiscard]] auto extern_param(const std::string& callee, std::size_t index) const
+        -> const Param* {
+        const CallableSig* const decl = find_callable(callee);
+        if (decl == nullptr || index >= decl->params->size()) {
+            return nullptr;
+        }
+        return &(*decl->params)[index];
+    }
+
+    /// An extern argument lowered for its parameter: a `Series<T>` parameter takes
+    /// the whole list (`lower_series_arg`), any other an ordinary expression.
+    auto lower_extern_arg(const std::string& callee, const Param* param, const Expr& arg)
+        -> std::expected<ir::Expr, LowerError> {
+        if (param == nullptr || param->type.kind != Type::Kind::Series) {
+            if (param != nullptr && param->type.kind == Type::Kind::Scalar &&
+                std::holds_alternative<ArrayLiteralExpr>(arg.node)) {
+                return std::unexpected(LowerError{.message = callee + ": argument '" + param->name +
+                                                             "' expects a scalar, not a list"});
+            }
+            return lower_expr_to_ir(arg);
+        }
+        return lower_series_arg(callee, *param, arg);
+    }
+
+    /// A `Series<T>` extern argument (SPEC.md Section 11.2): a list literal of
+    /// T, or a `let`-bound string list, as one `__series` value. Its elements
+    /// are checked here, so the call never sees a wrong type or a null.
+    auto lower_series_arg(const std::string& callee, const Param& param, const Expr& arg)
+        -> std::expected<ir::Expr, LowerError> {
+        const auto* element_type = std::get_if<ScalarType>(&param.type.arg);
+        const auto fail = [&](const std::string& why) {
+            return std::unexpected(
+                LowerError{.message = callee + ": argument '" + param.name + "': " + why});
+        };
+        if (element_type == nullptr || *element_type == ScalarType::Decimal) {
+            return fail("this Series element type is not supported for an extern parameter");
+        }
+        const ScalarKind kind = scalar_kind_of(*element_type);
+        std::vector<ir::Literal> elements;
+        const Expr* source = &arg;
+        const ArrayLiteralExpr* let_list = nullptr;
+        if (const auto* ident = std::get_if<IdentifierExpr>(&arg.node)) {
+            if (const auto bound = series_lets_.find(ident->name); bound != series_lets_.end()) {
+                let_list = bound->second;
+            }
+        }
+        if (const auto* ident = std::get_if<IdentifierExpr>(&source->node);
+            ident != nullptr && let_list == nullptr) {
+            const auto list = compile_time_lists_.find(ident->name);
+            if (list == compile_time_lists_.end() || kind != ScalarKind::String) {
+                return fail(
+                    "expects a Series argument: a list literal such as [\"a\", \"b\"], "
+                    "or a let-bound list");
+            }
+            elements.reserve(list->second.size());
+            for (const auto& text : list->second) {
+                elements.push_back(ir::Literal{.value = text});
+            }
+            return ir::make_series_arg(kind, std::move(elements));
+        }
+        const auto* array =
+            let_list != nullptr ? let_list : std::get_if<ArrayLiteralExpr>(&source->node);
+        if (array == nullptr) {
+            return fail(
+                "expects a Series argument: a list literal such as [\"a\", \"b\"], "
+                "or a let-bound list");
+        }
+        elements.reserve(array->elements.size());
+        // Worded as the REPL's evaluation of the same argument words them.
+        const auto type_name = [&] -> std::string {
+            switch (*element_type) {
+                case ScalarType::Int32:
+                    return "Int32";
+                case ScalarType::Int64:
+                    return "Int64";
+                case ScalarType::Float32:
+                    return "Float32";
+                case ScalarType::Float64:
+                    return "Float64";
+                case ScalarType::Bool:
+                    return "Bool";
+                case ScalarType::String:
+                    return "String";
+                case ScalarType::Date:
+                    return "Date";
+                case ScalarType::Timestamp:
+                    return "Timestamp";
+                case ScalarType::Decimal:
+                    break;
+            }
+            return "Decimal";
+        };
+        for (std::size_t i = 0; i < array->elements.size(); ++i) {
+            if (is_null_literal(*array->elements[i])) {
+                return fail("a Series argument cannot hold a null");
+            }
+            auto lowered = lower_expr_to_ir(*array->elements[i]);
+            if (!lowered.has_value()) {
+                return std::unexpected(lowered.error());
+            }
+            auto* literal = std::get_if<ir::Literal>(&lowered->node);
+            if (literal == nullptr) {
+                return fail("element " + std::to_string(i) + " must be a literal");
+            }
+            if (std::holds_alternative<NullScalar>(literal->value)) {
+                // An extern never receives a null (Section 11.2), in a list or not.
+                return fail("a Series argument cannot hold a null");
+            }
+            if (kind == ScalarKind::Double) {
+                if (const auto* whole = std::get_if<std::int64_t>(&literal->value)) {
+                    literal->value = static_cast<double>(*whole);
+                }
+            }
+            const bool matches = std::visit(
+                [&](const auto& v) {
+                    using V = std::decay_t<decltype(v)>;
+                    switch (kind) {
+                        case ScalarKind::Int:
+                            return std::is_same_v<V, std::int64_t>;
+                        case ScalarKind::Double:
+                            return std::is_same_v<V, double>;
+                        case ScalarKind::Bool:
+                            return std::is_same_v<V, bool>;
+                        case ScalarKind::String:
+                            return std::is_same_v<V, std::string>;
+                        case ScalarKind::Date:
+                            return std::is_same_v<V, Date>;
+                        case ScalarKind::Timestamp:
+                            return std::is_same_v<V, Timestamp>;
+                        case ScalarKind::Decimal:
+                            return false;
+                    }
+                    return false;
+                },
+                literal->value);
+            if (!matches) {
+                return fail("series literal has wrong type (expected " + type_name() + ")");
+            }
+            elements.push_back(std::move(*literal));
+        }
+        return ir::make_series_arg(kind, std::move(elements));
     }
 
     auto bind_extern_call_args(const CallExpr& call)
@@ -5499,6 +5651,16 @@ class Lowerer {
                 }
                 return ir::Expr{.node = std::move(rolling)};
             }
+            if (const auto* sig = find_callable(call->callee); sig != nullptr) {
+                for (const auto& param : *sig->params) {
+                    if (param.type.kind == Type::Kind::Series) {
+                        return std::unexpected(LowerError{
+                            .message = call->callee + ": parameter '" + param.name +
+                                       "' takes a whole Series, so the call cannot be part of a "
+                                       "row expression; call it where a whole value is expected"});
+                    }
+                }
+            }
             ir::CallExpr lowered_call;
             lowered_call.callee = call->callee;
             lowered_call.args.reserve(call->args.size());
@@ -5715,6 +5877,12 @@ class Lowerer {
         }
         if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
             return lower_expr_to_ir(*group->expr);
+        }
+        if (std::holds_alternative<ArrayLiteralExpr>(expr.node)) {
+            return std::unexpected(LowerError{
+                .message = "a list literal is only valid as a Table column, a let-bound list, or "
+                           "the argument of an extern's Series<T> parameter where a whole value "
+                           "is expected"});
         }
         return std::unexpected(LowerError{.message = "unsupported expression"});
     }
@@ -7156,8 +7324,9 @@ class Lowerer {
                 return std::unexpected(bound.error());
             }
             source_args.reserve(bound.value().size());
-            for (const auto* arg : bound.value()) {
-                auto lowered = lower_expr_to_ir(*arg);
+            for (std::size_t i = 0; i < bound.value().size(); ++i) {
+                auto lowered = lower_extern_arg(src_call->callee, extern_param(src_call->callee, i),
+                                                *bound.value()[i]);
                 if (!lowered.has_value()) {
                     return std::unexpected(lowered.error());
                 }
@@ -7245,6 +7414,10 @@ class Lowerer {
     ir::NodePtr return_call_;
     std::optional<ir::Expr> return_expr_;
     robin_hood::unordered_map<std::string, std::vector<std::string>> compile_time_lists_;
+    /// `let name = [...]` list literals of the program being lowered, by name: a
+    /// `Series<T>` extern argument naming one takes its elements. Borrowed from
+    /// the program, which outlives the lowering.
+    robin_hood::unordered_map<std::string, const ArrayLiteralExpr*> series_lets_;
     robin_hood::unordered_set<std::string> table_externs_;
     robin_hood::unordered_set<std::string> sink_externs_;
     robin_hood::unordered_map<std::string, const ExternDecl*> table_extern_decls_;

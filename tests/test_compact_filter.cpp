@@ -103,10 +103,10 @@ TEST_CASE("materialized filters preserve physical integer widths", "[compact-int
             REQUIRE(result.has_value());
             REQUIRE(result->columns[0].name == "v");
             check(*result, rows(1, 190), compact);
-            result = filter_table_limit(source, predicate(), 5, nullptr);
+            result = filter_table_limit(source, predicate(), 5, nullptr, nullptr);
             REQUIRE(result.has_value());
             check(*result, rows(0, kRows, 5), compact);
-            result = filter_table(source, ir::Expr{.node = ir::Literal{.value = false}}, nullptr);
+            result = filter_table(source, ir::Expr{.node = ir::Literal{.value = false}}, nullptr, nullptr);
             REQUIRE(result.has_value());
             check(*result, {}, compact);
         }
@@ -123,10 +123,10 @@ TEST_CASE("native chunk filters preserve compact payloads and transport identity
         chunk.sequence = 7;
         chunk.row_offset = 13;
         auto result =
-            mode == 0 ? kernel::filter_chunk(std::move(chunk), predicate(), nullptr)
+            mode == 0 ? kernel::filter_chunk(std::move(chunk), predicate(), nullptr, nullptr)
             : mode == 1
-                ? kernel::filter_project_chunk(std::move(chunk), predicate(), project, nullptr)
-                : kernel::filter_limit_chunk(std::move(chunk), predicate(), 5, nullptr);
+                ? kernel::filter_project_chunk(std::move(chunk), predicate(), project, nullptr, nullptr)
+                : kernel::filter_limit_chunk(std::move(chunk), predicate(), 5, nullptr, nullptr);
         REQUIRE(result.has_value());
         REQUIRE(result->sequence == 7);
         REQUIRE(result->row_offset == 13);
@@ -138,8 +138,8 @@ TEST_CASE("parallel filter windows write compact output without widening",
           "[compact-int32][filter][parallel]") {
     const auto source = input(true, false);
     const RowRange left{.begin = 0, .count = 65}, right{.begin = 65, .count = kRows - 65};
-    const auto first = compute_filter_selection(source, predicate(), nullptr, left, 0);
-    const auto second = compute_filter_selection(source, predicate(), nullptr, right, 0);
+    const auto first = compute_filter_selection(source, predicate(), nullptr, left, 0, nullptr);
+    const auto second = compute_filter_selection(source, predicate(), nullptr, right, 0, nullptr);
     REQUIRE(first.has_value());
     REQUIRE(second.has_value());
     auto layout = build_filter_output_layout(source, nullptr);

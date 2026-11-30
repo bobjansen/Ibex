@@ -1,22 +1,25 @@
-// Row-local scalar externs in update and select. The interpreter calls the
-// parity_scalar plugin; the transpiled program registers the header's functions
-// for the expressions that call them. Not an effect case as such: it lives here
-// because effect cases load plugins. (An extern called directly in a `filter`
-// predicate fails in both paths: the filter evaluator has no extern registry.)
+// Row-local scalar externs in filter, update, select, a `where` guard and a
+// `case`. The interpreter calls the parity_scalar plugin; the transpiled program
+// registers the header's functions for the expressions that call them. Not an
+// effect case as such: it lives here because effect cases load plugins.
 extern fn pscalar::scale(x: Float64, k: Float64) -> Float64 from "parity_scalar.hpp";
 extern fn pscalar::label(s: String, n: Int) -> String from "parity_scalar.hpp";
 extern fn pscalar::is_even(n: Int) -> Bool from "parity_scalar.hpp";
 extern fn pscalar::half_or_null(n: Int) -> Int from "parity_scalar.hpp";
 
 let t = Table {
-    x = [1.5, 2.0, 3.25, 4.0, 5.5],
-    n = [1, 2, -3, 4, -6],
-    s = ["a", "b", "c", "d", "e"]
+    x = [1.5, 2.0, 3.25, 4.0, 5.5, 7.0],
+    n = [1, 2, -3, 4, -6, 8],
+    s = ["a", "b", "c", "d", "e", "f"]
 };
 let k = 2.0;
-t[update {
+t[filter pscalar::is_even(n) || pscalar::scale(x, k) > 6.0]
+ [where pscalar::scale(x, 1.0) > 5.0 update { x = 0.0 }]
+ [update {
     y = pscalar::scale(x, k),
     tag = pscalar::label(s, n),
     h = pscalar::half_or_null(n),
-    even = pscalar::is_even(n)
-}][select { tag, even, y, h, z = pscalar::scale(y, 0.5) }];
+    parity = case { pscalar::is_even(n) => "even", else => "odd" }
+ }]
+ [select { tag, parity, y, h, z = pscalar::scale(y, 0.5) }]
+ [filter pscalar::scale(z, 1.0) >= 0.0, head 4];

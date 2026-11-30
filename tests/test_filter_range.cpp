@@ -150,7 +150,7 @@ void check_range(const runtime::Table& table, const ir::Expr& predicate, RowRang
 
     auto ranged = runtime::filter_table_range(table, predicate, rows, nullptr);
     auto gathered = gather_rows(table, rows);
-    auto expected = runtime::filter_table(gathered, predicate, nullptr);
+    auto expected = runtime::filter_table(gathered, predicate, nullptr, nullptr);
 
     REQUIRE(expected.has_value());
     REQUIRE(ranged.has_value());
@@ -269,7 +269,7 @@ TEST_CASE("filter_table_range partitions reassemble the whole-table result", "[f
         logical(ir::LogicalOp::And, cmp(ir::CompareOp::Ge, col_ref("id"), ilit(5)),
                 cmp(ir::CompareOp::Eq, col_ref("kind"), slit("alpha")));
 
-    auto whole = runtime::filter_table(table, predicate, nullptr);
+    auto whole = runtime::filter_table(table, predicate, nullptr, nullptr);
     REQUIRE(whole.has_value());
 
     for (const std::size_t grain : {1U, 13U, 64U, 100U}) {
@@ -705,7 +705,7 @@ TEST_CASE("NaN-high comparisons preserve nulls and sliced operands",
         }
     }
     auto ordinary =
-        runtime::filter_table(table, cmp(ir::CompareOp::Eq, col_ref("a"), dlit(nan)), nullptr);
+        runtime::filter_table(table, cmp(ir::CompareOp::Eq, col_ref("a"), dlit(nan)), nullptr, nullptr);
     REQUIRE(ordinary.has_value());
     CHECK(ordinary->rows() == 0);
 }

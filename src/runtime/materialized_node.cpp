@@ -606,7 +606,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             // nulls equal, expect, take, outer kinds, wider keys).
             const ir::Expr* pred = join.predicate().has_value() ? &*join.predicate() : nullptr;
             return join_table_impl(left.value(), right.value(), join.kind(), join.keys(), pred,
-                                   scalars, compute_mask, join.suffix(), join.pending_order(),
+                                   scalars, join_predicate_mask, join.suffix(), join.pending_order(),
                                    join.null_match(), join.expect(), join.take(), &exec);
         }
         case ir::NodeKind::Melt: {

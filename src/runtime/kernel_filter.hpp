@@ -25,17 +25,21 @@ enum class FilterChunkRoute : std::uint8_t { Auto, NativePredicate };
 /// Chunk-level entry points for the established vectorized filter evaluator.
 /// They own the temporary Table bridge and preserve morsel transport identity,
 /// leaving chunked operators and the physical executor one shared seam.
+///
+/// `externs` runs an extern call in the predicate; see `compute_mask`.
 [[nodiscard]] auto filter_chunk(Chunk input, const ir::Expr& predicate,
-                                const ScalarRegistry* scalars,
+                                const ScalarRegistry* scalars, const ExternRegistry* externs,
                                 FilterChunkRoute route = FilterChunkRoute::Auto)
     -> std::expected<Chunk, std::string>;
 [[nodiscard]] auto filter_project_chunk(Chunk input, const ir::Expr& predicate,
                                         const std::vector<ir::ColumnRef>& columns,
                                         const ScalarRegistry* scalars,
+                                        const ExternRegistry* externs,
                                         FilterChunkRoute route = FilterChunkRoute::Auto)
     -> std::expected<Chunk, std::string>;
 [[nodiscard]] auto filter_limit_chunk(Chunk input, const ir::Expr& predicate, std::size_t row_limit,
-                                      const ScalarRegistry* scalars)
+                                      const ScalarRegistry* scalars,
+                                      const ExternRegistry* externs)
     -> std::expected<Chunk, std::string>;
 [[nodiscard]] auto project_chunk(const Chunk& input, const std::vector<ir::ColumnRef>& columns)
     -> std::expected<Chunk, std::string>;

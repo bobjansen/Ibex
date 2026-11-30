@@ -261,8 +261,10 @@ auto filter_chunk_range_native(const Chunk& input, const ir::Expr& predicate,
     const std::size_t row_offset = input.row_offset;
     const ChunkView view(input);
     const std::size_t rows = view.rows();
+    // Chunk-native predicates call no extern (is_chunk_predicate_native refuses one).
     auto selection = compute_filter_selection(predicate_input(view), predicate, scalars,
-                                              ::ibex::runtime::RowRange::whole(rows), row_limit);
+                                              ::ibex::runtime::RowRange::whole(rows), row_limit,
+                                              nullptr);
     if (!selection) {
         return std::unexpected(std::move(selection.error()));
     }
@@ -282,7 +284,8 @@ auto supports_native_chunk_predicate(const ir::Expr& predicate) -> bool {
 }
 
 auto filter_chunk(Chunk input, const ir::Expr& predicate, const ScalarRegistry* scalars,
-                  FilterChunkRoute route) -> std::expected<Chunk, std::string> {
+                  const ExternRegistry* externs, FilterChunkRoute route)
+    -> std::expected<Chunk, std::string> {
     const std::uint64_t sequence = input.sequence;
     const std::size_t row_offset = input.row_offset;
     if ((route == FilterChunkRoute::NativePredicate &&
@@ -290,13 +293,15 @@ auto filter_chunk(Chunk input, const ir::Expr& predicate, const ScalarRegistry* 
         is_chunk_predicate_native(predicate)) {
         return filter_chunk_range_native(input, predicate, nullptr, 0, scalars);
     }
-    return chunk_from_filtered(filter_table(chunk_to_table(std::move(input)), predicate, scalars),
-                               sequence, row_offset);
+    return chunk_from_filtered(
+        filter_table(chunk_to_table(std::move(input)), predicate, scalars, externs), sequence,
+        row_offset);
 }
 
 auto filter_project_chunk(Chunk input, const ir::Expr& predicate,
                           const std::vector<ir::ColumnRef>& columns, const ScalarRegistry* scalars,
-                          FilterChunkRoute route) -> std::expected<Chunk, std::string> {
+                          const ExternRegistry* externs, FilterChunkRoute route)
+    -> std::expected<Chunk, std::string> {
     const std::uint64_t sequence = input.sequence;
     const std::size_t row_offset = input.row_offset;
     if ((route == FilterChunkRoute::NativePredicate &&
@@ -305,19 +310,22 @@ auto filter_project_chunk(Chunk input, const ir::Expr& predicate,
         return filter_chunk_range_native(input, predicate, &columns, 0, scalars);
     }
     return chunk_from_filtered(
-        filter_project_table(chunk_to_table(std::move(input)), predicate, columns, scalars),
+        filter_project_table(chunk_to_table(std::move(input)), predicate, columns, scalars,
+                             externs),
         sequence, row_offset);
 }
 
 auto filter_limit_chunk(Chunk input, const ir::Expr& predicate, std::size_t row_limit,
-                        const ScalarRegistry* scalars) -> std::expected<Chunk, std::string> {
+                        const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<Chunk, std::string> {
     const std::uint64_t sequence = input.sequence;
     const std::size_t row_offset = input.row_offset;
     if (is_chunk_predicate_native(predicate)) {
         return filter_chunk_range_native(input, predicate, nullptr, row_limit, scalars);
     }
     return chunk_from_filtered(
-        filter_table_limit(chunk_to_table(std::move(input)), predicate, row_limit, scalars),
+        filter_table_limit(chunk_to_table(std::move(input)), predicate, row_limit, scalars,
+                           externs),
         sequence, row_offset);
 }
 
@@ -363,7 +371,7 @@ auto filter_update_project_chunk(Chunk input, const ir::Expr& predicate,
                                  const ExecutionContext& exec, FilterChunkRoute route)
     -> std::expected<Chunk, std::string> {
     auto filtered =
-        filter_project_chunk(std::move(input), predicate, gather_columns, scalars, route);
+        filter_project_chunk(std::move(input), predicate, gather_columns, scalars, externs, route);
     if (!filtered.has_value())
         return std::unexpected(std::move(filtered.error()));
     return update_project_chunk(std::move(filtered.value()), fields, project_columns, scalars,

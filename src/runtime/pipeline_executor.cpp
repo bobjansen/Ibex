@@ -1358,8 +1358,9 @@ class TwoPhaseFilterOperator final : public Operator {
 
     void phase_a(std::uint64_t sequence) {
         const auto rows = morsel_range(sequence);
-        auto selection =
-            compute_filter_selection(*input_, *predicate_, scalars_, rows, /*row_limit=*/0);
+        // A pipeline predicate is range-native, which refuses an extern call.
+        auto selection = compute_filter_selection(*input_, *predicate_, scalars_, rows,
+                                                  /*row_limit=*/0, nullptr);
         if (!selection.has_value()) {
             record_error(sequence, std::move(selection.error()));
             return;

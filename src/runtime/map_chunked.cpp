@@ -58,12 +58,13 @@ namespace {
 class ChunkedFilterOperator final : public Operator {
    public:
     ChunkedFilterOperator(OperatorPtr child, const ir::Expr* predicate,
-                          const ScalarRegistry* scalars,
+                          const ScalarRegistry* scalars, const ExternRegistry* externs,
                           kernel::FilterChunkRoute route = kernel::FilterChunkRoute::Auto,
                           bool preserve_empty_morsels = false)
         : child_(std::move(child)),
           predicate_(predicate),
           scalars_(scalars),
+          externs_(externs),
           route_(route),
           preserve_empty_morsels_(preserve_empty_morsels) {}
 
@@ -78,7 +79,8 @@ class ChunkedFilterOperator final : public Operator {
             }
             Chunk input = std::move(*chunk_res.value());
             const auto identity = chunk_identity_of(input);
-            auto filtered = kernel::filter_chunk(std::move(input), *predicate_, scalars_, route_);
+            auto filtered =
+                kernel::filter_chunk(std::move(input), *predicate_, scalars_, externs_, route_);
             if (!filtered.has_value()) {
                 return std::unexpected(std::move(filtered.error()));
             }
@@ -98,6 +100,7 @@ class ChunkedFilterOperator final : public Operator {
     OperatorPtr child_;
     const ir::Expr* predicate_;
     const ScalarRegistry* scalars_;
+    const ExternRegistry* externs_;
     kernel::FilterChunkRoute route_;
     bool preserve_empty_morsels_ = false;
     SchemaCarrier schema_;
@@ -139,13 +142,14 @@ class ChunkedFilterProjectOperator final : public Operator {
    public:
     ChunkedFilterProjectOperator(OperatorPtr child, const ir::Expr* predicate,
                                  const std::vector<ir::ColumnRef>* columns,
-                                 const ScalarRegistry* scalars,
+                                 const ScalarRegistry* scalars, const ExternRegistry* externs,
                                  kernel::FilterChunkRoute route = kernel::FilterChunkRoute::Auto,
                                  bool preserve_empty_morsels = false)
         : child_(std::move(child)),
           predicate_(predicate),
           columns_(columns),
           scalars_(scalars),
+          externs_(externs),
           route_(route),
           preserve_empty_morsels_(preserve_empty_morsels) {}
 
@@ -161,7 +165,7 @@ class ChunkedFilterProjectOperator final : public Operator {
             Chunk input = std::move(*chunk_res.value());
             const auto identity = chunk_identity_of(input);
             auto out = kernel::filter_project_chunk(std::move(input), *predicate_, *columns_,
-                                                    scalars_, route_);
+                                                    scalars_, externs_, route_);
             if (!out.has_value()) {
                 return std::unexpected(std::move(out.error()));
             }
@@ -182,6 +186,7 @@ class ChunkedFilterProjectOperator final : public Operator {
     const ir::Expr* predicate_;
     const std::vector<ir::ColumnRef>* columns_;
     const ScalarRegistry* scalars_;
+    const ExternRegistry* externs_;
     kernel::FilterChunkRoute route_;
     bool preserve_empty_morsels_ = false;
     SchemaCarrier schema_;
@@ -194,12 +199,13 @@ class ChunkedFilterProjectOperator final : public Operator {
 class ChunkedFilterHeadOperator final : public Operator {
    public:
     ChunkedFilterHeadOperator(OperatorPtr child, const ir::Expr* predicate, std::size_t count,
-                              const ScalarRegistry* scalars)
+                              const ScalarRegistry* scalars, const ExternRegistry* externs)
         : child_(std::move(child)),
           predicate_(predicate),
           count_(count),
           remaining_(count),
-          scalars_(scalars) {}
+          scalars_(scalars),
+          externs_(externs) {}
 
     [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
         if (done_) {
@@ -223,7 +229,7 @@ class ChunkedFilterHeadOperator final : public Operator {
                     table_to_chunk(gather_rows(input, std::vector<std::size_t>{}), identity)};
             }
             auto out = kernel::filter_limit_chunk(std::move(*chunk_res.value()), *predicate_,
-                                                  remaining_, scalars_);
+                                                  remaining_, scalars_, externs_);
             if (!out.has_value()) {
                 return std::unexpected(std::move(out.error()));
             }
@@ -247,6 +253,7 @@ class ChunkedFilterHeadOperator final : public Operator {
     std::size_t count_;
     std::size_t remaining_;
     const ScalarRegistry* scalars_;
+    const ExternRegistry* externs_;
     bool done_ = false;
     SchemaCarrier schema_;
 };
@@ -261,8 +268,12 @@ class ChunkedFilterHeadOperator final : public Operator {
 class ChunkedFilterTailOperator final : public Operator {
    public:
     ChunkedFilterTailOperator(OperatorPtr child, const ir::Expr* predicate, std::size_t count,
-                              const ScalarRegistry* scalars)
-        : child_(std::move(child)), predicate_(predicate), count_(count), scalars_(scalars) {}
+                              const ScalarRegistry* scalars, const ExternRegistry* externs)
+        : child_(std::move(child)),
+          predicate_(predicate),
+          count_(count),
+          scalars_(scalars),
+          externs_(externs) {}
 
     [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
         if (done_) {
@@ -283,8 +294,8 @@ class ChunkedFilterTailOperator final : public Operator {
                 return std::optional<Chunk>{
                     table_to_chunk(gather_rows(input, std::vector<std::size_t>{}), identity)};
             }
-            auto filtered =
-                kernel::filter_chunk(std::move(*chunk_res.value()), *predicate_, scalars_);
+            auto filtered = kernel::filter_chunk(std::move(*chunk_res.value()), *predicate_,
+                                                 scalars_, externs_);
             if (!filtered.has_value()) {
                 return std::unexpected(std::move(filtered.error()));
             }
@@ -373,6 +384,7 @@ class ChunkedFilterTailOperator final : public Operator {
     const ir::Expr* predicate_;
     std::size_t count_;
     const ScalarRegistry* scalars_;
+    const ExternRegistry* externs_;
     std::deque<Table> buffered_;
     std::size_t buffered_rows_ = 0;
     bool done_ = false;
@@ -745,13 +757,13 @@ auto physical_filter_route(const ir::Expr& predicate,
 }
 
 auto build_filter_gather_map(const MapStep& step, OperatorPtr child, const ScalarRegistry* scalars,
-                             const ExternRegistry* /*unused*/, const ExecutionContext& /*unused*/,
+                             const ExternRegistry* externs, const ExecutionContext& /*unused*/,
                              const std::vector<ColumnKernelSignature>* source_signature,
                              bool preserve_empty_morsels)
     -> std::expected<OperatorPtr, std::string> {
     const auto& filter = ir::node_cast<ir::FilterNode>(*step.node);
     return std::make_unique<ChunkedFilterOperator>(
-        std::move(child), &filter.predicate(), scalars,
+        std::move(child), &filter.predicate(), scalars, externs,
         physical_filter_route(filter.predicate(), source_signature), preserve_empty_morsels);
 }
 
@@ -778,8 +790,7 @@ auto build_row_local_update_map(const MapStep& step, OperatorPtr child,
 }
 
 auto build_filter_project_gather_map(const MapStep& step, OperatorPtr child,
-                                     const ScalarRegistry* scalars,
-                                     const ExternRegistry* /*unused*/,
+                                     const ScalarRegistry* scalars, const ExternRegistry* externs,
                                      const ExecutionContext& /*unused*/,
                                      const std::vector<ColumnKernelSignature>* source_signature,
                                      bool preserve_empty_morsels)
@@ -788,7 +799,7 @@ auto build_filter_project_gather_map(const MapStep& step, OperatorPtr child,
         return std::unexpected("filter-project map step missing normalized operands");
     }
     return std::make_unique<ChunkedFilterProjectOperator>(
-        std::move(child), step.filter_predicate, step.project_columns, scalars,
+        std::move(child), step.filter_predicate, step.project_columns, scalars, externs,
         physical_filter_route(*step.filter_predicate, source_signature), preserve_empty_morsels);
 }
 
@@ -976,12 +987,12 @@ auto build_physical_filter_head_tail(const ir::Node& node, const TableRegistry& 
     }
     if (node.kind() == ir::NodeKind::FilterHead) {
         const auto& fh = ir::node_cast<ir::FilterHeadNode>(node);
-        return std::make_unique<ChunkedFilterHeadOperator>(std::move(child_op.value()),
-                                                           &fh.predicate(), fh.count(), scalars);
+        return std::make_unique<ChunkedFilterHeadOperator>(
+            std::move(child_op.value()), &fh.predicate(), fh.count(), scalars, externs);
     }
     const auto& ft = ir::node_cast<ir::FilterTailNode>(node);
     return std::make_unique<ChunkedFilterTailOperator>(std::move(child_op.value()), &ft.predicate(),
-                                                       ft.count(), scalars);
+                                                       ft.count(), scalars, externs);
 }
 
 }  // namespace physical_executor_detail

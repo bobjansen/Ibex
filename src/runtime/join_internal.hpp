@@ -37,6 +37,15 @@ using PredicateMaskEvaluator = std::expected<Mask, std::string> (*)(const ir::Ex
                                                                     const ScalarRegistry* scalars,
                                                                     RowRange rows);
 
+/// The evaluator every join passes: `compute_mask` with no extern registry. A
+/// theta-join predicate that calls an extern still fails with "unknown function";
+/// joins do not carry the registry to their predicate yet.
+inline auto join_predicate_mask(const ir::Expr& predicate, const Table& table,
+                                const ScalarRegistry* scalars, RowRange rows)
+    -> std::expected<Mask, std::string> {
+    return compute_mask(predicate, table, scalars, rows, nullptr);
+}
+
 /// `pending_order` is what an `order` directly above this join will ask for
 /// (`ir::JoinNode::pending_order`), or empty. It can only shift which side is
 /// indexed, never the rows or their names -- see `order_preserving_pays` in

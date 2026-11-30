@@ -684,7 +684,7 @@ auto join_tables(const Table& left, const Table& right, ir::JoinKind kind,
                  const ScalarRegistry* scalars, const ir::JoinSuffixPolicy& suffix,
                  ir::NullMatch null_match, const ir::JoinExpect& expect, ir::MatchSelection take)
     -> std::expected<Table, std::string> {
-    return join_table_impl(left, right, kind, keys, predicate, scalars, compute_mask, suffix, {},
+    return join_table_impl(left, right, kind, keys, predicate, scalars, join_predicate_mask, suffix, {},
                            null_match, expect, take);
 }
 

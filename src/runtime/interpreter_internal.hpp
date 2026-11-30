@@ -1420,18 +1420,23 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
                                             const ir::SourceSchemas& sources = {}) -> bool;
 
 // filter.cpp — vectorized predicate evaluation and filtering.
+//
+// `externs` is the registry an extern call in the predicate runs through, or
+// null where none can appear (a predicate a range-native or scan-pushdown gate
+// admitted: both refuse an extern call). It is required, not defaulted: a
+// caller that dropped it made `t[filter f(x)]` fail with "unknown function".
 [[nodiscard]] auto compute_mask(const ir::Expr& expr, const PredicateInput& input,
-                                const ScalarRegistry* scalars, RowRange rows)
-    -> std::expected<Mask, std::string>;
+                                const ScalarRegistry* scalars, RowRange rows,
+                                const ExternRegistry* externs) -> std::expected<Mask, std::string>;
 [[nodiscard]] auto compute_mask(const ir::Expr& expr, const Table& table,
-                                const ScalarRegistry* scalars, RowRange rows)
-    -> std::expected<Mask, std::string>;
+                                const ScalarRegistry* scalars, RowRange rows,
+                                const ExternRegistry* externs) -> std::expected<Mask, std::string>;
 // coalesce kernel (validity-aware Transform; args evaluated via eval_value_vec).
 [[nodiscard]] auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
                                         const ScalarRegistry* scalars, RowRange rows)
     -> std::expected<ComputedColumn, std::string>;
-/// `externs` is null in predicate position, where extern calls are not
-/// available; a field passes its own.
+/// `externs` runs an extern call; `compute_mask` passes its own in predicate
+/// position.
 [[nodiscard]] auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                                   const ScalarRegistry* scalars, RowRange rows,
                                   std::optional<ir::Duration> window = std::nullopt,
@@ -1451,7 +1456,8 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
 [[nodiscard]] auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input,
                                          RowRange rows) -> std::optional<ValidityBitmap>;
 [[nodiscard]] auto filter_table(const Table& input, const ir::Expr& predicate,
-                                const ScalarRegistry* scalars) -> std::expected<Table, std::string>;
+                                const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<Table, std::string>;
 /// True when every sub-expression of `expr` is evaluated by a range-aware path,
 /// so evaluating it under a partial `RowRange` touches only that range's rows.
 ///
@@ -1519,11 +1525,11 @@ struct FilterSelection {
 /// suffix words stay zero and the gather skips them.
 [[nodiscard]] auto compute_filter_selection(const Table& input, const ir::Expr& predicate,
                                             const ScalarRegistry* scalars, RowRange rows,
-                                            std::size_t row_limit)
+                                            std::size_t row_limit, const ExternRegistry* externs)
     -> std::expected<FilterSelection, std::string>;
 [[nodiscard]] auto compute_filter_selection(const PredicateInput& input, const ir::Expr& predicate,
                                             const ScalarRegistry* scalars, RowRange rows,
-                                            std::size_t row_limit)
+                                            std::size_t row_limit, const ExternRegistry* externs)
     -> std::expected<FilterSelection, std::string>;
 
 /// A filter's output columns, and where each one reads from:
@@ -1607,10 +1613,12 @@ void gather_selection_into(Table& output, const Table& input,
     -> std::expected<Table, std::string>;
 [[nodiscard]] auto filter_project_table(const Table& input, const ir::Expr& predicate,
                                         const std::vector<ir::ColumnRef>& columns,
-                                        const ScalarRegistry* scalars)
+                                        const ScalarRegistry* scalars,
+                                        const ExternRegistry* externs)
     -> std::expected<Table, std::string>;
 [[nodiscard]] auto filter_table_limit(const Table& input, const ir::Expr& predicate,
-                                      std::size_t row_limit, const ScalarRegistry* scalars)
+                                      std::size_t row_limit, const ScalarRegistry* scalars,
+                                      const ExternRegistry* externs)
     -> std::expected<Table, std::string>;
 
 // sort.cpp — ordering, head/tail.

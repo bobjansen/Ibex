@@ -146,7 +146,7 @@ TEST_CASE("a fused conjunction selects exactly the rows its compares keep", "[fi
                         for (const auto& range : ranges) {
                             CAPTURE(i, j, day_literal.index(), qty_literal.index(),
                                     static_cast<int>(policy), range.begin, range.count);
-                            auto mask = compute_mask(predicate, table, nullptr, range);
+                            auto mask = compute_mask(predicate, table, nullptr, range, nullptr);
                             REQUIRE(mask.has_value());
                             REQUIRE_FALSE(mask->valid.has_value());
                             std::vector<std::size_t> expected;
@@ -160,7 +160,7 @@ TEST_CASE("a fused conjunction selects exactly the rows its compares keep", "[fi
                             for (const std::size_t limit : {std::size_t{0}, std::size_t{17}}) {
                                 CAPTURE(limit);
                                 auto selection = compute_filter_selection(table, predicate, nullptr,
-                                                                          range, limit);
+                                                                          range, limit, nullptr);
                                 REQUIRE(selection.has_value());
                                 const std::size_t want =
                                     limit == 0 ? expected.size() : std::min(limit, expected.size());
@@ -200,7 +200,8 @@ TEST_CASE("a conjunction with a nullable leaf keeps three-valued logic", "[filte
     const auto predicate = both(leaf("a", ir::CompareOp::Gt, std::int64_t{0}),
                                 leaf("b", ir::CompareOp::Eq, std::int64_t{1}));
     auto selection =
-        compute_filter_selection(table, predicate, nullptr, RowRange::whole(table.rows()), 0);
+        compute_filter_selection(table, predicate, nullptr, RowRange::whole(table.rows()), 0,
+                                 nullptr);
     REQUIRE(selection.has_value());
     CHECK(selection->kept == 1);
     CHECK(selection->keep_words.at(0) == 0b0001U);

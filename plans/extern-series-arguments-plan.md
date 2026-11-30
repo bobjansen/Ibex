@@ -92,13 +92,13 @@ Phase 0 findings (2026-11-30):
   Table-valued `ExternCall` nodes are fine: they are emitted as direct C++
   calls, with literal, compile-time or `ops::scalar_arg(...)` arguments
   (`emit_raw_expr`).
-- **An extern called directly in a `filter` predicate fails in every path,
+- **An extern called directly in a `filter` predicate failed in every path,
   the interpreter included** (`t[filter f(x)]` → `unknown function in
-  expression`). The filter evaluator never receives the extern registry:
-  `filter_table(input, predicate, scalars)` and `compute_mask` /
-  `compute_filter_selection` drop it, even though `eval_value_vec` (in
-  `src/runtime/filter.cpp`) accepts one. Computing the value in `update` and
-  filtering on the column works. See Phase 0.6.
+  expression`; fixed in Phase 0.6). The filter evaluator never received the
+  extern registry: `filter_table` and `compute_mask` /
+  `compute_filter_selection` dropped it, though `eval_value_vec` (in
+  `src/runtime/filter.cpp`) accepted one. A theta-join predicate still does not
+  get one (`join_predicate_mask` in `join_internal.hpp`).
 - **The REPL already binds extern arguments with their types.**
   `bind_call_arguments` keeps each `parser::Param`, and `eval_extern_arg` goes
   through `eval_scalar_for(expr, param.type, ...)`. The REPL also keeps
@@ -254,16 +254,28 @@ The inventory and findings are under "Where things stand". Baselines:
   `ibex_parity_scalar_plugin`), so the interpreter and the transpiled program
   call the same C++.
 
-### Phase 0.6: externs in `filter` predicates (interpreter bug, independent)
+### Phase 0.6: externs in `filter` predicates — DONE 2026-11-30
 
-Thread the extern registry through the filter evaluator: `filter_table`,
-`compute_filter_selection`, `compute_mask` and their callers in `filter.cpp`,
-`kernel_filter.cpp`, `kernel_update.cpp`, `update.cpp` and
-`pipeline_executor.cpp` (39 call sites). The predicate fast paths must keep
-refusing externs (decision 6). Then add `filter pscalar::is_even(n)` to the
-`row_local_externs` parity case. This is a hot path, so A/B a filter-heavy
-release workload with `benchmarking/compare_ibex_git.sh`. Slice 2 needs it
-before column functions can appear in `filter`.
+- `compute_mask` and `compute_filter_selection` take a **required** `externs`
+  argument, with no default, so no caller can drop it silently again.
+  `filter_table`, `filter_project_table`, `filter_table_limit` and
+  `kernel::filter_chunk` / `filter_project_chunk` / `filter_limit_chunk`
+  thread it through. The chunked filter, filter-project, filter-head and
+  filter-tail operators (`map_chunked.cpp`) keep it, and so does the general
+  `where` guard (`apply_guarded_update`).
+- Paths behind a gate that refuses extern calls pass `nullptr` explicitly, with
+  a comment saying which gate: range-native predicates (`filter_table_range`,
+  the two-phase pipeline filter, range-split `where` guards), chunk-native
+  predicates (`filter_chunk_range_native`), scan-pushed conjuncts
+  (`filter_selection`, subset-evaluable), and the direct update kernels.
+  `make_direct_case_plan` falls back to the general path when a condition
+  calls an extern.
+- Still unthreaded: theta-join predicates (`join_predicate_mask` passes
+  `nullptr`).
+- Tests: `E2E: an extern in a filter predicate` covers a bare filter,
+  filter + select, head, tail, filter→update→select, `where` and `case`; it
+  fails with the registry dropped in `filter_chunk` again (mutation-checked).
+  The `row_local_externs` parity case now filters on externs too.
 
 ### Slice 1: whole-value `Series<T>` arguments
 

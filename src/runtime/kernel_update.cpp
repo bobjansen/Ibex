@@ -886,8 +886,10 @@ auto make_direct_case_plan(const ChunkView& view, const ir::CallExpr& call,
     DirectCasePlan plan;
     plan.conditions.reserve((call.args.size() - 1) / 2);
     for (std::size_t index = 0; index + 1 < call.args.size(); index += 2) {
+        // Direct kernels run without externs: a condition that calls one fails
+        // here and the case takes the general path, which has them.
         auto mask = compute_mask(*call.args[index], source, scalars,
-                                 ::ibex::runtime::RowRange::whole(view.rows()));
+                                 ::ibex::runtime::RowRange::whole(view.rows()), nullptr);
         if (!mask.has_value()) {
             return std::nullopt;
         }
@@ -1992,7 +1994,7 @@ auto write_direct_field_range(const DirectFieldPlan& plan, const PredicateInput&
         if (output.numeric.ints == nullptr || plan.expression == nullptr) {
             return false;
         }
-        auto mask = compute_mask(*plan.expression, input, scalars, range);
+        auto mask = compute_mask(*plan.expression, input, scalars, range, nullptr);
         if (!mask.has_value()) {
             return false;  // decline the range; the caller's fallback owns the diagnostic
         }
@@ -2109,7 +2111,7 @@ auto write_direct_predicate_range(const DirectPredicatePlan& plan, const Predica
         output.count != range.count) {
         return std::unexpected("write_direct_predicate_range: output window shape mismatch");
     }
-    auto mask = compute_mask(*plan.expression, input, scalars, range);
+    auto mask = compute_mask(*plan.expression, input, scalars, range, nullptr);
     if (!mask.has_value()) {
         return std::unexpected(std::move(mask.error()));
     }
@@ -2391,7 +2393,7 @@ auto write_direct_validity_field_range(const DirectValidityPlan& plan, const Pre
         if (condition == nullptr) {
             return std::unexpected("write_direct_validity_field_range: missing CASE condition");
         }
-        auto mask = compute_mask(*condition, input, scalars, range);
+        auto mask = compute_mask(*condition, input, scalars, range, nullptr);
         if (!mask.has_value()) {
             return std::unexpected(std::move(mask.error()));
         }
@@ -2578,7 +2580,7 @@ auto write_direct_categorical_field_range(const DirectCategoricalPlan& plan,
     }
     std::vector<Mask> conditions;
     for (const ir::Expr* condition : plan.conditions) {
-        auto mask = compute_mask(*condition, input, scalars, range);
+        auto mask = compute_mask(*condition, input, scalars, range, nullptr);
         if (!mask.has_value()) {
             return std::unexpected(std::move(mask.error()));
         }

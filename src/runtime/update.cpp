@@ -4880,8 +4880,9 @@ auto try_fused_guarded_tree(const Table& input, const ir::UpdateNode& update,
     constexpr std::size_t kBlock = 1024;
     constexpr std::size_t kBits = 64;
     const auto run_span = [&](std::size_t begin, std::size_t end) -> bool {
+        // The guard is range-native (checked above): no extern call.
         auto mask = compute_mask(*update.guard(), input, scalars,
-                                 RowRange{.begin = begin, .count = end - begin});
+                                 RowRange{.begin = begin, .count = end - begin}, nullptr);
         if (!mask) {
             const std::scoped_lock lock(error_mutex);
             error = std::move(mask.error());
@@ -5035,7 +5036,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         std::optional<std::string> error;
         for_row_ranges(&exec, n, [&](std::size_t begin, std::size_t end) {
             auto mask = compute_mask(*update.guard(), input, scalars,
-                                     RowRange{.begin = begin, .count = end - begin});
+                                     RowRange{.begin = begin, .count = end - begin}, nullptr);
             if (!mask) {
                 const std::scoped_lock lock(error_mutex);
                 error = std::move(mask.error());
@@ -5053,7 +5054,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         }
         matched_bytes = range_mask.data();
     } else {
-        auto mask = compute_mask(*update.guard(), input, scalars, RowRange::whole(n));
+        auto mask = compute_mask(*update.guard(), input, scalars, RowRange::whole(n), externs);
         if (!mask) {
             return std::unexpected(mask.error());
         }

@@ -2003,7 +2003,7 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                 // Boolean-producing nodes used in value position: evaluate the
                 // predicate to a Mask and return it as a Column<Bool> (3VL nulls
                 // become column validity).
-                auto m = compute_mask(expr, input, scalars, rows);
+                auto m = compute_mask(expr, input, scalars, rows, externs);
                 if (!m) {
                     return std::unexpected(m.error());
                 }
@@ -2307,10 +2307,10 @@ auto try_in_list_mask(const ir::Expr& expr, const PredicateInput& input, RowRang
 // Compute a boolean Mask for all n rows, with 3-valued logic (3VL) for nulls.
 // valid==nullopt means all rows are valid (common non-null path, zero overhead).
 auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const ScalarRegistry* scalars,
-                  RowRange rows) -> std::expected<Mask, std::string> {
+                  RowRange rows, const ExternRegistry* externs) -> std::expected<Mask, std::string> {
     if (auto bound = bind_filter_constants(
             expr, scalars, [&](const std::string& name) { return input.find(name) != nullptr; })) {
-        return compute_mask(*bound, input, scalars, rows);
+        return compute_mask(*bound, input, scalars, rows, externs);
     }
     const std::size_t n = rows.count;
     return std::visit(
@@ -2329,7 +2329,7 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 }
                 // Fast path: column/expr op literal (no broadcast needed).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.right->node)) {
-                    auto lhs = eval_value_vec(*node.left, input, scalars, rows);
+                    auto lhs = eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false, externs);
                     if (!lhs)
                         return std::unexpected(lhs.error());
                     return compare_col_scalar(node.op, deref_col(*lhs), lhs->offset, lit->value, n,
@@ -2337,7 +2337,7 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 }
                 // Fast path: literal op column/expr (flip the operator).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.left->node)) {
-                    auto rhs = eval_value_vec(*node.right, input, scalars, rows);
+                    auto rhs = eval_value_vec(*node.right, input, scalars, rows, std::nullopt, false, externs);
                     if (!rhs)
                         return std::unexpected(rhs.error());
                     return compare_col_scalar(flip_cmp(node.op), deref_col(*rhs), rhs->offset,
@@ -2345,10 +2345,10 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                                               node.float_comparison);
                 }
                 // General: both sides are column expressions.
-                auto lhs = eval_value_vec(*node.left, input, scalars, rows);
+                auto lhs = eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false, externs);
                 if (!lhs)
                     return std::unexpected(lhs.error());
-                auto rhs = eval_value_vec(*node.right, input, scalars, rows);
+                auto rhs = eval_value_vec(*node.right, input, scalars, rows, std::nullopt, false, externs);
                 if (!rhs)
                     return std::unexpected(rhs.error());
                 auto res =
@@ -2358,7 +2358,7 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
             } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
                 if (node.op == ir::LogicalOp::Not) {
                     // NOT null = null; NOT true = false; NOT false = true
-                    auto mask = compute_mask(*node.left, input, scalars, rows);
+                    auto mask = compute_mask(*node.left, input, scalars, rows, externs);
                     if (!mask)
                         return std::unexpected(mask.error());
                     for (auto& v : mask->value)
@@ -2410,10 +2410,10 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // 3VL AND/OR (see truth tables): combine values, then recompute
                 // validity so a known-false (AND) / known-true (OR) on either
                 // side makes the row definitively valid.
-                auto left = compute_mask(*node.left, input, scalars, rows);
+                auto left = compute_mask(*node.left, input, scalars, rows, externs);
                 if (!left)
                     return std::unexpected(left.error());
-                auto right = compute_mask(*node.right, input, scalars, rows);
+                auto right = compute_mask(*node.right, input, scalars, rows, externs);
                 if (!right)
                     return std::unexpected(right.error());
                 // Raw pointers and a local count: a byte store through the
@@ -2491,7 +2491,7 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // Any other operand -- a scalar binding, arithmetic, a call --
                 // is evaluated as a value, with its validity, and tested on
                 // that: `(a + 1) is null`, `n is null` for a null scalar `n`.
-                auto val = eval_value_vec(*node.operand, input, scalars, rows);
+                auto val = eval_value_vec(*node.operand, input, scalars, rows, std::nullopt, false, externs);
                 if (!val) {
                     return std::unexpected(val.error());
                 }
@@ -2514,7 +2514,7 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // reference (`filter is_manual`) or a Bool-returning scalar
                 // builtin (`filter is_nan(x)`). Evaluate and check the result
                 // type before giving up.
-                auto val = eval_value_vec(expr, input, scalars, rows);
+                auto val = eval_value_vec(expr, input, scalars, rows, std::nullopt, false, externs);
                 if (!val)
                     return std::unexpected(val.error());
                 const auto* bcol = std::get_if<Column<bool>>(&deref_col(*val));
@@ -2533,8 +2533,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
 }
 
 auto compute_mask(const ir::Expr& expr, const Table& table, const ScalarRegistry* scalars,
-                  RowRange rows) -> std::expected<Mask, std::string> {
-    return compute_mask(expr, PredicateInput{table}, scalars, rows);
+                  RowRange rows, const ExternRegistry* externs) -> std::expected<Mask, std::string> {
+    return compute_mask(expr, PredicateInput{table}, scalars, rows, externs);
 }
 
 namespace {
@@ -2557,7 +2557,8 @@ void for_each_selected_row(const FilterSelection& sel, RowRange rows, const Fn& 
 }  // namespace
 
 auto compute_filter_selection(const PredicateInput& input, const ir::Expr& predicate,
-                              const ScalarRegistry* scalars, RowRange rows, std::size_t row_limit)
+                              const ScalarRegistry* scalars, RowRange rows, std::size_t row_limit,
+                              const ExternRegistry* externs)
     -> std::expected<FilterSelection, std::string> {
     // `n` and every index below are range-relative: the mask and the keep-word
     // blocks are both dense.
@@ -2612,7 +2613,7 @@ auto compute_filter_selection(const PredicateInput& input, const ir::Expr& predi
         return sel;
     }
 
-    auto mask_result = compute_mask(expr, input, scalars, rows);
+    auto mask_result = compute_mask(expr, input, scalars, rows, externs);
     if (!mask_result) {
         return std::unexpected(mask_result.error());
     }
@@ -2635,9 +2636,11 @@ auto compute_filter_selection(const PredicateInput& input, const ir::Expr& predi
 }
 
 auto compute_filter_selection(const Table& input, const ir::Expr& predicate,
-                              const ScalarRegistry* scalars, RowRange rows, std::size_t row_limit)
+                              const ScalarRegistry* scalars, RowRange rows, std::size_t row_limit,
+                              const ExternRegistry* externs)
     -> std::expected<FilterSelection, std::string> {
-    return compute_filter_selection(PredicateInput{input}, predicate, scalars, rows, row_limit);
+    return compute_filter_selection(PredicateInput{input}, predicate, scalars, rows, row_limit,
+                                    externs);
 }
 
 auto build_filter_output_layout(const Table& input, const std::vector<ir::ColumnRef>* project)
@@ -2874,9 +2877,9 @@ namespace {
 
 auto filter_table_impl(const Table& input, const ir::Expr& predicate,
                        const std::vector<ir::ColumnRef>* project, std::size_t row_limit,
-                       const ScalarRegistry* scalars, RowRange rows)
+                       const ScalarRegistry* scalars, RowRange rows, const ExternRegistry* externs)
     -> std::expected<Table, std::string> {
-    auto selection = compute_filter_selection(input, predicate, scalars, rows, row_limit);
+    auto selection = compute_filter_selection(input, predicate, scalars, rows, row_limit, externs);
     if (!selection) {
         return std::unexpected(std::move(selection.error()));
     }
@@ -2885,9 +2888,10 @@ auto filter_table_impl(const Table& input, const ir::Expr& predicate,
 
 }  // namespace
 
-auto filter_table(const Table& input, const ir::Expr& predicate, const ScalarRegistry* scalars)
-    -> std::expected<Table, std::string> {
-    return filter_table_impl(input, predicate, nullptr, 0, scalars, RowRange::whole(input.rows()));
+auto filter_table(const Table& input, const ir::Expr& predicate, const ScalarRegistry* scalars,
+                  const ExternRegistry* externs) -> std::expected<Table, std::string> {
+    return filter_table_impl(input, predicate, nullptr, 0, scalars, RowRange::whole(input.rows()),
+                             externs);
 }
 
 auto is_range_native_expr(const ir::Expr& expr) -> bool {
@@ -2954,7 +2958,8 @@ void require_range_evaluable(const Table& input, const ir::Expr& predicate, RowR
 auto filter_table_range(const Table& input, const ir::Expr& predicate, RowRange rows,
                         const ScalarRegistry* scalars) -> std::expected<Table, std::string> {
     require_range_evaluable(input, predicate, rows);
-    return filter_table_impl(input, predicate, nullptr, 0, scalars, rows);
+    // A range-native predicate calls no extern (is_range_native_expr refuses one).
+    return filter_table_impl(input, predicate, nullptr, 0, scalars, rows, nullptr);
 }
 
 auto filter_project_table_range(const Table& input, const ir::Expr& predicate,
@@ -2962,7 +2967,7 @@ auto filter_project_table_range(const Table& input, const ir::Expr& predicate,
                                 const ScalarRegistry* scalars)
     -> std::expected<Table, std::string> {
     require_range_evaluable(input, predicate, rows);
-    return filter_table_impl(input, predicate, &columns, 0, scalars, rows);
+    return filter_table_impl(input, predicate, &columns, 0, scalars, rows, nullptr);
 }
 
 namespace {
@@ -3595,7 +3600,8 @@ auto select_bounds(const std::vector<BoundsSpec>& specs, const std::vector<SetSp
 auto select_conjunct_range(const ir::Expr& conjunct, const Table& input,
                            const ScalarRegistry* scalars, RowRange rows, Selection& out)
     -> std::expected<void, std::string> {
-    auto mask = compute_mask(conjunct, input, scalars, rows);
+    // Scan-pushed conjuncts are subset-evaluable, which refuses an extern call.
+    auto mask = compute_mask(conjunct, input, scalars, rows, nullptr);
     if (!mask) {
         return std::unexpected(mask.error());
     }
@@ -3702,8 +3708,8 @@ auto filter_selection_impl(const Table& input, const std::vector<ir::Expr>& conj
             continue;
         }
 
-        auto mask =
-            compute_mask(conjuncts[conjunct_index], input, scalars, RowRange::whole(input.rows()));
+        auto mask = compute_mask(conjuncts[conjunct_index], input, scalars,
+                                 RowRange::whole(input.rows()), nullptr);
         if (!mask) {
             return std::unexpected(mask.error());
         }
@@ -3841,15 +3847,17 @@ auto filter_selection(const Table& input, const std::vector<ir::Expr>& conjuncts
 }
 
 auto filter_project_table(const Table& input, const ir::Expr& predicate,
-                          const std::vector<ir::ColumnRef>& columns, const ScalarRegistry* scalars)
-    -> std::expected<Table, std::string> {
-    return filter_table_impl(input, predicate, &columns, 0, scalars, RowRange::whole(input.rows()));
+                          const std::vector<ir::ColumnRef>& columns, const ScalarRegistry* scalars,
+                          const ExternRegistry* externs) -> std::expected<Table, std::string> {
+    return filter_table_impl(input, predicate, &columns, 0, scalars, RowRange::whole(input.rows()),
+                             externs);
 }
 
 auto filter_table_limit(const Table& input, const ir::Expr& predicate, std::size_t row_limit,
-                        const ScalarRegistry* scalars) -> std::expected<Table, std::string> {
+                        const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<Table, std::string> {
     return filter_table_impl(input, predicate, nullptr, row_limit, scalars,
-                             RowRange::whole(input.rows()));
+                             RowRange::whole(input.rows()), externs);
 }
 
 }  // namespace ibex::runtime

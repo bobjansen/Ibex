@@ -292,7 +292,7 @@ TEST_CASE("Filter chunk kernel preserves morsel identity", "[kernel][filter]") {
             .left = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "price"}}),
             .right = ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{10}}})}};
 
-    auto filtered = runtime::kernel::filter_chunk(std::move(chunk), predicate, nullptr);
+    auto filtered = runtime::kernel::filter_chunk(std::move(chunk), predicate, nullptr, nullptr);
     REQUIRE(filtered.has_value());
     REQUIRE(filtered->sequence == 7);
     REQUIRE(filtered->row_offset == 128);
@@ -314,7 +314,7 @@ TEST_CASE("Filter chunk project and limit share direct predicate selection", "[k
     projected_input.add_column("qty", Column<std::int64_t>{1, 2, 3, 4});
     const std::vector<ir::ColumnRef> project{{.name = "qty"}};
     auto projected = runtime::kernel::filter_project_chunk(std::move(projected_input), predicate,
-                                                           project, nullptr);
+                                                           project, nullptr, nullptr);
     REQUIRE(projected.has_value());
     REQUIRE(projected->columns.size() == 1);
     REQUIRE(projected->columns[0].name == "qty");
@@ -327,7 +327,8 @@ TEST_CASE("Filter chunk project and limit share direct predicate selection", "[k
     runtime::Chunk limited_input;
     limited_input.add_column("price", Column<std::int64_t>{10, 20, 30, 40});
     auto limited =
-        runtime::kernel::filter_limit_chunk(std::move(limited_input), predicate, 2, nullptr);
+        runtime::kernel::filter_limit_chunk(std::move(limited_input), predicate, 2, nullptr,
+                                            nullptr);
     REQUIRE(limited.has_value());
     const auto& price = std::get<Column<std::int64_t>>(*limited->columns[0].column);
     REQUIRE(price.size() == 2);
@@ -349,7 +350,7 @@ TEST_CASE("Native filter chunk gather preserves packed, variable, and nullable c
             .left = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "price"}}),
             .right = ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{20}}})}};
 
-    auto filtered = runtime::kernel::filter_chunk(std::move(chunk), predicate, nullptr);
+    auto filtered = runtime::kernel::filter_chunk(std::move(chunk), predicate, nullptr, nullptr);
     REQUIRE(filtered.has_value());
     REQUIRE(filtered->rows() == 3);
     const auto& enabled = std::get<Column<bool>>(*filtered->columns[1].column);
@@ -370,7 +371,7 @@ TEST_CASE("Native filter chunk preserves logical rows without columns", "[kernel
     chunk.logical_rows = 3;
     const ir::Expr predicate{.node = ir::Literal{.value = true}};
 
-    auto filtered = runtime::kernel::filter_chunk(std::move(chunk), predicate, nullptr);
+    auto filtered = runtime::kernel::filter_chunk(std::move(chunk), predicate, nullptr, nullptr);
     REQUIRE(filtered.has_value());
     REQUIRE(filtered->columns.empty());
     REQUIRE(filtered->logical_rows == 3);

@@ -22765,7 +22765,7 @@ TEST_CASE("compute_mask: Date and Timestamp columns against literals", "[filter]
                                         .left = ir::make_expr_ptr(
                                             ir::Expr{.node = ir::ColumnRef{.name = c.column}}),
                                         .right = ir::make_expr_ptr(ir::Expr{.node = c.literal})}};
-                auto mask = runtime::compute_mask(expr, table, nullptr, rows);
+                auto mask = runtime::compute_mask(expr, table, nullptr, rows, nullptr);
                 REQUIRE(mask.has_value());
                 REQUIRE(mask->value.size() == rows.count);
                 for (std::size_t i = 0; i < rows.count; ++i) {

@@ -2619,6 +2619,43 @@ TEST_CASE("E2E: a row-local scalar extern in a parallel update", "[e2e][parallel
     CHECK(threads_seen.size() == 1);
 }
 
+// An extern called in a filter predicate, in every shape a filter is built as:
+// alone, fused with a select, with head/tail, under a `where` guard, and in a
+// `case`. The filter evaluator used to drop the extern registry, so each of
+// these failed with "unknown function in expression".
+TEST_CASE("E2E: an extern in a filter predicate", "[e2e][extern]") {
+    runtime::Table t;
+    t.add_column("n", Column<std::int64_t>{1, 2, 3, 4, 6});
+    t.add_column("x", Column<double>{1.5, 2.0, 3.0, 4.0, 5.0});
+    runtime::TableRegistry tables;
+    tables.emplace("t", std::move(t));
+
+    runtime::ExternRegistry externs;
+    externs.register_scalar(
+        "is_even", runtime::ScalarKind::Bool,
+        [](const runtime::ExternArgs& args) -> std::expected<runtime::ExternValue, std::string> {
+            return runtime::ExternValue{
+                runtime::ScalarValue{std::get<std::int64_t>(args.front()) % 2 == 0}};
+        });
+
+    CHECK(col_i64(run("t[filter is_even(n)];", tables, nullptr, &externs), "n") ==
+          std::vector<std::int64_t>{2, 4, 6});
+    CHECK(col_i64(run("t[filter is_even(n) && x > 2.5, select { n }];", tables, nullptr, &externs),
+                  "n") == std::vector<std::int64_t>{4, 6});
+    CHECK(col_i64(run("t[filter is_even(n), head 2];", tables, nullptr, &externs), "n") ==
+          std::vector<std::int64_t>{2, 4});
+    CHECK(col_i64(run("t[filter is_even(n), tail 1];", tables, nullptr, &externs), "n") ==
+          std::vector<std::int64_t>{6});
+    CHECK(col_i64(run("t[filter is_even(n)][update { m = n * 10 }][select { m }];", tables, nullptr,
+                      &externs),
+                  "m") == std::vector<std::int64_t>{20, 40, 60});
+    CHECK(col_i64(run("t[where is_even(n) update { n = 0 }];", tables, nullptr, &externs), "n") ==
+          std::vector<std::int64_t>{1, 0, 3, 0, 0});
+    CHECK(col_i64(run("t[update { e = case { is_even(n) => 1, else => 0 } }];", tables, nullptr,
+                      &externs),
+                  "e") == std::vector<std::int64_t>{0, 1, 0, 1, 1});
+}
+
 TEST_CASE("E2E: categorical interpolation writes parallel string windows", "[e2e][parallel]") {
     constexpr std::size_t kRows = 1000;
     Column<Categorical>::codes_storage codes;

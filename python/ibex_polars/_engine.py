@@ -355,10 +355,10 @@ class _StreamedResult:
 
     _DEPTH = 4
 
-    def __init__(self, source, bindings, scalars):
+    def __init__(self, source, bindings, scalars, udfs=None):
         self._queue = queue.Queue(maxsize=self._DEPTH)
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, args=(source, bindings, scalars),
+        self._thread = threading.Thread(target=self._run, args=(source, bindings, scalars, udfs),
                                         name="ibex-polars-stream", daemon=True)
 
     def _put(self, item):
@@ -370,12 +370,13 @@ class _StreamedResult:
                 pass
         raise _Stopped
 
-    def _run(self, source, bindings, scalars):
+    def _run(self, source, bindings, scalars, udfs):
         import ibex_pyarrow
         try:
             with _polars_cast_errors():
                 ibex_pyarrow.execute_pipeline_stream(source, lambda batch: self._put((True, batch)),
-                                                     tables=bindings, scalars=scalars)
+                                                     tables=bindings, scalars=scalars,
+                                                     udfs=udfs or None)
             self._put((False, None))
         except _Stopped:
             pass
@@ -524,12 +525,13 @@ class IbexEngine(pl.Engine):
         if background or post_opt_callback is not None:
             raise NotImplementedError("IbexEngine does not support background collection or post-optimization callbacks")
         with self._lock:
-            source, bindings, scalars, expected, output, categories, left_rows = self._prepare(lf, optimizations)
+            source, bindings, scalars, expected, output, categories, left_rows, udfs = self._prepare(
+                lf, optimizations)
             # The chunks as Ibex produces them, kept as they are: Polars frames
             # are chunked anyway, and joining 9.9M rows into one table first
             # cost 70 ms on one thread.
             with _polars_cast_errors():
-                result = execute_table(source, tables=bindings, scalars=scalars)
+                result = execute_table(source, tables=bindings, scalars=scalars, udfs=udfs)
         # Conversion/casting constructs the public Polars result; the query's
         # filters, arithmetic and reductions have already executed in Ibex.
         return _to_polars(result, expected, output, categories, left_rows)
@@ -548,7 +550,8 @@ class IbexEngine(pl.Engine):
         # would every other collect on this engine for the whole write.
         # Native runs are serialized by the session itself.
         with self._lock:
-            source, bindings, scalars, expected, output, categories, left_rows = self._prepare(lf, optimizations)
+            source, bindings, scalars, expected, output, categories, left_rows, udfs = self._prepare(
+                lf, optimizations)
         if left_rows is not None or not expected:
             # A join rebuilt from the original frame's rows, or a result
             # without columns, converts whole.
@@ -562,11 +565,12 @@ class IbexEngine(pl.Engine):
             if schema is not None:
                 with _polars_cast_errors():
                     return native(source, os.fsdecode(path), schema.__arrow_c_schema__(),
-                                  tables=bindings, scalars=scalars, **writer_options)
+                                  tables=bindings, scalars=scalars, udfs=udfs or None,
+                                  **writer_options)
 
         # Polars' streaming sink writes each batch as Ibex produces it, so
         # encoding overlaps the query instead of following it.
-        stream = _StreamedResult(source, bindings, scalars)
+        stream = _StreamedResult(source, bindings, scalars, udfs)
         schema = pl.Schema(expected)
 
         def batches(with_columns, predicate, n_rows, batch_size):

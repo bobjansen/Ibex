@@ -53,13 +53,19 @@ _ARGUMENT_TYPES = {
 
 
 class Udf:
-    """A registered UDF: its id, function, and result type."""
+    """A registered UDF: its id, the function the bridge calls, and its result type.
 
-    __slots__ = ("id", "function", "arrow_type", "ibex_type")
+    `function` takes and returns what the bridge passes (pyarrow arrays); a
+    frontend whose users write functions of other types registers an adapter
+    (see `register`), and `source` is the user's function.
+    """
 
-    def __init__(self, udf_id, function, arrow_type, ibex_type):
+    __slots__ = ("id", "function", "source", "arrow_type", "ibex_type")
+
+    def __init__(self, udf_id, function, source, arrow_type, ibex_type):
         self.id = udf_id
         self.function = function
+        self.source = source
         self.arrow_type = arrow_type
         self.ibex_type = ibex_type
 
@@ -68,21 +74,28 @@ class Udf:
         return PREFIX + str(self.id)
 
 
-def register(function, return_type):
-    """The UDF for `function` returning `return_type`, registered once."""
+def register(function, return_type, *, frontend="ibex", adapt=None):
+    """The UDF for `function` returning `return_type`, registered once.
+
+    Identity is (function, result type, frontend): the same function used from
+    two frontends gets two ids, because each calls it with its own types.
+    `adapt(function)` builds what the bridge calls (pyarrow arrays in, an
+    Arrow-compatible column out); the default calls `function` directly.
+    """
     if not callable(function):
         raise TypeError("a UDF must be callable")
     if not isinstance(return_type, pa.DataType) or return_type not in _RESULT_TYPES:
         supported = ", ".join(str(dtype) for dtype in _RESULT_TYPES)
         raise TypeError(f"unsupported UDF result type {return_type!r}; use one of {supported}")
     arrow_type, ibex_type = _RESULT_TYPES[return_type]
-    key = (function, ibex_type)
+    key = (function, ibex_type, frontend)
     with _lock:
         udf_id = _ids.get(key)
         if udf_id is None:
             udf_id = len(_table) + 1
             _ids[key] = udf_id
-            _table[udf_id] = Udf(udf_id, function, arrow_type, ibex_type)
+            call = function if adapt is None else adapt(function)
+            _table[udf_id] = Udf(udf_id, call, function, arrow_type, ibex_type)
         return _table[udf_id]
 
 

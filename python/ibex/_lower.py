@@ -70,7 +70,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
                        'from "";\n')
         if udf_declarations.setdefault(registered.name, declaration) != declaration:
             raise NotImplementedError(
-                f"UDF {getattr(registered.function, '__name__', registered.id)!s} is called with "
+                f"UDF {getattr(registered.source, '__name__', registered.id)!s} is called with "
                 "arguments of different types in one query")
         udfs[registered.name] = (registered.function, registered.ibex_type)
         return f"{registered.name}(" + ", ".join(render(argument) for argument in arguments) + ")"

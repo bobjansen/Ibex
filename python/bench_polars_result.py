@@ -59,7 +59,7 @@ def main():
     }
     reports = []
     for label, query in queries.items():
-        source, bindings, scalars, expected, output, categories, left_rows = engine._prepare(query, pl.QueryOptFlags())
+        source, bindings, scalars, expected, output, categories, left_rows, _udfs = engine._prepare(query, pl.QueryOptFlags())
         raw = ibex_pyarrow.execute_pipeline(source, tables=bindings, scalars=scalars)
         calls = {"before": lambda: previous_boundary(raw, expected, output),
                  "after": lambda: _to_polars(raw, expected, output, categories, left_rows)}

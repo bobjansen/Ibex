@@ -544,37 +544,40 @@ the bridge instead of a plugin.
   errors.
 - Docs: a UDF section in `python/ibex/README.md`.
 
-**3.2 `ibex_polars`: native UDFs on `IbexEngine`.**
-1. Plugin symbols exported from the `ibex_pyarrow` extension module itself,
-   with default visibility, so no second library ships: `_polars_plugin_get_version`,
-   `_polars_plugin_get_last_error_message`, and one
-   `_polars_plugin_field_ibex_udf_<t>` per supported result type (int64,
-   float64, bool, string, date, datetime[ns]). The result type is in the
-   symbol name, so the C side never parses kwargs. The execution symbols
-   `_polars_plugin_ibex_udf_<t>` set an error ("runs on IbexEngine only")
-   rather than run. Whether a stock Polars engine should run it in-process
-   (through the Python C API) is a follow-up.
-2. `ibex_polars.udf(fn, return_dtype=...)` returns a function of expressions
-   that builds `register_plugin_function(plugin_path=ibex_pyarrow.__file__,
-   function_name="ibex_udf_<t>", args=..., kwargs={"id": n, "process":
-   <process token>}, is_elementwise=True)`, with `n` from the shared table.
-   Document that the table only grows.
-3. The adapter recognizes `Function` / `ffi_plugin` whose path is
-   `ibex_pyarrow`'s and whose name is `ibex_udf_*`. It reads the kwargs with a
-   **restricted unpickler** (a dict of ints and strings, `find_class` refused):
-   a deserialized plan is untrusted input. A token other than this process's
-   is an error ("this UDF was created in another process"), because a
-   serialized `LazyFrame` keeps the plugin expression and its id would name
-   another function here. An unknown id is an error too. Both are raised before
-   any data runs. The adapter then emits `Expr("udf", ...)` and reuses 3.1's
-   lowering.
-4. The return dtype narrows on export, as other results already do (an Int32
-   UDF result comes back Int32).
-5. Tests: `python/test_ibex_polars.py`. The same query on `IbexEngine` and on
-   Polars with an equivalent `map_batches` gives equal frames. Also: in
-   `with_columns`, `filter`, and `group_by().agg(...)`; nulls; a string column;
-   the error on a stock engine. Process tokens: a plan serialized here and
-   deserialized after the token is changed is refused, not run.
+**3.2 `ibex_polars`: native UDFs on `IbexEngine` — DONE 2026-11-30.**
+- `ibex_pyarrow` exports the plugin symbols itself, with explicit default
+  visibility: `_polars_plugin_get_version`, `_polars_plugin_get_last_error_message`,
+  and a field/exec pair per result type (`ibex_udf_int64`, `float64`, `bool`,
+  `string`, `date`, `datetime` (ns)). The field function names its output after
+  the first input, owns that name through `private_data` (which Polars requires
+  to be non-null), and clears the error. The exec function only sets "runs
+  only on IbexEngine". **The version must be 0.1 (`1`)**: with 0.0, Polars
+  2.2.0 refuses any String argument ("a different 'binary/string' layout"),
+  which the spike, using a Float64 argument, had not shown.
+- `ibex_polars.udf(fn, return_dtype)` (`python/ibex_polars/_udf.py`) registers
+  in the shared `ibex._udf` table. `register` gained `frontend=` (identity is
+  function, type and frontend) and `adapt=` (the stored callable wraps the
+  user's function to take `pl.Series` and return Arrow). It then builds
+  `register_plugin_function(plugin_path=ibex_pyarrow.__file__, ...)` with
+  kwargs `{"id", "process"}`.
+- `udf_from_plugin` reads a visitor `ffi_plugin` tuple. Another library or
+  name is not ours (None). Kwargs are unpickled with `find_class` refused; a
+  foreign token or an unknown id is a ValueError. The adapter turns an Ibex UDF
+  into `Expr("udf", ...)` and keeps any other plugin unsupported.
+  `Adapter.compile()` returns the UDF table as an eighth value, which
+  `collect`, the streamed sink and the native Parquet sink pass to the bridge.
+  Benchmark scripts that unpack `_prepare` were updated.
+- A plan with the expression serializes: it carries only the id and token,
+  not the function. Read back where the token differs, it is refused (tested
+  through a real `serialize` / `deserialize`).
+- Tests: `UdfTests` in `python/test_ibex_polars.py`. Frames equal Polars'
+  `map_batches` / native reference for `with_columns`, a filter on a UDF of an
+  expression, and a grouped sum. Also covered: a categorical argument as
+  String, nulls, Date and Boolean results, an unsupported dtype, the
+  stock-engine error, the exception as itself, and foreign-token, unknown-id,
+  hostile-pickle and foreign-library expressions.
+- Docs: a UDF section in `python/ibex_polars/README.md`, whose Scope no longer
+  lists UDFs.
 
 **3.3 Plugin ABI guard.** `check_version` already pins Polars 2.2.0 and
 visitor 16.2. Add a startup self-test that builds one `ibex_polars.udf`

@@ -73,7 +73,7 @@ def main():
         start = time.perf_counter_ns()
         plan = engine._prepare(query, pl.QueryOptFlags())
         preparation_ms = (time.perf_counter_ns() - start) / 1e6
-        source, bindings, scalars, expected, output, categories, rows = plan
+        source, bindings, scalars, expected, output, categories, rows, _udfs = plan
         def execute(source=source, bindings=bindings, scalars=scalars):
             return ibex_pyarrow.execute_pipeline(source, tables=bindings, scalars=scalars)
         raw = execute()

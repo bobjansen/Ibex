@@ -2721,5 +2721,91 @@ class EngineTests(unittest.TestCase):
         self.equal(pl.LazyFrame(data).unique(keep="first", maintain_order=True).head(1))
 
 
+
+class UdfTests(unittest.TestCase):
+    """ibex_polars.udf: Python functions run natively on IbexEngine (plan Slice 3.2)."""
+
+    def setUp(self):
+        import ibex_polars
+        self.udf = ibex_polars.udf
+        self.engine = IbexEngine()
+        self.frame = pl.LazyFrame({
+            "x": [-0.5, 0.25, None, 2.0],
+            "s": pl.Series(["a", "bb", "ccc", "a"], dtype=pl.Categorical),
+            "g": [1, 1, 2, 2],
+        })
+
+    @staticmethod
+    def cap(x):
+        return x.clip(0.0, 1.0)
+
+    def test_matches_map_batches(self):
+        calls = []
+
+        def cap(x):
+            calls.append(type(x))
+            return self.cap(x)
+
+        capped = self.udf(cap, pl.Float64)
+        length = self.udf(lambda s: s.str.len_chars().cast(pl.Int64), pl.Int64)
+        query = self.frame.with_columns(capped(pl.col("x")).alias("c"), length("s").alias("n"))
+        reference = self.frame.with_columns(
+            pl.col("x").map_batches(self.cap, return_dtype=pl.Float64).alias("c"),
+            pl.col("s").cast(pl.String).str.len_chars().cast(pl.Int64).alias("n"))
+        assert_frame_equal(query.collect(engine=self.engine), reference.collect())
+        # The function saw Polars Series, one call over the rows.
+        self.assertEqual(calls, [pl.Series])
+
+        query = (self.frame.filter(capped(pl.col("x") * 2.0) > 0.4)
+                 .group_by("g").agg(capped("x").sum().alias("t")).sort("g"))
+        reference = (self.frame.filter(pl.col("x").mul(2.0).clip(0.0, 1.0) > 0.4)
+                     .group_by("g").agg(pl.col("x").clip(0.0, 1.0).sum().alias("t")).sort("g"))
+        assert_frame_equal(query.collect(engine=self.engine), reference.collect())
+
+    def test_result_types(self):
+        day = self.udf(lambda x: pl.Series([date(2024, 1, 1)] * len(x)), pl.Date)
+        flag = self.udf(lambda x: x.is_null(), pl.Boolean)
+        out = self.frame.select(day("x").alias("d"), flag("x").alias("f")).collect(engine=self.engine)
+        self.assertEqual(out.schema, pl.Schema({"d": pl.Date, "f": pl.Boolean}))
+        self.assertEqual(out["f"].to_list(), [False, False, True, False])
+        with self.assertRaises(TypeError):
+            self.udf(self.cap, pl.Int8)
+
+    def test_only_on_ibex_engine(self):
+        capped = self.udf(self.cap, pl.Float64)
+        with self.assertRaisesRegex(pl.exceptions.ComputeError, "run only on IbexEngine"):
+            self.frame.select(capped("x")).collect()
+
+    def test_exception_is_raised_as_itself(self):
+        def fail(x):
+            raise ZeroDivisionError("on purpose")
+
+        with self.assertRaises(ZeroDivisionError):
+            self.frame.select(self.udf(fail, pl.Float64)("x")).collect(engine=self.engine)
+
+    def test_plans_from_another_process_are_refused(self):
+        from ibex import _udf
+        from ibex_polars._udf import udf_from_plugin
+        capped = self.udf(self.cap, pl.Float64)
+        data = self.frame.select(capped("x").alias("c")).serialize()
+        # A serialized plan keeps the expression's id and this process's token.
+        # Read back where the token differs, the id would name another function.
+        with patch.object(_udf, "PROCESS_TOKEN", "another process"):
+            restored = pl.LazyFrame.deserialize(io.BytesIO(data))
+            with self.assertRaisesRegex(ValueError, "created in another process"):
+                restored.collect(engine=IbexEngine())
+        # An unknown id, and kwargs that would unpickle a class, are refused too.
+        import pickle
+        path = ibex_pyarrow.__file__
+        unknown = pickle.dumps({"id": 10**9, "process": _udf.PROCESS_TOKEN})
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            udf_from_plugin(("ffi_plugin", path, "ibex_udf_float64", unknown, True))
+        hostile = pickle.dumps({"id": 1, "process": _udf.PROCESS_TOKEN, "x": Path("/")})
+        with self.assertRaisesRegex(ValueError, "unreadable"):
+            udf_from_plugin(("ffi_plugin", path, "ibex_udf_float64", hostile, True))
+        # Another library's plugin is not ours.
+        self.assertIsNone(udf_from_plugin(("ffi_plugin", "/elsewhere.so", "ibex_udf_float64",
+                                           unknown, True)))
+
 if __name__ == "__main__":
     unittest.main()

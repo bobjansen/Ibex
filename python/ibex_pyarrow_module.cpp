@@ -2253,6 +2253,98 @@ PyModuleDef kModuleDef = {
 
 }  // namespace
 
+// ── Polars plugin symbols for ibex_polars.udf ──────────────────────────────
+//
+// `ibex_polars.udf` builds a Polars plugin-function expression naming this
+// module, so Polars' plan visitor shows it to IbexEngine's adapter, which runs
+// the UDF natively (plans/extern-series-arguments-plan.md, Slice 3.2). Polars
+// loads the library at plan time and needs three things, pinned to Polars
+// 2.2.0: plugin version 0.1; an empty last-error message after a
+// success; and, per function, a field function whose returned ArrowSchema has
+// a non-null `private_data` (Polars reads a null one as failure). The result
+// type is in the function's name, so nothing here parses the kwargs.
+// Executing the expression on a Polars engine is refused with a message.
+
+#ifdef _WIN32
+#define IBEX_POLARS_PLUGIN_EXPORT __declspec(dllexport)
+#else
+#define IBEX_POLARS_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
+
+namespace {
+
+thread_local std::string polars_plugin_error;
+
+/// The output name a field function returns, owned by the schema it fills.
+struct PolarsFieldName {
+    std::string name;
+};
+
+void release_polars_field(ArrowSchema* schema) {
+    delete static_cast<PolarsFieldName*>(schema->private_data);
+    schema->private_data = nullptr;
+    schema->release = nullptr;
+}
+
+/// Fill `out` with a nullable field of Arrow `format`, named after the first
+/// input, as Polars names an elementwise function's output.
+void polars_udf_field(const ArrowSchema* fields, std::size_t n_fields, ArrowSchema* out,
+                      const char* format) {
+    polars_plugin_error.clear();
+    auto* name = new PolarsFieldName{
+        .name = (n_fields > 0 && fields != nullptr && fields[0].name != nullptr) ? fields[0].name
+                                                                                 : "literal"};
+    *out = ArrowSchema{};
+    out->format = format;
+    out->name = name->name.c_str();
+    out->flags = 2;  // ARROW_FLAG_NULLABLE
+    out->release = release_polars_field;
+    out->private_data = name;
+}
+
+void polars_udf_refuse() {
+    polars_plugin_error =
+        "ibex_polars.udf expressions run only on IbexEngine: collect with "
+        "engine=ibex_polars.IbexEngine()";
+}
+
+}  // namespace
+
+extern "C" {
+
+// Major 0, minor 1. Polars 2.2.0 refuses major 1, and with minor 0 it refuses
+// any String argument ("a different 'binary/string' layout").
+IBEX_POLARS_PLUGIN_EXPORT auto _polars_plugin_get_version() -> std::uint32_t {
+    return 1;
+}
+
+IBEX_POLARS_PLUGIN_EXPORT auto _polars_plugin_get_last_error_message() -> const char* {
+    return polars_plugin_error.c_str();
+}
+
+#define IBEX_POLARS_UDF(tag, format)                                                      \
+    IBEX_POLARS_PLUGIN_EXPORT void _polars_plugin_field_ibex_udf_##tag(                   \
+        const ArrowSchema* fields, std::size_t n_fields, ArrowSchema* out,                \
+        const std::uint8_t* /*kwargs*/, std::size_t /*kwargs_len*/) {                     \
+        polars_udf_field(fields, n_fields, out, format);                                  \
+    }                                                                                     \
+    IBEX_POLARS_PLUGIN_EXPORT void _polars_plugin_ibex_udf_##tag(                         \
+        const void* /*inputs*/, std::size_t /*n_inputs*/, const std::uint8_t* /*kwargs*/, \
+        std::size_t /*kwargs_len*/, void* /*return_value*/, void* /*context*/) {          \
+        polars_udf_refuse();                                                              \
+    }
+
+IBEX_POLARS_UDF(int64, "l")
+IBEX_POLARS_UDF(float64, "g")
+IBEX_POLARS_UDF(bool, "b")
+IBEX_POLARS_UDF(string, "U")
+IBEX_POLARS_UDF(date, "tdD")
+IBEX_POLARS_UDF(datetime, "tsn:")
+
+#undef IBEX_POLARS_UDF
+
+}  // extern "C"
+
 PyMODINIT_FUNC PyInit_ibex_pyarrow() {
     PyDateTime_IMPORT;
     return PyModule_Create(&kModuleDef);

@@ -26,6 +26,7 @@ from ibex._expr import Expr
 from ibex._lower import _WIDENED_NUMERIC_TYPES, lower
 from . import _categories
 from ._temporal import NANOS_PER_DAY, NANOS_PER_UNIT, TIME_PARTS, TEMPORAL_TYPES, is_temporal, literal_ticks, prepare_column
+from ._udf import udf_from_plugin
 
 
 VISITOR_VERSION = (16, 2)
@@ -675,6 +676,18 @@ class Adapter:
                 expr = Expr("cast", (self.expression(value.expr), pa.float64()))
             else:
                 raise NotImplementedError(f"unsupported cast to {value.dtype} with options {value.options}")
+        elif kind == "Function" and value.function_data and value.function_data[0] == "ffi_plugin":
+            # An `ibex_polars.udf` expression: a Python function run natively as
+            # an Ibex column function. Any other plugin stays unsupported. An
+            # expression from another process, or an unknown id, raises
+            # ValueError here, before any data runs.
+            registered = udf_from_plugin(value.function_data)
+            if registered is None:
+                raise NotImplementedError(f"unsupported plugin function {value.function_data[2]!r}")
+            arguments = [self.expression(node) for node in value.input]
+            if any(argument._aggregate for argument in arguments):
+                raise NotImplementedError("an ibex_polars.udf argument must be a row expression")
+            expr = Expr("udf", (registered.id, *arguments))
         elif kind == "Function":
             name = str(value.function_data[0]).split(".")[-1]
             if name in ("fill_null", "fill_null_with_strategy"):
@@ -2325,7 +2338,6 @@ class Adapter:
             return ibex.LazyFrame(source, tuple(steps))
         frame = prepare_inputs(frame)
         result_schema = {}
-        # Native UDFs reach the engine in Slice 3.2; until then a Polars plan has none.
-        source, bindings, scalars, _udfs = lower(frame, validate=True, result_schema=result_schema,
-                                                 widen_numeric_inputs=True)
-        return source, bindings, scalars, expected, result_schema, self.categories, self.left_rows
+        source, bindings, scalars, udfs = lower(frame, validate=True, result_schema=result_schema,
+                                                widen_numeric_inputs=True)
+        return source, bindings, scalars, expected, result_schema, self.categories, self.left_rows, udfs

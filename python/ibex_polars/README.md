@@ -172,6 +172,36 @@ The later Q10 follow-up preserves original floating-key labels while enabling
 streaming aggregation, improving paired medians 1,172 → 719 ms at eight
 threads and 4,136 → 3,966 ms at one. The suite ratios above predate that change.
 
+## Python functions (UDFs)
+
+Polars runs `map_batches` and `map_elements` itself; IbexEngine cannot see
+their functions, so such a plan is rejected. Write the UDF with
+`ibex_polars.udf` instead, and IbexEngine runs it inside the native query:
+
+```python
+import ibex_polars
+
+capped = ibex_polars.udf(lambda x: x.clip(-0.05, 0.05), pl.Float64)
+lf.with_columns(capped(pl.col("ret")).alias("ret_capped")).collect(engine=engine)
+```
+
+- The function receives each argument as a `pl.Series` of the rows Ibex passes
+  (today all the rows a clause evaluates, in one call), nulls included; a
+  categorical column arrives as String. It returns one value per row: a
+  `pl.Series` or anything `pyarrow.array` accepts.
+- The return dtype is one of `pl.Int64`, `pl.Float64`, `pl.Boolean`,
+  `pl.String`, `pl.Date` and `pl.Datetime("ns")`.
+- A row's result must depend on that row alone, as with `map_batches` marked
+  elementwise. Constants go in through a closure or `functools.partial`.
+- It works in `with_columns`, `select`, `filter` and aggregations, and its
+  exception is raised from `collect()` as itself.
+- The expression runs only on IbexEngine; a Polars engine reports so. A plan
+  carrying it can be serialized, but only this process can run it: a plan read
+  back in another process is refused before any data runs.
+
+The expression is a Polars plugin function whose library is the native
+`ibex_pyarrow` module; it carries only the UDF's id and a per-process token.
+
 ## Scope and preparation
 
 Supported operations include resident DataFrame scans, single local Parquet
@@ -237,7 +267,7 @@ PYTHONPATH=build-release/python:python IBEX_CORES=1 POLARS_MAX_THREADS=1 .venv/b
 PYTHONPATH=build-release/python:python .venv/bin/python python/bench_polars_rolling.py
 ```
 
-UDFs,
+Polars' own `map_batches`/`map_elements` UDFs (use `ibex_polars.udf`, below),
 computed grouping/sort keys, aggregate broadcasting in projections/updates other than row counts, expression top-k
 operations, general inequality joins, other filtered aggregates, remote/multiple files, Enum, other numeric widths and nondefault scan
 policies are outside this slice. An already-sliced resident source is valid.

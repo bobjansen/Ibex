@@ -3,5 +3,6 @@
 """Experimental Ibex Engine for real Polars lazy frames."""
 
 from ._engine import IbexEngine
+from ._udf import udf
 
-__all__ = ["IbexEngine"]
+__all__ = ["IbexEngine", "udf"]

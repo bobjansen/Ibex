@@ -2783,6 +2783,25 @@ class UdfTests(unittest.TestCase):
         with self.assertRaises(ZeroDivisionError):
             self.frame.select(self.udf(fail, pl.Float64)("x")).collect(engine=self.engine)
 
+    def test_plugin_abi_self_test(self):
+        from ibex_polars import _udf as polars_udf
+        # This Polars carries the expressions as built.
+        self.assertIsNone(polars_udf.plugin_abi_problem())
+        # A Polars that cannot load or resolve the plugin is caught before any
+        # UDF is built, with the cause and the supported version named.
+        polars_udf.check_plugin_abi.cache_clear()
+        try:
+            with patch.object(polars_udf, "plugin_path", lambda: polars_udf.__file__):
+                self.assertIn("cannot resolve the plugin expression",
+                              polars_udf.plugin_abi_problem())
+                with self.assertRaisesRegex(RuntimeError, "built against Polars 2.2.0"):
+                    polars_udf.check_plugin_abi()
+                with self.assertRaisesRegex(RuntimeError, "cannot work with Polars"):
+                    self.udf(self.cap, pl.Float64)
+        finally:
+            polars_udf.check_plugin_abi.cache_clear()
+        polars_udf.check_plugin_abi()
+
     def test_plans_from_another_process_are_refused(self):
         from ibex import _udf
         from ibex_polars._udf import udf_from_plugin

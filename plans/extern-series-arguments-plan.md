@@ -579,10 +579,18 @@ the bridge instead of a plugin.
 - Docs: a UDF section in `python/ibex_polars/README.md`, whose Scope no longer
   lists UDFs.
 
-**3.3 Plugin ABI guard.** `check_version` already pins Polars 2.2.0 and
-visitor 16.2. Add a startup self-test that builds one `ibex_polars.udf`
-expression and checks the visitor shape above, so a Polars upgrade that
-changes the plugin ABI or `function_data` fails loudly.
+**3.3 Plugin ABI guard — DONE 2026-11-30.** `plugin_abi_problem()`
+(`python/ibex_polars/_udf.py`) builds one probe expression with a Float64 and
+a String argument. It checks that Polars resolves its schema (the version
+handshake and the field ABI, including the String case 0.0 got wrong). It then
+checks that the visitor shows `Function` with
+`('ffi_plugin', <this module>, 'ibex_udf_float64', <kwargs>, True)` and two
+inputs, and that the kwargs read back through the restricted unpickler.
+`check_plugin_abi()` caches a success and otherwise raises a `RuntimeError`
+naming the cause and the Polars version the expressions are built against.
+`ibex_polars.udf` runs it before building the first UDF, so an engine without
+UDFs is unaffected. Tested: passes here; with the plugin path pointed at a
+non-library, both the check and `udf()` raise.
 
 **3.4 Unmodified Polars UDFs: the plan split (opt-in).** For stock
 `map_batches` / `map_elements`, which the visitor cannot see:

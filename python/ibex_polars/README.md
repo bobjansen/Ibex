@@ -201,6 +201,10 @@ lf.with_columns(capped(pl.col("ret")).alias("ret_capped")).collect(engine=engine
 
 The expression is a Polars plugin function whose library is the native
 `ibex_pyarrow` module; it carries only the UDF's id and a per-process token.
+The first `ibex_polars.udf` call checks that this Polars still loads the
+plugin and shows its expressions as expected. If it does not (after a Polars
+upgrade, say), the call raises a `RuntimeError` naming the cause and the
+supported version.
 
 ## Scope and preparation
 

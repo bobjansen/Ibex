@@ -11,6 +11,9 @@ runs the function as an Ibex column function. A Polars engine refuses to run it
 (plans/extern-series-arguments-plan.md, Slice 3.2).
 """
 
+import functools
+import io
+import os
 import pickle
 
 import polars as pl
@@ -66,6 +69,7 @@ def udf(function, return_dtype):
     """
     from polars.plugins import register_plugin_function
 
+    check_plugin_abi()
     # A dtype class compares equal to its instances (pl.Int64 == pl.Int64()).
     match = next((entry for key, entry in _RESULT_TYPES.items() if return_dtype == key), None)
     if match is None:
@@ -102,14 +106,12 @@ def udf_from_plugin(function_data):
     run: one made in another process (its id would name another function here)
     or one whose id is unknown.
     """
-    import os
     if len(function_data) < 4 or function_data[0] != "ffi_plugin":
         return None
     path, name, raw_kwargs = function_data[1], function_data[2], function_data[3]
     if name not in PLUGIN_NAMES or os.path.realpath(path) != os.path.realpath(plugin_path()):
         return None
     try:
-        import io
         kwargs = _KwargsUnpickler(io.BytesIO(bytes(raw_kwargs))).load()
     except Exception as error:
         raise ValueError(f"unreadable ibex_polars.udf expression: {error}") from None
@@ -123,3 +125,68 @@ def udf_from_plugin(function_data):
         return _udf.lookup(kwargs["id"])
     except KeyError:
         raise ValueError(f"unknown ibex_polars.udf id {kwargs['id']}") from None
+
+
+def plugin_abi_problem():
+    """Why this Polars cannot carry `ibex_polars.udf` expressions, or None.
+
+    Builds one probe expression, with a Float64 and a String argument, and
+    checks every step the feature relies on: Polars loads the plugin and
+    resolves its schema (the version handshake and the field ABI; under plugin
+    version 0.0, Polars 2.2.0 refuses String arguments), and the plan visitor
+    shows it as `Function` with function_data `('ffi_plugin', <this module>,
+    <name>, <kwargs>, <elementwise>)` and both inputs, with kwargs the
+    restricted unpickler reads back.
+    """
+    from polars.plugins import register_plugin_function
+
+    kwargs = {"id": 0, "process": _udf.PROCESS_TOKEN}
+    try:
+        probe = register_plugin_function(
+            plugin_path=plugin_path(), function_name="ibex_udf_float64",
+            args=[pl.col("a"), pl.col("s")], kwargs=kwargs, is_elementwise=True)
+        frame = pl.LazyFrame({"a": [1.0], "s": ["x"]}).select(probe.alias("b"))
+        schema = frame.collect_schema()
+    except Exception as error:  # Polars' plugin and planning errors vary by version
+        first_line = str(error).strip().splitlines()[0] if str(error).strip() else ""
+        return f"Polars cannot resolve the plugin expression ({type(error).__name__}: {first_line})"
+    if schema != pl.Schema({"b": pl.Float64}):
+        return f"the plugin expression resolves to {schema}, not Float64"
+    try:
+        visitor = frame._ldf.visit()
+        value = visitor.view_expression(visitor.view_current_node().expr[0].node)
+    except Exception as error:
+        return f"the plan visitor cannot show the plugin expression ({type(error).__name__}: {error})"
+    data = getattr(value, "function_data", None)
+    if (type(value).__name__ != "Function" or not isinstance(data, tuple) or len(data) < 5
+            or data[0] != "ffi_plugin"):
+        return f"the plan visitor shows the plugin expression as {type(value).__name__} {data!r}"
+    if os.path.realpath(data[1]) != os.path.realpath(plugin_path()) or data[2] != "ibex_udf_float64":
+        return f"the plan visitor names another library or function: {data[1]!r}, {data[2]!r}"
+    try:
+        read = _KwargsUnpickler(io.BytesIO(bytes(data[3]))).load()
+    except Exception as error:
+        return f"the plugin kwargs no longer read back ({type(error).__name__}: {error})"
+    if read != kwargs:
+        return f"the plugin kwargs read back as {read!r}"
+    if data[4] is not True:
+        return "the plugin expression is no longer marked elementwise"
+    if len(getattr(value, "input", ())) != 2:
+        return f"the plugin expression shows {len(getattr(value, 'input', ()))} inputs, not 2"
+    return None
+
+
+@functools.cache
+def check_plugin_abi():
+    """Raise once if this Polars cannot carry `ibex_polars.udf` expressions.
+
+    Run before the first UDF is built, so a Polars upgrade that changes the
+    plugin interface or the visitor's view of it fails here, naming the cause,
+    rather than as a wrong plan later. Only a success is cached.
+    """
+    problem = plugin_abi_problem()
+    if problem is not None:
+        from ._adapter import POLARS_VERSION
+        raise RuntimeError(
+            f"ibex_polars.udf cannot work with Polars {pl.__version__}: {problem}. "
+            f"Its plugin expressions are built against Polars {POLARS_VERSION}.")

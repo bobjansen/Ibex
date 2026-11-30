@@ -11,7 +11,7 @@ set_target_properties(ibex_repl_bin PROPERTIES
     OUTPUT_NAME ibex
 )
 
-# `ibex --version`. The release workflow passes the tag (-DIBEX_VERSION=v0.4.0);
+# `ibex --version`. The release workflow passes the tag (-DIBEX_VERSION=v0.5.0);
 # otherwise it is `git describe` as of the last configure, so a dev build that
 # has not re-run CMake since reports an older commit.
 set(IBEX_VERSION "" CACHE STRING

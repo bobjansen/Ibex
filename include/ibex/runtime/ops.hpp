@@ -3,17 +3,22 @@
 
 #pragma once
 
+#include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <expected>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -34,6 +39,14 @@ void set_scalars(const runtime::ScalarRegistry* scalars);
 
 /// The registry `set_scalars` published, or null.
 [[nodiscard]] auto current_scalars() -> const runtime::ScalarRegistry*;
+
+/// Publish the externs a compiled program's expressions call. Every `ops`
+/// entry point evaluates with this registry, as the REPL evaluates with its
+/// plugins' registry, so `t[update { y = f(x) }]` calls the header's `f`.
+void set_externs(const runtime::ExternRegistry* externs);
+
+/// The registry `set_externs` published, or null.
+[[nodiscard]] auto current_externs() -> const runtime::ExternRegistry*;
 
 /// A function body's scalars: a copy of the caller's registry at the call, with
 /// the function's parameters added, published for the body and restored however
@@ -105,6 +118,10 @@ struct ScalarArg {
             if (const auto* t = std::get_if<Timestamp>(&value)) {
                 return *t;
             }
+        } else if constexpr (std::is_same_v<T, DecimalValue>) {
+            if (const auto* d = std::get_if<DecimalValue>(&value)) {
+                return *d;
+            }
         } else if constexpr (std::is_arithmetic_v<T>) {
             if (const auto* i = std::get_if<std::int64_t>(&value)) {
                 return static_cast<T>(*i);
@@ -123,6 +140,72 @@ struct ScalarArg {
 /// Evaluate `expr` against the scalar registry set by `set_scalars` and wrap the
 /// result so the generated call site can convert it to the parameter's type.
 [[nodiscard]] auto scalar_arg(const ir::Expr& expr) -> ScalarArg;
+
+namespace detail {
+
+template <class T>
+inline constexpr bool kIsOptional = false;
+template <class T>
+inline constexpr bool kIsOptional<std::optional<T>> = true;
+
+template <class T>
+inline constexpr bool kIsExpected = false;
+template <class T, class E>
+inline constexpr bool kIsExpected<std::expected<T, E>> = true;
+
+}  // namespace detail
+
+/// The value a compiled extern's C++ function returned, as a scalar of the
+/// declared kind `Kind`. An empty `std::optional` is a null of that kind; a
+/// `std::expected` error fails the call with its message.
+template <ScalarKind Kind, class R>
+[[nodiscard]] auto extern_result(R&& value) -> std::expected<runtime::ExternValue, std::string> {
+    using V = std::remove_cvref_t<R>;
+    if constexpr (detail::kIsOptional<V>) {
+        if (!value.has_value()) {
+            return runtime::ExternValue{runtime::ScalarValue{NullScalar{Kind}}};
+        }
+        return extern_result<Kind>(*std::forward<R>(value));
+    } else if constexpr (detail::kIsExpected<V>) {
+        if (!value.has_value()) {
+            if constexpr (std::is_convertible_v<typename V::error_type, std::string>) {
+                return std::unexpected(std::string(value.error()));
+            } else {
+                return std::unexpected(std::string("extern function failed"));
+            }
+        }
+        return extern_result<Kind>(*std::forward<R>(value));
+    } else if constexpr (Kind == ScalarKind::Int) {
+        return runtime::ExternValue{runtime::ScalarValue{static_cast<std::int64_t>(value)}};
+    } else if constexpr (Kind == ScalarKind::Double) {
+        return runtime::ExternValue{runtime::ScalarValue{static_cast<double>(value)}};
+    } else if constexpr (Kind == ScalarKind::Bool) {
+        return runtime::ExternValue{runtime::ScalarValue{static_cast<bool>(value)}};
+    } else if constexpr (Kind == ScalarKind::String) {
+        return runtime::ExternValue{runtime::ScalarValue{std::string(std::forward<R>(value))}};
+    } else if constexpr (Kind == ScalarKind::Date) {
+        return runtime::ExternValue{runtime::ScalarValue{Date(value)}};
+    } else if constexpr (Kind == ScalarKind::Timestamp) {
+        return runtime::ExternValue{runtime::ScalarValue{Timestamp(value)}};
+    } else {
+        static_assert(Kind == ScalarKind::Decimal);
+        return runtime::ExternValue{runtime::ScalarValue{DecimalValue(value)}};
+    }
+}
+
+/// Call a compiled extern's C++ function for the interpreter: `call` invokes it
+/// with its converted arguments. A thrown exception, including an argument of
+/// the wrong type, fails the call with `callee` and the exception's message
+/// rather than escaping a worker or the interpreter.
+template <ScalarKind Kind, class F>
+[[nodiscard]] auto call_extern(std::string_view callee, F&& call)
+    -> std::expected<runtime::ExternValue, std::string> {
+    try {
+        return extern_result<Kind>(std::forward<F>(call)());
+    } catch (const std::exception& error) {
+        return std::unexpected(std::string(callee) + ": " + error.what());
+    }
+}
 
 /// Publish a compiled program's own command-line arguments to `args::parse`,
 /// which reads them from `IBEX_ARGS` (one entry per line) — the compiled

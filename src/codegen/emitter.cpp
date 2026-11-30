@@ -62,6 +62,27 @@ auto null_scalar_cpp(const NullScalar& v) -> std::string {
            std::to_string(v.decimal.scale) + "}}";
 }
 
+/// The enumerator name of `kind`, for `ibex::ScalarKind::<name>`.
+auto scalar_kind_cpp(ScalarKind kind) -> std::string {
+    switch (kind) {
+        case ScalarKind::Int:
+            return "Int";
+        case ScalarKind::Double:
+            return "Double";
+        case ScalarKind::Bool:
+            return "Bool";
+        case ScalarKind::String:
+            return "String";
+        case ScalarKind::Date:
+            return "Date";
+        case ScalarKind::Timestamp:
+            return "Timestamp";
+        case ScalarKind::Decimal:
+            return "Decimal";
+    }
+    return "Int";
+}
+
 auto format_double(double v) -> std::string {
     if (std::isnan(v))
         return "std::numeric_limits<double>::quiet_NaN()";
@@ -427,9 +448,20 @@ void Emitter::emit_header(std::ostream& out, const Config& config, const Script*
     }
 
     out << "\n";
+    scalar_externs_.clear();
+    called_externs_.clear();
+    for (const auto& ext : config.scalar_externs) {
+        scalar_externs_.insert_or_assign(ext.name, &ext);
+    }
     user_functions_.clear();
     if (script != nullptr) {
         emit_functions(*script);
+    }
+    // Expressions run in the interpreter, so an extern they call must be in a
+    // registry. Which ones they call is known only once everything is emitted:
+    // the registration is defined after `main` (emit_footer).
+    if (!config.scalar_externs.empty()) {
+        out << "static void _ibex_register_externs();\n\n";
     }
     if (config.table_entry_point) {
         if (config.bench_mode)
@@ -442,6 +474,9 @@ void Emitter::emit_header(std::ostream& out, const Config& config, const Script*
     } else {
         out << "int main() {\n";
         out << "    ibex::runtime::enable_huge_pages();\n";
+    }
+    if (!config.scalar_externs.empty()) {
+        out << "    _ibex_register_externs();\n";
     }
 
     const bool has_scalars = !config.scalar_bindings.empty() ||
@@ -489,6 +524,46 @@ void Emitter::emit_header(std::ostream& out, const Config& config, const Script*
             out << "\n";
         }
     }
+}
+
+void Emitter::note_call(const std::string& callee) {
+    if (scalar_externs_.contains(callee)) {
+        called_externs_.insert(callee);
+    }
+}
+
+void Emitter::emit_extern_registration(std::ostream& out) const {
+    out << "\nstatic void _ibex_register_externs() {\n";
+    if (called_externs_.empty()) {
+        out << "}\n";
+        return;
+    }
+    out << "    static const ibex::runtime::ExternRegistry registry = [] {\n";
+    out << "        ibex::runtime::ExternRegistry externs;\n";
+    for (const auto& name : called_externs_) {
+        const auto& ext = *scalar_externs_.at(name);
+        const std::string kind = "ibex::ScalarKind::" + scalar_kind_cpp(ext.result);
+        out << "        externs.register_scalar(\n";
+        out << "            \"" << escape_string(name) << "\", " << kind << ",\n";
+        out << "            [](const ibex::runtime::ExternArgs& args) {\n";
+        out << "                return ibex::ops::call_extern<" << kind << ">(\""
+            << escape_string(name) << "\", [&] {\n";
+        out << "                    return " << cpp_extern_name(name) << "(";
+        for (std::size_t i = 0; i < ext.param_types.size(); ++i) {
+            if (i > 0) {
+                out << ", ";
+            }
+            out << "static_cast<" << ext.param_types[i] << ">(ibex::ops::ScalarArg{args.at(" << i
+                << ")})";
+        }
+        out << ");\n";
+        out << "                });\n";
+        out << "            });\n";
+    }
+    out << "        return externs;\n";
+    out << "    }();\n";
+    out << "    ibex::ops::set_externs(&registry);\n";
+    out << "}\n";
 }
 
 void Emitter::emit_deferred_scalar(const ir::DeferredScalarBinding& binding) {
@@ -555,6 +630,9 @@ void Emitter::emit_footer(std::ostream& out, const Config& config) {
     if (!config.table_entry_point)
         out << "    return 0;\n";
     out << "}\n";
+    if (!config.scalar_externs.empty()) {
+        emit_extern_registration(out);
+    }
 
     out_ = nullptr;
 }
@@ -1675,7 +1753,7 @@ auto Emitter::emit_join_suffix(const ir::JoinSuffixPolicy& suffix, ir::NullMatch
 
 auto Emitter::emit_filter_expr(const ir::Expr& expr) -> std::string {
     return std::visit(
-        [](const auto& node) -> std::string {
+        [&](const auto& node) -> std::string {
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, ir::ColumnRef>) {
                 if (node.lexical) {
@@ -1719,6 +1797,7 @@ auto Emitter::emit_filter_expr(const ir::Expr& expr) -> std::string {
                        ", " + emit_filter_expr(*node.left) + ", " + emit_filter_expr(*node.right) +
                        ")";
             } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                note_call(node.callee);
                 std::string s = "([]{ std::vector<ibex::ir::Expr> args;";
                 for (const auto& arg : node.args) {
                     s += " args.push_back(" + emit_filter_expr(*arg) + ");";
@@ -1795,6 +1874,7 @@ auto Emitter::emit_expr(const ir::Expr& expr) -> std::string {
                 return "ibex::ops::binop(ibex::ir::ArithmeticOp::" + emit_arith_op(node.op) + ", " +
                        emit_expr(*node.left) + ", " + emit_expr(*node.right) + ")";
             } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                note_call(node.callee);
                 std::string s = "ibex::ops::fn_call(\"" + escape_string(node.callee) + "\", {";
                 bool first = true;
                 for (const auto& arg : node.args) {

@@ -160,7 +160,9 @@ done
 EFFECT_CASES_DIR="$SCRIPT_DIR/effect_cases"
 SQLITE_DRIVER="$(sed -n 's/^ADBC_DRIVER_SQLITE_LIBRARY:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null)"
 FAST_FLOAT_INC="$BUILD_DIR/_deps/fast_float-src/include"
-EFFECT_INCS=("${IBEX_INCS[@]}")
+# Test-only plugin headers (parity_scalar.hpp): the interpreter side loads
+# their plugins from $BUILD_DIR/tools like any other.
+EFFECT_INCS=("${IBEX_INCS[@]}" "-I$SCRIPT_DIR/plugins")
 if [[ -d "$FAST_FLOAT_INC" ]]; then
     EFFECT_INCS+=("-isystem" "$FAST_FLOAT_INC")
 fi

@@ -83,14 +83,22 @@ Phase 0 findings (2026-11-30):
   carry no effects. The serial schedule comes from the refusal above, not from
   declared effects. Removing the refusal in `filter.cpp` alone made an extern
   run on 8 threads (mutation-checked against the new baseline test).
-- **Row-local externs are broken in `ibex_compile` output.** The emitter turns
-  an expression call into `ibex::ops::fn_call("name", ...)`: only the name, no
-  reference to the C++ function. `ops::update` / `ops::filter` then call
-  `interpret()` with a null extern registry (`delegate` in
-  `src/runtime/ops.cpp`). The program transpiles, compiles and aborts with
-  `unknown function in expression: twice`. Table-valued `ExternCall` nodes are
-  fine: they are emitted as direct C++ calls, with literal, compile-time or
-  `ops::scalar_arg(...)` arguments (`emit_raw_expr`).
+- **Row-local externs were broken in `ibex_compile` output** (fixed in
+  Phase 0.5). The emitter turns an expression call into
+  `ibex::ops::fn_call("name", ...)`: only the name, no reference to the C++
+  function. `ops::update` / `ops::filter` called `interpret()` with a null
+  extern registry (`delegate` in `src/runtime/ops.cpp`), so the program
+  transpiled, compiled and aborted with `unknown function in expression`.
+  Table-valued `ExternCall` nodes are fine: they are emitted as direct C++
+  calls, with literal, compile-time or `ops::scalar_arg(...)` arguments
+  (`emit_raw_expr`).
+- **An extern called directly in a `filter` predicate fails in every path,
+  the interpreter included** (`t[filter f(x)]` → `unknown function in
+  expression`). The filter evaluator never receives the extern registry:
+  `filter_table(input, predicate, scalars)` and `compute_mask` /
+  `compute_filter_selection` drop it, even though `eval_value_vec` (in
+  `src/runtime/filter.cpp`) accepts one. Computing the value in `update` and
+  filtering on the column works. See Phase 0.6.
 - **The REPL already binds extern arguments with their types.**
   `bind_call_arguments` keeps each `parser::Param`, and `eval_extern_arg` goes
   through `eval_scalar_for(expr, param.type, ...)`. The REPL also keeps
@@ -203,14 +211,14 @@ parallel column functions must update it deliberately.
 ### 7. Native codegen: give compiled programs an extern registry
 
 Compiled programs evaluate expressions through `interpret()` (the `ops::*`
-wrappers), so the fix is the registry, not direct calls. The generated `main`
-builds an `ExternRegistry` that registers each extern declared with a
-scalar return type (and, in slice 2, each column function) as a typed lambda
-over the header's C++ function. `ops::*` then pass that registry where they
-pass `nullptr` today, through a hook like the existing `scalars_ptr()`.
+wrappers), so the fix is the registry, not direct calls. The generated program
+builds an `ExternRegistry` holding each scalar extern its expressions call (and,
+in slice 2, each column function) as a typed lambda over the header's C++
+function, and publishes it with `ops::set_externs`, which every `ops::*` entry
+point passes to the interpreter.
 
-This fixes the existing row-local bug on its own, so it lands as a separate
-change before slice 2 (Phase 0.5 below). The REPL, whole-script evaluation and
+This fixed the existing row-local bug on its own, as a separate change before
+slice 2 (Phase 0.5). The REPL, whole-script evaluation and
 `ibex_compile` must accept the same set of programs.
 
 ## Work plan
@@ -225,17 +233,37 @@ The inventory and findings are under "Where things stand". Baselines:
 - Added: `E2E: a row-local scalar extern in a parallel update`, which checks
   values, one call per row and the serial schedule over 1000 rows at 8 threads.
 
-### Phase 0.5: row-local externs in `ibex_compile` (bug fix, independent)
+### Phase 0.5: row-local externs in `ibex_compile` — DONE 2026-11-30
 
-1. Emit an `ExternRegistry` in the generated program for every extern with a
-   scalar return type, and pass it through `ops::*` (decision 7).
-2. Add a parity case (`tests/parity/`) with a header-only scalar extern used in
-   `update` and `filter`. The interpreter side needs the same function as a
-   plugin, so the case may need a small test plugin, like the existing
-   effect cases' libraries.
-3. Until this lands, a program with a row-local extern transpiles and then
-   aborts at run time. If the fix slips, make `ibex_compile` reject such a call
-   instead.
+- `ibex_compile` passes the emitter every extern with a scalar result and
+  scalar parameters (`Config::scalar_externs`, with the C++ type of each
+  parameter). The emitter records the ones an emitted expression calls
+  (`note_call`, from both `emit_expr` and `emit_filter_expr`). It then defines
+  `_ibex_register_externs()` after `main`, which registers each as a lambda over
+  the header's function, and `main` calls it before the query.
+- `ops::set_externs` publishes that registry, and every `ops` entry point
+  passes it to `interpret()` / `evaluate_*`.
+- `ops::extern_result<Kind>` converts the C++ result to the declared kind: an
+  empty `std::optional` is a typed null, and a `std::expected` error fails the
+  call. `ops::call_extern` turns a thrown exception, including a wrong argument
+  type, into a call error.
+- Programs with no scalar externs emit exactly what they did before.
+- Tests: `tests/test_codegen.cpp` (`[codegen][extern]`), and the parity effect
+  case `row_local_externs`. The latter uses a test-only plugin,
+  `tests/parity/plugins/parity_scalar.{hpp,cpp}` (target
+  `ibex_parity_scalar_plugin`), so the interpreter and the transpiled program
+  call the same C++.
+
+### Phase 0.6: externs in `filter` predicates (interpreter bug, independent)
+
+Thread the extern registry through the filter evaluator: `filter_table`,
+`compute_filter_selection`, `compute_mask` and their callers in `filter.cpp`,
+`kernel_filter.cpp`, `kernel_update.cpp`, `update.cpp` and
+`pipeline_executor.cpp` (39 call sites). The predicate fast paths must keep
+refusing externs (decision 6). Then add `filter pscalar::is_even(n)` to the
+`row_local_externs` parity case. This is a hot path, so A/B a filter-heavy
+release workload with `benchmarking/compare_ibex_git.sh`. Slice 2 needs it
+before column functions can appear in `filter`.
 
 ### Slice 1: whole-value `Series<T>` arguments
 

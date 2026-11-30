@@ -43,12 +43,19 @@ auto scalars_ptr() -> const runtime::ScalarRegistry*& {
     return scalars;
 }
 
+// The compiled program's extern registry: the externs its expressions call,
+// registered by the generated code. Null when it calls none.
+auto externs_ptr() -> const runtime::ExternRegistry*& {
+    static const runtime::ExternRegistry* externs = nullptr;
+    return externs;
+}
+
 auto delegate(ir::NodePtr node, const runtime::Table& src) -> runtime::Table {
     // Route all convenience ops (filter/project/order/...) through the same
     // interpreter entry point so behavior stays aligned with the query engine.
     runtime::TableRegistry reg;
     reg.emplace(kSrcKey, src);
-    auto result = runtime::interpret(*node, reg, scalars_ptr(), nullptr);
+    auto result = runtime::interpret(*node, reg, scalars_ptr(), externs_ptr());
     if (!result) {
         throw std::runtime_error(result.error());
     }
@@ -56,7 +63,7 @@ auto delegate(ir::NodePtr node, const runtime::Table& src) -> runtime::Table {
 }
 
 auto delegate_with_registry(ir::NodePtr node, const runtime::TableRegistry& reg) -> runtime::Table {
-    auto result = runtime::interpret(*node, reg, scalars_ptr(), nullptr);
+    auto result = runtime::interpret(*node, reg, scalars_ptr(), externs_ptr());
     if (!result) {
         throw std::runtime_error(result.error());
     }
@@ -84,6 +91,14 @@ auto current_scalars() -> const runtime::ScalarRegistry* {
     return scalars_ptr();
 }
 
+void set_externs(const runtime::ExternRegistry* externs) {
+    externs_ptr() = externs;
+}
+
+auto current_externs() -> const runtime::ExternRegistry* {
+    return externs_ptr();
+}
+
 ScalarScope::ScalarScope() : previous_(scalars_ptr()) {
     if (previous_ != nullptr) {
         own_ = *previous_;
@@ -100,7 +115,7 @@ void ScalarScope::set(const std::string& name, runtime::ScalarValue value) {
 }
 
 auto eval_row_count(const ir::Expr& expr) -> std::size_t {
-    auto count = runtime::evaluate_row_count_expr(expr, scalars_ptr(), nullptr);
+    auto count = runtime::evaluate_row_count_expr(expr, scalars_ptr(), externs_ptr());
     if (!count) {
         throw std::runtime_error(count.error());
     }
@@ -126,7 +141,7 @@ auto scalar_of_table(const runtime::Table& table, const std::string& column, boo
 }
 
 auto eval_scalar(const ir::Expr& expr) -> runtime::ScalarValue {
-    auto value = runtime::evaluate_scalar_expr(expr, scalars_ptr(), nullptr);
+    auto value = runtime::evaluate_scalar_expr(expr, scalars_ptr(), externs_ptr());
     if (!value) {
         throw std::runtime_error(value.error());
     }
@@ -448,7 +463,7 @@ auto fit_model(const runtime::Table& t, ir::ModelFormula formula, std::string me
     node->add_child(b.scan(kSrcKey));
     runtime::TableRegistry reg;
     reg.emplace(kSrcKey, t);
-    auto result = runtime::interpret(*node, reg, scalars_ptr(), nullptr, &out);
+    auto result = runtime::interpret(*node, reg, scalars_ptr(), externs_ptr(), &out);
     if (!result) {
         throw std::runtime_error(result.error());
     }

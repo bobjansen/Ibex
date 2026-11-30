@@ -299,6 +299,21 @@ if(TARGET ibex_adbc_plugin AND ADBC_DRIVER_SQLITE_LIBRARY)
 endif()
 
 if(TARGET ibex_eval_bin AND TARGET ibex_compile_bin AND NOT WIN32)
+    # Row-local scalar externs for the parity effect cases: the interpreter loads
+    # this plugin, a transpiled program includes the same header.
+    add_library(ibex_parity_scalar_plugin MODULE parity/plugins/parity_scalar.cpp)
+    set_target_properties(ibex_parity_scalar_plugin PROPERTIES
+        OUTPUT_NAME parity_scalar
+        PREFIX ""
+        LIBRARY_OUTPUT_DIRECTORY "${IBEX_PLUGIN_OUTPUT_DIR}"
+    )
+    target_include_directories(ibex_parity_scalar_plugin PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/parity/plugins")
+    target_link_libraries(ibex_parity_scalar_plugin PRIVATE Ibex::runtime Ibex::CompilerOptions)
+    if(TARGET Ibex::Sanitizers)
+        target_link_libraries(ibex_parity_scalar_plugin PRIVATE Ibex::Sanitizers)
+    endif()
+
     set(_parity_cxxflags "")
     set(_parity_ldflags "")
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")

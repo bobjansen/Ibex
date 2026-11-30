@@ -2,11 +2,13 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/codegen/emitter.hpp>
+#include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
+#include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/ops.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -14,12 +16,15 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using namespace ibex;
@@ -82,6 +87,71 @@ csv::read("employees.csv", nulls = "<empty>", schema = "id:int,name:str");
 
     auto out = emit_to_string(**lowered);
     CHECK(contains(out, R"(csv::read("employees.csv", "<empty>", ",", 1, "id:int,name:str"))"));
+}
+
+TEST_CASE("lower/codegen: scalar externs an expression calls are registered", "[codegen][extern]") {
+    // Expressions run in the interpreter, so a compiled program must publish an
+    // extern registry; it holds exactly the scalar externs an expression calls.
+    const char* src = R"(
+extern fn twice(x: Float64) -> Float64 from "twice.hpp";
+extern fn label(s: String, n: Int) -> String from "twice.hpp";
+extern fn unused(x: Int) -> Int from "twice.hpp";
+let t = Table { x = [1.0, 2.0], s = ["a", "b"], n = [1, 2] };
+t[update { y = twice(x) }][select { y, tag = label(s, n) }];
+)";
+    auto parsed = parser::parse(src);
+    REQUIRE(parsed.has_value());
+    auto lowered = parser::lower(*parsed);
+    REQUIRE(lowered.has_value());
+
+    codegen::Emitter::Config cfg;
+    cfg.scalar_externs = {
+        {.name = "twice", .result = ScalarKind::Double, .param_types = {"double"}},
+        {.name = "label",
+         .result = ScalarKind::String,
+         .param_types = {"std::string", "std::int64_t"}},
+        {.name = "unused", .result = ScalarKind::Int, .param_types = {"std::int64_t"}},
+    };
+    const auto out = emit_to_string(**lowered, cfg);
+    CHECK(contains(out, "static void _ibex_register_externs();"));
+    CHECK(contains(out, "    _ibex_register_externs();\n"));
+    CHECK(contains(out, "\"twice\", ibex::ScalarKind::Double"));
+    CHECK(contains(out, "return twice(static_cast<double>(ibex::ops::ScalarArg{args.at(0)}));"));
+    CHECK(contains(out, "\"label\", ibex::ScalarKind::String"));
+    CHECK(contains(out, "static_cast<std::int64_t>(ibex::ops::ScalarArg{args.at(1)})"));
+    CHECK_FALSE(contains(out, "\"unused\""));
+    CHECK(contains(out, "ibex::ops::set_externs(&registry);"));
+    // Registered after `main`, which calls it before the query runs.
+    CHECK(out.find("int main()") < out.find("static void _ibex_register_externs() {"));
+}
+
+TEST_CASE("lower/codegen: no extern registry without scalar externs", "[codegen][extern]") {
+    auto parsed = parser::parse("let t = Table { x = [1, 2] };\nt[update { y = x + 1 }];\n");
+    REQUIRE(parsed.has_value());
+    auto lowered = parser::lower(*parsed);
+    REQUIRE(lowered.has_value());
+    const auto out = emit_to_string(**lowered);
+    CHECK_FALSE(contains(out, "_ibex_register_externs"));
+}
+
+TEST_CASE("ops: compiled extern results convert to the declared kind", "[codegen][extern]") {
+    const auto value = [](const std::expected<runtime::ExternValue, std::string>& result) {
+        REQUIRE(result.has_value());
+        return std::get<runtime::ScalarValue>(*result);
+    };
+    CHECK(value(extern_result<ScalarKind::Int>(7)) == runtime::ScalarValue{std::int64_t{7}});
+    CHECK(value(extern_result<ScalarKind::Double>(1.5F)) == runtime::ScalarValue{1.5});
+    CHECK(value(extern_result<ScalarKind::Int>(std::optional<int>{})) ==
+          runtime::ScalarValue{NullScalar{ScalarKind::Int}});
+    const auto failed = extern_result<ScalarKind::Int>(
+        std::expected<int, std::string>{std::unexpected(std::string("bad input"))});
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error() == "bad input");
+
+    const auto thrown =
+        call_extern<ScalarKind::Int>("f", [] -> int { throw std::runtime_error("boom"); });
+    REQUIRE_FALSE(thrown.has_value());
+    CHECK(thrown.error() == "f: boom");
 }
 
 TEST_CASE("lower/codegen: a source is narrowed to the columns its plan reads", "[codegen]") {

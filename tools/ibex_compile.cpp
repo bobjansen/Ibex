@@ -35,6 +35,55 @@
 
 namespace {
 
+/// The C++ type a declared scalar parameter converts to before the call.
+auto cpp_scalar_type(ibex::parser::ScalarType type) -> std::string {
+    using ibex::parser::ScalarType;
+    switch (type) {
+        case ScalarType::Int32:
+            return "std::int32_t";
+        case ScalarType::Int64:
+            return "std::int64_t";
+        case ScalarType::Float32:
+            return "float";
+        case ScalarType::Float64:
+            return "double";
+        case ScalarType::Bool:
+            return "bool";
+        case ScalarType::String:
+            return "std::string";
+        case ScalarType::Date:
+            return "ibex::Date";
+        case ScalarType::Timestamp:
+            return "ibex::Timestamp";
+        case ScalarType::Decimal:
+            return "ibex::DecimalValue";
+    }
+    return "std::int64_t";
+}
+
+/// `decl` as an extern an expression may call row by row: a scalar result from
+/// scalar parameters only. Anything taking or returning a table, series or
+/// resource is not one.
+auto scalar_extern(const ibex::parser::ExternDecl& decl)
+    -> std::optional<ibex::codegen::Emitter::Config::ScalarExtern> {
+    using Kind = ibex::parser::Type::Kind;
+    const auto* result = std::get_if<ibex::parser::ScalarType>(&decl.return_type.arg);
+    if (decl.return_type.kind != Kind::Scalar || result == nullptr) {
+        return std::nullopt;
+    }
+    ibex::codegen::Emitter::Config::ScalarExtern ext{
+        .name = decl.name, .result = ibex::parser::scalar_kind_of(*result), .param_types = {}};
+    ext.param_types.reserve(decl.params.size());
+    for (const auto& param : decl.params) {
+        const auto* type = std::get_if<ibex::parser::ScalarType>(&param.type.arg);
+        if (param.type.kind != Kind::Scalar || type == nullptr) {
+            return std::nullopt;
+        }
+        ext.param_types.push_back(cpp_scalar_type(*type));
+    }
+    return ext;
+}
+
 /// What stops a program with resources from compiling, if anything: a resource
 /// call where nothing would run it (inside a query clause). The same placement
 /// rule the REPL applies, before any call runs. (A `fn` that uses a resource has
@@ -372,6 +421,9 @@ auto run(int argc, char** argv) -> int {
                 // equivalent of `ibex script.ibex -- <args>`.
                 if (ext->name == "args::parse") {
                     config.forward_cli_args = true;
+                }
+                if (auto scalar = scalar_extern(*ext)) {
+                    config.scalar_externs.push_back(std::move(*scalar));
                 }
                 if (!ext->source_path.empty()) {
                     std::string header = ext->source_path;

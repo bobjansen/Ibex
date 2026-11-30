@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <robin_hood.h>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -70,6 +71,20 @@ class Emitter {
         /// The script calls `args::parse`: emit `main(int argc, char** argv)` and
         /// forward the process argv to `IBEX_ARGS` before the query runs.
         bool forward_cli_args = false;
+
+        /// An extern with a scalar result and scalar parameters, which an
+        /// expression may call row by row (`t[update { y = f(x) }]`).
+        struct ScalarExtern {
+            /// The Ibex name, as the IR's calls spell it (`a::f` or `f`).
+            std::string name;
+            ScalarKind result = ScalarKind::Int;
+            /// The C++ type each parameter converts to before the call, in order.
+            std::vector<std::string> param_types;
+        };
+        /// The program's scalar externs. Those an emitted expression calls are
+        /// registered in an ExternRegistry the program publishes through
+        /// `ibex::ops::set_externs`, since expressions run in the interpreter.
+        std::vector<ScalarExtern> scalar_externs;
     };
 
     /// A script whose statements have effects, in the order they run.
@@ -178,6 +193,11 @@ class Emitter {
     robin_hood::unordered_map<std::string, std::string> resource_vars_;
     /// Tables produced by a Script's shared-binding steps, by binding name.
     robin_hood::unordered_map<std::string, std::string> named_tables_;
+    /// The config's scalar externs by name, and the ones an emitted expression
+    /// called, in name order so the registration is deterministic.
+    robin_hood::unordered_map<std::string, const Config::ScalarExtern*> scalar_externs_;
+    std::set<std::string> called_externs_;
+
     /// What each source node (`Scan`, `ExternCall`, `Construct`) of an emitted tree is read
     /// for, from `ir::source_output_demand` of that tree's root. A bounded
     /// demand narrows the source's table before its consumer sees it, as the
@@ -187,6 +207,12 @@ class Emitter {
     /// Everything before the query: includes, `main`/entry-point opening, and
     /// the scalar registry. `emit_footer` closes what this opens.
     void emit_header(std::ostream& out, const Config& config, const Script* script = nullptr);
+    /// `_ibex_register_externs`, after `main`: the scalar externs an emitted
+    /// expression called, in a registry published through `ops::set_externs`.
+    void emit_extern_registration(std::ostream& out) const;
+    /// Every expression call goes through here: a call of a scalar extern is
+    /// one the registration must include.
+    void note_call(const std::string& callee);
     /// The steps of a script body, in order; the variable holding its table
     /// result, or empty when its value is not a table.
     auto emit_script_steps(const Script& script) -> std::string;
@@ -223,7 +249,7 @@ class Emitter {
 
     /// Emit a boolean predicate expression as nested ibex::ops::filter_* builder
     /// calls (inline).
-    static auto emit_filter_expr(const ir::Expr& expr) -> std::string;
+    auto emit_filter_expr(const ir::Expr& expr) -> std::string;
 
     /// Emit the trailing `, ibex::ir::JoinSuffixPolicy{...}` argument for a
     /// join, or nothing when the join carries no clause. Dropping it would let

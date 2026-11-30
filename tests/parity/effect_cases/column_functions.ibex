@@ -1,0 +1,21 @@
+// Column functions (`-> Series<T>`): called once over the clause's rows, inside
+// update, filter, select and an aggregate, with named and default arguments, a
+// let-bound scalar argument, a null row (null in, null out) and a string column
+// (categorical in the table, a String series to the function). The interpreter
+// calls the parity_scalar plugin; the transpiled program registers the
+// header's functions through a generated wrapper.
+extern fn pscalar::clip(
+    x: Series<Float64>, lo: Float64 = 0.0, hi: Float64 = 1.0
+) -> Series<Float64> from "parity_scalar.hpp";
+extern fn pscalar::str_len(s: Series<String>) -> Series<Int> from "parity_scalar.hpp";
+
+let t = Table {
+    x = [-0.5, 0.25, null, 2.0, 0.75, 3.5],
+    s = ["a", "bb", "ccc", "dddd", "bb", "a"],
+    g = [1, 1, 2, 2, 3, 3]
+};
+let hi = 0.9;
+t[update { c = pscalar::clip(x, hi = hi), n = pscalar::str_len(s) }]
+ [filter pscalar::clip(x * 2.0, -1.0, 5.0) > -0.5 || c is null]
+ [select { total = sum(pscalar::clip(x, -1.0, 3.0)), len = sum(n), cs = sum(c) }, by g]
+ [order g];

@@ -1843,6 +1843,14 @@ class Lowerer {
         return table_extern_decls_;
     }
 
+    /// Declarations known before the expression being lowered (the REPL's
+    /// earlier statements), as if declared in it.
+    void declare_externs(const robin_hood::unordered_map<std::string, const ExternDecl*>& decls) {
+        for (const auto& [name, decl] : decls) {
+            extern_decls_.insert_or_assign(name, decl);
+        }
+    }
+
     /// The source-schema env for static checks: declared reader return schemas
     /// overlaid with in-scope table-binding schemas (bindings shadow readers).
     [[nodiscard]] auto source_schemas() const -> ir::SourceSchemas {
@@ -1994,7 +2002,8 @@ class Lowerer {
         }
         const auto* sig = find_callable(call->callee);
         if (sig == nullptr || sig->return_type->kind == Type::Kind::DataFrame ||
-            sig->return_type->kind == Type::Kind::TimeFrame) {
+            sig->return_type->kind == Type::Kind::TimeFrame ||
+            sig->return_type->kind == Type::Kind::Series) {
             return nullptr;
         }
         return call;
@@ -3233,6 +3242,65 @@ class Lowerer {
             elements.push_back(std::move(*literal));
         }
         return ir::make_series_arg(kind, std::move(elements));
+    }
+
+    /// A call of a column function, an extern returning `Series<T>` (SPEC.md
+    /// Section 11.3), inside a clause. Its arguments are bound by declaration
+    /// (names, defaults). A `Series<T>` argument is a row expression of the
+    /// clause, wrapped by `ir::make_column_arg`; a scalar argument must be the
+    /// same for every row, which the runtime checks when it evaluates it once.
+    auto lower_column_function_call(const CallExpr& call, const CallableSig& sig)
+        -> std::expected<ir::Expr, LowerError> {
+        const auto fail = [&](const std::string& why) {
+            return std::unexpected(LowerError{.message = call.callee + ": " + why});
+        };
+        const auto* result = std::get_if<ScalarType>(&sig.return_type->arg);
+        if (result == nullptr || *result == ScalarType::Decimal) {
+            return fail("this Series result type is not supported for a column function");
+        }
+        auto bound = bind_extern_call_args(call);
+        if (!bound.has_value()) {
+            return std::unexpected(std::move(bound.error()));
+        }
+        ir::CallExpr lowered;
+        lowered.callee = call.callee;
+        lowered.args.reserve(bound->size());
+        for (std::size_t i = 0; i < bound->size(); ++i) {
+            const Param& param = (*sig.params)[i];
+            const Expr& arg = *(*bound)[i];
+            const bool is_list = std::holds_alternative<ArrayLiteralExpr>(arg.node);
+            if (param.type.kind == Type::Kind::Series) {
+                const auto* element = std::get_if<ScalarType>(&param.type.arg);
+                if (element == nullptr || *element == ScalarType::Decimal) {
+                    return fail("argument '" + param.name +
+                                "': this Series element type is not supported");
+                }
+                if (is_list) {
+                    return fail("argument '" + param.name +
+                                "' is a column of the clause's rows, not a list");
+                }
+                auto column = lower_expr_to_ir(arg);
+                if (!column.has_value()) {
+                    return std::unexpected(column.error());
+                }
+                lowered.args.push_back(ir::make_expr_ptr(
+                    ir::make_column_arg(std::move(*column), scalar_kind_of(*element))));
+                continue;
+            }
+            if (param.type.kind != Type::Kind::Scalar) {
+                return fail("parameter '" + param.name +
+                            "' of a column function must be a scalar or a Series");
+            }
+            if (is_list) {
+                return fail("argument '" + param.name + "' expects a scalar, not a list");
+            }
+            auto scalar = lower_expr_to_ir(arg);
+            if (!scalar.has_value()) {
+                return std::unexpected(scalar.error());
+            }
+            lowered.args.push_back(ir::make_expr_ptr(std::move(*scalar)));
+        }
+        return ir::Expr{.node = std::move(lowered)};
     }
 
     auto bind_extern_call_args(const CallExpr& call)
@@ -5652,6 +5720,9 @@ class Lowerer {
                 return ir::Expr{.node = std::move(rolling)};
             }
             if (const auto* sig = find_callable(call->callee); sig != nullptr) {
+                if (sig->return_type->kind == Type::Kind::Series) {
+                    return lower_column_function_call(*call, *sig);
+                }
                 for (const auto& param : *sig->params) {
                     if (param.type.kind == Type::Kind::Series) {
                         return std::unexpected(LowerError{
@@ -7584,6 +7655,7 @@ auto lower_value_expr(const Expr& expr, LowerContext& context)
     Lowerer lowerer(&context.bindings, context.compile_time_lists, context.table_externs,
                     context.sink_externs, context.table_extern_decls, context.source_schemas,
                     context.functions);
+    lowerer.declare_externs(context.series_extern_decls);
     return lowerer.lower_value_expression(expr);
 }
 
@@ -7591,6 +7663,7 @@ auto lower_expr(const Expr& expr, LowerContext& context) -> LowerResult {
     Lowerer lowerer(&context.bindings, context.compile_time_lists, context.table_externs,
                     context.sink_externs, context.table_extern_decls, context.source_schemas,
                     context.functions);
+    lowerer.declare_externs(context.series_extern_decls);
     lowerer.set_script_mode(context.table_args_as_bindings);
     auto lowered = lowerer.lower_expression(expr);
     if (lowered.has_value()) {

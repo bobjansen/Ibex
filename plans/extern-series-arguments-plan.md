@@ -327,40 +327,64 @@ The inventory and findings are under "Where things stand". Baselines:
   as one column` (`test_codegen.cpp`), `Read CSV - nulls list elements match
   exactly` (`test_csv.cpp`), and the parity effect case `series_args`.
 
-### Slice 2: column functions
+### Slice 2: column functions — DONE 2026-11-30
 
-**2.1 Declarations.** Allow `-> Series<T>` on an extern. Lowering checks that
-at least one parameter is `Series<T>` or that the call sits in a clause with a
-row count. It also checks that scalar arguments are row-invariant (decision 3).
-
-**2.2 Registry.** Add `ExternReturnKind::Column`, `ExternColumnFn` and
-`register_column` (decision 5). Bind the plugin host state the way the other
-`register_*` functions do (interrupt flag, warning sink).
-
-**2.3 Runtime.** In `eval_extern_values`, or a sibling that the generic call
-path in `src/runtime/expr.cpp` dispatches to, a `Column` function:
-1. evaluates its `Series<T>` arguments with `eval_arg_columns` over the range;
-2. passes them as column slots and its scalar arguments as scalars;
-3. makes one call per range;
-4. checks the output's length and type;
-5. returns the column directly, not through `std::vector<ScalarValue>`. The
-   current per-row result vector would undo the point of the feature.
-
-Check the other places extern calls are evaluated (`kernel_filter.cpp`,
-`kernel_update.cpp`, `filter.cpp`, `update.cpp`, `map_chunked.cpp`) for fast
-paths that classify a call as native or row-wise. A column function must never
-be mistaken for either.
-
-**2.4 Scheduling.** Serial, per decision 6. Test that a column function is
-called exactly once over a materialized multi-chunk input and on one thread.
-Parallel column functions are a follow-up and need their own plan entry.
-
-**2.5 Codegen.** Register column functions in the generated registry from
-Phase 0.5.
-
-**2.6 Docs.** SPEC.md §11: the column function contract (decision 4), where
-calls may appear, null ownership and effects. Add an `.ibex` example and update
-`docs/index.html`.
+- **Declarations.** An extern declared `-> Series<T>` (T not Decimal) is a
+  column function. In a clause, `lower_column_function_call` (`lower.cpp`)
+  binds its arguments by declaration (names, defaults). Each `Series<T>`
+  argument is lowered as a row expression and wrapped as
+  `__column(expr, <null of T>)` (`ir::make_column_arg` / `as_column_arg` /
+  `column_arg_kind`, `node.hpp`), so the runtime tells column arguments from
+  scalar ones and knows the declared element type without the declaration. A
+  list where a row expression is expected, and a table or resource parameter,
+  are lowering errors. Scalar arguments are checked at run time: each is
+  evaluated once with no row, so one that reads a column fails with "must be
+  the same for every row". `is_scalar_extern_call` excludes column functions,
+  so a statement never runs one as an ExternCall (`invoke_extern_call` refuses
+  one too).
+- **REPL.** The REPL lowers each statement alone, so `LowerContext` gains
+  `series_extern_decls` (externs that take or return a Series), which the
+  lowerer adds through `declare_externs`. This also makes the slice-1
+  "whole-value Series parameter inside a clause" error name its parameter in
+  the REPL.
+- **Registry.** `ExternReturnKind::Column`, `ExternColumn` (column plus
+  validity), `ExternColumnFn(const ExternArgs&, std::size_t rows)` and
+  `register_column(name, element kind, fn)`. Column slots now carry validity
+  (`push_column(col, validity)`, `column_validity(i)`), and
+  `columns_validity(rows)` gives the null-in/null-out validity.
+- **Runtime.** `eval_extern_column` (`extern_call.cpp`) is reached from the
+  extern branch of `eval_call_columns` (`expr.cpp`). It evaluates each column
+  argument with `evaluate_field` over the range and converts it to the declared
+  kind (categorical becomes String, Int widens to Float64). It evaluates scalar
+  arguments once, makes one call, and checks the result's length, validity
+  length and element kind. `infer_expr_type` gives a column function its
+  registered kind. Filters, `where` guards and aggregates reach it through
+  `evaluate_field`, with the extern registry threaded through since Phase 0.6.
+- **Scheduling.** Serial, unchanged (decision 6): every gate still refuses an
+  extern callee, so one call covers all the rows a clause evaluates.
+- **Nulls (decision 4, settled).** The registry-level function (a plugin, and
+  slice 3's Python UDFs) owns nulls: it receives each argument's validity and
+  returns its own. A compiled program's generated wrapper
+  (`ops::call_column_extern`) calls a header function taking
+  `const ibex::Column<T>&` and returning `ibex::Column<T>`, and applies
+  null-in/null-out. A header function that returns `runtime::ExternColumn`
+  sets its own validity.
+- **Codegen.** `Config::ScalarExtern` gains `column` / `series_params`, and
+  `ibex_compile`'s `scalar_extern` admits column functions (Int32/Float32
+  series map to the 64-bit column types). The generated registry calls
+  `register_column` with `ops::column_arg<T>(args, i)` for column arguments.
+- **Docs.** SPEC.md §11.2–11.3 (the column function contract),
+  `docs/index.html`, and `examples/column_functions/`: a header, a plugin, a
+  script and a README that runs it in the REPL and as a compiled binary.
+  `scripts/ibex-build.sh` now also searches the script's own directory for
+  headers.
+- **Tests.** `E2E: a column function is called once over the rows` (one call
+  and one thread over 1000 rows at 8 threads; null in, null out),
+  `E2E: column function results and arguments are checked`, `REPL calls a
+  column function declared in an earlier statement`, `lower/codegen: a column
+  function is registered with a column wrapper`, and the parity effect case
+  `column_functions` (update, filter, a grouped aggregate, a categorical
+  string column, a null row).
 
 ### Slice 3: Python UDFs (sketch, to be planned once slice 2 lands)
 
@@ -415,5 +439,6 @@ calls may appear, null ownership and effects. Add an `.ibex` example and update
 - Backward-compatible parsing of the old comma-separated `nulls` string.
 - `Series<Enum>` and enum-typed extern parameters.
 - Parallel or streamed column functions (decision 6 lists what they need).
+- Decimal column functions (`Series<Decimal(p, s)>` arguments or results).
 - Moving other plugins to series arguments speculatively. CSV is the only
   required consumer of slice 1.

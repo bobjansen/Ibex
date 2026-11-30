@@ -2708,6 +2708,118 @@ TEST_CASE("E2E: a Series extern argument reaches the extern as one column", "[e2
     CHECK(received.size() == 3);
 }
 
+// A column function (`-> Series<T>`, SPEC.md Section 11.3) is called once over
+// the rows of a materialized input, on one thread, however many workers the
+// query has: every expression gate refuses an extern call, so the field is
+// evaluated whole (plans/extern-series-arguments-plan.md, decision 6).
+TEST_CASE("E2E: a column function is called once over the rows", "[e2e][extern][parallel]") {
+    const auto tables = make_wide_pipeline_table(1000);
+    std::atomic<std::size_t> calls{0};
+    std::atomic<std::size_t> rows_seen{0};
+    std::mutex threads_mutex;
+    std::set<std::thread::id> threads_seen;
+    runtime::ExternRegistry externs;
+    externs.register_column(
+        "twice", runtime::ScalarKind::Int,
+        [&](const runtime::ExternArgs& args,
+            std::size_t rows) -> std::expected<runtime::ExternColumn, std::string> {
+            calls.fetch_add(1, std::memory_order_relaxed);
+            rows_seen.fetch_add(rows, std::memory_order_relaxed);
+            {
+                const std::scoped_lock lock(threads_mutex);
+                threads_seen.insert(std::this_thread::get_id());
+            }
+            auto values = args.column_as<std::int64_t>(0);
+            if (!values.has_value()) {
+                return std::unexpected(values.error());
+            }
+            Column<std::int64_t> out;
+            out.reserve(rows);
+            for (const auto value : **values) {
+                out.push_back(value * 2);
+            }
+            // `qty` has null rows: the function owns them, here null in, null out.
+            return runtime::ExternColumn{.column = std::move(out),
+                                         .validity = args.columns_validity(rows)};
+        });
+    const std::string decl = "extern fn twice(x: Series<Int>) -> Series<Int> from \"twice.hpp\";\n";
+    auto parsed = parser::parse(decl + "t[update { n = twice(qty) }];");
+    REQUIRE(parsed.has_value());
+    auto lowered = parser::lower(*parsed);
+    REQUIRE(lowered.has_value());
+
+    runtime::ExecutionContext exec;
+    exec.parallel_grain = 7;
+    exec.parallel_threads = 8;
+    exec.parallel_min_rows = 0;
+    auto out = runtime::interpret(*lowered.value(), tables, nullptr, &externs, nullptr, exec);
+    REQUIRE(out.has_value());
+    CHECK(calls.load() == 1);
+    CHECK(rows_seen.load() == 1000);
+    CHECK(threads_seen.size() == 1);
+    const auto* qty = out->find_entry("qty");
+    const auto* n = out->find_entry("n");
+    REQUIRE(qty != nullptr);
+    REQUIRE(n != nullptr);
+    const auto& n_validity = n->validity;
+    REQUIRE(n_validity.has_value());
+    const auto& qtys = std::get<Column<std::int64_t>>(*qty->column);
+    const auto& ns = std::get<Column<std::int64_t>>(*n->column);
+    if (n_validity.has_value()) {
+        for (std::size_t row = 0; row < 1000; ++row) {
+            const bool valid = row % 7 != 3;
+            REQUIRE((*n_validity)[row] == valid);
+            if (valid) {
+                REQUIRE(ns[row] == qtys[row] * 2);
+            }
+        }
+    }
+}
+
+// What a column function returns is checked, and its arguments are checked
+// before it is called.
+TEST_CASE("E2E: column function results and arguments are checked", "[e2e][extern]") {
+    runtime::Table t;
+    t.add_column("x", Column<std::int64_t>{1, 2, 3});
+    runtime::TableRegistry tables;
+    tables.emplace("t", std::move(t));
+    runtime::ExternRegistry externs;
+    externs.register_column("short", runtime::ScalarKind::Int,
+                            [](const runtime::ExternArgs&,
+                               std::size_t) -> std::expected<runtime::ExternColumn, std::string> {
+                                return runtime::ExternColumn{.column = Column<std::int64_t>{1},
+                                                             .validity = {}};
+                            });
+    externs.register_column(
+        "strings", runtime::ScalarKind::Int,
+        [](const runtime::ExternArgs&,
+           std::size_t rows) -> std::expected<runtime::ExternColumn, std::string> {
+            Column<std::string> out;
+            for (std::size_t i = 0; i < rows; ++i) {
+                out.push_back("x");
+            }
+            return runtime::ExternColumn{.column = std::move(out), .validity = {}};
+        });
+    const std::string decl =
+        "extern fn short(x: Series<Int>) -> Series<Int> from \"f.hpp\";\n"
+        "extern fn strings(x: Series<Int>, k: Int = 1) -> Series<Int> from \"f.hpp\";\n";
+    const auto error = [&](const std::string& src) {
+        auto parsed = parser::parse(decl + src);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        if (!lowered.has_value()) {
+            return lowered.error().message;
+        }
+        auto result = runtime::interpret(*lowered.value(), tables, nullptr, &externs);
+        REQUIRE_FALSE(result.has_value());
+        return result.error();
+    };
+    CHECK(error("t[update { y = short(x) }];").contains("returned 1 rows for 3"));
+    CHECK(error("t[update { y = strings(x) }];").contains("not of Int64"));
+    CHECK(error("t[update { y = strings(x, k = x) }];").contains("same for every row"));
+    CHECK(error("t[update { y = strings([1, 2, 3]) }];").contains("not a list"));
+}
+
 TEST_CASE("E2E: categorical interpolation writes parallel string windows", "[e2e][parallel]") {
     constexpr std::size_t kRows = 1000;
     Column<Categorical>::codes_storage codes;

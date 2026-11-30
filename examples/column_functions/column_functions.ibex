@@ -1,0 +1,21 @@
+// Column functions: an extern declared `-> Series<T>` is called inside a clause
+// with whole columns of the clause's rows (SPEC.md Section 11.3).
+// See README.md in this directory for how to run it.
+
+extern fn stats::clamp(
+    x: Series<Float64>, lo: Float64 = 0.0, hi: Float64 = 1.0
+) -> Series<Float64> from "clamp.hpp";
+
+let returns = Table {
+    symbol = ["AAA", "AAA", "AAA", "BBB", "BBB", "BBB"],
+    ret = [0.012, -0.081, 0.004, 0.150, null, -0.020]
+};
+let cap = 0.05;
+
+// Clamp each return to +/- 5%; the null return stays null.
+let capped = returns[update { ret_capped = stats::clamp(ret, lo = -cap, hi = cap) }];
+
+// Inside an aggregate and a filter too.
+capped[filter stats::clamp(ret, -cap, cap) > -cap,
+       select { n = count(), mean_capped = mean(ret_capped) },
+       by symbol, order symbol];

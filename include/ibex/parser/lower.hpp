@@ -143,6 +143,10 @@ struct LowerContext {
     /// Names of extern functions whose first argument is a DataFrame.
     /// Populate before calling lower_expr so Stream sink calls can be validated.
     robin_hood::unordered_set<std::string> sink_externs;
+    /// Declarations of the externs that take or return a `Series<T>`: a column
+    /// function's arguments are bound and marked by declaration, and a
+    /// whole-value Series parameter is refused inside a clause.
+    robin_hood::unordered_map<std::string, const ExternDecl*> series_extern_decls;
     /// All in-scope lexical binding names (scalars, columns, models, functions,
     /// compile-time lists, table bindings). Used to suppress false positives when
     /// statically validating column references in `filter`/computed expressions:

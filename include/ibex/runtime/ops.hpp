@@ -193,6 +193,42 @@ template <ScalarKind Kind, class R>
     }
 }
 
+/// Column argument `index` of a column function, as the `const Column<T>&` the
+/// header's C++ function takes. Throws when it is not one (`call_column_extern`
+/// reports it).
+template <class T>
+[[nodiscard]] auto column_arg(const runtime::ExternArgs& args, std::size_t index)
+    -> const Column<T>& {
+    auto column = args.column_as<T>(index);
+    if (!column.has_value()) {
+        throw std::runtime_error(column.error());
+    }
+    return **column;
+}
+
+/// Call a compiled column function's C++ function for the interpreter (SPEC.md
+/// Section 11.3): `call` returns its `Column<T>`, and a row where any column
+/// argument is null is a null row of the result. A function that returns an
+/// `runtime::ExternColumn` sets its own validity instead. A thrown exception
+/// fails the call with `callee` and its message.
+template <ScalarKind Kind, class F>
+[[nodiscard]] auto call_column_extern(std::string_view callee, const runtime::ExternArgs& args,
+                                      std::size_t rows, F&& call)
+    -> std::expected<runtime::ExternColumn, std::string> {
+    try {
+        auto result = std::forward<F>(call)();
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(result)>,
+                                     runtime::ExternColumn>) {
+            return result;
+        } else {
+            return runtime::ExternColumn{.column = runtime::ColumnValue{std::move(result)},
+                                         .validity = args.columns_validity(rows)};
+        }
+    } catch (const std::exception& error) {
+        return std::unexpected(std::string(callee) + ": " + error.what());
+    }
+}
+
 /// Call a compiled extern's C++ function for the interpreter: `call` invokes it
 /// with its converted arguments. A thrown exception, including an argument of
 /// the wrong type, fails the call with `callee` and the exception's message

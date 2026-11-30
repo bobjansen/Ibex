@@ -1965,6 +1965,13 @@ enum class FloatCleanMode : std::uint8_t {
 /// columns, then the extern called once per row, in row order, with that row's
 /// arguments (a null one is rejected in front of the call). A table first
 /// argument is a table-producing extern call, made per row the same way.
+/// A column function's call over `range` (SPEC.md Section 11.3): its column
+/// arguments evaluated over the range and converted to their declared element
+/// kind, its scalar arguments evaluated once, one call, and the result checked
+/// against the range's length and the registered element kind.
+[[nodiscard]] auto eval_extern_column(const ir::CallExpr& call, const Table& input, RowRange range,
+                                      const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string>;
 [[nodiscard]] auto eval_extern_values(const ir::CallExpr& call, const Table& input, RowRange range,
                                       const ColumnEvalCtx& ctx)
     -> std::expected<std::vector<ScalarValue>, std::string>;

@@ -200,21 +200,63 @@ class ExternArgs {
         return nullptr;
     }
 
-    /// A `Series<T>` argument: one whole column, null-free (an extern never
-    /// receives a null, Section 11.2).
-    void push_column(std::shared_ptr<const ColumnValue> value) {
-        columns_.emplace_back(size(), std::move(value));
+    /// A `Series<T>` argument: one column. A whole-value argument is null-free
+    /// (an extern never receives a null, Section 11.2); a column function's
+    /// argument carries the rows' validity, absent when none is null.
+    void push_column(std::shared_ptr<const ColumnValue> value,
+                     std::optional<ValidityBitmap> validity = std::nullopt) {
+        columns_.push_back(ColumnSlot{
+            .position = size(), .column = std::move(value), .validity = std::move(validity)});
         slots_.emplace_back(std::nullopt);
     }
 
     /// The column at position `index`, or null when that argument is not a column.
     [[nodiscard]] auto column(std::size_t index) const -> std::shared_ptr<const ColumnValue> {
-        for (const auto& [position, value] : columns_) {
-            if (position == index) {
-                return value;
+        for (const auto& slot : columns_) {
+            if (slot.position == index) {
+                return slot.column;
             }
         }
         return nullptr;
+    }
+
+    /// The validity of the column at position `index`: null when the argument
+    /// is not a column or no row of it is null.
+    [[nodiscard]] auto column_validity(std::size_t index) const -> const ValidityBitmap* {
+        for (const auto& slot : columns_) {
+            if (slot.position == index) {
+                return slot.validity.has_value() ? &*slot.validity : nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    /// The rows where every column argument is valid -- what a column function
+    /// that maps nulls to nulls returns as its validity -- or nullopt when no
+    /// argument holds a null.
+    [[nodiscard]] auto columns_validity(std::size_t rows) const -> std::optional<ValidityBitmap> {
+        ValidityBitmap merged;
+        bool any = false;
+        for (const auto& slot : columns_) {
+            const auto& validity = slot.validity;
+            if (!validity.has_value()) {
+                continue;
+            }
+            if (!any) {
+                merged = ValidityBitmap(rows, true);
+                any = true;
+            }
+            const ValidityBitmap& bits = *validity;
+            for (std::size_t row = 0; row < rows && row < bits.size(); ++row) {
+                if (!bits[row]) {
+                    merged.set(row, false);
+                }
+            }
+        }
+        if (!any) {
+            return std::nullopt;
+        }
+        return merged;
     }
 
     /// The column at position `index` as `Column<T>`, or a message saying why it
@@ -252,7 +294,12 @@ class ExternArgs {
     std::vector<std::optional<ScalarValue>> slots_;
     std::vector<std::pair<std::size_t, ResourcePtr>> resources_;
     std::vector<std::pair<std::size_t, std::shared_ptr<const Table>>> tables_;
-    std::vector<std::pair<std::size_t, std::shared_ptr<const ColumnValue>>> columns_;
+    struct ColumnSlot {
+        std::size_t position = 0;
+        std::shared_ptr<const ColumnValue> column;
+        std::optional<ValidityBitmap> validity;
+    };
+    std::vector<ColumnSlot> columns_;
 };
 using ExternFn = std::function<std::expected<ExternValue, std::string>(const ExternArgs&)>;
 
@@ -286,7 +333,22 @@ enum class ExternReturnKind : std::uint8_t {
     Scalar,
     Table,
     Resource,  ///< returns a ResourcePtr; callable only on the statement path
+    Column,    ///< a column function: one column out per call (`register_column`)
 };
+
+/// What a column function returns: one column of exactly the rows it was given,
+/// and its validity (nullopt: no row is null).
+struct ExternColumn {
+    ColumnValue column;
+    std::optional<ValidityBitmap> validity;
+};
+
+/// A column function (SPEC.md Section 11.3): called once over a range of rows,
+/// with its `Series<T>` arguments as column slots of that many rows (and their
+/// validity) and its scalar arguments as scalars. `rows` is the range's length,
+/// so a function without column arguments still knows it.
+using ExternColumnFn =
+    std::function<std::expected<ExternColumn, std::string>(const ExternArgs&, std::size_t rows)>;
 
 /// A fitted model produced by a model plugin. `native` is an opaque,
 /// plugin-owned object (e.g. a LightGBM booster) wrapped in a shared_ptr whose
@@ -334,6 +396,9 @@ struct ExternFunction {
     /// of such a function defers the read: it takes the schema now and lets each
     /// query pull only the columns it needs (projection pushdown).
     ExternLazyTableFn lazy_table_func;
+    /// Set for a column function (`register_column`); `scalar_kind` is then
+    /// its result's element kind.
+    ExternColumnFn column_func;
     ExternReturnKind kind = ExternReturnKind::Scalar;
     std::optional<ScalarKind> scalar_kind;
     /// True when the first argument is a DataFrame rather than a scalar.
@@ -384,9 +449,23 @@ class ExternRegistry {
                                                         .chunk_consumer_func = {},
                                                         .chunked_table_func = {},
                                                         .lazy_table_func = {},
+                                                        .column_func = {},
                                                         .kind = ExternReturnKind::Scalar,
                                                         .scalar_kind = kind,
                                                     });
+    }
+
+    /// Register a column function (SPEC.md Section 11.3): an extern declared
+    /// `-> Series<T>`, called inside a clause once per range of rows. `element`
+    /// is T's kind; the runtime checks every result against it and against the
+    /// number of rows it passed.
+    void register_column(std::string name, ScalarKind element, ExternColumnFn func) {
+        use_host_runtime_state();
+        ExternFunction ef;
+        ef.column_func = std::move(func);
+        ef.kind = ExternReturnKind::Column;
+        ef.scalar_kind = element;
+        registry_.insert_or_assign(std::move(name), std::move(ef));
     }
 
     /// Register a table-returning extern function.
@@ -397,6 +476,7 @@ class ExternRegistry {
                                                                    .chunk_consumer_func = {},
                                                                    .chunked_table_func = {},
                                                                    .lazy_table_func = {},
+                                                                   .column_func = {},
                                                                    .kind = ExternReturnKind::Table,
                                                                    .scalar_kind = std::nullopt});
     }
@@ -412,6 +492,7 @@ class ExternRegistry {
                                                   .chunk_consumer_func = {},
                                                   .chunked_table_func = {},
                                                   .lazy_table_func = {},
+                                                  .column_func = {},
                                                   .kind = ExternReturnKind::Resource,
                                                   .scalar_kind = std::nullopt});
     }

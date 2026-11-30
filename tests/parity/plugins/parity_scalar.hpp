@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ibex::ext::pscalar {
@@ -62,6 +63,27 @@ inline auto table_of(const ibex::Column<std::int64_t>& values, std::int64_t scal
     ibex::runtime::Table table;
     table.add_column("v", std::move(scaled));
     return table;
+}
+
+/// Column functions (`-> Series<T>`), called once over a range of rows. A null
+/// row of an argument is a null row of the result; the value computed there is
+/// a placeholder.
+inline auto clip(const ibex::Column<double>& x, double lo, double hi) -> ibex::Column<double> {
+    ibex::Column<double> out;
+    out.reserve(x.size());
+    for (const double value : x) {
+        out.push_back(value < lo ? lo : (value > hi ? hi : value));
+    }
+    return out;
+}
+
+inline auto str_len(const ibex::Column<std::string>& s) -> ibex::Column<std::int64_t> {
+    ibex::Column<std::int64_t> out;
+    out.reserve(s.size());
+    for (const auto& text : s) {
+        out.push_back(static_cast<std::int64_t>(std::string_view{text}.size()));
+    }
+    return out;
 }
 
 }  // namespace ibex::ext::pscalar

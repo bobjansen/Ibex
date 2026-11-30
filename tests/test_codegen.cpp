@@ -144,6 +144,33 @@ read_tokens("a.csv", tokens = ["NA", "x\"y"], ns = more);
                         R"(std::int64_t(4)}))"));
 }
 
+TEST_CASE("lower/codegen: a column function is registered with a column wrapper",
+          "[codegen][extern]") {
+    const char* src = R"(
+extern fn clip(x: Series<Float64>, lo: Float64 = 0.0) -> Series<Float64> from "clip.hpp";
+let t = Table { x = [1.5, -2.0] };
+t[update { y = clip(x, lo = 1.0) }];
+)";
+    auto parsed = parser::parse(src);
+    REQUIRE(parsed.has_value());
+    auto lowered = parser::lower(*parsed);
+    REQUIRE(lowered.has_value());
+    codegen::Emitter::Config cfg;
+    cfg.scalar_externs = {{.name = "clip",
+                           .result = ScalarKind::Double,
+                           .param_types = {"double", "double"},
+                           .column = true,
+                           .series_params = {true, false}}};
+    const auto out = emit_to_string(**lowered, cfg);
+    CHECK(contains(out, "externs.register_column("));
+    CHECK(contains(out, "ibex::ops::call_column_extern<ibex::ScalarKind::Double>(\"clip\""));
+    CHECK(contains(out,
+                   "return clip(ibex::ops::column_arg<double>(args, 0), "
+                   "static_cast<double>(ibex::ops::ScalarArg{args.at(1)}));"));
+    // The call in the plan names its column argument as such.
+    CHECK(contains(out, "ibex::ops::fn_call(\"__column\""));
+}
+
 TEST_CASE("lower/codegen: no extern registry without scalar externs", "[codegen][extern]") {
     auto parsed = parser::parse("let t = Table { x = [1, 2] };\nt[update { y = x + 1 }];\n");
     REQUIRE(parsed.has_value());

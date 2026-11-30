@@ -1813,6 +1813,40 @@ read_tokens("a", nulls);)",
     CHECK(received.size() == 3);
 }
 
+// A column function (`-> Series<T>`) declared in one statement and called in a
+// clause of a later one: the REPL lowers each statement on its own, so the
+// declaration reaches the lowerer through the session (LowerContext).
+TEST_CASE("REPL calls a column function declared in an earlier statement", "[repl][extern]") {
+    std::vector<std::int64_t> received;
+    ibex::runtime::ExternRegistry registry;
+    registry.register_column(
+        "plus", ibex::runtime::ScalarKind::Int,
+        [&](const ibex::runtime::ExternArgs& args,
+            std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            auto values = args.column_as<std::int64_t>(0);
+            if (!values.has_value()) {
+                return std::unexpected(values.error());
+            }
+            const auto step = std::get<std::int64_t>(args.at(1));
+            ibex::Column<std::int64_t> out;
+            out.reserve(rows);
+            for (const auto value : **values) {
+                received.push_back(value);
+                out.push_back(value + step);
+            }
+            return ibex::runtime::ExternColumn{.column = std::move(out),
+                                               .validity = args.columns_validity(rows)};
+        });
+    REQUIRE(ibex::repl::execute_script(R"(
+extern fn plus(x: Series<Int>, step: Int = 1) -> Series<Int> from "fake.hpp";
+let t = Table { x = [1, 2, 3] };
+t[update { y = plus(x, step = 10) }][filter plus(y) > 12];
+)",
+                                       registry));
+    // update over all three rows, then the filter over the updated ones.
+    CHECK(received == std::vector<std::int64_t>{1, 2, 3, 11, 12, 13});
+}
+
 TEST_CASE("REPL rejects duplicate named arguments") {
     ibex::runtime::ExternRegistry registry;
     const char* src = R"(

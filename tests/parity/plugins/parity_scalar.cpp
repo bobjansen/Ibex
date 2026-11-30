@@ -10,6 +10,7 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -55,6 +56,31 @@ extern "C" IBEX_PLUGIN_EXPORT void ibex_register(ibex::runtime::ExternRegistry* 
         }
         return ExternValue{p::table_of(**values, std::get<std::int64_t>(args.at(1)))};
     });
+    // Column functions: null rows of an argument are null rows of the result,
+    // which is what a transpiled program's generated wrapper does too.
+    registry->register_column(
+        "pscalar::clip", ibex::ScalarKind::Double,
+        [](const ExternArgs& args,
+           std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            auto x = args.column_as<double>(0);
+            if (!x.has_value()) {
+                return std::unexpected("pscalar::clip: " + x.error());
+            }
+            return ibex::runtime::ExternColumn{
+                .column = p::clip(**x, std::get<double>(args.at(1)), std::get<double>(args.at(2))),
+                .validity = args.columns_validity(rows)};
+        });
+    registry->register_column(
+        "pscalar::str_len", ibex::ScalarKind::Int,
+        [](const ExternArgs& args,
+           std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            auto s = args.column_as<std::string>(0);
+            if (!s.has_value()) {
+                return std::unexpected("pscalar::str_len: " + s.error());
+            }
+            return ibex::runtime::ExternColumn{.column = p::str_len(**s),
+                                               .validity = args.columns_validity(rows)};
+        });
     registry->register_scalar(
         "pscalar::half_or_null", ibex::ScalarKind::Int, [](const ExternArgs& args) -> Result {
             const auto half = p::half_or_null(std::get<std::int64_t>(args.at(0)));

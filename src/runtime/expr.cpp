@@ -2359,6 +2359,11 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
         if (fn == nullptr) {
             return std::unexpected("unknown function in expression: " + call->callee);
         }
+        // A column function's result has the registered element kind; its
+        // arguments are checked when it runs.
+        if (fn->kind == ExternReturnKind::Column && fn->scalar_kind.has_value()) {
+            return expr_type_of_kind(*fn->scalar_kind);
+        }
         if (fn->kind != ExternReturnKind::Scalar || !fn->scalar_kind.has_value()) {
             return std::unexpected("function not usable in expression: " + call->callee);
         }
@@ -2987,8 +2992,13 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         }
         mode = *parsed;
     } else {
-        if (ctx.externs == nullptr || ctx.externs->find(call.callee) == nullptr) {
+        const auto* fn = ctx.externs == nullptr ? nullptr : ctx.externs->find(call.callee);
+        if (fn == nullptr) {
             return std::unexpected("unknown function in expression: " + call.callee);
+        }
+        // A column function: one call over the range, its column returned as is.
+        if (fn->kind == ExternReturnKind::Column) {
+            return eval_extern_column(call, input, range, ctx);
         }
         auto values = eval_extern_values(call, input, range, ctx);
         if (!values) {

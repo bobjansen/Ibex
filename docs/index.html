@@ -186,6 +186,15 @@
       recovered explicitly with <code>coalesce</code>.
     </p>
     <p class="section-sub">
+      Native functions extend expressions. An <code>extern fn</code> declared
+      <code>-&gt; Series&lt;T&gt;</code> is a column function: inside
+      <code>select</code>, <code>update</code> or <code>filter</code> it is
+      called with whole columns of the rows, such as
+      <code>t[update { px = clamp(price, hi = 500.0) }]</code>. A
+      <code>Series&lt;T&gt;</code> parameter of any other extern takes a list,
+      as in <code>csv::read(path, nulls = ["NA"])</code>.
+    </p>
+    <p class="section-sub">
       Sources are lazy: <code>let h = parquet::read(path)</code> reads nothing,
       and each query streams just the columns and rows it needs.
       <code>collect(h[select { a, b }])</code> materializes a table once when

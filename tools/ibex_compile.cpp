@@ -61,25 +61,51 @@ auto cpp_scalar_type(ibex::parser::ScalarType type) -> std::string {
     return "std::int64_t";
 }
 
-/// `decl` as an extern an expression may call row by row: a scalar result from
-/// scalar parameters only. Anything taking or returning a table, series or
-/// resource is not one.
+/// The element type of a `Series<T>` column argument: what `Column<T>` a column
+/// function receives (an Int32 or Float32 series is stored 64-bit).
+auto cpp_column_element(ibex::parser::ScalarType type) -> std::string {
+    using ibex::parser::ScalarType;
+    switch (type) {
+        case ScalarType::Int32:
+        case ScalarType::Int64:
+            return "std::int64_t";
+        case ScalarType::Float32:
+        case ScalarType::Float64:
+            return "double";
+        default:
+            return cpp_scalar_type(type);
+    }
+}
+
+/// `decl` as an extern an expression may call: a scalar result from scalar
+/// parameters (called row by row), or a column function, a `Series<T>` result
+/// from scalar and `Series<T>` parameters (called once over the rows). Anything
+/// taking or returning a table or resource is neither.
 auto scalar_extern(const ibex::parser::ExternDecl& decl)
     -> std::optional<ibex::codegen::Emitter::Config::ScalarExtern> {
     using Kind = ibex::parser::Type::Kind;
     const auto* result = std::get_if<ibex::parser::ScalarType>(&decl.return_type.arg);
-    if (decl.return_type.kind != Kind::Scalar || result == nullptr) {
+    const bool column = decl.return_type.kind == Kind::Series;
+    if ((decl.return_type.kind != Kind::Scalar && !column) || result == nullptr ||
+        (column && *result == ibex::parser::ScalarType::Decimal)) {
         return std::nullopt;
     }
     ibex::codegen::Emitter::Config::ScalarExtern ext{
-        .name = decl.name, .result = ibex::parser::scalar_kind_of(*result), .param_types = {}};
+        .name = decl.name,
+        .result = ibex::parser::scalar_kind_of(*result),
+        .param_types = {},
+        .column = column,
+        .series_params = {}};
     ext.param_types.reserve(decl.params.size());
+    ext.series_params.reserve(decl.params.size());
     for (const auto& param : decl.params) {
         const auto* type = std::get_if<ibex::parser::ScalarType>(&param.type.arg);
-        if (param.type.kind != Kind::Scalar || type == nullptr) {
+        const bool series = param.type.kind == Kind::Series;
+        if (type == nullptr || (param.type.kind != Kind::Scalar && !(column && series))) {
             return std::nullopt;
         }
-        ext.param_types.push_back(cpp_scalar_type(*type));
+        ext.param_types.push_back(series ? cpp_column_element(*type) : cpp_scalar_type(*type));
+        ext.series_params.push_back(series);
     }
     return ext;
 }

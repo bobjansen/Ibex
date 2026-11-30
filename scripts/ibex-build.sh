@@ -75,6 +75,9 @@ IBEX_INCS=(
     "-I$BUILD_DIR/_deps/robin_hood-src/src/include"
 )
 
+# A script's own extern headers sit next to it (`from "clamp.hpp"`).
+IBEX_INCS+=("-I$(cd "$(dirname "$IBEX_FILE")" && pwd)")
+
 # Bundled extern headers live under libs/<name> (e.g. libs/csv/csv.hpp).
 if [[ -d "$IBEX_ROOT/libs" ]]; then
     while IFS= read -r -d '' lib_dir; do

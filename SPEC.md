@@ -3770,8 +3770,9 @@ A plugin reads the argument with `args.column_as<T>(i)`, which yields an
 `ibex::Column<T>`. A transpiled program passes an `ibex::Column<T>` to the
 header's C++ function, which takes it as `const ibex::Column<T>&`.
 
-Return types may be scalar or table types (`DataFrame`, `TimeFrame`). Extern
-functions cannot return `Series`. Parameters and return types may also name a
+Return types may be scalar, `Series<T>` (a **column function**, Section 11.3),
+or table types (`DataFrame`, `TimeFrame`). Parameters and return types may also
+name a
 resource type declared with `extern type` (Section 11.5). A scalar return may be null; the caller
 receives a null scalar and the rules of Section 6.7 apply. An extern never
 receives a null argument — a null reaching a non-nullable parameter is rejected
@@ -3788,11 +3789,52 @@ let v = variance([1.0, 2.5, 4.0]);
 
 An extern whose parameters are all scalars is evaluated as a **scalar
 function** (applied element-wise) when it is called inside a clause, as `zscore`
-is above. An extern with a `Series<T>` parameter takes a whole value, so it is
-called only where a whole value is expected (a statement, a `let`, a table
-source), as `variance` is; calling it inside a clause is an error. Externs that
-reduce each group (`select { vol = variance(price) }, by symbol`) are not
-supported.
+is above. An extern with a `Series<T>` parameter that does not return a
+`Series` takes a whole value, so it is called only where a whole value is
+expected (a statement, a `let`, a table source), as `variance` is; calling it
+inside a clause is an error. Externs that reduce each group
+(`select { vol = variance(price) }, by symbol`) are not supported.
+
+**Column functions.** An extern declared `-> Series<T>` is a column function:
+it is called inside a clause (`select`, `update`, `filter`, an aggregate's
+argument) with whole columns rather than one value per row.
+
+```
+extern fn clamp(
+    x: Series<Float64>, lo: Float64 = 0.0, hi: Float64 = 1.0
+) -> Series<Float64> from "stats.hpp";
+
+trades[update { px = clamp(price, hi = 500.0) }];
+trades[filter clamp(price, 0.0, 500.0) > 100.0];
+trades[select { total = sum(clamp(price * qty, 0.0, 1e6)) }, by symbol];
+```
+
+- A `Series<T>` argument is an expression of the clause's rows, such as a
+  column or `price * qty`. Each call receives it as a column of the rows the call
+  covers. A string column is passed as `Series<String>` whether or not it is
+  stored categorical, and an integer column widens to `Series<Float64>`.
+- A scalar argument must be the same for every row: a literal, a `let` scalar,
+  or an expression over them. One that reads a column is an error.
+- The result has exactly as many rows as the call was given, of the declared
+  element type; anything else is an error.
+- The runtime may call the function once over all the rows or once per range of
+  them, in row order. A column function must give each row the same value
+  whichever way the rows are split, so a result that depends on other rows
+  (a cumulative sum, a rank, a normalization by the column's mean) is not a
+  column function. Today every call covers all the rows a clause evaluates,
+  serially.
+- **Nulls.** A plugin's column function receives each column argument's null
+  rows (`args.column_validity(i)`) and returns its result's
+  (`ExternColumn::validity`), so it decides what a null means.
+  `args.columns_validity(rows)` gives the usual rule: a row that is null in any
+  column argument is null in the result. A transpiled program calls the header's
+  C++ function with `const ibex::Column<T>&` arguments, it returns an
+  `ibex::Column<T>`, and that usual rule applies. To set its own nulls, the
+  function returns an `ibex::runtime::ExternColumn`.
+
+A plugin registers a column function with
+`registry->register_column("name", ScalarKind::<T>, fn)`, where `fn` takes the
+arguments and the row count and returns an `ExternColumn`.
 
 ### 11.4 REPL Plugin Loading
 

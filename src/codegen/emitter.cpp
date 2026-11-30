@@ -543,15 +543,27 @@ void Emitter::emit_extern_registration(std::ostream& out) const {
     for (const auto& name : called_externs_) {
         const auto& ext = *scalar_externs_.at(name);
         const std::string kind = "ibex::ScalarKind::" + scalar_kind_cpp(ext.result);
-        out << "        externs.register_scalar(\n";
-        out << "            \"" << escape_string(name) << "\", " << kind << ",\n";
-        out << "            [](const ibex::runtime::ExternArgs& args) {\n";
-        out << "                return ibex::ops::call_extern<" << kind << ">(\""
-            << escape_string(name) << "\", [&] {\n";
+        if (ext.column) {
+            out << "        externs.register_column(\n";
+            out << "            \"" << escape_string(name) << "\", " << kind << ",\n";
+            out << "            [](const ibex::runtime::ExternArgs& args, std::size_t rows) {\n";
+            out << "                return ibex::ops::call_column_extern<" << kind << ">(\""
+                << escape_string(name) << "\", args, rows, [&] {\n";
+        } else {
+            out << "        externs.register_scalar(\n";
+            out << "            \"" << escape_string(name) << "\", " << kind << ",\n";
+            out << "            [](const ibex::runtime::ExternArgs& args) {\n";
+            out << "                return ibex::ops::call_extern<" << kind << ">(\""
+                << escape_string(name) << "\", [&] {\n";
+        }
         out << "                    return " << cpp_extern_name(name) << "(";
         for (std::size_t i = 0; i < ext.param_types.size(); ++i) {
             if (i > 0) {
                 out << ", ";
+            }
+            if (ext.column && i < ext.series_params.size() && ext.series_params[i]) {
+                out << "ibex::ops::column_arg<" << ext.param_types[i] << ">(args, " << i << ")";
+                continue;
             }
             out << "static_cast<" << ext.param_types[i] << ">(ibex::ops::ScalarArg{args.at(" << i
                 << ")})";

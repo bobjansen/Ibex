@@ -3597,6 +3597,12 @@ auto build_lower_context(const runtime::TableRegistry& tables, const LazyTableRe
         if (!decl.params.empty() && decl.params[0].type.kind == parser::Type::Kind::DataFrame) {
             context.sink_externs.insert(name);
         }
+        if (decl.return_type.kind == parser::Type::Kind::Series ||
+            std::ranges::any_of(decl.params, [](const parser::Param& param) {
+                return param.type.kind == parser::Type::Kind::Series;
+            })) {
+            context.series_extern_decls.insert_or_assign(name, &decl);
+        }
     }
     // Supply every in-scope binding name so the lowerer can statically validate
     // column references in filter/computed expressions without false positives.

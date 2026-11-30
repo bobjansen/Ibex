@@ -7,6 +7,7 @@
 // runtime_entry.cpp (formerly chunked.cpp); declared in interpreter_internal.hpp.
 
 #include <ibex/core/column.hpp>
+#include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
@@ -20,8 +21,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -168,6 +171,150 @@ auto evaluate_extern_args(const std::vector<ir::Expr>& exprs, const ScalarRegist
     return args;
 }
 
+namespace {
+
+auto kind_name(ScalarKind kind) -> std::string_view {
+    switch (kind) {
+        case ScalarKind::Int:
+            return "Int64";
+        case ScalarKind::Double:
+            return "Float64";
+        case ScalarKind::Bool:
+            return "Bool";
+        case ScalarKind::String:
+            return "String";
+        case ScalarKind::Date:
+            return "Date";
+        case ScalarKind::Timestamp:
+            return "Timestamp";
+        case ScalarKind::Decimal:
+            return "Decimal";
+    }
+    return "?";
+}
+
+// Whether `column` holds elements of `kind`. A String may be stored either way.
+auto column_is_kind(const ColumnValue& column, ScalarKind kind) -> bool {
+    switch (kind) {
+        case ScalarKind::Int:
+            return std::holds_alternative<Column<std::int64_t>>(column);
+        case ScalarKind::Double:
+            return std::holds_alternative<Column<double>>(column);
+        case ScalarKind::Bool:
+            return std::holds_alternative<Column<bool>>(column);
+        case ScalarKind::String:
+            return std::holds_alternative<Column<std::string>>(column) ||
+                   std::holds_alternative<Column<Categorical>>(column);
+        case ScalarKind::Date:
+            return std::holds_alternative<Column<Date>>(column);
+        case ScalarKind::Timestamp:
+            return std::holds_alternative<Column<Timestamp>>(column);
+        case ScalarKind::Decimal:
+            return std::holds_alternative<Column<Decimal>>(column);
+    }
+    return false;
+}
+
+// `column` as the declared element kind of a column argument: a categorical
+// column decodes to strings (a plugin reads one string type), and an integer
+// column widens to Float64, as an integer argument does anywhere.
+auto as_declared_kind(ColumnValue column, ScalarKind kind) -> std::optional<ColumnValue> {
+    if (kind == ScalarKind::String) {
+        if (const auto* categorical = std::get_if<Column<Categorical>>(&column)) {
+            Column<std::string> strings;
+            strings.reserve(categorical->size());
+            for (std::size_t row = 0; row < categorical->size(); ++row) {
+                strings.push_back((*categorical)[row]);
+            }
+            return ColumnValue{std::move(strings)};
+        }
+    }
+    if (kind == ScalarKind::Double) {
+        if (const auto* ints = std::get_if<Column<std::int64_t>>(&column)) {
+            Column<double> doubles;
+            doubles.reserve(ints->size());
+            for (const auto value : *ints) {
+                doubles.push_back(static_cast<double>(value));
+            }
+            return ColumnValue{std::move(doubles)};
+        }
+    }
+    if (kind != ScalarKind::Decimal && column_is_kind(column, kind)) {
+        return column;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+auto eval_extern_column(const ir::CallExpr& call, const Table& input, RowRange range,
+                        const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
+    const auto* fn = ctx.externs == nullptr ? nullptr : ctx.externs->find(call.callee);
+    if (fn == nullptr || fn->kind != ExternReturnKind::Column || !fn->column_func ||
+        !fn->scalar_kind.has_value()) {
+        return std::unexpected("not a column function: " + call.callee);
+    }
+    const std::size_t rows = range.count;
+    ExternArgs args;
+    args.reserve(call.args.size());
+    for (std::size_t i = 0; i < call.args.size(); ++i) {
+        if (const auto* marker = ir::as_column_arg(*call.args[i])) {
+            const auto kind = ir::column_arg_kind(*marker);
+            auto value = evaluate_field(*marker->args[0], input, range, ctx);
+            if (!value.has_value()) {
+                return std::unexpected(std::move(value.error()));
+            }
+            if (!kind.has_value() || column_size(value->column) != rows) {
+                return std::unexpected(call.callee + ": argument " + std::to_string(i) +
+                                       " is not a column of the clause's rows");
+            }
+            auto column = as_declared_kind(std::move(value->column), *kind);
+            if (!column.has_value()) {
+                return std::unexpected(call.callee + ": argument " + std::to_string(i) +
+                                       " is not a column of " + std::string(kind_name(*kind)));
+            }
+            args.push_column(std::make_shared<const ColumnValue>(std::move(*column)),
+                             std::move(value->validity));
+            continue;
+        }
+        // A scalar argument is the same for every row: evaluated once, with no
+        // row to read. One that reads a column fails here.
+        auto value = evaluate_scalar_expr(*call.args[i], ctx.scalars, ctx.externs);
+        if (!value.has_value()) {
+            return std::unexpected(call.callee + ": argument " + std::to_string(i) +
+                                   " must be the same for every row (" + value.error() + ")");
+        }
+        if (is_null_scalar(*value)) {
+            return std::unexpected(call.callee + ": null argument in extern function call");
+        }
+        args.push_back(std::move(*value));
+    }
+    std::expected<ExternColumn, std::string> result = std::unexpected(call.callee + ": no result");
+    try {
+        result = fn->column_func(args, rows);
+    } catch (const std::exception& error) {
+        return std::unexpected(call.callee + ": " + error.what());
+    }
+    if (!result.has_value()) {
+        return std::unexpected(std::move(result.error()));
+    }
+    if (column_size(result->column) != rows) {
+        return std::unexpected(call.callee + ": returned " +
+                               std::to_string(column_size(result->column)) + " rows for " +
+                               std::to_string(rows));
+    }
+    if (result->validity.has_value() && result->validity->size() != rows) {
+        return std::unexpected(call.callee + ": returned a validity of the wrong length");
+    }
+    if (*fn->scalar_kind == ScalarKind::Decimal ||
+        !column_is_kind(result->column, *fn->scalar_kind)) {
+        return std::unexpected(call.callee + ": returned a column that is not of " +
+                               std::string(kind_name(*fn->scalar_kind)));
+    }
+    return ComputedColumn{.column = std::move(result->column),
+                          .validity = std::move(result->validity)};
+}
+
 auto eval_extern_values(const ir::CallExpr& call, const Table& input, RowRange range,
                         const ColumnEvalCtx& ctx)
     -> std::expected<std::vector<ScalarValue>, std::string> {
@@ -262,6 +409,9 @@ auto invoke_extern_call(const ir::ExternCallNode& ec, const ScalarRegistry* scal
     }
     if (fn->first_arg_is_table) {
         return std::unexpected("extern function requires a table input: " + ec.callee());
+    }
+    if (fn->kind == ExternReturnKind::Column) {
+        return std::unexpected(ec.callee() + " is a column function: call it inside a clause");
     }
     auto args = eval_extern_args(ec.args(), scalars, externs);
     if (!args.has_value()) {

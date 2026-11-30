@@ -72,14 +72,22 @@ class Emitter {
         /// forward the process argv to `IBEX_ARGS` before the query runs.
         bool forward_cli_args = false;
 
-        /// An extern with a scalar result and scalar parameters, which an
-        /// expression may call row by row (`t[update { y = f(x) }]`).
+        /// An extern an expression may call: a scalar function from scalar
+        /// parameters, called row by row (`t[update { y = f(x) }]`), or a column
+        /// function, called once over the rows (`-> Series<T>`).
         struct ScalarExtern {
             /// The Ibex name, as the IR's calls spell it (`a::f` or `f`).
             std::string name;
             ScalarKind result = ScalarKind::Int;
-            /// The C++ type each parameter converts to before the call, in order.
+            /// The C++ type each parameter converts to before the call, in order;
+            /// for a column function's `Series<T>` parameter, the element type T.
             std::vector<std::string> param_types;
+            /// A column function (`-> Series<T>`): `series_params[i]` marks the
+            /// parameters passed as `const ibex::Column<T>&`.
+            bool column = false;
+            // NOLINTNEXTLINE(readability-redundant-member-init): keeps designated
+            // initializers that omit it silent under -Wmissing-field-initializers.
+            std::vector<bool> series_params{};
         };
         /// The program's scalar externs. Those an emitted expression calls are
         /// registered in an ExternRegistry the program publishes through

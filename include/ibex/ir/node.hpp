@@ -304,6 +304,41 @@ inline constexpr std::string_view kSeriesKindArg = "__kind";
     return call != nullptr && call->callee == kSeriesArgCallee ? call : nullptr;
 }
 
+/// A `Series<T>` argument of a column function (an extern returning
+/// `Series<T>`, SPEC.md Section 11.3): `__column(expr, <null of T>)`, where
+/// `expr` is a row expression evaluated over the rows the call covers and the
+/// typed null names the declared element type. Lowering wraps every such
+/// argument, so the runtime tells column arguments from scalar ones without the
+/// declaration, and can convert a column to the declared element type.
+inline constexpr std::string_view kColumnArgCallee = "__column";
+
+[[nodiscard]] inline auto make_column_arg(Expr expr, ScalarKind kind) -> Expr {
+    CallExpr call;
+    call.callee = std::string(kColumnArgCallee);
+    call.args.push_back(make_expr_ptr(std::move(expr)));
+    call.args.push_back(make_expr_ptr(Expr{.node = Literal{.value = NullScalar{kind}}}));
+    return Expr{.node = std::move(call)};
+}
+
+/// `expr` as a column function's `Series<T>` argument, or null when it is not one.
+[[nodiscard]] inline auto as_column_arg(const Expr& expr) -> const CallExpr* {
+    const auto* call = std::get_if<CallExpr>(&expr.node);
+    return call != nullptr && call->callee == kColumnArgCallee && call->args.size() == 2 &&
+                   call->args[0] != nullptr && call->args[1] != nullptr
+               ? call
+               : nullptr;
+}
+
+/// The declared element kind of a column argument (`as_column_arg`).
+[[nodiscard]] inline auto column_arg_kind(const CallExpr& call) -> std::optional<ScalarKind> {
+    if (const auto* literal = std::get_if<Literal>(&call.args[1]->node)) {
+        if (const auto* null = std::get_if<NullScalar>(&literal->value)) {
+            return null->kind;
+        }
+    }
+    return std::nullopt;
+}
+
 /// The element kind of a `Series<T>` argument (`as_series_arg`).
 [[nodiscard]] inline auto series_arg_kind(const CallExpr& call) -> std::optional<ScalarKind> {
     for (const auto& named : call.named_args) {

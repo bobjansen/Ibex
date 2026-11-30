@@ -57,10 +57,18 @@ metadata.version.provider = "scikit_build_core.metadata.setuptools_scm"
 # Arrow's deep object paths under the CI checkout overrun MSVC's 260-character
 # path limit; build at the root of the checkout's drive there (same drive, so
 # ccache can still rewrite source paths relative to the build directory).
+# One directory for every Python version: only the bridge depends on the
+# interpreter, so wheels 2..N re-run CMake and rebuild just ibex_pyarrow
+# instead of Arrow, Thrift, Boost and Ibex again. Per-wheel directories
+# (/ibx/{wheel_tag}) also defeated ccache here, because MSVC's preprocessed
+# output names generated headers by their absolute build-directory path:
+# a release with changed sources compiled everything four times, ~18 min
+# per wheel. Each wheel's test imports the installed extension, so one built
+# against the wrong interpreter fails there.
 [[tool.scikit-build.overrides]]
 if.platform-system = "^win32"
 if.env.CIBUILDWHEEL = true
-build-dir = "/ibx/{wheel_tag}"
+build-dir = "/ibx/wheel"
 
 [tool.scikit-build.cmake.define]
 IBEX_MINIMAL_RUNTIME = "ON"

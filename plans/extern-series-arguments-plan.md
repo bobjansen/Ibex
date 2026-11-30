@@ -474,8 +474,10 @@ the bridge instead of a plugin.
   fails, and the bridge re-raises the original exception once the query stops,
   as `execute_pipeline_stream` does for `on_batch`. KeyboardInterrupt during a
   UDF stops the query.
-- **Scheduling.** Serial, unchanged. The GIL makes parallel Python pointless
-  anyway, and a Python function may hold state between calls.
+- **Scheduling.** Serial, unchanged, for the first version. The assumption
+  that "the GIL makes parallel Python pointless" was **wrong** (measured in 3.5):
+  NumPy ufuncs release the GIL, so Polars' per-morsel `map_batches` calls
+  overlap. Opt-in parallel calls are follow-up 3.6.
 - **No ibex_compile path.** Python UDFs exist only where Python runs the query.
 
 #### Phases
@@ -592,28 +594,89 @@ naming the cause and the Polars version the expressions are built against.
 UDFs is unaffected. Tested: passes here; with the plugin path pointed at a
 non-library, both the check and `udf()` raise.
 
-**3.4 Unmodified Polars UDFs: the plan split (opt-in).** For stock
-`map_batches` / `map_elements`, which the visitor cannot see:
-`IbexEngine(udfs="polars")` collects through Polars with a `post_opt_callback`.
-That callback walks the optimized plan, finds the largest subtrees Ibex can
-translate, and replaces each with an Ibex-executed scan
-(`NodeTraverser.set_udf`). Polars then runs the UDFs and everything above them.
-Measured 2026-11-30: `set_udf` replaced an interior subtree (filter plus
-arithmetic below a `map_batches`) under both Polars engines, with results
-equal to Polars'. The work:
-1. `Adapter` accepts an existing visitor.
-2. One bottom-up pass marks translatable subtrees, instead of recompiling per
-   node.
-3. `explain()` shows the split.
-4. Default stays strict, so benchmarks still prove native execution.
+**3.4 Unmodified Polars UDFs — DEFERRED 2026-11-30.** Running stock
+`map_batches` / `map_elements` code on `IbexEngine` is not needed while
+`ibex_polars.udf` covers the native case: rewriting `map_batches(f)` as
+`ibex_polars.udf(f, dtype)(...)` keeps the whole query in Ibex. Two routes
+exist for later:
 
-**3.5 Docs and measurement.**
-- `python/ibex/README.md` and `python/ibex_polars/README.md` get a UDF section
-  (contract, nulls, types, the IbexEngine-only rule, the split mode), and
-  `ibex_polars`' "Scope" stops listing UDFs as out of scope.
-- One benchmark compares a numpy UDF in `with_columns` on `IbexEngine` (native
-  UDF) with Polars streaming `map_batches`, at 1 and 8 threads, reporting the
-  crossing cost per call.
+- **Upstream visitor change (preferred if it lands).** Polars' visitor refuses
+  these functions on purpose. On `main`,
+  `crates/polars-python/src/lazyframe/visitor/expr_nodes.rs` has
+  `AExpr::AnonymousFunction { .. } => Err(PyNotImplementedError::new_err("anonymousfunction"))`,
+  and `nodes.rs` returns "opaque python mapfunction" / "opaque rust
+  mapfunction" for `FunctionIR::OpaquePython` / `Opaque`. Polars closed both
+  GPU-engine reports and pointed them at cuDF
+  ([pola-rs/polars#27338](https://github.com/pola-rs/polars/issues/27338), not
+  planned, April 2026;
+  [#30189](https://github.com/pola-rs/polars/issues/30189), duplicate, November
+  2026). cuDF's open request
+  ([NVIDIA/cudf#23190](https://github.com/NVIDIA/cudf/issues/23190), July 2026,
+  no PRs) names the same gap ("a small internal polars change, not API. The
+  Rust IR visitor won't expose the UDF node to Python"), and its maintainers
+  are lukewarm. If the visitor ever returns the Python callable, IbexEngine can
+  run stock UDFs natively through the 3.0 bridge, with no split. Ibex could
+  propose that change upstream, with cuDF's request as support.
+- **The plan split (opt-in fallback).** `IbexEngine(udfs="polars")` would
+  collect through Polars with a `post_opt_callback`. The callback marks the
+  largest subtrees Ibex can translate (one bottom-up pass, with `Adapter` given
+  Polars' visitor) and replaces each with an Ibex-executed scan
+  (`NodeTraverser.set_udf`). Polars runs the UDFs and everything above them,
+  and `explain()` shows the split. Measured 2026-11-30: `set_udf` replaced an
+  interior subtree under both Polars engines, with results equal to Polars'.
+  This is a partial fallback, which the README rules out today, and the same
+  mechanism could offload any unsupported node. Taking it up is a product
+  decision. Strict mode would stay the default.
+
+**3.5 Docs and measurement — DONE 2026-11-30.**
+- Docs: UDF sections in `python/ibex/README.md` (3.1) and
+  `python/ibex_polars/README.md` (3.2, 3.3), the latter with the benchmark
+  commands. `docs/polars-engine.html` lists `ibex_polars.udf` as supported, and
+  its "Not yet" names stock `map_batches` / `map_elements` with the reason.
+- Benchmark: `python/bench_polars_udf.py`. A NumPy UDF (`log1p(abs(x))`) and
+  an identity UDF over 10M Float64 rows, in `with_columns` + sum and in a
+  grouped sum. `ibex_polars.udf` on IbexEngine is compared with
+  `map_batches(..., is_elementwise=True)` on Polars streaming, results checked
+  equal, engines interleaved, medians of 9. The identity rows also time the
+  query without the UDF. Release build, quiet box, even-CPU taskset,
+  2026-11-30:
+
+  | ms (10M rows) | Ibex UDF | Polars map_batches | Ibex, no UDF |
+  | --- | ---: | ---: | ---: |
+  | log_abs, with_columns+sum, 1 thread | 207.0 | 152.4 | |
+  | log_abs, group_by sum, 1 thread | 224.8 | 217.6 | |
+  | identity, with_columns+sum, 1 thread | 61.7 | 5.9 | 7.6 |
+  | identity, group_by sum, 1 thread | 78.6 | 68.9 | 25.0 |
+  | log_abs, with_columns+sum, 8 threads | 199.6 | 23.3 | |
+  | log_abs, group_by sum, 8 threads | 203.9 | 41.5 | |
+  | identity, with_columns+sum, 8 threads | 56.1 | 2.6 | 1.7 |
+  | identity, group_by sum, 8 threads | 63.5 | 15.2 | 7.8 |
+
+- **Findings.** The native UDF is slower than Polars `map_batches` today:
+  - **Crossing cost.** About 54 ms per 10M Float64 rows (about 5 ns per row;
+    identity 61.7 against 7.6 ms without the UDF). Timed from inside the UDF:
+    50 ms pass before it is entered and 11 ms after it returns. Polars' own
+    conversions (`to_arrow`, `pl.Series(arrow)`, `pa.table`) cost nothing. So
+    the cost is Ibex's copies: `evaluate_field` materializing the column, the
+    bridge copying it into a one-column `Table`, and `combine_chunks`; on the
+    way back, `try_build_runtime_table_from_arrow`'s import.
+  - **No parallelism.** At 8 threads Polars runs the elementwise UDF per
+    morsel, and NumPy releases the GIL, so the calls overlap: 23 ms against
+    Ibex's single serial call of about 200 ms.
+
+**3.6 Follow-ups (from 3.5's measurements).**
+1. **Zero-copy crossing.**
+   - Borrow a bare column argument instead of materializing it.
+   - Share the column into the export `Table`; `ColumnEntry` wants
+     `shared_ptr<ColumnValue>`, the slot holds `shared_ptr<const ColumnValue>`.
+   - Take `chunk(0)` instead of `combine_chunks` for a single chunk.
+   - Import the result without a copy where Arrow's layout allows.
+   - Target: identity within a few ms of no UDF.
+2. **Opt-in parallel calls.** For example `udf(..., parallel=True)`, for
+   functions that are stateless and release the GIL (NumPy ufuncs). This needs
+   decision 6's prerequisites: a flag the expression gates read, and calls per
+   morsel. Re-run `bench_polars_udf.py` at 8 threads to compare with Polars'
+   morsel-parallel `map_batches`.
 
 #### Risks
 

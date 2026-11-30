@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/column.hpp>
+
 #include <CLI/CLI.hpp>
 
 #include <algorithm>
@@ -11,6 +13,7 @@
 #include <limits>
 #include <ratio>
 #include <string>
+#include <vector>
 
 #include "../libs/csv/csv.hpp"
 
@@ -18,7 +21,7 @@ int main(int argc, char** argv) {
     CLI::App app{"Benchmark csv::read() in isolation"};
 
     std::string input = "examples/measurements.txt";
-    std::string nulls;
+    std::vector<std::string> nulls;
     std::string delimiter = ",";
     bool has_header = true;
     std::string schema;
@@ -26,7 +29,8 @@ int main(int argc, char** argv) {
     int iters = 5;
 
     app.add_option("--input", input, "CSV file to read");
-    app.add_option("--nulls", nulls, "Comma-separated null tokens");
+    app.add_option("--nulls", nulls,
+                   "A field value read as null (repeatable; <empty> for an empty field)");
     app.add_option("--delimiter", delimiter, "Single-character CSV delimiter");
     app.add_flag("--no-header", has_header, "Treat input as headerless")->default_val(false);
     app.add_option("--schema", schema, "Schema hint, e.g. 'cat,f64' or 'name:cat,temp:f64'");
@@ -37,8 +41,13 @@ int main(int argc, char** argv) {
 
     has_header = !app.get_option("--no-header")->as<bool>();
 
+    ibex::Column<std::string> null_tokens;
+    for (const auto& token : nulls) {
+        null_tokens.push_back(token);
+    }
+
     for (int i = 0; i < warmup; ++i) {
-        (void)ibex::ext::csv::read(input, nulls, delimiter, has_header, schema);
+        (void)ibex::ext::csv::read(input, null_tokens, delimiter, has_header, schema);
     }
 
     double total_ms = 0.0;
@@ -49,7 +58,7 @@ int main(int argc, char** argv) {
 
     for (int i = 0; i < iters; ++i) {
         const auto start = std::chrono::steady_clock::now();
-        auto table = ibex::ext::csv::read(input, nulls, delimiter, has_header, schema);
+        auto table = ibex::ext::csv::read(input, null_tokens, delimiter, has_header, schema);
         const auto end = std::chrono::steady_clock::now();
         const double elapsed_ms = std::chrono::duration<double, std::milli>(end - start).count();
         total_ms += elapsed_ms;

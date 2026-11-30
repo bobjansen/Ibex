@@ -109,9 +109,9 @@ ensure_optiver_parquet <- function(train_csv, train_parquet, plugin_paths, repo_
   on.exit(unlink(stage_script), add = TRUE)
 
   script_lines <- c(
-    'extern fn csv::read(path: String, nulls: String) -> DataFrame from "csv.hpp";',
+    'extern fn csv::read(path: String, nulls: Series<String>) -> DataFrame from "csv.hpp";',
     'extern fn parquet::write(df: DataFrame, path: String) -> Int from "parquet.hpp";',
-    sprintf('let train = csv::read("%s", "<empty>");', escape_ibex_string(train_csv)),
+    sprintf('let train = csv::read("%s", ["<empty>"]);', escape_ibex_string(train_csv)),
     sprintf('parquet::write(train, "%s");', escape_ibex_string(train_parquet)),
     'train[select { rows = count() }];'
   )

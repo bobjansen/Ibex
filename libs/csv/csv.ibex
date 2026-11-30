@@ -1,7 +1,8 @@
 namespace csv {
 
 // Read a CSV file into a DataFrame.
-// `nulls` marks matching cells as null; the default keeps empty fields as strings.
+// `nulls` lists field values read as null, each matched exactly; "<empty>"
+// stands for an empty field. The default `[]` keeps empty fields as strings.
 // `delimiter` defaults to ",".
 // `has_header` controls whether the first row contains column names.
 // `schema` optionally supplies explicit column types ("name:type" or a bare
@@ -10,7 +11,7 @@ namespace csv {
 // columns they use (see SPEC.md, Section 12.1).
 extern fn read(
     path: String,
-    nulls: String = "",
+    nulls: Series<String> = [],
     delimiter: String = ",",
     has_header: Bool = true,
     schema: String = ""

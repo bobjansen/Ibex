@@ -71,13 +71,13 @@ TEST_CASE("lower/codegen: table extern named args are bound before emission", "[
     const char* src = R"(
 extern fn csv::read(
     path: String,
-    nulls: String = "",
+    nulls: Series<String> = [],
     delimiter: String = ",",
     has_header: Bool = true,
     schema: String = ""
 ) -> DataFrame from "csv.hpp";
 
-csv::read("employees.csv", nulls = "<empty>", schema = "id:int,name:str");
+csv::read("employees.csv", nulls = ["<empty>"], schema = "id:int,name:str");
 )";
 
     auto parsed = parser::parse(src);
@@ -86,7 +86,9 @@ csv::read("employees.csv", nulls = "<empty>", schema = "id:int,name:str");
     REQUIRE(lowered.has_value());
 
     auto out = emit_to_string(**lowered);
-    CHECK(contains(out, R"(csv::read("employees.csv", "<empty>", ",", 1, "id:int,name:str"))"));
+    CHECK(contains(
+        out,
+        R"(csv::read("employees.csv", ibex::Column<std::string>{std::string("<empty>")}, ",", 1, "id:int,name:str"))"));
 }
 
 TEST_CASE("lower/codegen: scalar externs an expression calls are registered", "[codegen][extern]") {
@@ -123,6 +125,23 @@ t[update { y = twice(x) }][select { y, tag = label(s, n) }];
     CHECK(contains(out, "ibex::ops::set_externs(&registry);"));
     // Registered after `main`, which calls it before the query runs.
     CHECK(out.find("int main()") < out.find("static void _ibex_register_externs() {"));
+}
+
+TEST_CASE("lower/codegen: a Series extern argument is emitted as one column", "[codegen][extern]") {
+    const char* src = R"(
+extern fn read_tokens(path: String, tokens: Series<String> = [], ns: Series<Int> = [])
+    -> DataFrame from "fake.hpp";
+let more = [3, 4];
+read_tokens("a.csv", tokens = ["NA", "x\"y"], ns = more);
+)";
+    auto parsed = parser::parse(src);
+    REQUIRE(parsed.has_value());
+    auto lowered = parser::lower(*parsed);
+    REQUIRE(lowered.has_value());
+    const auto out = emit_to_string(**lowered);
+    CHECK(contains(out, R"(read_tokens("a.csv", ibex::Column<std::string>{std::string("NA"), )"
+                        R"(std::string("x\"y")}, ibex::Column<std::int64_t>{std::int64_t(3), )"
+                        R"(std::int64_t(4)}))"));
 }
 
 TEST_CASE("lower/codegen: no extern registry without scalar externs", "[codegen][extern]") {

@@ -140,7 +140,8 @@ TEST_CASE("Read CSV - schema-hinted categorical preserves single code per distin
         }
     }
 
-    auto table = ibex::ext::csv::read(path.string(), /*null_spec=*/"", /*delimiter=*/",",
+    auto table = ibex::ext::csv::read(path.string(), /*nulls=*/ibex::Column<std::string>{},
+                                      /*delimiter=*/",",
                                       /*has_header=*/true, /*schema=*/"symbol:cat,price:int");
     const auto* sym_col = std::get_if<ibex::Column<ibex::Categorical>>(table.find("symbol"));
     REQUIRE(sym_col != nullptr);
@@ -292,11 +293,36 @@ TEST_CASE("Read CSV - RFC 4180 escaped quotes inside quoted field") {
     REQUIRE(get_string_at(table, "msg", 1) == "world");
 }
 
-TEST_CASE("Read CSV - nullable parsing via null spec") {
+// Each `nulls` element is one field value, matched exactly: a comma is part of
+// the value (the old comma-separated spec could not say this), spaces are not
+// trimmed, case matters, duplicates are harmless, and "" means an empty field
+// just as "<empty>" does.
+TEST_CASE("Read CSV - nulls list elements match exactly", "[csv]") {
+    auto path = tmp("ibex_test_nulls_exact.csv");
+    write_text_file(path, "k,note\n1,\"a,b\"\n2,\" a,b\"\n3,NA\n4,na\n5,\n6,keep\n");
+
+    const auto null_rows = [&](const ibex::Column<std::string>& nulls) {
+        const auto table = ibex::ext::csv::read(path.string(), nulls);
+        REQUIRE(table.rows() == 6);
+        std::string out;
+        for (std::size_t row = 0; row < 6; ++row) {
+            out += is_null_at(table, "note", row) ? '1' : '0';
+        }
+        return out;
+    };
+    CHECK(null_rows({"a,b"}) == "100000");
+    CHECK(null_rows({" a,b"}) == "010000");
+    CHECK(null_rows({"NA", "NA"}) == "001000");
+    CHECK(null_rows({"<empty>"}) == "000010");
+    CHECK(null_rows({""}) == "000010");
+    CHECK(null_rows({}) == "000000");
+}
+
+TEST_CASE("Read CSV - nullable parsing via a nulls list") {
     auto path = tmp("ibex_test_nullable_parse.csv");
     write_text_file(path, "price,qty,note\n10,1,ok\n,2,NA\n30,NA,\n");
 
-    auto table = ibex::ext::csv::read(path.string(), "<empty>,NA");
+    auto table = ibex::ext::csv::read(path.string(), ibex::Column<std::string>{"<empty>", "NA"});
     REQUIRE(table.rows() == 3);
 
     const auto* prices = std::get_if<ibex::Column<std::int64_t>>(table.find("price"));
@@ -332,7 +358,7 @@ TEST_CASE("Read CSV - custom delimiter preserves quoted commas and numeric infer
     auto path = tmp("ibex_test_semicolon.csv");
     write_text_file(path, "station;temp\n\"Washington, D.C.\";12.5\nAmsterdam;-1.0\n");
 
-    auto table = ibex::ext::csv::read(path.string(), "", ";");
+    auto table = ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ";");
     REQUIRE(table.rows() == 2);
     REQUIRE(get_string_at(table, "station", 0) == "Washington, D.C.");
     REQUIRE(get_string_at(table, "station", 1) == "Amsterdam");
@@ -347,7 +373,7 @@ TEST_CASE("Read CSV - no-header mode numbers columns and infers types") {
     auto path = tmp("ibex_test_no_header_semicolon.csv");
     write_text_file(path, "\"Washington, D.C.\";12.5\nAmsterdam;-1.0\n");
 
-    auto table = ibex::ext::csv::read(path.string(), "", ";", false);
+    auto table = ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ";", false);
     REQUIRE(table.rows() == 2);
     REQUIRE(get_string_at(table, "col1", 0) == "Washington, D.C.");
     REQUIRE(get_string_at(table, "col1", 1) == "Amsterdam");
@@ -362,7 +388,8 @@ TEST_CASE("Read CSV - schema hint forces categorical and double types") {
     auto path = tmp("ibex_test_schema_hint.csv");
     write_text_file(path, "Amsterdam;12.5\nBerlin;-1.0\nAmsterdam;3.25\n");
 
-    auto table = ibex::ext::csv::read(path.string(), "", ";", false, "cat,f64");
+    auto table =
+        ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ";", false, "cat,f64");
     REQUIRE(table.rows() == 3);
     const auto* stations = std::get_if<ibex::Column<ibex::Categorical>>(table.find("col1"));
     REQUIRE(stations != nullptr);
@@ -381,7 +408,8 @@ TEST_CASE("Read CSV - schema hint named columns override inference") {
     auto path = tmp("ibex_test_schema_hint_named.csv");
     write_text_file(path, "id,code\n1,100\n2,200\n3,300\n");
 
-    auto table = ibex::ext::csv::read(path.string(), "", ",", true, "code:str");
+    auto table =
+        ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", true, "code:str");
     const auto* codes = std::get_if<ibex::Column<std::string>>(table.find("code"));
     REQUIRE(codes != nullptr);
     REQUIRE((*codes)[0] == "100");
@@ -396,15 +424,17 @@ TEST_CASE("Read CSV - schema hint parse failure throws") {
     auto path = tmp("ibex_test_schema_hint_fail.csv");
     write_text_file(path, "x\nnot_a_number\n");
 
-    REQUIRE_THROWS_AS(ibex::ext::csv::read(path.string(), "", ",", true, "f64"),
-                      std::runtime_error);
+    REQUIRE_THROWS_AS(
+        ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", true, "f64"),
+        std::runtime_error);
 }
 
 TEST_CASE("Read CSV - schema hint 'date' parses YYYY-MM-DD into days-since-epoch") {
     auto path = tmp("ibex_test_schema_hint_date.csv");
     write_text_file(path, "id,d\n1,1970-01-01\n2,1996-03-13\n3,2026-07-12\n");
 
-    auto table = ibex::ext::csv::read(path.string(), "", ",", true, "d:date");
+    auto table =
+        ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", true, "d:date");
     const auto* dates = std::get_if<ibex::Column<ibex::Date>>(table.find("d"));
     REQUIRE(dates != nullptr);
     REQUIRE((*dates)[0].days == 0);
@@ -416,8 +446,9 @@ TEST_CASE("Read CSV - schema hint 'date' parse failure throws") {
     auto path = tmp("ibex_test_schema_hint_date_fail.csv");
     write_text_file(path, "d\nnot-a-date\n");
 
-    REQUIRE_THROWS_AS(ibex::ext::csv::read(path.string(), "", ",", true, "date"),
-                      std::runtime_error);
+    REQUIRE_THROWS_AS(
+        ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", true, "date"),
+        std::runtime_error);
 }
 
 TEST_CASE(
@@ -567,13 +598,15 @@ TEST_CASE("Write CSV - null values written as empty fields") {
     auto src_path = tmp("ibex_test_write_nulls_src.csv");
     write_text_file(src_path, "price,note\n10,ok\n,NA\n30,\n");
 
-    auto original = ibex::ext::csv::read(src_path.string(), "<empty>,NA");
+    auto original =
+        ibex::ext::csv::read(src_path.string(), ibex::Column<std::string>{"<empty>", "NA"});
     auto out_path = tmp("ibex_test_write_nulls_out.csv");
     auto rows_written = ibex::ext::csv::write(original, out_path.string());
     REQUIRE(rows_written == 3);
 
     // Re-read with the same null spec to verify round-trip.
-    auto reread = ibex::ext::csv::read(out_path.string(), "<empty>,NA");
+    auto reread =
+        ibex::ext::csv::read(out_path.string(), ibex::Column<std::string>{"<empty>", "NA"});
     REQUIRE(reread.rows() == 3);
     REQUIRE_FALSE(is_null_at(reread, "price", 0));
     REQUIRE(is_null_at(reread, "price", 1));
@@ -603,8 +636,8 @@ TEST_CASE("Write CSV - empty table writes only header") {
 TEST_CASE("empty chunked CSV retains typed columns", "[schema][csv]") {
     const auto path = tmp("ibex_test_empty_chunked_schema.csv");
     write_text_file(path, "");
-    const auto eager =
-        ibex::ext::csv::read(path.string(), "", ",", false, "v:i64,s:string,d:date,c:cat");
+    const auto eager = ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", false,
+                                            "v:i64,s:string,d:date,c:cat");
     REQUIRE(eager.columns.size() == 4);
     CHECK(eager.rows() == 0);
     CHECK(std::holds_alternative<ibex::Column<std::int64_t>>(*eager.find("v")));

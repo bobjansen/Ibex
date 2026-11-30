@@ -190,14 +190,15 @@ cmake --build build-release
           <h3>Tell the reader how missing values are written</h3>
           <p>
             CSV files often use empty fields, <code>NA</code>, or
-            <code>null</code>. Pass a comma-separated null specification when
-            those tokens should become typed nulls instead of strings.
+            <code>null</code>. Pass <code>nulls</code> a list of those values
+            when they should become typed nulls instead of strings;
+            <code>"&lt;empty&gt;"</code> stands for an empty field.
           </p>
         </div>
         <div class="tour-code">
 <pre><code><span class="kw">let</span> cars_with_nulls = <span class="fn-name">csv::read</span>(
     <span class="str">"cars.csv"</span>,
-    nulls = <span class="str">"&lt;empty&gt;,NA,null"</span>
+    nulls = [<span class="str">"&lt;empty&gt;"</span>, <span class="str">"NA"</span>, <span class="str">"null"</span>]
 );</code></pre>
         </div>
       </div>

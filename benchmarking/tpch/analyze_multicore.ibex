@@ -27,7 +27,7 @@
 
 extern fn csv::read(
     path: String,
-    nulls: String = "",
+    nulls: Series<String> = [],
     delimiter: String = ",",
     has_header: Bool = true,
     schema: String = ""
@@ -44,7 +44,7 @@ let pl_fw      = scalar(args[filter name == "polars", select { value }]);
 let commit_sel = coalesce(scalar(args[filter name == "commit", select { value }]), "");
 
 // history.tsv and the per-run *.tsv files are tab-separated.
-let raw0 = csv::read(path, "", "\t", true, "");
+let raw0 = csv::read(path, delimiter = "\t");
 let raw = raw0[filter { commit_sel == "" || commit == commit_sel }];
 
 // Collapse every run / re-measure for this scale factor to one number per query.

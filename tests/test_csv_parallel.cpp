@@ -7,6 +7,7 @@
 // parallel with tiny ranges -- and compares the tables with the parity
 // predicate.
 
+#include <ibex/core/column.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/table_compare.hpp>
 
@@ -21,6 +22,8 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -41,14 +44,19 @@ struct ReadResult {
     std::string error;
 };
 
-auto read_with(const std::filesystem::path& path, bool serial, std::string_view nulls,
-               bool has_header, std::string_view schema) -> ReadResult {
+auto read_with(const std::filesystem::path& path, bool serial,
+               const std::vector<std::string>& nulls, bool has_header, std::string_view schema)
+    -> ReadResult {
     set_env("IBEX_CSV_SERIAL", serial ? "1" : nullptr);
     set_env("IBEX_CSV_PARALLEL_MIN_BYTES", "1");
     set_env("IBEX_CSV_PARALLEL_RANGE_BYTES", "997");
     ReadResult out;
     try {
-        out.table = ibex::ext::csv::read(path.string(), nulls, ",", has_header, schema);
+        ibex::Column<std::string> tokens;
+        for (const auto& token : nulls) {
+            tokens.push_back(token);
+        }
+        out.table = ibex::ext::csv::read(path.string(), tokens, ",", has_header, schema);
     } catch (const std::exception& e) {
         out.error = e.what();
     }
@@ -60,8 +68,9 @@ auto read_with(const std::filesystem::path& path, bool serial, std::string_view 
 
 /// Read `content` both ways and require identical results. Returns whether the
 /// parallel path actually ran (it may decline, e.g. on a cut inside quotes).
-auto check_same(const std::string& name, const std::string& content, std::string_view nulls = "",
-                bool has_header = true, std::string_view schema = "") -> bool {
+auto check_same(const std::string& name, const std::string& content,
+                const std::vector<std::string>& nulls = {}, bool has_header = true,
+                std::string_view schema = "") -> bool {
     const auto path = std::filesystem::temp_directory_path() / name;
     {
         std::ofstream out(path, std::ios::binary);
@@ -148,28 +157,28 @@ TEST_CASE("parallel csv read matches serial on mixed inferred columns", "[csv][p
 }
 
 TEST_CASE("parallel csv read matches serial with a null spec", "[csv][parallel]") {
-    CHECK(check_same("ibex_par_nulls.csv", generate(3, 4000, false, false), "NA,<empty>"));
+    CHECK(check_same("ibex_par_nulls.csv", generate(3, 4000, false, false), {"NA", "<empty>"}));
 }
 
 TEST_CASE("parallel csv read matches serial with a declared schema", "[csv][parallel]") {
     const auto content = generate(4, 4000, false, false);
-    CHECK(check_same("ibex_par_schema.csv", content, "", true,
+    CHECK(check_same("ibex_par_schema.csv", content, {}, true,
                      "i:int,i_empty:str,d:double,mixed:double,late_text:str,cat:cat,"
                      "high:str,empty:str,quoted:cat,na:str,date:str"));
-    CHECK(check_same("ibex_par_schema_nulls.csv", content, "NA,<empty>", true,
+    CHECK(check_same("ibex_par_schema_nulls.csv", content, {"NA", "<empty>"}, true,
                      "i:int,i_empty:int,d:decimal(12,3),mixed:double,late_text:cat,cat:cat,"
                      "high:cat,empty:int,quoted:str,na:int,date:date"));
 }
 
 TEST_CASE("parallel csv read raises the serial error for a bad declared value", "[csv][parallel]") {
     // `mixed` holds one 1.5: as an int column, both paths must fail the same way.
-    check_same("ibex_par_bad.csv", generate(5, 4000, false, false), "", true, "mixed:int");
+    check_same("ibex_par_bad.csv", generate(5, 4000, false, false), {}, true, "mixed:int");
 }
 
 TEST_CASE("parallel csv read matches serial without a header", "[csv][parallel]") {
     auto content = generate(6, 4000, false, false);
     content.erase(0, content.find('\n') + 1);
-    CHECK(check_same("ibex_par_noheader.csv", content, "", false));
+    CHECK(check_same("ibex_par_noheader.csv", content, {}, false));
 }
 
 TEST_CASE("parallel csv read matches serial when quoted fields span lines", "[csv][parallel]") {

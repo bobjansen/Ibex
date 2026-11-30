@@ -17,7 +17,7 @@ import "json";
 fn load_timings(dir: String, file: String, run_label: String, pass_id: String) -> DataFrame {
     let n_cores = Int64(scalar(json::read(`${dir}/manifest.json`), cores));
     let sf = Int64(scalar(json::read(`${dir}/manifest.json`), scale_factor));
-    csv::read(`${dir}/${file}`, "", "\t")[select { framework, query, ms = avg_ms }][update {
+    csv::read(`${dir}/${file}`, delimiter = "\t")[select { framework, query, ms = avg_ms }][update {
         engine = case {
             like(framework, "ibex%") => "Ibex",
             like(framework, "%duckdb%") => "DuckDB",

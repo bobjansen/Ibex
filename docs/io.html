@@ -199,12 +199,13 @@
       <article class="card">
         <h3>Null tokens</h3>
         <p>
-          Pass a comma-separated null specification. <code>&lt;empty&gt;</code>
-          means empty fields should be treated as nulls too.
+          Pass <code>nulls</code> a list of field values to read as null. Each is
+          matched exactly; <code>"&lt;empty&gt;"</code> stands for an empty
+          field.
         </p>
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
 
-<span class="kw">let</span> train = <span class="fn-name">csv::read</span>(<span class="str">"train.csv"</span>, <span class="str">"&lt;empty&gt;,NA"</span>);</code></pre>
+<span class="kw">let</span> train = <span class="fn-name">csv::read</span>(<span class="str">"train.csv"</span>, nulls = [<span class="str">"&lt;empty&gt;"</span>, <span class="str">"NA"</span>]);</code></pre>
       </article>
     </div>
 
@@ -217,7 +218,7 @@
         </p>
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
 
-<span class="kw">let</span> raw = <span class="fn-name">csv::read</span>(<span class="str">"quotes.txt"</span>, <span class="str">""</span>, <span class="str">";"</span>);</code></pre>
+<span class="kw">let</span> raw = <span class="fn-name">csv::read</span>(<span class="str">"quotes.txt"</span>, delimiter = <span class="str">";"</span>);</code></pre>
       </article>
       <article class="card">
         <h3>Headerless files</h3>
@@ -228,7 +229,7 @@
         </p>
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
 
-<span class="kw">let</span> raw = <span class="fn-name">csv::read</span>(<span class="str">"measurements.txt"</span>, <span class="str">""</span>, <span class="str">";"</span>, <span class="kw">false</span>)
+<span class="kw">let</span> raw = <span class="fn-name">csv::read</span>(<span class="str">"measurements.txt"</span>, delimiter = <span class="str">";"</span>, has_header = <span class="kw">false</span>)
     [<span class="kw">select</span> { station = col1, temp = col2 }];</code></pre>
       </article>
     </div>
@@ -242,16 +243,17 @@
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
 
 <span class="cm">// positional schema</span>
-<span class="kw">let</span> fast = <span class="fn-name">csv::read</span>(<span class="str">"measurements.txt"</span>, <span class="str">""</span>, <span class="str">";"</span>, <span class="kw">false</span>, <span class="str">"cat,f64"</span>);
+<span class="kw">let</span> fast = <span class="fn-name">csv::read</span>(<span class="str">"measurements.txt"</span>, delimiter = <span class="str">";"</span>, has_header = <span class="kw">false</span>,
+                         schema = <span class="str">"cat,f64"</span>);
 
 <span class="cm">// named schema</span>
-<span class="kw">let</span> typed = <span class="fn-name">csv::read</span>(<span class="str">"trades.csv"</span>, <span class="str">""</span>, <span class="str">","</span>, <span class="kw">true</span>,
-                          <span class="str">"symbol:cat,price:f64,size:i64"</span>);
+<span class="kw">let</span> typed = <span class="fn-name">csv::read</span>(<span class="str">"trades.csv"</span>,
+                          schema = <span class="str">"symbol:cat,price:f64,size:i64"</span>);
 
 <span class="cm">// exact decimals: parsed straight to Decimal(12, 2), never through a double;</span>
 <span class="cm">// extra fractional digits round half away from zero, too many digits is an error</span>
-<span class="kw">let</span> ledger = <span class="fn-name">csv::read</span>(<span class="str">"ledger.csv"</span>, <span class="str">""</span>, <span class="str">","</span>, <span class="kw">true</span>,
-                           <span class="str">"account:str,amount:decimal(12,2)"</span>);</code></pre>
+<span class="kw">let</span> ledger = <span class="fn-name">csv::read</span>(<span class="str">"ledger.csv"</span>,
+                           schema = <span class="str">"account:str,amount:decimal(12,2)"</span>);</code></pre>
     </article>
 
     <article class="card" style="margin-top:1rem;">
@@ -726,7 +728,8 @@ measurements[<span class="kw">select</span> {
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
 <span class="kw">import</span> <span class="str">"parquet"</span>;
 
-<span class="kw">let</span> raw = <span class="fn-name">csv::read</span>(<span class="str">"measurements.txt"</span>, <span class="str">""</span>, <span class="str">";"</span>, <span class="kw">false</span>, <span class="str">"cat,f64"</span>)
+<span class="kw">let</span> raw = <span class="fn-name">csv::read</span>(<span class="str">"measurements.txt"</span>, delimiter = <span class="str">";"</span>, has_header = <span class="kw">false</span>,
+                        schema = <span class="str">"cat,f64"</span>)
     [<span class="kw">select</span> { station = col1, temp = col2 }];
 
 <span class="kw">let</span> summary = raw[<span class="kw">select</span> {

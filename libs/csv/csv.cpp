@@ -7,8 +7,7 @@
 // on IBEX_LIBRARY_PATH so the Ibex REPL can load it automatically when a
 // script declares:
 //
-//   extern fn csv::read(path: String) -> DataFrame from "csv.hpp";
-//   extern fn csv::write(df: DataFrame, path: String) -> Int from "csv.hpp";
+//   import "csv";   // csv.ibex: csv::read(path, nulls = [], ...), csv::write
 
 #include "csv.hpp"
 
@@ -38,41 +37,79 @@ namespace {
 /// L2 cache on current x86-64 parts.
 constexpr std::size_t kChunkedCsvRowsPerChunk = 65536;
 
-/// Returns an OperatorPtr if the args match the chunked fast path
-/// (5 args, has_header=false, no null spec, non-empty explicit schema
-/// with no Infer entries). Returns std::nullopt otherwise so the caller
-/// can fall back to the eager reader.
-auto try_make_chunked_csv_source(const ibex::runtime::ExternArgs& args)
-    -> std::optional<std::expected<ibex::runtime::OperatorPtr, std::string>> {
-    if (args.size() != 5) {
-        return std::nullopt;
+/// `csv::read`'s arguments, in declaration order: path, nulls, delimiter,
+/// has_header, schema. A call may pass a prefix: the REPL and the interpreter
+/// bind every default, but a host calling the plugin directly need not.
+struct CsvReadArgs {
+    std::string path;
+    csv_detail::CsvReadOptions options;
+    /// The call gave every argument, and `nulls` was empty.
+    bool all_given = false;
+    bool no_nulls = true;
+    bool has_schema = false;
+};
+
+auto csv_read_args(const ibex::runtime::ExternArgs& args)
+    -> std::expected<CsvReadArgs, std::string> {
+    if (args.empty() || args.size() > 5) {
+        return std::unexpected("csv::read() expects 1 to 5 arguments");
     }
+    CsvReadArgs out;
     // NOLINTNEXTLINE(readability-container-data-pointer) // Consistency
     const auto* path = std::get_if<std::string>(&args[0]);
-    const auto* null_spec = std::get_if<std::string>(&args[1]);
-    const auto* delimiter = std::get_if<std::string>(&args[2]);
-    const auto* has_header = std::get_if<bool>(&args[3]);
-    const auto* schema = std::get_if<std::string>(&args[4]);
-    if (path == nullptr || null_spec == nullptr || delimiter == nullptr || has_header == nullptr ||
-        schema == nullptr) {
-        return std::nullopt;
+    if (path == nullptr) {
+        return std::unexpected("csv::read() expects a string path");
     }
-    if (*has_header || !null_spec->empty() || schema->empty()) {
-        return std::nullopt;
+    out.path = *path;
+    if (args.size() > 1) {
+        auto nulls = args.column_as<std::string>(1);
+        if (!nulls.has_value()) {
+            return std::unexpected(
+                "csv::read(): nulls must be a Series<String> list, such as "
+                "[\"<empty>\", \"NA\"]");
+        }
+        out.options = csv_detail::csv_null_options(**nulls);
+        out.no_nulls = (*nulls)->empty();
     }
-    char delim{};
     try {
-        delim = csv_detail::csv_parse_delimiter(*delimiter);
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
-    csv_detail::CsvSchemaHint hint;
-    try {
-        hint = csv_detail::csv_parse_schema(*schema);
+        if (args.size() > 2) {
+            const auto* delimiter = std::get_if<std::string>(&args[2]);
+            if (delimiter == nullptr) {
+                return std::unexpected("csv::read(): delimiter must be a string");
+            }
+            out.options.delimiter = csv_detail::csv_parse_delimiter(*delimiter);
+        }
+        if (args.size() > 3) {
+            const auto* has_header = std::get_if<bool>(&args[3]);
+            if (has_header == nullptr) {
+                return std::unexpected("csv::read(): has_header must be a Bool");
+            }
+            out.options.has_header = *has_header;
+        }
+        if (args.size() > 4) {
+            const auto* schema = std::get_if<std::string>(&args[4]);
+            if (schema == nullptr) {
+                return std::unexpected("csv::read(): schema must be a string");
+            }
+            out.options.schema = csv_detail::csv_parse_schema(*schema);
+            out.has_schema = !schema->empty();
+        }
     } catch (const std::exception& e) {
-        return std::expected<ibex::runtime::OperatorPtr, std::string>{
-            std::unexpected(std::string(e.what()))};
+        return std::unexpected(std::string(e.what()));
     }
+    out.all_given = args.size() == 5;
+    return out;
+}
+
+/// An OperatorPtr when the call fits the chunked fast path: every argument
+/// given, has_header=false, no nulls, and a schema that types every column.
+/// std::nullopt otherwise, so the caller falls back to the eager reader.
+auto try_make_chunked_csv_source(const CsvReadArgs& read)
+    -> std::optional<std::expected<ibex::runtime::OperatorPtr, std::string>> {
+    if (!read.all_given || read.options.has_header || !read.no_nulls || !read.has_schema) {
+        return std::nullopt;
+    }
+    const auto& hint = read.options.schema;
     std::vector<std::string> col_names;
     std::vector<csv_detail::CsvColumnKind> col_kinds;
     std::vector<ibex::DecimalType> col_decimals;
@@ -90,8 +127,8 @@ auto try_make_chunked_csv_source(const ibex::runtime::ExternArgs& args)
     }
     try {
         auto op = std::make_unique<csv_detail::ChunkedCsvSourceOperator>(
-            *path, std::move(col_names), std::move(col_kinds), delim, kChunkedCsvRowsPerChunk,
-            std::move(col_decimals));
+            read.path, std::move(col_names), std::move(col_kinds), read.options.delimiter,
+            kChunkedCsvRowsPerChunk, std::move(col_decimals));
         return std::expected<ibex::runtime::OperatorPtr, std::string>{std::move(op)};
     } catch (const std::exception& e) {
         return std::expected<ibex::runtime::OperatorPtr, std::string>{
@@ -106,86 +143,13 @@ extern "C" IBEX_PLUGIN_EXPORT void ibex_register(ibex::runtime::ExternRegistry* 
         "csv::read",
         [](const ibex::runtime::ExternArgs& args)
             -> std::expected<ibex::runtime::ExternValue, std::string> {
-            if (args.empty() || args.size() > 5) {
-                return std::unexpected("csv::read() expects 1 to 5 arguments");
-            }
-            const auto* path = std::get_if<std::string>(&args.front());
-            if (path == nullptr) {
-                return std::unexpected("csv::read() expects a string path");
+            auto read = csv_read_args(args);
+            if (!read.has_value()) {
+                return std::unexpected(std::move(read.error()));
             }
             try {
-                if (args.size() == 5) {
-                    const auto* null_spec = std::get_if<std::string>(&args[1]);
-                    if (null_spec == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter, has_header, schema) expects a "
-                            "string null spec");
-                    }
-                    const auto* delimiter = std::get_if<std::string>(&args[2]);
-                    if (delimiter == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter, has_header, schema) expects a "
-                            "string delimiter");
-                    }
-                    const auto* has_header = std::get_if<bool>(&args[3]);
-                    if (has_header == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter, has_header, schema) expects a bool "
-                            "has_header flag");
-                    }
-                    const auto* schema = std::get_if<std::string>(&args[4]);
-                    if (schema == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter, has_header, schema) expects a "
-                            "string schema");
-                    }
-                    return ibex::runtime::ExternValue{
-                        ibex::ext::csv::read(*path, *null_spec, *delimiter, *has_header, *schema)};
-                }
-                if (args.size() == 4) {
-                    const auto* null_spec = std::get_if<std::string>(&args[1]);
-                    if (null_spec == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter, has_header) expects a string null "
-                            "spec");
-                    }
-                    const auto* delimiter = std::get_if<std::string>(&args[2]);
-                    if (delimiter == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter, has_header) expects a string "
-                            "delimiter");
-                    }
-                    const auto* has_header = std::get_if<bool>(&args[3]);
-                    if (has_header == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter, has_header) expects a bool "
-                            "has_header flag");
-                    }
-                    return ibex::runtime::ExternValue{
-                        ibex::ext::csv::read(*path, *null_spec, *delimiter, *has_header)};
-                }
-                if (args.size() == 3) {
-                    const auto* null_spec = std::get_if<std::string>(&args[1]);
-                    if (null_spec == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter) expects a string null spec");
-                    }
-                    const auto* delimiter = std::get_if<std::string>(&args[2]);
-                    if (delimiter == nullptr) {
-                        return std::unexpected(
-                            "csv::read(path, nulls, delimiter) expects a string delimiter");
-                    }
-                    return ibex::runtime::ExternValue{
-                        ibex::ext::csv::read(*path, *null_spec, *delimiter)};
-                }
-                if (args.size() == 2) {
-                    const auto* null_spec = std::get_if<std::string>(&args[1]);
-                    if (null_spec == nullptr) {
-                        return std::unexpected("csv::read(path, nulls) expects a string null spec");
-                    }
-                    return ibex::runtime::ExternValue{ibex::ext::csv::read(*path, *null_spec)};
-                }
-                return ibex::runtime::ExternValue{ibex::ext::csv::read(*path)};
+                return ibex::runtime::ExternValue{
+                    csv_detail::read_csv_with_options(read->path, read->options)};
             } catch (const std::exception& e) {
                 return std::unexpected(std::string(e.what()));
             }
@@ -194,42 +158,38 @@ extern "C" IBEX_PLUGIN_EXPORT void ibex_register(ibex::runtime::ExternRegistry* 
     // Lazy only with a schema that declares every column; any other call
     // declines (a null handle) and the eager `csv::read` above runs. See
     // "Lazy read with a declared schema" in csv.hpp.
-    registry->register_lazy_table(
-        "csv::read",
-        [](const ibex::runtime::ExternArgs& args)
-            -> std::expected<ibex::runtime::LazyTablePtr, std::string> {
-            if (args.size() != 5) {
-                return ibex::runtime::LazyTablePtr{};
-            }
-            const auto* path = std::get_if<std::string>(&args[0]);
-            const auto* null_spec = std::get_if<std::string>(&args[1]);
-            const auto* delimiter = std::get_if<std::string>(&args[2]);
-            const auto* has_header = std::get_if<bool>(&args[3]);
-            const auto* schema = std::get_if<std::string>(&args[4]);
-            if (path == nullptr || null_spec == nullptr || delimiter == nullptr ||
-                has_header == nullptr || schema == nullptr || schema->empty()) {
-                return ibex::runtime::LazyTablePtr{};
-            }
-            try {
-                auto options = csv_detail::csv_parse_null_spec(*null_spec);
-                options.delimiter = csv_detail::csv_parse_delimiter(*delimiter);
-                options.has_header = *has_header;
-                options.schema = csv_detail::csv_parse_schema(*schema);
-                return csv_detail::csv_lazy_read(*path, options);
-            } catch (const std::exception& e) {
-                return std::unexpected(std::string(e.what()));
-            }
-        });
+    registry->register_lazy_table("csv::read",
+                                  [](const ibex::runtime::ExternArgs& args)
+                                      -> std::expected<ibex::runtime::LazyTablePtr, std::string> {
+                                      auto read = csv_read_args(args);
+                                      if (!read.has_value()) {
+                                          // Reported by the eager call, which runs instead.
+                                          return ibex::runtime::LazyTablePtr{};
+                                      }
+                                      if (!read->all_given || !read->has_schema) {
+                                          return ibex::runtime::LazyTablePtr{};
+                                      }
+                                      try {
+                                          return csv_detail::csv_lazy_read(read->path,
+                                                                           read->options);
+                                      } catch (const std::exception& e) {
+                                          return std::unexpected(std::string(e.what()));
+                                      }
+                                  });
 
     registry->register_chunked_table(
         "csv::read",
         [](const ibex::runtime::ExternArgs& args)
             -> std::expected<ibex::runtime::OperatorPtr, std::string> {
-            auto maybe_op = try_make_chunked_csv_source(args);
+            auto read = csv_read_args(args);
+            if (!read.has_value()) {
+                return std::unexpected(std::move(read.error()));
+            }
+            auto maybe_op = try_make_chunked_csv_source(*read);
             if (!maybe_op.has_value()) {
                 return std::unexpected(
-                    "csv::read chunked path requires 5 args with has_header=false, empty "
-                    "null spec, and fully typed schema");
+                    "csv::read chunked path requires 5 args with has_header=false, no "
+                    "nulls, and fully typed schema");
             }
             return std::move(*maybe_op);
         });

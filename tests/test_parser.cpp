@@ -343,7 +343,7 @@ TEST_CASE("Parse allows parameter names that match modifier words") {
 
 TEST_CASE("Parse function and extern defaults") {
     const char* source = R"(
-extern fn csv::read(path: String, nulls: String = "", delimiter: String = ",", has_header: Bool = true)
+extern fn csv::read(path: String, nulls: Series<String> = [], delimiter: String = ",", has_header: Bool = true)
     -> DataFrame
     from "csv.hpp";
 fn top_n(df: DataFrame<{ salary: Int64 }>, n: Int = 3) -> DataFrame<{ salary: Int64 }> {

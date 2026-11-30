@@ -3727,7 +3727,7 @@ including named arguments and trailing default parameters:
 ```
 extern fn csv::read(
     path: String,
-    nulls: String = "",
+    nulls: Series<String> = [],
     delimiter: String = ",",
     has_header: Bool = true
 ) -> DataFrame
@@ -3743,8 +3743,32 @@ output.
 ### 11.2 Parameter Types
 
 Extern function parameters may be any scalar type (`Int`, `Int64`, `Float64`,
-`Bool`, `String`, `Date`, `Timestamp`). Series parameters are not
-supported in the current runtime.
+`Bool`, `String`, `Date`, `Timestamp`), or a `Series<T>` of one of those types
+(`Column<T>` is the same type).
+
+A `Series<T>` parameter takes **one whole column**, not one value per row. Its
+argument is a list literal, a `let`-bound list, or an empty `[]`, which takes
+its element type from the parameter, so `= []` is a valid default:
+
+```
+extern fn tag_rows(path: String, tags: Series<String> = []) -> DataFrame
+    from "tags.hpp";
+
+let tags = ["red", "green"];
+tag_rows("a.csv", tags = ["blue"]);
+tag_rows("b.csv", tags);
+tag_rows("c.csv");
+```
+
+Every element must have the declared type (an integer list widens to
+`Series<Float64>`), and none may be null: an extern never receives a null,
+in a list or alone. A scalar where a `Series<T>` is declared, or a list where a
+scalar is, is an error. Neither is checked at run time: the call is rejected
+before it runs. A `Series<Decimal(p, s)>` parameter is not supported.
+
+A plugin reads the argument with `args.column_as<T>(i)`, which yields an
+`ibex::Column<T>`. A transpiled program passes an `ibex::Column<T>` to the
+header's C++ function, which takes it as `const ibex::Column<T>&`.
 
 Return types may be scalar or table types (`DataFrame`, `TimeFrame`). Extern
 functions cannot return `Series`. Parameters and return types may also name a
@@ -3758,15 +3782,17 @@ before the call (Section 6.7).
 Extern functions are called with the same syntax as built-in functions:
 
 ```
-let summary = df[
-    select { symbol, vol = variance(price) },
-    by symbol,
-];
+let scored = df[update { z = zscore(price, 100.0, 5.0) }];
+let v = variance([1.0, 2.5, 4.0]);
 ```
 
-Extern functions currently accept only scalar arguments and are evaluated as
-**scalar functions** (applied element-wise). Series arguments are
-reserved for a future extension.
+An extern whose parameters are all scalars is evaluated as a **scalar
+function** (applied element-wise) when it is called inside a clause, as `zscore`
+is above. An extern with a `Series<T>` parameter takes a whole value, so it is
+called only where a whole value is expected (a statement, a `let`, a table
+source), as `variance` is; calling it inside a clause is an error. Externs that
+reduce each group (`select { vol = variance(price) }, by symbol`) are not
+supported.
 
 ### 11.4 REPL Plugin Loading
 
@@ -4102,15 +4128,24 @@ intermediate Arrow table. Repeated scans of the same binding conservatively
 fall back to unfiltered projection pushdown, and the ordinary Filter node is
 retained so these optimizations do not change query semantics.
 
-The bundled CSV plugin also supports:
+The bundled CSV plugin's full declaration (`import "csv";` provides it) is:
 
 ```
-extern fn csv::read(path: String, nulls: String) -> DataFrame from "csv.hpp";
-extern fn csv::read(path: String, nulls: String, delimiter: String) -> DataFrame from "csv.hpp";
-extern fn csv::read(path: String, nulls: String, delimiter: String, has_header: Bool)
-    -> DataFrame from "csv.hpp";
-extern fn csv::read(path: String, nulls: String, delimiter: String, has_header: Bool,
-                   schema: String) -> DataFrame from "csv.hpp";
+extern fn csv::read(
+    path: String,
+    nulls: Series<String> = [],
+    delimiter: String = ",",
+    has_header: Bool = true,
+    schema: String = ""
+) -> DataFrame from "csv.hpp";
+```
+
+`nulls` lists the field values read as null, each matched exactly: case, spaces
+and commas are part of the value. `"<empty>"` stands for an empty field. With
+the default `[]`, an empty field in a string column is an empty string:
+
+```
+let metrics = csv::read("metrics.txt", nulls = ["<empty>", "NA", "n/a"]);
 ```
 
 When `has_header` is `false`, the reader synthesizes numbered column names:
@@ -5352,8 +5387,8 @@ That makes expensive data loads practical:
 
 ```python
 %%ibex --quiet
-extern fn csv::read(path: String, nulls: String) -> DataFrame from "csv.hpp";
-let train = csv::read("../../kaggle/data/train.csv", "<empty>");
+import "csv";
+let train = csv::read("../../kaggle/data/train.csv", nulls = ["<empty>"]);
 
 %%ibex --as pandas --out bucket_summary
 train[select { rows = count() }, by seconds_in_bucket, order seconds_in_bucket];

@@ -7,6 +7,7 @@
 // two SPEC.md documents (a rejected value surfaces when its column is first
 // read, and a never-read column is never checked).
 
+#include <ibex/core/column.hpp>
 #include <ibex/repl/repl.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -20,9 +21,11 @@
 #include <csv.hpp>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <set>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -42,9 +45,13 @@ auto read_file(const std::filesystem::path& path) -> std::string {
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
-auto options_for(std::string_view nulls, bool has_header, std::string_view schema)
+auto options_for(std::initializer_list<std::string> nulls, bool has_header, std::string_view schema)
     -> detail::CsvReadOptions {
-    auto options = detail::csv_parse_null_spec(nulls);
+    ibex::Column<std::string> tokens;
+    for (const auto& token : nulls) {
+        tokens.push_back(token);
+    }
+    auto options = detail::csv_null_options(tokens);
     options.has_header = has_header;
     options.schema = detail::csv_parse_schema(schema);
     return options;
@@ -118,7 +125,7 @@ TEST_CASE("lazy csv::read equals the eager read on every column", "[csv][lazy]")
         write_file(path, mixed_file(3000, embedded));
         // Small ranges, so the row count and the decode both cut the file.
         set_env("IBEX_CSV_PARALLEL_RANGE_BYTES", "613");
-        const auto options = options_for("NA", true, kMixedSchema);
+        const auto options = options_for({"NA"}, true, kMixedSchema);
         auto lazy = detail::csv_lazy_read(path.string(), options);
         REQUIRE(lazy.has_value());
         REQUIRE(lazy.value() != nullptr);
@@ -140,7 +147,7 @@ TEST_CASE("lazy csv::read counts rows exactly in a file with no quotes", "[csv][
     const auto path = temp_path("ibex_lazy_unquoted.csv");
     write_file(path, mixed_file(3000, false, false));
     set_env("IBEX_CSV_PARALLEL_RANGE_BYTES", "613");
-    const auto options = options_for("NA", true, kMixedSchema);
+    const auto options = options_for({"NA"}, true, kMixedSchema);
     auto lazy = detail::csv_lazy_read(path.string(), options);
     REQUIRE(lazy.has_value());
     REQUIRE(lazy.value() != nullptr);
@@ -158,7 +165,7 @@ TEST_CASE("lazy csv::read without a header uses the eager column names", "[csv][
     content.erase(0, content.find('\n') + 1);
     const auto path = temp_path("ibex_lazy_noheader.csv");
     write_file(path, content);
-    const auto options = options_for("NA", false, "cat,int,double,str,date,decimal(12,2)");
+    const auto options = options_for({"NA"}, false, "cat,int,double,str,date,decimal(12,2)");
     auto lazy = detail::csv_lazy_read(path.string(), options);
     REQUIRE(lazy.has_value());
     REQUIRE(lazy.value() != nullptr);
@@ -178,7 +185,7 @@ TEST_CASE("lazy csv::read parses only the columns a query reads", "[csv][lazy]")
     }
     const auto path = temp_path("ibex_lazy_projection.csv");
     write_file(path, content);
-    const auto options = options_for("", true, "a:int,bad:int,c:cat");
+    const auto options = options_for({}, true, "a:int,bad:int,c:cat");
     auto lazy = detail::csv_lazy_read(path.string(), options);
     REQUIRE(lazy.has_value());
     REQUIRE(lazy.value() != nullptr);
@@ -187,7 +194,7 @@ TEST_CASE("lazy csv::read parses only the columns a query reads", "[csv][lazy]")
     auto projected = lazy.value()->project({"a", "c"}, exec_with(2));
     REQUIRE(projected.has_value());
     const auto eager_ok =
-        detail::read_csv_with_options(path.string(), options_for("", true, "a:int,bad:str,c:cat"));
+        detail::read_csv_with_options(path.string(), options_for({}, true, "a:int,bad:str,c:cat"));
     ibex::runtime::Table expected;
     expected.add_column("a", *eager_ok.find("a"));
     expected.add_column("c", *eager_ok.find("c"));
@@ -209,7 +216,7 @@ TEST_CASE("lazy csv::read parses only the columns a query reads", "[csv][lazy]")
 TEST_CASE("lazy csv::read decodes a row selection", "[csv][lazy]") {
     const auto path = temp_path("ibex_lazy_rows.csv");
     write_file(path, mixed_file(400, true));
-    const auto options = options_for("NA", true, kMixedSchema);
+    const auto options = options_for({"NA"}, true, kMixedSchema);
     auto lazy = detail::csv_lazy_read(path.string(), options);
     REQUIRE(lazy.has_value());
     REQUIRE(lazy.value() != nullptr);
@@ -237,21 +244,21 @@ TEST_CASE("lazy csv::read declines whenever the eager read must run", "[csv][laz
         auto lazy = detail::csv_lazy_read(p, options);
         return lazy.has_value() && lazy.value() == nullptr;
     };
-    CHECK(declines(path.string(), options_for("", true, "")));       // no schema
-    CHECK(declines(path.string(), options_for("", true, "a:int")));  // partial schema
-    CHECK(declines("/nonexistent/ibex.csv", options_for("", true, "a:int,b:str")));
-    CHECK(declines("https://example.com/x.csv", options_for("", true, "a:int,b:str")));
+    CHECK(declines(path.string(), options_for({}, true, "")));       // no schema
+    CHECK(declines(path.string(), options_for({}, true, "a:int")));  // partial schema
+    CHECK(declines("/nonexistent/ibex.csv", options_for({}, true, "a:int,b:str")));
+    CHECK(declines("https://example.com/x.csv", options_for({}, true, "a:int,b:str")));
     write_file(path, "a,b\n");  // header only: no first row
-    CHECK(declines(path.string(), options_for("", true, "a:int,b:str")));
+    CHECK(declines(path.string(), options_for({}, true, "a:int,b:str")));
     write_file(path, "a,b\n1,x\n2,y\n");
-    CHECK_FALSE(declines(path.string(), options_for("", true, "a:int,b:str")));
+    CHECK_FALSE(declines(path.string(), options_for({}, true, "a:int,b:str")));
     std::filesystem::remove(path);
 }
 
 TEST_CASE("lazy csv::read refuses a file that changed after binding", "[csv][lazy]") {
     const auto path = temp_path("ibex_lazy_changed.csv");
     write_file(path, "a,b\n1,x\n2,y\n");
-    auto lazy = detail::csv_lazy_read(path.string(), options_for("", true, "a:int,b:str"));
+    auto lazy = detail::csv_lazy_read(path.string(), options_for({}, true, "a:int,b:str"));
     REQUIRE(lazy.has_value());
     REQUIRE(lazy.value() != nullptr);
     write_file(path, "a,b\n1,x\n2,y\n3,z\n");
@@ -269,7 +276,7 @@ TEST_CASE("REPL binds csv::read lazily with a declared schema and eagerly withou
     std::size_t declined = 0;
     ibex::runtime::ExternRegistry registry;
     const auto options_from = [](const ibex::runtime::ExternArgs& args) {
-        auto options = detail::csv_parse_null_spec(std::get<std::string>(args[1]));
+        auto options = detail::csv_null_options(**args.column_as<std::string>(1));
         options.delimiter = detail::csv_parse_delimiter(std::get<std::string>(args[2]));
         options.has_header = std::get<bool>(args[3]);
         options.schema = detail::csv_parse_schema(std::get<std::string>(args[4]));
@@ -305,12 +312,12 @@ TEST_CASE("REPL binds csv::read lazily with a declared schema and eagerly withou
         return temp_path("ibex_lazy_repl_out" + std::to_string(i) + ".csv");
     };
     const std::string schema = kMixedSchema;
-    const std::string read_lazy =
-        "csv::read(\"" + data.generic_string() + "\", nulls = \"NA\", schema = \"" + schema + "\")";
-    const std::string read_eager = "csv::read(\"" + data.generic_string() + "\", nulls = \"NA\")";
+    const std::string read_lazy = "csv::read(\"" + data.generic_string() +
+                                  "\", nulls = [\"NA\"], schema = \"" + schema + "\")";
+    const std::string read_eager = "csv::read(\"" + data.generic_string() + "\", nulls = [\"NA\"])";
     const std::string query = "[filter v > 20, select { s = sum(v), n = count() }, by k, order k]";
     const std::string source =
-        R"(extern fn csv::read(path: String, nulls: String = "", delimiter: String = ",",
+        R"(extern fn csv::read(path: String, nulls: Series<String> = [], delimiter: String = ",",
                     has_header: Bool = true, schema: String = "") -> DataFrame
     from "csv.hpp";
 )"

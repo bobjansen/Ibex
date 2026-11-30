@@ -20,13 +20,13 @@
 
 extern fn csv::read(
     path: String,
-    nulls: String = "",
+    nulls: Series<String> = [],
     delimiter: String = ",",
     has_header: Bool = true,
     schema: String = ""
 ) -> DataFrame from "csv.hpp";
 
-let raw = csv::read("benchmarking/results/r_only/8000000/r_only.tsv", "", "\t", true, "");
+let raw = csv::read("benchmarking/results/r_only/8000000/r_only.tsv", delimiter = "\t");
 
 let ibex = raw[filter framework == "ibex-r"][select { query, ibex_ms = min_ms }];
 let data_table = raw[filter framework == "data.table"][select { query, dt_ms = min_ms }];

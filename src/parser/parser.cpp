@@ -880,7 +880,7 @@ class Parser {
             // clause that does nothing.
             std::optional<JoinNullMatch> null_match;
             // `nulls` is matched contextually, not reserved: the shipped
-            // `csv::read(path, nulls: String = "", ...)` names a parameter that,
+            // `csv::read(path, nulls: Series<String> = [], ...)` names a parameter that,
             // and a join trailer is the one place the word can appear with this
             // meaning. Nothing else may follow a key list, so there is no
             // ambiguity to resolve.

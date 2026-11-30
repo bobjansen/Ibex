@@ -133,8 +133,12 @@ Add one checked helper for plugin authors, such as `column_as<T>(i)`, that
 returns the typed column or a readable error. Plugins should not hand-roll
 variant checks.
 
-`ColumnValue` carries storage and validity together, so nulls survive the
-boundary. Do not expose `std::vector<std::string>` or other erased forms.
+Do not expose `std::vector<std::string>` or other erased forms.
+
+A whole-value `Series<T>` argument (slice 1) is **null-free**, like every extern
+argument (SPEC.md §11.2): a null element is rejected before the call, so the
+slot holds a bare column. Column functions (slice 2) own their nulls (decision
+4) and will receive validity with the column.
 
 ### 3. Two kinds of `Series<T>` parameter, chosen by the return type
 
@@ -277,59 +281,51 @@ The inventory and findings are under "Where things stand". Baselines:
   fails with the registry dropped in `filter_chunk` again (mutation-checked).
   The `row_local_externs` parity case now filters on externs too.
 
-### Slice 1: whole-value `Series<T>` arguments
+### Slice 1: whole-value `Series<T>` arguments — DONE 2026-11-30
 
-**1.1 ABI.** Add `push_column` / `column(i)` / `column_as<T>(i)` to
-`ExternArgs`. Pass ownership by `shared_ptr<const ColumnValue>`, so no caller
-borrows from a temporary that dies during the call.
-
-**1.2 Lowering.**
-- Accept `Series<T>` as an extern parameter type, with a typed `[]` default.
-- Keep parameter types through `bind_extern_call_args` (today it returns only
-  `const Expr*` positions).
-- Lower a whole-value series argument from: a homogeneous array literal; a
-  `let`-bound series; an empty literal typed by the parameter; a one-column
-  table expression, where the existing series-extraction rules allow it.
-- Represent it explicitly in IR, not as a string or a synthetic `Table`: either
-  a series-value `ir::Expr` variant or an argument wrapper on
-  `ExternCallNode` / `CallExpr`. Pick the smallest form that can also hold a
-  non-literal series. Update cloning, printing, schema/source-key logic and
-  every visitor.
-- Reject a wrong element type and a scalar passed to a `Series<T>` parameter
-  before IR is produced.
-
-**1.3 Interpreter and REPL.** `eval_extern_args`, table sources, table
-consumers and the REPL extern paths evaluate each argument according to its
-declared type: scalars as `ScalarValue`, `Series<T>` as a column slot. Stream
-source/sink setup either supports series arguments with the same semantics or
-rejects them at lowering with a targeted message. It must never call
-`scalar_from_expr` on a column.
-
-**1.4 Codegen.** Materialize a typed column before the direct extern call:
-escaped string literals and correct validity, with `const ibex::Column<T>&`
-parameters. Let-bound series must not be materialized twice or leave a
-dangling reference.
-
-**1.5 CSV.**
-- `libs/csv/csv.ibex`: `nulls: Series<String> = []`.
-- Replace `csv_parse_null_spec(std::string_view)` with a constructor from
-  `Column<std::string>`:
-  - `"<empty>"` sets `null_if_empty`;
-  - every other string is an exact, case-sensitive token, and commas inside a
-    token are literal;
-  - duplicates are harmless;
-  - a null element is an error.
-- Update the C++ overloads, the plugin registration (messages say
-  `Series<String> nulls list`) and internal test helpers. Remove the
-  comma-splitting parser.
-- An empty list keeps the chunked/lazy reader eligible. A non-empty list keeps
-  today's eager fallback unless the chunked reader can apply the same options.
-
-**1.6 Docs.** SPEC.md §11.2–11.3 (series parameters), `docs/index.html`,
-`docs/io.html`, `docs/reference.html`, `docs/getting-started.html`, the README,
-examples, notebooks and `csv.hpp` comments: every `"<empty>,NA"` becomes
-`["<empty>", "NA"]`. Explain `"<empty>"` once in the CSV docs, and add a
-one-line migration note.
+- **ABI.** `ExternArgs::push_column` / `column(i)` / `column_as<T>(i)`
+  (`extern_registry.hpp`), a `shared_ptr<const ColumnValue>` slot per argument.
+- **IR form.** No new `ir::Expr` alternative. A series argument is a call
+  `__series(e0, e1, ...)` of literal elements, with a typed null as the named
+  argument `__kind`, so `[]` keeps its element type. The helpers
+  `ir::make_series_arg` / `as_series_arg` / `series_arg_kind` live in
+  `node.hpp`. Because it is an ordinary `CallExpr`, no visitor needed updating.
+  The reader-coalescing keys (`extern_sources.cpp`, `schema.cpp`) encode its
+  elements, so identical `csv::read(p, nulls = [...])` calls still share one
+  source.
+- **Lowering.** `lower_extern_arg` / `lower_series_arg` (`lower.cpp`) are used
+  at every place extern arguments are lowered: `lower_extern_args`, sinks and
+  stream sources. Accepted: a list literal, a `let`-bound list literal
+  (`series_lets_`, any element type), or a REPL compile-time string list.
+  Elements are checked for type (an integer list widens to `Series<Float64>`)
+  and nulls; a scalar for a series, or a list for a scalar, is rejected. A call
+  with a series parameter inside a clause is rejected, naming the parameter.
+  `Series<Decimal>` is not supported. One-column table expressions are not
+  accepted; that is deferred until something needs them.
+- **Runtime.** One public `evaluate_extern_args` (`extern_call.cpp`) serves
+  ExternCall nodes, chunked sources (`runtime_entry.cpp`), stream source and
+  sink arguments (`materialized_node.cpp`) and the REPL's whole-script
+  `literal_args`.
+- **REPL.** `push_extern_arg` (`repl.cpp`) replaces `eval_extern_arg` at
+  every extern call site, including the resource-aware one. It accepts the
+  same two forms as lowering: a list literal (via `eval_series_literal`, typed
+  by the parameter) or a name bound to a list.
+- **Codegen.** `emit_raw_expr` writes a series argument as
+  `ibex::Column<T>{T(e0), ...}`. `ibex_compile` skips a list `let` as a scalar
+  binding (`scalar_bindings.hpp`).
+- **CSV.** `nulls: Series<String> = []`. `csv_null_options(Column<std::string>)`
+  replaces the comma-splitting `csv_parse_null_spec`. Elements match exactly
+  (no trimming), and `"<empty>"` or `""` means an empty field. The plugin
+  parses its arguments once (`csv_read_args`) for the eager, lazy and chunked
+  entries. Every `csv::read` in docs, examples, scripts and notebooks now passes
+  `nulls` as a list and the other options by name.
+- **Fixed on the way:** a list literal passed to a scalar extern parameter sent
+  the REPL into unbounded recursion (a segfault). It is now an error.
+- **Tests.** `REPL passes a Series extern argument as one column`
+  (`test_repl.cpp`), `E2E: a Series extern argument reaches the extern as one
+  column` (`test_e2e.cpp`), `lower/codegen: a Series extern argument is emitted
+  as one column` (`test_codegen.cpp`), `Read CSV - nulls list elements match
+  exactly` (`test_csv.cpp`), and the parity effect case `series_args`.
 
 ### Slice 2: column functions
 

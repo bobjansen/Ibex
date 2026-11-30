@@ -676,7 +676,7 @@ and later cells can reuse it without rerunning the load:
 ```python
 %%ibex --quiet
 import "csv";
-let train = csv::read("../../kaggle/data/train.csv", "<empty>");
+let train = csv::read("../../kaggle/data/train.csv", nulls = ["<empty>"]);
 
 %%ibex --as pandas --out bucket_summary
 train[select { rows = count() }, by seconds_in_bucket, order seconds_in_bucket];
@@ -1026,12 +1026,12 @@ let df = json::read("data.json");
 json::write(df, "output.json");
 ```
 
-`csv.so` also supports optional null-spec, delimiter, header, and schema
+`csv.so` also supports optional null, delimiter, header, and schema
 arguments. Use `import "csv"` for the normal case:
 
 ```ibex
 import "csv";
-let df = csv::read("examples/data/null_metrics.txt", "<empty>,NA");
+let df = csv::read("examples/data/null_metrics.txt", nulls = ["<empty>", "NA"]);
 ```
 
 The equivalent explicit declaration is:
@@ -1039,16 +1039,16 @@ The equivalent explicit declaration is:
 ```ibex
 extern fn csv::read(
     path: String,
-    nulls: String = "",
+    nulls: Series<String> = [],
     delimiter: String = ",",
     has_header: Bool = true
 ) -> DataFrame from "csv.hpp";
 
-let df = csv::read("examples/data/null_metrics.txt", nulls = "<empty>,NA");
+let df = csv::read("examples/data/null_metrics.txt", nulls = ["<empty>", "NA"]);
 ```
 
-`<empty>` marks empty fields as null; additional comma-separated tokens are
-also treated as null.
+`nulls` lists the field values read as null, each matched exactly. `"<empty>"`
+marks empty fields as null.
 
 `json.so` reads JSON arrays of objects, JSON-Lines (one object per line), or a
 single JSON object. Type inference follows the same priority as CSV: Int64,

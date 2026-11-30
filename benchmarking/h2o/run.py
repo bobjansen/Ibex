@@ -210,7 +210,7 @@ def ibex_run(data: str, task: str, nas: bool, wanted: list[str], warmup: int, it
     cats = ({"x": "id1,id2,id3"} if task == "groupby" else
             {"x": "id4,id5,id6", "small": "id4", "medium": "id4,id5", "big": "id4,id5,id6"})
     loads = ['import "csv";'] + [
-        f'let {k} = csv::read("{p}", nulls = "{NULL_TOKEN or "<empty>"}", schema = "'
+        f'let {k} = csv::read("{p}", nulls = ["{NULL_TOKEN or "<empty>"}"], schema = "'
         + ",".join(f"{c}:cat" for c in cats[k].split(",")) + '");'
         for k, p in tables.items()]
     questions = [q for q in questions_for(task, nas) if not wanted or q[0] in wanted]

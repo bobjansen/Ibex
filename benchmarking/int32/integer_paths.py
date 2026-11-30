@@ -123,8 +123,8 @@ def time_build(binary: Path, data: Path, source: str, queries, iters: int, cpu: 
                memory_cap: str) -> dict[str, float | None]:
     if source == "csv":
         script = ['import "csv";',
-                  f'let t = csv::read("{data}/t.csv", nulls = "<empty>");',
-                  f'let r = csv::read("{data}/r.csv", nulls = "<empty>");']
+                  f'let t = csv::read("{data}/t.csv", nulls = ["<empty>"]);',
+                  f'let r = csv::read("{data}/r.csv", nulls = ["<empty>"]);']
     else:
         stem = "64" if source == "parquet64" else ""
         # The projection binds the tables in memory, as csv::read does. A bare

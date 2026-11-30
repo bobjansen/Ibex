@@ -1,4 +1,4 @@
-extern fn csv::read(path: String, nulls: String) -> DataFrame from "csv.hpp";
+extern fn csv::read(path: String, nulls: Series<String>) -> DataFrame from "csv.hpp";
 extern fn parquet::write(df: DataFrame, path: String) -> Int from "parquet.hpp";
 extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";
 
@@ -10,7 +10,7 @@ extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";
 // Round-trip a null-bearing frame through Parquet and check the nulls are still
 // nulls on the way back. CSV is the source because Ibex array literals cannot
 // express a null.
-let src = csv::read("tests/data/parquet_nulls_check.csv", "NA");
+let src = csv::read("tests/data/parquet_nulls_check.csv", ["NA"]);
 parquet::write(src, "tests/data/parquet_nulls_check_out.parquet");
 let back = parquet::read("tests/data/parquet_nulls_check_out.parquet");
 

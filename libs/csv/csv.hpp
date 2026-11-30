@@ -17,15 +17,11 @@
 // Reading:
 //   extern fn csv::read(path: String) -> DataFrame from "csv.hpp";
 //   let df = csv::read("data/myfile.csv");
-// Optional null controls:
-//   extern fn csv::read(path: String, nulls: String) -> DataFrame from "csv.hpp";
-//   let df = csv::read("data/myfile.csv", "<empty>,NA");
-// Optional delimiter and header controls:
-//   extern fn csv::read(path: String, nulls: String, delimiter: String) -> DataFrame from
-//   "csv.hpp"; let df = csv::read("data/myfile.csv", "", ";"); extern fn csv::read(path: String,
-//   nulls: String, delimiter: String, has_header: Bool)
-//       -> DataFrame from "csv.hpp";
-//   let df = csv::read("data/myfile.csv", "", ";", false);
+// Optional null, delimiter and header controls (`import "csv";` declares them):
+//   let df = csv::read("data/myfile.csv", nulls = ["<empty>", "NA"]);
+//   let df = csv::read("data/myfile.csv", delimiter = ";", has_header = false);
+// `nulls` is a list of field values read as null, each matched exactly;
+// "<empty>" (or "") stands for an empty field.
 //
 // Writing:
 //   extern fn csv::write(df: DataFrame, path: String) -> Int from "csv.hpp";
@@ -129,26 +125,18 @@ inline auto csv_trim(std::string_view text) -> std::string_view {
     return text.substr(begin, end - begin + 1);
 }
 
-inline auto csv_parse_null_spec(std::string_view spec) -> CsvReadOptions {
+/// The read options a `nulls` list asks for: each element is a field value
+/// read as null, matched exactly (case, spaces and commas included); "<empty>"
+/// or "" stands for an empty field. Duplicates are harmless.
+inline auto csv_null_options(const ibex::Column<std::string>& nulls) -> CsvReadOptions {
     CsvReadOptions options;
-    std::size_t pos = 0;
-    while (pos <= spec.size()) {
-        std::size_t comma = spec.find(',', pos);
-        if (comma == std::string_view::npos) {
-            comma = spec.size();
+    for (const auto& token : nulls) {
+        const std::string_view text{token};
+        if (text.empty() || text == "<empty>") {
+            options.null_if_empty = true;
+        } else {
+            options.null_tokens.emplace(text);
         }
-        auto token = csv_trim(spec.substr(pos, comma - pos));
-        if (!token.empty()) {
-            if (token == "<empty>") {
-                options.null_if_empty = true;
-            } else {
-                options.null_tokens.emplace(token);
-            }
-        }
-        if (comma == spec.size()) {
-            break;
-        }
-        pos = comma + 1;
     }
     return options;
 }
@@ -1114,7 +1102,7 @@ inline auto csv_split_ranges(const char* begin, const char* end, std::size_t par
     return ranges;
 }
 
-/// The null spec, resolved once for a read: `csv_parse_null_spec` keeps owned
+/// The null tokens, resolved once for a read: `csv_null_options` keeps owned
 /// strings, which a per-field lookup would have to build a `std::string` to
 /// probe -- one allocation per field per row.
 struct CsvNullSet {
@@ -2917,29 +2905,31 @@ inline auto read(std::string_view path) -> ibex::runtime::Table {
     return ibex::csv::detail::read_csv_with_options(path, ibex::csv::detail::CsvReadOptions{});
 }
 
-inline auto read(std::string_view path, std::string_view null_spec) -> ibex::runtime::Table {
-    return ibex::csv::detail::read_csv_with_options(
-        path, ibex::csv::detail::csv_parse_null_spec(null_spec));
+inline auto read(std::string_view path, const ibex::Column<std::string>& nulls)
+    -> ibex::runtime::Table {
+    return ibex::csv::detail::read_csv_with_options(path,
+                                                    ibex::csv::detail::csv_null_options(nulls));
 }
 
-inline auto read(std::string_view path, std::string_view null_spec, std::string_view delimiter)
-    -> ibex::runtime::Table {
-    auto options = ibex::csv::detail::csv_parse_null_spec(null_spec);
+inline auto read(std::string_view path, const ibex::Column<std::string>& nulls,
+                 std::string_view delimiter) -> ibex::runtime::Table {
+    auto options = ibex::csv::detail::csv_null_options(nulls);
     options.delimiter = ibex::csv::detail::csv_parse_delimiter(delimiter);
     return ibex::csv::detail::read_csv_with_options(path, options);
 }
 
-inline auto read(std::string_view path, std::string_view null_spec, std::string_view delimiter,
-                 bool has_header) -> ibex::runtime::Table {
-    auto options = ibex::csv::detail::csv_parse_null_spec(null_spec);
+inline auto read(std::string_view path, const ibex::Column<std::string>& nulls,
+                 std::string_view delimiter, bool has_header) -> ibex::runtime::Table {
+    auto options = ibex::csv::detail::csv_null_options(nulls);
     options.delimiter = ibex::csv::detail::csv_parse_delimiter(delimiter);
     options.has_header = has_header;
     return ibex::csv::detail::read_csv_with_options(path, options);
 }
 
-inline auto read(std::string_view path, std::string_view null_spec, std::string_view delimiter,
-                 bool has_header, std::string_view schema) -> ibex::runtime::Table {
-    auto options = ibex::csv::detail::csv_parse_null_spec(null_spec);
+inline auto read(std::string_view path, const ibex::Column<std::string>& nulls,
+                 std::string_view delimiter, bool has_header, std::string_view schema)
+    -> ibex::runtime::Table {
+    auto options = ibex::csv::detail::csv_null_options(nulls);
     options.delimiter = ibex::csv::detail::csv_parse_delimiter(delimiter);
     options.has_header = has_header;
     options.schema = ibex::csv::detail::csv_parse_schema(schema);

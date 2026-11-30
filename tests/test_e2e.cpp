@@ -29,8 +29,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -2555,6 +2557,66 @@ TEST_CASE("E2E: a row-local update is parallelized inside the operator", "[e2e][
             require_tables_equal(serial, run_on_workers(src, tables, 7, threads));
         }
     }
+}
+
+// Baseline for the extern Series<T> work (plans/extern-series-arguments-plan.md,
+// Phase 0): a row-local scalar extern inside `update`, over enough rows that a
+// native expression would fan out across morsels.
+TEST_CASE("E2E: a row-local scalar extern in a parallel update", "[e2e][parallel][extern]") {
+    const auto tables = make_wide_pipeline_table(1000);
+
+    std::atomic<std::size_t> calls{0};
+    std::mutex threads_mutex;
+    std::set<std::thread::id> threads_seen;
+    runtime::ExternRegistry externs;
+    externs.register_scalar(
+        "plus_one", runtime::ScalarKind::Int,
+        [&](const runtime::ExternArgs& args) -> std::expected<runtime::ExternValue, std::string> {
+            calls.fetch_add(1, std::memory_order_relaxed);
+            {
+                const std::scoped_lock lock(threads_mutex);
+                threads_seen.insert(std::this_thread::get_id());
+            }
+            return runtime::ExternValue{std::get<std::int64_t>(args.front()) + 1};
+        });
+
+    const auto* src = "t[update { n = plus_one(price) }];";
+    auto parsed = parser::parse(src);
+    REQUIRE(parsed.has_value());
+    auto lowered = parser::lower(*parsed);
+    REQUIRE(lowered.has_value());
+
+    auto serial = runtime::interpret(*lowered.value(), tables, nullptr, &externs);
+    REQUIRE(serial.has_value());
+    CHECK(calls.load() == 1000);
+    const auto* price = serial->find("price");
+    const auto* n = serial->find("n");
+    REQUIRE(price != nullptr);
+    REQUIRE(n != nullptr);
+    const auto& prices = std::get<Column<std::int64_t>>(*price);
+    const auto& ns = std::get<Column<std::int64_t>>(*n);
+    for (std::size_t row = 0; row < 1000; ++row) {
+        REQUIRE(ns[row] == prices[row] + 1);
+    }
+
+    calls = 0;
+    threads_seen.clear();
+    runtime::ExecutionContext exec;
+    exec.parallel_grain = 7;
+    exec.parallel_threads = 8;
+    exec.parallel_min_rows = 0;
+    runtime::ParallelPipelineStats stats;
+    exec.parallel_stats = &stats;
+    auto parallel = runtime::interpret(*lowered.value(), tables, nullptr, &externs, nullptr, exec);
+    REQUIRE(parallel.has_value());
+    require_tables_equal(*serial, *parallel);
+    CHECK(calls.load() == 1000);
+    // Every expression gate refuses an unknown callee, so the extern runs
+    // serially over the whole input on one thread. The registry carries no
+    // effects, so this is what keeps an effectful extern from running
+    // concurrently. Column functions must change it deliberately.
+    CHECK(stats.parallel_fields.load() == 0);
+    CHECK(threads_seen.size() == 1);
 }
 
 TEST_CASE("E2E: categorical interpolation writes parallel string windows", "[e2e][parallel]") {

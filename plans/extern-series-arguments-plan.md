@@ -47,9 +47,11 @@ replaced outright, without an overload or deprecation path.
   position and is read with `resource(i)` / `table(i)`. A column argument
   follows the same pattern. It does **not** need the
   `std::variant<ScalarValue, ColumnValue>` vector this plan once proposed.
-- Built-in enums have shipped (`RoundMode`, `kBuiltinEnums` in
-  `src/core/enums.cpp`). The enum phases of the earlier plan are done and have
-  been removed from this one.
+- The earlier plan's enum work is dropped. Its first half, `round` taking a
+  typed enum member, shipped as the built-in `RoundMode` (SPEC §3.7,
+  `kBuiltinEnums` in `src/core/enums.cpp`). Its second half, enum-typed
+  *extern* parameters passed as integral discriminants, never shipped. It is
+  not needed for Series arguments or UDFs and is now out of scope.
 - Row-local extern calls run row by row: `eval_extern_values`
   (`src/runtime/extern_call.cpp`) evaluates each argument as a column over a
   `RowRange` (`eval_arg_columns`), then calls `fn->func` once per row
@@ -64,6 +66,47 @@ replaced outright, without an overload or deprecation path.
   unsupported, and that externs are scalar functions applied element-wise.
 - CSV: `libs/csv/csv.ibex` declares `nulls: String = ""`, parsed by
   `csv_detail::csv_parse_null_spec` (`libs/csv/csv.hpp`).
+
+Phase 0 findings (2026-11-30):
+
+- **Extern calls in expressions are always serial, over the whole input.**
+  Every expression gate refuses an unknown callee: `is_range_native_expr`
+  (`src/runtime/filter.cpp`, "an extern, which this evaluator does not run"),
+  `is_subset_evaluable_expr` / `no_call_of_kind` (`src/ir/expr_predicates.cpp`)
+  and the bucket-local window check. So `evaluate_field_maybe_parallel`
+  (`src/runtime/update.cpp`) never splits a field that calls an extern, and a
+  row-local chain containing one never streams. The extern sees one
+  `eval_extern_values` call over the whole input and is invoked row by row on
+  one thread. The `map` clause is serial row by row by design
+  (`materialized_node.cpp`, `expr_calls_extern`).
+- **Effects play no part at run time.** `ExternFunction` and `ir::CallExpr`
+  carry no effects. The serial schedule comes from the refusal above, not from
+  declared effects. Removing the refusal in `filter.cpp` alone made an extern
+  run on 8 threads (mutation-checked against the new baseline test).
+- **Row-local externs are broken in `ibex_compile` output.** The emitter turns
+  an expression call into `ibex::ops::fn_call("name", ...)`: only the name, no
+  reference to the C++ function. `ops::update` / `ops::filter` then call
+  `interpret()` with a null extern registry (`delegate` in
+  `src/runtime/ops.cpp`). The program transpiles, compiles and aborts with
+  `unknown function in expression: twice`. Table-valued `ExternCall` nodes are
+  fine: they are emitted as direct C++ calls, with literal, compile-time or
+  `ops::scalar_arg(...)` arguments (`emit_raw_expr`).
+- **The REPL already binds extern arguments with their types.**
+  `bind_call_arguments` keeps each `parser::Param`, and `eval_extern_arg` goes
+  through `eval_scalar_for(expr, param.type, ...)`. The REPL also keeps
+  let-bound series in a `ColumnRegistry`, and `eval_series_call` already
+  returns `ColumnValue`. The lowering path (`bind_extern_call_args`) is the one
+  that drops types.
+
+`ExternArgs` construction sites, by kind:
+
+| Kind | Sites |
+| --- | --- |
+| Scalars with no row | `eval_extern_args` (`extern_call.cpp`: ExternCall nodes, program preamble); chunked source args (`runtime_entry.cpp`, `build_operator`); stream source/sink args (`materialized_node.cpp`); REPL scalar, table, lazy-table and resource-aware calls (`repl.cpp`, `eval_extern_arg` / `push_resource`); `literal_args` (`repl.cpp`) |
+| Table consumers | REPL first-argument table call (`repl.cpp`); `interpreter.cpp` table consumer; `call_table_extern` (`extern_call.cpp`) |
+| Row by row | `eval_extern_values` / `row_args` (`extern_call.cpp`); the `map` clause's per-row loop (`materialized_node.cpp`) |
+| Plugins | `libs/*` read scalars, resources and tables only. `adbc` and `data_gen` are the largest consumers. Nothing reads a column today |
+| Codegen | ExternCall nodes: direct C++ calls. Expression calls: `ops::fn_call` by name, broken (above) |
 
 ## Decisions
 
@@ -133,37 +176,66 @@ void register_column(std::string name, ScalarKind element, ExternColumnFn func);
 `rows` is passed explicitly, so a function with only scalar arguments still
 knows the output length.
 
-### 6. Parallelism follows declared effects
+### 6. Serial first; parallel only through an explicit, effect-aware flag
 
-A column function declared `effects {}` (no tracked effects) may run
-concurrently on several workers. With the conservative default effects it runs
-serially, one range at a time, in row order. Phase 0 checks how row-local
-scalar externs are scheduled today and reuses that gate rather than adding a
-new one.
+Slice 2 keeps today's schedule. A column function is refused by every
+expression gate, as any extern is, so it gets one call over the whole
+materialized input on one thread. For a Python UDF that means exactly one call,
+which is what we want.
 
-### 7. Native codegen
+Parallel or streamed column functions are a later step with two
+prerequisites:
+- **Effects reach the runtime.** Lowering knows the declaration's effects;
+  neither `ExternFunction` nor `ir::CallExpr` does. A column function may run
+  concurrently only when its declaration is `effects {}` *and* its registration
+  says the implementation is thread-safe. Python callables never say so.
+- **A dedicated classification**, recognized by the gates by name: for example
+  a `FnKind` for column functions consulted by `no_call_of_kind` and
+  `evaluate_field_maybe_parallel`. **Do not** widen `is_range_native_expr` or
+  `is_chunk_predicate_native` to admit calls: those evaluators cannot run
+  externs, and widening them is a known trap (see the comments in
+  `kernel_update.cpp` and `filter.cpp`).
 
-Phase 0 finds out how scalar externs inside expressions reach programs built by
-`ibex_compile`. If codegen dispatches through the registry as `interpret()`
-does, column functions follow for free. If it emits direct calls, emit a direct
-call taking `const ibex::Column<T>&` arguments and returning `ibex::Column<T>`.
-In both cases the REPL, whole-script evaluation and `ibex_compile` must accept
-the same set of programs.
+The baseline test `E2E: a row-local scalar extern in a parallel update`
+(`tests/test_e2e.cpp`) asserts the serial schedule. The change that adds
+parallel column functions must update it deliberately.
+
+### 7. Native codegen: give compiled programs an extern registry
+
+Compiled programs evaluate expressions through `interpret()` (the `ops::*`
+wrappers), so the fix is the registry, not direct calls. The generated `main`
+builds an `ExternRegistry` that registers each extern declared with a
+scalar return type (and, in slice 2, each column function) as a typed lambda
+over the header's C++ function. `ops::*` then pass that registry where they
+pass `nullptr` today, through a hook like the existing `scalars_ptr()`.
+
+This fixes the existing row-local bug on its own, so it lands as a separate
+change before slice 2 (Phase 0.5 below). The REPL, whole-script evaluation and
+`ibex_compile` must accept the same set of programs.
 
 ## Work plan
 
-### Phase 0: map and lock the boundary (shared)
+### Phase 0: map and lock the boundary — DONE 2026-11-30
 
-1. Inventory every construction and consumption of `ExternArgs`: 262 uses in
-   31 files. The heavy ones are `tests/test_repl.cpp`, `tests/test_interpreter.cpp`,
-   `libs/adbc`, `libs/data_gen`, `src/repl/repl.cpp`, `src/runtime/extern_call.cpp`
-   and `src/runtime/materialized_node.cpp`. Classify each site as a scalar
-   path, a table/resource path or a stream path.
-2. Find how row-local externs are scheduled (serial or parallel, and whether
-   effects decide it), and how they reach `ibex_compile` output.
-3. Baseline tests: scalar extern calls, named/default binding, the current CSV
-   string spec, the generated `csv::read` call, and a row-local scalar extern in
-   `update` across several chunks.
+The inventory and findings are under "Where things stand". Baselines:
+- Already covered: scalar extern in `select` (`tests/test_e2e.cpp`), REPL
+  named arguments and defaults (`tests/test_repl.cpp`), the CSV string null
+  spec (`tests/test_csv.cpp`, `tests/test_csv_parallel.cpp`), and the bound
+  `csv::read` call emitted by codegen (`tests/test_codegen.cpp`).
+- Added: `E2E: a row-local scalar extern in a parallel update`, which checks
+  values, one call per row and the serial schedule over 1000 rows at 8 threads.
+
+### Phase 0.5: row-local externs in `ibex_compile` (bug fix, independent)
+
+1. Emit an `ExternRegistry` in the generated program for every extern with a
+   scalar return type, and pass it through `ops::*` (decision 7).
+2. Add a parity case (`tests/parity/`) with a header-only scalar extern used in
+   `update` and `filter`. The interpreter side needs the same function as a
+   plugin, so the case may need a small test plugin, like the existing
+   effect cases' libraries.
+3. Until this lands, a program with a row-local extern transpiles and then
+   aborts at run time. If the fix slips, make `ibex_compile` reject such a call
+   instead.
 
 ### Slice 1: whole-value `Series<T>` arguments
 
@@ -243,10 +315,12 @@ Check the other places extern calls are evaluated (`kernel_filter.cpp`,
 paths that classify a call as native or row-wise. A column function must never
 be mistaken for either.
 
-**2.4 Scheduling.** Apply decision 6 and test both arms: an `effects {}` function across
-workers, and a default-effects function serial and in row order.
+**2.4 Scheduling.** Serial, per decision 6. Test that a column function is
+called exactly once over a materialized multi-chunk input and on one thread.
+Parallel column functions are a follow-up and need their own plan entry.
 
-**2.5 Codegen.** Apply decision 7.
+**2.5 Codegen.** Register column functions in the generated registry from
+Phase 0.5.
 
 **2.6 Docs.** SPEC.md §11: the column function contract (decision 4), where
 calls may appear, null ownership and effects. Add an `.ibex` example and update
@@ -277,7 +351,7 @@ calls may appear, null ownership and effects. Add an `.ibex` example and update
 | Parser/lowering | `Series<String>` parameter with typed `[]` default; literal list; let-bound list; named argument; wrong element type; scalar passed to a series parameter; whole-value series in a row-local position rejected; column function with a non-invariant scalar argument rejected |
 | ABI | Scalar externs unchanged; `column(i)` delivers values and validity intact; reading a column slot as a scalar throws |
 | CSV | `""`, `NA`, `null`, ordinary strings, a token containing a comma, duplicates, a null element (error); null bitmaps correct for Int64/Float64/Bool/String inference; an empty list keeps the chunked path |
-| Column functions | Multi-chunk input matches a single-range reference; length mismatch and wrong output type are errors; nulls in and out; `effects {}` runs in parallel and default effects run serially in order; used inside `select`, `update` and `filter` |
+| Column functions | Multi-chunk input matches a single-range reference; length mismatch and wrong output type are errors; nulls in and out; one call on one thread; used inside `select`, `update` and `filter` |
 | Paths | REPL, whole-script and `ibex_compile` agree on every case above |
 | Docs | Every rendered example parses as shown |
 
@@ -303,6 +377,7 @@ calls may appear, null ownership and effects. Add an `.ibex` example and update
 - Reduction and window UDFs (`Series<T> -> T` under `by`, order-dependent
   column logic). Decision 4 excludes them from column functions on purpose.
 - Backward-compatible parsing of the old comma-separated `nulls` string.
-- `Series<Enum>`.
+- `Series<Enum>` and enum-typed extern parameters.
+- Parallel or streamed column functions (decision 6 lists what they need).
 - Moving other plugins to series arguments speculatively. CSV is the only
   required consumer of slice 1.

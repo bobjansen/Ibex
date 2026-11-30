@@ -2325,5 +2325,7 @@ class Adapter:
             return ibex.LazyFrame(source, tuple(steps))
         frame = prepare_inputs(frame)
         result_schema = {}
-        source, bindings, scalars = lower(frame, validate=True, result_schema=result_schema, widen_numeric_inputs=True)
+        # Native UDFs reach the engine in Slice 3.2; until then a Polars plan has none.
+        source, bindings, scalars, _udfs = lower(frame, validate=True, result_schema=result_schema,
+                                                 widen_numeric_inputs=True)
         return source, bindings, scalars, expected, result_schema, self.categories, self.left_rows

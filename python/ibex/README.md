@@ -57,6 +57,34 @@ again. This is input preparation, not a result cache. Treat input buffers as
 immutable for the lifetime of the frame. Preparation and first use cost extra on
 the first collection.
 
+## Python functions (UDFs)
+
+`pl.udf(function, return_type)` turns a Python function into a column
+function the native engine calls inside `with_columns`, `filter`, `select` and
+aggregations:
+
+```python
+import pyarrow as pa
+import pyarrow.compute as pc
+
+capped = pl.udf(lambda x, k: pc.min_element_wise(x, k), pa.float64())
+frame.with_columns(capped(pl.col("ret"), 0.05).alias("ret_capped"))
+```
+
+- The function receives each argument as a `pyarrow.Array` of the rows Ibex
+  passes, nulls included (a categorical column arrives as strings). It returns
+  one value per row: a pyarrow array, a NumPy array, or anything
+  `pyarrow.array` accepts, of `return_type`.
+- `return_type` is one of `pa.int64()`, `pa.float64()`, `pa.bool_()`,
+  `pa.string()`, `pa.date32()` and `pa.timestamp("ns")`.
+- Arguments are expressions or column names. A literal is passed as a column
+  of that value. Reductions are not allowed as arguments.
+- A row's result must depend on that row alone. Ibex may call the function
+  once per range of rows; today it calls it once over all the rows a clause
+  evaluates, serially.
+- An exception raised by the function is raised from `collect()` as itself.
+- One UDF must be called with the same argument types throughout a query.
+
 ## Initial compatibility scope
 
 | Area | Supported |

@@ -26,21 +26,23 @@ def join_chunks(tables):
                              else pa.Table.from_arrays(table.columns, schema=schema) for table in tables])
 
 
-def execute_table(source, tables=None, scalars=None):
+def execute_table(source, tables=None, scalars=None, udfs=None):
     """The table `source` produces, as the chunks Ibex made it in.
 
     `execute_pipeline` joins every chunk into one table on one thread before
     handing it over: 60 ms of a 10M-row Parquet read. Streamed, the chunks are
     kept as they are and joined without a copy. A pipeline that streams no
     chunk produced no table (a write returns its row count), and is run
-    through `execute_pipeline` for that result.
+    through `execute_pipeline` for that result. `udfs` maps each Python UDF's
+    native name to (function, Ibex result type), as `lower` returns it.
     """
     import ibex_pyarrow
     chunks = []
-    ibex_pyarrow.execute_pipeline_stream(source, chunks.append, tables=tables, scalars=scalars)
+    ibex_pyarrow.execute_pipeline_stream(source, chunks.append, tables=tables, scalars=scalars,
+                                         udfs=udfs or None)
     if chunks:
         return join_chunks(chunks)
-    return ibex_pyarrow.execute_pipeline(source, tables=tables, scalars=scalars)
+    return ibex_pyarrow.execute_pipeline(source, tables=tables, scalars=scalars, udfs=udfs or None)
 
 
 def _worker_count():

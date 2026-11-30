@@ -21,12 +21,23 @@ def _native_decimal(dtype):
 
 def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=False,
           _state=None, _namespace="", _return_parts=False):
-    state = _state if _state is not None else {"scalars": {}, "tables": {}, "imports": set(), "next_join": 0}
+    """The native source for `frame`, with its inputs: (source, tables, scalars, udfs).
+
+    `udfs` maps each Python UDF's native name to (function, Ibex result type),
+    the form `ibex_pyarrow`'s `udfs=` argument takes.
+    """
+    outermost = _state is None
+    state = _state if _state is not None else {"scalars": {}, "tables": {}, "imports": set(), "next_join": 0,
+                                                "udfs": {}, "udf_declarations": {}}
     scalars, tables = state["scalars"], state["tables"]
+    udfs, udf_declarations = state["udfs"], state["udf_declarations"]
     def internal(name):
         return f"_ibex_{_namespace}{name}"
 
-    needs_schema = validate or any(
+    # A UDF's declaration needs its arguments' types, so a frame with one is
+    # typed even when it is not validated.
+    has_udf = _calls_udf(frame)
+    needs_schema = validate or has_udf or any(
         operation in ("unique", "slice", "python_slice", "join", "group_head") or
         (operation == "filter" and any(expr._aggregate for expr in expressions))
         for operation, expressions in frame._steps)
@@ -41,6 +52,28 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         name = f"_ibex_scalar_{len(scalars)}"
         scalars[name] = value
         return "^" + name
+
+    def render_udf(udf_id, arguments):
+        # Declared once per query, as a column function of its arguments' types
+        # (SPEC.md Section 11.3); the bridge registers the function under the
+        # same name.
+        from ._udf import argument_type, lookup
+        registered = lookup(udf_id)
+        types = []
+        for argument in arguments:
+            arrow_type = current_types.get(id(argument))
+            if arrow_type is None:
+                raise NotImplementedError("the type of a UDF argument could not be inferred")
+            types.append(argument_type(arrow_type))
+        parameters = ", ".join(f"a{index}: Series<{ibex_type}>" for index, ibex_type in enumerate(types))
+        declaration = (f"extern fn {registered.name}({parameters}) -> Series<{registered.ibex_type}> "
+                       'from "";\n')
+        if udf_declarations.setdefault(registered.name, declaration) != declaration:
+            raise NotImplementedError(
+                f"UDF {getattr(registered.function, '__name__', registered.id)!s} is called with "
+                "arguments of different types in one query")
+        udfs[registered.name] = (registered.function, registered.ibex_type)
+        return f"{registered.name}(" + ", ".join(render(argument) for argument in arguments) + ")"
 
     def render(expr):
         if id(expr) in filter_scalars:
@@ -254,6 +287,8 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return f"__ibex_nan_high_{name}({left}, {right})"
         if op == "!":
             return f"!({render(args[0])})"
+        if op == "udf":
+            return render_udf(args[0], args[1:])
         if op not in ("+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "&&", "||"):
             raise NotImplementedError(f"unsupported expression: {op}")
         return f"({render(args[0])} {op} {render(args[1])})"
@@ -288,7 +323,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         prefix = ""
         if key not in cache_bindings:
             cached_input = frame.__class__(frame._source, frame._steps[:index])
-            (prefix, cached_source), _, _ = lower(
+            (prefix, cached_source), _, _, _ = lower(
                 cached_input, validate=validate, widen_numeric_inputs=widen_numeric_inputs,
                 _state=state, _namespace=_namespace, _return_parts=True)
             name = f"_ibex_cache_{len(cache_bindings)}"
@@ -317,7 +352,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
     for index, (operation, expressions) in enumerate(frame._steps):
         if index < first_step or operation == "cache":
             continue
-        current_types = step_types[index] if validate else {}
+        current_types = step_types[index] if validate or has_udf else {}
         if operation == "filter":
             reductions = {}
             def collect_reductions(expr):
@@ -361,7 +396,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             for branch in expressions:
                 namespace = f"union_{state.get('next_union', 0)}_"
                 state["next_union"] = state.get("next_union", 0) + 1
-                (branch_prefix, branch_source), _, _ = lower(
+                (branch_prefix, branch_source), _, _, _ = lower(
                     branch, validate=validate, widen_numeric_inputs=widen_numeric_inputs,
                     _state=state, _namespace=namespace, _return_parts=True)
                 prefix += branch_prefix
@@ -372,7 +407,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             other, left_on, right_on, how, suffix, nulls_equal, coalesce, maintain_order, left_visible, right_visible = expressions
             join_id = state["next_join"]
             state["next_join"] += 1
-            (right_prefix, right_source), _, _ = lower(other, validate=validate, widen_numeric_inputs=widen_numeric_inputs,
+            (right_prefix, right_source), _, _, _ = lower(other, validate=validate, widen_numeric_inputs=widen_numeric_inputs,
                 _state=state, _namespace=f"join_{join_id}_", _return_parts=True)
             prefix += right_prefix
             right_columns = _validate_types(other, widen_numeric_inputs=widen_numeric_inputs)[1][-1]
@@ -708,7 +743,23 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
                 return f"{_identifier(expr._name)} = {render(expr)}"
             fields = ", ".join(field(expr) for expr in expressions)
             source += f"[{operation} {{ {fields} }}]"
-    return ((prefix, source) if _return_parts else prefix + source + ";"), tables, scalars
+    if outermost:
+        # The UDFs' declarations open the program, ahead of every use.
+        prefix = "".join(udf_declarations.values()) + prefix
+    return ((prefix, source) if _return_parts else prefix + source + ";"), tables, scalars, udfs
+
+
+def _calls_udf(frame):
+    """Whether any expression of `frame`, or of a frame it joins, calls a UDF."""
+    def walk(value):
+        if isinstance(value, Expr):
+            return value._op == "udf" or any(walk(arg) for arg in value._args)
+        if isinstance(value, (list, tuple)):
+            return any(walk(item) for item in value)
+        if hasattr(value, "_steps") and hasattr(value, "_source"):
+            return _calls_udf(value)
+        return False
+    return any(walk(expressions) for _, expressions in frame._steps)
 
 
 def _slice_edge(operation, expressions):
@@ -786,6 +837,11 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             return pa.decimal128(args[1], args[2])
         if op == "alias":
             return dtype(args[0])
+        if op == "udf":
+            from ._udf import lookup
+            for argument in args[1:]:
+                dtype(argument)
+            return lookup(args[0]).arrow_type
         if op == "null":
             return pa.null()
         if op in ("fill_forward", "fill_backward"):

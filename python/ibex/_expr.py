@@ -130,6 +130,35 @@ def _identifier(name):
     return "`" + name + "`"
 
 
+def udf(function, return_type):
+    """A Python function as a column function (SPEC.md Section 11.3).
+
+    `function` receives each argument as a `pyarrow.Array` of the rows Ibex
+    passes (all of them, today), nulls included, and returns one value per row:
+    a `pyarrow.Array`, a NumPy array, or anything `pyarrow.array` accepts, of
+    `return_type` (a pyarrow type: int64, float64, bool_, string, date32 or
+    timestamp("ns")). Its result for a row must not depend on other rows. The
+    returned callable takes the arguments as expressions::
+
+        clipped = ibex.udf(lambda x: pc.min_element_wise(x, 1.0), pa.float64())
+        frame.with_columns(clipped(ibex.col("ret")).alias("capped"))
+    """
+    from ._udf import register
+
+    registered = register(function, return_type)
+
+    def call(*arguments):
+        if not arguments:
+            raise TypeError("a UDF takes at least one column argument")
+        expressions = tuple(_into_expr(argument, allow_literal=True) for argument in arguments)
+        if builtins.any(expression._aggregate for expression in expressions):
+            raise NotImplementedError("a UDF argument must be a row expression, not a reduction")
+        return Expr("udf", (registered.id, *expressions))
+
+    call.__name__ = getattr(function, "__name__", "udf")
+    return call
+
+
 def col(name: str) -> Expr:
     _identifier(name)
     return Expr("col", (name,))

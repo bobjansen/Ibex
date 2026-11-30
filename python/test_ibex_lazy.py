@@ -30,6 +30,90 @@ def q06(frame):
     )
 
 
+class UdfTests(unittest.TestCase):
+    """Python functions as column functions (plans/extern-series-arguments-plan.md, 3.1)."""
+
+    def setUp(self):
+        import pyarrow.compute as pc
+        self.pc = pc
+        self.table = pa.table({
+            "x": [-0.5, 0.25, None, 2.0],
+            "s": pa.array(["a", "bb", "ccc", "a"]).dictionary_encode(),
+            "g": [1, 1, 2, 2],
+            "d": pa.array([date(2024, 1, 1), date(2024, 2, 1), None, date(2024, 3, 1)]),
+        })
+        self.frame = pl.DataFrame(self.table).lazy()
+
+    def positive_or_null(self, x):
+        return self.pc.if_else(self.pc.greater(x, 0.0), x, pa.scalar(None, pa.float64()))
+
+    def test_update_filter_and_aggregate(self):
+        calls = []
+
+        def positive(x):
+            calls.append(len(x))
+            return self.positive_or_null(x)
+
+        positive_udf = pl.udf(positive, pa.float64())
+        length = pl.udf(lambda s: self.pc.utf8_length(s).cast(pa.int64()), pa.int64())
+        out = (self.frame.with_columns(positive_udf(pl.col("x")).alias("p"))
+               .with_columns(length("s").alias("n")).collect().to_arrow().to_pydict())
+        # Nulls in (row 2) and out (row 0); a categorical column arrives as strings.
+        self.assertEqual(out["p"], [None, 0.25, None, 2.0])
+        self.assertEqual(out["n"], [1, 2, 3, 1])
+        out = (self.frame.filter(positive_udf(pl.col("x") * 2.0) > 0.4).select("x")
+               .collect().to_arrow().to_pydict())
+        self.assertEqual(out["x"], [0.25, 2.0])
+        out = (self.frame.group_by("g").agg(positive_udf(pl.col("x")).sum().alias("t")).sort("g")
+               .collect().to_arrow().to_pydict())
+        self.assertEqual(out, {"g": [1, 2], "t": [0.25, 2.0]})
+        # One call over the rows each time.
+        self.assertEqual(calls, [4, 4, 4])
+
+    def test_types_and_literals(self):
+        is_set = pl.udf(lambda d: self.pc.is_valid(d), pa.bool_())
+        shifted = pl.udf(lambda x, k: self.pc.add(x, k), pa.float64())
+        out = (self.frame.with_columns(is_set("d").alias("has_d"))
+               .with_columns(shifted("x", 1.0).alias("y")).collect().to_arrow().to_pydict())
+        self.assertEqual(out["has_d"], [True, True, False, True])
+        self.assertEqual(out["y"], [0.5, 1.25, None, 3.0])
+
+    def test_names_are_process_wide(self):
+        first = pl.udf(self.positive_or_null, pa.float64())
+        again = pl.udf(self.positive_or_null, pa.float64())
+        other_type = pl.udf(self.positive_or_null, pa.int64())
+        name = lambda call: call(pl.col("x"))._args[0]
+        # The same function and type: the same id, so one name means one function.
+        self.assertEqual(name(first), name(again))
+        self.assertNotEqual(name(first), name(other_type))
+        # A frame built over one UDF keeps calling it after another UDF ran.
+        uses_first = self.frame.with_columns(first(pl.col("x")).alias("p"))
+        negate = pl.udf(lambda x: self.pc.negate(x), pa.float64())
+        self.assertEqual(self.frame.with_columns(negate(pl.col("x")).alias("p")).collect()
+                         .to_arrow().column("p").to_pylist(), [0.5, -0.25, None, -2.0])
+        self.assertEqual(uses_first.collect().to_arrow().column("p").to_pylist(),
+                         [None, 0.25, None, 2.0])
+        self.assertIn("extern fn __ibex_udf_", uses_first.explain())
+
+    def test_errors(self):
+        def fail(x):
+            raise ZeroDivisionError("on purpose")
+
+        with self.assertRaises(ZeroDivisionError):
+            self.frame.with_columns(pl.udf(fail, pa.float64())(pl.col("x")).alias("p")).collect()
+        with self.assertRaises(TypeError):
+            pl.udf(fail, pa.uint8())
+        with self.assertRaises(NotImplementedError):
+            pl.udf(fail, pa.float64())(pl.col("x").sum())
+        twice = pl.udf(lambda x: x, pa.float64())
+        with self.assertRaises(NotImplementedError):
+            self.frame.with_columns(twice(pl.col("x")).alias("a")).with_columns(
+                twice(pl.col("g")).alias("b")).collect()
+        wrong_length = pl.udf(lambda x: pa.array([1.0]), pa.float64())
+        with self.assertRaisesRegex(RuntimeError, "returned 1 rows for 4"):
+            self.frame.with_columns(wrong_length(pl.col("x")).alias("p")).collect()
+
+
 class LazyTests(unittest.TestCase):
     def test_nan_comparisons_follow_polars_total_order(self):
         values = [None, float("nan"), -float("inf"), -1.0, 0.0, 1.0, float("inf")]

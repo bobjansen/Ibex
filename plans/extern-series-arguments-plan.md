@@ -520,18 +520,29 @@ the bridge instead of a plugin.
 - **Not yet.** Zero-copy argument export, and passing a categorical as a
   dictionary array.
 
-**3.1 `ibex` package.**
-1. `ibex.udf(fn, return_type)` returns a callable that builds
-   `Expr("udf", ...)` from its argument expressions.
-2. `_lower.py` renders a UDF call as `__ibex_udf_<id>(args...)`, with the id
-   from the shared table, not a per-query counter. It declares it
-   (parameter types from the arguments' inferred types, the result from
-   `return_type`), and returns the UDF table next to the bindings and scalars.
-   `_execute.execute_table` passes it on.
-3. Tests: `python/test_ibex_lazy.py`-style frames covering select, update,
-   filter and grouped aggregates. A session test: a lazy binding calling one
-   UDF, then a query with another UDF, then the binding again must still call
-   the first.
+**3.1 `ibex` package — DONE 2026-11-30.**
+- `python/ibex/_udf.py` is the shared process-wide table: `register(function,
+  return_type)` gives one `Udf` per (function, Ibex result type), with ids that
+  are never reused. It also holds `PROCESS_TOKEN` for 3.2. Result types are
+  pyarrow int64, float64, bool_, string / large_string, date32 and
+  timestamp("ns").
+- `ibex.udf(fn, return_type)` returns a callable that builds
+  `Expr("udf", (id, *args))`. Arguments are expressions, column names or
+  literals; reductions are refused.
+- `_lower.py` renders `__ibex_udf_<id>(args...)`. It declares each UDF once per
+  query, as `extern fn ... (a0: Series<T>, ...) -> Series<R> from "";` with
+  argument types from the inferred schema. A frame with a UDF is therefore
+  typed even when it is not validated. Calling one UDF with different argument
+  types in one query is refused. The declarations open the program, prepended
+  at the outermost `lower()` only, because joins and caches recurse. `lower()`
+  now returns `(source, tables, scalars, udfs)`, and `execute_table` passes
+  `udfs` to the bridge.
+- Tests: `UdfTests` in `python/test_ibex_lazy.py` cover update, filter (on a
+  UDF of an expression) and a grouped aggregate, each one call; nulls; a
+  categorical as strings; Bool and Date; a literal argument; process-wide ids
+  (same function, same id; a frame keeps its UDF after another ran); and the
+  errors.
+- Docs: a UDF section in `python/ibex/README.md`.
 
 **3.2 `ibex_polars`: native UDFs on `IbexEngine`.**
 1. Plugin symbols exported from the `ibex_pyarrow` extension module itself,

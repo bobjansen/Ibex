@@ -182,8 +182,8 @@ class LazyFrame:
         from ._execute import cast_chunks, execute_table
         from ._lower import lower
         result_schema = {}
-        source, tables, scalars = lower(self, validate=True, result_schema=result_schema)
-        result = execute_table(source, tables=tables, scalars=scalars)
+        source, tables, scalars, udfs = lower(self, validate=True, result_schema=result_schema)
+        result = execute_table(source, tables=tables, scalars=scalars, udfs=udfs)
         # Exclude internal columns with a metadata-only Arrow projection.
         internal_columns = set(result.column_names) - set(result_schema)
         result = result.select(list(result_schema))

@@ -108,7 +108,7 @@ def main():
             started = time.perf_counter_ns()
             calls[name]()
             samples[name].append((time.perf_counter_ns() - started) / 1e6)
-    source, tables, scalars = lower(native, validate=True)
+    source, tables, scalars, _udfs = lower(native, validate=True)
     native_only = []
     lowering = []
     for _ in range(args.iters):

@@ -103,7 +103,7 @@ def main():
             start = time.perf_counter_ns()
             calls[name]()
             samples[name].append((time.perf_counter_ns() - start) / 1e6)
-    source, bindings, scalars = lower(query, validate=True)
+    source, bindings, scalars, _udfs = lower(query, validate=True)
     native_endpoint = []
     for _ in range(args.iters):
         start = time.perf_counter_ns()

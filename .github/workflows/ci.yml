@@ -161,6 +161,10 @@ jobs:
       - name: Install libcurl (vcpkg)
         run: vcpkg install curl:x64-windows-static-md
 
+      # Parquet on the Release leg, as the release build has it. Otherwise only
+      # the release compiles Arrow and the Parquet tests with MSVC, and v0.5.0's
+      # release failed on a POSIX-only test include that no CI leg compiled.
+      # Debug stays without it (a Debug MSVC Arrow build is slow and unshipped).
       - name: Configure
         run: |
           cmake -B build `
@@ -171,7 +175,8 @@ jobs:
             -DIBEX_BUILD_TESTS=ON `
             -DIBEX_BUILD_TOOLS=ON `
             -DIBEX_BUILD_PYTHON_BRIDGE=OFF `
-            -DIBEX_BUILD_PARQUET=OFF `
+            -DIBEX_BUILD_PARQUET=${{ matrix.build_type == 'Release' && 'ON' || 'OFF' }} `
+            -DIBEX_PARQUET_S3=OFF `
             -DIBEX_BUILD_LIGHTGBM=OFF
 
       - name: Build

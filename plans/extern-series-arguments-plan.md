@@ -1,315 +1,308 @@
 ---
 name: extern_series_arguments
-description: "Make Series<T> a first-class extern argument, beginning with CSV null tokens"
+description: "Series<T> extern arguments (CSV null lists), then Series-in/Series-out column functions as the basis for UDFs"
 metadata:
   node_type: memory
   type: project
 ---
 
-# First-class `Series<T>` Arguments for Extern Functions
+# `Series<T>` at the Extern Boundary
 
 ## Goal
 
-Replace CSV's string-encoded null specification with a typed list and establish
-the general ABI needed for plugins to accept Ibex series values.
+Two slices, in order:
 
-```ibex
-import "csv";
+1. **Whole-value `Series<T>` arguments.** An extern parameter can take one
+   whole column, for example a typed list of CSV null tokens:
 
-let cars = csv::read(
-    "cars.csv",
-    nulls = ["<empty>", "NA", "null"]
-);
-```
+   ```ibex
+   import "csv";
+   let cars = csv::read("cars.csv", nulls = ["<empty>", "NA", "null"]);
+   ```
 
-`<empty>` remains the spelling for an empty CSV field. Every other element is
-matched as an exact, case-sensitive field value. A null entry in the list is an
-error: a null token cannot describe a token to match.
+2. **Column functions.** An extern whose return type is `Series<T>` can be
+   called inside `select`, `update` and `filter`. It receives the argument
+   columns for a range of rows and returns one column of the same length:
 
-There are no Ibex users to preserve, so this is an intentional API replacement:
-the comma-separated `String` form is removed, not retained as an overload or
-deprecated compatibility path.
+   ```ibex
+   extern fn winsorize(x: Series<Float64>, limit: Float64) -> Series<Float64>
+       from "stats.hpp";
 
-## Why this is an ABI project
+   trades[update { px = winsorize(price, 3.0) }]
+   ```
 
-The current extern boundary is scalar-only:
+   This is the native basis for user-defined functions (UDFs), including
+   Python UDFs registered through the Python bindings.
 
-```cpp
-using ExternArgs = std::vector<ScalarValue>;
-```
+Slice 1 builds the ABI slots and lowering that slice 2 reuses. CSV gives it a
+real consumer, so it lands first.
 
-That is why the CSV plugin currently accepts `nulls: String` and parses an
-embedded comma-separated mini-language. Accepting `Series<String>` correctly
-requires more than parser sugar:
+There are no Ibex users to preserve. The CSV `nulls: String` mini-language is
+replaced outright, without an overload or deprecation path.
 
-- lowering must preserve a series argument rather than reject an array literal;
-- interpreted execution and the REPL must pass a materialized typed column;
-- generated C++ must call a plugin function with the corresponding typed column;
-- the plugin-facing registration ABI must expose that argument without erasure or
-  conversion to a comma-delimited string.
+## Where things stand (2026-11-30)
 
-CSV is the motivating user-facing change, but the resulting ABI is general for
-any future `extern fn f(values: Series<T>, ...)` declaration.
+- `ExternArgs` (`include/ibex/runtime/extern_registry.hpp`) is a class of
+  positional slots. A scalar sits in `slots_`; a resource or table occupies its
+  position and is read with `resource(i)` / `table(i)`. A column argument
+  follows the same pattern. It does **not** need the
+  `std::variant<ScalarValue, ColumnValue>` vector this plan once proposed.
+- Built-in enums have shipped (`RoundMode`, `kBuiltinEnums` in
+  `src/core/enums.cpp`). The enum phases of the earlier plan are done and have
+  been removed from this one.
+- Row-local extern calls run row by row: `eval_extern_values`
+  (`src/runtime/extern_call.cpp`) evaluates each argument as a column over a
+  `RowRange` (`eval_arg_columns`), then calls `fn->func` once per row
+  (`row_args`). It is reached from the generic call path in
+  `src/runtime/expr.cpp` (`eval_extern_values(call, input, range, ctx)`).
+  A column function plugs in at exactly this point: one call per range instead
+  of one per row.
+- Extern parameter binding happens in `bind_extern_call_args`
+  (`src/parser/lower.cpp`). It binds expression positions only and drops the
+  parameter types.
+- SPEC.md §11.2–11.3 says Series parameters and Series returns are
+  unsupported, and that externs are scalar functions applied element-wise.
+- CSV: `libs/csv/csv.ibex` declares `nulls: String = ""`, parsed by
+  `csv_detail::csv_parse_null_spec` (`libs/csv/csv.hpp`).
 
 ## Decisions
 
-### 1. The public Ibex type is `Series<T>`
+### 1. The public type is `Series<T>`
 
-The CSV import declaration becomes:
+`Column<T>` remains an alias. A typed empty default (`nulls: Series<String> = []`)
+takes its element type from the parameter, not from the general
+unannotated-empty-list `Int64` default.
 
-```ibex
-extern fn csv::read(
-    path: String,
-    nulls: Series<String> = [],
-    delimiter: String = ",",
-    has_header: Bool = true,
-    schema: String = ""
-) -> DataFrame from "csv.hpp";
-```
+### 2. Column arguments are positional `ExternArgs` slots
 
-`Column<T>` remains an alias for `Series<T>` and is accepted wherever the type
-checker accepts the alias today. The default empty list must carry the parameter
-type; it must not rely on the general unannotated-empty-list `Int64` default.
+Add `push_column(std::shared_ptr<const ColumnValue>)` and
+`column(i) -> std::shared_ptr<const ColumnValue>`, mirroring `push_table` /
+`table(i)`. Reading a column slot as a scalar throws, as it does for a table.
+Add one checked helper for plugin authors, such as `column_as<T>(i)`, that
+returns the typed column or a readable error. Plugins should not hand-roll
+variant checks.
 
-### 2. Extern arguments are a tagged scalar-or-column value
+`ColumnValue` carries storage and validity together, so nulls survive the
+boundary. Do not expose `std::vector<std::string>` or other erased forms.
 
-Replace the scalar-only argument type with a public, move-aware value such as:
+### 3. Two kinds of `Series<T>` parameter, chosen by the return type
+
+- **Whole-value (slice 1):** the extern returns a scalar, a table or a
+  resource. A `Series<T>` argument is one complete value, such as an array
+  literal, a `let`-bound series or a one-column expression. It is evaluated
+  once, where top-level extern arguments are evaluated today
+  (`eval_extern_args`, table sources, table consumers, the REPL).
+- **Column function (slice 2):** the extern returns `Series<T>`. Its
+  `Series<T>` arguments are *row expressions* of the surrounding clause. Its
+  scalar arguments must be row-invariant (literals, `let` scalars, scalar
+  expressions over them), checked at lowering.
+
+The return type alone decides which kind a call is. A whole-value `Series<T>`
+argument in a row-local position is a lowering error that names the parameter.
+
+### 4. Column function contract
+
+- **Length-preserving.** The output has exactly as many rows as the input
+  range. The runtime checks this after every call; a mismatch is an error, not
+  a truncation.
+- **Boundary-independent.** The runtime may split rows into ranges however it
+  likes: chunks, morsels, parallel workers. A function whose result depends on
+  where the ranges split is incorrect by contract. Order-dependent or
+  whole-column logic (cumulative sums, ranks, normalization by a global mean)
+  is not a column function. It belongs to a future reduction/window UDF, which
+  is out of scope here.
+- **The function owns nulls.** Unlike scalar externs, which reject a null
+  argument before the call, a column function receives validity and decides
+  what nulls mean. Its output validity is used as returned.
+- **The result type is declared.** The returned column must match the declared
+  `Series<T>` element type exactly, or the call fails.
+
+### 5. Registry entry
+
+Column functions do not fit `ExternValue` (`Table | ScalarValue | StreamTimeout |
+ResourcePtr`). Widening that variant would touch every caller. Add instead:
 
 ```cpp
-using ExternArg = std::variant<ScalarValue, ColumnValue>;
-using ExternArgs = std::vector<ExternArg>;
+using ExternColumnFn =
+    std::function<std::expected<ColumnValue, std::string>(const ExternArgs&, std::size_t rows)>;
+// ExternFunction gains: ExternColumnFn column_func;
+// ExternReturnKind gains: Column
+void register_column(std::string name, ScalarKind element, ExternColumnFn func);
 ```
 
-`ColumnValue` already carries the concrete column storage and validity bitmap,
-so this preserves the physical and logical type of `Series<T>`. Do not expose a
-`std::vector<std::string>` in the general registry ABI: it would make every
-plugin reimplement type dispatch and discard nullable-series semantics.
+`rows` is passed explicitly, so a function with only scalar arguments still
+knows the output length.
 
-Scalar-only externs retain their existing call shape; their implementations use
-`std::get_if<ScalarValue>` (or a small checked helper) as they do today for
-individual scalar alternatives.
+### 6. Parallelism follows declared effects
 
-### 3. Native codegen calls typed C++ overloads
+A column function declared `effects {}` (no tracked effects) may run
+concurrently on several workers. With the conservative default effects it runs
+serially, one range at a time, in row order. Phase 0 checks how row-local
+scalar externs are scheduled today and reuses that gate rather than adding a
+new one.
 
-For direct generated C++, `Series<String>` is emitted as the native Ibex column
-type (`ibex::Column<std::string>` / the project's canonical string-column
-alias), passed by `const&`. The CSV header exposes matching overloads:
+### 7. Native codegen
 
-```cpp
-csv::read(std::string_view path, const ibex::Column<std::string>& nulls, ...)
-```
-
-This preserves a typed path for generated programs and avoids inventing a
-runtime `ExternArgs` container for native calls. The implementation builds
-`CsvReadOptions` directly from that column.
-
-### 4. Series arguments are whole-value arguments
-
-An extern `Series<T>` parameter receives one full column, not an element-wise
-invocation. It is therefore valid only where a whole expression is evaluated
-(table sources, scalar/top-level extern calls, and table consumers), not as a
-row-local scalar function inside `select`, `filter`, or `update`.
-
-This distinction must be diagnosed clearly; no implicit broadcast or per-row
-plugin calls are added by this project.
-
-### 5. Arrays are values at the extern boundary
-
-`["NA", "null"]` lowers to a typed string column when bound to a
-`Series<String>` extern parameter. A `let tokens = [...]` binding may be passed
-as well. Dynamic series expressions of the right type are supported, including
-selected/projected string columns where the calling context can materialize a
-single column. Non-string series passed to `nulls` are a lowering/type error.
-
-### 6. Enum members are contextual, strongly typed literals
-
-Replace `round`'s ad-hoc bare-identifier handling with a nominal
-`RoundingMode` enum whose members are `nearest`, `bankers`, `floor`, `ceil`,
-and `trunc`. More generally, a bare enum member is admitted only when its
-receiving position supplies one exact enum type:
-
-```ibex
-round(price, bankers)  // bankers is inferred as RoundingMode
-let mode: RoundingMode = bankers;
-```
-
-This is bidirectional type checking, not a second identifier namespace. An
-unconstrained `let mode = bankers` is an error, as is a member belonging to a
-different enum. Outside an enum-expected position, normal column, lexical, and
-built-in identifier resolution remains unchanged.
-
-The language type is nominal and must be checked before lowering, but the
-interpreted plugin ABI need not carry a runtime enum tag. Lower a validated
-enum value to its fixed integral discriminant in `ScalarValue`; a registry
-callback knows the declared parameter type and may cast that discriminant to
-its C++ enum. This is deliberately the existing native-plugin trust boundary:
-hand-written C++ can circumvent it and create an invalid enum, but Ibex source
-cannot. Direct C++ codegen emits the corresponding named C++ enum member,
-preserving compile-time checking on that path.
-
-Enum declarations/mappings used by extern signatures must define a stable
-member-to-discriminant mapping and qualified C++ enum spelling for codegen. Do
-not add `Series<Enum>` merely for this work; scalar enum arguments cover
-`round` and the initial extern use cases.
+Phase 0 finds out how scalar externs inside expressions reach programs built by
+`ibex_compile`. If codegen dispatches through the registry as `interpret()`
+does, column functions follow for free. If it emits direct calls, emit a direct
+call taking `const ibex::Column<T>&` arguments and returning `ibex::Column<T>`.
+In both cases the REPL, whole-script evaluation and `ibex_compile` must accept
+the same set of programs.
 
 ## Work plan
 
-### Phase 0 — Map and lock the current boundary
+### Phase 0: map and lock the boundary (shared)
 
-1. Inventory every construction and consumption of `ExternArgs`, including:
-   `runtime::invoke_extern_call`, REPL evaluation paths, stream source/sink
-   setup, table consumers, lazy source registration, and plugin registration.
-2. Identify which paths are explicitly scalar-only by design. Preserve that
-   restriction temporarily where series values cannot have a meaningful whole
-   value, but make error messages say so.
-3. Add focused baseline tests for scalar extern calls, named/default argument
-   binding, CSV's existing string specification, and generated `csv::read` calls.
-   These establish what Phase 1 must not regress.
+1. Inventory every construction and consumption of `ExternArgs`: 262 uses in
+   31 files. The heavy ones are `tests/test_repl.cpp`, `tests/test_interpreter.cpp`,
+   `libs/adbc`, `libs/data_gen`, `src/repl/repl.cpp`, `src/runtime/extern_call.cpp`
+   and `src/runtime/materialized_node.cpp`. Classify each site as a scalar
+   path, a table/resource path or a stream path.
+2. Find how row-local externs are scheduled (serial or parallel, and whether
+   effects decide it), and how they reach `ibex_compile` output.
+3. Baseline tests: scalar extern calls, named/default binding, the current CSV
+   string spec, the generated `csv::read` call, and a row-local scalar extern in
+   `update` across several chunks.
 
-### Phase 1 — Generalize the interpreted extern ABI
+### Slice 1: whole-value `Series<T>` arguments
 
-1. Introduce `ExternArg` and update the registry function types and all callers.
-2. Add checked helpers for plugin authors, e.g. `extern_arg_scalar<T>()` and
-   `extern_arg_column<T>()`, so plugins do not hand-roll variant and column
-   checks.
-3. Refactor the interpreter's table-source, scalar-extern, and
-   table-consumer invocation paths to evaluate parameters according to their
-   declared `Type`:
-   - scalar declarations produce `ScalarValue`;
-   - `Series<T>` declarations materialize and pass `ColumnValue`;
-   - wrong shape or element type fails before calling the plugin.
-4. Apply the same binding logic in the REPL. Do not leave the REPL accepting a
-   different set of extern arguments from `interpret()`.
-5. Decide and implement ownership consistently: `ColumnValue` passed into a
-   registry callback is moveable; plugins that only inspect it take `const&`.
-   No caller may borrow storage from a temporary that dies during invocation.
-6. Update stream paths explicitly. A stream source/sink must either support
-   declared series arguments with the same whole-value semantics or reject them
-   at lowering with a targeted message; it must not silently call
-   `scalar_from_expr` on a column.
+**1.1 ABI.** Add `push_column` / `column(i)` / `column_as<T>(i)` to
+`ExternArgs`. Pass ownership by `shared_ptr<const ColumnValue>`, so no caller
+borrows from a temporary that dies during the call.
 
-### Phase 2 — Lowering, type checking, enum resolution, and array materialization
+**1.2 Lowering.**
+- Accept `Series<T>` as an extern parameter type, with a typed `[]` default.
+- Keep parameter types through `bind_extern_call_args` (today it returns only
+  `const Expr*` positions).
+- Lower a whole-value series argument from: a homogeneous array literal; a
+  `let`-bound series; an empty literal typed by the parameter; a one-column
+  table expression, where the existing series-extraction rules allow it.
+- Represent it explicitly in IR, not as a string or a synthetic `Table`: either
+  a series-value `ir::Expr` variant or an argument wrapper on
+  `ExternCallNode` / `CallExpr`. Pick the smallest form that can also hold a
+  non-literal series. Update cloning, printing, schema/source-key logic and
+  every visitor.
+- Reject a wrong element type and a scalar passed to a `Series<T>` parameter
+  before IR is produced.
 
-1. Add nominal enum types and their member/discriminant/C++-spelling metadata to
-   the type environment. Convert `round` to `RoundingMode`; remove its
-   special-case bare-mode identifier parser/evaluator path.
-2. Resolve bare enum members only against an expected parameter, annotation, or
-   collection element type. Diagnose an unconstrained member, an unknown member,
-   and a member from the wrong enum before IR lowering. Lower validated scalar
-   members to their integral `ScalarValue` discriminant for interpreted extern
-   calls, while retaining enough enum metadata for native codegen to emit the
-   named C++ member.
-3. Extend extern parameter validation so `Series<T>` is accepted as a parameter
-   type and its default can be a typed empty array literal.
-4. Make `bind_extern_call_args` retain parameter type information through
-   lowering; it currently only binds expression positions.
-5. Add a dedicated whole-series lowering path for extern arguments. It must
-   handle:
-   - non-empty homogeneous array literals;
-   - `let`-bound array/series values;
-   - a one-column table expression if the language's existing series extraction
-     rules allow it;
-   - an empty literal typed by the declared parameter type.
-6. Represent a series argument in IR explicitly rather than encoding it as a
-   string or a synthetic `Table`. Either add an `ir::SeriesLiteral`/series-value
-   expression variant or an argument wrapper on `ExternCallNode`; choose the
-   smallest representation that can also hold non-literal series expressions.
-7. Update IR cloning, schema/source-key logic, printing/debugging, and all
-   visitors for the new representation.
-8. Reject a series argument in row-local expressions with a diagnostic naming
-   the parameter and expected whole-value context.
+**1.3 Interpreter and REPL.** `eval_extern_args`, table sources, table
+consumers and the REPL extern paths evaluate each argument according to its
+declared type: scalars as `ScalarValue`, `Series<T>` as a column slot. Stream
+source/sink setup either supports series arguments with the same semantics or
+rejects them at lowering with a targeted message. It must never call
+`scalar_from_expr` on a column.
 
-### Phase 3 — Native code generation
+**1.4 Codegen.** Materialize a typed column before the direct extern call:
+escaped string literals and correct validity, with `const ibex::Column<T>&`
+parameters. Let-bound series must not be materialized twice or leave a
+dangling reference.
 
-1. Teach the emitter to materialize a typed `Series<T>` argument before the
-   direct extern call. String array literals should emit a proper
-   `ibex::Column<std::string>` with correct escaping and validity.
-2. Emit `const ibex::Column<T>&`-compatible calls for series parameters while
-   preserving current scalar call emission and named/default parameter ordering.
-3. Support let-bound series arguments without emitting duplicate materialization
-   or dangling references.
-4. Make generated-code compilation a required test for:
-   - a literal string list;
-   - a let-bound list;
-   - an empty default list;
-   - a wrong element type (lowering fails before emission).
-5. Compile and run `round` plus one enum-typed extern argument. Verify that
-   codegen emits the declared C++ enum member rather than an untyped integer.
-6. Verify interpreter/transpiler parity for values, null validity, errors, and
-   default-argument behavior.
+**1.5 CSV.**
+- `libs/csv/csv.ibex`: `nulls: Series<String> = []`.
+- Replace `csv_parse_null_spec(std::string_view)` with a constructor from
+  `Column<std::string>`:
+  - `"<empty>"` sets `null_if_empty`;
+  - every other string is an exact, case-sensitive token, and commas inside a
+    token are literal;
+  - duplicates are harmless;
+  - a null element is an error.
+- Update the C++ overloads, the plugin registration (messages say
+  `Series<String> nulls list`) and internal test helpers. Remove the
+  comma-splitting parser.
+- An empty list keeps the chunked/lazy reader eligible. A non-empty list keeps
+  today's eager fallback unless the chunked reader can apply the same options.
 
-### Phase 4 — Move CSV to the typed API
+**1.6 Docs.** SPEC.md §11.2–11.3 (series parameters), `docs/index.html`,
+`docs/io.html`, `docs/reference.html`, `docs/getting-started.html`, the README,
+examples, notebooks and `csv.hpp` comments: every `"<empty>,NA"` becomes
+`["<empty>", "NA"]`. Explain `"<empty>"` once in the CSV docs, and add a
+one-line migration note.
 
-1. Change `libs/csv/csv.ibex` to `nulls: Series<String> = []`.
-2. Replace `csv_parse_null_spec(std::string_view)` at the public reader boundary
-   with a constructor that consumes `Column<std::string>`:
-   - `"<empty>"` sets `null_if_empty`;
-   - other valid strings populate `null_tokens` unchanged;
-   - null elements return a readable error;
-   - duplicates are harmless;
-   - commas inside a token are preserved as literal token content.
-3. Update all `csv::read` C++ overloads and generated-call signatures to take the
-   column argument. Keep the no-argument reader overload for defaults.
-4. Remove the comma-splitting parser and all string-null-spec overloads. This is
-   a clean break, including internal C++ test helpers where appropriate.
-5. Update CSV's interpreted plugin registration to read a string `ColumnValue`
-   from `ExternArgs`; its messages should say `Series<String> nulls list`, not
-   `string null spec`.
-6. Preserve chunked-reader eligibility when the null list is empty. For a
-   non-empty token list, retain the existing eager fallback unless the chunked
-   reader can consume the same typed options without semantic divergence.
+### Slice 2: column functions
 
-### Phase 5 — Documentation, examples, and migration sweep
+**2.1 Declarations.** Allow `-> Series<T>` on an extern. Lowering checks that
+at least one parameter is `Series<T>` or that the call sits in a clause with a
+row count. It also checks that scalar arguments are row-invariant (decision 3).
 
-1. Update `SPEC.md` with contextual enum-member resolution, `RoundingMode`,
-   and enum-typed extern parameters, as well as the extern declarations and
-   CSV null examples.
-2. Update `docs/index.html`, `docs/getting-started.html`, `docs/io.html`,
-   `docs/reference.html`, and the README. This is a language/API semantic change,
-   so the specification and public website must land in the same change.
-3. Update bundled examples, notebooks, test `.ibex` programs, and comments in
-   `csv.hpp` to use list syntax.
-4. Remove every user-facing occurrence of `"<empty>,NA"` and explain the
-   special `"<empty>"` list element once in the CSV documentation.
-5. Add a concise migration note: `nulls = "<empty>,NA"` becomes
-   `nulls = ["<empty>", "NA"]`.
+**2.2 Registry.** Add `ExternReturnKind::Column`, `ExternColumnFn` and
+`register_column` (decision 5). Bind the plugin host state the way the other
+`register_*` functions do (interrupt flag, warning sink).
+
+**2.3 Runtime.** In `eval_extern_values`, or a sibling that the generic call
+path in `src/runtime/expr.cpp` dispatches to, a `Column` function:
+1. evaluates its `Series<T>` arguments with `eval_arg_columns` over the range;
+2. passes them as column slots and its scalar arguments as scalars;
+3. makes one call per range;
+4. checks the output's length and type;
+5. returns the column directly, not through `std::vector<ScalarValue>`. The
+   current per-row result vector would undo the point of the feature.
+
+Check the other places extern calls are evaluated (`kernel_filter.cpp`,
+`kernel_update.cpp`, `filter.cpp`, `update.cpp`, `map_chunked.cpp`) for fast
+paths that classify a call as native or row-wise. A column function must never
+be mistaken for either.
+
+**2.4 Scheduling.** Apply decision 6 and test both arms: an `effects {}` function across
+workers, and a default-effects function serial and in row order.
+
+**2.5 Codegen.** Apply decision 7.
+
+**2.6 Docs.** SPEC.md §11: the column function contract (decision 4), where
+calls may appear, null ownership and effects. Add an `.ibex` example and update
+`docs/index.html`.
+
+### Slice 3: Python UDFs (sketch, to be planned once slice 2 lands)
+
+- `ibex_pyarrow` gains a way to register a Python callable as a column
+  function, with declared argument and return types. Data crosses as Arrow
+  arrays through the C data interface, zero-copy where the layout allows. The
+  trampoline takes the GIL for each call. Python column functions therefore
+  default to serial execution, whatever their declared effects.
+- The `ibex` Python package can then offer `ibex.udf(fn, return_dtype=...)` in
+  its own expression API, which it fully controls.
+- **IbexEngine (Polars) caveat:** visitor 16.2 never exposes the callable of a
+  stock `map_batches` / `map_elements` (`NotImplementedError("anonymousfunction")`).
+  Those keep the plan-split route: Ibex runs the subtree below the UDF through
+  `NodeTraverser.set_udf`, and Polars runs the UDF and everything above it.
+  Native execution of Polars-side UDFs would need an Ibex-owned expression
+  constructor that the visitor can see, such as a Polars plugin function
+  (`ffi_plugin`). Polars loads that library at plan time. Spike this before
+  committing to it.
 
 ## Test matrix
 
 | Area | Required cases |
 | --- | --- |
-| Parser/lowering | `Series<String>` parameter and typed `[]` default; literal list; let-bound list; named argument; wrong element type; non-series scalar rejected; contextual enum member, typed binding, wrong/unknown member, and unconstrained-member errors |
-| Interpreter/REPL | CSV values `""`, `NA`, `null`, ordinary strings, token containing a comma, duplicate tokens, and null token entry error |
-| Plugin registry ABI | Scalar externs still work; a test extern receives a `Column<String>` with values and validity intact; validated enum arguments arrive as documented integral discriminants |
-| Codegen | Literal and bound list compile and run; generated calls use the column overload; defaults work; enum arguments emit named C++ members |
-| CSV behavior | Typed null bitmap is correct for Int64, Float64, Bool, and String inference; no null list preserves current empty-field behavior |
-| Chunked/lazy path | Empty list preserves the optimized eligible path; non-empty list never bypasses null handling |
-| Documentation | Every rendered example parses as shown, including multiline REPL form and no trailing commas in `Table` literals |
+| Parser/lowering | `Series<String>` parameter with typed `[]` default; literal list; let-bound list; named argument; wrong element type; scalar passed to a series parameter; whole-value series in a row-local position rejected; column function with a non-invariant scalar argument rejected |
+| ABI | Scalar externs unchanged; `column(i)` delivers values and validity intact; reading a column slot as a scalar throws |
+| CSV | `""`, `NA`, `null`, ordinary strings, a token containing a comma, duplicates, a null element (error); null bitmaps correct for Int64/Float64/Bool/String inference; an empty list keeps the chunked path |
+| Column functions | Multi-chunk input matches a single-range reference; length mismatch and wrong output type are errors; nulls in and out; `effects {}` runs in parallel and default effects run serially in order; used inside `select`, `update` and `filter` |
+| Paths | REPL, whole-script and `ibex_compile` agree on every case above |
+| Docs | Every rendered example parses as shown |
 
 ## Acceptance criteria
 
-1. `csv::read("cars.csv", nulls = ["<empty>", "NA", "null"])` works in the
-   REPL, interpreter, and transpiled executable with identical typed nulls.
-2. `nulls = "<empty>,NA"` is rejected because the parameter is no longer a
-   string.
-3. A plugin test proves that an arbitrary `extern fn` can receive a
-   `Series<String>` without CSV-specific lowering or ABI exceptions.
-4. Series argument handling does not regress any scalar-only extern, table
-   consumer, stream, or plugin test.
-5. The full debug test suite, end-to-end plugin checks, and relevant release
-   parity checks pass. Rebuild bundled plugins after the public runtime/header
-   ABI change.
-6. Because this touches externally-invoked hot paths, compare the affected
-   release workload with `benchmarking/compare_ibex_git.sh` before declaring it
-   complete; report the baseline and result even if performance is unchanged.
+1. `csv::read("cars.csv", nulls = ["<empty>", "NA", "null"])` gives identical
+   typed nulls in the REPL, the interpreter and a transpiled executable, and
+   `nulls = "<empty>,NA"` is rejected.
+2. A test plugin with an arbitrary `extern fn` receives a `Series<String>`
+   without CSV-specific lowering or ABI exceptions.
+3. A test plugin column function used in `update` over a multi-chunk table
+   produces the same column as a single-range reference, in every execution path.
+4. No regression in any scalar extern, table consumer, stream or plugin test.
+   Full debug `ctest`, the E2E plugin checks and the relevant release parity
+   checks pass. Bundled plugins are rebuilt after the public header change.
+5. Row-local scalar externs sit on a hot path. Compare an affected release
+   workload with `benchmarking/compare_ibex_git.sh` and report the baseline and
+   result even if nothing changed.
 
-## Deliberately out of scope
+## Out of scope
 
-- Arbitrary `List<T>` as a new language collection type. This project uses the
-  existing `Series<T>` vocabulary and runtime storage.
-- Element-wise external UDF invocation inside table clauses.
+- `List<T>` as a new collection type; this work uses `Series<T>`.
+- Reduction and window UDFs (`Series<T> -> T` under `by`, order-dependent
+  column logic). Decision 4 excludes them from column functions on purpose.
 - Backward-compatible parsing of the old comma-separated `nulls` string.
-- Extending every plugin API speculatively. The ABI is general, but CSV is the
-  only required consumer in this change.
-- `Series<Enum>` and arbitrary enum collection operations; enum support here is
-  for scalar parameter values.
+- `Series<Enum>`.
+- Moving other plugins to series arguments speculatively. CSV is the only
+  required consumer of slice 1.

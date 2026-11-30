@@ -199,9 +199,8 @@ TEST_CASE("a conjunction with a nullable leaf keeps three-valued logic", "[filte
     table.add_column("b", Column<std::int64_t>{std::vector<std::int64_t>{1, 1, 0, 0}});
     const auto predicate = both(leaf("a", ir::CompareOp::Gt, std::int64_t{0}),
                                 leaf("b", ir::CompareOp::Eq, std::int64_t{1}));
-    auto selection =
-        compute_filter_selection(table, predicate, nullptr, RowRange::whole(table.rows()), 0,
-                                 nullptr);
+    auto selection = compute_filter_selection(table, predicate, nullptr,
+                                              RowRange::whole(table.rows()), 0, nullptr);
     REQUIRE(selection.has_value());
     CHECK(selection->kept == 1);
     CHECK(selection->keep_words.at(0) == 0b0001U);

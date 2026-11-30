@@ -2307,7 +2307,8 @@ auto try_in_list_mask(const ir::Expr& expr, const PredicateInput& input, RowRang
 // Compute a boolean Mask for all n rows, with 3-valued logic (3VL) for nulls.
 // valid==nullopt means all rows are valid (common non-null path, zero overhead).
 auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const ScalarRegistry* scalars,
-                  RowRange rows, const ExternRegistry* externs) -> std::expected<Mask, std::string> {
+                  RowRange rows, const ExternRegistry* externs)
+    -> std::expected<Mask, std::string> {
     if (auto bound = bind_filter_constants(
             expr, scalars, [&](const std::string& name) { return input.find(name) != nullptr; })) {
         return compute_mask(*bound, input, scalars, rows, externs);
@@ -2329,7 +2330,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 }
                 // Fast path: column/expr op literal (no broadcast needed).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.right->node)) {
-                    auto lhs = eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false, externs);
+                    auto lhs = eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false,
+                                              externs);
                     if (!lhs)
                         return std::unexpected(lhs.error());
                     return compare_col_scalar(node.op, deref_col(*lhs), lhs->offset, lit->value, n,
@@ -2337,7 +2339,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 }
                 // Fast path: literal op column/expr (flip the operator).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.left->node)) {
-                    auto rhs = eval_value_vec(*node.right, input, scalars, rows, std::nullopt, false, externs);
+                    auto rhs = eval_value_vec(*node.right, input, scalars, rows, std::nullopt,
+                                              false, externs);
                     if (!rhs)
                         return std::unexpected(rhs.error());
                     return compare_col_scalar(flip_cmp(node.op), deref_col(*rhs), rhs->offset,
@@ -2345,10 +2348,12 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                                               node.float_comparison);
                 }
                 // General: both sides are column expressions.
-                auto lhs = eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false, externs);
+                auto lhs =
+                    eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false, externs);
                 if (!lhs)
                     return std::unexpected(lhs.error());
-                auto rhs = eval_value_vec(*node.right, input, scalars, rows, std::nullopt, false, externs);
+                auto rhs =
+                    eval_value_vec(*node.right, input, scalars, rows, std::nullopt, false, externs);
                 if (!rhs)
                     return std::unexpected(rhs.error());
                 auto res =
@@ -2491,7 +2496,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // Any other operand -- a scalar binding, arithmetic, a call --
                 // is evaluated as a value, with its validity, and tested on
                 // that: `(a + 1) is null`, `n is null` for a null scalar `n`.
-                auto val = eval_value_vec(*node.operand, input, scalars, rows, std::nullopt, false, externs);
+                auto val = eval_value_vec(*node.operand, input, scalars, rows, std::nullopt, false,
+                                          externs);
                 if (!val) {
                     return std::unexpected(val.error());
                 }
@@ -2533,7 +2539,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
 }
 
 auto compute_mask(const ir::Expr& expr, const Table& table, const ScalarRegistry* scalars,
-                  RowRange rows, const ExternRegistry* externs) -> std::expected<Mask, std::string> {
+                  RowRange rows, const ExternRegistry* externs)
+    -> std::expected<Mask, std::string> {
     return compute_mask(expr, PredicateInput{table}, scalars, rows, externs);
 }
 

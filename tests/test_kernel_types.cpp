@@ -326,9 +326,8 @@ TEST_CASE("Filter chunk project and limit share direct predicate selection", "[k
 
     runtime::Chunk limited_input;
     limited_input.add_column("price", Column<std::int64_t>{10, 20, 30, 40});
-    auto limited =
-        runtime::kernel::filter_limit_chunk(std::move(limited_input), predicate, 2, nullptr,
-                                            nullptr);
+    auto limited = runtime::kernel::filter_limit_chunk(std::move(limited_input), predicate, 2,
+                                                       nullptr, nullptr);
     REQUIRE(limited.has_value());
     const auto& price = std::get<Column<std::int64_t>>(*limited->columns[0].column);
     REQUIRE(price.size() == 2);

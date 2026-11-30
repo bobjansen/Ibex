@@ -262,9 +262,9 @@ auto filter_chunk_range_native(const Chunk& input, const ir::Expr& predicate,
     const ChunkView view(input);
     const std::size_t rows = view.rows();
     // Chunk-native predicates call no extern (is_chunk_predicate_native refuses one).
-    auto selection = compute_filter_selection(predicate_input(view), predicate, scalars,
-                                              ::ibex::runtime::RowRange::whole(rows), row_limit,
-                                              nullptr);
+    auto selection =
+        compute_filter_selection(predicate_input(view), predicate, scalars,
+                                 ::ibex::runtime::RowRange::whole(rows), row_limit, nullptr);
     if (!selection) {
         return std::unexpected(std::move(selection.error()));
     }
@@ -309,10 +309,9 @@ auto filter_project_chunk(Chunk input, const ir::Expr& predicate,
         is_chunk_predicate_native(predicate)) {
         return filter_chunk_range_native(input, predicate, &columns, 0, scalars);
     }
-    return chunk_from_filtered(
-        filter_project_table(chunk_to_table(std::move(input)), predicate, columns, scalars,
-                             externs),
-        sequence, row_offset);
+    return chunk_from_filtered(filter_project_table(chunk_to_table(std::move(input)), predicate,
+                                                    columns, scalars, externs),
+                               sequence, row_offset);
 }
 
 auto filter_limit_chunk(Chunk input, const ir::Expr& predicate, std::size_t row_limit,
@@ -323,10 +322,9 @@ auto filter_limit_chunk(Chunk input, const ir::Expr& predicate, std::size_t row_
     if (is_chunk_predicate_native(predicate)) {
         return filter_chunk_range_native(input, predicate, nullptr, row_limit, scalars);
     }
-    return chunk_from_filtered(
-        filter_table_limit(chunk_to_table(std::move(input)), predicate, row_limit, scalars,
-                           externs),
-        sequence, row_offset);
+    return chunk_from_filtered(filter_table_limit(chunk_to_table(std::move(input)), predicate,
+                                                  row_limit, scalars, externs),
+                               sequence, row_offset);
 }
 
 auto project_chunk(const Chunk& input, const std::vector<ir::ColumnRef>& columns)

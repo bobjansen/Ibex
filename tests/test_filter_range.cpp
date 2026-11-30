@@ -704,8 +704,8 @@ TEST_CASE("NaN-high comparisons preserve nulls and sliced operands",
                 CHECK(actual[i] == expected[i]);
         }
     }
-    auto ordinary =
-        runtime::filter_table(table, cmp(ir::CompareOp::Eq, col_ref("a"), dlit(nan)), nullptr, nullptr);
+    auto ordinary = runtime::filter_table(table, cmp(ir::CompareOp::Eq, col_ref("a"), dlit(nan)),
+                                          nullptr, nullptr);
     REQUIRE(ordinary.has_value());
     CHECK(ordinary->rows() == 0);
 }

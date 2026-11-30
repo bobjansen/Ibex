@@ -85,8 +85,9 @@ class Emitter {
             /// A column function (`-> Series<T>`): `series_params[i]` marks the
             /// parameters passed as `const ibex::Column<T>&`.
             bool column = false;
-            // NOLINTNEXTLINE(readability-redundant-member-init): keeps designated
-            // initializers that omit it silent under -Wmissing-field-initializers.
+            // Keeps designated initializers that omit it silent under
+            // -Wmissing-field-initializers.
+            // NOLINTNEXTLINE(readability-redundant-member-init)
             std::vector<bool> series_params{};
         };
         /// The program's scalar externs. Those an emitted expression calls are

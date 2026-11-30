@@ -106,7 +106,8 @@ TEST_CASE("materialized filters preserve physical integer widths", "[compact-int
             result = filter_table_limit(source, predicate(), 5, nullptr, nullptr);
             REQUIRE(result.has_value());
             check(*result, rows(0, kRows, 5), compact);
-            result = filter_table(source, ir::Expr{.node = ir::Literal{.value = false}}, nullptr, nullptr);
+            result = filter_table(source, ir::Expr{.node = ir::Literal{.value = false}}, nullptr,
+                                  nullptr);
             REQUIRE(result.has_value());
             check(*result, {}, compact);
         }
@@ -125,7 +126,8 @@ TEST_CASE("native chunk filters preserve compact payloads and transport identity
         auto result =
             mode == 0 ? kernel::filter_chunk(std::move(chunk), predicate(), nullptr, nullptr)
             : mode == 1
-                ? kernel::filter_project_chunk(std::move(chunk), predicate(), project, nullptr, nullptr)
+                ? kernel::filter_project_chunk(std::move(chunk), predicate(), project, nullptr,
+                                               nullptr)
                 : kernel::filter_limit_chunk(std::move(chunk), predicate(), 5, nullptr, nullptr);
         REQUIRE(result.has_value());
         REQUIRE(result->sequence == 7);

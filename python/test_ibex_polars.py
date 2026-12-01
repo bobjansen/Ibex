@@ -2889,6 +2889,40 @@ class OutOfRangeLiteralTests(unittest.TestCase):
                 query.collect(engine=engine)
 
 
+class FloorDivisionTests(unittest.TestCase):
+    """Polars' // and %: floor semantics, null for an integer zero divisor."""
+
+    def setUp(self):
+        self.engine = IbexEngine()
+        low, high = -2**63, 2**63 - 1
+        rng = random.Random(9)
+        ints = [7, -7, 7, -7, 0, 5, None, low, low, high, 3, -1] + [rng.randrange(-10**12, 10**12) for _ in range(60)]
+        divisors = [3, 3, -3, -3, 3, 0, 3, -1, 1, 2, None, 7] + [rng.randrange(-50, 50) for _ in range(60)]
+        nan, inf = float("nan"), float("inf")
+        floats = [-0.0, 0.0, 5.0, -5.0, inf, nan, 1e300, -7.5, 7.5, 1.0, 2.0, 3.0] + [rng.gauss(0, 1e6) for _ in range(60)]
+        float_divisors = [2.0, -2.0, inf, inf, 2.0, 2.0, 3.0, 2.0, -2.0, 0.0, -0.0, 7.0] + [rng.gauss(0, 10) for _ in range(60)]
+        self.frame = pl.DataFrame({
+            "a": pl.Series(ints, dtype=pl.Int64), "b": pl.Series(divisors, dtype=pl.Int64),
+            "x": floats, "y": float_divisors,
+            "a32": pl.Series([v if v is None or -2**31 <= v < 2**31 else 0 for v in ints], dtype=pl.Int32),
+            "a8": pl.Series([None if v is None else v % 200 - 100 for v in ints], dtype=pl.Int8),
+            "g": [k % 4 for k in range(72)],
+        }).lazy()
+
+    def test_matches_polars(self):
+        a, b, x, y = pl.col("a"), pl.col("b"), pl.col("x"), pl.col("y")
+        for expression in (a // b, a % b, a // 7, a % -3, 100 // b, a // 0, a % 0, x // y, x % y,
+                           a // 2.5, x % b, pl.col("a32") // b, pl.col("a32") % 5,
+                           pl.col("a8") // b, pl.col("a8") % -3, pl.col("a8") // -1,
+                           (a * 1000) // 1_000_000_000):
+            for query in (self.frame.select(expression.alias("r")),
+                          self.frame.filter(expression > 0).select(pl.len())):
+                assert_frame_equal(query.collect(engine=self.engine), query.collect(), check_exact=True)
+            grouped = self.frame.group_by("g").agg(expression.alias("r").sum()).sort("g")
+            # Float sums may differ in the last bit: addition order is not fixed.
+            assert_frame_equal(grouped.collect(engine=self.engine), grouped.collect(), rel_tol=1e-15)
+
+
 class EmptyProjectionTests(unittest.TestCase):
     """Counting rows when projection pushdown leaves no column to read."""
 

@@ -267,7 +267,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return f"Int64(floor({remainder} / {bind(args[2])}))"
         if op in ("year", "month", "day", "log"):
             return f"{op}({render(args[0])})"
-        if op in ("pmin", "pmax"):
+        if op in ("pmin", "pmax", "floordiv", "floormod"):
             return f"{op}(" + ", ".join(render(arg) for arg in args) + ")"
         if op == "is_nan":
             return f"is_nan({render(args[0])})"
@@ -1096,6 +1096,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) != pa.float64():
                 raise TypeError("log requires a floating-point operand")
             return pa.float64()
+        if op in ("floordiv", "floormod"):
+            if any(dtype(arg) not in (pa.int64(), pa.int32()) for arg in args):
+                raise NotImplementedError(f"{op} requires integer operands")
+            return pa.int64()
         if op in ("pmin", "pmax"):
             types = {dtype(arg) for arg in args}
             if len(types) != 1 or next(iter(types)) not in (pa.int64(), pa.float64()):

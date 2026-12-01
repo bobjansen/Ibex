@@ -506,6 +506,10 @@ class Adapter:
                          "EqValidity": "==", "NotEqValidity": "!=", "Eq": "==", "NotEq": "!=", "Lt": "<", "LtEq": "<=", "Gt": ">", "GtEq": ">=",
                          "And": "&&", "LogicalAnd": "&&", "Or": "||", "LogicalOr": "||"}
             name = str(value.op).split(".")[-1]
+            if name in ("FloorDivide", "Modulus"):
+                expr = self._floor_division(node, value, name == "FloorDivide")
+                self.expressions[key] = expr
+                return expr
             if name not in operators:
                 raise NotImplementedError(f"unsupported binary operator {value.op}")
             operator = operators[name]
@@ -1195,6 +1199,41 @@ class Adapter:
         if wraps and dtype in _INTEGER_LAYOUTS:
             expr = _wrap_integer(expr, dtype)
         return expr
+
+    def _floor_division(self, node, value, divide):
+        """Polars' `//` and `%`: floor division, a remainder with the divisor's sign.
+
+        Integers use the native floordiv / floormod, with Polars' null for a
+        zero divisor added unless the divisor is a nonzero literal. Floats are
+        floor(x / y) and x - y * floor(x / y), which is exactly how Polars
+        computes them (an fmod-based remainder differs in the last bits).
+        """
+        result = self.visitor.get_dtype(node)
+        left, right = self.expression(value.left), self.expression(value.right)
+        if result in _INTEGER_LAYOUTS:
+            # Every integer column is Int64 natively (Int32 possibly in compact
+            # storage, which the kernel reads in place).
+            expr = Expr("floordiv" if divide else "floormod", (left, right))
+            divisor = self.visitor.view_expression(value.right)
+            if not (type(divisor).__name__ == "Literal" and type(divisor.value) is int and divisor.value != 0):
+                expr = Expr("case", (right == ibex.lit(0), _null_literal(pl.Int64), expr))
+            if result != pl.Int64:
+                expr = _wrap_integer(expr, result)
+            return expr
+        if result != pl.Float64:
+            raise NotImplementedError(f"{'//' if divide else '%'} with a {result} result is not supported yet")
+
+        def as_float(operand, child):
+            dtype = self.visitor.get_dtype(child)
+            if dtype == pl.Float64:
+                return operand
+            if dtype in _INTEGER_LAYOUTS:
+                return Expr("cast", (operand, pa.float64()))
+            raise NotImplementedError(f"{'//' if divide else '%'} of {dtype} is not supported yet")
+
+        x, y = as_float(left, value.left), as_float(right, value.right)
+        quotient = Expr("floor", (x / y,))
+        return quotient if divide else x - y * quotient
 
     def _clip(self, value, args):
         """`clip`: a value below or above a bound becomes it, as in Polars.

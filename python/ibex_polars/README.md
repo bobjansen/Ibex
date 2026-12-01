@@ -249,7 +249,11 @@ frame-sized scalar repeats, distinct rows, row slices, equality/cross joins,
 numeric inequality joins with a provably singleton input, filtered distinct
 counts over integer/Boolean/string values, Unicode string slices with literal
 offsets and nonnegative literal lengths,
-column-key grouping and sorting. Row functions include `coalesce`, `log` in a
+column-key grouping and sorting. Integer `//` and `%` round toward minus
+infinity, as in Polars, through the native `floordiv` and `floormod`, exact over
+all of Int64 (Polars' null for a zero divisor is added unless the divisor is a
+nonzero literal); Float64 `//` and `%` are `floor(x / y)` and
+`x - y * floor(x / y)`, which is how Polars computes them. Row functions include `coalesce`, `log` in a
 literal base (computed as `ln(x) / ln(base)`, as Polars does; the vectorized
 native `ln` can differ from Polars' in the last bit), `clip` with literal or column bounds,
 `min_horizontal`, `max_horizontal` and `sum_horizontal` over Int64 or Float64

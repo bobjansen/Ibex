@@ -872,7 +872,8 @@ enriched[<span class="kw">select</span> { avg_sal = <span class="fn-name">mean</
           <p>
             Ibex ships a small set of built-in scalar functions that apply
             element-wise to a column. Math: <code>abs</code>, <code>log</code>,
-            <code>sqrt</code>, row-wise <code>pmin</code>, row-wise <code>pmax</code>.
+            <code>sqrt</code>, row-wise <code>pmin</code>, row-wise <code>pmax</code>,
+            and integer division with <code>floordiv</code> and <code>floormod</code>.
             Date/time extraction: <code>year</code>,
             <code>month</code>, <code>day</code>, <code>hour</code>,
             <code>minute</code>, <code>second</code>.
@@ -891,7 +892,9 @@ trades[<span class="kw">update</span> {
     vol      = <span class="fn-name">sqrt</span>(variance),
     notional = <span class="fn-name">abs</span>(pnl),
     hi       = <span class="fn-name">pmax</span>(bid, ask, wap),
-    lo       = <span class="fn-name">pmin</span>(bid, ask, wap)
+    lo       = <span class="fn-name">pmin</span>(bid, ask, wap),
+    second   = <span class="fn-name">floordiv</span>(ts_ns, <span class="num">1000000000</span>),
+    bucket   = <span class="fn-name">floormod</span>(minute_of_day, <span class="num">15</span>)
 }];
 
 <span class="cm">// Date / time extraction</span>

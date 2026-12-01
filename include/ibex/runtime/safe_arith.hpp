@@ -46,6 +46,40 @@ constexpr auto safe_imod(T a, T b) noexcept -> T {
     return a % b;
 }
 
+/// Floor division and remainder: Python's and Polars' `//` and `%`, where the
+/// quotient rounds toward minus infinity and a remainder takes the divisor's
+/// sign. Derived from the truncated pair, which one hardware division yields
+/// together: when the remainder is non-zero and its sign differs from the
+/// divisor's (`(r ^ b) < 0`), the quotient steps down by one and the remainder
+/// over by `b`. The two then have opposite signs, so `r + b` cannot overflow.
+/// Zero divisors and INT_MIN / -1 follow `safe_idiv` / `safe_imod`.
+template <typename T>
+constexpr auto safe_ifloordiv(T a, T b) noexcept -> T {
+    static_assert(std::is_integral_v<T> && std::is_signed_v<T>,
+                  "safe_ifloordiv is for signed integers");
+    if (b == 0) {
+        return T{0};
+    }
+    if (b == T{-1} && a == std::numeric_limits<T>::min()) {
+        return std::numeric_limits<T>::min();
+    }
+    const T q = a / b;
+    const T r = a % b;
+    return static_cast<T>(q - static_cast<T>((r != 0) & ((r ^ b) < 0)));
+}
+
+template <typename T>
+constexpr auto safe_ifloormod(T a, T b) noexcept -> T {
+    static_assert(std::is_integral_v<T> && std::is_signed_v<T>,
+                  "safe_ifloormod is for signed integers");
+    if (b == 0 || (b == T{-1} && a == std::numeric_limits<T>::min())) {
+        return T{0};
+    }
+    const T r = a % b;
+    const T adjust = static_cast<T>(-static_cast<T>((r != 0) & ((r ^ b) < 0)));
+    return static_cast<T>(r + (b & adjust));
+}
+
 /// |a|, total: the minimum of a signed type, which has no positive
 /// counterpart, wraps to itself rather than being undefined (`std::abs`).
 template <typename T>

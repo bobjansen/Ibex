@@ -1,0 +1,2 @@
+let t = Table { a = [-7, 7, -7, 6, 9, -9223372036854775807, 9223372036854775807, 0], b = [3, -3, -3, 0, 4, 2, -2, 5] };
+t[update { d = floordiv(a, b), m = floormod(a, b), l = floordiv(a, 3), r = floormod(a, -4), t = a % b }];

@@ -12589,6 +12589,87 @@ TEST_CASE("safe_idiv / safe_imod guard the UB cases", "[safe_arith]") {
     CHECK(safe_imod<std::int64_t>(-17, 5) == -2);
 }
 
+TEST_CASE("safe_ifloordiv / safe_ifloormod round toward minus infinity", "[safe_arith]") {
+    using ibex::runtime::safe_ifloordiv;
+    using ibex::runtime::safe_ifloormod;
+    constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+
+    // Python's // and %: the remainder takes the divisor's sign.
+    CHECK(safe_ifloordiv<std::int64_t>(7, 3) == 2);
+    CHECK(safe_ifloormod<std::int64_t>(7, 3) == 1);
+    CHECK(safe_ifloordiv<std::int64_t>(-7, 3) == -3);
+    CHECK(safe_ifloormod<std::int64_t>(-7, 3) == 2);
+    CHECK(safe_ifloordiv<std::int64_t>(7, -3) == -3);
+    CHECK(safe_ifloormod<std::int64_t>(7, -3) == -2);
+    CHECK(safe_ifloordiv<std::int64_t>(-7, -3) == 2);
+    CHECK(safe_ifloormod<std::int64_t>(-7, -3) == -1);
+    CHECK(safe_ifloordiv<std::int64_t>(-6, 3) == -2);  // exact: no adjustment
+    CHECK(safe_ifloormod<std::int64_t>(-6, 3) == 0);
+    // Same guards as safe_idiv / safe_imod.
+    CHECK(safe_ifloordiv<std::int64_t>(10, 0) == 0);
+    CHECK(safe_ifloormod<std::int64_t>(10, 0) == 0);
+    CHECK(safe_ifloordiv<std::int64_t>(kMin, -1) == kMin);
+    CHECK(safe_ifloormod<std::int64_t>(kMin, -1) == 0);
+    // r + b near the extremes: opposite signs, so no overflow.
+    CHECK(safe_ifloormod<std::int64_t>(kMin + 2, kMax) == 1);
+    CHECK(safe_ifloordiv<std::int64_t>(kMin + 2, kMax) == -1);
+    CHECK(safe_ifloormod<std::int64_t>(kMax, kMin) == -1);
+    CHECK(safe_ifloordiv<std::int64_t>(kMax, kMin) == -1);
+}
+
+TEST_CASE("floordiv / floormod end-to-end, with nulls and literal operands", "[safe_arith]") {
+    runtime::Table table;
+    Column<std::int64_t> a{-7, 7, -7, 5, 9};
+    Column<std::int64_t> b{3, -3, 0, 2, 4};
+    table.add_column("a", std::move(a));
+    runtime::ValidityBitmap b_valid(5, true);
+    b_valid.set(3, false);
+    table.add_column("b", std::move(b), std::move(b_valid));
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+
+    auto ir = require_ir(
+        "t[update { d = floordiv(a, b), m = floormod(a, b), l = floordiv(a, 2), "
+        "k = floormod(-1, b) }];");
+    auto result = runtime::interpret(*ir, registry);
+    REQUIRE(result.has_value());
+    const auto& d = std::get<Column<std::int64_t>>(*result->find("d"));
+    const auto& m = std::get<Column<std::int64_t>>(*result->find("m"));
+    const auto& l = std::get<Column<std::int64_t>>(*result->find("l"));
+    const auto& k = std::get<Column<std::int64_t>>(*result->find("k"));
+    CHECK(d[0] == -3);
+    CHECK(m[0] == 2);
+    CHECK(d[1] == -3);
+    CHECK(m[1] == -2);
+    CHECK(d[2] == 0);  // zero divisor -> 0, as for %
+    CHECK(m[2] == 0);
+    CHECK(d[4] == 2);
+    CHECK(m[4] == 1);
+    CHECK(l[0] == -4);
+    CHECK(l[1] == 3);
+    CHECK(k[0] == 2);
+    CHECK(k[1] == -1);
+    // A null divisor is a null result.
+    const auto* d_valid =
+        result->find_entry("d")->validity ? &*result->find_entry("d")->validity : nullptr;
+    REQUIRE(d_valid != nullptr);
+    CHECK_FALSE((*d_valid)[3]);
+    CHECK((*d_valid)[0]);
+
+    auto filtered = runtime::interpret(
+        *require_ir("t[filter floormod(a, 2) == 1][select { n = count() }];"), registry);
+    REQUIRE(filtered.has_value());
+    // Every value is odd; floor semantics make floormod(-7, 2) 1 (`%` gives -1).
+    CHECK(std::get<Column<std::int64_t>>(*filtered->find("n"))[0] == 5);
+
+    auto grouped = runtime::interpret(
+        *require_ir("t[update { q = floordiv(a, 4) }, by { b }][select { s = sum(q) }];"),
+        registry);
+    REQUIRE(grouped.has_value());
+    CHECK(std::get<Column<std::int64_t>>(*grouped->find("s"))[0] == -2 + 1 + -2 + 1 + 2);
+}
+
 TEST_CASE("integer modulo by zero is guarded end-to-end (returns 0)", "[safe_arith]") {
     runtime::Table table;
     table.add_column("a", Column<std::int64_t>{10, 20, 30});

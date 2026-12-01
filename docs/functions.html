@@ -213,6 +213,8 @@
             <tr><td><code>abs(x)</code></td><td>Absolute value (a Decimal keeps its type).</td></tr>
             <tr><td><code>log(x)</code></td><td>Natural logarithm.</td></tr>
             <tr><td><code>sqrt(x)</code></td><td>Square root.</td></tr>
+            <tr><td><code>floordiv(a, b)</code></td><td>Integer division rounding toward minus infinity, as Python's <code>//</code>: <code>floordiv(-7, 3)</code> is <code>-3</code>. Exact over all of <code>Int64</code>; <code>/</code> always returns <code>Float64</code>.</td></tr>
+            <tr><td><code>floormod(a, b)</code></td><td>The matching remainder, with the divisor's sign: <code>floormod(-7, 3)</code> is <code>2</code> (<code>%</code> truncates, giving <code>-1</code>). A zero divisor gives <code>0</code> for both.</td></tr>
             <tr><td><code>year(t)</code></td><td>Year component from Date/Timestamp.</td></tr>
             <tr><td><code>month(t)</code></td><td>Month component from Date/Timestamp.</td></tr>
             <tr><td><code>day(t)</code></td><td>Day-of-month component from Date/Timestamp.</td></tr>

@@ -550,7 +550,17 @@ Mixed `Int64`/`Float64` arithmetic promotes to `Float64`. Division is the one
 operator with a fixed result type: `a / b` yields `Float64` regardless of
 operand types — `20 / 8` is `2.5`, and division by zero follows IEEE 754
 (`inf` / `-inf` / `nan`), never a trap. Only `%` stays integral for `Int64`
-operands (`x % 0` is `0` by the safe-arithmetic rule). These rules hold
+operands (`x % 0` is `0` by the safe-arithmetic rule); it truncates, so its
+result takes the dividend's sign (`-7 % 3` is `-1`).
+
+For integer division use `floordiv(a, b)`, and `floormod(a, b)` for the
+remainder that goes with it, as Python's and Polars' `//` and `%`: the quotient
+rounds toward minus infinity and the remainder takes the divisor's sign, so
+`floordiv(-7, 3)` is `-3`, `floormod(-7, 3)` is `2`, and
+`a == b * floordiv(a, b) + floormod(a, b)`. They are exact over the whole
+`Int64` range, unlike a `Float64` round trip through `/`. A zero divisor gives
+`0`, as for `%`, and `floordiv(min, -1)` wraps to `min`. (`//` itself is not an
+operator: it starts a comment.) These rules hold
 identically on every evaluation path, including aggregate-broadcast
 expressions such as `sum(x*x) / sum(x)`.
 
@@ -4498,6 +4508,8 @@ extern implementations. The recommended path for custom scalar logic is
 | `trunc(x)`      | `Numeric -> Numeric` (round toward zero, type preserved)               |
 | `pmin(x, y, ...)`| `Comparable{2+} -> Comparable`    |
 | `pmax(x, y, ...)`| `Comparable{2+} -> Comparable`    |
+| `floordiv(a, b)` | `(Int64, Int64) -> Int64` (integer division rounding toward −∞; see below) |
+| `floormod(a, b)` | `(Int64, Int64) -> Int64` (remainder with the divisor's sign; see below) |
 | `is_nan(x)`     | `Float64 -> Bool`                  |
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
 | `length(s)` | `String -> Int64` (Unicode code-point count, see below) |

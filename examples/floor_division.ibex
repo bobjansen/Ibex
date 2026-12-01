@@ -1,0 +1,19 @@
+// Integer division. `/` always returns Float64, which is exact only up to
+// 2^53; floordiv and floormod stay in Int64 and round toward minus infinity,
+// as Python's and Polars' `//` and `%` do. The `%` operator truncates instead.
+
+let events = Table {
+    ts_ns = [1735689600123456789, 1735689661999999999, -1500000000],
+    amount = [-7, 7, 10],
+};
+
+events[update {
+    // Nanoseconds to whole seconds, exactly, even before the epoch.
+    second = floordiv(ts_ns, 1000000000),
+    // Position within its minute, always 0..59.
+    in_minute = floormod(floordiv(ts_ns, 1000000000), 60),
+    // Floor and truncated remainders differ for negative operands:
+    // floormod(-7, 3) is 2, while -7 % 3 is -1.
+    floor_rem = floormod(amount, 3),
+    trunc_rem = amount % 3,
+}];

@@ -790,6 +790,66 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
 auto string_length_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
                           const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string>;
 
+/// `floordiv(a, b)` / `floormod(a, b)` over Int64 columns: one pass, one
+/// division per row (see safe_ifloordiv). A row null in either argument is
+/// null; a zero divisor gives 0, as `%` does (the Polars adapter adds
+/// Polars' null for it where the divisor can be zero).
+auto floor_divmod_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
+                         const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
+    if (call.args.size() != 2) {
+        return std::unexpected(call.callee + "(): expected two arguments");
+    }
+    const bool divide = call.callee == "floordiv";
+    auto lhs =
+        eval_value_vec(*call.args[0], PredicateInput(input), ctx.scalars, RowRange::whole(rows));
+    if (!lhs) {
+        return std::unexpected(lhs.error());
+    }
+    auto rhs =
+        eval_value_vec(*call.args[1], PredicateInput(input), ctx.scalars, RowRange::whole(rows));
+    if (!rhs) {
+        return std::unexpected(rhs.error());
+    }
+    const auto* a = std::get_if<Column<std::int64_t>>(&deref_col(*lhs));
+    const auto* b = std::get_if<Column<std::int64_t>>(&deref_col(*rhs));
+    if (a == nullptr || b == nullptr) {
+        return std::unexpected(call.callee + "(): arguments must be Int64");
+    }
+    // Integer views, so compact Int32 storage is read in place.
+    const IntegerView av = a->integer_view();
+    const IntegerView bv = b->integer_view();
+    const std::size_t a_off = lhs->offset;
+    const std::size_t b_off = rhs->offset;
+    Column<std::int64_t> out;
+    out.resize_for_overwrite(rows);
+    std::int64_t* dest = out.data();
+    if (divide) {
+        for (std::size_t i = 0; i < rows; ++i) {
+            dest[i] = safe_ifloordiv(av[a_off + i], bv[b_off + i]);
+        }
+    } else {
+        for (std::size_t i = 0; i < rows; ++i) {
+            dest[i] = safe_ifloormod(av[a_off + i], bv[b_off + i]);
+        }
+    }
+    std::optional<ValidityBitmap> validity;
+    for (const ColResult* operand : {&*lhs, &*rhs}) {
+        const ValidityBitmap* valid = operand->get_validity();
+        if (valid == nullptr) {
+            continue;
+        }
+        if (!validity) {
+            validity.emplace(rows, true);
+        }
+        for (std::size_t i = 0; i < rows; ++i) {
+            if (!(*valid)[operand->offset + i]) {
+                validity->set(i, false);
+            }
+        }
+    }
+    return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
+}
+
 }  // namespace
 
 auto scalar_kernel_fn(ScalarKernel kernel) -> ColumnEvalFn {
@@ -808,6 +868,8 @@ auto scalar_kernel_fn(ScalarKernel kernel) -> ColumnEvalFn {
             return &string_length_kernel;
         case ScalarKernel::NumericCast:
             return &numeric_cast_kernel;
+        case ScalarKernel::FloorDivMod:
+            return &floor_divmod_kernel;
     }
     return nullptr;  // unreachable; MSVC C4715
 }
@@ -1516,6 +1578,36 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
         };
         m.emplace("pmin", pminmax);
         m.emplace("pmax", pminmax);
+
+        // Integer division with floor semantics (SPEC.md 12.6): floordiv
+        // rounds toward minus infinity and floormod takes the divisor's sign,
+        // as Python's and Polars' `//` and `%` do; the `%` operator truncates.
+        // Int64 only; a zero divisor gives 0, as `%` does.
+        const BuiltinFn floor_divmod{
+            .min_args = 2,
+            .max_args = 2,
+            .scalar_kernel = ScalarKernel::FloorDivMod,
+            .infer = [](std::string_view name, const std::vector<ExprType>& a) -> IT {
+                if (a[0] != ExprType::Int || a[1] != ExprType::Int) {
+                    return std::unexpected(std::string(name) + ": arguments must be Int64");
+                }
+                return ExprType::Int;
+            },
+            .exec = ScalarExec{.eval = [](std::string_view name,
+                                          const std::vector<ScalarValue>& a) -> IV {
+                const ScalarValue& dividend = a[0];
+                const ScalarValue& divisor = a[1];
+                const auto* x = std::get_if<std::int64_t>(&dividend);
+                const auto* y = std::get_if<std::int64_t>(&divisor);
+                if (x == nullptr || y == nullptr) {
+                    return std::unexpected(std::string(name) + ": arguments must be Int64");
+                }
+                return ScalarValue{name == "floordiv" ? safe_ifloordiv(*x, *y)
+                                                      : safe_ifloormod(*x, *y)};
+            }},
+        };
+        m.emplace("floordiv", floor_divmod);
+        m.emplace("floormod", floor_divmod);
 
         // ── Generators (∅→N): produce a column from parameters/pattern; no
         // input rows are read. Their GeneratorExec payload is whole-column by

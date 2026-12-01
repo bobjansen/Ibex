@@ -1055,6 +1055,7 @@ enum class ScalarKernel : std::uint8_t {
     Like,          // like (compiles the pattern once, then scans the column)
     StringLength,  // length / byte_length
     NumericCast,   // Int64/Int32/Int / Float64/Float32 (kernel branches on callee)
+    FloorDivMod,   // floordiv / floormod (kernel branches on callee)
 };
 [[nodiscard]] auto scalar_kernel_fn(ScalarKernel kernel) -> ColumnEvalFn;
 

@@ -567,6 +567,7 @@ auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const Scal
             case ScalarKernel::Like:
             case ScalarKernel::StringLength:
             case ScalarKernel::NumericCast:
+            case ScalarKernel::FloorDivMod:  // a zero divisor gives 0, not null
                 return true;
             case ScalarKernel::FillNull:
             case ScalarKernel::Coalesce:

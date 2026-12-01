@@ -2223,10 +2223,19 @@ void flatten_or(const ir::Expr& expr, std::vector<const ir::Expr*>& out) {
     out.push_back(&expr);
 }
 
-/// `col == "a" || col == "b" || …` → (col, {"a","b",…}). One column, equality
-/// only, string literals only; anything else is not an IN-list.
-auto try_extract_in_list(const ir::Expr& expr)
-    -> std::optional<std::pair<const ir::ColumnRef*, std::vector<std::string_view>>> {
+/// The values of an IN-list: all text or all Int64.
+struct InList {
+    const ir::ColumnRef* column = nullptr;
+    std::vector<std::string_view> strings;
+    std::vector<std::int64_t> ints;
+};
+
+/// `col == v1 || col == v2 || …` → (col, {v1, v2, …}). One column, equality
+/// only, each value a literal or a bound scalar, all text or all Int64;
+/// anything else is not an IN-list. The Polars adapter writes `is_in` this
+/// way, with its values bound as scalars.
+auto try_extract_in_list(const ir::Expr& expr, const ScalarRegistry* scalars)
+    -> std::optional<InList> {
     const auto* logical = std::get_if<ir::LogicalExpr>(&expr.node);
     if (logical == nullptr || logical->op != ir::LogicalOp::Or) {
         return std::nullopt;
@@ -2234,68 +2243,111 @@ auto try_extract_in_list(const ir::Expr& expr)
     std::vector<const ir::Expr*> leaves;
     flatten_or(expr, leaves);
 
-    const ir::ColumnRef* column = nullptr;
-    std::vector<std::string_view> values;
-    values.reserve(leaves.size());
+    InList list;
     for (const auto* leaf : leaves) {
-        auto split = split_col_cmp_lit(*leaf);
-        if (!split.has_value()) {
+        const auto* cmp = std::get_if<ir::CompareExpr>(&leaf->node);
+        if (cmp == nullptr || cmp->op != ir::CompareOp::Eq ||
+            cmp->float_comparison != ir::FloatComparison::IEEE) {
             return std::nullopt;
         }
-        const auto& [col, op, lit] = *split;
-        if (op != ir::CompareOp::Eq) {
+        // One side the column, the other a literal or a bound scalar.
+        const ir::ColumnRef* col = nullptr;
+        const ir::Expr* value = nullptr;
+        for (const auto& [side, other] : {std::pair{cmp->left.get(), cmp->right.get()},
+                                          std::pair{cmp->right.get(), cmp->left.get()}}) {
+            if (const auto* ref = std::get_if<ir::ColumnRef>(&side->node);
+                ref != nullptr && !ref->lexical) {
+                col = ref;
+                value = other;
+                break;
+            }
+        }
+        if (col == nullptr) {
             return std::nullopt;
         }
-        const auto* text = std::get_if<std::string>(&lit->value);
-        if (text == nullptr) {
-            return std::nullopt;
-        }
-        if (column == nullptr) {
-            column = col;
-        } else if (column->name != col->name) {
+        if (list.column == nullptr) {
+            list.column = col;
+        } else if (list.column->name != col->name) {
             return std::nullopt;  // an OR across two columns is not a membership test
         }
-        values.emplace_back(*text);
+        const std::string* text = nullptr;
+        const std::int64_t* integer = nullptr;
+        if (const auto* lit = std::get_if<ir::Literal>(&value->node)) {
+            text = std::get_if<std::string>(&lit->value);
+            integer = std::get_if<std::int64_t>(&lit->value);
+        } else if (const auto* ref = std::get_if<ir::ColumnRef>(&value->node);
+                   ref != nullptr && ref->lexical && scalars != nullptr) {
+            if (const auto it = scalars->find(ref->name); it != scalars->end()) {
+                text = std::get_if<std::string>(&it->second);
+                integer = std::get_if<std::int64_t>(&it->second);
+            }
+        }
+        if (text != nullptr && list.ints.empty()) {
+            list.strings.emplace_back(*text);
+        } else if (integer != nullptr && list.strings.empty()) {
+            list.ints.push_back(*integer);
+        } else {
+            return std::nullopt;
+        }
     }
-    if (column == nullptr) {
+    if (list.column == nullptr) {
         return std::nullopt;
     }
-    return std::pair{column, std::move(values)};
+    return list;
 }
 
-/// Evaluate an IN-list in one pass: `col == "a" || col == "b" || …` over a
-/// Categorical column is a lookup in a byte-per-dictionary-code table, so the
-/// per-row cost is one indexed load regardless of how long the list is. The
-/// generic OR path instead builds a full-width mask per arm and combines them,
-/// which is what a SQL `IN` degrades into once it is spelled as an OR-chain.
-auto try_in_list_mask(const ir::Expr& expr, const PredicateInput& input, RowRange rows)
-    -> std::optional<Mask> {
-    auto in_list = try_extract_in_list(expr);
+/// Evaluate an IN-list in one pass instead of one mask per arm (what a SQL
+/// `IN`, or Polars' `is_in`, degrades into once spelled as an OR-chain):
+///   - text over a Categorical column: a byte-per-dictionary-code table, one
+///     indexed load per row however long the list is;
+///   - text over a String column: a hash set of the values;
+///   - Int64 over an Int64 column (compact Int32 included): a sorted, distinct
+///     copy of the values, binary-searched. Short lists keep the generic path,
+///     whose per-arm comparisons vectorize.
+auto try_in_list_mask(const ir::Expr& expr, const PredicateInput& input,
+                      const ScalarRegistry* scalars, RowRange rows) -> std::optional<Mask> {
+    auto in_list = try_extract_in_list(expr, scalars);
     if (!in_list.has_value()) {
         return std::nullopt;
     }
-    const auto& [column, values] = *in_list;
-    const auto* entry = input.find(column->name);
+    const auto* entry = input.find(in_list->column->name);
     if (entry == nullptr) {
         return std::nullopt;
     }
-    const auto* cat = std::get_if<Column<Categorical>>(entry->column.get());
-    if (cat == nullptr) {
-        return std::nullopt;  // plain string columns keep the generic path
-    }
-
-    const auto& dict = cat->dictionary();
-    std::vector<std::uint8_t> code_ok(dict.size(), 0U);
-    for (std::size_t code = 0; code < dict.size(); ++code) {
-        code_ok[code] = static_cast<std::uint8_t>(
-            std::ranges::find(values, std::string_view{dict[code]}) != values.end());
-    }
-
     Mask mask;
     mask.value.resize(rows.count);
-    const auto* codes = cat->codes_data() + rows.begin;
-    for (std::size_t row = 0; row < rows.count; ++row) {
-        mask.value[row] = code_ok[static_cast<std::size_t>(codes[row])];
+    if (const auto* cat = std::get_if<Column<Categorical>>(entry->column.get());
+        cat != nullptr && in_list->ints.empty()) {
+        const auto& values = in_list->strings;
+        const auto& dict = cat->dictionary();
+        std::vector<std::uint8_t> code_ok(dict.size(), 0U);
+        for (std::size_t code = 0; code < dict.size(); ++code) {
+            code_ok[code] = static_cast<std::uint8_t>(
+                std::ranges::find(values, std::string_view{dict[code]}) != values.end());
+        }
+        const auto* codes = cat->codes_data() + rows.begin;
+        for (std::size_t row = 0; row < rows.count; ++row) {
+            mask.value[row] = code_ok[static_cast<std::size_t>(codes[row])];
+        }
+    } else if (const auto* text = std::get_if<Column<std::string>>(entry->column.get());
+               text != nullptr && in_list->ints.empty() && in_list->strings.size() >= 8) {
+        const robin_hood::unordered_set<std::string_view> values(in_list->strings.begin(),
+                                                                 in_list->strings.end());
+        for (std::size_t row = 0; row < rows.count; ++row) {
+            mask.value[row] = static_cast<std::uint8_t>(values.contains((*text)[rows.begin + row]));
+        }
+    } else if (const auto* ints = std::get_if<Column<std::int64_t>>(entry->column.get());
+               ints != nullptr && in_list->strings.empty() && in_list->ints.size() >= 8) {
+        std::vector<std::int64_t> values = std::move(in_list->ints);
+        std::ranges::sort(values);
+        values.erase(std::ranges::unique(values).begin(), values.end());
+        const IntegerView view = ints->integer_view();
+        for (std::size_t row = 0; row < rows.count; ++row) {
+            mask.value[row] = static_cast<std::uint8_t>(
+                std::ranges::binary_search(values, view[rows.begin + row]));
+        }
+    } else {
+        return std::nullopt;
     }
     mask.apply_validity(entry->validity.has_value() ? &*entry->validity : nullptr, rows.begin,
                         rows.count);
@@ -2376,7 +2428,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // categorical column) is a membership test, not a chain of
                 // independent ORs — one pass, no mask per arm.
                 if (!is_and) {
-                    if (auto in_mask = try_in_list_mask(expr, input, rows); in_mask.has_value()) {
+                    if (auto in_mask = try_in_list_mask(expr, input, scalars, rows);
+                        in_mask.has_value()) {
                         return std::move(*in_mask);
                     }
                 }
@@ -3258,8 +3311,10 @@ auto build_bounds_plan(const Table& input, const std::vector<ir::Expr>& conjunct
     };
 
     for (const auto& conjunct : conjuncts) {
-        if (auto in_list = try_extract_in_list(conjunct); in_list.has_value()) {
-            if (add_set_conjunct(*in_list->first, in_list->second, /*negated=*/false)) {
+        // Literal text values only here (no scalars), as before.
+        if (auto in_list = try_extract_in_list(conjunct, nullptr); in_list.has_value()) {
+            if (in_list->ints.empty() &&
+                add_set_conjunct(*in_list->column, in_list->strings, /*negated=*/false)) {
                 continue;
             }
             plan.leftover.push_back(conjunct);

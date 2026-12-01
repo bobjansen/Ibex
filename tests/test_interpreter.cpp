@@ -12670,6 +12670,59 @@ TEST_CASE("floordiv / floormod end-to-end, with nulls and literal operands", "[s
     CHECK(std::get<Column<std::int64_t>>(*grouped->find("s"))[0] == -2 + 1 + -2 + 1 + 2);
 }
 
+TEST_CASE("IN-lists over Int64 and String columns are set lookups", "[filter][in_list]") {
+    // `x == v1 || x == v2 || ...` (the Polars adapter's is_in) with values as
+    // literals or bound scalars; nulls in the column stay null.
+    runtime::Table table;
+    Column<std::int64_t> ints{1, 5, 9, 12, 40, 7, 3, 100};
+    runtime::ValidityBitmap valid(8, true);
+    valid.set(4, false);
+    table.add_column("x", std::move(ints), std::move(valid));
+    table.add_column("s", Column<std::string>{"a", "b", "c", "d", "e", "f", "g", "h"});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    runtime::ScalarRegistry scalars;
+    for (int i = 0; i < 10; ++i) {
+        scalars.emplace("v" + std::to_string(i), runtime::ScalarValue{std::int64_t{i * 3}});
+    }
+
+    const auto count = [&](const char* source) {
+        auto result = runtime::interpret(*require_ir(source), registry, &scalars);
+        REQUIRE(result.has_value());
+        return std::get<Column<std::int64_t>>(*result->find("n"))[0];
+    };
+    // Bound scalars 0, 3, ..., 27: matches 9, 12 and 3 (40 is null).
+    CHECK(count("t[filter (x == ^v0) || (x == ^v1) || (x == ^v2) || (x == ^v3) || (x == ^v4) || "
+                "(x == ^v5) || (x == ^v6) || (x == ^v7) || (x == ^v8) || (x == ^v9)]"
+                "[select { n = count() }];") == 3);
+    // Literals, in a balanced tree as the adapter writes it.
+    CHECK(count("t[filter (((x == 1) || (x == 2)) || ((x == 3) || (x == 4))) || "
+                "(((x == 5) || (x == 6)) || ((x == 40) || (x == 100)))]"
+                "[select { n = count() }];") == 4);
+    CHECK(count("t[filter (s == \"a\") || (s == \"c\") || (s == \"e\") || (s == \"g\") || "
+                "(s == \"z\") || (s == \"y\") || (s == \"x\") || (s == \"w\")]"
+                "[select { n = count() }];") == 4);
+    // Short lists keep the generic path, with the same answer.
+    CHECK(count("t[filter (x == 1) || (x == 5)][select { n = count() }];") == 2);
+
+    // In value position the null row stays null.
+    auto marked = runtime::interpret(
+        *require_ir("t[select { m = (x == 1) || (x == 5) || (x == 9) || (x == 40) || (x == 7) || "
+                    "(x == 8) || (x == 2) || (x == 4) }];"),
+        registry, &scalars);
+    REQUIRE(marked.has_value());
+    const auto* entry = marked->find_entry("m");
+    REQUIRE(entry->validity.has_value());
+    CHECK_FALSE((*entry->validity)[4]);
+    const auto& m = std::get<Column<bool>>(*entry->column);
+    CHECK(m[0]);
+    CHECK(m[1]);
+    CHECK(m[2]);
+    CHECK_FALSE(m[3]);
+    CHECK(m[5]);
+    CHECK_FALSE(m[7]);
+}
+
 TEST_CASE("integer modulo by zero is guarded end-to-end (returns 0)", "[safe_arith]") {
     runtime::Table table;
     table.add_column("a", Column<std::int64_t>{10, 20, 30});

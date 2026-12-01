@@ -76,9 +76,11 @@ def main():
     # installed pinned wheel and this worktree's adapter in both processes.
     env["PYTHONPATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]),
                                         str(upstream / "py-polars"), env.get("PYTHONPATH", "")])
-    markers = ["-p", "xdist.plugin"] if args.full_suite else ["-m", "not slow and not hypothesis and not write_disk and not release and not benchmark and not ci_only and not docs"]
-    command = [sys.executable, "-m", "pytest", "-p", "conformance.plugin", "-o", "addopts=",
-               "--import-mode=importlib", *markers,
+    markers = [] if args.full_suite else ["-m", "not slow and not hypothesis and not write_disk and not release and not benchmark and not ci_only and not docs"]
+    # Always load xdist, though tests run in one process (no -n): some upstream
+    # modules use its xdist_group marker, which is an error when unregistered.
+    command = [sys.executable, "-m", "pytest", "-p", "xdist.plugin", "-p", "conformance.plugin",
+               "-o", "addopts=", "--import-mode=importlib", *markers,
                "-o", f"cache_dir={output / 'pytest-cache'}", "--tb=short", "-q", *selected]
     for mode in ("reference", "candidate"):
         env["IBEX_CONFORMANCE_MODE"] = mode

@@ -2,5 +2,7 @@ polars==2.2.0
 # Match the upstream release's pytest pin; newer pytest adds fatal warnings.
 pytest==9.0.3
 hypothesis==6.170.9
+# Loaded on every run for its xdist_group marker; the upstream release's pin.
+pytest-xdist==3.8.0
 numpy
 pyarrow

@@ -30,8 +30,9 @@ A release archive from the same commit also works. The content pin rejects
 changed tests, fixtures, or pytest configuration even if Git HEAD is unchanged.
 Generated Python bytecode is ignored by the digest.
 
-With the upstream test dependencies installed (including pytest-xdist), pass
-`--full-suite` to select the complete test tree and all markers. The adapter
+Every run loads the pytest-xdist plugin, because some upstream modules use its
+`xdist_group` marker; tests still run in one process. With the upstream test
+dependencies installed, pass `--full-suite` to select the complete test tree and all markers. The adapter
 probe still records only explicit lazy collections in test bodies. The full
 suite exits unsuccessfully when any intercepted query is unsupported.
 

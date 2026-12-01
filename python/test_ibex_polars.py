@@ -2797,6 +2797,41 @@ class RowFunctionTests(unittest.TestCase):
             self.check(expression, grouped=False)
 
 
+class FilterThenCountTests(unittest.TestCase):
+    """Polars rewrites filter(p).select(len()) into p.sum(); a reduction in p
+    then sits inside another reduction and is computed first."""
+
+    def setUp(self):
+        self.engine = IbexEngine()
+        rng = random.Random(5)
+        self.frame = pl.LazyFrame({
+            "y": [None if k % 9 == 0 else rng.gauss(0, 1) for k in range(300)],
+            "i": [rng.randrange(-9, 9) for _ in range(300)],
+            "g": [rng.randrange(5) for _ in range(300)],
+        })
+
+    def test_counts_match_polars(self):
+        y, i = pl.col("y"), pl.col("i")
+        for query in (
+            self.frame.filter(y > y.mean()).select(pl.len()),
+            self.frame.filter(y >= y.median()).select(pl.len()),
+            self.frame.filter(y > y.quantile(0.9)).select(pl.len()),
+            self.frame.filter(i == i.min()).select(pl.len()),
+            self.frame.filter((y > y.mean()) & (i < i.mean())).select(pl.len()),
+            self.frame.filter(y > y.median()).select(pl.len(), i.sum()),
+            self.frame.filter(y > y.mean()).group_by("g").agg(pl.len()).sort("g"),
+        ):
+            assert_frame_equal(query.collect(engine=self.engine), query.collect(), check_exact=True)
+
+    def test_deeper_or_grouped_nesting_is_refused(self):
+        # Refused before running, not failed during it.
+        y = pl.col("y")
+        for query in (self.frame.group_by("g").agg((y > y.mean()).sum()),
+                      self.frame.select((y > (y - y.min()).mean()).sum())):
+            with self.assertRaises(NotImplementedError):
+                query.collect(engine=self.engine)
+
+
 class NumericQuantileTests(unittest.TestCase):
     """quantile on Int64/Float64 with every Polars interpolation method."""
 

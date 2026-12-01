@@ -263,7 +263,11 @@ Polars. Float32 quantiles stay unsupported: Polars interpolates them in
 Float32. Filter predicates can contain global reductions,
 such as `pl.col("revenue") == pl.col("revenue").max()`. All reductions in a
 filter read its current input, before any predicate is applied; a later filter
-reduces its own input. The complete query still executes in one native call.
+reduces its own input. Counting the rows such a filter keeps also works:
+Polars rewrites `filter(x > x.mean()).select(pl.len())` into
+`(x > x.mean()).sum()`, and the inner reduction is computed first. Deeper
+nesting, and a reduction inside a grouped reduction, are refused. The complete
+query still executes in one native call.
 Supported resident
 types are Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, Float32, Float64, Boolean,
 String, Date and Categorical. Resident Time, Datetime and Duration columns are also

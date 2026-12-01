@@ -360,6 +360,52 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         if index < first_step or operation == "cache":
             continue
         current_types = step_types[index] if validate or has_udf else {}
+        def hoist_reductions(reductions):
+            """Compute `reductions` ({id: Expr}) once over the current input.
+
+            Every reduction reads the same input. Share both the input and its
+            one-row aggregate; scalar bindings preserve nulls and broadcast
+            without an extra join or eager Python read. `render` then writes
+            each hoisted reduction as its scalar until `filter_scalars` is
+            cleared at the end of the step.
+            """
+            nonlocal prefix, source
+            shared = internal(f"filter_input_{index}")
+            aggregate = internal(f"filter_aggregate_{index}")
+            occupied = set(schemas[index]) if schemas else set()
+            names = []
+            for i in range(len(reductions)):
+                name = internal(f"filter_value_{index}_{i}")
+                while name in occupied:
+                    name += "_"
+                occupied.add(name)
+                names.append(name)
+            fields = ", ".join(f"{name} = {render(expr)}"
+                               for name, expr in zip(names, reductions.values()))
+            prefix += f"let {shared} = {source};\n"
+            prefix += f"let {aggregate} = {shared}[select {{ {fields} }}];\n"
+            for key, name in zip(reductions, names):
+                prefix += f'let {name} = scalar({aggregate}, "{name}");\n'
+                filter_scalars[key] = "^" + name
+            source = shared
+
+        def contains_reduction(expr):
+            return any(isinstance(arg, Expr) and (arg._op in _REDUCTIONS or contains_reduction(arg))
+                       for arg in expr._args)
+
+        def inner_reductions(expr, found, inside=False):
+            """Collect the reductions nested inside another reduction of `expr`."""
+            if expr._op in _REDUCTIONS:
+                if inside:
+                    if contains_reduction(expr):
+                        raise NotImplementedError("reductions nested more than one level are not supported yet")
+                    found.setdefault(id(expr), expr)
+                    return
+                inside = True
+            for arg in expr._args:
+                if isinstance(arg, Expr):
+                    inner_reductions(arg, found, inside)
+
         if operation == "filter":
             reductions = {}
             def collect_reductions(expr):
@@ -374,27 +420,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             for expr in expressions:
                 collect_reductions(expr)
             if reductions:
-                # Every reduction reads the same pre-filter input. Share both
-                # the input and its one-row aggregate; scalar bindings preserve
-                # nulls and broadcast without an extra join or eager Python read.
-                shared = internal(f"filter_input_{index}")
-                aggregate = internal(f"filter_aggregate_{index}")
-                occupied = set(schemas[index])
-                names = []
-                for i in range(len(reductions)):
-                    name = internal(f"filter_value_{index}_{i}")
-                    while name in occupied:
-                        name += "_"
-                    occupied.add(name)
-                    names.append(name)
-                fields = ", ".join(f"{name} = {render(expr)}"
-                                   for name, expr in zip(names, reductions.values()))
-                prefix += f"let {shared} = {source};\n"
-                prefix += f"let {aggregate} = {shared}[select {{ {fields} }}];\n"
-                for key, name in zip(reductions, names):
-                    prefix += f'let {name} = scalar({aggregate}, "{name}");\n'
-                    filter_scalars[key] = "^" + name
-                source = shared
+                hoist_reductions(reductions)
             predicate = " && ".join(f"({render(expr)})" for expr in expressions)
             filter_scalars.clear()
             source += "[filter " + predicate + "]"
@@ -532,6 +558,12 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
                 source += f"[order {{ {row} asc }}][select {{ {columns} }}]"
         elif operation == "aggregate":
             keys, aggregates = expressions
+            nested = {}
+            for expr in aggregates:
+                inner_reductions(expr, nested)
+            if nested:
+                # The inner value is per group, not one scalar to hoist.
+                raise NotImplementedError("reductions nested inside a grouped reduction are not supported yet")
             # Keep the complete aggregate in one native operator. The lowerer
             # places scalar coalesce corrections after reduction, not per row.
             fields = ", ".join(_identifier(name) for name in keys)
@@ -710,6 +742,15 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             assignments = ", ".join(f"{_identifier(expr._name)} = {_identifier(name)}" for name, expr in zip(temporary_names, expressions))
             source += f"[update {{ {fields} }}][update {{ {assignments} }}]"
         else:
+            if operation == "select":
+                # A reduction of a row expression that itself reduces, such as
+                # Polars' rewrite of filter(x > x.mean()).select(len()) into
+                # (x > x.mean()).sum(): compute the inner reduction first.
+                nested = {}
+                for expr in expressions:
+                    inner_reductions(expr, nested)
+                if nested:
+                    hoist_reductions(nested)
             # Native select assignments are sequential. Python projections
             # read the input schema, so stage expressions if an earlier alias
             # would shadow a column used by a later expression.
@@ -750,6 +791,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
                 return f"{_identifier(expr._name)} = {render(expr)}"
             fields = ", ".join(field(expr) for expr in expressions)
             source += f"[{operation} {{ {fields} }}]"
+            filter_scalars.clear()
     if outermost:
         # The UDFs' declarations open the program, ahead of every use.
         prefix = "".join(udf_declarations.values()) + prefix

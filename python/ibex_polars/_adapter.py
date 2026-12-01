@@ -11,6 +11,7 @@ import functools
 import json
 import math
 import operator
+import os
 import re
 import warnings
 from collections import Counter
@@ -75,6 +76,59 @@ def _joins_may_be_validated(frame):
 
 
 _SUPPORTED_INPUT_TYPES = (*_INTEGER_LAYOUTS, *TEMPORAL_TYPES, pl.Float32, pl.Float64, pl.Boolean, pl.String, pl.Date, pl.Categorical, pl.Decimal)
+
+
+def _select_columns(frame, names):
+    """`frame` projected to `names`, keeping its height when there are none.
+
+    Projection pushdown leaves no column at all under a bare row count, as in
+    scan_parquet(...).filter(...).select(pl.len()). A native table needs a
+    column to have rows, so the height is kept in a constant placeholder, as
+    resident scans keep it in _ibex_height (the engine drops it from a result
+    with no columns).
+    """
+    names = list(names)
+    if names:
+        return frame.select(names)
+    return frame._append("select", (ibex.lit(0).alias("_ibex_height"),))
+
+
+# Top-level Parquet column types Ibex's reader cannot open a file with, even
+# when the query reads none of those columns.
+_UNREADABLE_PARQUET_TYPES = tuple(
+    dtype for dtype in (pl.Struct, pl.List, pl.Array, pl.Null, pl.Duration, pl.Int128,
+                        getattr(pl, "UInt128", None), getattr(pl, "Float16", None))
+    if dtype is not None)
+
+
+# (path, size, mtime_ns) -> the first unreadable column, or None. Reading a
+# footer costs ~2 ms on a large file; a stat validates the cached answer, as
+# the native reader validates its own footer cache.
+_PARQUET_COLUMN_CHECKS: dict = {}
+
+
+def _check_parquet_file_columns(path):
+    """Refuse a file whose schema (from its footer) has a column Ibex cannot read."""
+    try:
+        status = os.stat(path)
+    except OSError:
+        return  # the native reader reports a missing file
+    key = (path, status.st_size, status.st_mtime_ns)
+    if key not in _PARQUET_COLUMN_CHECKS:
+        try:
+            schema = pl.read_parquet_schema(path)
+        except Exception:  # noqa: BLE001 - the native reader reports unreadable files
+            return
+        unreadable = next(((name, dtype) for name, dtype in schema.items()
+                           if dtype.base_type() in _UNREADABLE_PARQUET_TYPES), None)
+        if len(_PARQUET_COLUMN_CHECKS) >= 1024:
+            _PARQUET_COLUMN_CHECKS.clear()
+        _PARQUET_COLUMN_CHECKS[key] = unreadable
+    unreadable = _PARQUET_COLUMN_CHECKS[key]
+    if unreadable is not None:
+        name, dtype = unreadable
+        raise NotImplementedError(
+            f"Parquet files with a {dtype.base_type()} column ({name}) are not supported yet")
 
 
 def _encrypted_parquet_footer(path):
@@ -1757,6 +1811,11 @@ class Adapter:
         return frame.select(projected)
 
     def _aggregate_projection(self, frame, fields, *, keys=None, maintain_order=False):
+        if keys and not fields:
+            # A group-by with nothing to aggregate (agg(pl.all().any()) where
+            # pl.all() leaves only the key) is its distinct keys.
+            return frame.select(list(keys)).unique(maintain_order=maintain_order)
+
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
                             "string_length", "byte_length", "is_nan", "time_part", "time_of_day", "==", ">",
@@ -1806,7 +1865,7 @@ class Adapter:
             raise NotImplementedError("reduction broadcasting in HStack is not supported yet")
         if expressions:
             frame = frame._append("hstack", expressions)
-        return frame.select(output_names)
+        return _select_columns(frame, output_names)
 
     def _sorted_projection(self, frame, fields):
         """Apply one shared sort, optional reversal and slice to projected values."""
@@ -2021,7 +2080,7 @@ class Adapter:
         frame = self._hstack(frame, expressions, list(self.visitor.get_schema()), hstack_id)
         for node_id in reversed(projections):
             self.visitor.set_node(node_id)
-            frame = frame.select(list(self.visitor.get_schema()))
+            frame = _select_columns(frame, self.visitor.get_schema())
         return frame
 
     def _literal_count(self, node):
@@ -2271,7 +2330,7 @@ class Adapter:
         elif kind == "SimpleProjection" and "__POLARS_INTERNAL_HEIGHT_COLUMN" not in schema:
             selected = self._row_selection(node.input, drop_height=True)
             if selected is not None:
-                frame = selected.select(list(schema))
+                frame = _select_columns(selected, schema)
                 self.nodes[node_id] = frame
                 return frame
         if kind == "MapFunction" and node.function and node.function[0] == "explode":
@@ -2283,7 +2342,7 @@ class Adapter:
                 raise NotImplementedError("row index requires a resident scan with known height")
             if offset + frame._source[1].num_rows > _integer_bounds(schema[name])[1]:
                 raise pl.exceptions.ComputeError("row index overflows on dataframe with this height")
-            frame = frame._append("hstack", (Expr("window_row_number", (offset,)).alias(name),)).select(list(schema))
+            frame = _select_columns(frame._append("hstack", (Expr("window_row_number", (offset,)).alias(name),)), schema)
         elif kind == "MapFunction" and len(node.function) == 2 and node.function[0] == "hint_sorted":
             # A sortedness assertion leaves rows unchanged. Ignore the claim
             # until native metadata propagation is implemented; existing native
@@ -2309,6 +2368,7 @@ class Adapter:
                 raise NotImplementedError("only single local Parquet file paths are supported")
             if _encrypted_parquet_footer(node.paths[0]):
                 raise NotImplementedError("encrypted Parquet files are not supported")
+            _check_parquet_file_columns(node.paths[0])
             for name, dtype in schema.items():
                 if is_temporal(dtype) and dtype != pl.Time:
                     raise NotImplementedError("temporal Parquet scans are not supported yet")
@@ -2349,7 +2409,7 @@ class Adapter:
                 frame = frame.slice(offset, length)
             if node.predicate is not None:
                 frame = frame.filter(self.expression(node.predicate.node))
-            frame = frame.select(list(schema))
+            frame = _select_columns(frame, schema)
         elif kind == "Join" and getattr(node, "predicate", None) is not None:
             # Polars 2.1 exposes a join's fused filter (a cross join with a
             # filter, or an extra predicate on an inequality join); none of
@@ -2441,7 +2501,7 @@ class Adapter:
                               suffix=suffix, nulls_equal=nulls_equal, coalesce=coalesce,
                               maintain_order=maintain_order, _left_columns=left_columns, _right_columns=right_columns)
             if left_helpers or right_helpers:
-                frame = frame.select(list(schema))
+                frame = _select_columns(frame, schema)
             if slice_ is not None:
                 frame = frame.slice(*slice_)
         elif kind == "Slice":
@@ -2462,13 +2522,13 @@ class Adapter:
                 if self.has_windows:
                     expanded, (predicate,) = self._window_fields(frame, [predicate], schema)
                     if expanded is not frame:
-                        frame = expanded.filter(predicate).select(list(schema))
+                        frame = _select_columns(expanded.filter(predicate), schema)
                         self.nodes[node_id] = frame
                         return frame
                 pushed = self._filter_below_prefix_slice(node.input, predicate)
                 frame = pushed if pushed is not None else frame.filter(predicate)
             elif kind == "SimpleProjection":
-                frame = frame.select(list(schema))
+                frame = _select_columns(frame, schema)
             elif kind == "Select":
                 value = self.visitor.view_expression(node.expr[0].node) if node.expr else None
                 if (type(value).__name__ in ("Slice", "Sort", "SortBy")
@@ -2533,7 +2593,7 @@ class Adapter:
                                                        reduction=True, maintain_order=node.maintain_order)
                     frame = self._aggregate_projection(frame, fields, keys=keys, maintain_order=node.maintain_order)
                 if literals:
-                    frame = frame._append("hstack", tuple(literals)).select(list(schema))
+                    frame = _select_columns(frame._append("hstack", tuple(literals)), schema)
                 if node.options.slice is not None:
                     frame = frame.slice(*node.options.slice)
             elif kind == "Sort":

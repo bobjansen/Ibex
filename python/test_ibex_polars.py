@@ -2889,6 +2889,41 @@ class OutOfRangeLiteralTests(unittest.TestCase):
                 query.collect(engine=engine)
 
 
+class EmptyProjectionTests(unittest.TestCase):
+    """Counting rows when projection pushdown leaves no column to read."""
+
+    def setUp(self):
+        self.engine = IbexEngine()
+
+    def test_row_counts_over_a_parquet_scan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "t.parquet")
+            pl.DataFrame({"x": [1.0, -2.0, 3.0, None], "g": [1, 1, 2, 2]}).write_parquet(path)
+            scan = pl.scan_parquet(path)
+            for query in (scan.select(pl.len()), scan.filter(pl.col("x") > 0).select(pl.len()),
+                          scan.filter(pl.col("x").is_null()).select(pl.len().alias("n")),
+                          scan.filter(pl.col("x") > 100).select(pl.len()), scan.head(2).select(pl.len()),
+                          scan.with_row_index().select(pl.len())):
+                assert_frame_equal(query.collect(engine=self.engine), query.collect())
+
+    def test_group_by_with_nothing_to_aggregate_is_its_distinct_keys(self):
+        frame = pl.LazyFrame({"a": [True, False, True, None], "b": [3, 1, 3, 2]})
+        for maintain_order in (False, True):
+            for query in (frame.group_by("a", maintain_order=maintain_order).agg(pl.all().exclude("a", "b").any()),
+                          frame.group_by("a", "b", maintain_order=maintain_order).agg(pl.all().exclude("a", "b").max())):
+                assert_frame_equal(query.collect(engine=self.engine), query.collect(),
+                                   check_row_order=maintain_order)
+
+    def test_parquet_file_with_an_unreadable_column_is_refused(self):
+        # The reader cannot open such a file even when no query reads that column.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "nested.parquet")
+            pl.DataFrame({"a": [1, 2], "s": [{"x": 1}, None]}).write_parquet(path)
+            for query in (pl.scan_parquet(path).select("a"), pl.scan_parquet(path).select(pl.len())):
+                with self.assertRaisesRegex(NotImplementedError, "Struct column"):
+                    query.collect(engine=self.engine)
+
+
 class SurveyMidQueryFailureTests(unittest.TestCase):
     """Queries the upstream-suite survey saw fail during execution; each now
     matches Polars or is refused before running."""

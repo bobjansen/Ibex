@@ -2454,6 +2454,30 @@ class EngineTests(unittest.TestCase):
         finally:
             pl.Config.set_engine_affinity(None)
 
+    def test_delta_scan_is_refused_instead_of_hanging(self):
+        # Polars' plan visitor blocks forever on a PythonDataset scan; the
+        # engine must refuse it before visiting. A subprocess, so that a
+        # regression fails here instead of hanging the suite.
+        try:
+            import deltalake  # noqa: F401
+        except ImportError:
+            self.skipTest("deltalake is not installed")
+        script = (
+            "import os, tempfile, polars as pl\n"
+            "from ibex_polars import IbexEngine\n"
+            "path = os.path.join(tempfile.mkdtemp(), 't')\n"
+            "pl.DataFrame({'a': [1, 2]}).write_delta(path)\n"
+            "try:\n"
+            "    pl.scan_delta(path).collect(engine=IbexEngine())\n"
+            "except NotImplementedError as error:\n"
+            "    print('refused:', error)\n"
+        )
+        import subprocess
+        import sys
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                                timeout=120, env=os.environ)
+        self.assertIn("refused: Delta and Iceberg scans", result.stdout, result.stderr)
+
     def test_version_and_unsupported_plans_fail_without_native_execution(self):
         base = pl.DataFrame({"x": [1.0, 2.0]}).lazy()
         with patch.object(ibex_pyarrow, "bind_table") as bind, patch.object(ibex_pyarrow, "execute_pipeline") as execute:

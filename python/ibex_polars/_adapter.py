@@ -175,9 +175,23 @@ def flag_key(flags):
     return _flag_reader()(raw)
 
 
+def check_visitable_sources(lf):
+    """Refuse sources Polars' plan visitor cannot show.
+
+    Polars 2.2.0's visitor blocks forever, holding the GIL, on a
+    PythonDataset scan (scan_delta, scan_iceberg): their files are resolved
+    through Python on another thread, which then waits for the GIL. The
+    unoptimized plan names the source without resolving it.
+    """
+    if "PythonDataset SCAN" in lf.explain(optimized=False):
+        raise NotImplementedError(
+            "Delta and Iceberg scans are not supported: Polars' plan visitor blocks on them")
+
+
 class Adapter:
     def __init__(self, lf, optimizations):
         check_version()
+        check_visitable_sources(lf)
         self.visitor = lf._ldf.with_optimizations(optimizations._pyoptflags).visit()
         if self.visitor.version() != VISITOR_VERSION:
             raise NotImplementedError(f"unsupported Polars visitor version {self.visitor.version()}")

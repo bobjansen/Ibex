@@ -673,11 +673,70 @@ auto extract_order_keys(const Table& table, std::size_t pos)
 
 }  // namespace
 
-auto rbind_table(const std::vector<const Table*>& tables,
+namespace {
+
+/// `inputs`, with a column that is String in one operand and Categorical in
+/// another read as String everywhere. Repetitive strings are dictionary
+/// encoded on import, so two sources of the same logical String column can
+/// differ in storage. Copies share every other column; `storage` owns them.
+auto unify_string_storage(const std::vector<const Table*>& inputs, std::vector<Table>& storage)
+    -> std::vector<const Table*> {
+    std::vector<const Table*> tables = inputs;
+    if (inputs.size() < 2) {
+        return tables;
+    }
+    storage.reserve(inputs.size());
+    std::vector<std::ptrdiff_t> copy_of(inputs.size(), -1);
+    for (const ColumnEntry& entry : inputs[0]->columns) {
+        bool categorical = false;
+        bool plain = false;
+        for (const Table* table : inputs) {
+            const auto it = table->index.find(entry.name);
+            if (it == table->index.end()) {
+                continue;  // reported by the schema check
+            }
+            const ColumnValue& column = *table->columns[it->second].column;
+            categorical |= std::holds_alternative<Column<Categorical>>(column);
+            plain |= std::holds_alternative<Column<std::string>>(column);
+        }
+        if (!categorical || !plain) {
+            continue;
+        }
+        for (std::size_t ti = 0; ti < inputs.size(); ++ti) {
+            const auto it = inputs[ti]->index.find(entry.name);
+            if (it == inputs[ti]->index.end()) {
+                continue;
+            }
+            const auto* codes =
+                std::get_if<Column<Categorical>>(&*inputs[ti]->columns[it->second].column);
+            if (codes == nullptr) {
+                continue;
+            }
+            if (copy_of[ti] < 0) {
+                copy_of[ti] = static_cast<std::ptrdiff_t>(storage.size());
+                storage.push_back(*inputs[ti]);
+                tables[ti] = &storage.back();
+            }
+            Column<std::string> decoded;
+            for (std::size_t row = 0; row < codes->size(); ++row) {
+                decoded.push_back((*codes)[row]);
+            }
+            storage[static_cast<std::size_t>(copy_of[ti])].columns[it->second].column =
+                std::make_shared<ColumnValue>(std::move(decoded));
+        }
+    }
+    return tables;
+}
+
+}  // namespace
+
+auto rbind_table(const std::vector<const Table*>& inputs,
                  const std::optional<std::string>& merge_key) -> std::expected<Table, std::string> {
-    if (tables.empty()) {
+    if (inputs.empty()) {
         return std::unexpected("rbind: requires at least one operand");
     }
+    std::vector<Table> decoded_storage;
+    const std::vector<const Table*> tables = unify_string_storage(inputs, decoded_storage);
     const Table& ref = *tables[0];
     const std::size_t ncols = ref.columns.size();
 

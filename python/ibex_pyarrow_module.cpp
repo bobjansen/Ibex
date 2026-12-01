@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/column.hpp>
+#include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/interop/arrow_c_data.hpp>
 #include <ibex/ir/expr_predicates.hpp>
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -30,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -251,6 +255,7 @@ struct UdfSlot {
 struct PythonUdf {
     std::string name;
     UdfSlot slot;
+    ibex::runtime::ExternColumnFn native_function;
 };
 
 /// Defined with the rest of the UDF bridge, below the Arrow helpers it uses.
@@ -1322,6 +1327,99 @@ PyObject* export_result_table_or_none(const std::shared_ptr<const ibex::runtime:
     return py_table;
 }
 
+constexpr auto kMembershipCapsule = "ibex_pyarrow.membership";
+
+/// Bind an immutable set once. Each worker probes its own range without the GIL.
+template <class T>
+auto membership_function(const ibex::Column<T>& haystack) -> ibex::runtime::ExternColumnFn {
+    constexpr bool text = std::is_same_v<T, ibex::Categorical> || std::is_same_v<T, std::string>;
+    auto key = [](auto value) {
+        if constexpr (std::is_same_v<T, double>) {
+            // Polars treats all NaNs as equal and both signed zeros as equal.
+            return std::bit_cast<std::uint64_t>(std::isnan(value)
+                                                    ? std::numeric_limits<double>::quiet_NaN()
+                                                : value == 0 ? 0.0
+                                                             : value);
+        } else {
+            return value;
+        }
+    };
+    using Keys = std::conditional_t<
+        text, robin_hood::unordered_set<std::string, ibex::detail::StringHash, std::equal_to<>>,
+        robin_hood::unordered_set<decltype(key(haystack[0]))>>;
+    auto keys = std::make_shared<Keys>();
+    keys->reserve(haystack.size());
+    for (std::size_t row = 0; row < haystack.size(); ++row) {
+        keys->emplace(key(haystack[row]));
+    }
+    return
+        [keys, key](const ibex::runtime::ExternArgs& args,
+                    std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            // A Series<String> extern argument arrives as ordinary strings even
+            // when the input table stores dictionary codes.
+            using Needle = std::conditional_t<text, std::string, T>;
+            const auto column = args.column_as<Needle>(0);
+            if (args.size() != 1 || !column || (*column)->size() != rows) {
+                return std::unexpected(
+                    "membership operand has a different type or length from its declaration");
+            }
+            ibex::Column<bool> result;
+            result.reserve(rows);
+            for (std::size_t row = 0; row < rows; ++row) {
+                result.push_back(keys->contains(key((**column)[row])));
+            }
+            const auto* validity = args.column_validity(0);
+            return ibex::runtime::ExternColumn{
+                .column = std::move(result),
+                .validity = validity ? std::optional(*validity) : std::nullopt};
+        };
+}
+
+PyObject* py_bind_membership(PyObject* /*self*/, PyObject* object) {
+    try {
+        auto table = build_runtime_table_from_python(object);
+        if (!table || table->columns.size() != 1) {
+            return set_python_error_from_message(
+                PyExc_ValueError, table ? "membership requires a single column" : table.error());
+        }
+        const auto& entry = table->columns.front();
+        if (entry.validity) {
+            for (std::size_t row = 0; row < table->rows(); ++row) {
+                if (ibex::runtime::is_null(entry, row)) {
+                    return set_python_error_from_message(PyExc_ValueError,
+                                                         "membership keys must be non-null");
+                }
+            }
+        }
+        auto fn = std::visit(
+            [](const auto& col) -> ibex::runtime::ExternColumnFn {
+                using Col = std::decay_t<decltype(col)>;
+                if constexpr (std::is_same_v<Col, ibex::Column<ibex::Decimal>> ||
+                              std::is_same_v<Col, ibex::Column<bool>>) {
+                    return {};
+                } else {
+                    return membership_function(col);
+                }
+            },
+            *entry.column);
+        if (!fn) {
+            return set_python_error_from_message(PyExc_ValueError,
+                                                 "unsupported membership key type");
+        }
+        auto owned = std::make_unique<ibex::runtime::ExternColumnFn>(std::move(fn));
+        auto* capsule = PyCapsule_New(owned.get(), kMembershipCapsule, [](PyObject* cap) {
+            delete static_cast<ibex::runtime::ExternColumnFn*>(
+                PyCapsule_GetPointer(cap, kMembershipCapsule));
+        });
+        if (capsule) {
+            (void)owned.release();
+        }
+        return capsule;
+    } catch (const std::exception& error) {
+        return set_python_error_from_message(PyExc_RuntimeError, error.what());
+    }
+}
+
 constexpr std::string_view kUdfPrefix = "__ibex_udf_";
 
 /// The element kind of a UDF's result, from its Ibex type name.
@@ -1392,7 +1490,8 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
             elementwise = flag == 1;
         }
         PyObject* callable = PyTuple_GET_ITEM(value, 0);
-        if (PyCallable_Check(callable) == 0) {
+        const bool membership = PyCapsule_IsValid(callable, kMembershipCapsule) != 0;
+        if (!membership && PyCallable_Check(callable) == 0) {
             return std::unexpected("udf '" + *name + "' is not callable");
         }
         auto type_name = to_utf8_string(PyTuple_GET_ITEM(value, 1), "udf result type");
@@ -1404,11 +1503,18 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
             return std::unexpected("udf '" + *name + "': unsupported result type '" + *type_name +
                                    "' (Int64, Float64, Bool, String, Date or Timestamp)");
         }
-        out.push_back(PythonUdf{.name = std::move(*name),
-                                .slot = UdfSlot{.callable = std::make_shared<SharedPyRef>(callable),
-                                                .kind = *kind,
-                                                .elementwise = elementwise,
-                                                .errors = std::make_shared<UdfErrors>()}});
+        if (membership && (*kind != ibex::ScalarKind::Bool || !elementwise)) {
+            return std::unexpected("membership functions return an elementwise Bool");
+        }
+        out.push_back(PythonUdf{
+            .name = std::move(*name),
+            .slot = UdfSlot{.callable = std::make_shared<SharedPyRef>(callable),
+                            .kind = *kind,
+                            .elementwise = elementwise,
+                            .errors = std::make_shared<UdfErrors>()},
+            .native_function = membership ? *static_cast<ibex::runtime::ExternColumnFn*>(
+                                                PyCapsule_GetPointer(callable, kMembershipCapsule))
+                                          : ibex::runtime::ExternColumnFn{}});
     }
     return out;
 }
@@ -1558,6 +1664,13 @@ auto register_udfs(std::vector<PythonUdf>& udfs, ibex::runtime::ExternRegistry& 
         }
         if (externs.find(udf.name) != nullptr) {
             return std::unexpected("udf name '" + udf.name + "' names an existing extern");
+        }
+        if (udf.native_function) {
+            externs.register_column(udf.name, udf.slot.kind, udf.native_function, true);
+            if (bound != nullptr) {
+                bound->emplace(udf.name, udf.slot);
+            }
+            continue;
         }
         const UdfSlot slot = udf.slot;
         const std::string name = udf.name;
@@ -2330,6 +2443,8 @@ PyMethodDef kModuleMethods[] = {
     {"left_row_mask", py_left_row_mask, METH_VARARGS,
      PyDoc_STR("left_row_mask(numbers, height): Arrow bitmap of the rows a strictly increasing "
                "int64 buffer names, or None.")},
+    {"bind_membership", py_bind_membership, METH_O,
+     "Prepare a native literal membership predicate."},
     {"bind_table", py_bind_table, METH_O,
      PyDoc_STR("Prepare and retain an immutable native input once for repeated pipelines.")},
     {"execute_pipeline", _PyCFunction_CAST(py_execute_pipeline), METH_VARARGS | METH_KEYWORDS,

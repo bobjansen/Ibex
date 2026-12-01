@@ -93,8 +93,7 @@ def _select_columns(frame, names):
     return frame._append("select", (ibex.lit(0).alias("_ibex_height"),))
 
 
-# The longest literal is_in haystack translated (as a balanced OR tree the
-# engine evaluates as one set lookup).
+# Maximum number of elements in a literal is_in haystack.
 _MAX_MEMBERSHIP_VALUES = 65536
 
 # Top-level Parquet column types Ibex's reader cannot open a file with, even
@@ -105,7 +104,7 @@ _UNREADABLE_PARQUET_TYPES = tuple(
     if dtype is not None)
 
 
-# (path, size, mtime_ns) -> the first unreadable column, or None. Reading a
+# (path, size, mtime_ns) -> ordered schema and first unreadable column. Reading a
 # footer costs ~2 ms on a large file; a stat validates the cached answer, as
 # the native reader validates its own footer cache.
 _PARQUET_COLUMN_CHECKS: dict = {}
@@ -127,12 +126,13 @@ def _check_parquet_file_columns(path):
                            if dtype.base_type() in _UNREADABLE_PARQUET_TYPES), None)
         if len(_PARQUET_COLUMN_CHECKS) >= 1024:
             _PARQUET_COLUMN_CHECKS.clear()
-        _PARQUET_COLUMN_CHECKS[key] = unreadable
-    unreadable = _PARQUET_COLUMN_CHECKS[key]
+        _PARQUET_COLUMN_CHECKS[key] = tuple(schema.items()), unreadable
+    fields, unreadable = _PARQUET_COLUMN_CHECKS[key]
     if unreadable is not None:
         name, dtype = unreadable
         raise NotImplementedError(
             f"Parquet files with a {dtype.base_type()} column ({name}) are not supported yet")
+    return fields
 
 
 def _encrypted_parquet_footer(path):
@@ -277,6 +277,7 @@ class Adapter:
         self.has_fills = False
         self.frame_length_columns = {}
         self.sort_pruning_predicates = set()
+        self.multi_file_schemas = {}
 
     def _rolling_operand(self, node, dtype):
         child = self.expression(node)
@@ -853,19 +854,6 @@ class Adapter:
                     expr = _wrap_integer(expr, dtype)
                 self.expressions[key] = expr
                 return expr
-            if str(value.function_data[0]) == "BooleanFunction.All":
-                child = self.expression(value.input[0])
-                if self.visitor.get_dtype(value.input[0]) != pl.Boolean:
-                    raise NotImplementedError("all requires a Boolean operand")
-                # Empty/all-null inputs contain no false observations.
-                all_true = Expr("sum", (~child,)) == 0
-                if value.function_data[1]:
-                    expr = all_true
-                else:
-                    has_null = Expr("sum", (Expr("is_null", (child,)),)) > 0
-                    expr = Expr("case", (all_true & has_null, _null_literal(pl.Boolean), all_true))
-                self.expressions[key] = expr
-                return expr
             if name == "repeat":
                 if len(value.input) != 2 or len(value.function_data) != 1:
                     raise NotImplementedError("unsupported repeat options")
@@ -903,11 +891,7 @@ class Adapter:
                 self.expressions[key] = expr
                 return expr
             if name == "IsIn" and len(value.input) == 2 and len(value.function_data) == 2:
-                try:
-                    expr = self._membership(key, value)
-                except TypeError as error:
-                    # A haystack shape this translation does not read.
-                    raise NotImplementedError(f"unsupported is_in haystack ({error})") from None
+                expr = self._membership(value)
                 self.expressions[key] = expr
                 return expr
             args = tuple(self.expression(child) for child in value.input)
@@ -1076,18 +1060,8 @@ class Adapter:
                 if self.visitor.get_dtype(value.input[0]) not in (pl.Boolean, pl.Null):
                     raise NotImplementedError("bitwise not on non-Boolean inputs is not supported yet")
                 expr = ~args[0]
-            elif name in ("Any", "All") and len(args) == 1 and value.function_data[1:] == (True,):
-                # With nulls ignored (Polars' default): any is "some value is
-                # true", all is "no value is false"; both are false/true on no
-                # values. Nulls drop out of the sums. Kleene logic stays refused.
-                if self.visitor.get_dtype(value.input[0]) != pl.Boolean:
-                    raise NotImplementedError(f"{name.lower()} requires Boolean input")
-                if args[0]._aggregate:
-                    raise NotImplementedError(f"{name.lower()} of a reduction is not supported")
-                if name == "Any":
-                    expr = Expr("sum", (Expr("cast", (args[0], pa.int64())),)) > ibex.lit(0)
-                else:
-                    expr = Expr("sum", (Expr("cast", (~args[0], pa.int64())),)) == ibex.lit(0)
+            elif name in ("Any", "All") and len(args) == 1 and len(value.function_data) == 2:
+                expr = self._boolean_reduction(value, name)
             elif name in ("IsNull", "IsNotNull") and len(args) == 1 and args[0]._op == "null":
                 # The untyped null literal (SQL's NULL): a constant answer.
                 expr = ibex.lit(name == "IsNull")
@@ -1125,6 +1099,26 @@ class Adapter:
         self.expressions[key] = expr
         return expr
 
+    def _boolean_reduction(self, call, name, window=None):
+        child = self.expression(call.input[0])
+        if self.visitor.get_dtype(call.input[0]) != pl.Boolean or child._aggregate:
+            raise NotImplementedError(f"{name.lower()} requires Boolean observations")
+
+        def observed(predicate):
+            total = Expr("sum", (predicate,))
+            if window is not None:
+                total = Expr("window", (total, *window, pl.Int64))
+            return total > 0
+
+        # A true decides any, a false decides all. In a window, broadcast
+        # the two counts before evaluating the nullable result for each row.
+        decisive = observed(child if name == "Any" else ~child)
+        result = decisive if name == "Any" else ~decisive
+        if call.function_data[1]:
+            return result
+        has_null = observed(Expr("is_null", (child,)))
+        return Expr("case", (~decisive & has_null, _null_literal(pl.Boolean), result))
+
     def _window_expr(self, node, function_node, keys, ordering, nodes, *, join=False):
         """The native window for `function_node` over partition `keys` and `ordering`.
 
@@ -1132,6 +1126,10 @@ class Adapter:
         whole frame (`cum_sum`, `shift`, `diff`, `rank` outside a window).
         """
         call = self.visitor.view_expression(function_node)
+        if (type(call).__name__ == "Function" and len(call.input) == 1 and len(call.function_data) == 2 and
+                str(call.function_data[0]) in ("BooleanFunction.Any", "BooleanFunction.All")):
+            self.has_windows = True
+            return self._boolean_reduction(call, str(call.function_data[0]).split(".")[-1], (tuple(keys), ordering))
         if type(call).__name__ == "Function" and str(call.function_data[0]).startswith(("RollingFunction.", "RollingFunctionBy.")):
             function = self._rolling_function(call)
         elif type(call).__name__ == "Function" and call.function_data in (("cum_sum", False), ("cum_max", False)):
@@ -1206,42 +1204,76 @@ class Adapter:
             expr = _wrap_integer(expr, dtype)
         return expr
 
-    def _membership(self, key, value):
-        """is_in against a literal haystack (see the IsIn branch)."""
+    def _column_membership_plan(self, frame, predicate, *, output=None):
+        """Share the clause input with the lookup side of a whole-column membership join."""
+        left, right, nulls_equal = predicate._args
+        source = frame._append("cache", ("membership", self.visitor.get_node(), id(predicate)))
+        keys = source.select(right.alias(left._name))
+        if output is None:
+            return source.join(keys, on=left._name, how="semi", nulls_equal=nulls_equal, maintain_order="left")
+        marker = "_ibex_member"
+        while marker in self.visitor.get_schema() or marker == output:
+            marker += "_"
+        keys = keys.unique().with_columns(ibex.lit(True).alias(marker))
+        joined = source.join(keys, on=left._name, how="left", nulls_equal=nulls_equal, maintain_order="left")
+        present = ~Expr("is_null", (ibex.col(marker),))
+        if not nulls_equal:
+            present = Expr("case", (Expr("is_null", (left,)), _null_literal(pl.Boolean), present))
+        return joined.select(present.alias(output))
+
+    def _membership(self, value):
+        """Translate a whole-column or literal-list membership operand."""
         collection = self.visitor.view_expression(value.input[1])
-        members = collection.value if type(collection).__name__ == "Literal" else None
-        if members is not None and not isinstance(members, list):
-            # An imploded Series (is_in(ids.implode())) arrives as a
-            # one-row List series holding the haystack.
-            try:
-                series = pl.Series._from_pyseries(members)
-            except Exception:  # noqa: BLE001 - not a PySeries: unsupported below
-                members = None
+        if type(collection).__name__ == "Agg" and collection.name == "implode" and len(collection.arguments) == 1:
+            left_id, right_id = value.input[0], collection.arguments[0]
+            dtype = self.visitor.get_dtype(left_id)
+            if (dtype == self.visitor.get_dtype(right_id) and
+                    dtype.base_type() in (*_INTEGER_LAYOUTS, pl.String, pl.Categorical, pl.Date,
+                                          pl.Boolean, pl.Float32, pl.Float64, *TEMPORAL_TYPES)):
+                left, right = self.expression(left_id), self.expression(right_id)
+                if left._op == right._op == "col":
+                    return Expr("column_membership", (left, right, value.function_data[1]))
+        if type(collection).__name__ != "Literal" or collection.dtype.base_type() != pl.List:
+            raise NotImplementedError("membership requires a literal list")
+        needle = self.visitor.get_dtype(value.input[0])
+        inner = collection.dtype.inner
+        members = collection.value
+        if members is None:
+            raise NotImplementedError("membership requires a non-null literal list")
+        if not isinstance(members, list):
+            # The visitor exposes an imploded Series as a one-row List Series.
+            series = pl.Series._from_pyseries(members)
+            if len(series) != 1 or series.null_count():
+                raise NotImplementedError("membership requires a single non-null list")
+            series = series[0]
+            if is_temporal(inner) and inner.base_type() == needle.base_type():
+                # Convert before Python datetime/time truncate sub-microsecond ticks.
+                members = prepare_column(series.to_arrow()).to_pylist()
             else:
-                members = series[0].to_list() if series.dtype.base_type() == pl.List and len(series) == 1 \
-                    else series.to_list()
-        if (members is None or collection.dtype.base_type() != pl.List
-                or len(members) > _MAX_MEMBERSHIP_VALUES):
+                members = series.to_list()
+        elif is_temporal(inner) and inner.base_type() == needle.base_type():
+            if inner == pl.Time or inner.time_unit == "ns":
+                raise NotImplementedError("membership requires exact temporal literal values")
+            members = prepare_column(pl.Series(members, dtype=inner).to_arrow()).to_pylist()
+        if len(members) > _MAX_MEMBERSHIP_VALUES:
             raise NotImplementedError(
                 f"membership requires a literal list of at most {_MAX_MEMBERSHIP_VALUES} scalar values")
-        needle = self.visitor.get_dtype(value.input[0])
-        plain = (bool, int, float, str, date)
-        if (needle not in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64, pl.Boolean, pl.String,
-                           pl.Categorical, pl.Date)
-                or not isinstance(members, list)
+        decimal = needle.base_type() == inner.base_type() == pl.Decimal
+        temporal = is_temporal(needle) and needle.base_type() == inner.base_type()
+        plain = (Decimal,) if decimal else (bool, int, float, str, date)
+        scalar_types = (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64, pl.Boolean, pl.String, pl.Categorical, pl.Date)
+        if ((not (decimal or temporal) and needle.base_type() not in scalar_types)
                 or any(m is not None and (not isinstance(m, plain) or isinstance(m, datetime))
                        for m in members)):
             raise NotImplementedError(f"membership of {needle} in this haystack is not supported yet")
         child = self.expression(value.input[0])
-        # One node for the whole haystack: lowering writes it as a
-        # balanced `x == a || x == b || ...` tree, which the engine
-        # evaluates on one column as a set lookup.
         values = tuple(dict.fromkeys(m for m in members if m is not None))
-        present = Expr("in_list", (child, values)) if values else None
+        decimal_type = (inner.precision, inner.scale) if decimal else None
+        present = Expr("in_list", (child, values, decimal_type)) if values else None
         nulls_equal = value.function_data[1]
         if type(nulls_equal) is not bool:
             raise NotImplementedError("unsupported membership null policy")
-        on_null = (ibex.lit(any(member is None for member in collection.value)) if nulls_equal
+        on_null = (ibex.lit(None in members) if nulls_equal
                    else Expr("typed_null", (ibex.lit(False),)))
         # Equality already propagates null. Keeping the comparison tree
         # bare also lets the engine recognize a scan membership filter.
@@ -1468,7 +1500,7 @@ class Adapter:
         # min(case { p => x, else => null })) or a column function's result:
         # compute such an operand into a column first.
         def needs_column(expr):
-            return expr._op in ("udf", "case") or any(
+            return expr._op in ("udf", "case", "in_list") or any(
                 isinstance(arg, Expr) and needs_column(arg) for arg in expr._args)
 
         def prepare_udf_operand(expr):
@@ -2453,19 +2485,26 @@ class Adapter:
         elif kind == "DataFrameScan":
             frame = ibex.LazyFrame(("table", self._resident_table(node, schema)))
         elif kind == "Scan":
-            if node.scan_type[0] != "parquet" or len(node.paths) != 1:
-                raise NotImplementedError("only single local Parquet scans are supported")
-            if not isinstance(node.paths[0], str) or Path(node.paths[0]).is_dir():
-                raise NotImplementedError("only single local Parquet file paths are supported")
-            if _encrypted_parquet_footer(node.paths[0]):
-                raise NotImplementedError("encrypted Parquet files are not supported")
+            paths = node.paths
+            if node.scan_type[0] != "parquet" or not paths:
+                raise NotImplementedError("only local Parquet scans are supported")
+            for path in paths:
+                if not isinstance(path, str) or "://" in path or Path(path).is_dir():
+                    raise NotImplementedError("only local Parquet file paths are supported")
+                if _encrypted_parquet_footer(path):
+                    raise NotImplementedError("encrypted Parquet files are not supported")
             for name, dtype in schema.items():
                 if is_temporal(dtype) and dtype != pl.Time:
                     raise NotImplementedError("temporal Parquet scans are not supported yet")
                 if dtype.base_type() not in _SUPPORTED_INPUT_TYPES:
                     raise NotImplementedError(f"unsupported Parquet column {name}: {dtype}")
             # Then the columns the query does not read (see the helper).
-            _check_parquet_file_columns(node.paths[0])
+            first_schema = _check_parquet_file_columns(paths[0])
+            for path in paths[1:]:
+                if _check_parquet_file_columns(path) != first_schema:
+                    raise NotImplementedError("multi-file Parquet scans require matching file schemas")
+            if len(paths) > 1:
+                self.multi_file_schemas.update(dict.fromkeys(paths, first_schema))
             options = node.file_options
             for name in ("row_count", "row_index", "include_file_paths", "hive_options",
                          "column_mapping", "default_values", "deletion_files", "table_statistics"):
@@ -2492,7 +2531,9 @@ class Adapter:
             cloud = json.loads(node.scan_type[2]) or {}  # JSON null: no cloud options
             if cloud.get("config") is not None or cloud.get("credential_provider") is not None:
                 raise NotImplementedError("cloud scan configuration is not supported")
-            frame = ibex.scan_parquet(node.paths[0])
+            frame = ibex.scan_parquet(paths[0])
+            if len(paths) > 1:
+                frame = frame._append("union", tuple(ibex.scan_parquet(path) for path in paths[1:]))
             if options.n_rows is not None:
                 # head/slice/tail pushed into the scan: (offset, length), with
                 # a negative offset counting from the end. It precedes the
@@ -2500,7 +2541,9 @@ class Adapter:
                 offset, length = options.n_rows
                 frame = frame.slice(offset, length)
             if node.predicate is not None:
-                frame = frame.filter(self.expression(node.predicate.node))
+                predicate = self.expression(node.predicate.node)
+                frame = (self._column_membership_plan(frame, predicate) if predicate._op == "column_membership"
+                         else frame.filter(predicate))
             frame = _select_columns(frame, schema)
         elif kind == "Join" and getattr(node, "predicate", None) is not None:
             # Polars 2.1 exposes a join's fused filter (a cross join with a
@@ -2611,6 +2654,10 @@ class Adapter:
             self.visitor.set_node(node.input)
             if kind == "Filter":
                 predicate = self.expression(node.predicate.node)
+                if predicate._op == "column_membership":
+                    frame = self._column_membership_plan(frame, predicate)
+                    self.nodes[node_id] = frame
+                    return frame
                 if self.has_windows:
                     expanded, (predicate,) = self._window_fields(frame, [predicate], schema)
                     if expanded is not frame:
@@ -2648,8 +2695,12 @@ class Adapter:
                     frame = frame.select(child.alias(node.expr[0].output_name)).unique(
                         maintain_order=value.function_data[1])
                 else:
-                    frame, fields = self._window_fields(frame, [self.named(expr) for expr in node.expr], schema, reduction=True)
-                    frame = self._aggregate_projection(frame, fields)
+                    fields = [self.named(expr) for expr in node.expr]
+                    if len(fields) == 1 and fields[0]._args[0]._op == "column_membership":
+                        frame = self._column_membership_plan(frame, fields[0]._args[0], output=fields[0]._name)
+                    else:
+                        frame, fields = self._window_fields(frame, fields, schema, reduction=True)
+                        frame = self._aggregate_projection(frame, fields)
             elif kind == "HStack":
                 expressions = tuple(self.named(expr) for expr in node.exprs)
                 frame, expressions = self._window_fields(frame, expressions, schema)
@@ -2715,7 +2766,7 @@ class Adapter:
         expected = self.visitor.get_schema()
         frame = self.frame(root)
         # Validate the complete supported plan before native input binding.
-        lower(frame, validate=True, widen_numeric_inputs=True)
+        lower(frame, validate=True, widen_numeric_inputs=True, validate_only=True)
         prepared_sources = {}
         def prepare_inputs(current):
             source = current._source

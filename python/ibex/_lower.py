@@ -3,6 +3,8 @@
 """Render one complete pipeline; captured values never become source text."""
 
 
+from datetime import date
+
 import pyarrow as pa
 
 from ._expr import Expr, _identifier, _REDUCTIONS
@@ -20,7 +22,7 @@ def _native_decimal(dtype):
 
 
 def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=False,
-          _state=None, _namespace="", _return_parts=False):
+          validate_only=False, _state=None, _namespace="", _return_parts=False):
     """The native source for `frame`, with its inputs: (source, tables, scalars, udfs).
 
     `udfs` maps each Python UDF's native name to (function, Ibex result type),
@@ -28,7 +30,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
     """
     outermost = _state is None
     state = _state if _state is not None else {"scalars": {}, "tables": {}, "imports": set(), "next_join": 0,
-                                                "udfs": {}, "udf_declarations": {}}
+                                                "udfs": {}, "udf_declarations": {}, "validate_only": validate_only}
     scalars, tables = state["scalars"], state["tables"]
     udfs, udf_declarations = state["udfs"], state["udf_declarations"]
     def internal(name):
@@ -270,15 +272,36 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         if op in ("pmin", "pmax", "floordiv", "floormod"):
             return f"{op}(" + ", ".join(render(arg) for arg in args) + ")"
         if op == "in_list":
-            # Membership in literal values, each a typed binding, as a balanced
-            # OR tree (a chain of thousands would nest too deeply). Floats use
-            # the NaN-equal comparison, as polars_== does.
-            child, values = args
+            child, values, decimal_type = args
             needle = render(child)
+            dtype = current_types.get(id(child))
+            # Direct comparisons keep the engine's range-native scan filter.
+            # Above this crossover the cost of parsing the tree dominated
+            # even on a five-million-row input in the release measurements.
+            if len(values) >= 16384 and child._row_reference and not child._aggregate:
+                key_type = {pa.int64(): int, pa.float64(): float, pa.date32(): date,
+                            pa.string(): str, pa.large_string(): str}.get(dtype)
+                if key_type and all(type(member) is key_type for member in values):
+                    from ._udf import argument_type
+                    name = f"__ibex_udf_membership_{len(udfs)}"
+                    udf_declarations[name] = (
+                        f'extern fn {name}(x: Series<{argument_type(dtype)}>) -> Series<Bool> from "";\n')
+                    if state["validate_only"]:
+                        udfs[name] = None
+                    else:
+                        import ibex_pyarrow
+                        arrow_type = pa.string() if dtype == pa.large_string() else dtype
+                        keys = pa.table({"value": pa.array(values, type=arrow_type)})
+                        udfs[name] = (ibex_pyarrow.bind_membership(keys), "Bool", True)
+                    return f"{name}({needle})"
             floating = (current_types.get(id(child)) == pa.float64()
                         or (not current_types and isinstance(values[0], float)))
-            leaves = [(f"__ibex_nan_high_eq({needle}, {bind(v)})" if floating else f"({needle} == {bind(v)})")
-                      for v in values]
+            if decimal_type:
+                precision, scale = decimal_type
+                leaves = [f"({needle} == Decimal({bind(format(v, 'f'))}, {precision}, {scale}))" for v in values]
+            else:
+                leaves = [(f"__ibex_nan_high_eq({needle}, {bind(v)})" if floating else f"({needle} == {bind(v)})")
+                          for v in values]
             while len(leaves) > 1:
                 leaves = [f"({leaves[i]} || {leaves[i + 1]})" if i + 1 < len(leaves) else leaves[i]
                           for i in range(0, len(leaves), 2)]
@@ -1110,6 +1133,8 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) != pa.float64():
                 raise TypeError("log requires a floating-point operand")
             return pa.float64()
+        if op == "column_membership":
+            raise NotImplementedError("whole-column membership requires a direct filter or single projection")
         if op == "in_list":
             dtype(args[0])
             return pa.bool_()

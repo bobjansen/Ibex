@@ -1654,6 +1654,26 @@ class EngineTests(unittest.TestCase):
                           scan.head(5).group_by("g").agg(pl.sum("x")).sort("g")):
                 self.equal(query)
 
+    def test_multi_file_parquet_scan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b, empty = [Path(directory, f"{name}.parquet") for name in ("a", "b", "empty")]
+            frame = pl.DataFrame({"x": [1, 2, 3], "s": ["a", "b", "c"]})
+            frame.write_parquet(a)
+            frame.reverse().write_parquet(b)
+            frame.clear().write_parquet(empty)
+            for paths in ([empty, b, a, b], str(Path(directory, "*.parquet"))):
+                scan = pl.scan_parquet(paths)
+                for query in (scan, scan.slice(2, 3), scan.tail(4), scan.filter(pl.col("x") > 1).select("s"),
+                              pl.scan_parquet(paths, n_rows=4).filter(pl.col("x") == 3)):
+                    self.equal(query)
+            scan = pl.scan_parquet([a, b])
+            self.equal(scan.filter(pl.col("x").is_in(pl.col("x").implode())))
+            cached = pl.scan_parquet([a, b])
+            self.equal(cached)
+            frame.with_columns(pl.col("x").cast(pl.Int32)).write_parquet(b)
+            with self.assertRaisesRegex(NotImplementedError, "matching file schemas"):
+                cached.collect(engine=self.engine)
+
     def test_small_integer_parquet_and_wide_unsigned_rejections(self):
         with tempfile.TemporaryDirectory() as directory:
             for dtype, arrow_type in ((pl.Int8, pa.int8()), (pl.Int16, pa.int16()),
@@ -2917,11 +2937,59 @@ class MembershipAndBooleanTests(unittest.TestCase):
         self.check(pl.col("x").is_in(long))
         self.check(pl.col("x").is_in(long + [None], nulls_equal=True))
         self.check(pl.col("x").is_in(pl.Series(long).implode()))
+        for choices in ([1, None], [1], [], [None]):
+            rhs = pl.Series(choices, dtype=pl.Int64).implode()
+            self.check(pl.col("x").is_in(rhs, nulls_equal=True))
         self.check(pl.col("x32").is_in(long))
         self.check(pl.col("s").is_in([f"k{i}" for i in range(0, 3000, 5)]))
         self.check(pl.col("c").is_in([f"c{i}" for i in range(0, 300, 4)]))
         self.check(pl.col("f").is_in([float(i) for i in range(200)] + [float("nan")]))
         self.check(~pl.col("x").is_in(long))
+
+    def test_whole_column_membership(self):
+        for dtype in (pl.Int64, pl.String, pl.Float64):
+            x = pl.Series("x", [2, 1, None, 2, 3]).cast(dtype)
+            y = pl.Series("y", [3, None, 2, 2, 3]).cast(dtype)
+            if dtype == pl.Float64:
+                x[0] = y[0] = float("nan")
+            data = pl.DataFrame([x, y]).lazy().with_columns(_ibex_member=pl.col("x"))
+            for frame in (data, data.filter(pl.col("x").is_not_null()), data.head(0)):
+                for nulls_equal in (True, False):
+                    expr = pl.col("x").is_in(pl.col("y").implode(), nulls_equal=nulls_equal)
+                    for query in (frame.select(result=expr), frame.filter(expr)):
+                        assert_frame_equal(query.collect(engine=self.engine), query.collect())
+
+    def test_exact_temporal_and_decimal_members(self):
+        for dtype in (pl.Time, pl.Datetime("ns", "UTC"), pl.Duration("ns"), pl.Decimal(18, 3)):
+            values = pl.Series("v", [None, 1, 2, 1001]).cast(dtype)
+            frame = values.to_frame().lazy()
+            for nulls_equal in (True, False):
+                query = frame.select(pl.col("v").is_in(values.gather([0, 2]).implode(), nulls_equal=nulls_equal))
+                assert_frame_equal(query.collect(engine=self.engine), query.collect())
+
+    def test_bulk_membership_key_types(self):
+        for dtype, keys, needles in (
+            (pl.Categorical, [f"k{i}" for i in range(16384)], ["k1", None, "outside"]),
+            (pl.String, [f"s{i}" for i in range(16384)], [None, "s4095", "s16384"]),
+            (pl.Float64, [float(i) for i in range(16384)] + [float("nan")], [-0., float("nan"), None, -1.]),
+            (pl.Date, [date(2000, 1, 1) + timedelta(days=i) for i in range(16384)], [date(2001, 2, 1), None]),
+        ):
+            frame = pl.Series("v", needles, dtype=dtype).to_frame().lazy()
+            for nulls_equal in (True, False):
+                query = frame.select(pl.col("v").is_in(keys + [None], nulls_equal=nulls_equal))
+                self.assertIn("__ibex_udf_membership_", self.engine.explain(query))
+                assert_frame_equal(query.collect(engine=self.engine), query.collect())
+
+    def test_bulk_membership_multiple_sets(self):
+        values = list(range(0, 40000, 2))
+        left = pl.col("x").is_in(values)
+        right = pl.col("x").is_in(values[1:])
+        query = self.frame.select(left=left, right=right)
+        source = self.engine.explain(query)
+        self.assertLess(len(source), 1000)
+        assert_frame_equal(query.collect(engine=self.engine), query.collect())
+        window = self.frame.select(matches=left.sum().over("g"))
+        assert_frame_equal(window.collect(engine=self.engine), window.collect())
 
     def test_cast_to_boolean(self):
         # A number is true when not zero: NaN true, null stays null.
@@ -2935,8 +3003,14 @@ class MembershipAndBooleanTests(unittest.TestCase):
             for query in (self.frame.select(expression), self.frame.group_by("g").agg(expression).sort("g"),
                           self.frame.clear().select(expression)):
                 assert_frame_equal(query.collect(engine=self.engine), query.collect())
-        with self.assertRaises(NotImplementedError):
-            self.frame.select(pl.col("b").any(ignore_nulls=False)).collect(engine=self.engine)
+        for values in ([], [None], [False, None], [True, None], [True, False, None], [False], [True]):
+            frame = pl.LazyFrame({"b": pl.Series(values, dtype=pl.Boolean), "g": [1] * len(values)},
+                                 schema_overrides={"g": pl.Int64})
+            x = pl.col("b")
+            reductions = [x.any(ignore_nulls=False).alias("any"), x.all(ignore_nulls=False).alias("all")]
+            for query in (frame.select(reductions), frame.group_by("g").agg(reductions),
+                          frame.select([expr.over("g") for expr in reductions])):
+                assert_frame_equal(query.collect(engine=self.engine), query.collect())
 
 
 class FloorDivisionTests(unittest.TestCase):

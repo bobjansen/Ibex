@@ -18,7 +18,7 @@ import numpy as np
 from ibex._execute import execute_table, join_chunks
 
 from . import _categories
-from ._adapter import Adapter, check_version, flag_key
+from ._adapter import Adapter, _check_parquet_file_columns, check_version, flag_key
 from ._temporal import is_temporal, storage_type
 
 check_version()
@@ -328,7 +328,8 @@ _RETRY_WITHOUT = {
 def _compile(lf, optimizations):
     """The adapter's plan for `lf`; NotImplementedError for any plan it cannot take."""
     try:
-        return Adapter(lf, optimizations).compile()
+        adapter = Adapter(lf, optimizations)
+        return adapter.compile(), adapter.multi_file_schemas
     except pl.exceptions.PanicException as panic:
         # Polars' visitor panics on nodes it cannot convert to Python (2.1.0:
         # the row-encoded key of a multi-column min_by). A panic is a
@@ -492,14 +493,15 @@ class IbexEngine(pl.Engine):
         check_version()
         key = (id(lf), flag_key(optimizations))
         entry = self._cache.get(key)
-        if entry is not None and entry[0]() is lf:
+        if (entry is not None and entry[0]() is lf and
+                all(_check_parquet_file_columns(path) == schema for path, schema in entry[2].items())):
             self._cache.move_to_end(key)
             return entry[1]
         # Copied Rust flags, so caller settings and cache keys stay intact.
         flags = pl.QueryOptFlags._from_pyoptflags(optimizations._pyoptflags.copy())
         while True:
             try:
-                plan = _compile(lf, flags)
+                plan, file_schemas = _compile(lf, flags)
                 break
             except NotImplementedError as error:
                 retry = _RETRY_WITHOUT.get(str(error))
@@ -515,7 +517,7 @@ class IbexEngine(pl.Engine):
                         cached = engine._cache.get(key)
                         if cached is not None and cached[0] is reference:
                             engine._cache.pop(key, None)
-            self._cache[key] = (weakref.ref(lf, discard), plan)
+            self._cache[key] = (weakref.ref(lf, discard), plan, file_schemas)
             self._cache.move_to_end(key)
             while len(self._cache) > self._cache_size:
                 self._cache.popitem(last=False)

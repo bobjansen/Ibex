@@ -242,19 +242,21 @@ PYTHONPATH=build-release/python:python IBEX_CORES=8 POLARS_MAX_THREADS=8 taskset
 
 ## Scope and preparation
 
-Supported operations include resident DataFrame scans, single local Parquet
-files, filters, projections, simultaneous row-local column updates, numeric
-sums/means, first/last reductions, non-null column counts, row counts,
+Supported operations include resident DataFrame scans, local Parquet scans over files
+with identical ordered schemas (including file lists and expanded globs),
+filters, projections, simultaneous row-local column updates, numeric sums/means, first/last reductions, non-null column counts, row counts,
 frame-sized scalar repeats, distinct rows, row slices, equality/cross joins,
 numeric inequality joins with a provably singleton input, filtered distinct
 counts over integer/Boolean/string values, Unicode string slices with literal
 offsets and nonnegative literal lengths,
 column-key grouping and sorting. `is_in` takes a literal list, or an imploded
-Series, of up to 65,536 values; one column against many values runs as a single
-set lookup (a hash set for strings, a binary search for integers), though a
-very long list still costs parsing time (about 0.25 s for 30,000 values).
-`cast(pl.Boolean)` of a number is `x != 0`, and `any()` / `all()` with nulls
-ignored (Polars' default) are supported. Integer `//` and `%` round toward minus
+Series, of up to 65,536 values. Same-type integer, floating-point, string
+and date haystacks with at least 16,384 distinct non-null values bind as a single native set. Temporal membership uses exact
+nanoseconds when the visitor exposes them, and Decimal comparisons preserve scale.
+A direct filter or single-column membership projection can also probe another
+scalar column of the same supported type using `is_in(col.implode())`.
+`cast(pl.Boolean)` of a number is `x != 0`, and `any()` / `all()` support both
+the default null-skipping behavior and Kleene logic with `ignore_nulls=False`. Integer `//` and `%` round toward minus
 infinity, as in Polars, through the native `floordiv` and `floormod`, exact over
 all of Int64 (Polars' null for a zero divisor is added unless the divisor is a
 nonzero literal); Float64 `//` and `%` are `floor(x / y)` and
@@ -331,7 +333,7 @@ PYTHONPATH=build-release/python:python .venv/bin/python python/bench_polars_roll
 
 Polars' own `map_batches`/`map_elements` UDFs (use `ibex_polars.udf`, below),
 computed grouping/sort keys, aggregate broadcasting in projections/updates other than row counts, expression top-k
-operations, general inequality joins, other filtered aggregates, remote/multiple files, Enum, other numeric widths and nondefault scan
+operations, general inequality joins, other filtered aggregates, remote files, Enum, other numeric widths and nondefault scan
 policies are outside this slice. An already-sliced resident source is valid.
 Background, batch and async execution, lazy sinks, and sinks other than `sink_parquet` are not implemented.
 Struct and list columns are intentionally outside the project scope.

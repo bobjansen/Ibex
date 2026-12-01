@@ -1911,6 +1911,19 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                                     return polars_temporal_quantile(call, input);
                                                 }},
                   });
+        m.emplace("__ibex_numeric_quantile",
+                  BuiltinFn{
+                      .min_args = 3,
+                      .max_args = 3,
+                      .infer = [](std::string_view, const std::vector<ExprType>&) -> IT {
+                          return ExprType::Double;
+                      },
+                      .exec = TransformExec{.column_eval =
+                                                [](const ir::CallExpr& call, const Table& input,
+                                                   std::size_t, const ColumnEvalCtx&) {
+                                                    return polars_numeric_quantile(call, input);
+                                                }},
+                  });
         auto edge = polars_rolling;
         edge.min_args = 4;
         edge.exec = TransformExec{

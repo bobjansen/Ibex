@@ -242,6 +242,9 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             call->callee == "rolling_kurtosis") {
             return ColumnType::Float64;
         }
+        if (call->callee == "__ibex_numeric_quantile") {
+            return ColumnType::Float64;
+        }
         if (call->callee == "__ibex_temporal_quantile" || call->callee == "__ibex_rolling_rank" ||
             call->callee == "__ibex_rolling_rank_by" || call->callee == "rolling_count") {
             return ColumnType::Int64;

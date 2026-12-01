@@ -255,7 +255,12 @@ native `ln` can differ from Polars' in the last bit), `clip` with literal or col
 `min_horizontal`, `max_horizontal` and `sum_horizontal` over Int64 or Float64
 columns (minimum and maximum skip nulls and NaNs, as in Polars), Date `month`
 and `day`, and `cum_sum`, `shift`, `diff` and `rank` over the whole frame as
-well as inside `over`. Filter predicates can contain global reductions,
+well as inside `over`. `quantile` with a literal probability works on integer
+and Float64 columns with every interpolation method (nearest, lower, higher,
+linear, midpoint, equiprobable), globally, per group and in `over`; the result
+is Float64, nulls are skipped and NaN counts as the largest value, as in
+Polars. Float32 quantiles stay unsupported: Polars interpolates them in
+Float32. Filter predicates can contain global reductions,
 such as `pl.col("revenue") == pl.col("revenue").max()`. All reductions in a
 filter read its current input, before any predicate is applied; a later filter
 reduces its own input. The complete query still executes in one native call.

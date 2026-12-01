@@ -468,8 +468,8 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
         </tr>
         <tr>
           <td>Group-by</td>
-          <td>Column keys, with or without <code>maintain_order</code>; <code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>count</code>, <code>len</code>, <code>n_unique</code>, <code>first</code>, <code>last</code>, <code>median</code>, <code>std</code> (ddof 1), Pearson <code>corr</code>; filtered aggregates such as <code>x.filter(p).sum()</code>; <code>sort_by(...).first()</code>/<code>.last()</code>; literal outputs; quantiles of temporal columns; <code>head(n)</code> per group and <code>agg(x.top_k(k)).explode(x)</code>.</td>
-          <td>Computed or renamed keys; numeric quantiles, <code>var</code> and <code>std</code> with another ddof, Spearman <code>corr</code>; list-valued results (<code>agg(pl.col(x))</code>, <code>implode</code>); <code>group_by_dynamic</code>, <code>rolling</code> groups (beyond the row-index form below), <code>map_groups</code>.</td>
+          <td>Column keys, with or without <code>maintain_order</code>; <code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>count</code>, <code>len</code>, <code>n_unique</code>, <code>first</code>, <code>last</code>, <code>median</code>, <code>std</code> (ddof 1), Pearson <code>corr</code>; filtered aggregates such as <code>x.filter(p).sum()</code>; <code>sort_by(...).first()</code>/<code>.last()</code>; literal outputs; <code>quantile</code> with a literal probability and any interpolation method, on integer, Float64 and temporal columns; <code>head(n)</code> per group and <code>agg(x.top_k(k)).explode(x)</code>.</td>
+          <td>Computed or renamed keys; Float32 quantiles and quantiles with a computed probability; <code>var</code> and <code>std</code> with another ddof, Spearman <code>corr</code>; list-valued results (<code>agg(pl.col(x))</code>, <code>implode</code>); <code>group_by_dynamic</code>, <code>rolling</code> groups (beyond the row-index form below), <code>map_groups</code>.</td>
         </tr>
         <tr>
           <td>Windows (<code>over</code>)</td>
@@ -501,15 +501,15 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
     </p>
 <pre><code><span class="kw">try</span>:
     result = query.<span class="fn-name">collect</span>(engine=engine)
-<span class="kw">except</span> NotImplementedError <span class="kw">as</span> exc:   <span class="cm"># e.g. "unsupported function ('quantile', 'nearest')"</span>
+<span class="kw">except</span> NotImplementedError <span class="kw">as</span> exc:   <span class="cm"># e.g. "unsupported function ('log1p',)"</span>
     result = query.<span class="fn-name">collect</span>(engine=<span class="str">"streaming"</span>)</code></pre>
     <p>
       On the two public benchmark suites: all 22 PDS-H queries run, and of the
       h2o db-benchmark, all ten groupby questions and all five joins. Polars'
       own test suite gives a wider check: of 3,519 lazy queries in ten of its
       test modules (selection, filtering, sorting, grouping, windows,
-      arithmetic and comparisons), Ibex runs 2,319 with results identical to
-      Polars and refuses the other 1,200 up front; none gives a different
+      arithmetic and comparisons), Ibex runs 2,320 with results identical to
+      Polars and refuses the other 1,199 up front; none gives a different
       answer.
     </p>
   </section>

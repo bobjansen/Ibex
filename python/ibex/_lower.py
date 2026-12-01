@@ -153,6 +153,9 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         if op == "temporal_quantile":
             child, probability, method, unit = args
             return f"__ibex_temporal_quantile({render(child)}, {bind(probability)}, {method}, {unit})"
+        if op == "numeric_quantile":
+            child, probability, method = args
+            return f"__ibex_numeric_quantile({render(child)}, {bind(probability)}, {method})"
         if op == "polars_median":
             return f"median({render(args[0])})"
         if op == "polars_var":
@@ -940,6 +943,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) not in (pa.date32(), pa.int64()):
                 raise NotImplementedError("temporal quantiles require dates or integer ticks")
             return pa.int64()
+        if op == "numeric_quantile":
+            if dtype(args[0]) not in (pa.int64(), pa.float64()):
+                raise NotImplementedError("quantiles require Int64 or Float64 values")
+            return pa.float64()
         if op in ("polars_median", "polars_std", "polars_var"):
             if dtype(args[0]) not in (pa.int64(), pa.float64()) or not args[0]._row_reference:
                 raise NotImplementedError(f"{op.removeprefix('polars_')} requires a numeric row expression")

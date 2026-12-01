@@ -3161,9 +3161,9 @@ auto try_native_grouped_ordered_field(const Table& input, const std::vector<ir::
         return false;
     }
     if (call->callee == "__ibex_ordered_diff" || call->callee == "__ibex_grouped_endpoint" ||
-        call->callee == "__ibex_temporal_quantile" || is_polars_rolling(call->callee) ||
-        call->callee == "lag" || call->callee == "lead" || call->callee == "cumsum" ||
-        call->callee == "cumprod" || call->callee == "fill_forward" ||
+        call->callee == "__ibex_temporal_quantile" || call->callee == "__ibex_numeric_quantile" ||
+        is_polars_rolling(call->callee) || call->callee == "lag" || call->callee == "lead" ||
+        call->callee == "cumsum" || call->callee == "cumprod" || call->callee == "fill_forward" ||
         call->callee == "fill_backward") {
         return true;
     }
@@ -5815,7 +5815,8 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         const auto* call = std::get_if<ir::CallExpr>(&field.expr.node);
         if (call &&
             (call->callee == "__ibex_ordered_diff" || call->callee == "__ibex_grouped_endpoint" ||
-             call->callee == "__ibex_temporal_quantile" || is_polars_rolling(call->callee))) {
+             call->callee == "__ibex_temporal_quantile" ||
+             call->callee == "__ibex_numeric_quantile" || is_polars_rolling(call->callee))) {
             const RollingPartitions partitions{
                 .rows = {group_rows.flat.get(), rows},
                 .offsets = group_rows.offsets,
@@ -5829,6 +5830,9 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
                 if (call->callee == "__ibex_temporal_quantile")
                     return polars_temporal_quantile(*call, input, partitions.rows,
                                                     partitions.offsets);
+                if (call->callee == "__ibex_numeric_quantile")
+                    return polars_numeric_quantile(*call, input, partitions.rows,
+                                                   partitions.offsets);
                 return polars_rolling_column(*call, input, partitions);
             }();
             if (!result)

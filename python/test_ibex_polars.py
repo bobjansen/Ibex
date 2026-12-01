@@ -2457,7 +2457,7 @@ class EngineTests(unittest.TestCase):
     def test_version_and_unsupported_plans_fail_without_native_execution(self):
         base = pl.DataFrame({"x": [1.0, 2.0]}).lazy()
         with patch.object(ibex_pyarrow, "bind_table") as bind, patch.object(ibex_pyarrow, "execute_pipeline") as execute:
-            for query in (base.select(pl.lit(None)), base.select(pl.col("x").quantile(0.3)),
+            for query in (base.select(pl.lit(None)), base.select(pl.col("x").log1p()),
                           base.join(base, on="x", validate="1:1"),
                           base.with_columns(pl.col("x").mean().alias("average")),
                           base.group_by(pl.col("x") + 1).agg(pl.len()).head(1),
@@ -2795,6 +2795,53 @@ class RowFunctionTests(unittest.TestCase):
                            pl.col("i").shift(-1), pl.col("k").diff(), pl.col("k").diff(2),
                            pl.col("y").rank(), pl.col("i").rank("dense", descending=True)):
             self.check(expression, grouped=False)
+
+
+class NumericQuantileTests(unittest.TestCase):
+    """quantile on Int64/Float64 with every Polars interpolation method."""
+
+    def setUp(self):
+        self.engine = IbexEngine()
+        nan, inf = float("nan"), float("inf")
+        rng = random.Random(11)
+        x = [rng.gauss(0, 100) for _ in range(400)]
+        for i in range(0, 400, 17):
+            x[i] = nan
+        for i in range(3, 400, 41):
+            x[i] = inf if i % 2 else -inf
+        for i in range(5, 400, 9):
+            x[i] = None
+        groups = [rng.randrange(12) for _ in range(400)]
+        self.frame = pl.LazyFrame({
+            "g": groups,
+            # Group 0 is all null; NaN counts as the largest value.
+            "x": [None if g == 0 else v for g, v in zip(groups, x)],
+            "i": [None if k % 7 == 0 else rng.randrange(-50, 50) for k in range(400)],
+            "i32": pl.Series([rng.randrange(-50, 50) for _ in range(400)], dtype=pl.Int32),
+        })
+
+    def test_matches_polars(self):
+        for method in ("nearest", "lower", "higher", "linear", "midpoint", "equiprobable"):
+            for q in (0.0, 0.1, 0.25, 0.3, 0.5, 0.9, 1.0):
+                for column in ("x", "i", "i32"):
+                    expression = pl.col(column).quantile(q, method)
+                    for query in (self.frame.group_by("g").agg(expression.alias("r")).sort("g"),
+                                  self.frame.select(expression.alias("r")),
+                                  self.frame.select(expression.over("g").alias("r"))):
+                        assert_frame_equal(query.collect(engine=self.engine), query.collect(),
+                                           check_exact=True)
+
+    def test_linear_between_equal_infinities(self):
+        # (-inf) + t * (-inf - -inf) would be NaN; Polars returns -inf.
+        frame = pl.LazyFrame({"x": [-float("inf"), -float("inf"), 1.0]})
+        for q in (0.1, 0.25):
+            query = frame.select(pl.col("x").quantile(q, "linear"))
+            self.assertEqual(query.collect(engine=self.engine).item(), query.collect().item())
+
+    def test_float32_is_refused(self):
+        frame = pl.LazyFrame({"x": pl.Series([1.0, 2.0], dtype=pl.Float32)})
+        with self.assertRaises(NotImplementedError):
+            frame.select(pl.col("x").quantile(0.5)).collect(engine=self.engine)
 
 
 class UdfTests(unittest.TestCase):

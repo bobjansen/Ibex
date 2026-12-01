@@ -694,6 +694,23 @@ class Adapter:
                     return self.expression(value.input[0])
             if name == "quantile" and len(value.input) == 2:
                 dtype = self.visitor.get_dtype(value.input[0])
+                if dtype in (*_INTEGER_LAYOUTS, pl.Float64):
+                    methods = ("nearest", "lower", "higher", "linear", "midpoint", "equiprobable")
+                    probability = self.visitor.view_expression(value.input[1])
+                    if (len(value.function_data) != 2 or value.function_data[1] not in methods
+                            or type(probability).__name__ != "Literal" or type(probability.value) not in (float, int)
+                            or not 0 <= probability.value <= 1):
+                        raise NotImplementedError("quantile requires a literal probability and a known interpolation")
+                    child = self.expression(value.input[0])
+                    if child._aggregate or not child._row_reference:
+                        raise NotImplementedError("quantiles require row values")
+                    # Float64 for integer input too, as in Polars. Float32 input
+                    # interpolates in Float32 there and stays unsupported.
+                    expr = Expr("numeric_quantile", (child, float(probability.value),
+                                                     methods.index(value.function_data[1])))
+                    self.has_windows = True
+                    self.expressions[key] = expr
+                    return expr
                 if dtype == pl.Date or is_temporal(dtype):
                     methods = ("nearest", "lower", "higher", "linear")
                     probability = self.visitor.view_expression(value.input[1])
@@ -1402,9 +1419,9 @@ class Adapter:
                 return filled
             if group_keys:
                 expr = stage_window_operand(expr, tuple(group_keys))
-            if expr._op in ("window", "ordered_edge", "temporal_quantile"):
+            if expr._op in ("window", "ordered_edge", "temporal_quantile", "numeric_quantile"):
                 if id(expr) not in columns:
-                    if expr._op == "temporal_quantile":
+                    if expr._op in ("temporal_quantile", "numeric_quantile"):
                         function, keys, ordering = expr, tuple(ibex.col(k) for k in group_keys), None
                     elif expr._op == "ordered_edge":
                         function, ordering = expr._args
@@ -1473,7 +1490,7 @@ class Adapter:
                             child = ibex.col(input_column(clean))
                             result = Expr("case", (missing, Expr("null", ()), result))
                         function = Expr("cumsum", (child,))
-                    elif function._op in ("temporal_quantile", "polars_rolling_sum", "polars_rolling_mean",
+                    elif function._op in ("temporal_quantile", "numeric_quantile", "polars_rolling_sum", "polars_rolling_mean",
                                           "polars_rolling_rank", "polars_rolling_avg_rank"):
                         child, *params = function._args
                         function = Expr(function._op, (ibex.col(input_column(child)), *params))

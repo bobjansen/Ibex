@@ -3729,6 +3729,9 @@
     ],
     "tests/unit/operations/test_over.py::test_over_multi_key_order_by_directions[streaming]": [
       1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_shorthand_quantile": [
+      1
     ]
   },
   "unordered_tests": {

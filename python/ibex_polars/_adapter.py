@@ -410,7 +410,14 @@ class Adapter:
         key = (node, self.visitor.get_node(), tuple(self.visitor.get_schema().items()))
         if key in self.expressions:
             return self.expressions[key]
-        value = self.visitor.view_expression(node)
+        try:
+            value = self.visitor.view_expression(node)
+        except (ValueError, OverflowError) as error:
+            # The visitor converts literals to Python objects, and a datetime
+            # outside Python's years 1..9999 cannot be one: Polars' simplified
+            # dt.year() < 2020 is is_between(<year -262143>, 2020-01-01).
+            raise NotImplementedError(
+                f"a literal Polars cannot show to other engines ({error})") from None
         kind = type(value).__name__
         if kind == "Column":
             expr = ibex.col(value.name)

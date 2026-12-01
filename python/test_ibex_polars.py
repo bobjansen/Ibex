@@ -2876,6 +2876,19 @@ class EmptyColumnNameTests(unittest.TestCase):
                 query.collect(engine=engine)
 
 
+class OutOfRangeLiteralTests(unittest.TestCase):
+    def test_simplified_year_bounds_are_refused_before_running(self):
+        # Polars rewrites dt.year() < 2020 to an is_between whose lower bound,
+        # year -262143, its visitor cannot convert to a Python datetime.
+        engine = IbexEngine()
+        frame = pl.DataFrame({"x": [datetime(1970, 1, 1), datetime(2020, 1, 1), None]}).with_columns(
+            pl.col("x").cast(pl.Datetime("us"))).lazy()
+        for query in (frame.filter(pl.col("x").dt.year() < 2020),
+                      frame.filter(pl.col("x").dt.year() >= 2020)):
+            with self.assertRaisesRegex(NotImplementedError, "cannot show to other engines"):
+                query.collect(engine=engine)
+
+
 class ConditionsOverReductionsTests(unittest.TestCase):
     """when/then/otherwise over reductions, as Polars hands it over with
     expression simplification off (upstream test_count_guarded_sum)."""

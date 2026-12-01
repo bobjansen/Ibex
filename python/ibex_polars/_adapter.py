@@ -2368,12 +2368,13 @@ class Adapter:
                 raise NotImplementedError("only single local Parquet file paths are supported")
             if _encrypted_parquet_footer(node.paths[0]):
                 raise NotImplementedError("encrypted Parquet files are not supported")
-            _check_parquet_file_columns(node.paths[0])
             for name, dtype in schema.items():
                 if is_temporal(dtype) and dtype != pl.Time:
                     raise NotImplementedError("temporal Parquet scans are not supported yet")
                 if dtype.base_type() not in _SUPPORTED_INPUT_TYPES:
                     raise NotImplementedError(f"unsupported Parquet column {name}: {dtype}")
+            # Then the columns the query does not read (see the helper).
+            _check_parquet_file_columns(node.paths[0])
             options = node.file_options
             for name in ("row_count", "row_index", "include_file_paths", "hive_options",
                          "column_mapping", "default_values", "deletion_files", "table_statistics"):

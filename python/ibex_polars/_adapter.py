@@ -178,14 +178,16 @@ def flag_key(flags):
 def check_visitable_sources(lf):
     """Refuse sources Polars' plan visitor cannot show.
 
-    Polars 2.2.0's visitor blocks forever, holding the GIL, on a
-    PythonDataset scan (scan_delta, scan_iceberg): their files are resolved
-    through Python on another thread, which then waits for the GIL. The
-    unoptimized plan names the source without resolving it.
+    Polars 2.2.0's visitor blocks forever, holding the GIL, on a source it
+    resolves lazily through Python: a PythonDataset scan (scan_delta,
+    scan_iceberg) or a RESOLVER node (scan_lance). The resolution runs on
+    another thread, which then waits for the GIL. The unoptimized plan names
+    such a source without resolving it.
     """
-    if "PythonDataset SCAN" in lf.explain(optimized=False):
+    plan = lf.explain(optimized=False)
+    if "PythonDataset SCAN" in plan or "RESOLVER[" in plan:
         raise NotImplementedError(
-            "Delta and Iceberg scans are not supported: Polars' plan visitor blocks on them")
+            "Delta, Iceberg and Lance scans are not supported: Polars' plan visitor blocks on them")
 
 
 class Adapter:

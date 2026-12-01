@@ -423,37 +423,76 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
   <section class="section" id="support">
     <p class="section-label">Coverage</p>
     <h2>What runs on Ibex</h2>
-    <div class="grid-2">
-      <article class="card">
-        <h3>Supported</h3>
-        <ul>
-          <li>Partitioned scalar reductions such as <code>mean().over("group")</code> in projections, updates, and filters. A scalar window can feed a second reduction, for example <code>group_by("portfolio").agg(col("price").max().over("symbol").sum())</code>. Each input row contributes its portfolio–symbol maximum to the portfolio total. An ordered outer <code>over("portfolio", order_by="time")</code> supplies the row order for the inner reduction, including tie order when the inner window has its own sort keys. A second reduction can consume arithmetic, numeric casts and comparisons of inner window results, including sample variance (<code>ddof=1</code>) on supported integer and Float64 inputs. Scalar reductions can nest recursively. Each level retains every enclosing grouping key. For example, a symbol maximum inside a book window and a desk aggregation is computed for each desk–book–symbol combination. Nested Float32 window results remain unsupported. Projections of scalar reductions with <code>mapping_strategy="explode"</code> return one row per group in first-seen order when the windows share partition columns and omit <code>order_by</code>. A literal-only explode projection returns one row for nonempty input. Windows support single- and multi-column <code>order_by</code> with stable ties and explicit null placement, forward cumulative sums, numeric shifts, and deterministic ranks. Grouped <code>price.diff(n).over("symbol", order_by="time")</code> supports Float64 and signed or unsigned integer prices up to 32 bits, with positive, zero, or negative literal offsets and the default null behavior. Unweighted fixed-size sums and means support Boolean, integer, Float32, and Float64, including centered windows and <code>min_samples=0</code>. Indexed sums and means support integer indices, Datetime indices, Date indices with whole-day intervals, all four interval closures, and duplicate or unsorted indices. Scalar <code>fill_null</code> accepts a literal, a replacement column, or a group reduction such as <code>price.fill_null(price.mean()).over("symbol")</code>. Forward and backward fills support ordering within partitions and unlimited carry. Grouped floating-point <code>drop_nans()</code> preserves nulls for counts, distinct counts and endpoints. Numeric minima and maxima support trailing windows and positive <code>min_samples</code>.</li>
-          <li>Grouped and window quantiles on Date, Datetime, Duration, and Time support a literal probability with nearest, lower, higher, or linear interpolation. Date returns Datetime in microseconds. Datetime retains its unit and time zone.</li>
-          <li>On resident frames, <code>with_row_index("t").rolling("t", period="3i")</code> supports trailing integer windows with sorted <code>first()</code> and <code>last()</code>, including a payload sorted by another column and a filtered column sorted before reduction. Set <code>maintain_order=True</code> on <code>sort_by</code> when tied keys have different payloads and the choice matters.</li>
-          <li><code>rolling_rank</code> supports trailing and centered row windows. <code>rolling_rank_by</code> supports integer and temporal indices with the right endpoint included. Both support average, min, max, dense and random tie breaking, including a seed, and work globally or per group.</li>
-          <li>Python UDFs through <code>ibex_polars.udf</code>, in projections, updates, filters and aggregations: see <a href="#udfs">Python UDFs</a>.</li>
-          <li>Vertical concatenation via <code>pl.concat</code> and <code>pl.union</code> lowers to native <code>rbind</code>.</li>
-          <li>Resident <code>DataFrame</code>s and single local Parquet files.</li>
-          <li><code>filter</code>, <code>select</code>, <code>with_columns</code>, arithmetic, comparisons, Boolean logic, <code>is_between</code>, <code>is_in</code>, <code>when/then/otherwise</code>, null checks and casts. Null-aware comparisons support <code>eq_missing</code> and <code>ne_missing</code>.</li>
-          <li>Float64 <code>abs</code>, <code>sqrt</code>, <code>exp</code>, <code>floor</code> and <code>ceil</code>, floating-point NaN checks, and string lengths in Unicode characters or UTF-8 bytes.</li>
-          <li>Column-key <code>group_by</code> with <code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>count</code>, <code>len</code>, <code>n_unique</code>, <code>first</code>/<code>last</code>, <code>median</code>, <code>std</code> (ddof 1), Pearson <code>corr</code> and its square, including string minima and maxima, filtered sums such as <code>x.filter(predicate).sum()</code>, and the null-on-empty sum <code>pl.when(x.count() &gt; 0).then(x.sum())</code>. Grouped aggregations can also return scalar literals, alone or alongside reductions.</li>
-          <li>Equality joins (<code>inner</code>, <code>left</code>, <code>right</code>, <code>full</code>, <code>semi</code>, <code>anti</code>), cross joins, composite keys and suffixes.</li>
-          <li>Per-group rows: <code>group_by(...).head(n)</code>, and <code>agg(pl.col(x).top_k(k)).explode(...)</code> on a numeric column.</li>
-          <li>Sorting, including <code>sort()</code> on scalar reductions in grouped aggregations and windows, scalar <code>sort_by(...).first()</code> and <code>.last()</code> globally or per group, flat sorted projections with optional <code>reverse()</code> (including stable ties), <code>head</code>, <code>tail</code>, or a literal <code>slice</code>, <code>unique</code>, <code>slice</code>/<code>head</code>/<code>tail</code>, rounding, string slicing and <code>starts_with</code>/<code>ends_with</code>/<code>contains</code>, Date years.</li>
-          <li>Integer, float, Boolean, String, Categorical, Date, Time, Datetime and Duration columns. Exact Decimal128 literals and integer/Decimal comparisons support null-aware equality and interval bounds. Casts from supported integers and Decimals preserve or increase scale, with checked overflow and null-on-overflow. Decimal128 sort keys, extrema, and sorted endpoints preserve precision and scale, including in trailing row-index windows. Time-of-day columns preserve nanoseconds in rolling ranks, clock components and local Parquet reads and writes.</li>
-        </ul>
-      </article>
-      <article class="card">
-        <h3>Not yet</h3>
-        <ul>
-          <li>Quantiles, <code>var</code> and <code>std</code> with another ddof, Spearman <code>corr</code>, and powers other than a float squared; list-valued results (<code>agg(pl.col(x).head(n))</code> without <code>explode</code>), and <code>explode</code> other than of a per-group head or top_k.</li>
-          <li>Calendar-month rolling intervals, dynamic groups, computed group or sort keys, and Polars' own <code>map_batches</code>/<code>map_elements</code> UDFs (use <a href="#udfs"><code>ibex_polars.udf</code></a>).</li>
-          <li>As-of and general non-equi joins, nondefault join validation.</li>
-          <li>General regular expressions; multiple or remote files; struct and list columns.</li>
-          <li>Background and async execution, lazy sinks (<code>lazy=True</code>), and sinks other than <code>sink_parquet</code>.</li>
-        </ul>
-      </article>
-    </div>
+    <p>
+      The engine translates a growing subset of the Polars lazy API. A query
+      either runs entirely on Ibex or is refused before it starts; the table
+      lists both sides by area. Row order follows Polars where Polars defines
+      it; where Polars leaves it open (a join without
+      <code>maintain_order</code>, a group-by without
+      <code>maintain_order=True</code>), Ibex may order rows differently.
+    </p>
+    <table class="repl-table matrix">
+      <thead>
+        <tr><th>Area</th><th>Runs on Ibex</th><th>Not yet</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Sources and sinks</td>
+          <td>Resident <code>DataFrame</code>s; one local Parquet file via <code>scan_parquet</code>; <code>pl.concat</code> and <code>pl.union</code> of supported frames; <code>collect</code> and <code>sink_parquet</code>.</td>
+          <td>Several or remote files, CSV and NDJSON scans; other sinks; lazy sinks (<code>lazy=True</code>); background and async collection. Datetime and Duration columns in Parquet scans.</td>
+        </tr>
+        <tr>
+          <td>Column types</td>
+          <td>Int8 to Int64, UInt8 to UInt32, Float32 and Float64, Boolean, String, Categorical, Date, Time, Datetime (with unit and time zone) and Duration, Decimal128. Narrow integers keep Polars' wrapping; Float32 is computed in Float64 and rounded at the result.</td>
+          <td>UInt64, Int128, UInt128, Float16, Enum, Null, Binary; List, Array and Struct columns.</td>
+        </tr>
+        <tr>
+          <td>Row expressions</td>
+          <td><code>+ - * /</code>, a Float64 squared, comparisons including <code>eq_missing</code>/<code>ne_missing</code>, Boolean logic, <code>is_between</code>, <code>is_in</code>, <code>when/then/otherwise</code>, null and NaN checks, <code>fill_null</code> (a value, a column, forward or backward); Float64 <code>abs</code>, <code>sqrt</code>, <code>exp</code>, <code>floor</code>, <code>ceil</code>, <code>round</code>; widening casts and integer casts with <code>wrap_numerical=True</code>.</td>
+          <td><code>//</code> and <code>%</code>, other powers, <code>log</code>, <code>clip</code>, <code>coalesce</code>, horizontal functions (<code>sum_horizontal</code>, <code>max_horizontal</code>), integer bitwise operators; checked or narrowing casts, float-to-integer casts and casts to String.</td>
+        </tr>
+        <tr>
+          <td>Strings</td>
+          <td><code>len_chars</code>, <code>len_bytes</code>, <code>slice</code> with literal bounds, <code>starts_with</code>, <code>ends_with</code>, literal <code>contains</code>, and regex <code>contains</code> limited to literals joined by <code>.*</code> or <code>|</code>; string minima and maxima.</td>
+          <td>Case changes, <code>replace</code>, concatenation, splitting, and general regular expressions.</td>
+        </tr>
+        <tr>
+          <td>Dates and times</td>
+          <td>Comparisons, sorting, grouping, min and max; duration sums; Date <code>year</code>; clock components (<code>hour</code> to <code>nanosecond</code>) and <code>dt.time()</code>; casts to finer units; millisecond and microsecond timestamp literals.</td>
+          <td>Date and datetime arithmetic, <code>month</code>, <code>day</code>, <code>weekday</code> and other calendar fields, <code>truncate</code>, <code>strftime</code>, time-zone changes and precision-losing unit casts; nanosecond timestamp literals.</td>
+        </tr>
+        <tr>
+          <td>Frame operations</td>
+          <td><code>filter</code> (predicates may compare with global reductions such as <code>x &gt; x.mean()</code>), <code>select</code>, <code>with_columns</code>, <code>rename</code>, <code>drop</code>, <code>drop_nulls</code>, <code>unique</code> with <code>subset</code> and <code>keep</code>, <code>slice</code>, <code>head</code>, <code>tail</code>, <code>gather_every</code>, multi-key <code>sort</code> with directions and null placement, <code>top_k</code>, <code>with_row_index</code>.</td>
+          <td><code>explode</code> (except below), <code>unpivot</code>, <code>pivot</code>; <code>cum_sum</code>, <code>shift</code>, <code>diff</code> and <code>rank</code> over the whole frame (they run inside <code>over</code>).</td>
+        </tr>
+        <tr>
+          <td>Group-by</td>
+          <td>Column keys, with or without <code>maintain_order</code>; <code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>count</code>, <code>len</code>, <code>n_unique</code>, <code>first</code>, <code>last</code>, <code>median</code>, <code>std</code> (ddof 1), Pearson <code>corr</code>; filtered aggregates such as <code>x.filter(p).sum()</code>; <code>sort_by(...).first()</code>/<code>.last()</code>; literal outputs; quantiles of temporal columns; <code>head(n)</code> per group and <code>agg(x.top_k(k)).explode(x)</code>.</td>
+          <td>Computed or renamed keys; numeric quantiles, <code>var</code> and <code>std</code> with another ddof, Spearman <code>corr</code>; list-valued results (<code>agg(pl.col(x))</code>, <code>implode</code>); <code>group_by_dynamic</code>, <code>rolling</code> groups (beyond the row-index form below), <code>map_groups</code>.</td>
+        </tr>
+        <tr>
+          <td>Windows (<code>over</code>)</td>
+          <td>Scalar reductions broadcast to rows in projections, updates and filters; <code>order_by</code> with one or more keys; cumulative sums, shifts, <code>diff</code>, ranks and row numbers per partition; <code>fill_null</code> with a group reduction; <code>sort_by(...).last()</code>; <code>mapping_strategy="explode"</code>. A window can feed a second reduction, as in <code>group_by("portfolio").agg(col("price").max().over("symbol").sum())</code>, and such windows nest.</td>
+          <td>List-valued window results; nested windows of Float32 results.</td>
+        </tr>
+        <tr>
+          <td>Rolling</td>
+          <td><code>rolling_sum</code>, <code>rolling_mean</code>, <code>rolling_min</code>, <code>rolling_max</code> over rows (trailing or centered); indexed sums and means by integer, Date or Datetime index (<code>rolling_sum_by</code>); <code>rolling_rank</code> and <code>rolling_rank_by</code>; all of them per partition with <code>over</code>. <code>with_row_index("t").rolling("t", period="3i")</code> with sorted <code>first()</code>/<code>last()</code>.</td>
+          <td><code>rolling_std</code>, <code>rolling_var</code>, <code>rolling_median</code>, <code>rolling_quantile</code>, <code>ewm_*</code>; calendar-month intervals.</td>
+        </tr>
+        <tr>
+          <td>Joins</td>
+          <td>Equality joins (<code>inner</code>, <code>left</code>, <code>right</code>, <code>full</code>, <code>semi</code>, <code>anti</code>) on one or more keys, with suffixes and <code>nulls_equal</code>; cross joins; <code>join_where</code> against a single-row side.</td>
+          <td><code>join_asof</code>, general <code>join_where</code>, <code>validate</code> other than the default.</td>
+        </tr>
+        <tr>
+          <td>Python functions</td>
+          <td><a href="#udfs"><code>ibex_polars.udf</code></a> in projections, filters and aggregations, elementwise ones also per group and in <code>over</code>.</td>
+          <td>Polars' own <code>map_batches</code> and <code>map_elements</code>: Polars does not show their functions to other engines.</td>
+        </tr>
+      </tbody>
+    </table>
     <p>
       There is <strong>no silent fallback</strong>. A plan the engine cannot
       translate raises <code>NotImplementedError</code> before anything runs,
@@ -466,7 +505,12 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
     result = query.<span class="fn-name">collect</span>(engine=<span class="str">"streaming"</span>)</code></pre>
     <p>
       On the two public benchmark suites: all 22 PDS-H queries run, and of the
-      h2o db-benchmark, all ten groupby questions and all five joins.
+      h2o db-benchmark, all ten groupby questions and all five joins. Polars'
+      own test suite gives a wider check: of 3,519 lazy queries in ten of its
+      test modules (selection, filtering, sorting, grouping, windows,
+      arithmetic and comparisons), Ibex runs 2,319 with results identical to
+      Polars and refuses the other 1,200 up front; none gives a different
+      answer.
     </p>
   </section>
 

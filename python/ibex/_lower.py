@@ -764,6 +764,33 @@ def _calls_udf(frame):
     return any(walk(expressions) for _, expressions in frame._steps)
 
 
+def whole_column_udf(value):
+    """The first UDF in `value` (an Expr, or a list or tuple of them) that is not elementwise."""
+    from ._udf import lookup
+
+    if isinstance(value, Expr):
+        if value._op == "udf" and not lookup(value._args[0]).elementwise:
+            return lookup(value._args[0])
+        values = value._args
+    elif isinstance(value, (list, tuple)):
+        values = value
+    else:
+        return None
+    for item in values:
+        found = whole_column_udf(item)
+        if found is not None:
+            return found
+    return None
+
+
+def refuse_per_group_udf(udf, where):
+    """Raise for a UDF that is not elementwise used where Polars calls it per group."""
+    name = getattr(udf.source, "__name__", udf.id)
+    raise NotImplementedError(
+        f"UDF {name!s} is not elementwise, so it would be called per group in {where}; "
+        "declare it with is_elementwise=True if a row's result depends on that row alone")
+
+
 def _check_whole_column_udfs(frame):
     """Refuse a UDF that is not elementwise where Polars would call it per group.
 
@@ -771,35 +798,12 @@ def _check_whole_column_udfs(frame):
     aggregation or `over`; Ibex would call it once over the whole column and
     give a different answer, so such a query is refused instead.
     """
-    from ._udf import lookup
-
-    def whole_column_udf(value):
-        if isinstance(value, Expr):
-            if value._op == "udf" and not lookup(value._args[0]).elementwise:
-                return lookup(value._args[0])
-            for arg in value._args:
-                found = whole_column_udf(arg)
-                if found is not None:
-                    return found
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                found = whole_column_udf(item)
-                if found is not None:
-                    return found
-        return None
-
-    def refuse(udf, where):
-        name = getattr(udf.source, "__name__", udf.id)
-        raise NotImplementedError(
-            f"UDF {name!s} is not elementwise, so it would be called per group in {where}; "
-            "declare it with is_elementwise=True if a row's result depends on that row alone")
-
     def nested_windows(value):
         if isinstance(value, Expr):
             if value._op == "window" and value._args[1]:
                 udf = whole_column_udf(value._args[0])
                 if udf is not None:
-                    refuse(udf, "a window (over)")
+                    refuse_per_group_udf(udf, "a window (over)")
             for arg in value._args:
                 nested_windows(arg)
         elif isinstance(value, (list, tuple)):
@@ -812,7 +816,8 @@ def _check_whole_column_udfs(frame):
         if operation in ("aggregate", "window") and expressions[0]:
             udf = whole_column_udf(expressions[1])
             if udf is not None:
-                refuse(udf, "a grouped aggregation" if operation == "aggregate" else "a window (over)")
+                refuse_per_group_udf(udf, "a grouped aggregation" if operation == "aggregate"
+                                     else "a window (over)")
         nested_windows(expressions)
 
 

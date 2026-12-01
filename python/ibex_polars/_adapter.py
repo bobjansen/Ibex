@@ -23,7 +23,7 @@ import pyarrow as pa
 
 import ibex
 from ibex._expr import Expr
-from ibex._lower import _WIDENED_NUMERIC_TYPES, lower
+from ibex._lower import _WIDENED_NUMERIC_TYPES, lower, refuse_per_group_udf, whole_column_udf
 from . import _categories
 from ._temporal import NANOS_PER_DAY, NANOS_PER_UNIT, TIME_PARTS, TEMPORAL_TYPES, is_temporal, literal_ticks, prepare_column
 from ._udf import udf_from_plugin
@@ -684,6 +684,14 @@ class Adapter:
             registered = udf_from_plugin(value.function_data)
             if registered is None:
                 raise NotImplementedError(f"unsupported plugin function {value.function_data[2]!r}")
+            for node in value.input:
+                # The engine keeps these as Int64 nanoseconds; the function
+                # would get bare integers instead of the Polars dtype.
+                dtype = self.visitor.get_dtype(node)
+                if isinstance(dtype, (pl.Datetime, pl.Duration, pl.Time)) or dtype in (
+                        pl.Datetime, pl.Duration, pl.Time):
+                    raise NotImplementedError(
+                        f"an ibex_polars.udf argument of type {dtype} is not supported yet")
             arguments = [self.expression(node) for node in value.input]
             if any(argument._aggregate for argument in arguments):
                 raise NotImplementedError("an ibex_polars.udf argument must be a row expression")
@@ -1135,6 +1143,26 @@ class Adapter:
                 return Expr(expr._op, (ibex.col(input_column(expr._args[0])),))
             return expr
 
+        # The grouped update reduces columns and native expressions, not a
+        # column function's result: compute a UDF operand into a column first.
+        def calls_udf(expr):
+            return expr._op == "udf" or any(isinstance(arg, Expr) and calls_udf(arg) for arg in expr._args)
+
+        def prepare_udf_operand(expr):
+            if expr._op == "wrap_integer":
+                child, bits, signed = expr._args
+                prepared_child = prepare_udf_operand(child)
+                return expr if prepared_child is child else Expr("wrap_integer", (prepared_child, bits, signed))
+            if (expr._op in scalar_reductions and expr._args and isinstance(expr._args[0], Expr)
+                    and expr._args[0]._op != "col" and calls_udf(expr._args[0])):
+                # Lifted out of the window, a whole-column UDF would escape the
+                # per-group check in lowering: refuse it here.
+                udf = whole_column_udf(expr._args[0])
+                if udf is not None:
+                    refuse_per_group_udf(udf, "a window (over)")
+                return Expr(expr._op, (ibex.col(input_column(expr._args[0])), *expr._args[1:]))
+            return expr
+
         # Scalar windows used by a second reduction run inside the outer
         # group. Broadcast by the combined keys first, keeping every source row
         # so the outer reduction sees the right multiplicities.
@@ -1309,7 +1337,8 @@ class Adapter:
                                     # Wrap the broadcast output after the reduction.
                                     result = Expr("wrap_integer", (result, *function._args[1:]))
                                 function = kernel
-                    function = stage_window_operand(prepare_counts(prepare_sum(function)), partition, ordering)
+                    function = stage_window_operand(
+                        prepare_counts(prepare_sum(prepare_udf_operand(function))), partition, ordering)
                     if function._op in ("first", "last"):
                         child, = function._args
                         function = Expr(function._op, (ibex.col(input_column(child)),))

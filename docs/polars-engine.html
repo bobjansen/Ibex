@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Ibex | Polars Engine</title>
-  <meta name="description" content="Run unchanged Polars lazy queries on Ibex: build the IbexEngine, collect with engine=IbexEngine(), prepare and explain queries, set threads, and see what the engine supports." />
+  <meta name="description" content="Run unchanged Polars lazy queries on Ibex: build the IbexEngine, collect with engine=IbexEngine(), prepare and explain queries, set threads, run Python UDFs, and see what the engine supports." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
@@ -40,6 +40,7 @@
     <div class="cta-row">
       <a class="button primary" href="#quickstart">Quickstart</a>
       <a class="button" href="#support">What is supported</a>
+      <a class="button" href="#udfs">Python UDFs</a>
       <a class="button" href="./docs.html">Back to Docs</a>
     </div>
   </section>
@@ -233,6 +234,192 @@ pl.Config.<span class="fn-name">set_engine_affinity</span>(<span class="str">"au
 <pre><code>IBEX_CORES=8 POLARS_MAX_THREADS=8 python my_pipeline.py</code></pre>
   </section>
 
+  <section class="section" id="udfs">
+    <p class="section-label">Python functions</p>
+    <h2>Python UDFs with <code>ibex_polars.udf</code></h2>
+    <p>
+      Polars' own Python UDFs, <code>map_batches</code> and
+      <code>map_elements</code>, cannot run on IbexEngine: Polars does not
+      show their functions to other engines, so a query that uses one raises
+      <code>NotImplementedError: anonymousfunction</code>. Wrap the function
+      with <code>ibex_polars.udf</code> instead. The result is an ordinary
+      Polars expression that IbexEngine runs inside the native query, so the
+      rest of the query stays on Ibex.
+    </p>
+<pre><code><span class="kw">import</span> polars <span class="kw">as</span> pl
+<span class="kw">import</span> ibex_polars
+<span class="kw">from</span> ibex_polars <span class="kw">import</span> IbexEngine
+
+engine = <span class="fn-name">IbexEngine</span>()
+returns = pl.<span class="fn-name">LazyFrame</span>({
+    <span class="str">"symbol"</span>: [<span class="str">"A"</span>, <span class="str">"A"</span>, <span class="str">"B"</span>, <span class="str">"B"</span>],
+    <span class="str">"ret"</span>: [<span class="num">0.12</span>, <span class="num">-0.03</span>, <span class="kw">None</span>, <span class="num">0.07</span>],
+})
+
+<span class="cm"># Takes and returns a pl.Series; one value out for each row in.</span>
+capped = ibex_polars.<span class="fn-name">udf</span>(<span class="kw">lambda</span> x: x.<span class="fn-name">clip</span>(<span class="num">-0.05</span>, <span class="num">0.05</span>), pl.Float64, is_elementwise=<span class="kw">True</span>)
+
+returns.<span class="fn-name">with_columns</span>(<span class="fn-name">capped</span>(pl.<span class="fn-name">col</span>(<span class="str">"ret"</span>)).<span class="fn-name">alias</span>(<span class="str">"ret_capped"</span>)).<span class="fn-name">collect</span>(engine=engine)</code></pre>
+<pre><code>shape: (4, 3)
+┌────────┬───────┬────────────┐
+│ symbol ┆ ret   ┆ ret_capped │
+│ ---    ┆ ---   ┆ ---        │
+│ str    ┆ f64   ┆ f64        │
+╞════════╪═══════╪════════════╡
+│ A      ┆ 0.12  ┆ 0.05       │
+│ A      ┆ -0.03 ┆ -0.03      │
+│ B      ┆ null  ┆ null       │
+│ B      ┆ 0.07  ┆ 0.05       │
+└────────┴───────┴────────────┘</code></pre>
+    <p>
+      <code>ibex_polars.udf(function, return_dtype, *, is_elementwise=False)</code>
+      returns a callable. Call it with expressions or column names, once per
+      use; each call is a Polars expression you can alias, compare, reduce or
+      put anywhere an expression of that dtype goes, as long as the query runs
+      on IbexEngine (see <a href="#udf-limits">Limitations</a>).
+    </p>
+
+    <h3>Moving from <code>map_batches</code></h3>
+    <p>
+      The function itself does not change. Swap the call, keep the same
+      <code>is_elementwise</code>, and pass the columns as arguments instead of
+      starting from one:
+    </p>
+<pre><code><span class="cm"># Polars engines only</span>
+pl.<span class="fn-name">col</span>(<span class="str">"ret"</span>).<span class="fn-name">map_batches</span>(clip_returns, return_dtype=pl.Float64, is_elementwise=<span class="kw">True</span>)
+
+<span class="cm"># IbexEngine only</span>
+ibex_polars.<span class="fn-name">udf</span>(clip_returns, pl.Float64, is_elementwise=<span class="kw">True</span>)(pl.<span class="fn-name">col</span>(<span class="str">"ret"</span>))</code></pre>
+    <p>
+      A function of several columns takes several arguments:
+      <code>ibex_polars.udf(lambda p, q: p * q, pl.Float64)("price", "qty")</code>.
+      Where <code>map_batches</code> takes a struct of columns, unpack it into
+      arguments instead.
+    </p>
+
+    <h3>Writing the function</h3>
+    <table class="repl-table">
+      <tbody>
+        <tr><td>Arguments</td><td>One <code>pl.Series</code> per argument, in order, holding the rows the call covers, nulls included. A literal argument such as <code>pl.lit(2.0)</code> arrives as a Series of that value repeated. To pass a constant without making it a column, close over it or use <code>functools.partial</code>.</td></tr>
+        <tr><td>Result</td><td>Exactly one value per row it was given: a <code>pl.Series</code>, a NumPy array, a pyarrow array or a Python list. A null in the result is a null in the column.</td></tr>
+        <tr><td><code>return_dtype</code></td><td>One of <code>pl.Int64</code>, <code>pl.Float64</code>, <code>pl.Boolean</code>, <code>pl.String</code>, <code>pl.Date</code> and <code>pl.Datetime("ns")</code>. The result must already have that dtype: an integer result for <code>pl.Float64</code> is an error, not a cast.</td></tr>
+        <tr><td>Nulls</td><td>The function sees them and decides what they mean. Beware NumPy: <code>x.to_numpy()</code> turns nulls into <code>NaN</code>, and a NaN stays a NaN in the result, so a later <code>sum</code> is NaN rather than skipping the row. Prefer Series methods (<code>x.abs().log1p()</code>), or convert back with <code>pl.Series(...).fill_nan(None)</code>.</td></tr>
+        <tr><td>Exceptions</td><td>An exception the function raises comes out of <code>collect()</code> as itself, with its own type and traceback.</td></tr>
+      </tbody>
+    </table>
+    <p>
+      Arguments arrive in the dtype Ibex holds the column in, which is not
+      always the one Polars shows:
+    </p>
+    <table class="repl-table matrix">
+      <thead>
+        <tr><th>Column dtype in Polars</th><th>The function receives</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>Int64</code>, <code>Int32</code>, <code>Float64</code>, <code>Boolean</code>, <code>String</code>, <code>Date</code></td><td>The same dtype.</td></tr>
+        <tr><td><code>Int8</code>, <code>Int16</code>, <code>UInt8</code>, <code>UInt16</code>, <code>UInt32</code></td><td><code>Int64</code></td></tr>
+        <tr><td><code>Float32</code></td><td><code>Float64</code></td></tr>
+        <tr><td><code>Categorical</code></td><td><code>String</code></td></tr>
+        <tr><td><code>Datetime</code>, <code>Duration</code>, <code>Time</code>, <code>Decimal</code></td><td>Not supported yet: the query is refused before it runs.</td></tr>
+      </tbody>
+    </table>
+
+    <h3 id="udf-elementwise">Elementwise or whole column</h3>
+    <p>
+      <code>is_elementwise</code> means what it means for
+      <code>map_batches</code>, and defaults to <code>False</code> in the same
+      way. It is a promise you make about the function, which Ibex cannot
+      check, so it decides both what answer you get and how fast:
+    </p>
+    <div class="grid-2">
+      <article class="card">
+        <h3><code>is_elementwise=False</code> (default)</h3>
+        <p>
+          The function is called <strong>once</strong>, over all the rows the
+          expression sees, so it may look at other rows: a z-score, a rank, a
+          normalization by the column's mean. Polars' optimizer will not move a
+          filter past it. Polars itself would call such a function once
+          <em>per group</em> inside <code>group_by().agg()</code> and
+          <code>over()</code>; Ibex would not, so IbexEngine refuses it there
+          instead of answering differently.
+        </p>
+      </article>
+      <article class="card">
+        <h3><code>is_elementwise=True</code></h3>
+        <p>
+          You promise that each row's result depends on that row alone and that
+          the function may run on several threads at once. IbexEngine may then
+          split the rows into ranges and call the function once per range, in
+          parallel; Polars may move filters past it. It is allowed everywhere,
+          including grouped aggregations and windows. Do not set it for a
+          function that keeps state between calls or reads other rows: the
+          answer would depend on how the rows were split.
+        </p>
+      </article>
+    </div>
+<pre><code>zscore = ibex_polars.<span class="fn-name">udf</span>(<span class="kw">lambda</span> x: (x - x.<span class="fn-name">mean</span>()) / x.<span class="fn-name">std</span>(), pl.Float64)   <span class="cm"># reads the whole column</span>
+returns.<span class="fn-name">with_columns</span>(<span class="fn-name">zscore</span>(<span class="str">"ret"</span>).<span class="fn-name">alias</span>(<span class="str">"z"</span>)).<span class="fn-name">collect</span>(engine=engine)      <span class="cm"># fine: one call over every row</span>
+returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>).<span class="fn-name">agg</span>(<span class="fn-name">zscore</span>(<span class="str">"ret"</span>).<span class="fn-name">sum</span>()).<span class="fn-name">collect</span>(engine=engine)
+<span class="cm"># NotImplementedError: UDF &lt;lambda&gt; is not elementwise, so it would be called per group in a</span>
+<span class="cm"># grouped aggregation; declare it with is_elementwise=True if a row's result depends on that row alone</span>
+
+log_abs = ibex_polars.<span class="fn-name">udf</span>(<span class="kw">lambda</span> x: x.<span class="fn-name">abs</span>().<span class="fn-name">log1p</span>(), pl.Float64, is_elementwise=<span class="kw">True</span>)
+returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>).<span class="fn-name">agg</span>(<span class="fn-name">log_abs</span>(<span class="str">"ret"</span>).<span class="fn-name">sum</span>().<span class="fn-name">alias</span>(<span class="str">"score"</span>)).<span class="fn-name">collect</span>(engine=engine)   <span class="cm"># allowed</span></code></pre>
+
+    <h3>Where a UDF can appear</h3>
+    <table class="repl-table">
+      <tbody>
+        <tr><td>Supported</td><td><code>with_columns</code> and <code>select</code>; filter predicates (<code>filter(udf("x") &gt; 0)</code>); as the input of a reduction, globally (<code>select(udf("x").sum())</code>) or, when elementwise, in <code>group_by().agg()</code> and <code>over()</code>; inside larger expressions (<code>udf("x") * 2</code>).</td></tr>
+        <tr><td>Not supported</td><td>Group keys and sort keys computed by a UDF; a reduction as an argument (<code>udf(pl.col("x").sum())</code>): an argument must be a row expression; one UDF called with arguments of different dtypes in one query.</td></tr>
+      </tbody>
+    </table>
+
+    <h3>Performance</h3>
+    <p>
+      A UDF runs inside the native query: the rows around it are never turned
+      back into a Polars frame. In a single call, a plain numeric column
+      reaches the function without being copied, so the crossing itself costs
+      next to nothing. A categorical column is decoded to strings first.
+    </p>
+    <p>
+      An elementwise UDF in <code>with_columns</code> or <code>select</code>
+      whose result is <code>Int64</code> or <code>Float64</code> is split into
+      two ranges per worker thread, each called on its own thread. Python runs
+      one thread at a time unless the code releases the GIL, so this pays off
+      for NumPy, pyarrow compute and Polars Series methods, which do; a
+      pure-Python loop gains nothing. Each range is a copy of its rows, which
+      a function that does almost nothing will notice. Everything else (filter
+      predicates, other result dtypes, a UDF inside a larger expression) is one
+      call.
+    </p>
+    <table class="repl-table matrix">
+      <thead>
+        <tr><th>10M rows, ms</th><th>IbexEngine, <code>ibex_polars.udf</code></th><th>Polars streaming, <code>map_batches</code></th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>log1p(abs(x))</code> via NumPy, 1 thread</td><td>150</td><td>149</td></tr>
+        <tr><td>the same, 8 threads</td><td>27</td><td>22</td></tr>
+        <tr><td>the same inside a grouped sum, 8 threads</td><td>34</td><td>40</td></tr>
+        <tr><td>identity function, 8 threads (query without it: 1.6 ms)</td><td>7.4</td><td>2.3</td></tr>
+      </tbody>
+    </table>
+    <p>
+      Both sides declare the function elementwise. Measured on one machine;
+      run <code>python/bench_polars_udf.py</code> from the repository to
+      measure your own (its docstring has the commands for 1 and 8 threads).
+    </p>
+
+    <h3 id="udf-limits">Limitations</h3>
+    <ul>
+      <li><strong>IbexEngine only.</strong> A query with an <code>ibex_polars.udf</code> expression fails on Polars' own engines with <code>ComputeError: ... run only on IbexEngine</code>. To keep a query portable, build it twice or choose the UDF by engine. The same goes in reverse for <code>map_batches</code>.</li>
+      <li><strong>This process only.</strong> The expression carries a reference to the function, not the function itself. A serialized plan can be read back and collected in the same Python process, but one read in another process is refused before any data runs.</li>
+      <li><strong>Row-shaped results only.</strong> A UDF returns one value per row. A Python reduction (one value per group) and <code>map_groups</code> have no equivalent yet; compute per-row values and reduce them with a Polars aggregation.</li>
+      <li><strong>Types.</strong> The six result dtypes and the argument dtypes in the table above. Datetime, Duration, Time and Decimal arguments are refused.</li>
+      <li><strong>Polars version.</strong> The expression is a Polars plugin function; the engine is pinned to Polars 2.2.0. The first <code>ibex_polars.udf</code> call checks that this Polars still loads it and raises a <code>RuntimeError</code> naming the problem if not.</li>
+      <li><strong>Python only.</strong> UDFs exist where Python runs the query: IbexEngine and the <code>ibex</code> Python frontend (<code>ibex.udf</code>, which passes pyarrow arrays instead of Series). Ibex scripts and compiled programs call C++ column functions instead (<code>extern fn ... -&gt; Series&lt;T&gt;</code>): see <a href="https://github.com/bobjansen/Ibex/blob/main/SPEC.md#113-calling-convention" target="_blank" rel="noopener">SPEC.md, section 11.3</a> and the <a href="https://github.com/bobjansen/Ibex/tree/main/examples/column_functions" target="_blank" rel="noopener">column functions example</a>.</li>
+    </ul>
+  </section>
+
   <section class="section" id="support">
     <p class="section-label">Coverage</p>
     <h2>What runs on Ibex</h2>
@@ -244,7 +431,7 @@ pl.Config.<span class="fn-name">set_engine_affinity</span>(<span class="str">"au
           <li>Grouped and window quantiles on Date, Datetime, Duration, and Time support a literal probability with nearest, lower, higher, or linear interpolation. Date returns Datetime in microseconds. Datetime retains its unit and time zone.</li>
           <li>On resident frames, <code>with_row_index("t").rolling("t", period="3i")</code> supports trailing integer windows with sorted <code>first()</code> and <code>last()</code>, including a payload sorted by another column and a filtered column sorted before reduction. Set <code>maintain_order=True</code> on <code>sort_by</code> when tied keys have different payloads and the choice matters.</li>
           <li><code>rolling_rank</code> supports trailing and centered row windows. <code>rolling_rank_by</code> supports integer and temporal indices with the right endpoint included. Both support average, min, max, dense and random tie breaking, including a seed, and work globally or per group.</li>
-          <li>Python UDFs written with <code>ibex_polars.udf(fn, return_dtype)</code>: the function receives <code>pl.Series</code> arguments and runs inside the native query in <code>with_columns</code>, <code>select</code>, <code>filter</code> and aggregations. For example, <code>ibex_polars.udf(lambda x: x.clip(-0.05, 0.05), pl.Float64, is_elementwise=True)(pl.col("ret"))</code>. As with <code>map_batches</code>, <code>is_elementwise=True</code> lets the function run per range of rows on several threads; without it the function is called once over all the rows, and is refused inside grouped aggregations and <code>over</code>, where Polars would call it per group. Such an expression runs only on IbexEngine.</li>
+          <li>Python UDFs through <code>ibex_polars.udf</code>, in projections, updates, filters and aggregations: see <a href="#udfs">Python UDFs</a>.</li>
           <li>Vertical concatenation via <code>pl.concat</code> and <code>pl.union</code> lowers to native <code>rbind</code>.</li>
           <li>Resident <code>DataFrame</code>s and single local Parquet files.</li>
           <li><code>filter</code>, <code>select</code>, <code>with_columns</code>, arithmetic, comparisons, Boolean logic, <code>is_between</code>, <code>is_in</code>, <code>when/then/otherwise</code>, null checks and casts. Null-aware comparisons support <code>eq_missing</code> and <code>ne_missing</code>.</li>
@@ -260,7 +447,7 @@ pl.Config.<span class="fn-name">set_engine_affinity</span>(<span class="str">"au
         <h3>Not yet</h3>
         <ul>
           <li>Quantiles, <code>var</code> and <code>std</code> with another ddof, Spearman <code>corr</code>, and powers other than a float squared; list-valued results (<code>agg(pl.col(x).head(n))</code> without <code>explode</code>), and <code>explode</code> other than of a per-group head or top_k.</li>
-          <li>Calendar-month rolling intervals, dynamic groups, computed group or sort keys, and Polars' own <code>map_batches</code>/<code>map_elements</code> UDFs (Polars does not show their functions to other engines; use <code>ibex_polars.udf</code>).</li>
+          <li>Calendar-month rolling intervals, dynamic groups, computed group or sort keys, and Polars' own <code>map_batches</code>/<code>map_elements</code> UDFs (use <a href="#udfs"><code>ibex_polars.udf</code></a>).</li>
           <li>As-of and general non-equi joins, nondefault join validation.</li>
           <li>General regular expressions; multiple or remote files; struct and list columns.</li>
           <li>Background and async execution, lazy sinks (<code>lazy=True</code>), and sinks other than <code>sink_parquet</code>.</li>

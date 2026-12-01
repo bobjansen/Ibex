@@ -85,6 +85,12 @@ class UdfTests(unittest.TestCase):
         self.assertEqual(out["has_d"], [True, True, False, True])
         self.assertEqual(out["y"], [0.5, 1.25, None, 3.0])
 
+    def test_string_results_of_any_arrow_string_type(self):
+        for string_type in (pa.string(), pa.large_string(), pa.string_view()):
+            lower = pl.udf(lambda s, t=string_type: self.pc.utf8_lower(s).cast(t), pa.string())
+            out = self.frame.with_columns(lower("s").alias("l")).collect().to_arrow()
+            self.assertEqual(out.column("l").to_pylist(), ["a", "bb", "ccc", "a"], string_type)
+
     def test_names_are_process_wide(self):
         first = pl.udf(self.positive_or_null, pa.float64())
         again = pl.udf(self.positive_or_null, pa.float64())

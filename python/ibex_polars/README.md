@@ -186,8 +186,13 @@ lf.with_columns(capped(pl.col("ret")).alias("ret_capped")).collect(engine=engine
 ```
 
 - The function receives each argument as a `pl.Series` of the rows Ibex
-  passes, nulls included; a categorical column arrives as String. It returns
-  one value per row: a `pl.Series` or anything `pyarrow.array` accepts.
+  passes, nulls included, in the dtype Ibex holds the column in: Int8, Int16,
+  UInt8, UInt16 and UInt32 arrive as Int64, Float32 as Float64 and Categorical
+  as String. Datetime, Duration, Time and Decimal arguments are refused before
+  the query runs. It returns one value per row: a `pl.Series` or anything
+  `pyarrow.array` accepts.
+- `x.to_numpy()` turns nulls into NaN, and a NaN result stays NaN (as with
+  `map_batches`); prefer Series methods or `pl.Series(...).fill_nan(None)`.
 - The return dtype is one of `pl.Int64`, `pl.Float64`, `pl.Boolean`,
   `pl.String`, `pl.Date` and `pl.Datetime("ns")`.
 - `is_elementwise` means what it means for `map_batches`, and defaults to

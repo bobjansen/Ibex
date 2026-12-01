@@ -1450,6 +1450,34 @@ auto udf_result_column(PyObject* result)
             return std::unexpected(message);
         }
     }
+    // Polars and pyarrow often produce large_string or string_view (a Polars
+    // String Series' to_arrow() is large_string); the importer reads string.
+    const OwnedPyObject schema(PyObject_GetAttrString(table.get(), "schema"));
+    const OwnedPyObject type(schema ? PyObject_CallMethod(schema.get(), "field", "i", 0) : nullptr);
+    const OwnedPyObject type_name(type ? PyObject_GetAttrString(type.get(), "type") : nullptr);
+    const OwnedPyObject type_text(type_name ? PyObject_Str(type_name.get()) : nullptr);
+    if (!type_text) {
+        const auto message = current_python_error_message();
+        PyErr_Clear();
+        return std::unexpected(message);
+    }
+    if (const char* text = PyUnicode_AsUTF8(type_text.get());
+        text != nullptr &&
+        (std::string_view(text) == "large_string" || std::string_view(text) == "string_view")) {
+        const OwnedPyObject string_type(PyObject_CallMethod(pyarrow.get(), "string", nullptr));
+        const OwnedPyObject fields(string_type ? Py_BuildValue("[(sO)]", "v", string_type.get())
+                                               : nullptr);
+        const OwnedPyObject target(
+            fields ? PyObject_CallMethod(pyarrow.get(), "schema", "O", fields.get()) : nullptr);
+        OwnedPyObject cast(target ? PyObject_CallMethod(table.get(), "cast", "O", target.get())
+                                  : nullptr);
+        if (!cast) {
+            const auto message = current_python_error_message();
+            PyErr_Clear();
+            return std::unexpected("the String result could not be read: " + message);
+        }
+        table = std::move(cast);
+    }
     auto imported = try_build_runtime_table_from_arrow(table.get());
     if (!imported.has_value()) {
         return std::unexpected(imported.error());

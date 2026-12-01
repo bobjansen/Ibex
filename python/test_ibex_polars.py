@@ -2756,6 +2756,15 @@ class UdfTests(unittest.TestCase):
         # The function saw Polars Series, one call over the rows.
         self.assertEqual(calls, [pl.Series])
 
+        # Inside over(): the grouped update reduces a column, so the UDF's
+        # result is computed into one first.
+        for reduction in ("sum", "mean", "max"):
+            query = self.frame.select(
+                getattr(capped("x"), reduction)().over("g").alias("w"), pl.col("g"))
+            reference = self.frame.select(
+                getattr(pl.col("x").clip(0.0, 1.0), reduction)().over("g").alias("w"), pl.col("g"))
+            assert_frame_equal(query.collect(engine=self.engine), reference.collect())
+
         query = (self.frame.filter(capped(pl.col("x") * 2.0) > 0.4)
                  .group_by("g").agg(capped("x").sum().alias("t")).sort("g"))
         reference = (self.frame.filter(pl.col("x").mul(2.0).clip(0.0, 1.0) > 0.4)
@@ -2822,6 +2831,19 @@ class UdfTests(unittest.TestCase):
         self.assertEqual(out["f"].to_list(), [False, False, True, False])
         with self.assertRaises(TypeError):
             self.udf(self.cap, pl.Int8)
+        # A Polars String Series converts to Arrow large_string.
+        lower = self.udf(lambda s: s.str.to_lowercase(), pl.String)
+        upper = pl.LazyFrame({"s": ["A", None, "Bc"]})
+        self.assertEqual(upper.select(lower("s")).collect(engine=self.engine)["s"].to_list(),
+                         ["a", None, "bc"])
+
+    def test_temporal_arguments_are_refused(self):
+        # Kept as Int64 nanoseconds inside the engine: refused, not passed as integers.
+        frame = pl.LazyFrame({"t": [datetime(2024, 1, 1)], "d": [timedelta(days=1)]})
+        echo = self.udf(lambda x: pl.Series([1.0] * len(x)), pl.Float64)
+        for column in ("t", "d"):
+            with self.assertRaisesRegex(NotImplementedError, "argument of type"):
+                frame.select(echo(column)).collect(engine=self.engine)
 
     def test_only_on_ibex_engine(self):
         capped = self.udf(self.cap, pl.Float64)

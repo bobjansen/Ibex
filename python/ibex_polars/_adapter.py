@@ -1732,7 +1732,7 @@ class Adapter:
                             "string_length", "byte_length", "is_nan", "time_part", "time_of_day", "==", ">",
                             # when/then/otherwise over reductions, such as the
                             # unsimplified count-guarded sum, and its conditions.
-                            "case", "!=", "<", "<=", ">=", "&&", "||", "!",
+                            "case", "!=", "<", "<=", ">=", "&&", "||", "!", "is_null",
                             "polars_==", "polars_!=", "polars_<", "polars_<=", "polars_>", "polars_>="):
                 # Only a function of reductions alone: one that also reads a row
                 # value (sum(x > x.mean())) is the outer reduction's argument.

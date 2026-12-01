@@ -2883,6 +2883,10 @@ class ConditionsOverReductionsTests(unittest.TestCase):
                           frame.clear().select(guarded), frame.group_by("g").agg(guarded)):
                 assert_frame_equal(query.collect(engine=engine, optimizations=no_simplify),
                                    query.collect(optimizations=no_simplify), check_row_order=False)
+            # A null test of a reduction, as in SQL HAVING MAX(v) IS NULL.
+            for query in (frame.select(v.max().is_null()), frame.group_by("g").agg(v.max().is_null()),
+                          frame.group_by("g").agg(v.max().is_not_null())):
+                assert_frame_equal(query.collect(engine=engine), query.collect(), check_row_order=False)
             # Inside over() it is refused before running, not failed during it.
             with self.assertRaises(NotImplementedError):
                 frame.select(guarded.over("g")).collect(engine=engine, optimizations=no_simplify)

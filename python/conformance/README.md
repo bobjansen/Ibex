@@ -46,6 +46,11 @@ PYTHONPATH=build-release/python:python .venv/bin/python -m conformance.run \
   --select tests/unit/operations/test_filter.py::test_simplify_expression_lit_true_4376
 ```
 
+To find a test that hangs, pass `--hang-timeout SECONDS`: pytest then prints
+every thread's stack, naming the test, once a single test runs longer than
+that (`faulthandler_timeout`). The test keeps running, so stop the run after
+the dump.
+
 CTest registration is opt-in; configuration does not download dependencies:
 
 ```bash

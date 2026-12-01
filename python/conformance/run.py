@@ -47,6 +47,8 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--full-suite", action="store_true", help="collect the complete pinned test tree, including all markers")
     selection.add_argument("--select", action="append", help="upstream test path/node ID, relative to py-polars; repeatable")
+    parser.add_argument("--hang-timeout", type=int, metavar="SECONDS",
+                        help="print every thread's stack when one test runs longer than this (pytest faulthandler_timeout); the test keeps running")
     args = parser.parse_args()
     pin = json.loads(PIN.read_text())
     upstream = args.upstream.resolve()
@@ -79,6 +81,8 @@ def main():
     markers = [] if args.full_suite else ["-m", "not slow and not hypothesis and not write_disk and not release and not benchmark and not ci_only and not docs"]
     # Always load xdist, though tests run in one process (no -n): some upstream
     # modules use its xdist_group marker, which is an error when unregistered.
+    if args.hang_timeout is not None:
+        markers += ["-o", f"faulthandler_timeout={args.hang_timeout}"]
     command = [sys.executable, "-m", "pytest", "-p", "xdist.plugin", "-p", "conformance.plugin",
                "-o", "addopts=", "--import-mode=importlib", *markers,
                "-o", f"cache_dir={output / 'pytest-cache'}", "--tb=short", "-q", *selected]

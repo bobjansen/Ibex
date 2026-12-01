@@ -77,6 +77,16 @@ def _joins_may_be_validated(frame):
 _SUPPORTED_INPUT_TYPES = (*_INTEGER_LAYOUTS, *TEMPORAL_TYPES, pl.Float32, pl.Float64, pl.Boolean, pl.String, pl.Date, pl.Categorical, pl.Decimal)
 
 
+def _encrypted_parquet_footer(path):
+    """Whether `path` ends in the encrypted-footer magic, PARE (plain is PAR1)."""
+    try:
+        with open(path, "rb") as file:
+            file.seek(-4, 2)
+            return file.read(4) == b"PARE"
+    except OSError:
+        return False  # the native reader reports a missing or short file
+
+
 def _integer_bounds(dtype):
     bits, signed = _INTEGER_LAYOUTS[dtype]
     return (-(2**(bits - 1)) if signed else 0, 2**(bits - int(signed)) - 1)
@@ -503,6 +513,11 @@ class Adapter:
             expr = self._window_expr(node, value.function, keys, ordering, nodes,
                                      join=value.options.kind == "join")
         elif kind == "Ternary":
+            condition = self.visitor.get_dtype(value.predicate)
+            if condition not in (pl.Boolean, pl.Null):
+                # An invalid query: Polars itself raises this SchemaError.
+                raise pl.exceptions.SchemaError(
+                    f"invalid series dtype: expected `Boolean`, got `{condition}` in a when() condition")
             expr = Expr("case", (self.expression(value.predicate), self.expression(value.truthy),
                                  self.expression(value.falsy)))
         elif kind == "Agg":
@@ -1006,7 +1021,12 @@ class Adapter:
                 predicate = Expr("is_nan", args)
                 expr = predicate if name == "IsNan" else ~predicate
             elif name == "Not" and len(args) == 1:
+                if self.visitor.get_dtype(value.input[0]) not in (pl.Boolean, pl.Null):
+                    raise NotImplementedError("bitwise not on non-Boolean inputs is not supported yet")
                 expr = ~args[0]
+            elif name in ("IsNull", "IsNotNull") and len(args) == 1 and args[0]._op == "null":
+                # The untyped null literal (SQL's NULL): a constant answer.
+                expr = ibex.lit(name == "IsNull")
             elif name == "IsNull" and len(args) == 1:
                 expr = Expr("is_null", args)
             elif name == "IsNotNull" and len(args) == 1:
@@ -1298,10 +1318,13 @@ class Adapter:
                 return Expr(expr._op, (ibex.col(input_column(expr._args[0])),))
             return expr
 
-        # The grouped update reduces columns and native expressions, not a
-        # column function's result: compute a UDF operand into a column first.
-        def calls_udf(expr):
-            return expr._op == "udf" or any(isinstance(arg, Expr) and calls_udf(arg) for arg in expr._args)
+        # The grouped update reduces columns and some native expressions, not
+        # a conditional (SQL's MIN(x) FILTER (WHERE p) OVER (...) is
+        # min(case { p => x, else => null })) or a column function's result:
+        # compute such an operand into a column first.
+        def needs_column(expr):
+            return expr._op in ("udf", "case") or any(
+                isinstance(arg, Expr) and needs_column(arg) for arg in expr._args)
 
         def prepare_udf_operand(expr):
             if expr._op == "wrap_integer":
@@ -1309,7 +1332,7 @@ class Adapter:
                 prepared_child = prepare_udf_operand(child)
                 return expr if prepared_child is child else Expr("wrap_integer", (prepared_child, bits, signed))
             if (expr._op in scalar_reductions and expr._args and isinstance(expr._args[0], Expr)
-                    and expr._args[0]._op != "col" and calls_udf(expr._args[0])):
+                    and expr._args[0]._op != "col" and needs_column(expr._args[0])):
                 # Lifted out of the window, a whole-column UDF would escape the
                 # per-group check in lowering: refuse it here.
                 udf = whole_column_udf(expr._args[0])
@@ -2221,7 +2244,13 @@ class Adapter:
         if node_id in self.nodes:
             return self.nodes[node_id]
         self.visitor.set_node(node_id)
-        node = self.visitor.view_current_node()
+        try:
+            node = self.visitor.view_current_node()
+        except (ValueError, OverflowError) as error:
+            # As for literals: a node the visitor cannot convert, such as a
+            # lazy sink into an in-memory target ("cannot serialize ...").
+            raise NotImplementedError(
+                f"a plan node Polars cannot show to other engines ({error})") from None
         kind = type(node).__name__
         schema = self.visitor.get_schema()
         if kind == "Sort" and node.slice is not None and len(node.slice) == 3 and node.slice[2] is not None:
@@ -2278,6 +2307,8 @@ class Adapter:
                 raise NotImplementedError("only single local Parquet scans are supported")
             if not isinstance(node.paths[0], str) or Path(node.paths[0]).is_dir():
                 raise NotImplementedError("only single local Parquet file paths are supported")
+            if _encrypted_parquet_footer(node.paths[0]):
+                raise NotImplementedError("encrypted Parquet files are not supported")
             for name, dtype in schema.items():
                 if is_temporal(dtype) and dtype != pl.Time:
                     raise NotImplementedError("temporal Parquet scans are not supported yet")
@@ -2306,7 +2337,7 @@ class Adapter:
             if scan_options != {"schema": None, "parallel": "Auto", "low_memory": False, "use_statistics": True,
                                 "decryption": None}:
                 raise NotImplementedError("unsupported Parquet scan configuration")
-            cloud = json.loads(node.scan_type[2])
+            cloud = json.loads(node.scan_type[2]) or {}  # JSON null: no cloud options
             if cloud.get("config") is not None or cloud.get("credential_provider") is not None:
                 raise NotImplementedError("cloud scan configuration is not supported")
             frame = ibex.scan_parquet(node.paths[0])
@@ -2371,23 +2402,46 @@ class Adapter:
             left = self.frame(node.input_left)
             right = self.frame(node.input_right)
             def keys(expressions, input_node):
+                """Key column names, and helper columns for aliased keys.
+
+                Polars promotes a filter `b == a` on the join output into an
+                extra key pair, the right one aliased (`col("b").alias(
+                "__POLARS_JOIN_KEY_0_b")`): the key is then that alias, and `b`
+                itself stays in the output. Such a key joins on a copy.
+                """
                 self.visitor.set_node(input_node)
                 result = []
+                helpers = []
                 for named in expressions:
                     expr = self.expression(named.node)
                     if expr._op != "col":
                         raise NotImplementedError("computed join keys are unsupported")
-                    result.append(expr._name)
-                return result
-            left_on = keys(node.left_on, node.input_left)
+                    if named.output_name != expr._name:
+                        helpers.append(expr.alias(named.output_name))
+                        result.append(named.output_name)
+                    else:
+                        result.append(expr._name)
+                return result, tuple(helpers)
+            left_on, left_helpers = keys(node.left_on, node.input_left)
             self.visitor.set_node(node.input_left)
             left_columns = tuple(self.visitor.get_schema())
-            right_on = keys(node.right_on, node.input_right)
+            right_on, right_helpers = keys(node.right_on, node.input_right)
             right_columns = tuple(self.visitor.get_schema())
+            if left_helpers or right_helpers:
+                if how not in ("inner", "semi", "anti"):
+                    raise NotImplementedError(f"aliased keys in a {how} join are unsupported")
+                if left_helpers:
+                    left = left._append("hstack", left_helpers)
+                    left_columns += tuple(helper._name for helper in left_helpers)
+                if right_helpers:
+                    right = right._append("hstack", right_helpers)
+                    right_columns += tuple(helper._name for helper in right_helpers)
             self._check_join_validation()
             frame = left.join(right, left_on=left_on, right_on=right_on, how=how,
                               suffix=suffix, nulls_equal=nulls_equal, coalesce=coalesce,
                               maintain_order=maintain_order, _left_columns=left_columns, _right_columns=right_columns)
+            if left_helpers or right_helpers:
+                frame = frame.select(list(schema))
             if slice_ is not None:
                 frame = frame.slice(*slice_)
         elif kind == "Slice":

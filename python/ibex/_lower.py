@@ -529,7 +529,13 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             for output, side, name, paired in join_layout(visible_left, visible_right, left_on, right_on, how, coalesce, suffix):
                 value = _identifier(right_names[name]) if side == "right" else _identifier(left_names[name])
                 if side == "coalesce":
-                    value = f"coalesce({value}, {_identifier(right_names[paired])})"
+                    other = _identifier(right_names[paired])
+                    if visible_left.get(name) in (pa.string(), pa.large_string()):
+                        # Either side may be stored categorical and the other
+                        # not (a repetitive key column is dictionary encoded on
+                        # import); coalesce needs one type, so both read as String.
+                        value, other = f"String({value})", f"String({other})"
+                    value = f"coalesce({value}, {other})"
                 fields.append(f"{_identifier(output)} = {value}")
             if not fields:
                 fields.append("_ibex_join_height = 0")

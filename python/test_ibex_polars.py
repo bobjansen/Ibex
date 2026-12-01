@@ -2889,6 +2889,82 @@ class OutOfRangeLiteralTests(unittest.TestCase):
                 query.collect(engine=engine)
 
 
+class SurveyMidQueryFailureTests(unittest.TestCase):
+    """Queries the upstream-suite survey saw fail during execution; each now
+    matches Polars or is refused before running."""
+
+    def setUp(self):
+        self.engine = IbexEngine()
+
+    def check(self, query, **kwargs):
+        assert_frame_equal(query.collect(engine=self.engine), query.collect(), **kwargs)
+
+    def test_join_with_a_promoted_equality_key(self):
+        # filter(b == a) on a join output becomes an extra, aliased key pair;
+        # the aliased column itself stays in the output.
+        left = pl.LazyFrame({"k": [1, 1, 2, 2, 3, 4], "a": [10, 20, 30, 40, 50, 60]})
+        right = pl.LazyFrame({"k": [1, 2, 2, 3, 5], "b": [15, 25, 45, 5, 99]})
+        self.check(left.join(right, on="k").filter(pl.col("b") == pl.col("a")), check_row_order=False)
+        same = pl.LazyFrame({"k": [1, 1, 2], "a": [10, 99, 30]})
+        self.check(left.join(same, on="k").filter(pl.col("a") == pl.col("a_right")),
+                   check_row_order=False)
+
+    def test_full_join_coalesces_string_keys_of_either_storage(self):
+        # The probe's repetitive keys are dictionary encoded on import, the
+        # dimension's unique ones are not.
+        probe = pl.LazyFrame({"k": [str(i % 20) for i in range(200)], "a": list(range(200))})
+        dim = pl.LazyFrame({"k": [str(i) for i in range(25)], "d": [f"d{i}" for i in range(25)]})
+        self.check(probe.join(dim, on="k", how="full", coalesce=True), check_row_order=False)
+
+    def test_concat_of_categorical_and_plain_strings(self):
+        repetitive = pl.LazyFrame({"s": ["a", "b"] * 500, "v": list(range(1000))})
+        unique = pl.LazyFrame({"s": [f"u{i}" for i in range(50)] + [None], "v": list(range(51))})
+        self.check(pl.concat([repetitive, unique]))
+        self.check(pl.concat([unique, repetitive]))
+
+    def test_sql_filter_clause_windows_and_null_tests(self):
+        frame = pl.DataFrame({"grp": [1, 1, 2, 2, 3], "x": [1, None, 3, 4, 7],
+                              "y": [True, False, True, True, False]})
+        for aggregate in ("COUNT(*)", "COUNT(x)", "MIN(x)", "MAX(x)", "AVG(x)"):
+            self.check(frame.lazy().sql(
+                f"SELECT {aggregate} FILTER (WHERE y) OVER (PARTITION BY grp) AS a FROM self"))
+        self.check(pl.DataFrame({"g": [1, 2, 2]}).lazy().sql(
+            "SELECT APPROX_COUNT_DISTINCT(NULL) AS a FROM self"))
+
+    def test_column_names_polars_reads_as_selectors(self):
+        # Converting the result must not treat "*" or "^x$" as a selector.
+        frame = pl.DataFrame({"x": [2, 1, 3], "g": [1, 1, 2]})
+        self.check(pl.SQLContext(t=frame).execute('SELECT DISTINCT g AS "*", 1 AS y FROM t ORDER BY 1'))
+
+    def test_errors_match_polars_or_are_refused_up_front(self):
+        frame = pl.LazyFrame({"p": [True, None], "a": [1, 2]})
+        with self.assertRaises(pl.exceptions.SchemaError):
+            frame.select(pl.when(pl.col("a")).then(pl.col("p")).otherwise(pl.col("p"))).collect(
+                engine=self.engine)
+        with self.assertRaises(NotImplementedError):
+            frame.select(~pl.col("a")).collect(engine=self.engine)
+        sink = pl.LazyFrame({"a": [1, 2]}).sink_parquet(io.BytesIO(), lazy=True)
+        with self.assertRaises(NotImplementedError):
+            sink.collect(engine=self.engine)
+
+    def test_parquet_scan_without_cloud_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "d=2026-01-01", "data.parquet")
+            os.makedirs(os.path.dirname(path))
+            pl.DataFrame({"a": [1]}).write_parquet(path)
+            self.check(pl.SQLContext().execute(
+                f"SELECT * FROM read_parquet('{path}', hive_partitioning => false)"))
+
+    def test_encrypted_parquet_columns_raise_compute_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "secret.parquet")
+            pl.DataFrame({"id": [1, 2], "a": [3, 4]}).write_parquet(
+                path, encryption=pl.ParquetEncryptionProperties(
+                    footer_key=b"0123456789012345", plaintext_footer=True))
+            with self.assertRaises(pl.exceptions.ComputeError):
+                pl.scan_parquet(path).select("a").collect(engine=self.engine)
+
+
 class ConditionsOverReductionsTests(unittest.TestCase):
     """when/then/otherwise over reductions, as Polars hands it over with
     expression simplification off (upstream test_count_guarded_sum)."""

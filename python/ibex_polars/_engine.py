@@ -288,7 +288,13 @@ def _to_polars(result, expected, output, categories=(), left_rows=None):
         frame = pl.from_arrow(result)
     assert isinstance(frame, pl.DataFrame)
     # Named category mappings still require conversion to the requested dtype.
-    return frame if frame.schema == expected else _collect(frame.lazy().cast(expected, strict=True), frame.height)
+    # By position: a column named "*" or "^x$" given by name is a wildcard or
+    # regex selector to Polars.
+    if frame.schema == expected:
+        return frame
+    return _collect(frame.lazy().select([
+        pl.nth(index).cast(dtype, strict=True).alias(name)
+        for index, (name, dtype) in enumerate(expected.items())]), frame.height)
 
 
 # Plans a Polars optimization produces that Ibex cannot take, but whose query
@@ -337,6 +343,10 @@ def _polars_cast_errors():
     except RuntimeError as error:
         if str(error).startswith("Decimal(): decimal overflow:"):
             raise pl.exceptions.InvalidOperationError(str(error)) from error
+        if "decrypt" in str(error) or "encrypted" in str(error):
+            # A Parquet file with encrypted columns but a plaintext footer gets
+            # past the up-front check; Polars reports this as a ComputeError.
+            raise pl.exceptions.ComputeError(str(error)) from error
         raise
 
 

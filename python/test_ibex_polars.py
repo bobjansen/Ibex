@@ -2722,6 +2722,81 @@ class EngineTests(unittest.TestCase):
 
 
 
+class RowFunctionTests(unittest.TestCase):
+    """coalesce, log, clip, horizontal min/max/sum, month/day and frame-wide
+    cum_sum/shift/diff/rank, against Polars on nulls, NaN and infinities."""
+
+    def setUp(self):
+        self.engine = IbexEngine()
+        nan, inf = float("nan"), float("inf")
+        self.frame = pl.LazyFrame({
+            "x": [1.5, None, -2.0, 0.0, nan, 5.0, None, inf, -inf, nan, 0.25],
+            "y": [None, 3.0, -5.0, 1.0, 2.0, nan, None, 1.0, nan, None, 2.0],
+            "z": [7.0, None, nan, -1.0, None, nan, None, 0.5, 3.0, nan, None],
+            "i": [3, None, -7, 0, 2, 9, None, 1, -1, 4, 6],
+            "j": [1, 4, None, 0, 5, 2, None, -3, 8, None, 6],
+            "k": pl.Series([3, None, -7, 0, 2, 9, None, 1, -1, 4, 6], dtype=pl.Int32),
+            "g": [1, 1, 2, 2, 3, 3, 1, 2, 3, 1, 2],
+            "d": [date(2024, 2, 29), None, date(1999, 12, 31), date(1970, 1, 1), date(2000, 3, 1), None,
+                  date(2024, 1, 31), date(1960, 7, 4), date(2100, 12, 1), date(2024, 6, 15), date(2024, 11, 30)],
+        })
+
+    def check(self, expression, *, grouped=True, exact=True):
+        queries = [self.frame.select(expression.alias("r"))]
+        if grouped:
+            queries.append(self.frame.group_by("g").agg(expression.alias("r").sum()).sort("g"))
+        for query in queries:
+            # The vectorized native log may differ from Polars' in the last bit.
+            assert_frame_equal(query.collect(engine=self.engine), query.collect(),
+                               check_exact=exact, rel_tol=1e-15, abs_tol=0)
+
+    def test_coalesce(self):
+        self.check(pl.coalesce("x", "y"))
+        self.check(pl.coalesce("x", "y", pl.lit(0.0)))
+        self.check(pl.coalesce("i", "j"))
+
+    def test_log(self):
+        for expression in (pl.col("x").log(), pl.col("i").log(), pl.col("x").log(2),
+                           pl.col("x").log10(), pl.col("y").log(3.5)):
+            self.check(expression, exact=False)
+
+    def test_clip(self):
+        # NaN stays NaN although native comparisons order it above every number.
+        self.check(pl.col("x").clip(-1, 1))
+        self.check(pl.col("x").clip(lower_bound=0))
+        self.check(pl.col("x").clip(upper_bound=0.5))
+        self.check(pl.col("i").clip(0, 5))
+        self.check(pl.col("i").clip(0.5, 5.5))
+        # Column bounds: a null bound does not clip, a NaN bound is ignored,
+        # and each bound is tested against the original value, lower first
+        # (rows here have a lower bound above the upper).
+        self.check(pl.col("x").clip("y", "z"))
+        self.check(pl.col("x").clip(lower_bound="y"))
+        self.check(pl.col("x").clip(upper_bound="z"))
+        self.check(pl.col("x").clip("z", 1.0))
+        self.check(pl.col("i").clip("j", 4))
+
+    def test_horizontal(self):
+        # min/max skip nulls and NaNs; NaN only when nothing else is left.
+        for columns in (("x", "y"), ("x", "y", "z"), ("i", "j"), ("x", "i")):
+            self.check(pl.min_horizontal(*columns))
+            self.check(pl.max_horizontal(*columns))
+        # sum treats null as zero (all-null rows sum to 0) and keeps NaN.
+        for columns in (("x", "y"), ("x", "y", "z"), ("i", "j")):
+            self.check(pl.sum_horizontal(*columns))
+        self.check(pl.sum_horizontal("x", "y", ignore_nulls=False))
+
+    def test_month_and_day(self):
+        for expression in (pl.col("d").dt.month(), pl.col("d").dt.day(), pl.col("d").dt.year()):
+            self.check(expression)
+
+    def test_window_functions_over_the_whole_frame(self):
+        for expression in (pl.col("i").cum_sum(), pl.col("x").cum_sum(), pl.col("x").shift(2),
+                           pl.col("i").shift(-1), pl.col("k").diff(), pl.col("k").diff(2),
+                           pl.col("y").rank(), pl.col("i").rank("dense", descending=True)):
+            self.check(expression, grouped=False)
+
+
 class UdfTests(unittest.TestCase):
     """ibex_polars.udf: Python functions run natively on IbexEngine (plan Slice 3.2)."""
 

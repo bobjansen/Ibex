@@ -249,7 +249,13 @@ frame-sized scalar repeats, distinct rows, row slices, equality/cross joins,
 numeric inequality joins with a provably singleton input, filtered distinct
 counts over integer/Boolean/string values, Unicode string slices with literal
 offsets and nonnegative literal lengths,
-column-key grouping and sorting. Filter predicates can contain global reductions,
+column-key grouping and sorting. Row functions include `coalesce`, `log` in a
+literal base (computed as `ln(x) / ln(base)`, as Polars does; the vectorized
+native `ln` can differ from Polars' in the last bit), `clip` with literal or column bounds,
+`min_horizontal`, `max_horizontal` and `sum_horizontal` over Int64 or Float64
+columns (minimum and maximum skip nulls and NaNs, as in Polars), Date `month`
+and `day`, and `cum_sum`, `shift`, `diff` and `rank` over the whole frame as
+well as inside `over`. Filter predicates can contain global reductions,
 such as `pl.col("revenue") == pl.col("revenue").max()`. All reductions in a
 filter read its current input, before any predicate is applied; a later filter
 reduces its own input. The complete query still executes in one native call.

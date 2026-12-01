@@ -262,8 +262,10 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
                 return remainder
             # Day ticks fit exactly in Float64, including the last ns of a day.
             return f"Int64(floor({remainder} / {bind(args[2])}))"
-        if op == "year":
-            return f"year({render(args[0])})"
+        if op in ("year", "month", "day", "log"):
+            return f"{op}({render(args[0])})"
+        if op in ("pmin", "pmax"):
+            return f"{op}(" + ", ".join(render(arg) for arg in args) + ")"
         if op == "is_nan":
             return f"is_nan({render(args[0])})"
         if op == "is_null":
@@ -1031,10 +1033,19 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) != pa.int64():
                 raise TypeError("clock extraction requires Int64 nanoseconds")
             return pa.int64()
-        if op == "year":
+        if op in ("year", "month", "day"):
             if dtype(args[0]) != pa.date32():
-                raise NotImplementedError("year extraction currently requires Date input")
+                raise NotImplementedError(f"{op} extraction currently requires Date input")
             return pa.int64()
+        if op == "log":
+            if dtype(args[0]) != pa.float64():
+                raise TypeError("log requires a floating-point operand")
+            return pa.float64()
+        if op in ("pmin", "pmax"):
+            types = {dtype(arg) for arg in args}
+            if len(types) != 1 or next(iter(types)) not in (pa.int64(), pa.float64()):
+                raise NotImplementedError(f"{op} requires Int64 or Float64 operands of one type")
+            return types.pop()
         if op == "is_null":
             dtype(args[0])
             return pa.bool_()

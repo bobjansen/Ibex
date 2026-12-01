@@ -9,6 +9,7 @@ native input binding or execution.
 
 import functools
 import json
+import math
 import operator
 import re
 import warnings
@@ -449,6 +450,7 @@ class Adapter:
             if not keys or any(key._aggregate for key in keys):
                 raise NotImplementedError("window partitions require row expressions")
             ordering = None
+            nodes = ()
             if value.order_by is not None:
                 order = self.visitor.view_expression(value.order_by)
                 nodes = [value.order_by]
@@ -475,71 +477,8 @@ class Adapter:
                     # With simplification off, Polars checks the length of
                     # the single encoded row against the actual frame height.
                     raise NotImplementedError("row-encoded window order requires a row-sized key")
-            call = self.visitor.view_expression(value.function)
-            if type(call).__name__ == "Function" and str(call.function_data[0]).startswith(("RollingFunction.", "RollingFunctionBy.")):
-                function = self._rolling_function(call)
-            elif type(call).__name__ == "Function" and call.function_data in (("cum_sum", False), ("cum_max", False)):
-                input_type = self.visitor.get_dtype(call.input[0])
-                if input_type not in (*_INTEGER_LAYOUTS, pl.Float64):
-                    raise NotImplementedError("cumulative sums require integer or Float64 inputs")
-                child = self.expression(call.input[0])
-                if not child._row_reference:
-                    # Cumulative functions on a scalar see one value per group.
-                    function = child
-                elif child._op == "col" and call.function_data[0] == "cum_sum":
-                    function = Expr("window_cumsum", (child, input_type == pl.Float64))
-                else:
-                    raise NotImplementedError("unsupported cumulative window input")
-            elif type(call).__name__ == "Function" and str(call.function_data[0]) == "RangeFunction.IntRange":
-                function = self._window_row_number(call)
-            elif type(call).__name__ == "Function" and call.function_data[0] == "rank":
-                _, method, descending, seed = call.function_data
-                child = self.expression(call.input[0])
-                if (child._op != "col" or method not in ("average", "min", "max", "dense", "ordinal")
-                        or seed is not None):
-                    raise NotImplementedError("rank requires a column and a deterministic tie method")
-                function = Expr("window_rank", (child, "first" if method == "ordinal" else method, descending))
-            elif (type(call).__name__ == "Function" and call.function_data in (("shift",), ("diff", "ignore"))
-                    and len(call.input) == 2):
-                child = self.expression(call.input[0])
-                offset = self.visitor.view_expression(call.input[1])
-                operation = call.function_data[0]
-                input_type = self.visitor.get_dtype(call.input[0])
-                if operation == "diff" and input_type in (pl.Float32, pl.Int64):
-                    # Native subtraction widens Float32 and signed Int64 subtraction
-                    # cannot represent every difference. Both are visible downstream.
-                    raise NotImplementedError(f"window diff does not yet support {input_type}")
-                if (child._op != "col" or input_type not in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64)
-                        or type(offset).__name__ != "Literal" or type(offset.value) is not int
-                        or abs(offset.value) >= 2**63):
-                    raise NotImplementedError(f"window {operation} requires a numeric column and literal offset")
-                function = Expr("window_" + operation, (child, offset.value))
-                if ordering:
-                    # A partition column cannot distinguish two rows in that partition.
-                    group_names = {key._name for key in keys if key._op == "col"}
-                    ordering = [term for term in ordering
-                                if term[0]._op != "col" or term[0]._name not in group_names] or None
-                    if (ordering and operation == "diff" and input_type == pl.Float64 and offset.value == 1
-                            and any(key._row_reference for key in keys)
-                            and all(t == pl.Int64 or is_temporal(t) for t in map(self.visitor.get_dtype, nodes))):
-                        function = Expr("window_ordered_diff", (child, offset.value))
-            else:
-                function = self.expression(value.function)
-            if function._op == "ordered_edge":
-                if ordering:
-                    raise NotImplementedError("ordered reduction inside an independently ordered window")
-                function, ordering = function._args
-            if value.options.kind == "join" and function._row_reference:
-                raise NotImplementedError("list-valued window joins are unsupported")
-            self.has_windows = True
-            dtype = self.visitor.get_dtype(node)
-            expr = Expr("window", (function, tuple(keys), ordering, dtype))
-            wraps = function._op in ("window_cumsum", "window_rolling", "polars_rolling_sum", "polars_rolling_sum_by")
-            if function._op == "window_diff":
-                # Unsigned diff promotes to a signed type wide enough for the difference.
-                wraps = input_type in (pl.Int8, pl.Int16, pl.Int32)
-            if wraps and dtype in _INTEGER_LAYOUTS:
-                expr = _wrap_integer(expr, dtype)
+            expr = self._window_expr(node, value.function, keys, ordering, nodes,
+                                     join=value.options.kind == "join")
         elif kind == "Ternary":
             expr = Expr("case", (self.expression(value.predicate), self.expression(value.truthy),
                                  self.expression(value.falsy)))
@@ -959,10 +898,44 @@ class Adapter:
                 else:
                     raise NotImplementedError(f"unsupported {name} extraction from {source}")
                 expr = clock if name == "Time" else Expr("time_part", (clock, *TIME_PARTS[name]))
-            elif name == "Year" and len(args) == 1 and len(value.function_data) == 1:
+            elif name in ("Year", "Month", "Day") and len(args) == 1 and len(value.function_data) == 1:
                 if self.visitor.get_dtype(value.input[0]) != pl.Date:
-                    raise NotImplementedError("year extraction currently requires Date input")
-                expr = Expr("year", args)
+                    raise NotImplementedError(f"{name.lower()} extraction currently requires Date input")
+                expr = Expr(name.lower(), args)
+            elif name == "coalesce" and args:
+                # The first non-null argument: Polars has already cast them to one type.
+                expr = args[0]
+                for arg in args[1:]:
+                    expr = Expr("fill_null", (expr, arg))
+            elif name == "log" and len(args) == 2 and len(value.function_data) == 1:
+                # Polars computes ln(x) / ln(base) for every base, 10 and e included.
+                base = self.visitor.view_expression(value.input[1])
+                source = self.visitor.get_dtype(value.input[0])
+                if (type(base).__name__ != "Literal" or type(base.value) not in (int, float)
+                        or source not in (*_INTEGER_LAYOUTS, pl.Float64)):
+                    raise NotImplementedError("log requires an integer or Float64 input and a literal base")
+                operand = args[0] if source == pl.Float64 else Expr("cast", (args[0], pa.float64()))
+                expr = Expr("log", (operand,))
+                if base.value != math.e:
+                    expr = expr / ibex.lit(math.log(base.value))
+            elif name == "clip" and len(value.function_data) == 3:
+                expr = self._clip(value, args)
+            elif name in ("min_horizontal", "max_horizontal") and len(value.function_data) == 1 and len(args) >= 2:
+                expr = self._horizontal_extreme(value, args, "pmin" if name == "min_horizontal" else "pmax")
+            elif name == "sum_horizontal" and len(value.function_data) == 2 and len(args) >= 2:
+                types = {self.visitor.get_dtype(child) for child in value.input}
+                if len(types) != 1 or types.pop() not in (pl.Int64, pl.Float64):
+                    raise NotImplementedError("sum_horizontal requires Int64 or Float64 inputs of one type")
+                ignore_nulls = value.function_data[1]
+                zero = ibex.lit(0.0 if self.visitor.get_dtype(value.input[0]) == pl.Float64 else 0)
+                terms = [Expr("fill_null", (arg, zero)) if ignore_nulls else arg for arg in args]
+                expr = terms[0]
+                for term in terms[1:]:
+                    expr = expr + term
+            elif (value.function_data in (("cum_sum", False), ("shift",), ("diff", "ignore"))
+                  or (name == "rank" and len(value.function_data) == 4)):
+                # Over the whole frame: the window translation with no partition keys.
+                expr = self._window_expr(node, node, (), None, ())
             elif name == "dynamic_pred" and len(value.function_data) == 2 and value.function_data[1] in self.sort_pruning_predicates:
                 # This predicate is optional top-k pruning for a known sort.
                 # A full native sort followed by the slice needs no pruning.
@@ -1027,6 +1000,143 @@ class Adapter:
             expr = _wrap_integer(expr, self.visitor.get_dtype(node))
         self.expressions[key] = expr
         return expr
+
+    def _window_expr(self, node, function_node, keys, ordering, nodes, *, join=False):
+        """The native window for `function_node` over partition `keys` and `ordering`.
+
+        Used for `over(...)` and, with no keys, for the same function over the
+        whole frame (`cum_sum`, `shift`, `diff`, `rank` outside a window).
+        """
+        call = self.visitor.view_expression(function_node)
+        if type(call).__name__ == "Function" and str(call.function_data[0]).startswith(("RollingFunction.", "RollingFunctionBy.")):
+            function = self._rolling_function(call)
+        elif type(call).__name__ == "Function" and call.function_data in (("cum_sum", False), ("cum_max", False)):
+            input_type = self.visitor.get_dtype(call.input[0])
+            if input_type not in (*_INTEGER_LAYOUTS, pl.Float64):
+                raise NotImplementedError("cumulative sums require integer or Float64 inputs")
+            child = self.expression(call.input[0])
+            if not child._row_reference:
+                # Cumulative functions on a scalar see one value per group.
+                function = child
+            elif child._op == "col" and call.function_data[0] == "cum_sum":
+                function = Expr("window_cumsum", (child, input_type == pl.Float64))
+            else:
+                raise NotImplementedError("unsupported cumulative window input")
+        elif type(call).__name__ == "Function" and str(call.function_data[0]) == "RangeFunction.IntRange":
+            function = self._window_row_number(call)
+        elif type(call).__name__ == "Function" and call.function_data[0] == "rank":
+            _, method, descending, seed = call.function_data
+            child = self.expression(call.input[0])
+            if (child._op != "col" or method not in ("average", "min", "max", "dense", "ordinal")
+                    or seed is not None):
+                raise NotImplementedError("rank requires a column and a deterministic tie method")
+            function = Expr("window_rank", (child, "first" if method == "ordinal" else method, descending))
+        elif (type(call).__name__ == "Function" and call.function_data in (("shift",), ("diff", "ignore"))
+                and len(call.input) == 2):
+            child = self.expression(call.input[0])
+            offset = self.visitor.view_expression(call.input[1])
+            operation = call.function_data[0]
+            input_type = self.visitor.get_dtype(call.input[0])
+            if operation == "diff" and input_type in (pl.Float32, pl.Int64):
+                # Native subtraction widens Float32 and signed Int64 subtraction
+                # cannot represent every difference. Both are visible downstream.
+                raise NotImplementedError(f"window diff does not yet support {input_type}")
+            if (child._op != "col" or input_type not in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64)
+                    or type(offset).__name__ != "Literal" or type(offset.value) is not int
+                    or abs(offset.value) >= 2**63):
+                raise NotImplementedError(f"window {operation} requires a numeric column and literal offset")
+            function = Expr("window_" + operation, (child, offset.value))
+            if ordering:
+                # A partition column cannot distinguish two rows in that partition.
+                group_names = {key._name for key in keys if key._op == "col"}
+                ordering = [term for term in ordering
+                            if term[0]._op != "col" or term[0]._name not in group_names] or None
+                if (ordering and operation == "diff" and input_type == pl.Float64 and offset.value == 1
+                        and any(key._row_reference for key in keys)
+                        and all(t == pl.Int64 or is_temporal(t) for t in map(self.visitor.get_dtype, nodes))):
+                    function = Expr("window_ordered_diff", (child, offset.value))
+        elif function_node == node:
+            # Over the whole frame: only the functions handled above.
+            raise NotImplementedError(f"unsupported function {call.function_data}")
+        else:
+            function = self.expression(function_node)
+        if function._op == "ordered_edge":
+            if ordering:
+                raise NotImplementedError("ordered reduction inside an independently ordered window")
+            function, ordering = function._args
+        if join and function._row_reference:
+            raise NotImplementedError("list-valued window joins are unsupported")
+        self.has_windows = True
+        dtype = self.visitor.get_dtype(node)
+        expr = Expr("window", (function, tuple(keys), ordering, dtype))
+        wraps = function._op in ("window_cumsum", "window_rolling", "polars_rolling_sum", "polars_rolling_sum_by")
+        if function._op == "window_diff":
+            # Unsigned diff promotes to a signed type wide enough for the difference.
+            wraps = input_type in (pl.Int8, pl.Int16, pl.Int32)
+        if wraps and dtype in _INTEGER_LAYOUTS:
+            expr = _wrap_integer(expr, dtype)
+        return expr
+
+    def _clip(self, value, args):
+        """`clip`: a value below or above a bound becomes it, as in Polars.
+
+        Bounds are literals or row expressions. A null bound does not clip, a
+        NaN bound is ignored, and NaN and null values stay as they are. Each
+        bound is compared with the original value, the lower one first: below
+        it gives the lower bound, otherwise above the upper gives the upper.
+        Native comparisons order NaN above every number, so float comparisons
+        skip NaN operands explicitly.
+        """
+        has_lower, has_upper = value.function_data[1:]
+        source = self.visitor.get_dtype(value.input[0])
+        if source not in (pl.Int64, pl.Float64):
+            raise NotImplementedError("clip requires Int64 or Float64 input")
+        floating = source == pl.Float64
+        bound_nodes = iter(zip(value.input[1:], args[1:]))
+        lower = next(bound_nodes) if has_lower else None
+        upper = next(bound_nodes) if has_upper else None
+        value_expr = expr = args[0]
+        for bound, below in ((upper, False), (lower, True)):  # the lower test ends up outermost
+            if bound is None:
+                continue
+            node, limit = bound
+            literal = self.visitor.view_expression(node)
+            if type(literal).__name__ == "Literal":
+                if type(literal.value) not in (int, float):
+                    raise NotImplementedError("clip requires numeric bounds")
+                # Polars casts the bound to the input's type first.
+                limit = ibex.lit(float(literal.value) if floating else int(literal.value))
+            elif self.visitor.get_dtype(node) != source or limit._aggregate:
+                raise NotImplementedError("clip bounds must be row values of the input's type")
+            outside = (value_expr < limit) if below else (value_expr > limit)
+            if floating:
+                outside = outside & ~Expr("is_nan", (value_expr,)) & ~Expr("is_nan", (limit,))
+            expr = Expr("case", (outside, limit, expr))
+        return expr
+
+    def _horizontal_extreme(self, value, args, op):
+        """Row-wise minimum or maximum that skips nulls and NaNs, as Polars does.
+
+        The result is NaN only when every value is NaN or null and one is NaN,
+        and null when all are null.
+        """
+        types = {self.visitor.get_dtype(child) for child in value.input}
+        if len(types) != 1 or next(iter(types)) not in (pl.Int64, pl.Float64):
+            raise NotImplementedError(f"{op} requires Int64 or Float64 inputs of one type")
+        floating = types.pop() == pl.Float64
+        present = [Expr("null_if_nan", (arg,)) if floating else arg for arg in args]
+
+        def first(values):
+            result = values[0]
+            for item in values[1:]:
+                result = Expr("fill_null", (result, item))
+            return result
+
+        anyone = first(present)
+        # Each operand falls back to some present value, so a null or NaN one
+        # cannot win; when none is present all stay null.
+        extreme = Expr(op, tuple(Expr("fill_null", (item, anyone)) for item in present))
+        return Expr("fill_null", (extreme, first(args))) if floating else extreme
 
     def named(self, expr):
         return self.expression(expr.node).alias(expr.output_name)

@@ -448,8 +448,8 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
         </tr>
         <tr>
           <td>Row expressions</td>
-          <td><code>+ - * /</code>, a Float64 squared, comparisons including <code>eq_missing</code>/<code>ne_missing</code>, Boolean logic, <code>is_between</code>, <code>is_in</code>, <code>when/then/otherwise</code>, null and NaN checks, <code>fill_null</code> (a value, a column, forward or backward); Float64 <code>abs</code>, <code>sqrt</code>, <code>exp</code>, <code>floor</code>, <code>ceil</code>, <code>round</code>; widening casts and integer casts with <code>wrap_numerical=True</code>.</td>
-          <td><code>//</code> and <code>%</code>, other powers, <code>log</code>, <code>clip</code>, <code>coalesce</code>, horizontal functions (<code>sum_horizontal</code>, <code>max_horizontal</code>), integer bitwise operators; checked or narrowing casts, float-to-integer casts and casts to String.</td>
+          <td><code>+ - * /</code>, a Float64 squared, comparisons including <code>eq_missing</code>/<code>ne_missing</code>, Boolean logic, <code>is_between</code>, <code>is_in</code>, <code>when/then/otherwise</code>, null and NaN checks, <code>fill_null</code> (a value, a column, forward or backward), <code>coalesce</code>; Float64 <code>abs</code>, <code>sqrt</code>, <code>exp</code>, <code>floor</code>, <code>ceil</code>, <code>round</code>; <code>log</code> in any literal base, <code>log10</code>; <code>clip</code> on Int64 and Float64, with literal or column bounds; <code>min_horizontal</code>, <code>max_horizontal</code> and <code>sum_horizontal</code> over Int64 or Float64 columns; widening casts and integer casts with <code>wrap_numerical=True</code>.</td>
+          <td><code>//</code> and <code>%</code>, other powers, <code>log1p</code>, <code>clip</code> on other dtypes, <code>mean_horizontal</code>, integer bitwise operators; checked or narrowing casts, float-to-integer casts and casts to String.</td>
         </tr>
         <tr>
           <td>Strings</td>
@@ -458,13 +458,13 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
         </tr>
         <tr>
           <td>Dates and times</td>
-          <td>Comparisons, sorting, grouping, min and max; duration sums; Date <code>year</code>; clock components (<code>hour</code> to <code>nanosecond</code>) and <code>dt.time()</code>; casts to finer units; millisecond and microsecond timestamp literals.</td>
-          <td>Date and datetime arithmetic, <code>month</code>, <code>day</code>, <code>weekday</code> and other calendar fields, <code>truncate</code>, <code>strftime</code>, time-zone changes and precision-losing unit casts; nanosecond timestamp literals.</td>
+          <td>Comparisons, sorting, grouping, min and max; duration sums; Date <code>year</code>, <code>month</code> and <code>day</code>; clock components (<code>hour</code> to <code>nanosecond</code>) and <code>dt.time()</code>; casts to finer units; millisecond and microsecond timestamp literals.</td>
+          <td>Date and datetime arithmetic, calendar fields of a Datetime, <code>weekday</code> and other calendar fields, <code>truncate</code>, <code>strftime</code>, time-zone changes and precision-losing unit casts; nanosecond timestamp literals.</td>
         </tr>
         <tr>
           <td>Frame operations</td>
-          <td><code>filter</code> (predicates may compare with global reductions such as <code>x &gt; x.mean()</code>), <code>select</code>, <code>with_columns</code>, <code>rename</code>, <code>drop</code>, <code>drop_nulls</code>, <code>unique</code> with <code>subset</code> and <code>keep</code>, <code>slice</code>, <code>head</code>, <code>tail</code>, <code>gather_every</code>, multi-key <code>sort</code> with directions and null placement, <code>top_k</code>, <code>with_row_index</code>.</td>
-          <td><code>explode</code> (except below), <code>unpivot</code>, <code>pivot</code>; <code>cum_sum</code>, <code>shift</code>, <code>diff</code> and <code>rank</code> over the whole frame (they run inside <code>over</code>).</td>
+          <td><code>filter</code> (predicates may compare with global reductions such as <code>x &gt; x.mean()</code>), <code>select</code>, <code>with_columns</code>, <code>rename</code>, <code>drop</code>, <code>drop_nulls</code>, <code>unique</code> with <code>subset</code> and <code>keep</code>, <code>slice</code>, <code>head</code>, <code>tail</code>, <code>gather_every</code>, multi-key <code>sort</code> with directions and null placement, <code>top_k</code>, <code>with_row_index</code>; <code>cum_sum</code>, <code>shift</code>, <code>diff</code> and <code>rank</code> over the whole frame.</td>
+          <td><code>explode</code> (except below), <code>unpivot</code>, <code>pivot</code>.</td>
         </tr>
         <tr>
           <td>Group-by</td>

@@ -2889,6 +2889,56 @@ class OutOfRangeLiteralTests(unittest.TestCase):
                 query.collect(engine=engine)
 
 
+class MembershipAndBooleanTests(unittest.TestCase):
+    """is_in with long or imploded haystacks, cast(pl.Boolean), any() and all()."""
+
+    def setUp(self):
+        self.engine = IbexEngine()
+        rng = random.Random(4)
+        nan = float("nan")
+        self.frame = pl.DataFrame({
+            "x": [None if k % 19 == 0 else rng.randrange(5000) for k in range(3000)],
+            "x32": pl.Series([rng.randrange(5000) for _ in range(3000)], dtype=pl.Int32),
+            "s": [None if k % 23 == 0 else f"k{rng.randrange(3000)}" for k in range(3000)],
+            "c": pl.Series([f"c{k % 300}" for k in range(3000)], dtype=pl.Categorical),
+            "f": [nan if k % 17 == 0 else float(rng.randrange(500)) for k in range(3000)],
+            "i8": pl.Series([None if k % 7 == 0 else k % 5 - 2 for k in range(3000)], dtype=pl.Int8),
+            "b": [None if k % 11 == 0 else k % 3 == 0 for k in range(3000)],
+            "g": [k % 4 for k in range(3000)],
+        }).lazy()
+
+    def check(self, expression):
+        for query in (self.frame.select(expression.alias("r")), self.frame.filter(expression).select(pl.len()),
+                      self.frame.group_by("g").agg(expression.alias("r").sum()).sort("g")):
+            assert_frame_equal(query.collect(engine=self.engine), query.collect())
+
+    def test_is_in_long_and_imploded_haystacks(self):
+        long = list(range(0, 5000, 3))
+        self.check(pl.col("x").is_in(long))
+        self.check(pl.col("x").is_in(long + [None], nulls_equal=True))
+        self.check(pl.col("x").is_in(pl.Series(long).implode()))
+        self.check(pl.col("x32").is_in(long))
+        self.check(pl.col("s").is_in([f"k{i}" for i in range(0, 3000, 5)]))
+        self.check(pl.col("c").is_in([f"c{i}" for i in range(0, 300, 4)]))
+        self.check(pl.col("f").is_in([float(i) for i in range(200)] + [float("nan")]))
+        self.check(~pl.col("x").is_in(long))
+
+    def test_cast_to_boolean(self):
+        # A number is true when not zero: NaN true, null stays null.
+        for column in ("x", "x32", "f", "i8", "b"):
+            for strict in (True, False):
+                self.check(pl.col(column).cast(pl.Boolean, strict=strict))
+
+    def test_any_and_all(self):
+        for expression in (pl.col("b").any(), pl.col("b").all(), pl.col("x").cast(pl.Boolean).any(),
+                           pl.col("f").cast(pl.Boolean).all(), (pl.col("x") > 10).all()):
+            for query in (self.frame.select(expression), self.frame.group_by("g").agg(expression).sort("g"),
+                          self.frame.clear().select(expression)):
+                assert_frame_equal(query.collect(engine=self.engine), query.collect())
+        with self.assertRaises(NotImplementedError):
+            self.frame.select(pl.col("b").any(ignore_nulls=False)).collect(engine=self.engine)
+
+
 class FloorDivisionTests(unittest.TestCase):
     """Polars' // and %: floor semantics, null for an integer zero divisor."""
 

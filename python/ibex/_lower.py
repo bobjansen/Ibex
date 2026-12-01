@@ -269,6 +269,20 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return f"{op}({render(args[0])})"
         if op in ("pmin", "pmax", "floordiv", "floormod"):
             return f"{op}(" + ", ".join(render(arg) for arg in args) + ")"
+        if op == "in_list":
+            # Membership in literal values, each a typed binding, as a balanced
+            # OR tree (a chain of thousands would nest too deeply). Floats use
+            # the NaN-equal comparison, as polars_== does.
+            child, values = args
+            needle = render(child)
+            floating = (current_types.get(id(child)) == pa.float64()
+                        or (not current_types and isinstance(values[0], float)))
+            leaves = [(f"__ibex_nan_high_eq({needle}, {bind(v)})" if floating else f"({needle} == {bind(v)})")
+                      for v in values]
+            while len(leaves) > 1:
+                leaves = [f"({leaves[i]} || {leaves[i + 1]})" if i + 1 < len(leaves) else leaves[i]
+                          for i in range(0, len(leaves), 2)]
+            return leaves[0]
         if op == "is_nan":
             return f"is_nan({render(args[0])})"
         if op == "is_null":
@@ -1096,6 +1110,9 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) != pa.float64():
                 raise TypeError("log requires a floating-point operand")
             return pa.float64()
+        if op == "in_list":
+            dtype(args[0])
+            return pa.bool_()
         if op in ("floordiv", "floormod"):
             if any(dtype(arg) not in (pa.int64(), pa.int32()) for arg in args):
                 raise NotImplementedError(f"{op} requires integer operands")

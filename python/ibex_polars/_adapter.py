@@ -15,7 +15,7 @@ import os
 import re
 import warnings
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -92,6 +92,10 @@ def _select_columns(frame, names):
         return frame.select(names)
     return frame._append("select", (ibex.lit(0).alias("_ibex_height"),))
 
+
+# The longest literal is_in haystack translated (as a balanced OR tree the
+# engine evaluates as one set lookup).
+_MAX_MEMBERSHIP_VALUES = 65536
 
 # Top-level Parquet column types Ibex's reader cannot open a file with, even
 # when the query reads none of those columns.
@@ -667,6 +671,13 @@ class Adapter:
             original = self.visitor.get_dtype(value.expr)
             if original == pl.Null:
                 expr = _null_literal(value.dtype)
+            elif value.dtype == pl.Boolean and original == pl.Boolean:
+                expr = self.expression(value.expr)
+            elif value.dtype == pl.Boolean and original in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64):
+                # Polars: a number is true when it is not zero (NaN included,
+                # -0.0 not), strict or not; null stays null. An IEEE `!=`.
+                zero = ibex.lit(0.0 if original in (pl.Float32, pl.Float64) else 0)
+                expr = self.expression(value.expr) != zero
             elif value.dtype.base_type() == pl.Decimal and value.options in (0, 1):
                 target = value.dtype
                 child = self.expression(value.expr)
@@ -892,28 +903,11 @@ class Adapter:
                 self.expressions[key] = expr
                 return expr
             if name == "IsIn" and len(value.input) == 2 and len(value.function_data) == 2:
-                collection = self.visitor.view_expression(value.input[1])
-                if (type(collection).__name__ != "Literal" or collection.dtype.base_type() != pl.List
-                        or not isinstance(collection.value, list) or len(collection.value) > 256):
-                    raise NotImplementedError("membership requires a literal list of at most 256 scalar values")
-                child = self.expression(value.input[0])
-                present = None
-                for member in collection.value:
-                    if member is not None:
-                        comparison = Expr("polars_==", (child, ibex.lit(member)))
-                        present = comparison if present is None else present | comparison
-                nulls_equal = value.function_data[1]
-                if type(nulls_equal) is not bool:
-                    raise NotImplementedError("unsupported membership null policy")
-                on_null = (ibex.lit(any(member is None for member in collection.value)) if nulls_equal
-                           else Expr("typed_null", (ibex.lit(False),)))
-                # Equality already propagates null. Keeping the comparison tree
-                # bare also lets the engine recognize a scan membership filter.
-                if present is not None and not nulls_equal:
-                    expr = present
-                else:
-                    expr = Expr("case", (Expr("is_null", (child,)), on_null,
-                                         ibex.lit(False) if present is None else present))
+                try:
+                    expr = self._membership(key, value)
+                except TypeError as error:
+                    # A haystack shape this translation does not read.
+                    raise NotImplementedError(f"unsupported is_in haystack ({error})") from None
                 self.expressions[key] = expr
                 return expr
             args = tuple(self.expression(child) for child in value.input)
@@ -1082,6 +1076,18 @@ class Adapter:
                 if self.visitor.get_dtype(value.input[0]) not in (pl.Boolean, pl.Null):
                     raise NotImplementedError("bitwise not on non-Boolean inputs is not supported yet")
                 expr = ~args[0]
+            elif name in ("Any", "All") and len(args) == 1 and value.function_data[1:] == (True,):
+                # With nulls ignored (Polars' default): any is "some value is
+                # true", all is "no value is false"; both are false/true on no
+                # values. Nulls drop out of the sums. Kleene logic stays refused.
+                if self.visitor.get_dtype(value.input[0]) != pl.Boolean:
+                    raise NotImplementedError(f"{name.lower()} requires Boolean input")
+                if args[0]._aggregate:
+                    raise NotImplementedError(f"{name.lower()} of a reduction is not supported")
+                if name == "Any":
+                    expr = Expr("sum", (Expr("cast", (args[0], pa.int64())),)) > ibex.lit(0)
+                else:
+                    expr = Expr("sum", (Expr("cast", (~args[0], pa.int64())),)) == ibex.lit(0)
             elif name in ("IsNull", "IsNotNull") and len(args) == 1 and args[0]._op == "null":
                 # The untyped null literal (SQL's NULL): a constant answer.
                 expr = ibex.lit(name == "IsNull")
@@ -1198,6 +1204,52 @@ class Adapter:
             wraps = input_type in (pl.Int8, pl.Int16, pl.Int32)
         if wraps and dtype in _INTEGER_LAYOUTS:
             expr = _wrap_integer(expr, dtype)
+        return expr
+
+    def _membership(self, key, value):
+        """is_in against a literal haystack (see the IsIn branch)."""
+        collection = self.visitor.view_expression(value.input[1])
+        members = collection.value if type(collection).__name__ == "Literal" else None
+        if members is not None and not isinstance(members, list):
+            # An imploded Series (is_in(ids.implode())) arrives as a
+            # one-row List series holding the haystack.
+            try:
+                series = pl.Series._from_pyseries(members)
+            except Exception:  # noqa: BLE001 - not a PySeries: unsupported below
+                members = None
+            else:
+                members = series[0].to_list() if series.dtype.base_type() == pl.List and len(series) == 1 \
+                    else series.to_list()
+        if (members is None or collection.dtype.base_type() != pl.List
+                or len(members) > _MAX_MEMBERSHIP_VALUES):
+            raise NotImplementedError(
+                f"membership requires a literal list of at most {_MAX_MEMBERSHIP_VALUES} scalar values")
+        needle = self.visitor.get_dtype(value.input[0])
+        plain = (bool, int, float, str, date)
+        if (needle not in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64, pl.Boolean, pl.String,
+                           pl.Categorical, pl.Date)
+                or not isinstance(members, list)
+                or any(m is not None and (not isinstance(m, plain) or isinstance(m, datetime))
+                       for m in members)):
+            raise NotImplementedError(f"membership of {needle} in this haystack is not supported yet")
+        child = self.expression(value.input[0])
+        # One node for the whole haystack: lowering writes it as a
+        # balanced `x == a || x == b || ...` tree, which the engine
+        # evaluates on one column as a set lookup.
+        values = tuple(dict.fromkeys(m for m in members if m is not None))
+        present = Expr("in_list", (child, values)) if values else None
+        nulls_equal = value.function_data[1]
+        if type(nulls_equal) is not bool:
+            raise NotImplementedError("unsupported membership null policy")
+        on_null = (ibex.lit(any(member is None for member in collection.value)) if nulls_equal
+                   else Expr("typed_null", (ibex.lit(False),)))
+        # Equality already propagates null. Keeping the comparison tree
+        # bare also lets the engine recognize a scan membership filter.
+        if present is not None and not nulls_equal:
+            expr = present
+        else:
+            expr = Expr("case", (Expr("is_null", (child,)), on_null,
+                                 ibex.lit(False) if present is None else present))
         return expr
 
     def _floor_division(self, node, value, divide):

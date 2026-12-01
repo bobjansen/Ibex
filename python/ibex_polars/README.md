@@ -249,7 +249,12 @@ frame-sized scalar repeats, distinct rows, row slices, equality/cross joins,
 numeric inequality joins with a provably singleton input, filtered distinct
 counts over integer/Boolean/string values, Unicode string slices with literal
 offsets and nonnegative literal lengths,
-column-key grouping and sorting. Integer `//` and `%` round toward minus
+column-key grouping and sorting. `is_in` takes a literal list, or an imploded
+Series, of up to 65,536 values; one column against many values runs as a single
+set lookup (a hash set for strings, a binary search for integers), though a
+very long list still costs parsing time (about 0.25 s for 30,000 values).
+`cast(pl.Boolean)` of a number is `x != 0`, and `any()` / `all()` with nulls
+ignored (Polars' default) are supported. Integer `//` and `%` round toward minus
 infinity, as in Polars, through the native `floordiv` and `floormod`, exact over
 all of Int64 (Polars' null for a zero divisor is added unless the divisor is a
 nonzero literal); Float64 `//` and `%` are `floor(x / y)` and

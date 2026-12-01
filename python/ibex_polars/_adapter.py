@@ -1093,6 +1093,11 @@ class Adapter:
             raise NotImplementedError(f"unsupported function {call.function_data}")
         else:
             function = self.expression(function_node)
+            if function._aggregate and function._op == "case":
+                # The grouped update broadcasts reductions and comparisons of
+                # them, not a when/then/otherwise over them (an unsimplified
+                # when(x.count() > 0).then(x.sum())).
+                raise NotImplementedError("conditional expressions over reductions inside over() are not supported yet")
         if function._op == "ordered_edge":
             if ordering:
                 raise NotImplementedError("ordered reduction inside an independently ordered window")
@@ -1724,8 +1729,14 @@ class Adapter:
     def _aggregate_projection(self, frame, fields, *, keys=None, maintain_order=False):
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
-                            "string_length", "byte_length", "is_nan", "time_part", "time_of_day", "==", ">"):
-                return expr._aggregate
+                            "string_length", "byte_length", "is_nan", "time_part", "time_of_day", "==", ">",
+                            # when/then/otherwise over reductions, such as the
+                            # unsimplified count-guarded sum, and its conditions.
+                            "case", "!=", "<", "<=", ">=", "&&", "||", "!",
+                            "polars_==", "polars_!=", "polars_<", "polars_<=", "polars_>", "polars_>="):
+                # Only a function of reductions alone: one that also reads a row
+                # value (sum(x > x.mean())) is the outer reduction's argument.
+                return expr._aggregate and not expr._row_reference
             return any(needs_projection(arg) for arg in expr._args if isinstance(arg, Expr))
         if not any(expr._aggregate and needs_projection(expr) for expr in fields):
             return (frame.select(fields) if keys is None else

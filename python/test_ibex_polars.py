@@ -2866,6 +2866,28 @@ class FilterThenCountTests(unittest.TestCase):
                 query.collect(engine=self.engine)
 
 
+class ConditionsOverReductionsTests(unittest.TestCase):
+    """when/then/otherwise over reductions, as Polars hands it over with
+    expression simplification off (upstream test_count_guarded_sum)."""
+
+    def test_count_guarded_sum_without_simplification(self):
+        engine = IbexEngine()
+        v = pl.col("v")
+        guarded = pl.when(v.count() > 0).then(v.sum()).otherwise(None)
+        no_simplify = pl.QueryOptFlags(simplify_expression=False)
+        for dtype in (pl.Int64, pl.Float64, pl.Int8):
+            frame = pl.DataFrame({"g": [1, 1, 2, 2, 3], "v": [1, None, None, None, 0]}).with_columns(
+                v.cast(dtype)).lazy()
+            for query in (frame.select(guarded), frame.filter(pl.col("g") == 2).select(guarded),
+                          # An empty frame still gives one row, holding null.
+                          frame.clear().select(guarded), frame.group_by("g").agg(guarded)):
+                assert_frame_equal(query.collect(engine=engine, optimizations=no_simplify),
+                                   query.collect(optimizations=no_simplify), check_row_order=False)
+            # Inside over() it is refused before running, not failed during it.
+            with self.assertRaises(NotImplementedError):
+                frame.select(guarded.over("g")).collect(engine=engine, optimizations=no_simplify)
+
+
 class NumericQuantileTests(unittest.TestCase):
     """quantile on Int64/Float64 with every Polars interpolation method."""
 

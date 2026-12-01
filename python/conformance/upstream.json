@@ -142,7 +142,9 @@
       4
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[Int8-UInt32-Int64]": [
+      1,
       2,
+      3,
       4
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[Int16-Int16-Int16]": [
@@ -176,7 +178,9 @@
       4
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[Int16-UInt32-Int64]": [
+      1,
       2,
+      3,
       4
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[Int32-Int32-Int32]": [
@@ -204,7 +208,9 @@
       4
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[Int32-UInt32-Int64]": [
+      1,
       2,
+      3,
       4
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[Int64-Int64-Int64]": [
@@ -226,7 +232,9 @@
       4
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[Int64-UInt32-Int64]": [
+      1,
       2,
+      3,
       4
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[UInt8-UInt8-UInt8]": [
@@ -490,277 +498,555 @@
     ],
     "tests/unit/operations/test_group_by.py::test_agg_first_last_non_null_25405": [
       1,
-      3
+      2,
+      3,
+      4
     ],
     "tests/unit/operations/test_with_columns.py::test_with_columns_zero_width_input_29320": [
       1
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int128-Int16]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int128-Int32]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int128-Int64]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int128-Int8]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int128-UInt16]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int128-UInt8]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int16-Int32]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int16-Int64]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int16-Int8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int16-UInt128]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int16-UInt16]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int16-UInt32]": [
-      3
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int16-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int16-UInt8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int32-Int64]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int32-Int8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int32-UInt128]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int32-UInt16]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int32-UInt32]": [
-      3
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int32-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int32-UInt8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int64-Int8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int64-UInt128]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int64-UInt16]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int64-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int64-UInt8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int8-UInt128]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int8-UInt16]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int8-UInt32]": [
-      3
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int8-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int8-UInt8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt128-UInt16]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt128-UInt8]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt16-UInt32]": [
-      3
+      1,
+      2,
+      3,
+      4
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt16-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt16-UInt8]": [
-      3
+      1,
+      2,
+      3,
+      4
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt32-UInt8]": [
-      3
+      1,
+      2,
+      3,
+      4
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt64-UInt8]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int128-Int16]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int128-Int32]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int128-Int64]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int128-Int8]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int128-UInt16]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int128-UInt8]": [
+      1,
       3,
+      5,
       7
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int16-Int32]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int16-Int64]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int16-Int8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int16-UInt128]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int16-UInt16]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int16-UInt32]": [
-      3
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int16-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int16-UInt8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int32-Int64]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int32-Int8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int32-UInt128]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int32-UInt16]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int32-UInt32]": [
-      3
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int32-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int32-UInt8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int64-Int8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int64-UInt128]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int64-UInt16]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int64-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int64-UInt8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int8-UInt128]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int8-UInt16]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int8-UInt32]": [
-      3
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int8-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int8-UInt8]": [
+      1,
+      2,
       3,
-      7
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt128-UInt16]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt128-UInt8]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt16-UInt32]": [
-      3
+      1,
+      2,
+      3,
+      4
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt16-UInt64]": [
+      1,
       3
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt16-UInt8]": [
-      3
+      1,
+      2,
+      3,
+      4
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt32-UInt8]": [
-      3
+      1,
+      2,
+      3,
+      4
     ],
     "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt64-UInt8]": [
+      1,
       3
     ],
     "tests/unit/operations/test_group_by.py::test_group_by_first_last[Int32-10-True]": [
@@ -1330,16 +1616,19 @@
     ],
     "tests/unit/operations/test_sort.py::test_sort_head_uses_limit[0-1-True-False-in-memory]": [
       1,
+      3,
       4,
       6
     ],
     "tests/unit/operations/test_sort.py::test_sort_head_uses_limit[0-1-True-False-streaming]": [
       1,
+      3,
       4,
       6
     ],
     "tests/unit/operations/test_sort.py::test_sort_head_uses_limit[0-1-True-True-in-memory]": [
       1,
+      3,
       4,
       6,
       7,
@@ -1347,6 +1636,7 @@
     ],
     "tests/unit/operations/test_sort.py::test_sort_head_uses_limit[0-1-True-True-streaming]": [
       1,
+      3,
       4,
       6,
       7,
@@ -2380,6 +2670,1064 @@
       1
     ],
     "tests/unit/operations/test_group_by.py::test_group_by_22328": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int128-UInt32]": [
+      1,
+      3,
+      5,
+      7
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-Int64-UInt32]": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt128-UInt32]": [
+      1,
+      3
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[True-UInt32-UInt64]": [
+      1,
+      3
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int128-UInt32]": [
+      1,
+      3,
+      5,
+      7
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-Int64-UInt32]": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt128-UInt32]": [
+      1,
+      3
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_literal_behavior_matches_nonliteral_behavior[False-UInt32-UInt64]": [
+      1,
+      3
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float32-Int16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float32-Int8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float32-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float32-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[1.5-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float32-Int16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float32-Int8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float32-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float32-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-1.5-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float32-Int16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float32-Int8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float32-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float32-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[2.0-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float32-Int16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float32-Int8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float32-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float32-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-0.0-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float32-Int16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float32-Int8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float32-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float32-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[127.5-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float32-Int16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float32-Int8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float32-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float32-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[-128.5-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float32-Int16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float32-Int8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float32-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float32-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[255.99-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float32-Int16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float32-Int8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float32-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float32-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[256.0-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float32-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float32-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float32-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float64-Int16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float64-Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float64-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float64-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float64-UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float64-UInt32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_matches_nonliteral[9007199254740991.0-Float64-UInt8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[1e+20-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[1e+20-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[-1e+20-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[-1e+20-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[9007199254740992.0-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[9007199254740992.0-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[-9007199254740992.0-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[-9007199254740992.0-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[nan-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[nan-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[inf-Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_float_literal_keeps_cast[inf-Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_is_between_keeps_bound_dtype": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_dyn_int_literal_float_literal[Float32]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_dyn_int_literal_float_literal[Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_int_fractional_literal_prunes_row_groups": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_filter.py::test_agg_function_of_filter_10565": [
+      1
+    ],
+    "tests/unit/operations/test_filter.py::test_filter_zero_width_input_29320": [
+      5,
+      6
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_scalar_key_29583_29760": [
+      4
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_maintain_order_all_nulls_27514[False-False]": [
+      1
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_maintain_order_all_nulls_27514[False-True]": [
+      1
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_maintain_order_all_nulls_27514[True-False]": [
+      1
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_maintain_order_all_nulls_27514[True-True]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_mean_by_dtype[input4-expected4-UInt32-Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input0-expected0-UInt8-Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input1-expected1-Int8-Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input2-expected2-UInt16-Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input3-expected3-Int16-Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input4-expected4-UInt32-Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input5-expected5-Int32-Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input7-expected7-Float32-Float32]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input8-expected8-Float64-Float64]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_shorthands[max-expected4]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_shorthands[median-expected6]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_shorthands[min-expected7]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_shorthands[n_unique-expected8]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_repeat_literal_on_empty[in-memory]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_group_by_repeat_literal_on_empty[streaming]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by.py::test_sorted_group_by_slice": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[mean-String]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[mean-Binary]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[mean-Categorical]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[mean-dtype3]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[mean-dtype4]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[mean-dtype5]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[median-String]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[median-Binary]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[median-Categorical]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[median-dtype9]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[median-dtype10]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[median-dtype11]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[quantile-String]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[quantile-Binary]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[quantile-Categorical]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[quantile-dtype15]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[quantile-dtype16]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[quantile-dtype17]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-String]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-Binary]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-Categorical]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-dtype21]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-dtype22]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-dtype23]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-String]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-Binary]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-Categorical]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-dtype27]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-dtype28]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-dtype29]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-Date]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-dtype31]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-dtype32]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[std-Time]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-Date]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-dtype35]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-dtype36]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_moment_agg_unsupported_dtype_raises_27309[var-Time]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_group_by.py::test_sliced_group_by_maintain_order_30079": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[UInt8-UInt32-UInt32]": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[UInt16-UInt32-UInt32]": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_supertype[UInt32-UInt32-UInt32]": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_fused_arithm[in-memory]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_fused_arithm[streaming]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[in-memory-expr4-Int16]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[in-memory-expr5-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[in-memory-expr6-Int64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[in-memory-expr13-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[in-memory-expr14-Float32]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[streaming-expr4-Int16]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[streaming-expr5-UInt16]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[streaming-expr6-Int64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[streaming-expr13-UInt8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_literal_lhs_arithmetic_schema[streaming-expr14-Float32]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_bool_mul_float_literal_schema_28505": [
+      2
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-i8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-u8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-i64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-f16]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-f32]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-f64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-bool]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-dec]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-lst]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-lit_int]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dur-lit_flt]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-i8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-u8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-i64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-f16]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-f32]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-f64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-bool]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-dec]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-lst]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-lit_int]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[dt-lit_flt]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-i8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-u8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-i64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-f16]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-f32]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-f64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-bool]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-dec]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-lst]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-lit_int]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[d-lit_flt]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-i8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-u8]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-i64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-f16]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-f32]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-f64]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-bool]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-dec]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-lst]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-lit_int]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_numeric_by_temporal_raises[t-lit_flt]": [
+      1
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_truediv_int_literal_float_schema[Float32]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_over_literal_function_and_partition_31006[expr1-expected1]": [
+      1
+    ],
+    "tests/unit/operations/test_window.py::test_over_literal_function_and_partition_31006[expr2-expected2]": [
+      1
+    ],
+    "tests/unit/operations/test_over.py::test_over_multi_key_order_by_directions[in-memory]": [
+      1
+    ],
+    "tests/unit/operations/test_over.py::test_over_multi_key_order_by_directions[streaming]": [
       1
     ]
   },

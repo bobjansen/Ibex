@@ -32,6 +32,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <robin_hood.h>
 #include <span>
@@ -144,6 +145,52 @@ class SharedPyRef {
 
 /// The first Python exception a UDF raised during a query, kept to re-raise
 /// once the query stops. Touched only with the GIL held.
+/// Set on a thread while it runs Python on behalf of a native query: a UDF
+/// call or a streamed batch callback. Such Python must not start another
+/// query: it would wait for the turn its own query holds.
+thread_local bool in_query_callback = false;
+
+/// Marks the current thread as running Python inside a native query.
+class QueryCallbackScope {
+   public:
+    QueryCallbackScope() : outer_(std::exchange(in_query_callback, true)) {}
+    QueryCallbackScope(const QueryCallbackScope&) = delete;
+    auto operator=(const QueryCallbackScope&) -> QueryCallbackScope& = delete;
+    QueryCallbackScope(QueryCallbackScope&&) = delete;
+    auto operator=(QueryCallbackScope&&) -> QueryCallbackScope& = delete;
+    ~QueryCallbackScope() { in_query_callback = outer_; }
+
+   private:
+    bool outer_;
+};
+
+/// One native query at a time in this process. The runtime keeps a single
+/// live query (query_lease.hpp), but the planned script path does not pass
+/// through that lease, and the GIL is released while a query runs, so this
+/// turn is what makes a second thread's query wait for the first, as it did
+/// while the GIL was held. Take it only with the GIL released. From inside a
+/// query's own callback it is refused (`nested()`) rather than waited for.
+class QueryTurn {
+   public:
+    QueryTurn() : nested_(in_query_callback) {
+        if (!nested_) {
+            lock_ = std::unique_lock<std::mutex>(mutex());
+        }
+    }
+    [[nodiscard]] auto nested() const -> bool { return nested_; }
+    static constexpr const char* kNestedMessage =
+        "an Ibex query cannot start inside a Python function that a running query called "
+        "(a UDF or a batch callback)";
+
+   private:
+    static auto mutex() -> std::mutex& {
+        static std::mutex query_mutex;
+        return query_mutex;
+    }
+    bool nested_;
+    std::unique_lock<std::mutex> lock_;
+};
+
 class UdfErrors {
    public:
     UdfErrors() = default;
@@ -1536,6 +1583,7 @@ auto register_udfs(std::vector<PythonUdf>& udfs, ibex::runtime::ExternRegistry& 
                         }
                         PyTuple_SET_ITEM(call_args.get(), static_cast<Py_ssize_t>(i), argument);
                     }
+                    const QueryCallbackScope callback;
                     const OwnedPyObject result(
                         PyObject_CallObject(slot.callable->get(), call_args.get()));
                     if (!result) {
@@ -1584,7 +1632,12 @@ auto run_without_gil(F&& work) -> std::invoke_result_t<F> {
     std::optional<Result> result;
     Py_BEGIN_ALLOW_THREADS;
     try {
-        result.emplace(std::forward<F>(work)());
+        const QueryTurn turn;
+        if (turn.nested()) {
+            result.emplace(std::unexpected(std::string(QueryTurn::kNestedMessage)));
+        } else {
+            result.emplace(std::forward<F>(work)());
+        }
     } catch (const std::exception& error) {
         result.emplace(std::unexpected(std::string(error.what())));
     }
@@ -2016,6 +2069,7 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
         options.chunk_sink =
             [on_batch, &raised](ibex::runtime::Table chunk) -> std::expected<void, std::string> {
             const PyGILState_STATE gil = PyGILState_Ensure();
+            const QueryCallbackScope callback;
             PyObject* batch = export_result_table_or_none(
                 std::make_shared<const ibex::runtime::Table>(std::move(chunk)));
             PyObject* returned = batch == nullptr ? nullptr : PyObject_CallOneArg(on_batch, batch);
@@ -2037,7 +2091,12 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
         std::optional<std::string> thrown;
         Py_BEGIN_ALLOW_THREADS;
         try {
-            result = session.execute(source, std::move(options));
+            const QueryTurn turn;
+            if (turn.nested()) {
+                thrown = QueryTurn::kNestedMessage;
+            } else {
+                result = session.execute(source, std::move(options));
+            }
         } catch (const std::exception& error) {
             thrown = error.what();
         }
@@ -2138,6 +2197,10 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
         ibex::repl::ExecutionResult result;
         Py_BEGIN_ALLOW_THREADS;
         try {
+            const QueryTurn turn;
+            if (turn.nested()) {
+                throw std::runtime_error(QueryTurn::kNestedMessage);
+            }
             result = session.execute(source, std::move(options));
             if (result.ok) {
                 if (result.scalar) {

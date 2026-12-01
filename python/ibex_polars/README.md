@@ -417,8 +417,12 @@ Schema changes require a new query/Engine. Polars may read file metadata during
 planning. `engine.explain(query)` shows the generated Ibex source and prepares
 inputs; Polars' own `query.explain(engine=engine)` shows its optimized plan.
 Floating-point comparisons and sorting translate Polars' NaN total ordering.
-Native evaluation currently holds the GIL; concurrent use is serialized during
-preparation/execution.
+Native evaluation releases the GIL while a query runs, so other Python threads
+keep running and UDFs can be called from Ibex's worker threads. Queries still
+run one at a time per process: a collect from another thread, or on another
+engine, waits for the running query to finish. Translation and preparation
+for one engine are serialized by that engine's lock. A UDF cannot start
+another Ibex query; that raises a `RuntimeError`.
 
 The implementation depends on private plan visitor APIs and requires exactly
 Polars 2.2.0 and visitor version `(16, 2)`. Other versions fail explicitly. This

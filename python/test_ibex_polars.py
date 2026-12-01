@@ -2823,6 +2823,16 @@ class UdfTests(unittest.TestCase):
             else:
                 self.assertEqual(len(calls), 1)
 
+    def test_a_udf_cannot_start_a_query(self):
+        inner = self.frame.select(pl.col("x").sum())
+
+        def nested(x):
+            inner.collect(engine=self.engine)
+            return x
+
+        with self.assertRaisesRegex(RuntimeError, "cannot start inside"):
+            self.frame.select(self.udf(nested, pl.Float64)("x")).collect(engine=self.engine)
+
     def test_result_types(self):
         day = self.udf(lambda x: pl.Series([date(2024, 1, 1)] * len(x)), pl.Date)
         flag = self.udf(lambda x: x.is_null(), pl.Boolean)

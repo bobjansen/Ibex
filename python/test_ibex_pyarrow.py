@@ -558,6 +558,39 @@ def check_udfs() -> None:
     assert addresses == [source.column("v").chunk(0).buffers()[1].address], "argument was copied"
     assert out.column("w").equals(source.column("v"))
 
+    # Queries from two threads take turns, as they did while the GIL was held:
+    # neither fails with "already executing a query". The function sleeps,
+    # releasing the GIL, so overlapping queries would show overlapping spans.
+    import threading
+    import time
+    for entry in ("execute_pipeline", "eval_table"):
+        spans: list[tuple[float, float]] = []
+        failures: list[BaseException] = []
+
+        def slow(x):
+            start = time.perf_counter()
+            time.sleep(0.1)
+            spans.append((start, time.perf_counter()))
+            return x
+
+        def run() -> None:
+            try:
+                getattr(ibex_pyarrow, entry)(
+                    'extern fn __ibex_udf_8(x: Series<Float64>) -> Series<Float64> from "";\n'
+                    "t[update { w = __ibex_udf_8(v) }];", tables={"t": source},
+                    udfs={"__ibex_udf_8": (slow, "Float64")})
+            except BaseException as error:  # noqa: BLE001 - reported below
+                failures.append(error)
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not failures, (entry, failures)
+        (_, first_end), (second_start, _) = sorted(spans)
+        assert second_start >= first_end, entry
+
     # Every entry point takes `udfs`: the streamed and the older eval path.
     batches: list[pa.Table] = []
     ibex_pyarrow.execute_pipeline_stream(decl + "t[update { p = __ibex_udf_1(x) }];",

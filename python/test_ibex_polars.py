@@ -2866,6 +2866,16 @@ class FilterThenCountTests(unittest.TestCase):
                 query.collect(engine=self.engine)
 
 
+class EmptyColumnNameTests(unittest.TestCase):
+    def test_refused_before_running(self):
+        engine = IbexEngine()
+        for query in (pl.LazyFrame({"": [1, 2]}).select(pl.col("")),
+                      pl.LazyFrame({"a": [1, 2]}).select(pl.col("a").alias("")),
+                      pl.LazyFrame({"a": [1, 2]}).with_columns(pl.col("a").alias(""))):
+            with self.assertRaisesRegex(NotImplementedError, "empty column names"):
+                query.collect(engine=engine)
+
+
 class ConditionsOverReductionsTests(unittest.TestCase):
     """when/then/otherwise over reductions, as Polars hands it over with
     expression simplification off (upstream test_count_guarded_sum)."""

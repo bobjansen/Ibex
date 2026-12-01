@@ -123,8 +123,11 @@ class Expr:
 
 
 def _identifier(name):
-    if not isinstance(name, str) or not name:
-        raise TypeError("column names must be non-empty strings")
+    if not isinstance(name, str):
+        raise TypeError("column names must be strings")
+    if not name:
+        # Polars allows "", but Ibex's Arrow import and its identifiers do not.
+        raise NotImplementedError("empty column names are not supported yet")
     if any(char in name for char in ("`", "\n", "\r", "\0")) or "${" in name:
         raise NotImplementedError("this prototype cannot represent that column name safely")
     return "`" + name + "`"

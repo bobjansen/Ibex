@@ -6,9 +6,11 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/interop/arrow_c_data.hpp>
 #include <ibex/ir/expr_predicates.hpp>
-#include "ibex/core/time.hpp"
+
 #include <chrono>
 #include <stdexcept>
+
+#include "ibex/core/time.hpp"
 #ifdef IBEX_HAS_PARQUET_BACKEND
 #include <ibex/parquet/backend.hpp>
 #endif
@@ -405,7 +407,8 @@ auto wrap_arrow_export(const std::shared_ptr<const ibex::runtime::Table>& table)
     return capsules;
 }
 
-auto import_pyarrow_table(PyObject const* schema_capsule, PyObject const* array_capsule) -> PyObject* {
+auto import_pyarrow_table(PyObject const* schema_capsule, PyObject const* array_capsule)
+    -> PyObject* {
     PyObject* pyarrow = PyImport_ImportModule("pyarrow");
     if (pyarrow == nullptr) {
         return nullptr;
@@ -968,7 +971,8 @@ auto build_column_from_sequence(const std::string& column_name, PyObject* sequen
     PyObject* const* items = PySequence_Fast_ITEMS(fast.get());
     bool has_nulls = false;
 
-    auto const build_validity = [&](ibex::runtime::ValidityBitmap& validity, Py_ssize_t i, bool valid) {
+    auto const build_validity = [&](ibex::runtime::ValidityBitmap& validity, Py_ssize_t i,
+                                    bool valid) {
         if (!has_nulls && !valid) {
             has_nulls = true;
             validity.assign(static_cast<std::size_t>(size), true);
@@ -1038,8 +1042,9 @@ auto build_column_from_sequence(const std::string& column_name, PyObject* sequen
                     build_validity(validity, i, false);
                     continue;
                 }
-                double const value = PyFloat_Check(item) ? PyFloat_AsDouble(item)
-                                                   : static_cast<double>(PyLong_AsLongLong(item));
+                double const value = PyFloat_Check(item)
+                                         ? PyFloat_AsDouble(item)
+                                         : static_cast<double>(PyLong_AsLongLong(item));
                 if (PyErr_Occurred()) {
                     auto const message = current_python_error_message();
                     PyErr_Clear();
@@ -1195,7 +1200,8 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
         }
     }
 
-    OwnedPyObject const capsules(PyObject_CallMethod(arrow_source.get(), "__arrow_c_array__", nullptr));
+    OwnedPyObject const capsules(
+        PyObject_CallMethod(arrow_source.get(), "__arrow_c_array__", nullptr));
     if (!capsules) {
         auto const message = current_python_error_message();
         PyErr_Clear();
@@ -1214,7 +1220,8 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
 
     PyObject* schema_capsule = PySequence_Fast_GET_ITEM(fast_capsules.get(), 0);
     PyObject* array_capsule = PySequence_Fast_GET_ITEM(fast_capsules.get(), 1);
-    auto const* schema = static_cast<ArrowSchema*>(PyCapsule_GetPointer(schema_capsule, "arrow_schema"));
+    auto const* schema =
+        static_cast<ArrowSchema*>(PyCapsule_GetPointer(schema_capsule, "arrow_schema"));
     auto* array = static_cast<ArrowArray*>(PyCapsule_GetPointer(array_capsule, "arrow_array"));
     if (schema == nullptr || array == nullptr) {
         auto const message = current_python_error_message();
@@ -2609,52 +2616,80 @@ PyObject* py_accepts_regex(PyObject* /*self*/, PyObject* object) {
 PyMethodDef kModuleMethods[] = {
     {"accepts_regex", py_accepts_regex, METH_O,
      "Check whether the native RE2 runtime accepts a pattern."},
-    {.ml_name="left_row_mask", .ml_meth=py_left_row_mask, .ml_flags=METH_VARARGS,
-     .ml_doc=PyDoc_STR("left_row_mask(numbers, height): Arrow bitmap of the rows a strictly increasing "
-               "int64 buffer names, or None.")},
-    {.ml_name="bind_string_replace", .ml_meth=py_bind_string_replace, .ml_flags=METH_VARARGS,
-     .ml_doc="Prepare a literal string replacement."},
-    {.ml_name="bind_membership", .ml_meth=py_bind_membership, .ml_flags=METH_O,
-     .ml_doc="Prepare a native literal membership predicate."},
-    {.ml_name="bind_table", .ml_meth=py_bind_table, .ml_flags=METH_O,
-     .ml_doc=PyDoc_STR("Prepare and retain an immutable native input once for repeated pipelines.")},
-    {.ml_name="execute_pipeline", .ml_meth=_PyCFunction_CAST(py_execute_pipeline), .ml_flags=METH_VARARGS | METH_KEYWORDS,
-     .ml_doc=PyDoc_STR("Execute a pipeline, returning an Arrow table or a standalone sink row count.")},
+    {.ml_name = "left_row_mask",
+     .ml_meth = py_left_row_mask,
+     .ml_flags = METH_VARARGS,
+     .ml_doc =
+         PyDoc_STR("left_row_mask(numbers, height): Arrow bitmap of the rows a strictly increasing "
+                   "int64 buffer names, or None.")},
+    {.ml_name = "bind_string_replace",
+     .ml_meth = py_bind_string_replace,
+     .ml_flags = METH_VARARGS,
+     .ml_doc = "Prepare a literal string replacement."},
+    {.ml_name = "bind_membership",
+     .ml_meth = py_bind_membership,
+     .ml_flags = METH_O,
+     .ml_doc = "Prepare a native literal membership predicate."},
+    {.ml_name = "bind_table",
+     .ml_meth = py_bind_table,
+     .ml_flags = METH_O,
+     .ml_doc =
+         PyDoc_STR("Prepare and retain an immutable native input once for repeated pipelines.")},
+    {.ml_name = "execute_pipeline",
+     .ml_meth = _PyCFunction_CAST(py_execute_pipeline),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc =
+         PyDoc_STR("Execute a pipeline, returning an Arrow table or a standalone sink row count.")},
 #ifdef IBEX_HAS_PARQUET_BACKEND
-    {.ml_name="execute_pipeline_parquet", .ml_meth=_PyCFunction_CAST(py_execute_pipeline_parquet),
-     .ml_flags=METH_VARARGS | METH_KEYWORDS, .ml_doc="Execute a pipeline and stream its result to Parquet."},
+    {.ml_name = "execute_pipeline_parquet",
+     .ml_meth = _PyCFunction_CAST(py_execute_pipeline_parquet),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = "Execute a pipeline and stream its result to Parquet."},
 #endif
-    {.ml_name="execute_pipeline_stream", .ml_meth=_PyCFunction_CAST(py_execute_pipeline_stream),
-     .ml_flags=METH_VARARGS | METH_KEYWORDS,
-     .ml_doc=PyDoc_STR("Execute a complete pipeline, passing each result chunk to on_batch as a "
-               "pyarrow.Table while it runs.")},
-    {.ml_name="create_session", .ml_meth=_PyCFunction_CAST(py_create_session), .ml_flags=METH_VARARGS | METH_KEYWORDS,
-     .ml_doc=PyDoc_STR("Create a persistent Ibex session for repeated evaluation.")},
-    {.ml_name="reset_session", .ml_meth=_PyCFunction_CAST(py_reset_session), .ml_flags=METH_VARARGS | METH_KEYWORDS,
-     .ml_doc=PyDoc_STR("Reset a persistent Ibex session.")},
-    {.ml_name="eval_table", .ml_meth=_PyCFunction_CAST(py_eval_table), .ml_flags=METH_VARARGS | METH_KEYWORDS,
-     .ml_doc=PyDoc_STR("Evaluate an Ibex source string and return a pyarrow.Table.")},
-    {.ml_name="eval_file", .ml_meth=_PyCFunction_CAST(py_eval_file), .ml_flags=METH_VARARGS | METH_KEYWORDS,
-     .ml_doc=PyDoc_STR("Evaluate an Ibex file and return a pyarrow.Table.")},
-    {.ml_name="session_eval_table", .ml_meth=_PyCFunction_CAST(py_session_eval_table), .ml_flags=METH_VARARGS | METH_KEYWORDS,
-     .ml_doc=PyDoc_STR("Evaluate an Ibex source string within a persistent session and return a "
-               "pyarrow.Table or None.")},
-    {.ml_name="session_eval_file", .ml_meth=_PyCFunction_CAST(py_session_eval_file), .ml_flags=METH_VARARGS | METH_KEYWORDS,
-     .ml_doc=PyDoc_STR(
+    {.ml_name = "execute_pipeline_stream",
+     .ml_meth = _PyCFunction_CAST(py_execute_pipeline_stream),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = PyDoc_STR("Execute a complete pipeline, passing each result chunk to on_batch as a "
+                         "pyarrow.Table while it runs.")},
+    {.ml_name = "create_session",
+     .ml_meth = _PyCFunction_CAST(py_create_session),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = PyDoc_STR("Create a persistent Ibex session for repeated evaluation.")},
+    {.ml_name = "reset_session",
+     .ml_meth = _PyCFunction_CAST(py_reset_session),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = PyDoc_STR("Reset a persistent Ibex session.")},
+    {.ml_name = "eval_table",
+     .ml_meth = _PyCFunction_CAST(py_eval_table),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = PyDoc_STR("Evaluate an Ibex source string and return a pyarrow.Table.")},
+    {.ml_name = "eval_file",
+     .ml_meth = _PyCFunction_CAST(py_eval_file),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = PyDoc_STR("Evaluate an Ibex file and return a pyarrow.Table.")},
+    {.ml_name = "session_eval_table",
+     .ml_meth = _PyCFunction_CAST(py_session_eval_table),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = PyDoc_STR("Evaluate an Ibex source string within a persistent session and return a "
+                         "pyarrow.Table or None.")},
+    {.ml_name = "session_eval_file",
+     .ml_meth = _PyCFunction_CAST(py_session_eval_file),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = PyDoc_STR(
          "Evaluate an Ibex file within a persistent session and return a pyarrow.Table or None.")},
-    {.ml_name=nullptr, .ml_meth=nullptr, .ml_flags=0, .ml_doc=nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr},
 };
 
 PyModuleDef kModuleDef = {
-    .m_base=PyModuleDef_HEAD_INIT,
-    .m_name="ibex_pyarrow",
-    .m_doc="PyArrow bridge for evaluating Ibex tables.",
-    .m_size=-1,
-    .m_methods=kModuleMethods,
-    .m_slots=nullptr,
-    .m_traverse=nullptr,
-    .m_clear=nullptr,
-    .m_free=nullptr,
+    .m_base = PyModuleDef_HEAD_INIT,
+    .m_name = "ibex_pyarrow",
+    .m_doc = "PyArrow bridge for evaluating Ibex tables.",
+    .m_size = -1,
+    .m_methods = kModuleMethods,
+    .m_slots = nullptr,
+    .m_traverse = nullptr,
+    .m_clear = nullptr,
+    .m_free = nullptr,
 };
 
 }  // namespace

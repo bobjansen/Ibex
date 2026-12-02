@@ -479,8 +479,9 @@ auto like_predicate_column(const Expr& expr) -> const std::string* {
         return nullptr;
     }
     const auto* call = std::get_if<CallExpr>(&expr.node);
-    if (call == nullptr || call->callee != "like" || call->args.size() != 2 ||
-        !call->named_args.empty() || call->args[0] == nullptr || call->args[1] == nullptr) {
+    if (call == nullptr || (call->callee != "like" && call->callee != "contains_fragments") ||
+        call->args.size() != 2 || !call->named_args.empty() || call->args[0] == nullptr ||
+        call->args[1] == nullptr) {
         return nullptr;
     }
     if (std::get_if<Literal>(&call->args[1]->node) == nullptr) {

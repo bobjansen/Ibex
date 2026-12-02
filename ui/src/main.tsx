@@ -195,6 +195,11 @@ const BUILTINS: Builtin[] = [
     summary: "nearest / bankers / floor / ceil / trunc.",
   },
   {
+    name: "contains_fragments",
+    signature: "contains_fragments(value, pattern) -> Bool",
+    summary: "Find ordered literals with line-feed-free .* gaps.",
+  },
+  {
     name: "like",
     signature: "like(value, pattern) -> Bool",
     summary: "SQL-LIKE match: % any run, _ one char.",

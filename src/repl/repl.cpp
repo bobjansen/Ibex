@@ -2006,6 +2006,11 @@ constexpr auto kBuiltinDocs = std::to_array<BuiltinDoc>({
      .signature = "round(value, mode) -> Int64",
      .summary = "Round Float64 using nearest/bankers/floor/ceil/trunc.",
      .example = "round(2.5, Bankers)"},
+    {.name = "contains_fragments",
+     .signature = "contains_fragments(value, pattern) -> Bool",
+     .summary =
+         "Find literal fragments in order. A .* gap can span any characters except a line feed.",
+     .example = "parts[filter contains_fragments(p_name, \"forest.*green\")]"},
     {.name = "like",
      .signature = "like(value, pattern) -> Bool",
      .summary = "SQL-LIKE match over the whole string: % is any run of characters, _ is one, "

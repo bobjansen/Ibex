@@ -4512,6 +4512,7 @@ extern implementations. The recommended path for custom scalar logic is
 | `floormod(a, b)` | `(Int64, Int64) -> Int64` (remainder with the divisor's sign; see below) |
 | `is_nan(x)`     | `Float64 -> Bool`                  |
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
+| `contains_fragments(s, pattern)` | `(String, String) -> Bool` (ordered literal search, see below) |
 | `length(s)` | `String -> Int64` (Unicode code-point count, see below) |
 | `byte_length(s)` | `String -> Int64` (UTF-8 byte count, see below) |
 | `substring(s, start[, len])` | `(String, Int[, Int]) -> String` (0-based codepoint slice, see below) |
@@ -4626,6 +4627,15 @@ Semantics:
 
 Case-insensitive matching, regular expressions, and collation are deliberately
 out of scope.
+
+#### Ordered literal search
+
+`contains_fragments(s, pattern)` searches anywhere in `s` for non-overlapping
+literal fragments in order. The separator `.*` admits zero or more characters
+except a line feed. Every other character in the pattern is literal, including
+an explicit line feed. A match can begin on any line. An empty pattern matches
+every non-null string. Matching is case-sensitive and either null argument
+produces null. The pattern may be a scalar or a String column.
 
 #### String Length — `length` and `byte_length`
 

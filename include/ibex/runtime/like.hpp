@@ -36,13 +36,14 @@ struct LikeToken {
 };
 
 enum class LikeKind : std::uint8_t {
-    MatchAll,   // "%"
-    Exact,      // no wildcard
-    Prefix,     // "abc%"
-    Suffix,     // "%abc"
-    Contains,   // "%abc%"
-    Fragments,  // literals separated by `%`, no `_`: "%special%requests%", "a%b%c"
-    General,    // anything with `_`
+    MatchAll,       // "%"
+    Exact,          // no wildcard
+    Prefix,         // "abc%"
+    Suffix,         // "%abc"
+    Contains,       // "%abc%"
+    Fragments,      // literals separated by `%`, no `_`: "%special%requests%", "a%b%c"
+    General,        // anything with `_`
+    LineFragments,  // ordered literal fragments with line-feed-free gaps
 };
 
 struct LikePattern {
@@ -146,6 +147,87 @@ struct LikePattern {
         out.kind = LikeKind::Contains;
     }
     return out;
+}
+
+// contains_fragments searches anywhere in the input. Only .* is special.
+[[nodiscard]] inline auto compile_string_pattern(std::string_view function,
+                                                 std::string_view pattern)
+    -> std::expected<LikePattern, std::string> {
+    if (function == "like") {
+        return compile_like_pattern(pattern);
+    }
+    LikePattern out;
+    for (;;) {
+        const auto wildcard = pattern.find(".*");
+        if (const auto part = pattern.substr(0, wildcard); !part.empty()) {
+            out.fragments.emplace_back(part);
+        }
+        if (wildcard == std::string_view::npos) {
+            break;
+        }
+        pattern.remove_prefix(wildcard + 2);
+    }
+    if (out.fragments.empty()) {
+        out.kind = LikeKind::MatchAll;
+    } else if (out.fragments.size() == 1) {
+        out.kind = LikeKind::Contains;
+        out.text = std::move(out.fragments.front());
+    } else {
+        out.kind = LikeKind::LineFragments;
+    }
+    return out;
+}
+
+[[nodiscard]] inline bool match_line_fragments(std::string_view text,
+                                               const std::vector<std::string>& parts) {
+    // Fast path for the common two-fragment search. Inspect the gap only
+    // when both literals exist. A later line may still match after a failed gap.
+    if (parts.size() == 2) {
+        const auto first = text.find(parts.front());
+        if (first == std::string_view::npos) {
+            return false;
+        }
+        const auto end = first + parts.front().size();
+        const auto second = text.find(parts.back(), end);
+        if (second == std::string_view::npos) {
+            return false;
+        }
+        if (!text.substr(end, second - end).contains('\n')) {
+            return true;
+        }
+        text.remove_prefix(text.find('\n', first) + 1);
+    }
+    std::size_t start = 0;
+    while ((start = text.find(parts.front(), start)) != std::string_view::npos) {
+        auto end = start + parts.front().size();
+        bool matched = true;
+        for (std::size_t i = 1; i < parts.size(); ++i) {
+            const auto line_end = text.find('\n', end);
+            // The gap ends by the line feed, but the next literal itself
+            // may contain one. Bound the search before retrying on later lines.
+            auto window = text.substr(end);
+            if (line_end != std::string_view::npos) {
+                window = window.substr(
+                    0, line_end - end + std::min(parts[i].size(), text.size() - line_end));
+            }
+            const auto at = window.find(parts[i]);
+            if (at == std::string_view::npos) {
+                if (line_end == std::string_view::npos) {
+                    return false;
+                }
+                // All candidates starting on this line consume the same number
+                // of literal line feeds before this gap.
+                start = text.find('\n', start) + 1;
+                matched = false;
+                break;
+            }
+            end += at + parts[i].size();
+        }
+        if (matched) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // `%`-separated literals: match each fragment at its earliest possible position.
@@ -258,6 +340,8 @@ struct LikePattern {
             return value.contains(pattern.text);
         case LikeKind::Fragments:
             return like_match_fragments(pattern, value);
+        case LikeKind::LineFragments:
+            return match_line_fragments(value, pattern.fragments);
         case LikeKind::General:
             return like_match_general(pattern.tokens, value);
     }

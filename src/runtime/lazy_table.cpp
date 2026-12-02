@@ -521,8 +521,8 @@ auto as_string_predicate(const ir::Expr& expr, bool negated)
                                           .negated = negated != (cmp->op == ir::CompareOp::Ne)}};
     }
     const auto* call = std::get_if<ir::CallExpr>(&expr.node);
-    if (call == nullptr || call->callee != "like" || call->args.size() != 2 ||
-        !call->named_args.empty()) {
+    if (call == nullptr || (call->callee != "like" && call->callee != "contains_fragments") ||
+        call->args.size() != 2 || !call->named_args.empty()) {
         return std::nullopt;
     }
     const auto* column = call->args[0] == nullptr ? nullptr : ir::as_column_ref(*call->args[0]);
@@ -535,7 +535,7 @@ auto as_string_predicate(const ir::Expr& expr, bool negated)
     if (pattern == nullptr) {
         return std::nullopt;
     }
-    auto compiled = compile_like_pattern(*pattern);
+    auto compiled = compile_string_pattern(call->callee, *pattern);
     if (!compiled) {
         return std::nullopt;
     }

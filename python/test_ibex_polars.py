@@ -1100,6 +1100,44 @@ class EngineTests(unittest.TestCase):
             self.equal(source.filter(~predicate))
             self.equal(source.select(pl.col("s").first().str.contains("foo.*bar")))
             self.equal(source.select(pl.col("s").str.contains("foo\nbar.*baz|bar.*foo")))
+            self.equal(source.select(pl.col("s").str.contains("foo\0.*bar")))
+
+    def test_literal_replacements(self):
+        frame = pl.DataFrame({"s": ["abcab", "é😀", "", None, ".", "a\0b", "aaaa"],
+                              "p": ["ab", "", "", "x", ".", "\0", "aa"],
+                              "r": ["$1", "β", "_", "y", "?", "X", "a"]})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "replace.parquet"
+            frame.write_parquet(path)
+            for source in (frame.lazy(), pl.scan_parquet(path)):
+                text = pl.col("s").str
+                for count in (0, 1, 2, -1):
+                    self.equal(source.select(
+                        text.replace(pl.col("p"), pl.col("r"), n=count, literal=True).alias("both"),
+                        text.replace("", "é", n=count, literal=True).alias("empty"),
+                        pl.lit("abab").str.replace(pl.col("p"), "$1", n=count, literal=True).alias("broadcast")))
+                self.equal(source.with_columns(text.replace_all("a", pl.col("r"), literal=True)))
+                self.equal(source.filter(text.replace_all(".", "", literal=True) == ""))
+                self.equal(source.select(pl.col("s").first().str.replace("ab", "β", literal=True)))
+                self.equal(source.head(0).select(text.replace_all("", "!", literal=True)))
+
+    def test_literal_replacement_nulls_and_limits(self):
+        frame = pl.LazyFrame({"s": ["aa", None, "ba"], "p": ["a", "b", "a"], "r": [None, "x", "z"]})
+        text = pl.col("s").str
+        self.equal(frame.select(text.replace(pl.col("p"), pl.col("r"), literal=True)))
+        self.equal(frame.select(text.replace("a", pl.lit(None, dtype=pl.String), literal=True)))
+        # Polars' in-memory kernel distinguishes one replacement from a column.
+        query = frame.select(text.replace_all("a", pl.col("r"), literal=True))
+        assert_frame_equal(query.collect(engine=self.engine), query.collect(engine="in-memory"))
+        self.assertEqual(query.collect(engine=self.engine)["s"].to_list(), ["aa", None, "bz"])
+        for query, message in (
+            (frame.select(text.replace_all(pl.col("p"), pl.col("r"), literal=True)), "value cannot be 'null'"),
+            (frame.select(text.replace(pl.col("r"), "x", n=0, literal=True)), "pattern cannot be 'null'"),
+            (frame.select(text.replace("a", pl.col("r"), n=2, literal=True)), "n > 1"),
+        ):
+            for engine in ("in-memory", self.engine):
+                with self.assertRaisesRegex(pl.exceptions.ComputeError, message):
+                    query.collect(engine=engine)
 
     def test_string_slice_and_literal_alternatives(self):
         frame = pl.DataFrame({"s": ["13-123", "31-456", "99-789", "αβγ", "😀éabc", "", None,

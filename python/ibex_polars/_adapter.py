@@ -937,6 +937,17 @@ class Adapter:
                     raise NotImplementedError(f"unsupported closed interval {closed}")
                 expr = Expr("polars_>=" if closed in ("left", "both") else "polars_>", (args[0], args[1])) & Expr(
                     "polars_<=" if closed in ("right", "both") else "polars_<", (args[0], args[2]))
+            elif (name == "Replace" and len(args) == 3 and len(value.function_data) == 3
+                  and value.function_data[2] is True):
+                limit = value.function_data[1]
+                pattern, replacement = args[1:]
+                null_ops = ("null", "typed_null")
+                fixed_value = replacement._op in (*null_ops, "lit")
+                if pattern._op in null_ops and (fixed_value or limit == 1 or limit < 0):
+                    raise pl.exceptions.ComputeError("pattern cannot be 'null' in 'replace' expression")
+                if pattern._op == "lit" and replacement._op in null_ops and limit < 0:
+                    raise pl.exceptions.ComputeError("value cannot be 'null' in 'replace' expression")
+                expr = Expr("string_replace", (*args, limit))
             elif name in ("StartsWith", "EndsWith", "Contains") and len(args) == 2:
                 pattern = self.visitor.view_expression(value.input[1])
                 if type(pattern).__name__ != "Literal" or pattern.dtype != pl.String or not isinstance(pattern.value, str):
@@ -957,16 +968,16 @@ class Adapter:
                 regex = name == "Contains" and not value.function_data[1]
                 # An unanchored search can match leading and trailing .* with
                 # zero characters. Between literals, .* must stop at a line feed.
-                if regex and any(sum(bool(part) for part in alt.split(".*")) > 1 for alt in alternatives):
-                    expr = Expr("regex_contains", (args[0], pattern.value))
-                else:
-                    expr = None
-                    for alternative in alternatives:
+                expr = None
+                for alternative in alternatives:
+                    if regex and sum(bool(part) for part in alternative.split(".*")) > 1:
+                        match = Expr("contains_fragments", (args[0], alternative))
+                    else:
                         literal = alternative.replace(".*", "") if regex else alternative
                         escaped = "".join("\\" + char if char in "\\%_" else char for char in literal)
                         wildcard = ("%" if name != "StartsWith" else "") + escaped + ("%" if name != "EndsWith" else "")
                         match = Expr("like", (args[0], ibex.lit(wildcard)))
-                        expr = match if expr is None else expr | match
+                    expr = match if expr is None else expr | match
             elif name == "Slice" and len(args) == 3 and len(value.function_data) == 1:
                 if self.visitor.get_dtype(value.input[0]) != pl.String:
                     raise NotImplementedError("string slicing requires String input")
@@ -1518,7 +1529,7 @@ class Adapter:
         # min(case { p => x, else => null })) or a column function's result:
         # compute such an operand into a column first.
         def needs_column(expr):
-            return expr._op in ("udf", "regex_contains", "case", "in_list") or any(
+            return expr._op in ("udf", "contains_fragments", "string_replace", "case", "in_list") or any(
                 isinstance(arg, Expr) and needs_column(arg) for arg in expr._args)
 
         def prepare_udf_operand(expr):
@@ -1959,7 +1970,7 @@ class Adapter:
 
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
-                            "string_length", "byte_length", "regex_contains", "is_nan", "time_part", "time_of_day", "==", ">",
+                            "string_length", "byte_length", "contains_fragments", "string_replace", "is_nan", "time_part", "time_of_day", "==", ">",
                             # when/then/otherwise over reductions, such as the
                             # unsimplified count-guarded sum, and its conditions.
                             "case", "!=", "<", "<=", ">=", "&&", "||", "!", "is_null",

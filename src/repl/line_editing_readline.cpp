@@ -94,6 +94,7 @@ constexpr auto kCompletionBuiltins = std::to_array<std::string_view>({
     "last",
     "lead",
     "like",
+    "contains_fragments",
     "log",
     "matmul",
     "max",

@@ -52,3 +52,6 @@ parts[filter like(p_name, "%green%") && p_size < 3];
 let needle = "%BRASS";
 print("pattern from a scalar binding:");
 parts[filter like(p_type, needle), select { p_name, p_type }];
+
+// Search anywhere for ordered fragments. The .* gap stops at a line feed.
+parts[filter contains_fragments(p_name, "forest.*plate")];

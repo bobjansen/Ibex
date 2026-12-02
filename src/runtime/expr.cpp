@@ -449,13 +449,13 @@ auto resolve_like_arg(const ir::Expr& expr, const Table& input, const ScalarRegi
     if (const auto* lit = std::get_if<ir::Literal>(&expr.node)) {
         const auto* text = std::get_if<std::string>(&lit->value);
         if (text == nullptr) {
-            return std::unexpected("like: arguments must be String");
+            return std::unexpected("arguments must be String");
         }
         return LikeArg{.scalar = *text};
     }
     const auto* ref = std::get_if<ir::ColumnRef>(&expr.node);
     if (ref == nullptr) {
-        return std::unexpected("like: arguments must be columns, string literals, or scalars");
+        return std::unexpected("arguments must be columns, string literals, or scalars");
     }
     if (const auto* entry = ref->lexical ? nullptr : input.find_entry(ref->name);
         entry != nullptr) {
@@ -469,21 +469,21 @@ auto resolve_like_arg(const ir::Expr& expr, const Table& input, const ScalarRegi
             arg.categorical = cat;
             return arg;
         }
-        return std::unexpected("like: column '" + ref->name + "' is not a String column");
+        return std::unexpected("column '" + ref->name + "' is not a String column");
     }
     if (scalars != nullptr) {
         if (const auto it = scalars->find(ref->name); it != scalars->end()) {
             const auto* text = std::get_if<std::string>(&it->second);
             if (text == nullptr) {
-                return std::unexpected("like: arguments must be String");
+                return std::unexpected("arguments must be String");
             }
             return LikeArg{.scalar = *text};
         }
     }
     if (ref->lexical) {
-        return std::unexpected("like: '^" + ref->name + "' does not resolve to a lexical binding");
+        return std::unexpected("'^" + ref->name + "' does not resolve to a lexical binding");
     }
-    return std::unexpected("like: unknown column '" + ref->name + "'");
+    return std::unexpected("unknown column '" + ref->name + "'");
 }
 
 // like(value, pattern) over whole columns: compile the pattern once, then scan.
@@ -492,15 +492,15 @@ auto resolve_like_arg(const ir::Expr& expr, const Table& input, const ScalarRegi
 auto like_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
                  const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
     if (call.args.size() != 2) {
-        return std::unexpected("like: expected 2 arguments (value, pattern)");
+        return std::unexpected(call.callee + ": expected 2 arguments (value, pattern)");
     }
     auto value = resolve_like_arg(*call.args[0], input, ctx.scalars);
     if (!value) {
-        return std::unexpected(value.error());
+        return std::unexpected(call.callee + ": " + value.error());
     }
     auto pattern = resolve_like_arg(*call.args[1], input, ctx.scalars);
     if (!pattern) {
-        return std::unexpected(pattern.error());
+        return std::unexpected(call.callee + ": " + pattern.error());
     }
 
     Column<bool> out;
@@ -508,7 +508,7 @@ auto like_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
     const bool scalar_pattern = pattern->dense == nullptr && pattern->categorical == nullptr;
 
     if (scalar_pattern) {
-        auto compiled = compile_like_pattern(pattern->scalar);
+        auto compiled = compile_string_pattern(call.callee, pattern->scalar);
         if (!compiled) {
             return std::unexpected(compiled.error());
         }
@@ -552,7 +552,7 @@ auto like_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
             const std::string_view pattern_text =
                 pattern->dense != nullptr ? (*pattern->dense)[i] : (*pattern->categorical)[i];
             if (!have_cached || pattern_text != cached_text) {
-                auto compiled = compile_like_pattern(pattern_text);
+                auto compiled = compile_string_pattern(call.callee, pattern_text);
                 if (!compiled) {
                     return std::unexpected(compiled.error());
                 }
@@ -1404,31 +1404,36 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
         // column kernel (compile the pattern once, scan) is the fast path for
         // the bare column-and-literal form; this eval is the semantic reference
         // and handles computed arguments.
-        m.emplace("like",
-                  BuiltinFn{
-                      .min_args = 2,
-                      .max_args = 2,
-                      .scalar_kernel = ScalarKernel::Like,
-                      .infer = [](std::string_view, const std::vector<ExprType>& a) -> IT {
-                          if (a[0] != ExprType::String || a[1] != ExprType::String) {
-                              return std::unexpected("like: both arguments must be String");
-                          }
-                          return ExprType::Bool;
-                      },
-                      .exec = ScalarExec{.eval = [](std::string_view,
-                                                    const std::vector<ScalarValue>& a) -> IV {
-                          const auto* value = std::get_if<std::string>(a.data());
-                          const auto* pattern = std::get_if<std::string>(&a[1]);
-                          if (value == nullptr || pattern == nullptr) {
-                              return std::unexpected("like: both arguments must be String");
-                          }
-                          auto compiled = compile_like_pattern(*pattern);
-                          if (!compiled) {
-                              return std::unexpected(compiled.error());
-                          }
-                          return ScalarValue{like_match(*compiled, *value)};
-                      }},
-                  });
+        for (const auto* name : {"like", "contains_fragments"}) {
+            m.emplace(
+                name,
+                BuiltinFn{
+                    .min_args = 2,
+                    .max_args = 2,
+                    .scalar_kernel = ScalarKernel::Like,
+                    .infer = [](std::string_view function, const std::vector<ExprType>& a) -> IT {
+                        if (a[0] != ExprType::String || a[1] != ExprType::String) {
+                            return std::unexpected(std::string(function) +
+                                                   ": both arguments must be String");
+                        }
+                        return ExprType::Bool;
+                    },
+                    .exec = ScalarExec{.eval = [](std::string_view function,
+                                                  const std::vector<ScalarValue>& a) -> IV {
+                        const auto* value = std::get_if<std::string>(a.data());
+                        const auto* pattern = std::get_if<std::string>(&a[1]);
+                        if (value == nullptr || pattern == nullptr) {
+                            return std::unexpected(std::string(function) +
+                                                   ": both arguments must be String");
+                        }
+                        auto compiled = compile_string_pattern(function, *pattern);
+                        if (!compiled) {
+                            return std::unexpected(compiled.error());
+                        }
+                        return ScalarValue{like_match(*compiled, *value)};
+                    }},
+                });
+        }
 
         // substring(s, start[, length]): a Unicode-codepoint slice with Polars
         // `str.slice` semantics — start is 0-based and may be negative (from the

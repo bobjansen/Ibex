@@ -186,6 +186,10 @@
       recovered explicitly with <code>coalesce</code>.
     </p>
     <p class="section-sub">
+      Search text with <code>parts[filter contains_fragments(name, "forest.*green")]</code>.
+      The fragments can match anywhere in the value, and the gap stops at a line feed.
+    </p>
+    <p class="section-sub">
       Native functions extend expressions. An <code>extern fn</code> declared
       <code>-&gt; Series&lt;T&gt;</code> is a column function: inside
       <code>select</code>, <code>update</code> or <code>filter</code> it is

@@ -340,11 +340,26 @@ Struct and list columns are intentionally outside the project scope.
 
 Regex-mode `str.contains` supports literal fragments separated by `.*` and up
 to 256 alternatives separated by `|`. A wildcard between fragments matches
-zero or more characters up to a line feed. Ibex evaluates these patterns with
-Arrow’s regex kernel. Literal substring searches use native LIKE with escaped
+zero or more characters up to a line feed. Ibex binds the literal fragments
+once and matches them in its native workers. Literal substring searches use native LIKE with escaped
 `%` and `_` characters. Other regex operators, including anchors,
 character classes, escapes and flags, remain explicitly unsupported. Literal-mode
 `contains`, `starts_with` and `ends_with` retain their ordinary literal behavior.
+
+To reproduce the warmed single-thread string-search comparison from the repository root, run
+
+```bash
+PYTHONPATH=build-release/python:python IBEX_CORES=1 POLARS_MAX_THREADS=1 .venv/bin/python python/bench_polars_string_search.py
+```
+
+`str.replace(..., literal=True)` and `str.replace_all(..., literal=True)` accept
+fixed or per-row patterns and replacements. Replacement strings preserve dollar
+signs. An empty pattern matches at UTF-8 code point boundaries, including both
+ends. A null source stays null. With a fixed pattern and a replacement
+column, Ibex follows Polars’ in-memory rules for null values and replacement
+counts across the full column.
+A fixed source and fixed pattern combined with a replacement column are
+currently unsupported.
 
 Narrow integers are Python-boundary types, not new native runtime variants.
 Resident inputs widen once to Int64 during preparation; Parquet decoding

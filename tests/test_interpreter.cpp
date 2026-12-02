@@ -18102,6 +18102,30 @@ TEST_CASE("like composes with the boolean operators", "[interpreter][like]") {
     CHECK(either->rows() == 2);
 }
 
+TEST_CASE("contains_fragments respects line feeds with dynamic and computed patterns",
+          "[interpreter][like]") {
+    runtime::Table t;
+    t.add_column("v",
+                 Column<std::string>{"foo\nbar", "foo\nfoo bar", "foo\rbar", "a\nbzc", "a|b", ""});
+    t.add_column("pat",
+                 Column<std::string>{"foo.*bar", "foo.*bar", "foo.*bar", "a\nb.*c", "|", ".*"});
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    auto ir = require_ir(
+        "t[update { direct = contains_fragments(v, pat), "
+        "computed = contains_fragments(v, `${pat}`) }];");
+    auto result = runtime::interpret(*ir, registry);
+    REQUIRE(result.has_value());
+    for (const auto* name : {"direct", "computed"}) {
+        const auto* matches = std::get_if<Column<bool>>(result->find(name));
+        REQUIRE(matches != nullptr);
+        REQUIRE(matches->size() == 6);
+        for (std::size_t row = 0; row < matches->size(); ++row) {
+            CHECK((*matches)[row] == (row != 0));
+        }
+    }
+}
+
 TEST_CASE("like evaluates a computed pattern per row", "[interpreter][like]") {
     // A pattern that is neither a bare column nor a literal (here: string
     // interpolation) bypasses the column kernel and runs through the registry's

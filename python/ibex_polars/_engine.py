@@ -387,6 +387,9 @@ def _polars_cast_errors():
     except RuntimeError as error:
         if str(error).startswith("Decimal(): decimal overflow:"):
             raise pl.exceptions.InvalidOperationError(str(error)) from error
+        if ("cannot be 'null' in 'replace' expression" in str(error)
+                or "multivalue replacement with 'n > 1'" in str(error)):
+            raise pl.exceptions.ComputeError(str(error)) from error
         if "decrypt" in str(error) or "encrypted" in str(error):
             # A Parquet file with encrypted columns but a plaintext footer gets
             # past the up-front check; Polars reports this as a ComputeError.

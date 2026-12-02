@@ -16,6 +16,7 @@
 #include <ibex/repl/repl.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/like.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <Python.h>
@@ -23,6 +24,7 @@
 #include <datetime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -729,13 +731,14 @@ auto to_utf8_string(PyObject* obj, const char* context) -> std::expected<std::st
     if (!PyUnicode_Check(obj)) {
         return std::unexpected(std::string(context) + " must be a Python string");
     }
-    const char* utf8 = PyUnicode_AsUTF8(obj);
+    Py_ssize_t length = 0;
+    const char* utf8 = PyUnicode_AsUTF8AndSize(obj, &length);
     if (utf8 == nullptr) {
         auto message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
-    return std::string(utf8);
+    return std::string(utf8, static_cast<std::size_t>(length));
 }
 
 auto parse_plugin_paths(PyObject* plugin_paths_obj)
@@ -1327,7 +1330,160 @@ PyObject* export_result_table_or_none(const std::shared_ptr<const ibex::runtime:
     return py_table;
 }
 
-constexpr auto kMembershipCapsule = "ibex_pyarrow.membership";
+constexpr auto kNativePredicateCapsule = "ibex_pyarrow.native_predicate";
+constexpr auto kNativeStringCapsule = "ibex_pyarrow.native_string";
+
+PyObject* native_column_capsule(ibex::runtime::ExternColumnFn fn, const char* name) {
+    auto owned = std::make_unique<ibex::runtime::ExternColumnFn>(std::move(fn));
+    auto* capsule = PyCapsule_New(owned.get(), name, [](PyObject* cap) {
+        delete static_cast<ibex::runtime::ExternColumnFn*>(
+            PyCapsule_GetPointer(cap, PyCapsule_GetName(cap)));
+    });
+    if (capsule) {
+        (void)owned.release();
+    }
+    return capsule;
+}
+
+// A literal is captured once. Dynamic arguments point into the worker's input range.
+struct StringOperand {
+    std::optional<std::string> literal;
+    std::optional<std::size_t> argument;
+};
+
+struct StringRange {
+    const ibex::Column<std::string>* column = nullptr;
+    const ibex::runtime::ValidityBitmap* validity = nullptr;
+    std::optional<std::string_view> literal;
+
+    [[nodiscard]] auto at(std::size_t row) const -> std::optional<std::string_view> {
+        if (!column) {
+            return literal;
+        }
+        if (validity && !(*validity)[row]) {
+            return std::nullopt;
+        }
+        return (*column)[row];
+    }
+};
+
+auto replace_literal(std::string_view text, std::string_view pattern, std::string_view replacement,
+                     std::int64_t limit, std::string& buffer) -> std::string_view {
+    auto match = text.find(pattern);
+    if (limit == 0 || match == std::string_view::npos) {
+        return text;
+    }
+    buffer.clear();
+    std::size_t copied = 0;
+    for (;;) {
+        buffer.append(text.substr(copied, match - copied));
+        buffer.append(replacement);
+        copied = match + pattern.size();
+        if (limit > 0) {
+            --limit;
+        }
+        if (limit == 0 || (pattern.empty() && match == text.size())) {
+            break;
+        }
+        match = pattern.empty() ? ibex::runtime::like_next_code_point(text, match)
+                                : text.find(pattern, copied);
+        if (match == std::string_view::npos) {
+            break;
+        }
+    }
+    buffer.append(text.substr(copied));
+    return buffer;
+}
+
+PyObject* py_bind_string_replace(PyObject* /*self*/, PyObject* params) {
+    long long limit = 0;
+    PyObject* specs = nullptr;
+    if (!PyArg_ParseTuple(params, "LO!:bind_string_replace", &limit, &PyTuple_Type, &specs)) {
+        return nullptr;
+    }
+    try {
+        std::array<StringOperand, 3> operands;
+        if (PyTuple_Size(specs) != 3) {
+            return set_python_error_from_message(PyExc_ValueError,
+                                                 "replace requires three string operands");
+        }
+        std::size_t dynamic = 0;
+        for (std::size_t i = 0; i < operands.size(); ++i) {
+            auto* spec = PyTuple_GET_ITEM(specs, static_cast<Py_ssize_t>(i));
+            if (spec == Py_Ellipsis) {
+                operands[i].argument = dynamic++;
+            } else if (spec != Py_None) {
+                Py_ssize_t length = 0;
+                const char* data = PyUnicode_AsUTF8AndSize(spec, &length);
+                if (!data) {
+                    return nullptr;
+                }
+                operands[i].literal.emplace(data, static_cast<std::size_t>(length));
+            }
+        }
+        return native_column_capsule(
+            [operands = std::move(operands), limit](
+                const ibex::runtime::ExternArgs& args,
+                std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+                std::array<StringRange, 3> ranges;
+                for (std::size_t i = 0; i < operands.size(); ++i) {
+                    const auto& operand = operands[i];
+                    if (operand.argument) {
+                        const auto column = args.column_as<std::string>(*operand.argument);
+                        if (!column || (*column)->size() != rows) {
+                            return std::unexpected("replace requires matching string columns");
+                        }
+                        ranges[i].column = *column;
+                        ranges[i].validity = args.column_validity(*operand.argument);
+                    } else {
+                        ranges[i].literal = operand.literal;
+                    }
+                }
+                const bool many_values = !operands[1].argument && operands[2].argument && rows != 1;
+                const bool needs_pattern = !many_values || limit != 0;
+                if (many_values && limit > 1) {
+                    return std::unexpected("multivalue replacement with 'n > 1' not yet supported");
+                }
+                if (!operands[1].argument && !operands[1].literal && needs_pattern) {
+                    return std::unexpected("pattern cannot be 'null' in 'replace' expression");
+                }
+                if (!operands[1].argument && !operands[2].argument && !operands[2].literal &&
+                    limit < 0) {
+                    return std::unexpected("value cannot be 'null' in 'replace' expression");
+                }
+                ibex::Column<std::string> result;
+                std::optional<ibex::runtime::ValidityBitmap> validity;
+                result.reserve(rows);
+                std::string buffer;
+                for (std::size_t row = 0; row < rows; ++row) {
+                    const auto src = ranges[0].at(row);
+                    const auto pattern = ranges[1].at(row);
+                    const auto replacement = ranges[2].at(row);
+                    if (!pattern && needs_pattern) {
+                        return std::unexpected("pattern cannot be 'null' in 'replace' expression");
+                    }
+                    if (!replacement && limit < 0 && !many_values) {
+                        return std::unexpected("value cannot be 'null' in 'replace' expression");
+                    }
+                    if (!src) {
+                        if (!validity) {
+                            validity.emplace(rows, true);
+                        }
+                        validity->set(row, false);
+                    }
+                    result.push_back(
+                        src && pattern && replacement
+                            ? replace_literal(*src, *pattern, *replacement, limit, buffer)
+                            : src.value_or(""));
+                }
+                return ibex::runtime::ExternColumn{.column = std::move(result),
+                                                   .validity = std::move(validity)};
+            },
+            kNativeStringCapsule);
+    } catch (const std::exception& error) {
+        return set_python_error_from_message(PyExc_RuntimeError, error.what());
+    }
+}
 
 /// Bind an immutable set once. Each worker probes its own range without the GIL.
 template <class T>
@@ -1406,15 +1562,7 @@ PyObject* py_bind_membership(PyObject* /*self*/, PyObject* object) {
             return set_python_error_from_message(PyExc_ValueError,
                                                  "unsupported membership key type");
         }
-        auto owned = std::make_unique<ibex::runtime::ExternColumnFn>(std::move(fn));
-        auto* capsule = PyCapsule_New(owned.get(), kMembershipCapsule, [](PyObject* cap) {
-            delete static_cast<ibex::runtime::ExternColumnFn*>(
-                PyCapsule_GetPointer(cap, kMembershipCapsule));
-        });
-        if (capsule) {
-            (void)owned.release();
-        }
-        return capsule;
+        return native_column_capsule(std::move(fn), kNativePredicateCapsule);
     } catch (const std::exception& error) {
         return set_python_error_from_message(PyExc_RuntimeError, error.what());
     }
@@ -1490,8 +1638,10 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
             elementwise = flag == 1;
         }
         PyObject* callable = PyTuple_GET_ITEM(value, 0);
-        const bool membership = PyCapsule_IsValid(callable, kMembershipCapsule) != 0;
-        if (!membership && PyCallable_Check(callable) == 0) {
+        const bool predicate = PyCapsule_IsValid(callable, kNativePredicateCapsule) != 0;
+        const bool string_result = PyCapsule_IsValid(callable, kNativeStringCapsule) != 0;
+        const bool native = predicate || string_result;
+        if (!native && PyCallable_Check(callable) == 0) {
             return std::unexpected("udf '" + *name + "' is not callable");
         }
         auto type_name = to_utf8_string(PyTuple_GET_ITEM(value, 1), "udf result type");
@@ -1503,18 +1653,20 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
             return std::unexpected("udf '" + *name + "': unsupported result type '" + *type_name +
                                    "' (Int64, Float64, Bool, String, Date or Timestamp)");
         }
-        if (membership && (*kind != ibex::ScalarKind::Bool || !elementwise)) {
-            return std::unexpected("membership functions return an elementwise Bool");
+        if (native && ((predicate && !elementwise) ||
+                       *kind != (predicate ? ibex::ScalarKind::Bool : ibex::ScalarKind::String))) {
+            return std::unexpected("invalid native column function result declaration");
         }
-        out.push_back(PythonUdf{
-            .name = std::move(*name),
-            .slot = UdfSlot{.callable = std::make_shared<SharedPyRef>(callable),
-                            .kind = *kind,
-                            .elementwise = elementwise,
-                            .errors = std::make_shared<UdfErrors>()},
-            .native_function = membership ? *static_cast<ibex::runtime::ExternColumnFn*>(
-                                                PyCapsule_GetPointer(callable, kMembershipCapsule))
-                                          : ibex::runtime::ExternColumnFn{}});
+        out.push_back(
+            PythonUdf{.name = std::move(*name),
+                      .slot = UdfSlot{.callable = std::make_shared<SharedPyRef>(callable),
+                                      .kind = *kind,
+                                      .elementwise = elementwise,
+                                      .errors = std::make_shared<UdfErrors>()},
+                      .native_function =
+                          native ? *static_cast<ibex::runtime::ExternColumnFn*>(
+                                       PyCapsule_GetPointer(callable, PyCapsule_GetName(callable)))
+                                 : ibex::runtime::ExternColumnFn{}});
     }
     return out;
 }
@@ -1666,7 +1818,8 @@ auto register_udfs(std::vector<PythonUdf>& udfs, ibex::runtime::ExternRegistry& 
             return std::unexpected("udf name '" + udf.name + "' names an existing extern");
         }
         if (udf.native_function) {
-            externs.register_column(udf.name, udf.slot.kind, udf.native_function, true);
+            externs.register_column(udf.name, udf.slot.kind, udf.native_function,
+                                    udf.slot.elementwise);
             if (bound != nullptr) {
                 bound->emplace(udf.name, udf.slot);
             }
@@ -2443,6 +2596,8 @@ PyMethodDef kModuleMethods[] = {
     {"left_row_mask", py_left_row_mask, METH_VARARGS,
      PyDoc_STR("left_row_mask(numbers, height): Arrow bitmap of the rows a strictly increasing "
                "int64 buffer names, or None.")},
+    {"bind_string_replace", py_bind_string_replace, METH_VARARGS,
+     "Prepare a literal string replacement."},
     {"bind_membership", py_bind_membership, METH_O,
      "Prepare a native literal membership predicate."},
     {"bind_table", py_bind_table, METH_O,

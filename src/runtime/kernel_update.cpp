@@ -1906,8 +1906,9 @@ auto try_plan_direct_like_int_field(const ir::Expr& expr, const PredicateInput& 
         return std::nullopt;
     }
     const auto* like = std::get_if<ir::CallExpr>(&call->args.front()->node);
-    if (like == nullptr || like->callee != "like" || like->args.size() != 2 ||
-        !like->named_args.empty() || like->args[0] == nullptr || like->args[1] == nullptr) {
+    if (like == nullptr || (like->callee != "like" && like->callee != "contains_fragments") ||
+        like->args.size() != 2 || !like->named_args.empty() || like->args[0] == nullptr ||
+        like->args[1] == nullptr) {
         return std::nullopt;
     }
     // Column and literal pattern only: a computed pattern would have to be
@@ -1925,7 +1926,7 @@ auto try_plan_direct_like_int_field(const ir::Expr& expr, const PredicateInput& 
     if (entry == nullptr) {
         return std::nullopt;
     }
-    auto compiled = compile_like_pattern(*pattern_text);
+    auto compiled = compile_string_pattern(like->callee, *pattern_text);
     if (!compiled.has_value()) {
         return std::nullopt;  // the evaluator owns this diagnostic
     }

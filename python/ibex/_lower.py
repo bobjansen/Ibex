@@ -221,15 +221,34 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             finite = f"(({render(scaled)} > -{inf}) && ({render(scaled)} < {inf}))"
             return (f"case {{ {render(safe)} => ({rounded} / {factor_ref}), "
                     f"{finite} => ({render(scaled)} / {factor_ref}), else => {render(value)} }}")
-        if op == "regex_contains":
-            from functools import partial
-            import pyarrow.compute as pc
+        if op == "string_replace":
+            import ibex_pyarrow
 
+            *operands, limit = args
+            specs = tuple(arg._args[0] if arg._op == "lit" else
+                          None if arg._op in ("null", "typed_null") else ... for arg in operands)
+            columns = [arg for arg, spec in zip(operands, specs) if spec is ...]
+            if not columns:
+                text, pattern, replacement = specs
+                if pattern is None or (replacement is None and limit < 0):
+                    raise NotImplementedError("null scalar string replacement requires Polars error handling")
+                if text is None:
+                    return render(Expr("typed_null", (Expr("lit", ("",)),)))
+                return bind(text if replacement is None else text.replace(pattern, replacement, limit))
+            if specs[0] is not ... and specs[1] is not ... and specs[2] is ...:
+                raise NotImplementedError("fixed source and pattern with a replacement column")
+            # With a fixed pattern, Polars distinguishes a one-row replacement
+            # from a column for null values and limits greater than one.
+            full_column = specs[1] is not ... and specs[2] is ... and (limit < 0 or limit > 1 or specs[1] is None)
+            name = f"__ibex_udf_string_replace_{len(udfs)}"
+            parameters = ", ".join(f"x{i}: Series<String>" for i in range(len(columns)))
+            udf_declarations[name] = f'extern fn {name}({parameters}) -> Series<String> from "";\n'
+            udfs[name] = None if state["validate_only"] else (
+                ibex_pyarrow.bind_string_replace(limit, specs), "String", not full_column)
+            return f"{name}(" + ", ".join(render(column) for column in columns) + ")"
+        if op == "contains_fragments":
             child, pattern = args
-            name = f"__ibex_udf_regex_contains_{len(udfs)}"
-            udf_declarations[name] = f'extern fn {name}(x: Series<String>) -> Series<Bool> from "";\n'
-            udfs[name] = (partial(pc.match_substring_regex, pattern=pattern), "Bool", True)
-            return f"{name}({render(child)})"
+            return f"contains_fragments({render(child)}, {bind(pattern)})"
         if op == "like":
             return f"like({render(args[0])}, {render(args[1])})"
         if op == "substring":
@@ -1095,7 +1114,11 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if target != pa.float64() or original not in numeric:
                 raise NotImplementedError("only numeric casts to Float64 are supported by this adapter")
             return target
-        if op == "regex_contains":
+        if op == "string_replace":
+            if any(dtype(arg) not in (pa.string(), pa.large_string(), pa.null()) for arg in args[:3]):
+                raise NotImplementedError("literal replacement requires string operands")
+            return pa.large_string()
+        if op == "contains_fragments":
             if dtype(args[0]) not in (pa.string(), pa.large_string()):
                 raise TypeError("string matching requires a string operand")
             return pa.bool_()

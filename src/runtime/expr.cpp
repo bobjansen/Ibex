@@ -1435,6 +1435,54 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                 });
         }
 
+        for (const auto* name : {"strip_chars", "strip_chars_start", "strip_chars_end"}) {
+            m.emplace(
+                name,
+                BuiltinFn{
+                    .min_args = 1,
+                    .max_args = 2,
+                    .infer = [](std::string_view fn, const std::vector<ExprType>& types) -> IT {
+                        for (auto type : types) {
+                            if (type != ExprType::String) {
+                                return std::unexpected(std::string(fn) +
+                                                       ": arguments must be String");
+                            }
+                        }
+                        return ExprType::String;
+                    },
+                    .exec = ScalarExec{.eval = [](std::string_view fn,
+                                                  const std::vector<ScalarValue>& args) -> IV {
+                        // Unicode White_Space, including NEL and excluding zero-width space.
+                        constexpr std::string_view whitespace =
+                            "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+                            "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+                        std::string_view text = std::get<std::string>(args[0]);
+                        const std::string_view chars =
+                            args.size() == 1 ? whitespace
+                                             : std::string_view(std::get<std::string>(args[1]));
+                        if (fn != "strip_chars_end") {
+                            while (!text.empty()) {
+                                const auto width = utf8_codepoint_advance(text, 0);
+                                if (!chars.contains(text.substr(0, width)))
+                                    break;
+                                text.remove_prefix(width);
+                            }
+                        }
+                        if (fn != "strip_chars_start") {
+                            while (!text.empty()) {
+                                auto pos = text.size() - 1;
+                                while (pos &&
+                                       (static_cast<unsigned char>(text[pos]) & 0xc0U) == 0x80U)
+                                    --pos;
+                                if (!chars.contains(text.substr(pos)))
+                                    break;
+                                text.remove_suffix(text.size() - pos);
+                            }
+                        }
+                        return ScalarValue{std::string(text)};
+                    }}});
+        }
+
         // substring(s, start[, length]): a Unicode-codepoint slice with Polars
         // `str.slice` semantics — start is 0-based and may be negative (from the
         // end), length is optional (to the end when omitted). String -> String.

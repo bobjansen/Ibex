@@ -222,6 +222,7 @@
             <tr><td><code>minute(t)</code></td><td>Minute component from Timestamp.</td></tr>
             <tr><td><code>second(t)</code></td><td>Second component from Timestamp.</td></tr>
             <tr><td><code>round(x, mode)</code></td><td>Round Float to Int with a <code>RoundMode</code>: <code>Nearest</code>, <code>Bankers</code>, <code>Floor</code>, <code>Ceil</code>, or <code>Trunc</code> (or qualified, <code>RoundMode::Nearest</code>). An Int is returned unchanged; a <code>Decimal(p, s)</code> rounds exactly to a scale-zero Decimal.</td></tr>
+            <tr><td><code>strip_chars(s[, chars])</code>, <code>strip_chars_start</code>, <code>strip_chars_end</code></td><td>Trim surrounding, leading, or trailing Unicode whitespace or a set of literal characters.</td></tr>
             <tr><td><code>contains_fragments(s, pattern)</code></td><td>Search anywhere for ordered literals. Each <code>.*</code> gap can span any characters except a line feed. All other characters are literal. A null argument yields null.</td></tr>
             <tr><td><code>like(s, pattern)</code></td><td><code>Bool</code>: SQL-LIKE match over the whole string. See below.</td></tr>
             <tr><td><code>length(s)</code></td><td><code>Int64</code>: Unicode code-point count.</td></tr>

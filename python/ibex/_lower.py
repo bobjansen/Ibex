@@ -251,8 +251,8 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return f"contains_fragments({render(child)}, {bind(pattern)})"
         if op == "like":
             return f"like({render(args[0])}, {render(args[1])})"
-        if op == "substring":
-            return "substring(" + ", ".join(render(arg) for arg in args) + ")"
+        if op in ("substring", "strip_chars", "strip_chars_start", "strip_chars_end"):
+            return op + "(" + ", ".join(render(arg) for arg in args) + ")"
         if op == "string_length":
             return f"length({render(args[0])})"
         if op in ("abs", "sqrt", "exp", "floor", "ceil", "byte_length"):
@@ -1126,6 +1126,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if any(dtype(arg) not in (pa.string(), pa.large_string()) for arg in args):
                 raise TypeError("string matching requires string operands")
             return pa.bool_()
+        if op in ("strip_chars", "strip_chars_start", "strip_chars_end"):
+            if any(dtype(arg) not in (pa.string(), pa.large_string()) for arg in args):
+                raise TypeError("strip_chars requires string operands")
+            return pa.large_string()
         if op == "substring":
             if dtype(args[0]) not in (pa.string(), pa.large_string()) or any(
                     dtype(arg) != pa.int64() for arg in args[1:]):

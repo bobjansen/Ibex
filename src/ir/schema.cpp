@@ -249,6 +249,10 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             call->callee == "__ibex_rolling_rank_by" || call->callee == "rolling_count") {
             return ColumnType::Int64;
         }
+        if (call->callee == "strip_chars" || call->callee == "strip_chars_start" ||
+            call->callee == "strip_chars_end") {
+            return ColumnType::String;
+        }
         if (call->callee == "length" || call->callee == "byte_length") {
             return ColumnType::Int64;
         }

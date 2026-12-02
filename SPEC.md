@@ -4512,6 +4512,7 @@ extern implementations. The recommended path for custom scalar logic is
 | `floormod(a, b)` | `(Int64, Int64) -> Int64` (remainder with the divisor's sign; see below) |
 | `is_nan(x)`     | `Float64 -> Bool`                  |
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
+| `strip_chars(s[, chars])`, `strip_chars_start`, `strip_chars_end` | `String` result. Trim Unicode White_Space or a supplied set of code points from both ends, the start, or the end. An empty set preserves the input. |
 | `contains_fragments(s, pattern)` | `(String, String) -> Bool` (ordered literal search, see below) |
 | `length(s)` | `String -> Int64` (Unicode code-point count, see below) |
 | `byte_length(s)` | `String -> Int64` (UTF-8 byte count, see below) |

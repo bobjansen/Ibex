@@ -1102,6 +1102,14 @@ class EngineTests(unittest.TestCase):
             self.equal(source.select(pl.col("s").str.contains("foo\nbar.*baz|bar.*foo")))
             self.equal(source.select(pl.col("s").str.contains("foo\0.*bar")))
 
+    def test_strip_chars(self):
+        frame = pl.LazyFrame({"s": ["abbaXbaa", "　é😀é", "\x85x\u2009", " a ", None, "", "\u200bx\u200b"],
+                              "chars": ["ab", "　é", None, "", "a", "", None]})
+        for method in ("strip_chars", "strip_chars_start", "strip_chars_end"):
+            strip = getattr(pl.col("s").str, method)
+            for args in ((), ("",), ("ab",), (pl.col("chars"),)):
+                self.equal(frame.select(strip(*args)))
+
     def test_literal_replacements(self):
         frame = pl.DataFrame({"s": ["abcab", "é😀", "", None, ".", "a\0b", "aaaa"],
                               "p": ["ab", "", "", "x", ".", "\0", "aa"],

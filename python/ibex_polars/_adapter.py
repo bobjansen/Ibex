@@ -937,6 +937,17 @@ class Adapter:
                     raise NotImplementedError(f"unsupported closed interval {closed}")
                 expr = Expr("polars_>=" if closed in ("left", "both") else "polars_>", (args[0], args[1])) & Expr(
                     "polars_<=" if closed in ("right", "both") else "polars_<", (args[0], args[2]))
+            elif name in ("StripChars", "StripCharsStart", "StripCharsEnd") and len(args) == 2:
+                op = {"StripChars": "strip_chars", "StripCharsStart": "strip_chars_start",
+                      "StripCharsEnd": "strip_chars_end"}[name]
+                text, chars = args
+                whitespace = Expr(op, (text,))
+                if chars._op in ("null", "typed_null"):
+                    expr = whitespace
+                elif chars._op == "lit":
+                    expr = Expr(op, args)
+                else:
+                    expr = Expr("case", (Expr("is_null", (chars,)), whitespace, Expr(op, args)))
             elif (name == "Replace" and len(args) == 3 and len(value.function_data) == 3
                   and value.function_data[2] is True):
                 limit = value.function_data[1]

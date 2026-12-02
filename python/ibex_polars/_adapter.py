@@ -173,7 +173,7 @@ _REGEX_TOKEN = re.compile(
 )
 
 
-def _require_portable_regex(pattern):
+def _require_portable_regex(pattern, *, allow_re2_casefold):
     import ibex_pyarrow
 
     pos = 0
@@ -185,8 +185,9 @@ def _require_portable_regex(pattern):
         if token["name"]:
             names.add(token["name"])
         # The pinned engines have different Unicode case tables for newer letters.
-        if token["flags"] and "i" in token["flags"] and not pattern.isascii():
-            raise NotImplementedError("case-insensitive regular-expression patterns must be ASCII")
+        if not allow_re2_casefold and token["flags"] and "i" in token["flags"] and not pattern.isascii():
+            raise NotImplementedError("case-insensitive regular-expression patterns must be ASCII by default; "
+                                      "use IbexEngine(allow_re2_casefold=True) for RE2 Unicode case folding")
         pos = token.end()
     if not ibex_pyarrow.accepts_regex(pattern):
         raise NotImplementedError("regular-expression pattern rejected by RE2")
@@ -306,12 +307,13 @@ def check_visitable_sources(lf):
 
 
 class Adapter:
-    def __init__(self, lf, optimizations):
+    def __init__(self, lf, optimizations, *, allow_re2_casefold=False):
         check_version()
         check_visitable_sources(lf)
         self.visitor = lf._ldf.with_optimizations(optimizations._pyoptflags).visit()
         if self.visitor.version() != VISITOR_VERSION:
             raise NotImplementedError(f"unsupported Polars visitor version {self.visitor.version()}")
+        self.allow_re2_casefold = allow_re2_casefold
         self.original_frame = lf
         self.checked_join_validation = False
         self.categories = []
@@ -987,7 +989,7 @@ class Adapter:
                     raise NotImplementedError("Polars bounded regex replacement above one match")
                 if not isinstance(pattern._args[0], str) or not isinstance(replacement._args[0], str):
                     raise NotImplementedError("regex replacement requires string literals")
-                _require_portable_regex(pattern._args[0])
+                _require_portable_regex(pattern._args[0], allow_re2_casefold=self.allow_re2_casefold)
                 expr = Expr("regex_replace", (*args, ibex.lit(limit)))
             elif (name == "Replace" and len(args) == 3 and len(value.function_data) == 3
                   and value.function_data[2] is True):
@@ -1014,7 +1016,7 @@ class Adapter:
                             raise NotImplementedError("contains supports at most 256 literal alternatives")
                         if any(char in r".^$*+?{}[]\()" for alternative in alternatives
                                for part in alternative.split(".*") for char in part):
-                            _require_portable_regex(pattern.value)
+                            _require_portable_regex(pattern.value, allow_re2_casefold=self.allow_re2_casefold)
                             expr = Expr("regex_contains", args)
                             self.expressions[key] = expr
                             return expr

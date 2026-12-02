@@ -346,7 +346,9 @@ once and matches them in its native workers. Literal substring searches use nati
 shared subset of Polars and RE2 syntax, including ordinary groups, anchors,
 ASCII ranges and repetitions. ASCII patterns can use inline or scoped case-insensitive
 matching, including `(?i).*FOO` and `(?i:foo)`, on Unicode input. The pinned
-engines use different Unicode case tables for some non-ASCII pattern literals. Unicode-sensitive escapes such as `\d` and
+engines use different Unicode case tables for some non-ASCII pattern literals.
+Use `IbexEngine(allow_re2_casefold=True)` to allow those patterns in searches and
+replacements and use RE2’s Unicode case-folding rules. Unicode-sensitive escapes such as `\d` and
 `\b` and per-row regex patterns are currently refused. Regex-mode `replace`
 and `replace_all` accept fixed patterns and fixed replacements with captures.
 The Polars adapter supports at most one match for bounded regex replacement.

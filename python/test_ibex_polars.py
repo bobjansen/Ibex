@@ -1082,6 +1082,21 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "must be ASCII"):
             self.engine.prepare(frame.filter(text.contains("(?i)\u1c89")))
 
+    def test_opt_in_re2_casefold(self):
+        engine = IbexEngine(allow_re2_casefold=True)
+        frame = pl.LazyFrame({"s": ["Σ", "ς", "σ", "\u1c89", "\u1c8a", None]})
+        text = pl.col("s").str
+        # The pinned RE2 recognizes Greek final sigma, but predates the
+        # Unicode case pair U+1C89/U+1C8A.
+        query = frame.select(text.contains("(?i)Σ").alias("greek"),
+                             text.replace_all("(?i)\u1c89", "!").alias("cyrillic"))
+        self.assertEqual(query.collect(engine=engine).rows(), [
+            (True, "Σ"), (True, "ς"), (True, "σ"), (False, "!"), (False, "\u1c8a"), (None, None)])
+        with self.assertRaisesRegex(NotImplementedError, "allow_re2_casefold=True"):
+            self.engine.prepare(query)
+        with self.assertRaisesRegex(NotImplementedError, "regular-expression"):
+            engine.prepare(frame.filter(text.contains(r"(?i)Σ\b")))
+
     def test_ordered_literal_patterns(self):
         frame = pl.DataFrame({"s": ["special requests", "requests special", "specialrequests",
                                     "special x special requests", "Customer x Complaints",

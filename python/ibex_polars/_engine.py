@@ -368,10 +368,10 @@ def _stage_parquet_buffers(lf, directory):
     return pl.LazyFrame.deserialize(serialized[:header_size] + msgpack.packb(arena))
 
 
-def _compile(lf, optimizations):
+def _compile(lf, optimizations, *, allow_re2_casefold):
     """The adapter's plan for `lf`; NotImplementedError for any plan it cannot take."""
     try:
-        adapter = Adapter(lf, optimizations)
+        adapter = Adapter(lf, optimizations, allow_re2_casefold=allow_re2_casefold)
         return adapter.compile(), adapter.scan_files
     except pl.exceptions.PanicException as panic:
         # Polars' visitor panics on nodes it cannot convert to Python (2.1.0:
@@ -517,10 +517,13 @@ def _native_parquet_schema(expected):
 
 
 class IbexEngine(pl.Engine):
-    def __init__(self, *, cache_size=32):
+    def __init__(self, *, cache_size=32, allow_re2_casefold=False):
         check_version()
         if type(cache_size) is not int or cache_size < 0:
             raise ValueError("cache_size must be a non-negative integer")
+        if type(allow_re2_casefold) is not bool:
+            raise TypeError("allow_re2_casefold must be a boolean")
+        self._allow_re2_casefold = allow_re2_casefold
         self._cache_size = cache_size
         self._cache = OrderedDict()
         self._lock = threading.RLock()
@@ -550,7 +553,7 @@ class IbexEngine(pl.Engine):
         try:
             while True:
                 try:
-                    plan, scan_files = _compile(source, flags)
+                    plan, scan_files = _compile(source, flags, allow_re2_casefold=self._allow_re2_casefold)
                     break
                 except NotImplementedError as error:
                     if directory is None and str(error) in ("scan with BytesIO", "FastCount with BytesIO sources"):

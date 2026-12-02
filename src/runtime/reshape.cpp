@@ -12,12 +12,14 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <robin_hood.h>
 #include <span>
@@ -730,26 +732,26 @@ auto unify_string_storage(const std::vector<const Table*>& inputs, std::vector<T
 
 }  // namespace
 
-auto rbind_table(const std::vector<const Table*>& inputs,
+auto rbind_table(const std::vector<const Table*>& tables,
                  const std::optional<std::string>& merge_key) -> std::expected<Table, std::string> {
-    if (inputs.empty()) {
+    if (tables.empty()) {
         return std::unexpected("rbind: requires at least one operand");
     }
     std::vector<Table> decoded_storage;
-    const std::vector<const Table*> tables = unify_string_storage(inputs, decoded_storage);
-    const Table& ref = *tables[0];
+    const std::vector<const Table*> unified_tables = unify_string_storage(tables, decoded_storage);
+    const Table& ref = *unified_tables[0];
     const std::size_t ncols = ref.columns.size();
 
     // Validate that every operand exposes exactly the reference column set
     // (same names, same types), and record where each reference column lives in
     // each operand so reordered-but-matching schemas bind correctly.
-    std::vector<std::vector<std::size_t>> col_pos(tables.size());
+    std::vector<std::vector<std::size_t>> col_pos(unified_tables.size());
     col_pos[0].reserve(ncols);
     for (std::size_t ci = 0; ci < ncols; ++ci) {
         col_pos[0].push_back(ci);
     }
-    for (std::size_t ti = 1; ti < tables.size(); ++ti) {
-        const Table& other = *tables[ti];
+    for (std::size_t ti = 1; ti < unified_tables.size(); ++ti) {
+        const Table& other = *unified_tables[ti];
         if (other.columns.size() != ncols) {
             return std::unexpected("rbind: operand " + std::to_string(ti + 1) + " has " +
                                    std::to_string(other.columns.size()) +
@@ -781,7 +783,7 @@ auto rbind_table(const std::vector<const Table*>& inputs,
     }
 
     std::size_t total_rows = 0;
-    for (const Table* t : tables) {
+    for (const Table* t : unified_tables) {
         total_rows += t->rows();
     }
 
@@ -794,27 +796,27 @@ auto rbind_table(const std::vector<const Table*>& inputs,
     order.reserve(total_rows);
     if (merge_key.has_value()) {
         const std::size_t mci = ref.index.at(*merge_key);
-        std::vector<std::vector<std::int64_t>> keys(tables.size());
-        for (std::size_t ti = 0; ti < tables.size(); ++ti) {
-            auto extracted = extract_order_keys(*tables[ti], col_pos[ti][mci]);
+        std::vector<std::vector<std::int64_t>> keys(unified_tables.size());
+        for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
+            auto extracted = extract_order_keys(*unified_tables[ti], col_pos[ti][mci]);
             if (!extracted.has_value()) {
                 return std::unexpected("rbind: time index column '" + *merge_key +
                                        "' must be Timestamp, Date, or Int64 to merge TimeFrames");
             }
             keys[ti] = std::move(extracted.value());
         }
-        std::vector<std::size_t> cursor(tables.size(), 0);
+        std::vector<std::size_t> cursor(unified_tables.size(), 0);
         for (std::size_t step = 0; step < total_rows; ++step) {
-            std::size_t best = tables.size();
+            std::size_t best = unified_tables.size();
             std::int64_t best_key = 0;
-            for (std::size_t ti = 0; ti < tables.size(); ++ti) {
+            for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
                 if (cursor[ti] >= keys[ti].size()) {
                     continue;
                 }
                 const std::int64_t kv = keys[ti][cursor[ti]];
                 // Strict `<` keeps the merge stable: on equal keys the
                 // earlier operand's row is emitted first.
-                if (best == tables.size() || kv < best_key) {
+                if (best == unified_tables.size() || kv < best_key) {
                     best = ti;
                     best_key = kv;
                 }
@@ -823,8 +825,8 @@ auto rbind_table(const std::vector<const Table*>& inputs,
             ++cursor[best];
         }
     } else {
-        for (std::size_t ti = 0; ti < tables.size(); ++ti) {
-            const std::size_t n = tables[ti]->rows();
+        for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
+            const std::size_t n = unified_tables[ti]->rows();
             for (std::size_t r = 0; r < n; ++r) {
                 order.emplace_back(ti, r);
             }
@@ -838,8 +840,8 @@ auto rbind_table(const std::vector<const Table*>& inputs,
 
         // Any operand carrying nulls in this column forces a result bitmap.
         bool any_null = false;
-        for (std::size_t ti = 0; ti < tables.size(); ++ti) {
-            if (tables[ti]->columns[col_pos[ti][ci]].validity.has_value()) {
+        for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
+            if (unified_tables[ti]->columns[col_pos[ti][ci]].validity.has_value()) {
                 any_null = true;
                 break;
             }
@@ -852,16 +854,16 @@ auto rbind_table(const std::vector<const Table*>& inputs,
         std::optional<ColumnValue> decimal_built;
         if (std::holds_alternative<Column<Decimal>>(*ref_entry.column)) {
             DecimalType unified = decimal_type_of(
-                std::get<Column<Decimal>>(*tables[0]->columns[col_pos[0][ci]].column));
-            for (std::size_t ti = 1; ti < tables.size(); ++ti) {
-                unified = decimal::union_type(unified,
-                                              decimal_type_of(std::get<Column<Decimal>>(
-                                                  *tables[ti]->columns[col_pos[ti][ci]].column)));
+                std::get<Column<Decimal>>(*unified_tables[0]->columns[col_pos[0][ci]].column));
+            for (std::size_t ti = 1; ti < unified_tables.size(); ++ti) {
+                unified = decimal::union_type(
+                    unified, decimal_type_of(std::get<Column<Decimal>>(
+                                 *unified_tables[ti]->columns[col_pos[ti][ci]].column)));
             }
             Column<Decimal> dst = make_decimal_column(unified);
             dst.reserve(total_rows);
             for (const auto& [ti, r] : order) {
-                const ColumnEntry& src_entry = tables[ti]->columns[col_pos[ti][ci]];
+                const ColumnEntry& src_entry = unified_tables[ti]->columns[col_pos[ti][ci]];
                 if (is_null(src_entry, r)) {
                     dst.push_back(Decimal{});
                     continue;
@@ -893,7 +895,7 @@ auto rbind_table(const std::vector<const Table*>& inputs,
                 if (merge_key.has_value()) {
                     for (const auto& [ti, r] : order) {
                         const auto& src =
-                            std::get<Col>(*tables[ti]->columns[col_pos[ti][ci]].column);
+                            std::get<Col>(*unified_tables[ti]->columns[col_pos[ti][ci]].column);
                         // For Categorical this remaps through each source's
                         // dictionary into the result's; other types copy values.
                         dst.push_back(src[r]);
@@ -906,27 +908,27 @@ auto rbind_table(const std::vector<const Table*>& inputs,
                     // from a common upstream scan -- no lookup can ever add
                     // a new entry, so the codes are already valid as-is and
                     // can be bulk-copied like any other column.
-                    bool shared_dict = tables[0]->columns[col_pos[0][ci]].column != nullptr;
+                    bool shared_dict = unified_tables[0]->columns[col_pos[0][ci]].column != nullptr;
                     const auto& first_src =
-                        std::get<Col>(*tables[0]->columns[col_pos[0][ci]].column);
-                    for (std::size_t ti = 1; shared_dict && ti < tables.size(); ++ti) {
+                        std::get<Col>(*unified_tables[0]->columns[col_pos[0][ci]].column);
+                    for (std::size_t ti = 1; shared_dict && ti < unified_tables.size(); ++ti) {
                         const auto& src =
-                            std::get<Col>(*tables[ti]->columns[col_pos[ti][ci]].column);
+                            std::get<Col>(*unified_tables[ti]->columns[col_pos[ti][ci]].column);
                         shared_dict = src.dictionary_identity() == first_src.dictionary_identity();
                     }
                     if (shared_dict) {
                         dst = first_src.with_codes();
                         dst.reserve(total_rows);
-                        for (std::size_t ti = 0; ti < tables.size(); ++ti) {
+                        for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
                             const auto& src =
-                                std::get<Col>(*tables[ti]->columns[col_pos[ti][ci]].column);
+                                std::get<Col>(*unified_tables[ti]->columns[col_pos[ti][ci]].column);
                             const auto& src_codes = src.codes();
                             dst.append_codes(src_codes.begin(), src_codes.end());
                         }
                     } else {
-                        for (std::size_t ti = 0; ti < tables.size(); ++ti) {
+                        for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
                             const auto& src =
-                                std::get<Col>(*tables[ti]->columns[col_pos[ti][ci]].column);
+                                std::get<Col>(*unified_tables[ti]->columns[col_pos[ti][ci]].column);
                             for (std::size_t r = 0, n = src.size(); r < n; ++r) {
                                 dst.push_back(src[r]);
                             }
@@ -939,9 +941,9 @@ auto rbind_table(const std::vector<const Table*>& inputs,
                     // span-backed types that turns an O(rows) scalar loop
                     // (with a variant unwrap on every row) into one `insert`
                     // per operand that the compiler can fold into a memcpy.
-                    for (std::size_t ti = 0; ti < tables.size(); ++ti) {
+                    for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
                         const auto& src =
-                            std::get<Col>(*tables[ti]->columns[col_pos[ti][ci]].column);
+                            std::get<Col>(*unified_tables[ti]->columns[col_pos[ti][ci]].column);
                         if constexpr (std::is_same_v<Col, Column<std::int64_t>>) {
                             dst.append_integer_values(src);
                         } else if constexpr (requires { src.span(); }) {
@@ -962,7 +964,7 @@ auto rbind_table(const std::vector<const Table*>& inputs,
             ValidityBitmap validity;
             validity.reserve(total_rows);
             for (const auto& [ti, r] : order) {
-                validity.push_back(!is_null(tables[ti]->columns[col_pos[ti][ci]], r));
+                validity.push_back(!is_null(unified_tables[ti]->columns[col_pos[ti][ci]], r));
             }
             out.add_column(ref_entry.name, std::move(built), std::move(validity));
         } else {

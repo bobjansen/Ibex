@@ -6,7 +6,10 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/interop/arrow_c_data.hpp>
 #include <ibex/ir/expr_predicates.hpp>
-#if defined(IBEX_HAS_PARQUET_BACKEND)
+#include "ibex/core/time.hpp"
+#include <chrono>
+#include <stdexcept>
+#ifdef IBEX_HAS_PARQUET_BACKEND
 #include <ibex/parquet/backend.hpp>
 #endif
 #include <ibex/parser/ast.hpp>
@@ -52,7 +55,7 @@
 
 namespace {
 
-#if defined(IBEX_HAS_PARQUET_BACKEND)
+#ifdef IBEX_HAS_PARQUET_BACKEND
 void register_first_party_backends(ibex::runtime::ExternRegistry& externs) {
     ibex::parquet::register_backend(externs);
 }
@@ -86,7 +89,6 @@ class OwnedPyObject {
 
     [[nodiscard]] auto get() const noexcept -> PyObject* { return value_; }
     [[nodiscard]] explicit operator bool() const noexcept { return value_ != nullptr; }
-    [[nodiscard]] auto release() noexcept -> PyObject* { return std::exchange(value_, nullptr); }
 
    private:
     PyObject* value_ = nullptr;
@@ -291,7 +293,7 @@ auto expand_first_party_imports(ibex::parser::Program program)
             expanded.statements.push_back(std::move(statement));
             continue;
         }
-#if defined(IBEX_HAS_PARQUET_BACKEND)
+#ifdef IBEX_HAS_PARQUET_BACKEND
         if (import->name == "parquet") {
             auto declarations = ibex::parser::parse(
                 "extern fn parquet::read(path: String) -> DataFrame from \"parquet.hpp\";"
@@ -329,13 +331,13 @@ auto current_python_error_message() -> std::string {
     PyObject* traceback_raw = nullptr;
     PyErr_Fetch(&type_raw, &value_raw, &traceback_raw);
     PyErr_NormalizeException(&type_raw, &value_raw, &traceback_raw);
-    OwnedPyObject type(type_raw);
-    OwnedPyObject value(value_raw);
-    OwnedPyObject traceback(traceback_raw);
+    OwnedPyObject const type(type_raw);
+    OwnedPyObject const value(value_raw);
+    OwnedPyObject const traceback(traceback_raw);
     if (!value) {
         return "unknown Python error";
     }
-    OwnedPyObject text(PyObject_Str(value.get()));
+    OwnedPyObject const text(PyObject_Str(value.get()));
     if (!text.get()) {
         PyErr_Clear();
         return "unknown Python error";
@@ -402,7 +404,7 @@ auto wrap_arrow_export(const std::shared_ptr<const ibex::runtime::Table>& table)
     return capsules;
 }
 
-auto import_pyarrow_table(PyObject* schema_capsule, PyObject* array_capsule) -> PyObject* {
+auto import_pyarrow_table(PyObject const* schema_capsule, PyObject const* array_capsule) -> PyObject* {
     PyObject* pyarrow = PyImport_ImportModule("pyarrow");
     if (pyarrow == nullptr) {
         return nullptr;
@@ -452,12 +454,12 @@ auto import_pyarrow_table(PyObject* schema_capsule, PyObject* array_capsule) -> 
 }
 
 auto plugin_stem(const std::string& source_path) -> std::string {
-    std::filesystem::path p(source_path);
+    std::filesystem::path const p(source_path);
     return p.stem().string();
 }
 
 void session_capsule_destructor(PyObject* capsule) {
-    auto* session =
+    auto const* session =
         static_cast<SessionState*>(PyCapsule_GetPointer(capsule, "ibex_pyarrow.session"));
     if (session == nullptr) {
         PyErr_Clear();
@@ -477,12 +479,12 @@ auto load_source_plugins(const ibex::parser::Program& program,
     -> std::expected<void, std::string> {
     robin_hood::unordered_set<std::string> loaded_plugins;
     for (const auto& stmt : program.statements) {
-        if (auto* decl = std::get_if<ibex::parser::ExternDecl>(&stmt)) {
+        if (const auto* decl = std::get_if<ibex::parser::ExternDecl>(&stmt)) {
             if (decl->source_path.empty()) {
                 continue;
             }
-            auto stem = plugin_stem(decl->source_path);
-            auto result = try_load_plugin(stem, plugin_search_paths, loaded_plugins, externs);
+            auto const stem = plugin_stem(decl->source_path);
+            auto const result = try_load_plugin(stem, plugin_search_paths, loaded_plugins, externs);
             if (result.status == PluginLoadStatus::NotFound) {
                 return std::unexpected("could not find plugin '" + stem + ".so' in search path");
             }
@@ -513,8 +515,8 @@ auto register_extern_decl(const ibex::parser::ExternDecl& decl, SessionState& se
     if (decl.source_path.empty()) {
         return {};
     }
-    auto stem = plugin_stem(decl.source_path);
-    auto result =
+    auto const stem = plugin_stem(decl.source_path);
+    auto const result =
         try_load_plugin(stem, session.plugin_paths, session.loaded_plugins, session.externs);
     if (result.status == PluginLoadStatus::NotFound) {
         return std::unexpected("could not find plugin '" + stem + ".so' in search path");
@@ -535,7 +537,7 @@ auto session_from_capsule(PyObject* capsule) -> std::expected<SessionState*, std
     auto* session =
         static_cast<SessionState*>(PyCapsule_GetPointer(capsule, "ibex_pyarrow.session"));
     if (session == nullptr) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message.empty() ? "invalid ibex_pyarrow session" : message);
     }
@@ -655,8 +657,8 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
             }
         }
 
-        auto runtime_registry = merge_registries(session.tables, extra_tables);
-        auto runtime_scalars = merge_scalars({}, extra_scalars);
+        auto const runtime_registry = merge_registries(session.tables, extra_tables);
+        auto const runtime_scalars = merge_scalars({}, extra_scalars);
 
         // Surface every in-scope binding to the lowerer so static checks on
         // filter/computed expressions don't misread a bound scalar (e.g. a
@@ -734,7 +736,7 @@ auto to_utf8_string(PyObject* obj, const char* context) -> std::expected<std::st
     Py_ssize_t length = 0;
     const char* utf8 = PyUnicode_AsUTF8AndSize(obj, &length);
     if (utf8 == nullptr) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
@@ -748,16 +750,16 @@ auto parse_plugin_paths(PyObject* plugin_paths_obj)
         return paths;
     }
 
-    OwnedPyObject fast(
+    OwnedPyObject const fast(
         PySequence_Fast(plugin_paths_obj, "'plugin_paths' must be a sequence of strings"));
     if (!fast) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
 
     const auto size = PySequence_Fast_GET_SIZE(fast.get());
-    PyObject** items = PySequence_Fast_ITEMS(fast.get());
+    PyObject* const* items = PySequence_Fast_ITEMS(fast.get());
     paths.reserve(static_cast<std::size_t>(size));
     for (Py_ssize_t i = 0; i < size; ++i) {
         auto path = to_utf8_string(items[i], "plugin path");
@@ -794,9 +796,9 @@ auto timestamp_from_python_datetime(PyObject* value)
     auto total = duration_cast<nanoseconds>(day_point.time_since_epoch()) + hours{hh} +
                  minutes{mm} + seconds{ss} + microseconds{us};
 
-    OwnedPyObject offset(PyObject_CallMethod(value, "utcoffset", nullptr));
+    OwnedPyObject const offset(PyObject_CallMethod(value, "utcoffset", nullptr));
     if (!offset.get()) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
@@ -835,7 +837,7 @@ auto build_scalar_registry_from_python(PyObject* scalars_obj)
         if (PyLong_Check(value)) {
             long long as_i64 = PyLong_AsLongLong(value);
             if (PyErr_Occurred()) {
-                auto message = current_python_error_message();
+                auto const message = current_python_error_message();
                 PyErr_Clear();
                 return std::unexpected("scalar '" + *name + "': " + message);
             }
@@ -845,7 +847,7 @@ auto build_scalar_registry_from_python(PyObject* scalars_obj)
         if (PyFloat_Check(value)) {
             double as_f64 = PyFloat_AsDouble(value);
             if (PyErr_Occurred()) {
-                auto message = current_python_error_message();
+                auto const message = current_python_error_message();
                 PyErr_Clear();
                 return std::unexpected("scalar '" + *name + "': " + message);
             }
@@ -874,7 +876,7 @@ auto build_scalar_registry_from_python(PyObject* scalars_obj)
             registry.emplace(*name, *text);
             continue;
         }
-        OwnedPyObject repr(PyObject_Repr(value));
+        OwnedPyObject const repr(PyObject_Repr(value));
         const char* utf8 = repr ? PyUnicode_AsUTF8(repr.get()) : nullptr;
         return std::unexpected("scalar '" + *name + "': unsupported Python scalar type " +
                                std::string(utf8 != nullptr ? utf8 : "<unprintable>"));
@@ -895,7 +897,7 @@ auto classify_scalar(PyObject* value) -> std::expected<ImportedColumnKind, std::
     if (PyUnicode_Check(value)) {
         return ImportedColumnKind::String;
     }
-    OwnedPyObject repr(PyObject_Repr(value));
+    OwnedPyObject const repr(PyObject_Repr(value));
     const char* utf8 = repr ? PyUnicode_AsUTF8(repr.get()) : nullptr;
     return std::unexpected(std::string("unsupported Python scalar type in input table: ") +
                            (utf8 != nullptr ? utf8 : "<unprintable>"));
@@ -903,15 +905,15 @@ auto classify_scalar(PyObject* value) -> std::expected<ImportedColumnKind, std::
 
 auto infer_column_kind(PyObject* sequence, const std::string& column_name)
     -> std::expected<ImportedColumnKind, std::string> {
-    OwnedPyObject fast(PySequence_Fast(sequence, "column values must be a sequence"));
+    OwnedPyObject const fast(PySequence_Fast(sequence, "column values must be a sequence"));
     if (!fast) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
 
     const auto size = PySequence_Fast_GET_SIZE(fast.get());
-    PyObject** items = PySequence_Fast_ITEMS(fast.get());
+    PyObject* const* items = PySequence_Fast_ITEMS(fast.get());
     std::optional<ImportedColumnKind> kind;
     for (Py_ssize_t i = 0; i < size; ++i) {
         PyObject* item = items[i];
@@ -949,9 +951,9 @@ auto build_column_from_sequence(const std::string& column_name, PyObject* sequen
     -> std::expected<
         std::pair<ibex::runtime::ColumnValue, std::optional<ibex::runtime::ValidityBitmap>>,
         std::string> {
-    OwnedPyObject fast(PySequence_Fast(sequence, "column values must be a sequence"));
+    OwnedPyObject const fast(PySequence_Fast(sequence, "column values must be a sequence"));
     if (!fast) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
@@ -962,10 +964,10 @@ auto build_column_from_sequence(const std::string& column_name, PyObject* sequen
     }
 
     const auto size = PySequence_Fast_GET_SIZE(fast.get());
-    PyObject** items = PySequence_Fast_ITEMS(fast.get());
+    PyObject* const* items = PySequence_Fast_ITEMS(fast.get());
     bool has_nulls = false;
 
-    auto build_validity = [&](ibex::runtime::ValidityBitmap& validity, Py_ssize_t i, bool valid) {
+    auto const build_validity = [&](ibex::runtime::ValidityBitmap& validity, Py_ssize_t i, bool valid) {
         if (!has_nulls && !valid) {
             has_nulls = true;
             validity.assign(static_cast<std::size_t>(size), true);
@@ -1012,7 +1014,7 @@ auto build_column_from_sequence(const std::string& column_name, PyObject* sequen
                 }
                 long long value = PyLong_AsLongLong(item);
                 if (PyErr_Occurred()) {
-                    auto message = current_python_error_message();
+                    auto const message = current_python_error_message();
                     PyErr_Clear();
                     return std::unexpected("column '" + column_name + "': " + message);
                 }
@@ -1035,10 +1037,10 @@ auto build_column_from_sequence(const std::string& column_name, PyObject* sequen
                     build_validity(validity, i, false);
                     continue;
                 }
-                double value = PyFloat_Check(item) ? PyFloat_AsDouble(item)
+                double const value = PyFloat_Check(item) ? PyFloat_AsDouble(item)
                                                    : static_cast<double>(PyLong_AsLongLong(item));
                 if (PyErr_Occurred()) {
-                    auto message = current_python_error_message();
+                    auto const message = current_python_error_message();
                     PyErr_Clear();
                     return std::unexpected("column '" + column_name + "': " + message);
                 }
@@ -1088,7 +1090,7 @@ auto normalize_table_like_to_column_dict(PyObject* table_like)
     if (PyObject_HasAttrString(table_like, "to_pydict")) {
         OwnedPyObject dict(PyObject_CallMethod(table_like, "to_pydict", nullptr));
         if (!dict) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected(message);
         }
@@ -1102,7 +1104,7 @@ auto normalize_table_like_to_column_dict(PyObject* table_like)
         PyObject_HasAttrString(table_like, "columns")) {
         OwnedPyObject dict(PyObject_CallMethod(table_like, "to_dict", "s", "list"));
         if (!dict) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected(message);
         }
@@ -1124,7 +1126,7 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
 
     int has_array_protocol = PyObject_HasAttrString(arrow_source.get(), "__arrow_c_array__");
     if (has_array_protocol < 0) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
@@ -1132,7 +1134,7 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
     if (has_array_protocol == 0) {
         const int has_batches = PyObject_HasAttrString(table_like, "to_batches");
         if (has_batches < 0) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected(message);
         }
@@ -1143,14 +1145,14 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
         OwnedPyObject combined;
         const int has_combine = PyObject_HasAttrString(table_like, "combine_chunks");
         if (has_combine < 0) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected(message);
         }
         if (has_combine != 0) {
             combined = OwnedPyObject(PyObject_CallMethod(table_like, "combine_chunks", nullptr));
             if (!combined) {
-                auto message = current_python_error_message();
+                auto const message = current_python_error_message();
                 PyErr_Clear();
                 return std::unexpected(message);
             }
@@ -1159,16 +1161,16 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
             combined = OwnedPyObject(table_like);
         }
 
-        OwnedPyObject batches(PyObject_CallMethod(combined.get(), "to_batches", nullptr));
+        OwnedPyObject const batches(PyObject_CallMethod(combined.get(), "to_batches", nullptr));
         if (!batches) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected(message);
         }
-        OwnedPyObject fast_batches(
+        OwnedPyObject const fast_batches(
             PySequence_Fast(batches.get(), "Arrow table to_batches() must return a sequence"));
         if (!fast_batches) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected(message);
         }
@@ -1183,7 +1185,7 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
         arrow_source = OwnedPyObject(batch);
         has_array_protocol = PyObject_HasAttrString(arrow_source.get(), "__arrow_c_array__");
         if (has_array_protocol < 0) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected(message);
         }
@@ -1192,17 +1194,17 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
         }
     }
 
-    OwnedPyObject capsules(PyObject_CallMethod(arrow_source.get(), "__arrow_c_array__", nullptr));
+    OwnedPyObject const capsules(PyObject_CallMethod(arrow_source.get(), "__arrow_c_array__", nullptr));
     if (!capsules) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
-    OwnedPyObject fast_capsules(
+    OwnedPyObject const fast_capsules(
         PySequence_Fast(capsules.get(), "Arrow C array protocol must return two capsules"));
     if (!fast_capsules || PySequence_Fast_GET_SIZE(fast_capsules.get()) != 2) {
         if (PyErr_Occurred()) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected(message);
         }
@@ -1211,10 +1213,10 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
 
     PyObject* schema_capsule = PySequence_Fast_GET_ITEM(fast_capsules.get(), 0);
     PyObject* array_capsule = PySequence_Fast_GET_ITEM(fast_capsules.get(), 1);
-    auto* schema = static_cast<ArrowSchema*>(PyCapsule_GetPointer(schema_capsule, "arrow_schema"));
+    auto const* schema = static_cast<ArrowSchema*>(PyCapsule_GetPointer(schema_capsule, "arrow_schema"));
     auto* array = static_cast<ArrowArray*>(PyCapsule_GetPointer(array_capsule, "arrow_array"));
     if (schema == nullptr || array == nullptr) {
-        auto message = current_python_error_message();
+        auto const message = current_python_error_message();
         PyErr_Clear();
         return std::unexpected(message);
     }
@@ -1245,7 +1247,7 @@ auto build_runtime_table_from_python(PyObject* table_like)
     if (!maybe_dict.has_value()) {
         return std::unexpected(maybe_dict.error());
     }
-    OwnedPyObject dict = std::move(*maybe_dict);
+    OwnedPyObject const dict = std::move(*maybe_dict);
 
     ibex::runtime::Table table;
     Py_ssize_t pos = 0;
@@ -1258,9 +1260,9 @@ auto build_runtime_table_from_python(PyObject* table_like)
             return std::unexpected(name.error());
         }
 
-        OwnedPyObject fast(PySequence_Fast(value, "table binding column must be a sequence"));
+        OwnedPyObject const fast(PySequence_Fast(value, "table binding column must be a sequence"));
         if (!fast) {
-            auto message = current_python_error_message();
+            auto const message = current_python_error_message();
             PyErr_Clear();
             return std::unexpected("column '" + *name + "': " + message);
         }
@@ -1489,7 +1491,7 @@ PyObject* py_bind_string_replace(PyObject* /*self*/, PyObject* params) {
 template <class T>
 auto membership_function(const ibex::Column<T>& haystack) -> ibex::runtime::ExternColumnFn {
     constexpr bool text = std::is_same_v<T, ibex::Categorical> || std::is_same_v<T, std::string>;
-    auto key = [](auto value) {
+    auto const key = [](auto value) {
         if constexpr (std::is_same_v<T, double>) {
             // Polars treats all NaNs as equal and both signed zeros as equal.
             return std::bit_cast<std::uint64_t>(std::isnan(value)
@@ -1503,7 +1505,7 @@ auto membership_function(const ibex::Column<T>& haystack) -> ibex::runtime::Exte
     using Keys = std::conditional_t<
         text, robin_hood::unordered_set<std::string, ibex::detail::StringHash, std::equal_to<>>,
         robin_hood::unordered_set<decltype(key(haystack[0]))>>;
-    auto keys = std::make_shared<Keys>();
+    auto const keys = std::make_shared<Keys>();
     keys->reserve(haystack.size());
     for (std::size_t row = 0; row < haystack.size(); ++row) {
         keys->emplace(key(haystack[row]));
@@ -2155,7 +2157,7 @@ PyObject* py_session_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwa
 // Complete pipelines use the same planning and lazy-reader path as the CLI
 // and R host. The older eval_table/session APIs retain their current behavior.
 void bound_table_destructor(PyObject* capsule) {
-    auto* table = static_cast<ibex::runtime::Table*>(
+    auto const* table = static_cast<ibex::runtime::Table*>(
         PyCapsule_GetPointer(capsule, "ibex_pyarrow.bound_table"));
     if (table != nullptr) {
         delete table;
@@ -2390,7 +2392,7 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
     Py_RETURN_NONE;
 }
 
-#if defined(IBEX_HAS_PARQUET_BACKEND)
+#ifdef IBEX_HAS_PARQUET_BACKEND
 PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
     static const char* kwlist[] = {"source",
                                    "path",
@@ -2506,7 +2508,7 @@ auto fill_left_row_mask(std::span<const std::int64_t> numbers, std::int64_t heig
     const std::size_t workers =
         std::clamp<std::size_t>(numbers.size() / kMinRowsPerWorker, 1, pool.size());
     std::atomic<bool> valid{true};
-    auto body = [&](std::size_t worker) {
+    auto const body = [&](std::size_t worker) {
         const std::size_t begin = numbers.size() * worker / workers;
         const std::size_t end = numbers.size() * (worker + 1) / workers;
         std::int64_t previous = begin == 0 ? -1 : numbers[begin - 1];
@@ -2593,52 +2595,52 @@ PyObject* py_left_row_mask(PyObject* /*self*/, PyObject* args) {
 }
 
 PyMethodDef kModuleMethods[] = {
-    {"left_row_mask", py_left_row_mask, METH_VARARGS,
-     PyDoc_STR("left_row_mask(numbers, height): Arrow bitmap of the rows a strictly increasing "
+    {.ml_name="left_row_mask", .ml_meth=py_left_row_mask, .ml_flags=METH_VARARGS,
+     .ml_doc=PyDoc_STR("left_row_mask(numbers, height): Arrow bitmap of the rows a strictly increasing "
                "int64 buffer names, or None.")},
-    {"bind_string_replace", py_bind_string_replace, METH_VARARGS,
-     "Prepare a literal string replacement."},
-    {"bind_membership", py_bind_membership, METH_O,
-     "Prepare a native literal membership predicate."},
-    {"bind_table", py_bind_table, METH_O,
-     PyDoc_STR("Prepare and retain an immutable native input once for repeated pipelines.")},
-    {"execute_pipeline", _PyCFunction_CAST(py_execute_pipeline), METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("Execute a pipeline, returning an Arrow table or a standalone sink row count.")},
-#if defined(IBEX_HAS_PARQUET_BACKEND)
-    {"execute_pipeline_parquet", _PyCFunction_CAST(py_execute_pipeline_parquet),
-     METH_VARARGS | METH_KEYWORDS, "Execute a pipeline and stream its result to Parquet."},
+    {.ml_name="bind_string_replace", .ml_meth=py_bind_string_replace, .ml_flags=METH_VARARGS,
+     .ml_doc="Prepare a literal string replacement."},
+    {.ml_name="bind_membership", .ml_meth=py_bind_membership, .ml_flags=METH_O,
+     .ml_doc="Prepare a native literal membership predicate."},
+    {.ml_name="bind_table", .ml_meth=py_bind_table, .ml_flags=METH_O,
+     .ml_doc=PyDoc_STR("Prepare and retain an immutable native input once for repeated pipelines.")},
+    {.ml_name="execute_pipeline", .ml_meth=_PyCFunction_CAST(py_execute_pipeline), .ml_flags=METH_VARARGS | METH_KEYWORDS,
+     .ml_doc=PyDoc_STR("Execute a pipeline, returning an Arrow table or a standalone sink row count.")},
+#ifdef IBEX_HAS_PARQUET_BACKEND
+    {.ml_name="execute_pipeline_parquet", .ml_meth=_PyCFunction_CAST(py_execute_pipeline_parquet),
+     .ml_flags=METH_VARARGS | METH_KEYWORDS, .ml_doc="Execute a pipeline and stream its result to Parquet."},
 #endif
-    {"execute_pipeline_stream", _PyCFunction_CAST(py_execute_pipeline_stream),
-     METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("Execute a complete pipeline, passing each result chunk to on_batch as a "
+    {.ml_name="execute_pipeline_stream", .ml_meth=_PyCFunction_CAST(py_execute_pipeline_stream),
+     .ml_flags=METH_VARARGS | METH_KEYWORDS,
+     .ml_doc=PyDoc_STR("Execute a complete pipeline, passing each result chunk to on_batch as a "
                "pyarrow.Table while it runs.")},
-    {"create_session", _PyCFunction_CAST(py_create_session), METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("Create a persistent Ibex session for repeated evaluation.")},
-    {"reset_session", _PyCFunction_CAST(py_reset_session), METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("Reset a persistent Ibex session.")},
-    {"eval_table", _PyCFunction_CAST(py_eval_table), METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("Evaluate an Ibex source string and return a pyarrow.Table.")},
-    {"eval_file", _PyCFunction_CAST(py_eval_file), METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("Evaluate an Ibex file and return a pyarrow.Table.")},
-    {"session_eval_table", _PyCFunction_CAST(py_session_eval_table), METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("Evaluate an Ibex source string within a persistent session and return a "
+    {.ml_name="create_session", .ml_meth=_PyCFunction_CAST(py_create_session), .ml_flags=METH_VARARGS | METH_KEYWORDS,
+     .ml_doc=PyDoc_STR("Create a persistent Ibex session for repeated evaluation.")},
+    {.ml_name="reset_session", .ml_meth=_PyCFunction_CAST(py_reset_session), .ml_flags=METH_VARARGS | METH_KEYWORDS,
+     .ml_doc=PyDoc_STR("Reset a persistent Ibex session.")},
+    {.ml_name="eval_table", .ml_meth=_PyCFunction_CAST(py_eval_table), .ml_flags=METH_VARARGS | METH_KEYWORDS,
+     .ml_doc=PyDoc_STR("Evaluate an Ibex source string and return a pyarrow.Table.")},
+    {.ml_name="eval_file", .ml_meth=_PyCFunction_CAST(py_eval_file), .ml_flags=METH_VARARGS | METH_KEYWORDS,
+     .ml_doc=PyDoc_STR("Evaluate an Ibex file and return a pyarrow.Table.")},
+    {.ml_name="session_eval_table", .ml_meth=_PyCFunction_CAST(py_session_eval_table), .ml_flags=METH_VARARGS | METH_KEYWORDS,
+     .ml_doc=PyDoc_STR("Evaluate an Ibex source string within a persistent session and return a "
                "pyarrow.Table or None.")},
-    {"session_eval_file", _PyCFunction_CAST(py_session_eval_file), METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR(
+    {.ml_name="session_eval_file", .ml_meth=_PyCFunction_CAST(py_session_eval_file), .ml_flags=METH_VARARGS | METH_KEYWORDS,
+     .ml_doc=PyDoc_STR(
          "Evaluate an Ibex file within a persistent session and return a pyarrow.Table or None.")},
-    {nullptr, nullptr, 0, nullptr},
+    {.ml_name=nullptr, .ml_meth=nullptr, .ml_flags=0, .ml_doc=nullptr},
 };
 
 PyModuleDef kModuleDef = {
-    PyModuleDef_HEAD_INIT,
-    "ibex_pyarrow",
-    "PyArrow bridge for evaluating Ibex tables.",
-    -1,
-    kModuleMethods,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
+    .m_base=PyModuleDef_HEAD_INIT,
+    .m_name="ibex_pyarrow",
+    .m_doc="PyArrow bridge for evaluating Ibex tables.",
+    .m_size=-1,
+    .m_methods=kModuleMethods,
+    .m_slots=nullptr,
+    .m_traverse=nullptr,
+    .m_clear=nullptr,
+    .m_free=nullptr,
 };
 
 }  // namespace

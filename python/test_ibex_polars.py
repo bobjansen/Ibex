@@ -1072,6 +1072,16 @@ class EngineTests(unittest.TestCase):
             with self.assertRaisesRegex(NotImplementedError, "regular-expression"):
                 self.engine.prepare(frame.lazy().filter(pl.col("s").str.contains(pattern)))
 
+    def test_case_insensitive_regex(self):
+        frame = pl.LazyFrame({"s": ["foo", "FoO", "x\nFOO", "K", "ſ", "ſK", "ſk", "", None]})
+        text = pl.col("s").str
+        for pattern in ("(?i).*FOO", "(?i)^[ks]$", "(?i:s)K", "(?is)^x.*foo$", "(?si:^x.*foo$)"):
+            with self.subTest(pattern=pattern):
+                self.equal(frame.select(text.contains(pattern)))
+                self.equal(frame.select(text.replace_all(pattern, "<$0>")))
+        with self.assertRaisesRegex(NotImplementedError, "must be ASCII"):
+            self.engine.prepare(frame.filter(text.contains("(?i)\u1c89")))
+
     def test_ordered_literal_patterns(self):
         frame = pl.DataFrame({"s": ["special requests", "requests special", "specialrequests",
                                     "special x special requests", "Customer x Complaints",

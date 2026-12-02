@@ -168,7 +168,7 @@ def _encrypted_parquet_footer(path):
 _REGEX_TOKEN = re.compile(
     r"\\(?:[nrtAz]|[.^$*+?{}\[\]\\()|])|"
     r"\[\^?(?:[A-Za-z0-9 _]|-(?!-))+\]|"
-    r"\(\?P<([A-Za-z_][A-Za-z0-9_]*)>|\(\?:|\(\?s[:)]|"
+    r"\(\?P<(?P<name>[A-Za-z_][A-Za-z0-9_]*)>|\(\?:|\(\?(?P<flags>is?|si?)[:)]|"
     r"\{[0-9]+(?:,[0-9]*)?\}|\((?!\?)|[^\\\[\]{}(]"
 )
 
@@ -180,10 +180,13 @@ def _require_portable_regex(pattern):
     names = set()
     while pos < len(pattern):
         token = _REGEX_TOKEN.match(pattern, pos)
-        if token is None or token[1] in names:
+        if token is None or token["name"] in names:
             raise NotImplementedError("regular-expression syntax outside the Polars/RE2 subset")
-        if token[1]:
-            names.add(token[1])
+        if token["name"]:
+            names.add(token["name"])
+        # The pinned engines have different Unicode case tables for newer letters.
+        if token["flags"] and "i" in token["flags"] and not pattern.isascii():
+            raise NotImplementedError("case-insensitive regular-expression patterns must be ASCII")
         pos = token.end()
     if not ibex_pyarrow.accepts_regex(pattern):
         raise NotImplementedError("regular-expression pattern rejected by RE2")

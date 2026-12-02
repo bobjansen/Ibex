@@ -344,7 +344,9 @@ zero or more characters up to a line feed. Ibex binds the literal fragments
 once and matches them in its native workers. Literal substring searches use native LIKE with escaped
 `%` and `_` characters. For general fixed patterns the adapter uses native RE2 for the
 shared subset of Polars and RE2 syntax, including ordinary groups, anchors,
-ASCII ranges and repetitions. Unicode-sensitive escapes such as `\d` and
+ASCII ranges and repetitions. ASCII patterns can use inline or scoped case-insensitive
+matching, including `(?i).*FOO` and `(?i:foo)`, on Unicode input. The pinned
+engines use different Unicode case tables for some non-ASCII pattern literals. Unicode-sensitive escapes such as `\d` and
 `\b` and per-row regex patterns are currently refused. Regex-mode `replace`
 and `replace_all` accept fixed patterns and fixed replacements with captures.
 The Polars adapter supports at most one match for bounded regex replacement.

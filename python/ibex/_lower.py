@@ -221,6 +221,15 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             finite = f"(({render(scaled)} > -{inf}) && ({render(scaled)} < {inf}))"
             return (f"case {{ {render(safe)} => ({rounded} / {factor_ref}), "
                     f"{finite} => ({render(scaled)} / {factor_ref}), else => {render(value)} }}")
+        if op == "regex_contains":
+            from functools import partial
+            import pyarrow.compute as pc
+
+            child, pattern = args
+            name = f"__ibex_udf_regex_contains_{len(udfs)}"
+            udf_declarations[name] = f'extern fn {name}(x: Series<String>) -> Series<Bool> from "";\n'
+            udfs[name] = (partial(pc.match_substring_regex, pattern=pattern), "Bool", True)
+            return f"{name}({render(child)})"
         if op == "like":
             return f"like({render(args[0])}, {render(args[1])})"
         if op == "substring":
@@ -1086,6 +1095,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if target != pa.float64() or original not in numeric:
                 raise NotImplementedError("only numeric casts to Float64 are supported by this adapter")
             return target
+        if op == "regex_contains":
+            if dtype(args[0]) not in (pa.string(), pa.large_string()):
+                raise TypeError("string matching requires a string operand")
+            return pa.bool_()
         if op == "like":
             if any(dtype(arg) not in (pa.string(), pa.large_string()) for arg in args):
                 raise TypeError("string matching requires string operands")

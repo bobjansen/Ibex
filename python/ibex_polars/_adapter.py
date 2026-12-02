@@ -946,10 +946,6 @@ class Adapter:
                     if len(value.function_data) != 3 or type(value.function_data[1]) is not bool:
                         raise NotImplementedError("unsupported string contains options")
                     if not value.function_data[1]:
-                        # Temporary PDS compatibility: ordered literal pieces
-                        # separated by .* use LIKE %. Unlike regex dot, this
-                        # wildcard may also consume newlines. Other regex
-                        # operators retain the explicit unsupported boundary.
                         alternatives = pattern.value.split("|")
                         if len(alternatives) > 256:
                             raise NotImplementedError("contains supports at most 256 literal alternatives")
@@ -958,15 +954,19 @@ class Adapter:
                             raise NotImplementedError("regular-expression operators other than .* and literal alternatives are unsupported")
                 elif len(value.function_data) != 1:
                     raise NotImplementedError("unsupported string matching options")
-                expr = None
-                for alternative in alternatives:
-                    fragments = (alternative.split(".*") if name == "Contains" and not value.function_data[1]
-                                 else [alternative])
-                    escaped = "%".join("".join("\\" + char if char in "\\%_" else char for char in part)
-                                       for part in fragments)
-                    pattern = ("%" if name != "StartsWith" else "") + escaped + ("%" if name != "EndsWith" else "")
-                    match = Expr("like", (args[0], ibex.lit(pattern)))
-                    expr = match if expr is None else expr | match
+                regex = name == "Contains" and not value.function_data[1]
+                # An unanchored search can match leading and trailing .* with
+                # zero characters. Between literals, .* must stop at a line feed.
+                if regex and any(sum(bool(part) for part in alt.split(".*")) > 1 for alt in alternatives):
+                    expr = Expr("regex_contains", (args[0], pattern.value))
+                else:
+                    expr = None
+                    for alternative in alternatives:
+                        literal = alternative.replace(".*", "") if regex else alternative
+                        escaped = "".join("\\" + char if char in "\\%_" else char for char in literal)
+                        wildcard = ("%" if name != "StartsWith" else "") + escaped + ("%" if name != "EndsWith" else "")
+                        match = Expr("like", (args[0], ibex.lit(wildcard)))
+                        expr = match if expr is None else expr | match
             elif name == "Slice" and len(args) == 3 and len(value.function_data) == 1:
                 if self.visitor.get_dtype(value.input[0]) != pl.String:
                     raise NotImplementedError("string slicing requires String input")
@@ -1518,7 +1518,7 @@ class Adapter:
         # min(case { p => x, else => null })) or a column function's result:
         # compute such an operand into a column first.
         def needs_column(expr):
-            return expr._op in ("udf", "case", "in_list") or any(
+            return expr._op in ("udf", "regex_contains", "case", "in_list") or any(
                 isinstance(arg, Expr) and needs_column(arg) for arg in expr._args)
 
         def prepare_udf_operand(expr):
@@ -1959,7 +1959,7 @@ class Adapter:
 
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
-                            "string_length", "byte_length", "is_nan", "time_part", "time_of_day", "==", ">",
+                            "string_length", "byte_length", "regex_contains", "is_nan", "time_part", "time_of_day", "==", ">",
                             # when/then/otherwise over reductions, such as the
                             # unsimplified count-guarded sum, and its conditions.
                             "case", "!=", "<", "<=", ">=", "&&", "||", "!", "is_null",

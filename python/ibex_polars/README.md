@@ -338,11 +338,11 @@ policies are outside this slice. An already-sliced resident source is valid.
 Background, batch and async execution, lazy sinks, and sinks other than `sink_parquet` are not implemented.
 Struct and list columns are intentionally outside the project scope.
 
-As a temporary PDS compatibility rule, regex-mode `str.contains` accepts literal
-fragments separated by `.*` and lowers them to native LIKE `%` wildcards. Fragment
-order is preserved, and up to 256 literal alternatives separated by `|` use OR.
-Literal `%`/`_` characters are escaped. Unlike regex dot,
-these wildcards can cross newlines. Other regex operators, including anchors,
+Regex-mode `str.contains` supports literal fragments separated by `.*` and up
+to 256 alternatives separated by `|`. A wildcard between fragments matches
+zero or more characters up to a line feed. Ibex evaluates these patterns with
+Arrow’s regex kernel. Literal substring searches use native LIKE with escaped
+`%` and `_` characters. Other regex operators, including anchors,
 character classes, escapes and flags, remain explicitly unsupported. Literal-mode
 `contains`, `starts_with` and `ends_with` retain their ordinary literal behavior.
 

@@ -1070,7 +1070,7 @@ class EngineTests(unittest.TestCase):
             with self.assertRaisesRegex(NotImplementedError, "regular-expression"):
                 self.engine.prepare(frame.lazy().filter(pl.col("s").str.contains(pattern)))
 
-    def test_ordered_literal_patterns_use_like_wildcards(self):
+    def test_ordered_literal_patterns(self):
         frame = pl.DataFrame({"s": ["special requests", "requests special", "specialrequests",
                                     "special x special requests", "Customer x Complaints",
                                     "Complaints Customer", "ababc", "abc", "abxxab",
@@ -1086,12 +1086,20 @@ class EngineTests(unittest.TestCase):
                         self.equal(source.select(predicate.alias("match")))
                         self.equal(source.filter(~predicate))
 
-    def test_ordered_literal_like_temporarily_matches_across_newlines(self):
-        frame = pl.DataFrame({"s": ["special\nrequests", "special\rrequests",
-                                    "x\nspecial requests", None]}).lazy()
-        query = frame.select(pl.col("s").str.contains("special.*requests"))
-        self.assertEqual(query.collect(engine=self.engine)["s"].to_list(), [True, True, True, None])
-        self.assertEqual(query.collect(engine="streaming")["s"].to_list(), [False, True, True, None])
+    def test_ordered_literal_patterns_respect_line_feeds(self):
+        frame = pl.DataFrame({"s": ["foo\nbar", "foo\rbar", "x\nfoo bar", "foo\nfoo bar", "foo bar\nx",
+                                    "foo\nbar baz", "", None]})
+        expected = [False, True, True, True, True, False, False, None]
+        buffer = io.BytesIO()
+        frame.write_parquet(buffer)
+        buffer.seek(0)
+        for source in (frame.lazy(), pl.scan_parquet(buffer, parallel="prefiltered")):
+            predicate = pl.col("s").str.contains(".*foo.*bar")
+            self.assertEqual(self.equal(source.select(predicate))["s"].to_list(), expected)
+            self.equal(source.filter(predicate))
+            self.equal(source.filter(~predicate))
+            self.equal(source.select(pl.col("s").first().str.contains("foo.*bar")))
+            self.equal(source.select(pl.col("s").str.contains("foo\nbar.*baz|bar.*foo")))
 
     def test_string_slice_and_literal_alternatives(self):
         frame = pl.DataFrame({"s": ["13-123", "31-456", "99-789", "αβγ", "😀éabc", "", None,

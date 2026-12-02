@@ -1066,7 +1066,9 @@ class EngineTests(unittest.TestCase):
                         self.equal(source.select(predicate.alias("v")))
                         self.equal(source.filter(predicate))
                 self.equal(source.select(pl.col("s").str.contains("abc")))
-        for pattern in ("a.b", "a*", "[", "^a", "a$", "a.*b+", "(?s)a.*b"):
+        for pattern in ("a.b", "a*", "^a", "a$", "a.*b+", "(?s)a.*b", "[a-c]+"):
+            self.equal(frame.lazy().select(pl.col("s").str.contains(pattern)))
+        for pattern in ("[", r"\d", r"\b", "[a-z&&b-d]"):
             with self.assertRaisesRegex(NotImplementedError, "regular-expression"):
                 self.engine.prepare(frame.lazy().filter(pl.col("s").str.contains(pattern)))
 
@@ -1101,6 +1103,13 @@ class EngineTests(unittest.TestCase):
             self.equal(source.select(pl.col("s").first().str.contains("foo.*bar")))
             self.equal(source.select(pl.col("s").str.contains("foo\nbar.*baz|bar.*foo")))
             self.equal(source.select(pl.col("s").str.contains("foo\0.*bar")))
+
+    def test_regex_replace_captures(self):
+        frame = pl.LazyFrame({"s": ["abc12", "", "é😀", None, "ba", "aa"]})
+        for pattern, replacement in [(r"([a-z]+)([0-9]+)", "$2-$1"), (r"(?P<word>[a-z]+)", "${word}$$"),
+                                     ("a*", "<$0>"), ("", "_"), ("(x)?a", "$1!"), ("ab", "$unknown")]:
+            for method in ("replace", "replace_all"):
+                self.equal(frame.select(getattr(pl.col("s").str, method)(pattern, replacement)))
 
     def test_strip_chars(self):
         frame = pl.LazyFrame({"s": ["abbaXbaa", "　é😀é", "\x85x\u2009", " a ", None, "", "\u200bx\u200b"],

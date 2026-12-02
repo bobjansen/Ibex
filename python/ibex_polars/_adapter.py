@@ -163,6 +163,32 @@ def _encrypted_parquet_footer(path):
         return False  # the native reader reports a missing or short file
 
 
+# Tokens whose meaning agrees in RE2 and the pinned Polars regex dialect.
+# In particular, Perl character classes and word boundaries differ on Unicode.
+_REGEX_TOKEN = re.compile(
+    r"\\(?:[nrtAz]|[.^$*+?{}\[\]\\()|])|"
+    r"\[\^?(?:[A-Za-z0-9 _]|-(?!-))+\]|"
+    r"\(\?P<([A-Za-z_][A-Za-z0-9_]*)>|\(\?:|\(\?s[:)]|"
+    r"\{[0-9]+(?:,[0-9]*)?\}|\((?!\?)|[^\\\[\]{}(]"
+)
+
+
+def _require_portable_regex(pattern):
+    import ibex_pyarrow
+
+    pos = 0
+    names = set()
+    while pos < len(pattern):
+        token = _REGEX_TOKEN.match(pattern, pos)
+        if token is None or token[1] in names:
+            raise NotImplementedError("regular-expression syntax outside the Polars/RE2 subset")
+        if token[1]:
+            names.add(token[1])
+        pos = token.end()
+    if not ibex_pyarrow.accepts_regex(pattern):
+        raise NotImplementedError("regular-expression pattern rejected by RE2")
+
+
 def _integer_bounds(dtype):
     bits, signed = _INTEGER_LAYOUTS[dtype]
     return (-(2**(bits - 1)) if signed else 0, 2**(bits - int(signed)) - 1)
@@ -949,6 +975,18 @@ class Adapter:
                 else:
                     expr = Expr("case", (Expr("is_null", (chars,)), whitespace, Expr(op, args)))
             elif (name == "Replace" and len(args) == 3 and len(value.function_data) == 3
+                  and value.function_data[2] is False):
+                text, pattern, replacement = args
+                if pattern._op != "lit" or replacement._op != "lit":
+                    raise NotImplementedError("regex replacement requires a fixed pattern and replacement")
+                limit = value.function_data[1]
+                if limit > 1:
+                    raise NotImplementedError("Polars bounded regex replacement above one match")
+                if not isinstance(pattern._args[0], str) or not isinstance(replacement._args[0], str):
+                    raise NotImplementedError("regex replacement requires string literals")
+                _require_portable_regex(pattern._args[0])
+                expr = Expr("regex_replace", (*args, ibex.lit(limit)))
+            elif (name == "Replace" and len(args) == 3 and len(value.function_data) == 3
                   and value.function_data[2] is True):
                 limit = value.function_data[1]
                 pattern, replacement = args[1:]
@@ -973,7 +1011,10 @@ class Adapter:
                             raise NotImplementedError("contains supports at most 256 literal alternatives")
                         if any(char in r".^$*+?{}[]\()" for alternative in alternatives
                                for part in alternative.split(".*") for char in part):
-                            raise NotImplementedError("regular-expression operators other than .* and literal alternatives are unsupported")
+                            _require_portable_regex(pattern.value)
+                            expr = Expr("regex_contains", args)
+                            self.expressions[key] = expr
+                            return expr
                 elif len(value.function_data) != 1:
                     raise NotImplementedError("unsupported string matching options")
                 regex = name == "Contains" and not value.function_data[1]
@@ -1981,7 +2022,8 @@ class Adapter:
 
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
-                            "string_length", "byte_length", "contains_fragments", "string_replace", "is_nan", "time_part", "time_of_day", "==", ">",
+                            "string_length", "byte_length", "contains_fragments", "regex_contains", "regex_replace",
+                            "strip_chars", "strip_chars_start", "strip_chars_end", "string_replace", "is_nan", "time_part", "time_of_day", "==", ">",
                             # when/then/otherwise over reductions, such as the
                             # unsimplified count-guarded sum, and its conditions.
                             "case", "!=", "<", "<=", ">=", "&&", "||", "!", "is_null",

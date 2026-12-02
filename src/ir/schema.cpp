@@ -249,15 +249,15 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             call->callee == "__ibex_rolling_rank_by" || call->callee == "rolling_count") {
             return ColumnType::Int64;
         }
-        if (call->callee == "strip_chars" || call->callee == "strip_chars_start" ||
-            call->callee == "strip_chars_end") {
+        if (call->callee == "regex_replace" || call->callee == "strip_chars" ||
+            call->callee == "strip_chars_start" || call->callee == "strip_chars_end") {
             return ColumnType::String;
         }
         if (call->callee == "length" || call->callee == "byte_length") {
             return ColumnType::Int64;
         }
-        if (call->callee == "like" || call->callee == "contains_fragments" ||
-            call->callee == "is_nan") {
+        if (call->callee == "regex_contains" || call->callee == "like" ||
+            call->callee == "contains_fragments" || call->callee == "is_nan") {
             return ColumnType::Bool;
         }
         // `abs` and type-preserving columnar functions return their first

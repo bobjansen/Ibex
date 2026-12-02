@@ -69,6 +69,17 @@ if(NOT IBEX_MINIMAL_RUNTIME)
     ibex_silence_external_target(CLI11)
 endif()
 
+# Match the RE2 pin in our Arrow release. This standalone version also works
+# in the minimal runtime and Emscripten builds, independently of Arrow.
+FetchContent_Declare(ibex_re2
+    URL https://codeload.github.com/google/re2/tar.gz/refs/tags/2022-06-01
+    URL_HASH SHA256=f89c61410a072e5cbcf8c27e3a778da7d6fd2f2b5b1445cd4f4508bee946ab0f)
+set(RE2_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(ibex_re2)
+set_target_properties(re2 PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+ibex_silence_external_target(re2)
+install(FILES "${ibex_re2_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/ibex RENAME RE2-LICENSE)
+
 # robin-hood-hashing — fast open-addressing hash map (header-only)
 FetchContent_Declare(
     robin_hood

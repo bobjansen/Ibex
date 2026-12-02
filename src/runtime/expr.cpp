@@ -20,6 +20,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/like.hpp>
 #include <ibex/runtime/morsel.hpp>
+#include <ibex/runtime/regex.hpp>
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/table_format.hpp>
@@ -503,70 +504,85 @@ auto like_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
         return std::unexpected(call.callee + ": " + pattern.error());
     }
 
-    Column<bool> out;
-    out.resize(rows);
-    const bool scalar_pattern = pattern->dense == nullptr && pattern->categorical == nullptr;
+    const auto evaluate = [&](auto compile,
+                              auto match) -> std::expected<ComputedColumn, std::string> {
+        Column<bool> out;
+        out.resize(rows);
+        const bool scalar_pattern = pattern->dense == nullptr && pattern->categorical == nullptr;
 
-    if (scalar_pattern) {
-        auto compiled = compile_string_pattern(call.callee, pattern->scalar);
-        if (!compiled) {
-            return std::unexpected(compiled.error());
-        }
-        if (value->categorical != nullptr) {
-            // The dictionary is the work: match each distinct value once, then
-            // map the answer through the codes.
-            const auto& dict = value->categorical->dictionary();
-            std::vector<bool> dict_match(dict.size(), false);
-            for (std::size_t d = 0; d < dict.size(); ++d) {
-                dict_match[d] = like_match(*compiled, dict[d]);
-            }
-            const auto* codes = value->categorical->codes_data();
-            for (std::size_t i = 0; i < rows; ++i) {
-                out.set(i, dict_match[static_cast<std::size_t>(codes[i])]);
-            }
-        } else if (value->dense != nullptr) {
-            for (std::size_t i = 0; i < rows; ++i) {
-                out.set(i, like_match(*compiled, (*value->dense)[i]));
-            }
-        } else {
-            const bool matched = like_match(*compiled, value->scalar);
-            out.resize(rows, matched);
-        }
-    } else {
-        // Pattern column: compile per row, caching the last one — dynamic
-        // patterns in practice repeat (a joined-in pattern column, a grouped
-        // key), and a cache miss only costs the compile it would have done.
-        const auto value_at = [&value](std::size_t i) -> std::string_view {
-            if (value->dense != nullptr) {
-                return (*value->dense)[i];
+        if (scalar_pattern) {
+            auto compiled = compile(pattern->scalar);
+            if (!compiled) {
+                return std::unexpected(compiled.error());
             }
             if (value->categorical != nullptr) {
-                return (*value->categorical)[i];
-            }
-            return value->scalar;
-        };
-        std::string_view cached_text;
-        LikePattern cached;
-        bool have_cached = false;
-        for (std::size_t i = 0; i < rows; ++i) {
-            const std::string_view pattern_text =
-                pattern->dense != nullptr ? (*pattern->dense)[i] : (*pattern->categorical)[i];
-            if (!have_cached || pattern_text != cached_text) {
-                auto compiled = compile_string_pattern(call.callee, pattern_text);
-                if (!compiled) {
-                    return std::unexpected(compiled.error());
+                // The dictionary is the work: match each distinct value once, then
+                // map the answer through the codes.
+                const auto& dict = value->categorical->dictionary();
+                std::vector<bool> dict_match(dict.size(), false);
+                for (std::size_t d = 0; d < dict.size(); ++d) {
+                    dict_match[d] = match(*compiled, dict[d]);
                 }
-                cached = std::move(*compiled);
-                cached_text = pattern_text;
-                have_cached = true;
+                const auto* codes = value->categorical->codes_data();
+                for (std::size_t i = 0; i < rows; ++i) {
+                    out.set(i, dict_match[static_cast<std::size_t>(codes[i])]);
+                }
+            } else if (value->dense != nullptr) {
+                for (std::size_t i = 0; i < rows; ++i) {
+                    out.set(i, match(*compiled, (*value->dense)[i]));
+                }
+            } else {
+                const bool matched = match(*compiled, value->scalar);
+                out.assign(rows, matched);
             }
-            out.set(i, like_match(cached, value_at(i)));
+        } else {
+            // Pattern column: compile per row, caching the last one — dynamic
+            // patterns in practice repeat (a joined-in pattern column, a grouped
+            // key), and a cache miss only costs the compile it would have done.
+            const auto value_at = [&value](std::size_t i) -> std::string_view {
+                if (value->dense != nullptr) {
+                    return (*value->dense)[i];
+                }
+                if (value->categorical != nullptr) {
+                    return (*value->categorical)[i];
+                }
+                return value->scalar;
+            };
+            std::string_view cached_text;
+            typename decltype(compile(std::string_view{}))::value_type cached{};
+            bool have_cached = false;
+            for (std::size_t i = 0; i < rows; ++i) {
+                const std::string_view pattern_text =
+                    pattern->dense != nullptr ? (*pattern->dense)[i] : (*pattern->categorical)[i];
+                if ((pattern->validity && !(*pattern->validity)[i]) ||
+                    (value->validity && !(*value->validity)[i])) {
+                    continue;
+                }
+                if (!have_cached || pattern_text != cached_text) {
+                    auto compiled = compile(pattern_text);
+                    if (!compiled) {
+                        return std::unexpected(compiled.error());
+                    }
+                    cached = std::move(*compiled);
+                    cached_text = pattern_text;
+                    have_cached = true;
+                }
+                out.set(i, match(cached, value_at(i)));
+            }
         }
-    }
 
-    return ComputedColumn{
-        .column = ColumnValue{std::move(out)},
-        .validity = merge_validity(value->validity, 0, pattern->validity, 0, rows)};
+        return ComputedColumn{
+            .column = ColumnValue{std::move(out)},
+            .validity = merge_validity(value->validity, 0, pattern->validity, 0, rows)};
+    };
+    if (call.callee == "regex_contains" &&
+        (pattern->dense || pattern->categorical || !is_fragment_regex(pattern->scalar))) {
+        return evaluate(compile_regex, regex_matches);
+    }
+    const auto compile = [&](std::string_view pat) {
+        return compile_string_pattern(call.callee, pat);
+    };
+    return evaluate(compile, like_match);
 }
 
 // Int64/Int32/Int and Float64/Float32 over a bare column, literal, or lexical
@@ -1404,7 +1420,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
         // column kernel (compile the pattern once, scan) is the fast path for
         // the bare column-and-literal form; this eval is the semantic reference
         // and handles computed arguments.
-        for (const auto* name : {"like", "contains_fragments"}) {
+        for (const auto* name : {"like", "contains_fragments", "regex_contains"}) {
             m.emplace(
                 name,
                 BuiltinFn{
@@ -1426,6 +1442,12 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                             return std::unexpected(std::string(function) +
                                                    ": both arguments must be String");
                         }
+                        if (function == "regex_contains") {
+                            auto regex = compile_regex(*pattern);
+                            if (!regex)
+                                return std::unexpected(regex.error());
+                            return ScalarValue{regex_matches(*regex, *value)};
+                        }
                         auto compiled = compile_string_pattern(function, *pattern);
                         if (!compiled) {
                             return std::unexpected(compiled.error());
@@ -1434,6 +1456,29 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                     }},
                 });
         }
+
+        m.emplace(
+            "regex_replace",
+            BuiltinFn{.min_args = 3,
+                      .max_args = 4,
+                      .infer = [](std::string_view, const std::vector<ExprType>& types) -> IT {
+                          if (types[0] != ExprType::String || types[1] != ExprType::String ||
+                              types[2] != ExprType::String ||
+                              (types.size() == 4 && types[3] != ExprType::Int))
+                              return std::unexpected(
+                                  "regex_replace: expected (String, String, String[, Int])");
+                          return ExprType::String;
+                      },
+                      .exec = ScalarExec{
+                          .eval = [](std::string_view, const std::vector<ScalarValue>& args) -> IV {
+                              auto regex = compile_regex(std::get<std::string>(args[1]));
+                              if (!regex)
+                                  return std::unexpected(regex.error());
+                              return ScalarValue{replace_regex(
+                                  *regex, std::get<std::string>(args[0]),
+                                  std::get<std::string>(args[2]),
+                                  args.size() == 4 ? std::get<std::int64_t>(args[3]) : 1)};
+                          }}});
 
         for (const auto* name : {"strip_chars", "strip_chars_start", "strip_chars_end"}) {
             m.emplace(

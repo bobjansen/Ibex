@@ -20,6 +20,7 @@
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/like.hpp>
+#include <ibex/runtime/regex.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <Python.h>
@@ -2594,7 +2595,20 @@ PyObject* py_left_row_mask(PyObject* /*self*/, PyObject* args) {
     return bytes;
 }
 
+PyObject* py_accepts_regex(PyObject* /*self*/, PyObject* object) {
+    try {
+        auto pattern = to_utf8_string(object, "regex pattern");
+        if (!pattern)
+            return set_python_error_from_message(PyExc_TypeError, pattern.error());
+        return PyBool_FromLong(ibex::runtime::compile_regex(*pattern).has_value());
+    } catch (const std::exception& error) {
+        return set_python_error_from_message(PyExc_RuntimeError, error.what());
+    }
+}
+
 PyMethodDef kModuleMethods[] = {
+    {"accepts_regex", py_accepts_regex, METH_O,
+     "Check whether the native RE2 runtime accepts a pattern."},
     {.ml_name="left_row_mask", .ml_meth=py_left_row_mask, .ml_flags=METH_VARARGS,
      .ml_doc=PyDoc_STR("left_row_mask(numbers, height): Arrow bitmap of the rows a strictly increasing "
                "int64 buffer names, or None.")},

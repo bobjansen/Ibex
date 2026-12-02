@@ -30,3 +30,8 @@ const edges = run("null-preserving edge reducers", `Table { x = [1, 2, 3] }
 [update { x = case { x == 2 => x, else => NULL } }]
 [select { f = first_null(x), l = last_null(x), nf = first(x), nl = last(x) }];`);
 assert.deepEqual(edges.results[0].rows, [[null, null, 2, 2]]);
+
+const regex = run("native string functions", `Table { s = ["　ab12 ", "é", ""] }
+[select { trimmed = strip_chars(s), digits = regex_contains(s, "[0-9]+"),
+          label = regex_replace(s, "([0-9]+)", "<$1>") }];`);
+assert.deepEqual(regex.results[0].rows, [["ab12", true, "　ab<12> "], ["é", false, "é"], ["", false, ""]]);

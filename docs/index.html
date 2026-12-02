@@ -189,6 +189,7 @@
       Search text with <code>parts[filter contains_fragments(name, "forest.*green")]</code>.
       Use <code>strip_chars(name)</code> to trim surrounding Unicode whitespace.
       The fragments can match anywhere in the value, and the gap stops at a line feed.
+      Use <code>regex_contains</code> or <code>regex_replace</code> for RE2 patterns.
     </p>
     <p class="section-sub">
       Native functions extend expressions. An <code>extern fn</code> declared

@@ -18126,6 +18126,33 @@ TEST_CASE("contains_fragments respects line feeds with dynamic and computed patt
     }
 }
 
+TEST_CASE("native regex applies pattern columns and reports invalid patterns", "[interpreter][regex]") {
+    runtime::Table t;
+    t.add_column("value", Column<std::string>{"a12", "é", "foo\nbar", ""});
+    t.add_column("pat", Column<std::string>{"([0-9]+)", "^.", "foo.*bar", "^$"});
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    auto ir = require_ir(R"(t[update { m = regex_contains(value, pat),
+                                          r = regex_replace(value, pat, "<$0>", -1) }];)");
+    auto result = runtime::interpret(*ir, registry);
+    REQUIRE(result.has_value());
+    const auto& matches = std::get<Column<bool>>(*result->find("m"));
+    const auto& replaced = std::get<Column<std::string>>(*result->find("r"));
+    REQUIRE(matches.size() == 4);
+    REQUIRE(replaced.size() == 4);
+    for (std::size_t row = 0; row < matches.size(); ++row) {
+        CHECK(matches[row] == (row != 2));
+    }
+    CHECK(replaced[0] == "a<12>");
+    CHECK(replaced[1] == "<é>");
+    CHECK(replaced[2] == "foo\nbar");
+    CHECK(replaced[3] == "<>");
+    auto invalid = require_ir(R"(t[update { m = regex_contains(value, "[") }];)");
+    auto error = runtime::interpret(*invalid, registry);
+    REQUIRE_FALSE(error.has_value());
+    CHECK(error.error().find("invalid RE2 pattern") != std::string::npos);
+}
+
 TEST_CASE("like evaluates a computed pattern per row", "[interpreter][like]") {
     // A pattern that is neither a bare column nor a literal (here: string
     // interpolation) bypasses the column kernel and runs through the registry's

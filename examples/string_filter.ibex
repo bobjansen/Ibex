@@ -57,3 +57,6 @@ parts[filter like(p_type, needle), select { p_name, p_type }];
 parts[filter contains_fragments(p_name, "forest.*plate")];
 
 parts[select { name = strip_chars_end(p_name, "en") }];
+
+parts[filter regex_contains(p_name, "(green|blue)$"),
+      select { label = regex_replace(p_name, "(green|blue)", "<$1>") }];

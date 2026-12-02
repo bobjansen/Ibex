@@ -97,6 +97,8 @@ else()
     set_target_properties(ibex_pyarrow PROPERTIES INSTALL_RPATH "${_ibex_wheel_rpath}")
     unset(_ibex_wheel_rpath)
 endif()
+install(FILES "${ibex_re2_SOURCE_DIR}/LICENSE" DESTINATION ibex_polars/licenses
+    RENAME RE2-LICENSE COMPONENT python EXCLUDE_FROM_ALL)
 install(TARGETS ibex_pyarrow
     LIBRARY DESTINATION "." COMPONENT python EXCLUDE_FROM_ALL
     RUNTIME DESTINATION "." COMPONENT python EXCLUDE_FROM_ALL

@@ -16,6 +16,8 @@ add_library(ibex_runtime STATIC
     env.cpp
     execution_profile.cpp
     expr.cpp
+    regex.cpp
+    $<TARGET_OBJECTS:re2>
     extern_call.cpp
     extern_registry.cpp
     filter.cpp
@@ -59,6 +61,10 @@ target_include_directories(ibex_runtime
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+
+# Standalone transpiled programs and plugins link libibex_runtime.a directly.
+# Including the RE2 objects keeps that archive self-contained.
+target_include_directories(ibex_runtime SYSTEM PRIVATE "${ibex_re2_SOURCE_DIR}")
 
 target_link_libraries(ibex_runtime
     PUBLIC

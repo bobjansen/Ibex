@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Bob Jansen
+#pragma once
+
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace re2 {
+class RE2;
+}
+
+namespace ibex::runtime {
+using CompiledRegex = std::shared_ptr<const re2::RE2>;
+auto compile_regex(std::string_view pattern) -> std::expected<CompiledRegex, std::string>;
+bool regex_matches(const CompiledRegex& regex, std::string_view text);
+auto replace_regex(const CompiledRegex& regex, std::string_view text, std::string_view replacement,
+                   std::int64_t limit) -> std::string;
+bool is_fragment_regex(std::string_view pattern);
+}  // namespace ibex::runtime

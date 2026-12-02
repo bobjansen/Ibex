@@ -194,6 +194,11 @@ const BUILTINS: Builtin[] = [
     signature: "round(value, mode)",
     summary: "nearest / bankers / floor / ceil / trunc.",
   },
+  { name: "strip_chars", signature: "strip_chars(value[, characters])", summary: "Trim characters from both ends." },
+  { name: "strip_chars_start", signature: "strip_chars_start(value[, characters])", summary: "Trim leading characters." },
+  { name: "strip_chars_end", signature: "strip_chars_end(value[, characters])", summary: "Trim trailing characters." },
+  { name: "regex_contains", signature: "regex_contains(value, pattern)", summary: "Search for an RE2 pattern." },
+  { name: "regex_replace", signature: "regex_replace(value, pattern, replacement[, limit])", summary: "Replace RE2 matches." },
   {
     name: "contains_fragments",
     signature: "contains_fragments(value, pattern) -> Bool",

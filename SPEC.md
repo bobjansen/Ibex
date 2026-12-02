@@ -4513,6 +4513,8 @@ extern implementations. The recommended path for custom scalar logic is
 | `is_nan(x)`     | `Float64 -> Bool`                  |
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
 | `strip_chars(s[, chars])`, `strip_chars_start`, `strip_chars_end` | `String` result. Trim Unicode White_Space or a supplied set of code points from both ends, the start, or the end. An empty set preserves the input. |
+| `regex_contains(s, pattern)` | `(String, String) -> Bool`. Search anywhere using RE2. |
+| `regex_replace(s, pattern, replacement[, limit])` | `String`. Replace the first match by default, up to a nonnegative limit, or all matches for a negative limit. |
 | `contains_fragments(s, pattern)` | `(String, String) -> Bool` (ordered literal search, see below) |
 | `length(s)` | `String -> Int64` (Unicode code-point count, see below) |
 | `byte_length(s)` | `String -> Int64` (UTF-8 byte count, see below) |
@@ -4628,6 +4630,22 @@ Semantics:
 
 Case-insensitive matching, regular expressions, and collation are deliberately
 out of scope.
+
+#### Regular expressions
+
+`regex_contains` and `regex_replace` use the UTF-8 syntax of RE2 (pinned to
+2022-06-01). Patterns can be fixed or supplied by another String column.
+Both functions propagate nulls. Invalid patterns produce an execution error.
+Ibex disallows the byte-matching escape `\C` to preserve UTF-8 strings.
+RE2 defines `\d`, `\w` and word boundaries using ASCII. Use a Unicode
+property such as `\p{Nd}` to match a Unicode decimal digit. Double a
+backslash when writing it in an Ibex string literal.
+
+Replacements accept `$0` for the whole match, `$1` for a numbered group,
+`${name}` for a named group, and `$$` for a literal dollar sign. Unknown or
+unmatched groups expand to the empty string. After an empty match the search
+advances one Unicode code point. Empty matches immediately following a
+nonempty match are skipped.
 
 #### Ordered literal search
 

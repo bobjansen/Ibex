@@ -11,6 +11,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/like.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/regex.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/table_format.hpp>
 #include <ibex/runtime/table_properties.hpp>
@@ -1906,7 +1907,9 @@ auto try_plan_direct_like_int_field(const ir::Expr& expr, const PredicateInput& 
         return std::nullopt;
     }
     const auto* like = std::get_if<ir::CallExpr>(&call->args.front()->node);
-    if (like == nullptr || (like->callee != "like" && like->callee != "contains_fragments") ||
+    if (like == nullptr ||
+        (like->callee != "like" && like->callee != "contains_fragments" &&
+         like->callee != "regex_contains") ||
         like->args.size() != 2 || !like->named_args.empty() || like->args[0] == nullptr ||
         like->args[1] == nullptr) {
         return std::nullopt;
@@ -1919,7 +1922,8 @@ auto try_plan_direct_like_int_field(const ir::Expr& expr, const PredicateInput& 
         return std::nullopt;
     }
     const auto* pattern_text = std::get_if<std::string>(&pattern_literal->value);
-    if (pattern_text == nullptr) {
+    if (pattern_text == nullptr ||
+        (like->callee == "regex_contains" && !is_fragment_regex(*pattern_text))) {
         return std::nullopt;
     }
     const auto* entry = input.find(source->name);

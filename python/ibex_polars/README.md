@@ -342,9 +342,13 @@ Regex-mode `str.contains` supports literal fragments separated by `.*` and up
 to 256 alternatives separated by `|`. A wildcard between fragments matches
 zero or more characters up to a line feed. Ibex binds the literal fragments
 once and matches them in its native workers. Literal substring searches use native LIKE with escaped
-`%` and `_` characters. Other regex operators, including anchors,
-character classes, escapes and flags, remain explicitly unsupported. Literal-mode
-`contains`, `starts_with` and `ends_with` retain their ordinary literal behavior.
+`%` and `_` characters. For general fixed patterns the adapter uses native RE2 for the
+shared subset of Polars and RE2 syntax, including ordinary groups, anchors,
+ASCII ranges and repetitions. Unicode-sensitive escapes such as `\d` and
+`\b` and per-row regex patterns are currently refused. Regex-mode `replace`
+and `replace_all` accept fixed patterns and fixed replacements with captures.
+The Polars adapter supports at most one match for bounded regex replacement.
+All three `strip_chars` variants accept omitted, literal or per-row character sets.
 
 To reproduce the warmed single-thread string-search comparison from the repository root, run
 

@@ -8,6 +8,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/like.hpp>
+#include <ibex/runtime/regex.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -521,7 +522,9 @@ auto as_string_predicate(const ir::Expr& expr, bool negated)
                                           .negated = negated != (cmp->op == ir::CompareOp::Ne)}};
     }
     const auto* call = std::get_if<ir::CallExpr>(&expr.node);
-    if (call == nullptr || (call->callee != "like" && call->callee != "contains_fragments") ||
+    if (call == nullptr ||
+        (call->callee != "like" && call->callee != "contains_fragments" &&
+         call->callee != "regex_contains") ||
         call->args.size() != 2 || !call->named_args.empty()) {
         return std::nullopt;
     }
@@ -532,7 +535,7 @@ auto as_string_predicate(const ir::Expr& expr, bool negated)
         return std::nullopt;
     }
     const auto* pattern = std::get_if<std::string>(&pattern_expr->value);
-    if (pattern == nullptr) {
+    if (pattern == nullptr || (call->callee == "regex_contains" && !is_fragment_regex(*pattern))) {
         return std::nullopt;
     }
     auto compiled = compile_string_pattern(call->callee, *pattern);

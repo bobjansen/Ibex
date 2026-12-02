@@ -251,7 +251,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             return f"contains_fragments({render(child)}, {bind(pattern)})"
         if op == "like":
             return f"like({render(args[0])}, {render(args[1])})"
-        if op in ("substring", "strip_chars", "strip_chars_start", "strip_chars_end"):
+        if op in ("substring", "regex_contains", "regex_replace", "strip_chars", "strip_chars_start", "strip_chars_end"):
             return op + "(" + ", ".join(render(arg) for arg in args) + ")"
         if op == "string_length":
             return f"length({render(args[0])})"
@@ -1122,7 +1122,11 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) not in (pa.string(), pa.large_string()):
                 raise TypeError("string matching requires a string operand")
             return pa.bool_()
-        if op == "like":
+        if op == "regex_replace":
+            if any(dtype(arg) not in (pa.string(), pa.large_string()) for arg in args[:3]) or dtype(args[3]) != pa.int64():
+                raise TypeError("regex_replace requires three strings and an integer limit")
+            return pa.large_string()
+        if op in ("like", "regex_contains"):
             if any(dtype(arg) not in (pa.string(), pa.large_string()) for arg in args):
                 raise TypeError("string matching requires string operands")
             return pa.bool_()

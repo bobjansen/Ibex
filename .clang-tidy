@@ -67,5 +67,8 @@ HeaderFilterRegex: '^.*/include/ibex/.*\.hpp$'
 CheckOptions:
   # libstdc++ implementation headers are not portable include providers.
   # Prefer the public standard-library header for every standard declaration.
+  # CPython's headers carry no IWYU export pragmas, so include-cleaner calls
+  # <Python.h> unused and asks for object.h and friends, which CPython forbids
+  # including directly.
   - key: misc-include-cleaner.IgnoreHeaders
-    value: '(^|.*/)bits/.*'
+    value: '(^|.*/)bits/.*;(^|.*/)python3\.[0-9]+[a-z]*/.*'

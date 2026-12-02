@@ -11,9 +11,9 @@ Diagnostics:
   # second list here drifted from it (it still enabled checks .clang-tidy
   # turns off), so the editor showed lints CI never reports.
   # clangd's own include diagnostics stand in for misc-include-cleaner in the
-  # editor; ignore the same libstdc++ implementation headers it ignores.
+  # editor; ignore the same headers it ignores.
   Includes:
-    IgnoreHeader: ['bits/.*']
+    IgnoreHeader: ['bits/.*', 'python3\.[0-9]+[a-z]*/.*']
   UnusedIncludes: Strict
 
 InlayHints:

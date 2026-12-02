@@ -243,7 +243,7 @@ PYTHONPATH=build-release/python:python IBEX_CORES=8 POLARS_MAX_THREADS=8 taskset
 ## Scope and preparation
 
 Supported operations include resident DataFrame scans, local Parquet scans over files
-with identical ordered schemas (including file lists and expanded globs),
+with identical ordered schemas (including file lists, expanded globs and BytesIO inputs),
 filters, projections, simultaneous row-local column updates, numeric sums/means, first/last reductions, non-null column counts, row counts,
 frame-sized scalar repeats, distinct rows, row slices, equality/cross joins,
 numeric inequality joins with a provably singleton input, filtered distinct
@@ -437,7 +437,15 @@ Plain strings may be encoded once with Ibex's existing heuristic. Preparing
 an in-memory table means adapting resident column buffers to Ibex, not reading
 data from disk. Input buffers must remain immutable.
 
-Parquet plans retain paths, not loaded table contents. Every collection rereads
+For BytesIO scans, the adapter stages the bytes captured by Polars in temporary
+Parquet files. Cached plans reuse those files across collections. The files are
+released when the last plan or active execution using them is released.
+A scan row index counts original rows across all input files in order, starting
+at the requested offset. Filtering and slicing preserve those positions.
+Ibex accepts Polars’ Parquet parallel strategy settings and schedules reads
+using its own worker pool. Plain-encoded categorical columns are unsupported.
+
+Path-based Parquet plans retain paths, not loaded table contents. Every collection rereads
 the file using Ibex; cached schemas assume the file's schema remains stable.
 Schema changes require a new query/Engine. Polars may read file metadata during
 planning. `engine.explain(query)` shows the generated Ibex source and prepares

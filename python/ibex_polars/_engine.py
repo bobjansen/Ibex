@@ -6,6 +6,8 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import os
+from pathlib import Path
+import tempfile
 import queue
 import threading
 import weakref
@@ -18,7 +20,7 @@ import numpy as np
 from ibex._execute import execute_table, join_chunks
 
 from . import _categories
-from ._adapter import Adapter, _check_parquet_file_columns, check_version, flag_key
+from ._adapter import Adapter, _file_signature, check_version, flag_key
 from ._temporal import is_temporal, storage_type
 
 check_version()
@@ -325,11 +327,52 @@ _RETRY_WITHOUT = {
 }
 
 
+class _BufferedScanBindings(dict):
+    """The native bindings own staged Parquet files through collect, streaming and sink."""
+
+
+def _stage_parquet_buffers(lf, directory):
+    """The pinned visitor exposes only paths. Replace buffered Parquet sources
+    in this frame's serialized plan, keeping the scan arguments and expressions.
+    """
+    import msgpack
+
+    # Polars 2.2 writes its DSL magic, two little-endian u16 version
+    # numbers and a 64-byte schema hash, followed by a MessagePack arena.
+    # The binary plan retains NaN and infinities in filter literals.
+    serialized = lf.serialize()
+    version = b"DSL_VERSION\x18\x00\x00\x00"
+    if not serialized.startswith(version):
+        raise NotImplementedError("unsupported Polars binary plan version for buffered scans")
+    header_size = len(version) + 64
+    arena = msgpack.unpackb(memoryview(serialized)[header_size:], strict_map_key=False)
+    next_file = 0
+    for entry in arena["dsl_plans"]:
+        node = entry["value"]
+        scan = node.get("Scan") if isinstance(node, dict) else None
+        if scan is None or "Parquet" not in scan["scan_type"]:
+            continue
+        buffers = scan["sources"].get("Buffers")
+        if buffers is not None:
+            if scan["unified_scan_args"]["include_file_paths"] is not None:
+                raise NotImplementedError("unsupported scan option include_file_paths")
+            paths = []
+            for buffer in buffers:
+                path = Path(directory, f"{next_file}.parquet")
+                next_file += 1
+                path.write_bytes(bytes(buffer))
+                paths.append({"inner": str(path)})
+            scan["sources"] = {"Paths": paths}
+    if not next_file:
+        raise NotImplementedError("only Parquet buffers are supported")
+    return pl.LazyFrame.deserialize(serialized[:header_size] + msgpack.packb(arena))
+
+
 def _compile(lf, optimizations):
     """The adapter's plan for `lf`; NotImplementedError for any plan it cannot take."""
     try:
         adapter = Adapter(lf, optimizations)
-        return adapter.compile(), adapter.multi_file_schemas
+        return adapter.compile(), adapter.scan_files
     except pl.exceptions.PanicException as panic:
         # Polars' visitor panics on nodes it cannot convert to Python (2.1.0:
         # the row-encoded key of a multi-column min_by). A panic is a
@@ -494,20 +537,35 @@ class IbexEngine(pl.Engine):
         key = (id(lf), flag_key(optimizations))
         entry = self._cache.get(key)
         if (entry is not None and entry[0]() is lf and
-                all(_check_parquet_file_columns(path) == schema for path, schema in entry[2].items())):
+                all(_file_signature(path) == signature for path, signature in entry[2].items())):
             self._cache.move_to_end(key)
             return entry[1]
         # Copied Rust flags, so caller settings and cache keys stay intact.
         flags = pl.QueryOptFlags._from_pyoptflags(optimizations._pyoptflags.copy())
-        while True:
-            try:
-                plan, file_schemas = _compile(lf, flags)
-                break
-            except NotImplementedError as error:
-                retry = _RETRY_WITHOUT.get(str(error))
-                if retry is None or not getattr(flags, retry):
-                    raise
-                flags.update(**{retry: False})
+        source = lf
+        directory = None
+        try:
+            while True:
+                try:
+                    plan, scan_files = _compile(source, flags)
+                    break
+                except NotImplementedError as error:
+                    if directory is None and str(error) in ("scan with BytesIO", "FastCount with BytesIO sources"):
+                        directory = tempfile.TemporaryDirectory(prefix="ibex-parquet-")
+                        source = _stage_parquet_buffers(lf, directory.name)
+                        continue
+                    retry = _RETRY_WITHOUT.get(str(error))
+                    if retry is None or not getattr(flags, retry):
+                        raise
+                    flags.update(**{retry: False})
+            if directory is not None:
+                bindings = _BufferedScanBindings(plan[1])
+                weakref.finalize(bindings, directory.cleanup)
+                plan = (plan[0], bindings, *plan[2:])
+                directory = None
+        finally:
+            if directory is not None:
+                directory.cleanup()
         if self._cache_size:
             owner = weakref.ref(self)
             def discard(reference):
@@ -517,7 +575,7 @@ class IbexEngine(pl.Engine):
                         cached = engine._cache.get(key)
                         if cached is not None and cached[0] is reference:
                             engine._cache.pop(key, None)
-            self._cache[key] = (weakref.ref(lf, discard), plan, file_schemas)
+            self._cache[key] = (weakref.ref(lf, discard), plan, scan_files)
             self._cache.move_to_end(key)
             while len(self._cache) > self._cache_size:
                 self._cache.popitem(last=False)

@@ -2542,8 +2542,63 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(query.collect(engine=self.engine).item(), 7.0)
             with patch.object(ibex_pyarrow, "execute_pipeline") as execute:
                 with self.assertRaises(NotImplementedError):
-                    pl.scan_parquet(path, row_index_name="i").collect(engine=self.engine)
+                    pl.scan_parquet(path, include_file_paths="path").collect(engine=self.engine)
                 execute.assert_not_called()
+
+    @unittest.skipIf(os.environ.get("IBEX_TEST_PARQUET") == "0", "Parquet backend disabled")
+    def test_buffered_parquet_scans_and_global_indices(self):
+        buffers = []
+        for values in ([1., math.nan], [], [math.inf, 4., 5.]):
+            stream = io.BytesIO()
+            pl.DataFrame({"x": values}, schema={"x": pl.Float64}).write_parquet(stream, row_group_size=1)
+            stream.seek(0)
+            buffers.append(stream)
+        scan = pl.scan_parquet(buffers, row_index_name="i", row_index_offset=10)
+        for stream in buffers:
+            stream.close()
+        query = scan.filter(pl.col("x") < math.nan, pl.col("i") >= 11).select("i", "x")
+        expected = query.collect(engine="streaming")
+        self.assertEqual(expected["i"].to_list(), [12, 13, 14])
+        for engine in (self.engine, IbexEngine(cache_size=0)):
+            for _ in range(2):
+                assert_frame_equal(query.collect(engine=engine), expected)
+        self.equal(scan.tail(2).select("i"))
+        self.equal(scan.slice(-10, 6))
+        self.equal(scan.head(3).filter(pl.col("i") > 10))
+        self.equal(scan.select(pl.len()))
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / "result.parquet"
+            query.sink_parquet(dest, engine=IbexEngine(cache_size=0))
+            assert_frame_equal(pl.read_parquet(dest), expected)
+
+    @unittest.skipIf(os.environ.get("IBEX_TEST_PARQUET") == "0", "Parquet backend disabled")
+    def test_buffered_parquet_cleanup(self):
+        with tempfile.TemporaryDirectory() as parent, patch.object(tempfile, "tempdir", parent):
+            stream = io.BytesIO()
+            pl.DataFrame({"x": [42]}).write_parquet(stream)
+            stream.seek(0)
+            scan = pl.scan_parquet(stream)
+            engine = IbexEngine(cache_size=1)
+            engine.prepare(scan)
+            self.assertTrue(list(Path(parent).rglob("*.parquet")))
+            engine.prepare(pl.LazyFrame({"x": [1]}))
+            self.assertFalse(list(Path(parent).iterdir()))
+            stream.seek(0)
+            with self.assertRaises(NotImplementedError):
+                engine.prepare(pl.scan_parquet(stream, include_file_paths="path"))
+            self.assertFalse(list(Path(parent).iterdir()))
+
+    @unittest.skipIf(os.environ.get("IBEX_TEST_PARQUET") == "0", "Parquet backend disabled")
+    def test_parquet_index_overflow_after_file_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "part.parquet"
+            pl.DataFrame({"x": [1]}).write_parquet(path)
+            scan = pl.scan_parquet(path, row_index_name="i", row_index_offset=2**32 - 2)
+            self.equal(scan)
+            pl.DataFrame({"x": [1, 2, 3]}).write_parquet(path)
+            with self.assertRaises(pl.exceptions.ComputeError):
+                scan.collect(engine=self.engine)
+            self.assertEqual(scan.head(1).collect(engine=self.engine).rows(), [(2**32 - 2, 1)])
 
     def test_non_null_count_preserves_zero_and_uint32_across_types(self):
         for dtype in (pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16,

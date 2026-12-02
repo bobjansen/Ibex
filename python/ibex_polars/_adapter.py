@@ -104,19 +104,26 @@ _UNREADABLE_PARQUET_TYPES = tuple(
     if dtype is not None)
 
 
-# (path, size, mtime_ns) -> ordered schema and first unreadable column. Reading a
+# (path, file signature) -> ordered schema and first unreadable column. Reading a
 # footer costs ~2 ms on a large file; a stat validates the cached answer, as
 # the native reader validates its own footer cache.
 _PARQUET_COLUMN_CHECKS: dict = {}
 
 
-def _check_parquet_file_columns(path):
-    """Refuse a file whose schema (from its footer) has a column Ibex cannot read."""
+def _file_signature(path):
     try:
         status = os.stat(path)
     except OSError:
+        return None
+    return status.st_size, status.st_mtime_ns, status.st_ino
+
+
+def _check_parquet_file_columns(path):
+    """Refuse a file whose schema (from its footer) has a column Ibex cannot read."""
+    signature = _file_signature(path)
+    if signature is None:
         return  # the native reader reports a missing file
-    key = (path, status.st_size, status.st_mtime_ns)
+    key = (path, signature)
     if key not in _PARQUET_COLUMN_CHECKS:
         try:
             schema = pl.read_parquet_schema(path)
@@ -124,6 +131,17 @@ def _check_parquet_file_columns(path):
             return
         unreadable = next(((name, dtype) for name, dtype in schema.items()
                            if dtype.base_type() in _UNREADABLE_PARQUET_TYPES), None)
+        if unreadable is None and any(dtype.base_type() == pl.Categorical for dtype in schema.values()):
+            # The native categorical decoder requires a dictionary page even
+            # when Arrow schema metadata labels a plain string column categorical.
+            import pyarrow.parquet as pq
+            metadata = pq.read_metadata(path)
+            for column, (name, dtype) in enumerate(schema.items()):
+                if dtype.base_type() == pl.Categorical and any(
+                    not metadata.row_group(group).column(column).has_dictionary_page
+                    for group in range(metadata.num_row_groups)
+                ):
+                    raise NotImplementedError(f"plain-encoded Parquet categorical column {name}")
         if len(_PARQUET_COLUMN_CHECKS) >= 1024:
             _PARQUET_COLUMN_CHECKS.clear()
         _PARQUET_COLUMN_CHECKS[key] = tuple(schema.items()), unreadable
@@ -277,7 +295,7 @@ class Adapter:
         self.has_fills = False
         self.frame_length_columns = {}
         self.sort_pruning_predicates = set()
-        self.multi_file_schemas = {}
+        self.scan_files = {}
 
     def _rolling_operand(self, node, dtype):
         child = self.expression(node)
@@ -2503,10 +2521,10 @@ class Adapter:
             for path in paths[1:]:
                 if _check_parquet_file_columns(path) != first_schema:
                     raise NotImplementedError("multi-file Parquet scans require matching file schemas")
-            if len(paths) > 1:
-                self.multi_file_schemas.update(dict.fromkeys(paths, first_schema))
             options = node.file_options
-            for name in ("row_count", "row_index", "include_file_paths", "hive_options",
+            if len(paths) > 1 or options.row_index is not None:
+                self.scan_files.update((path, _file_signature(path)) for path in paths)
+            for name in ("row_count", "include_file_paths", "hive_options",
                          "column_mapping", "default_values", "deletion_files", "table_statistics"):
                 if getattr(options, name) is not None:
                     raise NotImplementedError(f"unsupported scan option {name}")
@@ -2525,8 +2543,9 @@ class Adapter:
             scan_options = json.loads(node.scan_type[1])
             # Polars 2.2 renames `decryption_properties` to `decryption`; Ibex
             # reads no encrypted files, so only its unset value is accepted.
-            if scan_options != {"schema": None, "parallel": "Auto", "low_memory": False, "use_statistics": True,
-                                "decryption": None}:
+            parallel = scan_options.pop("parallel", None)
+            if (parallel not in ("Auto", "Prefiltered", "Columns", "RowGroups", "None") or
+                    scan_options != {"schema": None, "low_memory": False, "use_statistics": True, "decryption": None}):
                 raise NotImplementedError("unsupported Parquet scan configuration")
             cloud = json.loads(node.scan_type[2]) or {}  # JSON null: no cloud options
             if cloud.get("config") is not None or cloud.get("credential_provider") is not None:
@@ -2534,12 +2553,31 @@ class Adapter:
             frame = ibex.scan_parquet(paths[0])
             if len(paths) > 1:
                 frame = frame._append("union", tuple(ibex.scan_parquet(path) for path in paths[1:]))
-            if options.n_rows is not None:
+            scan_slice = options.n_rows
+            if options.row_index is not None:
+                import pyarrow.parquet as pq
+                name, start = options.row_index
+                height = sum(pq.read_metadata(path).num_rows for path in paths)
+                if options.n_rows is None:
+                    begin, end = 0, height
+                else:
+                    offset, length = options.n_rows
+                    position = offset if offset >= 0 else height + offset
+                    begin = min(height, max(0, position))
+                    end = min(height, max(0, position + length))
+                    scan_slice = (begin, end - begin)
+                if end > begin and start + end > _integer_bounds(schema[name])[1]:
+                    # Polars can prune overflowing row groups before generating
+                    # their indices. A residual predicate alone cannot prove which.
+                    if node.predicate is not None:
+                        raise NotImplementedError("row index may overflow before Parquet filtering")
+                    raise pl.exceptions.ComputeError(f"row index with offset {start} overflows on dataframe with height {height}")
+                frame = frame._append("hstack", (Expr("window_row_number", (start,)).alias(name),))
+            if scan_slice is not None:
                 # head/slice/tail pushed into the scan: (offset, length), with
                 # a negative offset counting from the end. It precedes the
                 # predicate, as an explicit scan_parquet(n_rows=...) does.
-                offset, length = options.n_rows
-                frame = frame.slice(offset, length)
+                frame = frame.slice(*scan_slice)
             if node.predicate is not None:
                 predicate = self.expression(node.predicate.node)
                 frame = (self._column_membership_plan(frame, predicate) if predicate._op == "column_membership"

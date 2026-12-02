@@ -27,6 +27,7 @@ requires-python = ">=3.11"
 # version-specific: IbexEngine refuses any other Polars release.
 dependencies = [
     "polars==2.2.0",
+    "msgpack>=1.0",
     "pyarrow>=14",
     "numpy>=1.26",
 ]

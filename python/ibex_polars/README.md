@@ -103,6 +103,11 @@ and their shared length columns are supported. Explicit literal lengths,
 non-scalar values, and lengths that might change the frame height remain
 unsupported. Untyped Null and other unsupported literal dtypes remain rejected.
 
+A `select` containing only scalar expressions returns one row, even on empty
+input. Alongside row expressions, scalars broadcast to the result height.
+Alongside global reductions they share the reduction result’s single row.
+Resident Polars `Null` columns retain their dtype and height on collection.
+
 First/last reductions preserve the selected edge row's null by default;
 `ignore_nulls=True` selects the first/last present value instead. The default
 uses native `first_null`/`last_null`; the null-skipping variant uses native

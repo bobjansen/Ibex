@@ -178,7 +178,7 @@ def _null_literal(dtype):
         placeholder = 0
     elif dtype in (pl.Float32, pl.Float64):
         placeholder = 0.0
-    elif dtype == pl.Time:
+    elif is_temporal(dtype):
         placeholder = 0
     elif dtype == pl.Boolean:
         placeholder = False
@@ -691,7 +691,13 @@ class Adapter:
         elif kind == "Cast":
             original = self.visitor.get_dtype(value.expr)
             if original == pl.Null:
+                child = self.expression(value.expr)
                 expr = _null_literal(value.dtype)
+                if value.dtype == pl.Null:
+                    expr = child
+                elif child._row_reference or child._aggregate:
+                    # The input is always null, but still determines the height.
+                    expr = Expr("case", (Expr("is_null", (child,)), expr, expr))
             elif value.dtype == pl.Boolean and original == pl.Boolean:
                 expr = self.expression(value.expr)
             elif value.dtype == pl.Boolean and original in (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64):
@@ -2055,6 +2061,25 @@ class Adapter:
             # pl.all() leaves only the key) is its distinct keys.
             return frame.select(list(keys)).unique(maintain_order=maintain_order)
 
+        if keys is None:
+            scalars = [field for field in fields if not field._aggregate and not field._row_reference]
+            if scalars:
+                varying = [field for field in fields if field._aggregate or field._row_reference]
+                # A bare NULL needs a concrete storage type in a native projection.
+                def stored(field):
+                    if field._args[0]._op == "null":
+                        return _null_literal(pl.Int64).alias(field._name)
+                    return field
+
+                if varying and not any(field._aggregate for field in varying):
+                    return frame._append("select", tuple(stored(field) for field in fields))
+                # Global reductions set the height. A select of scalars alone
+                # has one row even when its input is empty.
+                frame = (self._aggregate_projection(frame, varying) if varying else
+                         frame.select(ibex.len().alias("_ibex_height")))
+                return _select_columns(frame._append("hstack", tuple(stored(f) for f in scalars)),
+                                       [f._name for f in fields])
+
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
                             "string_length", "byte_length", "contains_fragments", "regex_contains", "regex_extract", "from_code_point", "regex_replace", "string_regex_replace",
@@ -2415,7 +2440,7 @@ class Adapter:
         if node.selection is not None:
             raise NotImplementedError("DataFrameScan selections are not supported yet")
         for name, dtype in schema.items():
-            if dtype.base_type() not in _SUPPORTED_INPUT_TYPES:
+            if dtype != pl.Null and dtype.base_type() not in _SUPPORTED_INPUT_TYPES:
                 raise NotImplementedError(f"unsupported resident column {name}: {dtype}")
         # PyDataFrame.select projects column handles, without collecting a
         # lazy query or evaluating user expressions in the Polars engine.
@@ -2442,7 +2467,10 @@ class Adapter:
             height = pl.DataFrame._from_pydf(node.df).height
             table = pa.table({"_ibex_height": pa.nulls(height, type=pa.int64())})
         for index, field in enumerate(table.schema):
-            if pa.types.is_timestamp(field.type) or pa.types.is_duration(field.type) or pa.types.is_time(field.type):
+            if pa.types.is_null(field.type):
+                # Null has no native storage kind. Bind its validity with a concrete carrier.
+                table = table.set_column(index, field.name, pa.nulls(table.num_rows, type=pa.int64()))
+            elif pa.types.is_timestamp(field.type) or pa.types.is_duration(field.type) or pa.types.is_time(field.type):
                 table = table.set_column(index, field.name, prepare_column(table.column(index)))
             elif field.type in _WIDENED_NUMERIC_TYPES and field.type != pa.int32():
                 table = table.set_column(index, field.name, table.column(index).cast(_WIDENED_NUMERIC_TYPES[field.type]))

@@ -1159,6 +1159,24 @@ class EngineTests(unittest.TestCase):
         self.equal(patterns.select(pl.col("s").str.replace("[", "x", n=0)))
         self.equal(patterns.select(pl.lit("ABC").str.extract(pl.col("p").str.escape_regex(), 0)))
 
+    def test_scalar_and_null_projection_shapes(self):
+        for size in (0, 3):
+            frame = pl.LazyFrame({"s": ["s"] * size, "n": [None] * size},
+                                 schema={"s": pl.String, "n": pl.Null})
+            for query in (
+                frame.select(pl.lit(None)),
+                frame.select(pl.lit(None, dtype=pl.String).str.contains("x"), pl.lit(7).alias("v")),
+                frame.select(pl.lit(1).alias("s"), pl.col("s").alias("original"), pl.lit(None).alias("n")),
+                frame.select(pl.len().alias("_ibex_height"), pl.lit(None).alias("n")),
+                frame.select(pl.col("n")),
+                frame.select(pl.col("n").cast(pl.String).str.extract("x", 0)),
+                frame.select(pl.col("n").cast(pl.Datetime("us"))),
+                frame.select(pl.col("n").first().is_null().alias("first")),
+            ):
+                with self.subTest(size=size, schema=query.collect_schema()):
+                    self.equal(query, options=pl.QueryOptFlags.none())
+                    self.equal(query)
+
     def test_string_padding(self):
         frame = pl.LazyFrame({"s": ["+42", "-7", "東京", "é", None, ""]})
         text = pl.col("s").str
@@ -2635,7 +2653,7 @@ class EngineTests(unittest.TestCase):
     def test_version_and_unsupported_plans_fail_without_native_execution(self):
         base = pl.DataFrame({"x": [1.0, 2.0]}).lazy()
         with patch.object(ibex_pyarrow, "bind_table") as bind, patch.object(ibex_pyarrow, "execute_pipeline") as execute:
-            for query in (base.select(pl.lit(None)), base.select(pl.col("x").log1p()),
+            for query in (base.select(pl.col("x").log1p()),
                           base.join(base, on="x", validate="1:1"),
                           base.with_columns(pl.col("x").mean().alias("average")),
                           base.group_by(pl.col("x") + 1).agg(pl.len()).head(1),

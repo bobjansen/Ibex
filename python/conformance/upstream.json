@@ -22,7 +22,9 @@
     "tests/unit/operations/namespaces/string/test_string.py::test_replace_column_pattern",
     "tests/unit/operations/namespaces/string/test_string.py::test_string_from_code_point",
     "tests/unit/operations/namespaces/string/test_pad.py",
-    "tests/unit/io/test_parquet.py::test_regex_contains_prefiltering"
+    "tests/unit/io/test_parquet.py::test_regex_contains_prefiltering",
+    "tests/unit/sql/test_regex.py::test_regexp_replace_whole_match_and_null",
+    "tests/unit/sql/test_regex.py::test_regexp_matches_null"
   ],
   "required_pass_queries": {
     "tests/unit/operations/test_select.py::test_select_by_col_list": [
@@ -3785,6 +3787,26 @@
       2
     ],
     "tests/unit/operations/test_sort.py::test_sorted_slice_after_function_20712": [
+      1
+    ],
+    "tests/unit/operations/test_filter.py::test_filter_19771": [
+      1
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_scalar_broadcast_in_memory_28387": [
+      1
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_first_last_null_key[Null-in-memory]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sort_by_first_last_null_key[Null-streaming]": [
+      1,
+      2
+    ],
+    "tests/unit/sql/test_regex.py::test_regexp_replace_whole_match_and_null": [
+      1
+    ],
+    "tests/unit/sql/test_regex.py::test_regexp_matches_null": [
       1
     ]
   },

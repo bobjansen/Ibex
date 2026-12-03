@@ -4647,6 +4647,26 @@
       1,
       2,
       3
+    ],
+    "tests/unit/operations/test_join_asof.py::test_join_asof_streaming_right_morsel_edges[True-backward]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_join_asof.py::test_join_asof_streaming_right_morsel_edges[True-forward]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_join_asof.py::test_join_asof_streaming_right_morsel_edges[False-backward]": [
+      1,
+      2,
+      3
+    ],
+    "tests/unit/operations/test_join_asof.py::test_join_asof_streaming_right_morsel_edges[False-forward]": [
+      1,
+      2,
+      3
     ]
   },
   "unordered_tests": {

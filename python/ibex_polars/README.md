@@ -165,8 +165,11 @@ tolerances that Polars resolves to integral ticks. Date indices use signed
 calendar days throughout, including dates outside the nanosecond timestamp range.
 Forward matching takes the first eligible quote at or after the trade time.
 Backward matching takes the last eligible quote at or before it. Both preserve
-trade order across symbols. The adapter
-checks ordering on resident inputs. For Parquet, sort on the time key or on
+trade order across symbols. On resident quote batches, the adapter checks
+ascending order across the non-null right keys, including across batch
+boundaries. This follows Polars streaming. With sortedness checking enabled,
+Polars in-memory can reject trailing null right keys. A null quote payload on
+a valid key remains eligible for matching. For Parquet, sort on the time key or on
 the group and time keys before joining. The nearest as-of strategy,
 computed join keys, and nondefault cardinality validation are unsupported. The pinned visitor omits the validation option, so preparation
 serializes the original plan metadata once to reject unsupported assertions.

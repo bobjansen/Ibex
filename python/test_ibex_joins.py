@@ -69,6 +69,24 @@ class JoinTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             trades.join_asof(unsorted, on="t", strategy="forward", check_sortedness=False).collect(engine=IbexEngine())
 
+    def test_asof_skips_null_quote_times_across_batches(self):
+        schema = {"t": pl.Int64, "price": pl.Int64}
+        trades = pl.LazyFrame({"t": [1, 2, 4]})
+        first = pl.LazyFrame({"t": [1, 2], "price": [None, 20]}, schema=schema)
+        second = pl.LazyFrame({"t": [2, 3], "price": [21, 30]}, schema=schema)
+        nulls = pl.LazyFrame({"t": [None], "price": [40]}, schema=schema)
+        quotes = pl.concat([first, second, nulls])
+        for strategy in ("forward", "backward"):
+            for exact in (True, False):
+                for right in (quotes, quotes.drop_nulls()):
+                    query = trades.join_asof(right, on="t", strategy=strategy, allow_exact_matches=exact)
+                    assert_frame_equal(query.collect(engine=IbexEngine()), query.collect(engine="streaming"))
+
+        inverted = pl.concat([second, nulls, first])
+        for right in (inverted, inverted.drop_nulls()):
+            with self.assertRaises(NotImplementedError):
+                trades.join_asof(right, on="t", strategy="forward").collect(engine=IbexEngine())
+
     def test_directional_asof_daily_fixings(self):
         # Day counts well outside the timestamp[ns] range stay exact. Keep the
         # fixing date visible to check its dtype and the duplicate-day choice.

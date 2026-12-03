@@ -11,7 +11,7 @@ from ibex._expr import Expr
 from ._temporal import NANOS_PER_UNIT, is_temporal
 
 
-def _check_order(frame, key, by, checked):
+def _check_order(frame, key, by, checked, *, skip_null_keys=False):
     # as_timeframe sorts its input. Establish the Polars precondition first
     # so that this sort cannot silently change the meaning of an invalid join.
     steps = list(frame._steps)
@@ -29,22 +29,25 @@ def _check_order(frame, key, by, checked):
         names, descending, nulls_last = steps[-1][1]
         if key in names:
             pos = names.index(key)
-            if set(names[:pos]) <= set(by) and not descending[pos] and (by or not nulls_last[pos]):
+            if set(names[:pos]) <= set(by) and not descending[pos] and (skip_null_keys or by or not nulls_last[pos]):
                 return
     if frame._source[0] != "table":
         raise NotImplementedError("as-of join requires an ordered scan or an explicit ascending sort")
     data = frame._source[1]
     if steps:
-        if len(steps) != 1 or steps[0][0] != "union":
+        # Filters pushed into any batch only remove rows. Checking the
+        # unfiltered keys proves order for every surviving subsequence.
+        if steps[-1][0] != "union" or any(op != "filter" for op, _ in steps[:-1]):
             raise NotImplementedError("as-of join requires an ordered scan or an explicit ascending sort")
-        branches = steps[0][1]
-        if any(branch._steps or branch._source[0] != "table" for branch in branches):
+        branches = steps[-1][1]
+        if any(branch._source[0] != "table" or any(op != "filter" for op, _ in branch._steps)
+               for branch in branches):
             raise NotImplementedError("as-of join requires ordered union inputs")
         # Validate across batch boundaries, including ties and empty batches.
         tables = [data, *(branch._source[1] for branch in branches)]
         data = pa.concat_tables([table.select([*by, key]) for table in tables])
     times = pl.from_arrow(data[key], rechunk=False)
-    if not checked:
+    if skip_null_keys or not checked:
         times = times.drop_nulls()
     if times.is_sorted():
         return
@@ -91,7 +94,7 @@ def directional_asof(adapter, node, schema, integer_types):
     if left_by and left_columns[left_by[0]] != right_columns[right_by[0]]:
         raise NotImplementedError("as-of grouping keys require matching types")
     _check_order(left, left_on, left_by, checked)
-    _check_order(right, right_on, right_by, checked)
+    _check_order(right, right_on, right_by, checked, skip_null_keys=True)
     if tolerance is not None:
         if type(tolerance) is not int:
             raise NotImplementedError("as-of tolerance requires integral ticks")

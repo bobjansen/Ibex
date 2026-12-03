@@ -2,11 +2,11 @@
 
 ## Pinned Polars 2.2.0 after forward as-of joins
 
-Of the 252 comparisons previously blocked on forward matching, 246 now match.
-The remaining six come from one parametrized test involving trailing null
-keys across concatenated batches and sortedness checks. Wider tolerances
-and validation across resident batches also unlock 17 backward comparisons.
-The selected suite now has 3,007 required matches and 1,553 declines.
+All 252 comparisons previously blocked on forward matching now pass. The last
+six exercised trailing null keys across quote batches, with inclusive and strict
+matches. The same change enabled six backward comparisons. Together with the
+earlier tolerance and ordering changes, the selected suite now has 3,019
+required matches and 1,541 declines.
 
 ## Survey before forward as-of joins
 

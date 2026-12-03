@@ -687,6 +687,9 @@ class Adapter:
                 operation = "nullable_sum"
             elif value.options not in (None, False):
                 raise NotImplementedError(f"unsupported {value.name} aggregate options")
+            if input_type == pl.Null and operation == "sum":
+                # Unlike a sum of null Int64 values, a Null column sums to null.
+                operation = "nullable_sum"
             child = self.visitor.view_expression(value.arguments[0])
             if operation in ("sum", "nullable_sum") and type(child).__name__ == "Filter":
                 values = self.expression(child.input)

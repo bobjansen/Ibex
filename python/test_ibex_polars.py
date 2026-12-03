@@ -1190,6 +1190,12 @@ class EngineTests(unittest.TestCase):
             with self.assertRaisesRegex(pl.exceptions.ComputeError, "invalid Unicode code point"):
                 pl.LazyFrame({"n": [n]}).select(pl.col("n").str.from_code_point()).collect(engine=self.engine)
 
+    def test_sum_of_a_null_column_is_null(self):
+        frame = pl.LazyFrame({"g": [1, 1, 2], "a": [None] * 3}, schema={"g": pl.Int64, "a": pl.Null})
+        for source in (frame, frame.clear()):
+            self.equal(source.select(pl.col("a").sum()))
+            self.equal(source.group_by("g", maintain_order=True).agg(pl.col("a").sum()))
+
     def test_string_from_code_point_rejects_non_integers(self):
         frame = pl.LazyFrame({"f": [65.5], "b": [True], "s": ["65"]})
         for name in ("f", "b", "s"):

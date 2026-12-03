@@ -76,37 +76,35 @@ re-compares each mismatch ignoring row order), and
 `build/native-asof-suite/report.json` (pinned). `conformance/declines.py`
 buckets the pinned report; its buckets fit the wide one poorly.
 
-## Step 1: mismatches (do these first)
+## Step 1: mismatches (done except the order decision)
 
-The engine contract is "match or decline", so these outrank any new feature.
+Fixed on 2026-12-03, each with a test:
 
-1. **Wrong answer, reproduced.** A tail slice of a Parquet scan loses its rows
-   when no column is projected:
-   `pl.scan_parquet(path).slice(-5, 5).select(pl.len())` over 10 rows gives
-   Ibex 0, Polars 5. Same with buffers and `slice(-5, 10)`. The full-row
-   collect of the same slice is correct, as are the non-negative offsets tried.
-   Upstream: `lazyframe/test_projections.py::test_projection_pushdown_fastcount_27534`.
-2. `RuntimeError: case: at least one arm must provide a non-NULL value`, 8
-   comparisons in `sql/test_correlated_subqueries.py::test_correlated_subquery_general_condition`.
-   An accepted plan fails mid-query. Not reduced yet.
-3. `sql/test_strings.py::test_string_chr`: Polars raises
-   `InvalidOperationError`, Ibex `TypeError('from_code_point requires an integer')`.
-4. `operations/aggregation/test_aggregations.py::test_agg_invalid_same_engines_behavior[False-df13-sum-expr14]`:
-   Ibex raises on `strict_cast(Null)`.
-5. **Row order.** Re-comparing the 353 tests with frame mismatches: 434
-   comparisons differ only in row order, 15 differ in content. The frame
-   mismatch total was 537 in the survey and 449 in the re-run, so order varies
-   between runs. They sit mostly in join tests (`test_join_fused_drop`,
-   `test_join_order`, `test_join_pushthrough`, `test_join`, SQL joins).
-   Not triaged: the likely cause is joins whose order Polars does not
-   guarantee, but check each family for a final sort, `maintain_order` or SQL
-   `ORDER BY` before calling it harmless. A real ordering bug would hide here.
-6. The 15 content differences, read as tie choices but to be confirmed:
-   `test_top_k_df` (12; two rows tie on a null `top_k` key and the engines keep
-   different ones) and `test_get_shared_arg_max_same_row_streaming` (1; the test
-   says any row of the group may be picked). The other 2 are item 1.
-7. `lazyframe/test_query_monitoring.py` asserts Polars engine internals
-   (observer calls, physical nodes). Leave it out of the targets.
+* `head`/`tail` lost the row count of a table with no columns, so a Parquet
+  tail slice counted zero rows (a native bug).
+* A conditional whose arms are both null failed mid-query.
+* `from_code_point` over a non-integer raised `TypeError`, not Polars' error.
+* The sum of a `Null` column was 0, which the cast back to `Null` rejected.
+* The harness probed DuckDB's own collections of registered frames; concurrent
+  ones could report a comparison as run without Ibex. Excluding them lowers
+  the wide survey's SQL comparison counts.
+
+The report now marks `order_only` mismatches. The wide rerun
+(`build/survey-wide2/`) had 569 mismatches, 559 of them order only. The count
+moves between runs. The other 10 are tie choices, confirmed: 9 in
+`test_top_k_df` (two rows tie on a null key) and one in
+`test_get_shared_arg_max_same_row_streaming`.
+
+Order triage over 539 captured order-only comparisons: in 537, Polars returned
+a different order across five runs (default, in-memory, streaming). The other
+2 are right joins without `maintain_order`. Sorted plans differ only within
+ties of an unstable sort, or below a join. A random-input check of every join
+type with each `maintain_order` matched Polars on the guaranteed side.
+`explain()` does not print a join's `maintain_order`, so a probe rule must read
+it from the plan visitor.
+
+`lazyframe/test_query_monitoring.py` asserts Polars engine internals; leave it
+out of the targets.
 
 **Needs the user's decision:** how to compare unguaranteed order. Today's only
 mechanism is a per-test `unordered_tests` entry with a reason, and the README

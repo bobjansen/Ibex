@@ -449,7 +449,8 @@ auto clone_expr(const Expr& expr) -> ExprPtr {
                               .suffix = node.suffix,
                               .null_match = node.null_match,
                               .expect = node.expect,
-                              .take = node.take};
+                              .take = node.take,
+                              .asof = node.asof};
                 if (node.predicate.has_value()) {
                     join.predicate = clone_expr(**node.predicate);
                 }
@@ -3476,7 +3477,7 @@ class Lowerer {
             }
         }
         auto node = builder_.join(kind, std::move(keys), std::move(predicate), std::move(suffix),
-                                  null_match, expect, take);
+                                  null_match, expect, take, join.asof);
         node->add_child(std::move(left.value()));
         node->add_child(std::move(right.value()));
         return node;
@@ -7239,8 +7240,9 @@ class Lowerer {
             case ir::NodeKind::Join: {
                 const auto& join = ir::node_cast<ir::JoinNode>(node);
                 std::optional<ir::Expr> pred_clone = join.predicate();
-                clone = builder_.join(join.kind(), join.keys(), std::move(pred_clone),
-                                      join.suffix(), join.null_match(), join.expect(), join.take());
+                clone =
+                    builder_.join(join.kind(), join.keys(), std::move(pred_clone), join.suffix(),
+                                  join.null_match(), join.expect(), join.take(), join.asof());
                 break;
             }
             case ir::NodeKind::Melt: {

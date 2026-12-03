@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <ibex/core/asof.hpp>
 #include <ibex/core/column.hpp>
 #include <ibex/core/compiler.hpp>
 #include <ibex/core/scalar_value.hpp>
@@ -1324,8 +1325,8 @@ using Selection = ::ibex::detail::NoInitVector<std::size_t>;
     const Table& left, const Table& right, ir::JoinKind kind, const std::vector<ir::JoinKey>& keys,
     const ir::Expr* predicate = nullptr, const ScalarRegistry* scalars = nullptr,
     const ir::JoinSuffixPolicy& suffix = {}, ir::NullMatch null_match = ir::NullMatch::Never,
-    const ir::JoinExpect& expect = {}, ir::MatchSelection take = ir::MatchSelection::All)
-    -> std::expected<Table, std::string>;
+    const ir::JoinExpect& expect = {}, ir::MatchSelection take = ir::MatchSelection::All,
+    AsofOptions asof = {}) -> std::expected<Table, std::string>;
 
 /// Extract the single cell of `column` from a one-row table. A null cell yields
 /// a null scalar (NullScalar). With `zero_rows_is_null`, an empty table also

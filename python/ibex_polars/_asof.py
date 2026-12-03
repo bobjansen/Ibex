@@ -67,7 +67,7 @@ def _check_order(frame, key, by, checked, *, skip_null_keys=False):
 def directional_asof(adapter, node, schema, integer_types):
     how, nulls_equal, slice_, suffix, coalesce, order = node.options
     _, strategy, tolerance, tolerance_str, left_by, right_by, exact, checked = how
-    if strategy not in ("backward", "forward") or nulls_equal or order != "none":
+    if strategy not in ("backward", "forward", "nearest") or nulls_equal or order != "none":
         raise NotImplementedError(f"unsupported as-of join options {how}")
     left_by, right_by = tuple(left_by or ()), tuple(right_by or ())
     if len(left_by) != len(right_by) or len(left_by) > 1:
@@ -111,45 +111,39 @@ def directional_asof(adapter, node, schema, integer_types):
         occupied.add(name)
         return name
 
-    def search_ticks(name):
+    def ticks(name):
         column = ibex.col(name)
-        ticks = Expr("date_days", (column,)) if key_type == pl.Date else column
-        # Reflect the entire signed range. -1 - t reverses time, preserves
-        # distances, and is representable even when t is INT64_MIN.
-        return ibex.lit(-1) - ticks if strategy == "forward" else ticks
+        return Expr("date_days", (column,)) if key_type == pl.Date else column
 
     row, left_index, right_index = fresh("row"), fresh("left_time"), fresh("right_time")
     renamed = {name: fresh(f"r{i}") for i, name in enumerate(right_columns)}
     right = right.filter(~Expr("is_null", (ibex.col(right_on),)))
-    if strategy == "forward":
-        # Native backward matching takes the last duplicate. Reverse arrival
-        # order before the stable TimeFrame sort so it takes the first quote.
-        arrival = fresh("arrival")
-        right = right._append("hstack", (Expr("window_row_number", (0,)).alias(arrival),)).sort(arrival, descending=True)
     right = right.select([
-        *(ibex.col(name).alias(alias) for name, alias in renamed.items()), search_ticks(right_on).alias(right_index)])
-    time = search_ticks(left_on)
+        *(ibex.col(name).alias(alias) for name, alias in renamed.items()), ticks(right_on).alias(right_index)])
+    time = ticks(left_on)
     search = Expr("fill_null", (time, ibex.lit(0)))
-    minimum = -(2**63)
-    if not exact:
-        # The native lookup is inclusive. At the minimum tick there can be
-        # no predecessor, so mask that row after the lookup.
-        search = Expr("pmax", (search, ibex.lit(minimum + 1))) - 1
     left = left._append("hstack", (Expr("window_row_number", (0,)).alias(row),))
     left = left._append("hstack", (search.alias(left_index),))
-    frame = left._append("backward_asof", (right, (left_index, *left_by), (right_index, *(renamed[k] for k in right_by))))
+    frame = left._append("asof", (right, (left_index, *left_by), (right_index, *(renamed[k] for k in right_by)),
+                                  strategy, exact))
     matched = ~Expr("is_null", (time,))
-    if not exact:
-        matched = matched & (time != minimum)
     if tolerance is not None and tolerance < 2**64 - 1:
-        # Every pair of signed ticks is within UINT64_MAX. Below that, clamp
-        # the bound and split wide tolerances into representable subtractions.
-        lower = Expr("pmax", (time, ibex.lit(minimum + tolerance)))
-        if tolerance >= 2**63:
-            lower = lower - (2**63 - 1)
-            tolerance -= 2**63 - 1
-        lower = lower - tolerance
-        matched = matched & (search_ticks(renamed[right_on]) >= lower)
+        quote = ticks(renamed[right_on])
+
+        def within_lookback(origin, candidate):
+            # Clamp before subtracting. A wide tolerance needs two signed operands.
+            bound = Expr("pmax", (origin, ibex.lit(-(2**63) + tolerance)))
+            first = min(tolerance, 2**63 - 1)
+            bound = bound - first
+            if first < tolerance:
+                bound = bound - (tolerance - first)
+            return candidate >= bound
+
+        if strategy != "forward":
+            matched = matched & within_lookback(time, quote)
+        if strategy != "backward":
+            # Reflection preserves distances over the entire signed tick range.
+            matched = matched & within_lookback(ibex.lit(-1) - time, ibex.lit(-1) - quote)
     fields = {name: ibex.col(name) for name in left_columns}
     for name in right_columns:
         if name in right_by or (name == right_on == left_on and coalesce):

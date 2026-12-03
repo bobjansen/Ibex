@@ -537,6 +537,28 @@ TEST_CASE("join: asof join matches latest right row at-or-before left time", "[j
     CHECK(col_i64(out, "rval") == std::vector<std::int64_t>{50, 200, 250});
 }
 
+TEST_CASE("join: directional time matches handle duplicate quotes and ties", "[join][asof]") {
+    runtime::Table trades;
+    trades.add_column("t", Column<std::int64_t>{1, 2, 3, 5, 6, 8});
+    trades.set_properties(runtime::TableProperties::time_frame("t"));
+    runtime::Table quotes;
+    quotes.add_column("t", Column<std::int64_t>{2, 2, 4, 4, 7});
+    quotes.add_column("quote", Column<std::int64_t>{10, 11, 12, 13, 14});
+    quotes.set_properties(runtime::TableProperties::time_frame("t"));
+    runtime::TableRegistry tables;
+    tables.emplace("trades", std::move(trades));
+    tables.emplace("quotes", std::move(quotes));
+    const auto matches = [&](const char* query) {
+        return col_i64(interpret_expr(query, tables), "quote");
+    };
+    CHECK(matches("trades forward asof join quotes on t;") ==
+          std::vector<std::int64_t>{10, 10, 12, 14, 14, 0});
+    CHECK(matches("trades nearest join quotes on t;") ==
+          std::vector<std::int64_t>{11, 11, 13, 13, 14, 14});
+    CHECK(matches("trades nearest join quotes on t strict;") ==
+          std::vector<std::int64_t>{11, 13, 13, 13, 14, 14});
+}
+
 TEST_CASE("join: asof join time-only key (no equality keys)", "[join][asof]") {
     // Exercises the no-equality-key fast path: only the time index is joined on.
     runtime::Table lhs;

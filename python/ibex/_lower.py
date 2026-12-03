@@ -548,16 +548,18 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
                 sources.append(branch_source)
             if len(sources) > 1:
                 source = f"rbind({', '.join(sources)})"
-        elif operation == "backward_asof":
-            other, left_keys, right_keys = expressions
+        elif operation == "asof":
+            other, left_keys, right_keys, strategy, exact = expressions
             namespace = f"asof_{state['next_join']}_"
             state["next_join"] += 1
             (right_prefix, right_source), _, _, _ = lower(other, validate=validate,
                 widen_numeric_inputs=widen_numeric_inputs, _state=state, _namespace=namespace, _return_parts=True)
             prefix += right_prefix
             pairs = ", ".join(f"{_identifier(l)} = {_identifier(r)}" for l, r in zip(left_keys, right_keys))
-            source = (f'(as_timeframe({source}, "{left_keys[0]}") asof join '
-                      f'as_timeframe({right_source}, "{right_keys[0]}") on {{ {pairs} }})')
+            join = {"backward": "asof join", "forward": "forward asof join", "nearest": "nearest join"}[strategy]
+            strict = "" if exact else " strict"
+            source = (f'(as_timeframe({source}, "{left_keys[0]}") {join} '
+                      f'as_timeframe({right_source}, "{right_keys[0]}") on {{ {pairs} }}{strict})')
         elif operation == "join":
             other, left_on, right_on, how, suffix, nulls_equal, coalesce, maintain_order, left_visible, right_visible = expressions
             join_id = state["next_join"]
@@ -1343,8 +1345,8 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
     for operation, expressions in frame._steps:
         type_map = {}
         keys, key_types = (), []
-        if operation == "backward_asof":
-            other, _, _ = expressions
+        if operation == "asof":
+            other = expressions[0]
             columns = {**columns, **_validate_types(other, widen_numeric_inputs=widen_numeric_inputs)[1][-1]}
             step_types.append(type_map)
             schemas.append(dict(columns))

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/asof.hpp>
 #include <ibex/core/column.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/join_output.hpp>
@@ -554,6 +555,62 @@ void for_fixed_ranges(std::size_t ranges, std::size_t n, const Body& body) {
     batch.wait();
 }
 
+// Positions in one ordered right-hand group. Each boundary advances once
+// through the group, including when many left rows share a timestamp.
+struct AsofCursor {
+    std::size_t lower = 0;
+    std::size_t upper = 0;
+    std::size_t next_end = 0;
+
+    template <typename RowAt, typename TimeAt>
+    auto match(std::int64_t time, std::size_t size, RowAt row, TimeAt at, AsofOptions options)
+        -> std::size_t {
+        if (options.direction == AsofDirection::Backward && options.allow_exact) {
+            while (upper < size && at(row(upper)) <= time) {
+                ++upper;
+            }
+            return upper ? row(upper - 1) : kNull;
+        }
+        while (lower < size && at(row(lower)) < time) {
+            ++lower;
+        }
+        if (options.direction == AsofDirection::Forward && options.allow_exact) {
+            return lower < size ? row(lower) : kNull;
+        }
+        if (options.direction == AsofDirection::Backward && !options.allow_exact) {
+            return lower ? row(lower - 1) : kNull;
+        }
+
+        upper = std::max(lower, upper);
+        while (upper < size && at(row(upper)) == time) {
+            ++upper;
+        }
+        if (options.direction == AsofDirection::Forward) {
+            return upper < size ? row(upper) : kNull;
+        }
+        if (options.allow_exact && upper > lower) {
+            return row(upper - 1);
+        }
+        if (upper == size) {
+            return lower ? row(lower - 1) : kNull;
+        }
+
+        const auto later = at(row(upper));
+        if (lower &&
+            static_cast<std::uint64_t>(time) - static_cast<std::uint64_t>(at(row(lower - 1))) <
+                static_cast<std::uint64_t>(later) - static_cast<std::uint64_t>(time)) {
+            return row(lower - 1);
+        }
+        // Nearest chooses the later instant on a tie, and the last row
+        // at the chosen instant. Unsigned subtraction spans the full domain.
+        next_end = std::max(next_end, upper + 1);
+        while (next_end < size && at(row(next_end)) == later) {
+            ++next_end;
+        }
+        return row(next_end - 1);
+    }
+};
+
 /// Rows grouped by code, stably: `rows[begin[g], begin[g + 1])` are the rows
 /// whose code is `g`, ascending. A `kNoGroup` row is left out. Counted per
 /// (range, code) and scattered in row order, so the result is the serial one.
@@ -606,7 +663,8 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                      const ir::JoinSuffixPolicy& suffix,
                      const std::vector<ir::OrderKey>& pending_order, ir::NullMatch null_match,
                      const ir::JoinExpect& expect, ir::MatchSelection take,
-                     const ExecutionContext* exec) -> std::expected<Table, std::string> {
+                     const ExecutionContext* exec, AsofOptions asof)
+    -> std::expected<Table, std::string> {
     if (predicate == nullptr && kind != ir::JoinKind::Cross && keys.empty()) {
         return std::unexpected("join requires at least one key");
     }
@@ -2008,35 +2066,33 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                 ::ibex::detail::NoInitVector<std::size_t> right_idx(n_left);
                 bool grouped_done = false;
 
+                const auto time_at = [&](std::size_t r) {
+                    return time_value_to_int(right_times[r]);
+                };
                 if (left_eq_keys.empty()) {
-                    // Time-only asof (the canonical case): with no equality keys every
-                    // right row is a candidate, so a single two-pointer merge over the
-                    // already-sorted time arrays finds the latest right row at-or-before
-                    // each left time in O(n_left + n_right). Skips the per-row Key
-                    // construction + hashing that otherwise builds one giant group over
-                    // the entire right table and dominates the cost for large rights.
-                    // Left ranges merge independently: each finds where its first
-                    // row's merge stands with one binary search, then walks.
+                    // Independent left ranges start at the first possible exact match
+                    // and then walk the sorted right input.
                     for_fixed_ranges(
                         asof_range_count(exec, n_left), n_left,
                         [&](std::size_t, std::size_t b, std::size_t e) {
                             if (b == e) {
                                 return;
                             }
-                            // # right rows with time <= current left time
-                            auto pos = static_cast<std::size_t>(
-                                std::upper_bound(right_times, right_times + n_right,
-                                                 time_value_to_int(left_times[b]),
-                                                 [&](std::int64_t t, const auto& rt) {
-                                                     return t < time_value_to_int(rt);
-                                                 }) -
-                                right_times);
+                            std::size_t pos = 0;
+                            if (n_right != 0) {
+                                pos = static_cast<std::size_t>(
+                                    std::lower_bound(right_times, right_times + n_right,
+                                                     time_value_to_int(left_times[b]),
+                                                     [&](const auto& rt, std::int64_t t) {
+                                                         return time_value_to_int(rt) < t;
+                                                     }) -
+                                    right_times);
+                            }
+                            AsofCursor cursor{.lower = pos, .upper = pos};
                             for (std::size_t l = b; l < e; ++l) {
-                                while (pos < n_right && time_value_to_int(right_times[pos]) <=
-                                                            time_value_to_int(left_times[l])) {
-                                    ++pos;
-                                }
-                                right_idx[l] = (pos == 0) ? kNull : pos - 1;
+                                right_idx[l] =
+                                    cursor.match(time_value_to_int(left_times[l]), n_right,
+                                                 std::identity{}, time_at, asof);
                             }
                         });
                     grouped_done = true;
@@ -2080,7 +2136,7 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                                     }
                                     // per-key merge cursors advance through `pos`.
                                     // NOLINTNEXTLINE(misc-const-correctness)
-                                    std::vector<std::size_t> cursor(buckets.size(), 0);
+                                    std::vector<AsofCursor> cursor(buckets.size());
                                     for (std::size_t l = 0; l < n_left; ++l) {
                                         const auto it = dict.find(lc[l]);
                                         if (it == dict.end()) {
@@ -2088,13 +2144,9 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                                             continue;
                                         }
                                         const auto& rows = buckets[it->second];
-                                        std::size_t& pos = cursor[it->second];
-                                        while (pos < rows.size() &&
-                                               time_value_to_int(right_times[rows[pos]]) <=
-                                                   time_value_to_int(left_times[l])) {
-                                            ++pos;
-                                        }
-                                        right_idx[l] = (pos == 0) ? kNull : rows[pos - 1];
+                                        right_idx[l] = cursor[it->second].match(
+                                            time_value_to_int(left_times[l]), rows.size(),
+                                            [&](std::size_t i) { return rows[i]; }, time_at, asof);
                                     }
                                     grouped_done = true;
                                     return;
@@ -2180,18 +2232,16 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                                         }
                                         const std::size_t rb = right_rows.begin[g];
                                         const std::size_t re = right_rows.begin[g + 1];
-                                        std::size_t pos = rb;
+                                        AsofCursor cursor;
                                         for (std::size_t k = left_rows.begin[g];
                                              k < left_rows.begin[g + 1]; ++k) {
-                                            const std::size_t l = left_rows.rows[k];
-                                            while (pos < re &&
-                                                   time_value_to_int(
-                                                       right_times[right_rows.rows[pos]]) <=
-                                                       time_value_to_int(left_times[l])) {
-                                                ++pos;
-                                            }
-                                            right_idx[l] =
-                                                pos == rb ? kNull : right_rows.rows[pos - 1];
+                                            const auto l = left_rows.rows[k];
+                                            right_idx[l] = cursor.match(
+                                                time_value_to_int(left_times[l]), re - rb,
+                                                [&](std::size_t i) {
+                                                    return right_rows.rows[rb + i];
+                                                },
+                                                time_at, asof);
                                         }
                                     }
                                 };
@@ -2229,7 +2279,7 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                         right_groups[group].push_back(r);
                     }
 
-                    robin_hood::unordered_map<Key, std::size_t, KeyHash, KeyEqIeee> right_pos;
+                    robin_hood::unordered_map<Key, AsofCursor, KeyHash, KeyEqIeee> right_pos;
                     right_pos.reserve(right_groups.size());
 
                     for (std::size_t l = 0; l < n_left; ++l) {
@@ -2250,16 +2300,11 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                             continue;
                         }
 
-                        auto [pos_it, inserted] = right_pos.try_emplace(group, 0);
-                        (void)inserted;
-                        std::size_t& pos = pos_it->second;
+                        auto& cursor = right_pos[group];
                         const auto& rows = it->second;
-                        while (pos < rows.size() && time_value_to_int(right_times[rows[pos]]) <=
-                                                        time_value_to_int(left_times[l])) {
-                            ++pos;
-                        }
-
-                        right_idx[l] = (pos == 0) ? kNull : rows[pos - 1];
+                        right_idx[l] = cursor.match(
+                            time_value_to_int(left_times[l]), rows.size(),
+                            [&](std::size_t i) { return rows[i]; }, time_at, asof);
                     }
                 }
 

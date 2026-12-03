@@ -158,20 +158,20 @@ Explicit ordering uses native row positions and a final sort. Semi/anti support
 `none`, `left`, and `left_right` ordering. Both inputs and all later operations
 execute within one native pipeline call, with separate prepared input bindings.
 
-Forward and backward `join_asof` use the native TimeFrame join. The index can be an
+All three `join_asof` strategies use the native TimeFrame join. The index can be an
 integer, Date, Datetime, Duration, or Time column, with one optional string or
 integer grouping column. It supports strict or inclusive matches and
 tolerances that Polars resolves to integral ticks. Date indices use signed
 calendar days throughout, including dates outside the nanosecond timestamp range.
 Forward matching takes the first eligible quote at or after the trade time.
-Backward matching takes the last eligible quote at or before it. Both preserve
+Backward matching takes the last eligible quote at or before it. Nearest chooses the
+closer quote, taking the later timestamp on a tie and the last duplicate there. All preserve
 trade order across symbols. On resident quote batches, the adapter checks
 ascending order across the non-null right keys, including across batch
 boundaries. This follows Polars streaming. With sortedness checking enabled,
 Polars in-memory can reject trailing null right keys. A null quote payload on
 a valid key remains eligible for matching. For Parquet, sort on the time key or on
-the group and time keys before joining. The nearest as-of strategy,
-computed join keys, and nondefault cardinality validation are unsupported. The pinned visitor omits the validation option, so preparation
+the group and time keys before joining. Computed join keys and nondefault cardinality validation are unsupported. The pinned visitor omits the validation option, so preparation
 serializes the original plan metadata once to reject unsupported assertions.
 This includes resident input serialization and can be a substantial one-time
 cost; prepared collections cache the plan/bindings. Join benchmarks report
@@ -262,7 +262,7 @@ PYTHONPATH=build-release/python:python IBEX_CORES=8 POLARS_MAX_THREADS=8 taskset
 Supported operations include resident DataFrame scans, local Parquet scans over files
 with identical ordered schemas (including file lists, expanded globs and BytesIO inputs),
 filters, projections, simultaneous row-local column updates, numeric sums/means, first/last reductions, non-null column counts, row counts,
-frame-sized scalar repeats, distinct rows, row slices, equality/cross joins, forward and backward as-of joins,
+frame-sized scalar repeats, distinct rows, row slices, equality/cross joins, forward, backward, and nearest as-of joins,
 numeric inequality joins with a provably singleton input, filtered distinct
 counts over integer/Boolean/string values, Unicode string slices with literal
 offsets and nonnegative literal lengths,

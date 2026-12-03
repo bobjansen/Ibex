@@ -1,0 +1,8 @@
+// Quotes arrive at 0, 4 and 8. Trades arrive at 2, 4 and 6.
+let quotes = as_timeframe(Table(3)[update { time = 4 * seq(0), price = 100 + seq(0) }], "time");
+let trades = as_timeframe(Table(3)[update { time = 2 + 2 * seq(0) }], "time");
+
+trades forward asof join quotes on time;
+trades nearest join quotes on time;
+// At trade time 4, exclude the exact quote. The tie goes to the quote at 8.
+trades nearest join quotes on time strict;

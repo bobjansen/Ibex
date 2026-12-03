@@ -117,7 +117,7 @@ auto clone_node_shallow(const Node& node, std::uint64_t& next) -> NodePtr {
             }
             auto clone = std::make_unique<JoinNode>(id, join.kind(), join.keys(), join.predicate(),
                                                     join.suffix(), join.null_match(), join.expect(),
-                                                    join.take());
+                                                    join.take(), join.asof());
             clone->set_pending_order(join.pending_order());
             return clone;
         }

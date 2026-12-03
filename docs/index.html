@@ -186,6 +186,12 @@
       recovered explicitly with <code>coalesce</code>.
     </p>
     <p class="section-sub">
+      Align two TimeFrames with <code>trades nearest join quotes on { time, symbol }</code>.
+      Use <code>asof join</code> for the last quote at or before a trade and
+      <code>forward asof join</code> for the first quote at or after it.
+      Append <code>strict</code> after the keys to exclude exact timestamps.
+    </p>
+    <p class="section-sub">
       Search text with <code>parts[filter contains_fragments(name, "forest.*green")]</code>.
       Use <code>strip_chars(name)</code> to trim surrounding Unicode whitespace.
       The fragments can match anywhere in the value, and the gap stops at a line feed.

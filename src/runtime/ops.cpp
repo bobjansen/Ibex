@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/asof.hpp>
 #include <ibex/core/column.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
@@ -577,11 +578,11 @@ auto cross_join(const runtime::Table& left, const runtime::Table& right,
 
 auto asof_join(const runtime::Table& left, const runtime::Table& right,
                const std::vector<ir::JoinKey>& keys, const ir::JoinSuffixPolicy& suffix,
-               ir::NullMatch null_match, const ir::JoinExpect& expect, ir::MatchSelection take)
-    -> runtime::Table {
+               ir::NullMatch null_match, const ir::JoinExpect& expect, ir::MatchSelection take,
+               AsofOptions asof) -> runtime::Table {
     // Joins already have a dedicated runtime path; call it directly.
     auto result = runtime::join_tables(left, right, ir::JoinKind::Asof, keys, nullptr,
-                                       scalars_ptr(), suffix, null_match, expect, take);
+                                       scalars_ptr(), suffix, null_match, expect, take, asof);
     if (!result) {
         throw std::runtime_error(result.error());
     }

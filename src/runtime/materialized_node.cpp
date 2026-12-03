@@ -608,7 +608,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             return join_table_impl(left.value(), right.value(), join.kind(), join.keys(), pred,
                                    scalars, join_predicate_mask, join.suffix(),
                                    join.pending_order(), join.null_match(), join.expect(),
-                                   join.take(), &exec);
+                                   join.take(), &exec, join.asof());
         }
         case ir::NodeKind::Melt: {
             const auto& mn = ir::node_cast<ir::MeltNode>(node);

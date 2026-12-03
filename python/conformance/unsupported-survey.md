@@ -1,6 +1,12 @@
 # Unsupported-feature survey
 
-## Pinned Polars 2.2.0 after forward as-of joins
+## Pinned Polars 2.2.0 after native nearest joins
+
+Nearest joins add 270 required matches. The three remaining comparisons
+previously blocked on the strategy use floating-point indices. The selected
+suite now has 3,289 required matches and 1,271 declines.
+
+## Survey after forward as-of joins
 
 All 252 comparisons previously blocked on forward matching now pass. The last
 six exercised trailing null keys across quote batches, with inclusive and strict

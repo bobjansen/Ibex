@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <ibex/core/asof.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
@@ -470,6 +471,7 @@ struct JoinExpr {
     std::optional<JoinExpect> expect;
     /// `take first` / `last` / `any`; absent means every match is kept.
     std::optional<MatchSelection> take;
+    AsofOptions asof{};
 };
 
 /// `Stream { source = call_expr, transform = [clauses...], sink = call_expr }`

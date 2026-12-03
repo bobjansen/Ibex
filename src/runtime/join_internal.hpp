@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <ibex/core/asof.hpp>
 #include <ibex/runtime/interpreter.hpp>
 
 #include <algorithm>
@@ -55,8 +56,8 @@ inline auto join_predicate_mask(const ir::Expr& predicate, const Table& table,
     const ir::Expr* predicate, const ScalarRegistry* scalars, PredicateMaskEvaluator mask_evaluator,
     const ir::JoinSuffixPolicy& suffix = {}, const std::vector<ir::OrderKey>& pending_order = {},
     ir::NullMatch null_match = ir::NullMatch::Never, const ir::JoinExpect& expect = {},
-    ir::MatchSelection take = ir::MatchSelection::All, const ExecutionContext* exec = nullptr)
-    -> std::expected<Table, std::string>;
+    ir::MatchSelection take = ir::MatchSelection::All, const ExecutionContext* exec = nullptr,
+    AsofOptions asof = {}) -> std::expected<Table, std::string>;
 
 /// Which column the fused left-join aggregate should read, given the `Update`
 /// nodes between the aggregate and the join, ordered aggregate-first. Returns

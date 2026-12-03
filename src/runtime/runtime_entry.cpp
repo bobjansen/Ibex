@@ -932,9 +932,10 @@ auto build_physical_aggregate(const physical::Plan& plan, const ir::Node& node,
         if (!right.has_value()) {
             return std::unexpected(std::move(right.error()));
         }
-        auto joined = join_table_impl(*left, *right, join.kind(), join.keys(), nullptr, scalars,
-                                      join_predicate_mask, join.suffix(), join.pending_order(),
-                                      join.null_match(), join.expect(), join.take(), &exec);
+        auto joined =
+            join_table_impl(*left, *right, join.kind(), join.keys(), nullptr, scalars,
+                            join_predicate_mask, join.suffix(), join.pending_order(),
+                            join.null_match(), join.expect(), join.take(), &exec, join.asof());
         if (!joined.has_value()) {
             return std::unexpected(std::move(joined.error()));
         }

@@ -62,6 +62,7 @@
 // re-lexed and parsed by a sub-Parser), `as { .. }` becomes
 // `as DataFrame<{ .. }>`, and negated numeric literals are folded.
 
+#include <ibex/core/asof.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/enums.hpp>
 #include <ibex/core/scalar_value.hpp>
@@ -791,6 +792,7 @@ class Parser {
         }
         while (true) {
             JoinKind kind{};
+            AsofOptions asof;
             if (match(TokenKind::KeywordJoin)) {
                 kind = JoinKind::Inner;
             } else if (match(TokenKind::KeywordLeft)) {
@@ -823,6 +825,19 @@ class Parser {
                     return nullptr;
                 }
                 kind = JoinKind::Cross;
+            } else if (check_contextual("nearest", TokenKind::KeywordJoin)) {
+                advance();
+                advance();
+                kind = JoinKind::Asof;
+                asof.direction = AsofDirection::Nearest;
+            } else if (check_contextual("forward", TokenKind::KeywordAsof)) {
+                advance();
+                advance();
+                if (!consume(TokenKind::KeywordJoin, "expected 'join' after 'forward asof'")) {
+                    return nullptr;
+                }
+                kind = JoinKind::Asof;
+                asof.direction = AsofDirection::Forward;
             } else if (match(TokenKind::KeywordAsof)) {
                 if (!consume(TokenKind::KeywordJoin, "expected 'join' after 'asof'")) {
                     return nullptr;
@@ -864,6 +879,11 @@ class Parser {
                         predicate = std::move(on_expr);
                     }
                 }
+            }
+            if (kind == JoinKind::Asof && check(TokenKind::Identifier) &&
+                peek().lexeme == "strict") {
+                advance();
+                asof.allow_exact = false;
             }
             // `suffix { "_l", "_r" }` trails the key/predicate clause, and is
             // available on a cross join too, which has no `on` to trail.
@@ -954,6 +974,7 @@ class Parser {
                 .null_match = null_match,
                 .expect = expect,
                 .take = take,
+                .asof = asof,
             };
             expr = std::move(join);
         }

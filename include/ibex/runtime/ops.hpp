@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <ibex/core/asof.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
@@ -473,7 +474,8 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 
                              const ir::JoinExpect& expect = {},
 
-                             ir::MatchSelection take = ir::MatchSelection::All) -> runtime::Table;
+                             ir::MatchSelection take = ir::MatchSelection::All,
+                             AsofOptions asof = {}) -> runtime::Table;
 
 [[nodiscard]] auto join_with_predicate(const runtime::Table& left, const runtime::Table& right,
                                        ir::JoinKind kind, const std::vector<ir::JoinKey>& keys,

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/codegen/emitter.hpp>
+#include <ibex/core/asof.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
@@ -961,6 +962,17 @@ TEST_CASE("emitter: join node - asof join", "[codegen]") {
     CHECK(contains(out, "ibex::ops::asof_join("));
     CHECK(contains(out, "\"ts\""));
     CHECK(contains(out, "\"symbol\""));
+}
+
+TEST_CASE("emitter: nearest join preserves strict matching", "[codegen][asof]") {
+    ir::Builder b;
+    auto join = b.join(ir::JoinKind::Asof, {"ts"}, {}, {}, ir::NullMatch::Never, {},
+                       ir::MatchSelection::All, {AsofDirection::Nearest, false});
+    join->add_child(make_source(b, "left.csv"));
+    join->add_child(make_source(b, "right.csv"));
+    auto out = emit_to_string(*join);
+    CHECK(contains(out, "ibex::ops::asof_join("));
+    CHECK(contains(out, "ibex::AsofOptions{ibex::AsofDirection::Nearest, false}"));
 }
 
 TEST_CASE("emitter: join node - non-equijoin predicate", "[codegen]") {

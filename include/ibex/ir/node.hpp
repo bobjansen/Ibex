@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <ibex/core/asof.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
@@ -1072,7 +1073,7 @@ class JoinNode final : public Node {
     JoinNode(NodeId id, JoinKind kind, std::vector<JoinKey> keys,
              std::optional<Expr> predicate = std::nullopt, JoinSuffixPolicy suffix = {},
              NullMatch null_match = NullMatch::Never, JoinExpect expect = JoinExpect{},
-             MatchSelection take = MatchSelection::All)
+             MatchSelection take = MatchSelection::All, AsofOptions asof = {})
         : Node(NodeKind::Join, id),
           kind_(kind),
           keys_(std::move(keys)),
@@ -1080,7 +1081,8 @@ class JoinNode final : public Node {
           suffix_(std::move(suffix)),
           null_match_(null_match),
           expect_(expect),
-          take_(take) {}
+          take_(take),
+          asof_(asof) {}
 
     // The join's kind (inner, left, ...), not the node kind: Node::kind() stays
     // reachable as `node.Node::kind()` and through a `const Node&`.
@@ -1094,6 +1096,8 @@ class JoinNode final : public Node {
     [[nodiscard]] auto null_match() const noexcept -> NullMatch { return null_match_; }
     [[nodiscard]] auto expect() const noexcept -> const JoinExpect& { return expect_; }
     [[nodiscard]] auto take() const noexcept -> MatchSelection { return take_; }
+
+    [[nodiscard]] auto asof() const noexcept -> AsofOptions { return asof_; }
 
     /// Keys an `order` directly above this join asks for, in the join's own
     /// output names. Empty when the plan has no such `order`.
@@ -1129,6 +1133,7 @@ class JoinNode final : public Node {
     NullMatch null_match_ = NullMatch::Never;
     JoinExpect expect_{};
     MatchSelection take_ = MatchSelection::All;
+    AsofOptions asof_;
     std::vector<OrderKey> pending_order_;
 };
 

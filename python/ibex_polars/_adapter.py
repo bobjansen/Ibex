@@ -3135,7 +3135,7 @@ class Adapter:
                 source = prepared_sources[key]
             steps = []
             for operation, args in current._steps:
-                if operation in ("join", "backward_asof"):
+                if operation in ("join", "asof"):
                     args = (prepare_inputs(args[0]), *args[1:])
                 elif operation == "union":
                     args = tuple(prepare_inputs(branch) for branch in args)

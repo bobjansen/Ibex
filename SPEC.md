@@ -2341,6 +2341,9 @@ A semi join B on key
 A anti join B on key
 A cross join B
 A asof join B on time
+A forward asof join B on time
+A nearest join B on time
+A nearest join B on { time, symbol } strict
 A join B on { key1, key2 }
 A left join B on { key1, key2 }
 A right join B on { key1, key2 }
@@ -2570,7 +2573,8 @@ An implementation is free to satisfy such an `order` from within the join when
 its chosen strategy already produces that order, rather than sorting afterwards
 (Section 5.3, ordering constraints).
 
-The one exception is `asof join`. It returns a `TimeFrame`, and a `TimeFrame` is
+The time-indexed joins (`asof join`, `forward asof join`, and `nearest join`)
+return a `TimeFrame`, and a `TimeFrame` is
 sorted by definition (Section 9.1), so its output is in ascending time-index
 order. Turning any other join's result into a `TimeFrame` goes through
 `as_timeframe`, which sorts if the rows are not already ordered — the invariant
@@ -2585,7 +2589,19 @@ of different kinds — cast one side. The check runs as soon as both input
 schemas are known, before any data is read, and the error names the side, the
 key and both types.
 `asof join` requires both operands to be `TimeFrame`s and the `on` list must
-pair their respective time-index columns. Additional pairs are equality keys.
+pair their respective time-index columns. The same requirements apply to
+`forward asof join` and `nearest join`. Additional pairs are equality keys.
+Each left row selects at most one right row within its group:
+
+| Form | Right row selected |
+|---|---|
+| `asof join` | Last row at or before the left time |
+| `forward asof join` | First row at or after the left time |
+| `nearest join` | Closest time, choosing the later time on a tie and the last row at the chosen time |
+
+Exact times match by default. Append `strict` immediately after the `on` key
+or key list to exclude all rows at the left time. A left row with no eligible
+right row has null right payloads.
 
 Same-name join expressions are **syntactic sugar** for the built-in join
 functions:
@@ -5307,7 +5323,7 @@ Highest precedence at top.
 | 3     | Equality     | `==` `!=`                         | None   |
 | 2     | Logical AND  | `&&`                              | Left   |
 | 1     | Logical OR   | `\|\|`                            | Left   |
-| 0     | Join         | `join` `left join` `right join` `outer join` `semi join` `anti join` `cross join` `asof join` | Left   |
+| 0     | Join         | `join` `left join` `right join` `outer join` `semi join` `anti join` `cross join` `asof join` `forward asof join` `nearest join` | Left   |
 
 ---
 

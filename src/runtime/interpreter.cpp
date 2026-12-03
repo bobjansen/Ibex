@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/asof.hpp>
 #include <ibex/core/column.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
@@ -682,10 +683,10 @@ auto invoke_table_consumer(const ExternRegistry& externs, const std::string& cal
 auto join_tables(const Table& left, const Table& right, ir::JoinKind kind,
                  const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
                  const ScalarRegistry* scalars, const ir::JoinSuffixPolicy& suffix,
-                 ir::NullMatch null_match, const ir::JoinExpect& expect, ir::MatchSelection take)
-    -> std::expected<Table, std::string> {
+                 ir::NullMatch null_match, const ir::JoinExpect& expect, ir::MatchSelection take,
+                 AsofOptions asof) -> std::expected<Table, std::string> {
     return join_table_impl(left, right, kind, keys, predicate, scalars, join_predicate_mask, suffix,
-                           {}, null_match, expect, take);
+                           {}, null_match, expect, take, nullptr, asof);
 }
 
 auto extract_scalar(const Table& table, const std::string& column, bool zero_rows_is_null)

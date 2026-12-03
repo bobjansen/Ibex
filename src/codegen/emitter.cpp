@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/codegen/emitter.hpp>
+#include <ibex/core/asof.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
@@ -1241,7 +1242,8 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 }
                 *out_ << "}";
             }
-            *out_ << emit_join_suffix(join.suffix(), join.null_match(), join.expect(), join.take())
+            *out_ << emit_join_suffix(join.suffix(), join.null_match(), join.expect(), join.take(),
+                                      join.asof())
                   << ");\n";
             return var;
         }
@@ -1731,8 +1733,8 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
 }
 
 auto Emitter::emit_join_suffix(const ir::JoinSuffixPolicy& suffix, ir::NullMatch null_match,
-                               const ir::JoinExpect& expect, ir::MatchSelection take)
-    -> std::string {
+                               const ir::JoinExpect& expect, ir::MatchSelection take,
+                               AsofOptions asof) -> std::string {
     // These sit after `suffix` in the ops signatures, so a non-default one has
     // to spell every earlier argument out even where it is absent.
     const auto multiplicity = [](ir::JoinMultiplicity m) {
@@ -1740,15 +1742,23 @@ auto Emitter::emit_join_suffix(const ir::JoinSuffixPolicy& suffix, ir::NullMatch
                                               : "ibex::ir::JoinMultiplicity::Many";
     };
     std::string tail_arg;
-    if (expect.asserts_anything() || take != ir::MatchSelection::All) {
+    if (expect.asserts_anything() || take != ir::MatchSelection::All || asof != AsofOptions{}) {
         tail_arg = std::string(", ibex::ir::JoinExpect{.left = ") + multiplicity(expect.left) +
                    ", .right = " + multiplicity(expect.right) + "}";
     }
-    if (take != ir::MatchSelection::All) {
+    if (take != ir::MatchSelection::All || asof != AsofOptions{}) {
         const auto* name = take == ir::MatchSelection::First  ? "First"
                            : take == ir::MatchSelection::Last ? "Last"
+                           : take == ir::MatchSelection::All  ? "All"
                                                               : "Any";
         tail_arg += std::string(", ibex::ir::MatchSelection::") + name;
+    }
+    if (asof != AsofOptions{}) {
+        const char* direction = asof.direction == AsofDirection::Nearest   ? "Nearest"
+                                : asof.direction == AsofDirection::Forward ? "Forward"
+                                                                           : "Backward";
+        tail_arg += std::string(", ibex::AsofOptions{ibex::AsofDirection::") + direction + ", " +
+                    (asof.allow_exact ? "true}" : "false}");
     }
     const std::string null_arg = null_match == ir::NullMatch::Equal
                                      ? ", ibex::ir::NullMatch::Equal"

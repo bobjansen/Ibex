@@ -52,7 +52,7 @@ class JoinTests(unittest.TestCase):
             path = Path(directory) / "quotes.parquet"
             quotes.write_parquet(path)
             for right in (quotes.lazy(), pl.scan_parquet(path).sort(["ticker", "u"], maintain_order=True)):
-                for strategy in ("backward", "forward"):
+                for strategy in ("backward", "forward", "nearest"):
                     for exact in (True, False):
                         query = trades.lazy().join_asof(right, left_on="t", right_on="u", by_left="symbol",
                             by_right="ticker", suffix="_quote", tolerance="1us", strategy=strategy, allow_exact_matches=exact)
@@ -98,7 +98,7 @@ class JoinTests(unittest.TestCase):
             path = Path(directory) / "fixings.parquet"
             fixings.write_parquet(path)
             for right in (fixings.lazy(), pl.scan_parquet(path).sort("fixing", maintain_order=True)):
-                for strategy in ("backward", "forward"):
+                for strategy in ("backward", "forward", "nearest"):
                     for exact in (True, False):
                         for tolerance in (None, 0, "36h", "2d"):
                             self.equal(positions.join_asof(right, left_on="day", right_on="fixing",
@@ -108,7 +108,7 @@ class JoinTests(unittest.TestCase):
         lo, hi = -(2**63), 2**63 - 1
         left = pl.LazyFrame({"t": [None, lo, lo + 1, 0, hi]})
         right = pl.LazyFrame({"t": [lo, hi], "quote": [1, 2]})
-        for strategy in ("backward", "forward"):
+        for strategy in ("backward", "forward", "nearest"):
             for exact in (True, False):
                 for tolerance in (None, 0, 1, hi, lo):
                     self.equal(left.join_asof(right, on="t", coalesce=False, tolerance=tolerance,

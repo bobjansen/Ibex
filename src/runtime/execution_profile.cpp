@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/asof.hpp>
 #include <ibex/format.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/operator.hpp>
@@ -168,9 +169,9 @@ thread_local std::uint64_t t_pool_park_ns = 0;
     return "unknown";
 }
 
-[[nodiscard]] auto join_kind_name(ir::JoinKind kind) -> std::string_view {
+[[nodiscard]] auto join_kind_name(const ir::JoinNode& join) -> std::string_view {
     using enum ir::JoinKind;
-    switch (kind) {
+    switch (join.kind()) {
         case Inner:
             return "inner";
         case Left:
@@ -186,7 +187,15 @@ thread_local std::uint64_t t_pool_park_ns = 0;
         case Cross:
             return "cross";
         case Asof:
-            return "asof";
+            switch (join.asof().direction) {
+                case AsofDirection::Backward:
+                    return "asof";
+                case AsofDirection::Forward:
+                    return "forward asof";
+                case AsofDirection::Nearest:
+                    return "nearest";
+            }
+            break;
     }
     return "unknown";
 }
@@ -202,7 +211,7 @@ thread_local std::uint64_t t_pool_park_ns = 0;
     }
     if (node.kind() == ir::NodeKind::Join) {
         const auto& join = ir::node_cast<ir::JoinNode>(node);
-        return ibex::formatting::format("join {} keys={}", join_kind_name(join.kind()),
+        return ibex::formatting::format("join {} keys={}", join_kind_name(join),
                                         join.keys().size());
     }
     if (node.kind() == ir::NodeKind::Aggregate) {

@@ -1007,6 +1007,11 @@ class Adapter:
                     raise NotImplementedError(f"unsupported string-to-integer result type {target}")
                 expr = Expr("string_to_integer", (*args, *_integer_bounds(target), value.function_data[1]))
             elif name == "FromCodePoint" and len(args) == 1:
+                source = self.visitor.get_dtype(value.input[0])
+                if source != pl.Null and not source.is_integer():
+                    # Polars rejects the type itself, even over no rows.
+                    raise pl.exceptions.InvalidOperationError(
+                        f"expected an integer code point, got {source}")
                 expr = Expr("from_code_point", args)
             elif name == "Extract" and len(args) == 2:
                 import ibex_pyarrow

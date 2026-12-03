@@ -1190,6 +1190,16 @@ class EngineTests(unittest.TestCase):
             with self.assertRaisesRegex(pl.exceptions.ComputeError, "invalid Unicode code point"):
                 pl.LazyFrame({"n": [n]}).select(pl.col("n").str.from_code_point()).collect(engine=self.engine)
 
+    def test_string_from_code_point_rejects_non_integers(self):
+        frame = pl.LazyFrame({"f": [65.5], "b": [True], "s": ["65"]})
+        for name in ("f", "b", "s"):
+            for source in (frame, frame.clear()):
+                query = source.select(pl.col(name).str.from_code_point())
+                for kwargs in ({}, {"engine": self.engine}):
+                    with self.subTest(name=name, kwargs=kwargs), self.assertRaisesRegex(
+                            pl.exceptions.InvalidOperationError, "expected an integer code point"):
+                        query.collect(**kwargs)
+
     def test_strip_chars(self):
         frame = pl.LazyFrame({"s": ["abbaXbaa", "　é😀é", "\x85x\u2009", " a ", None, "", "\u200bx\u200b"],
                               "chars": ["ab", "　é", None, "", "a", "", None]})

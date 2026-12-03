@@ -302,6 +302,8 @@ def _to_polars(result, expected, output, categories=(), left_rows=None):
 # Plans a Polars optimization produces that Ibex cannot take, but whose query
 # it can: revisit with that optimization off (Ibex optimizes the result itself).
 _RETRY_WITHOUT = {
+    # Inline a shared cast so its comparison can operate in coarse ticks.
+    "standalone precision-losing temporal casts are unsupported": "comm_subexpr_elim",
     # Repeated sorts and sorted slices may be hoisted out of their Select.
     "expression sort outside a shared projection": "comm_subexpr_elim",
     "sorted expression slice outside a shared projection": "comm_subexpr_elim",

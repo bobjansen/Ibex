@@ -3808,6 +3808,38 @@
     ],
     "tests/unit/sql/test_regex.py::test_regexp_matches_null": [
       1
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_with_lower_precision_literal_matches_column[Datetime-ns-us]": [
+      2,
+      4
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_with_lower_precision_literal_matches_column[Datetime-ns-ms]": [
+      2,
+      4
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_with_lower_precision_literal_matches_column[Datetime-us-ms]": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_with_lower_precision_literal_matches_column[Duration-ns-us]": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_with_lower_precision_literal_matches_column[Duration-ns-ms]": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "tests/unit/operations/test_comparison.py::test_comparison_with_lower_precision_literal_matches_column[Duration-us-ms]": [
+      1,
+      2,
+      3,
+      4
     ]
   },
   "unordered_tests": {

@@ -493,20 +493,23 @@ class Adapter:
             return Expr(operation, (clean,))
         raise NotImplementedError(f"unsupported drop_nans reduction {operation}")
 
-    def expression(self, node):
-        # Dtypes and proofs of frame-sized lengths belong to the current input
-        # node: a filter can change the height without changing the schema.
-        key = (node, self.visitor.get_node(), tuple(self.visitor.get_schema().items()))
-        if key in self.expressions:
-            return self.expressions[key]
+    def _view_expression(self, node):
         try:
-            value = self.visitor.view_expression(node)
+            return self.visitor.view_expression(node)
         except (ValueError, OverflowError) as error:
             # The visitor converts literals to Python objects, and a datetime
             # outside Python's years 1..9999 cannot be one: Polars' simplified
             # dt.year() < 2020 is is_between(<year -262143>, 2020-01-01).
             raise NotImplementedError(
                 f"a literal Polars cannot show to other engines ({error})") from None
+
+    def expression(self, node):
+        # Dtypes and proofs of frame-sized lengths belong to the current input
+        # node: a filter can change the height without changing the schema.
+        key = (node, self.visitor.get_node(), tuple(self.visitor.get_schema().items()))
+        if key in self.expressions:
+            return self.expressions[key]
+        value = self._view_expression(node)
         kind = type(value).__name__
         if kind == "Column":
             expr = ibex.col(value.name)
@@ -551,7 +554,10 @@ class Adapter:
                     raise NotImplementedError("comparison between naive and zoned timestamps is unsupported")
             if operator in ("==", "!=", "<", "<=", ">", ">="):
                 operator = "polars_" + operator
-            left, right = self.expression(value.left), self.expression(value.right)
+            if left_type == right_type and left_type.base_type() in (pl.Datetime, pl.Duration):
+                left, right = self._temporal_comparison_operands(value.left, value.right, left_type)
+            else:
+                left, right = self.expression(value.left), self.expression(value.right)
             expr = Expr(operator, (left, right))
             if name in ("EqValidity", "NotEqValidity"):
                 left_null = Expr("is_null", (left,))
@@ -731,8 +737,10 @@ class Adapter:
                 if original.base_type() != value.dtype.base_type():
                     raise NotImplementedError("casts between temporal and non-temporal types are unsupported")
                 same_zone = original.base_type() != pl.Datetime or original.time_zone == value.dtype.time_zone
-                if not same_zone or NANOS_PER_UNIT[value.dtype.time_unit] > NANOS_PER_UNIT[original.time_unit]:
-                    raise NotImplementedError("lossy temporal casts and timezone changes are unsupported")
+                if not same_zone:
+                    raise NotImplementedError("timezone changes are unsupported")
+                if NANOS_PER_UNIT[value.dtype.time_unit] > NANOS_PER_UNIT[original.time_unit]:
+                    raise NotImplementedError("standalone precision-losing temporal casts are unsupported")
                 expr = self.expression(value.expr)
             elif value.dtype in _INTEGER_LAYOUTS and original in _INTEGER_LAYOUTS:
                 source_min, source_max = _integer_bounds(original)
@@ -1405,6 +1413,36 @@ class Adapter:
             expr = Expr("case", (Expr("is_null", (child,)), on_null,
                                  ibex.lit(False) if present is None else present))
         return expr
+
+    def _temporal_comparison_operands(self, left, right, dtype):
+        nodes = (left, right)
+        children = [self._coarsening_cast(node, dtype) for node in nodes]
+        if all(child is None for child in children):
+            return self.expression(left), self.expression(right)
+        return tuple(self._comparison_ticks(node, child, dtype) for node, child in zip(nodes, children))
+
+    def _coarsening_cast(self, node, target):
+        value = self._view_expression(node)
+        if type(value).__name__ != "Cast":
+            return None
+        source = self.visitor.get_dtype(value.expr)
+        if (source.base_type() == target.base_type()
+                and getattr(source, "time_zone", None) == getattr(target, "time_zone", None)
+                and NANOS_PER_UNIT[source.time_unit] < NANOS_PER_UNIT[target.time_unit]):
+            return value.expr
+        return None
+
+    def _comparison_ticks(self, node, child, dtype):
+        # Compare in the common unit. Multiplying a rounded timestamp back to
+        # nanoseconds can underflow for values near the Int64 lower endpoint.
+        ticks = self.expression(node if child is None else child)
+        unit = ibex.lit(NANOS_PER_UNIT[dtype.time_unit])
+        quotient = Expr("floordiv", (ticks, unit))
+        if child is not None and dtype.base_type() == pl.Duration:
+            # Durations truncate toward zero, timestamps round down.
+            adjust = (ticks < ibex.lit(0)) & (Expr("floormod", (ticks, unit)) != ibex.lit(0))
+            quotient = quotient + Expr("case", (adjust, ibex.lit(1), ibex.lit(0)))
+        return quotient
 
     def _floor_division(self, node, value, divide):
         """Polars' `//` and `%`: floor division, a remainder with the divisor's sign.

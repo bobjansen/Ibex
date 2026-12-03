@@ -431,10 +431,12 @@ Indexed rolling sums and means support Datetime indices with fixed elapsed-time 
 
 The temporal subset covers projection/aliases, null checks, comparisons,
 filters, sorting, grouping/row counts, min/max, and duration sums. Casts to finer
-units are supported. Precision-losing unit casts, timezone changes, temporal
+units are supported. Mixed-unit timestamp and duration comparisons use the
+common unit chosen by Polars. Timestamps round down and durations truncate
+toward zero, including before the Unix epoch and for negative intervals.
+Standalone precision-losing unit casts, timezone changes, temporal
 arithmetic/means, calendar operations and dynamic/rolling groups remain
-unsupported. Some mixed-unit comparisons insert a precision-losing cast in
-Polars and therefore also reject. Duration sums use native Int64 arithmetic
+unsupported. Duration sums use native Int64 arithmetic
 and must remain within its nanosecond range.
 
 Millisecond/microsecond timestamp literals and exact duration literals are

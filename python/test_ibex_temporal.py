@@ -103,11 +103,18 @@ class TemporalTests(unittest.TestCase):
         for kind in (pl.Datetime, pl.Duration):
             frame = pl.LazyFrame({"n": pl.Series([-1001, -1, 0, 1, 1001, None], dtype=kind("ns")),
                                   "u": pl.Series([-1, -1, 0, 0, 1, None], dtype=kind("us"))})
-            # Polars inserts a precision-losing cast for mixed-unit comparison.
-            # That operation is separate from exact nanosecond storage.
-            with self.assertRaisesRegex(NotImplementedError, "lossy temporal casts"):
-                frame.select(test=pl.col("n") > pl.col("u")).collect(engine=IbexEngine())
+            n, u = pl.col("n"), pl.col("u")
+            self.equal(frame.select(gt=n > u, eq=n == u, reverse=u <= n, missing=n.eq_missing(u)))
             self.equal(frame.select(pl.col("u").cast(kind("ns"))))
+
+    def test_mixed_unit_comparison_at_nanosecond_endpoints(self):
+        for kind in (pl.Duration, lambda unit: pl.Datetime(unit, "Europe/Amsterdam")):
+            frame = pl.LazyFrame({
+                "n": pl.Series([-(2**63), 2**63 - 1, None, 1], dtype=kind("ns")),
+                "u": pl.Series([-(2**63 // 1000), (2**63 - 1) // 1000, 0, None], dtype=kind("us")),
+            })
+            n, u = pl.col("n"), pl.col("u")
+            self.equal(frame.select(lt=n < u, reverse=u == n, ne=n.ne_missing(u)))
 
     def test_supported_timestamp_literals(self):
         for unit in ("ms", "us"):

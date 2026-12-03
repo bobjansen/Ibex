@@ -28,7 +28,8 @@ def blocker(reason):
     strategy = re.match(r"unsupported as-of join options \('AsOf', '(forward|nearest)'", reason)
     if strategy:
         return "As-of strategy: " + strategy[1]
-    if reason.startswith("as-of join requires an ordered scan"):
+    if reason.startswith(("as-of join requires an ordered scan", "as-of join requires ordered union inputs",
+                          "as-of join requires ascending keys")):
         return "As-of ordering"
     if reason.startswith("as-of tolerance"):
         return "As-of tolerance"

@@ -1,6 +1,14 @@
 # Unsupported-feature survey
 
-## Pinned Polars 2.2.0 selected suite
+## Pinned Polars 2.2.0 after forward as-of joins
+
+Of the 252 comparisons previously blocked on forward matching, 246 now match.
+The remaining six come from one parametrized test involving trailing null
+keys across concatenated batches and sortedness checks. Wider tolerances
+and validation across resident batches also unlock 17 backward comparisons.
+The selected suite now has 3,007 required matches and 1,553 declines.
+
+## Survey before forward as-of joins
 
 Of the 1,833 declined comparisons after the initial backward as-of join implementation,
 17 now match with Date indices. That leaves 1,816 declines and 2,744 required matches.
@@ -37,7 +45,7 @@ operations and Float32 account for another 412. Setting aside 205 deferred
 UInt64 cases and 11 cases where the visitor discards temporal precision leaves
 **848 declined comparisons for prioritization** in the selected suite.
 
-**Forward as-of joins are the next coverage target.** They account for 252
+At the time of this survey, forward as-of joins accounted for 252
 first blockers and give a concrete financial query: find the first quote at or
 after an event. Forward matching also supplies the later candidate needed for
 nearest joins (273 first blockers), where equidistant neighbors and duplicate

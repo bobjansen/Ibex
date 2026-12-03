@@ -28,7 +28,7 @@ import ibex
 from ibex._expr import Expr
 from ibex._lower import _WIDENED_NUMERIC_TYPES, lower, refuse_per_group_udf, whole_column_udf
 from . import _categories
-from ._asof import backward_asof
+from ._asof import directional_asof
 from ._temporal import NANOS_PER_DAY, NANOS_PER_UNIT, TIME_PARTS, TEMPORAL_TYPES, is_temporal, literal_ticks, prepare_column
 from ._udf import udf_from_plugin
 
@@ -2942,7 +2942,7 @@ class Adapter:
             if slice_ is not None:
                 frame = frame.slice(*slice_)
         elif kind == "Join" and isinstance(node.options[0], tuple) and node.options[0][0] == "AsOf":
-            frame = backward_asof(self, node, schema, _INTEGER_LAYOUTS)
+            frame = directional_asof(self, node, schema, _INTEGER_LAYOUTS)
         elif kind == "Join" and (passed := self._passthrough_join(node_id, node, schema)) is not None:
             frame = passed
         elif kind == "Join":

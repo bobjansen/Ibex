@@ -195,6 +195,8 @@ Mixed-precision timestamp and duration comparisons add 20, for 2,376 required qu
 Duration scaling and compound timestamp offsets add four required queries (2,387 total).
 Fixed-width timestamp groups add 14 required comparisons, bringing the baseline to 2,401.
 Backward as-of join coverage adds 326 required comparisons, for a total of 2,727. Date indices in backward as-of joins add another 17, bringing the baseline to 2,744.
+Forward as-of joins and shared improvements to tolerance and batch ordering add
+263 required comparisons, bringing the baseline to 3,007.
 
 Expand `targets` to more upstream modules or use `--select` to investigate.
 When support improves, add newly passing query ordinals from the report to

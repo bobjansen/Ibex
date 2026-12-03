@@ -40,7 +40,7 @@ class JoinTests(unittest.TestCase):
             actual = query.collect(engine=IbexEngine(), optimizations=flags)
             assert_frame_equal(actual, expected, check_row_order=ordered)
 
-    def test_backward_asof_trade_and_quote(self):
+    def test_directional_asof_trade_and_quote(self):
         # The tape is ordered within each symbol. Equal-time quotes must
         # retain arrival order even when the native TimeFrame sorts by time.
         dtype = pl.Datetime("us", "UTC")
@@ -52,12 +52,24 @@ class JoinTests(unittest.TestCase):
             path = Path(directory) / "quotes.parquet"
             quotes.write_parquet(path)
             for right in (quotes.lazy(), pl.scan_parquet(path).sort(["ticker", "u"], maintain_order=True)):
-                for exact in (True, False):
-                    query = trades.lazy().join_asof(right, left_on="t", right_on="u", by_left="symbol",
-                        by_right="ticker", suffix="_quote", tolerance="1us", allow_exact_matches=exact)
-                    self.equal(query)
+                for strategy in ("backward", "forward"):
+                    for exact in (True, False):
+                        query = trades.lazy().join_asof(right, left_on="t", right_on="u", by_left="symbol",
+                            by_right="ticker", suffix="_quote", tolerance="1us", strategy=strategy, allow_exact_matches=exact)
+                        self.equal(query)
 
-    def test_backward_asof_daily_fixings(self):
+    def test_forward_asof_across_quote_batches(self):
+        trades = pl.LazyFrame({"t": [1, 2, 3]})
+        first = pl.LazyFrame({"t": [0, 2], "quote": ["open", "first"]})
+        second = pl.LazyFrame({"t": [2, 4], "quote": ["second", "close"]})
+        for exact in (True, False):
+            quotes = pl.concat([first, pl.LazyFrame(schema={"t": pl.Int64, "quote": pl.String}), second])
+            self.equal(trades.join_asof(quotes, on="t", strategy="forward", allow_exact_matches=exact))
+        unsorted = pl.concat([second, first])
+        with self.assertRaises(NotImplementedError):
+            trades.join_asof(unsorted, on="t", strategy="forward", check_sortedness=False).collect(engine=IbexEngine())
+
+    def test_directional_asof_daily_fixings(self):
         # Day counts well outside the timestamp[ns] range stay exact. Keep the
         # fixing date visible to check its dtype and the duplicate-day choice.
         positions = pl.LazyFrame({"day": [None, -200001, -200000, -199999, 200001]},
@@ -68,20 +80,22 @@ class JoinTests(unittest.TestCase):
             path = Path(directory) / "fixings.parquet"
             fixings.write_parquet(path)
             for right in (fixings.lazy(), pl.scan_parquet(path).sort("fixing", maintain_order=True)):
-                for exact in (True, False):
-                    for tolerance in (None, 0, "36h", "2d"):
-                        self.equal(positions.join_asof(right, left_on="day", right_on="fixing",
-                                                       allow_exact_matches=exact, tolerance=tolerance))
+                for strategy in ("backward", "forward"):
+                    for exact in (True, False):
+                        for tolerance in (None, 0, "36h", "2d"):
+                            self.equal(positions.join_asof(right, left_on="day", right_on="fixing",
+                                                           strategy=strategy, allow_exact_matches=exact, tolerance=tolerance))
 
-    def test_backward_asof_integer_boundaries(self):
+    def test_directional_asof_integer_boundaries(self):
         lo, hi = -(2**63), 2**63 - 1
         left = pl.LazyFrame({"t": [None, lo, lo + 1, 0, hi]})
         right = pl.LazyFrame({"t": [lo, hi], "quote": [1, 2]})
-        for exact in (True, False):
-            for tolerance in (None, 0, 1, hi):
-                self.equal(left.join_asof(right, on="t", coalesce=False, tolerance=tolerance,
-                                          allow_exact_matches=exact))
-            self.equal(left.join_asof(right.head(0), on="t", allow_exact_matches=exact))
+        for strategy in ("backward", "forward"):
+            for exact in (True, False):
+                for tolerance in (None, 0, 1, hi, lo):
+                    self.equal(left.join_asof(right, on="t", coalesce=False, tolerance=tolerance,
+                                              strategy=strategy, allow_exact_matches=exact))
+                self.equal(left.join_asof(right.head(0), on="t", strategy=strategy, allow_exact_matches=exact))
 
     def test_join_kinds_nulls_coalescing_and_suffixes(self):
         left = pl.LazyFrame({"a": [1, 2, None, 2], "v": ["a", "b", None, "d"]})

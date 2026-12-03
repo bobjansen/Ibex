@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Bob Jansen
-"""Lower Polars backward as-of joins to the native TimeFrame operator."""
+"""Lower directional Polars as-of joins to the native TimeFrame operator."""
 
 import polars as pl
+import pyarrow as pa
 import pyarrow.compute as pc
 
 import ibex
@@ -30,10 +31,21 @@ def _check_order(frame, key, by, checked):
             pos = names.index(key)
             if set(names[:pos]) <= set(by) and not descending[pos] and (by or not nulls_last[pos]):
                 return
-    if steps or frame._source[0] != "table":
+    if frame._source[0] != "table":
         raise NotImplementedError("as-of join requires an ordered scan or an explicit ascending sort")
     data = frame._source[1]
-    times = pl.from_arrow(data[key])
+    if steps:
+        if len(steps) != 1 or steps[0][0] != "union":
+            raise NotImplementedError("as-of join requires an ordered scan or an explicit ascending sort")
+        branches = steps[0][1]
+        if any(branch._steps or branch._source[0] != "table" for branch in branches):
+            raise NotImplementedError("as-of join requires ordered union inputs")
+        # Validate across batch boundaries, including ties and empty batches.
+        tables = [data, *(branch._source[1] for branch in branches)]
+        data = pa.concat_tables([table.select([*by, key]) for table in tables])
+    times = pl.from_arrow(data[key], rechunk=False)
+    if not checked:
+        times = times.drop_nulls()
     if times.is_sorted():
         return
     if by:
@@ -46,13 +58,13 @@ def _check_order(frame, key, by, checked):
     elif checked and not frame._steps:
         raise pl.exceptions.InvalidOperationError(
             "argument in operation 'asof_join' is not sorted, please sort the 'expr/series/column' first")
-    raise NotImplementedError("backward as-of join requires ascending keys within each group")
+    raise NotImplementedError("as-of join requires ascending keys within each group")
 
 
-def backward_asof(adapter, node, schema, integer_types):
+def directional_asof(adapter, node, schema, integer_types):
     how, nulls_equal, slice_, suffix, coalesce, order = node.options
     _, strategy, tolerance, tolerance_str, left_by, right_by, exact, checked = how
-    if strategy != "backward" or nulls_equal or order != "none":
+    if strategy not in ("backward", "forward") or nulls_equal or order != "none":
         raise NotImplementedError(f"unsupported as-of join options {how}")
     left_by, right_by = tuple(left_by or ()), tuple(right_by or ())
     if len(left_by) != len(right_by) or len(left_by) > 1:
@@ -84,8 +96,6 @@ def backward_asof(adapter, node, schema, integer_types):
         if type(tolerance) is not int:
             raise NotImplementedError("as-of tolerance requires integral ticks")
         tolerance = abs(tolerance) * NANOS_PER_UNIT.get(getattr(key_type, "time_unit", None), 1)
-        if tolerance >= 2**63:
-            raise NotImplementedError("as-of tolerance exceeds the Int64 range")
     elif tolerance_str is not None:
         raise NotImplementedError("as-of tolerance was not normalized to ticks")
 
@@ -98,15 +108,24 @@ def backward_asof(adapter, node, schema, integer_types):
         occupied.add(name)
         return name
 
-    def ticks(name):
+    def search_ticks(name):
         column = ibex.col(name)
-        return Expr("date_days", (column,)) if key_type == pl.Date else column
+        ticks = Expr("date_days", (column,)) if key_type == pl.Date else column
+        # Reflect the entire signed range. -1 - t reverses time, preserves
+        # distances, and is representable even when t is INT64_MIN.
+        return ibex.lit(-1) - ticks if strategy == "forward" else ticks
 
     row, left_index, right_index = fresh("row"), fresh("left_time"), fresh("right_time")
     renamed = {name: fresh(f"r{i}") for i, name in enumerate(right_columns)}
-    right = right.filter(~Expr("is_null", (ibex.col(right_on),))).select([
-        *(ibex.col(name).alias(alias) for name, alias in renamed.items()), ticks(right_on).alias(right_index)])
-    time = ticks(left_on)
+    right = right.filter(~Expr("is_null", (ibex.col(right_on),)))
+    if strategy == "forward":
+        # Native backward matching takes the last duplicate. Reverse arrival
+        # order before the stable TimeFrame sort so it takes the first quote.
+        arrival = fresh("arrival")
+        right = right._append("hstack", (Expr("window_row_number", (0,)).alias(arrival),)).sort(arrival, descending=True)
+    right = right.select([
+        *(ibex.col(name).alias(alias) for name, alias in renamed.items()), search_ticks(right_on).alias(right_index)])
+    time = search_ticks(left_on)
     search = Expr("fill_null", (time, ibex.lit(0)))
     minimum = -(2**63)
     if not exact:
@@ -119,10 +138,15 @@ def backward_asof(adapter, node, schema, integer_types):
     matched = ~Expr("is_null", (time,))
     if not exact:
         matched = matched & (time != minimum)
-    if tolerance is not None:
-        # Saturate the lookback at INT64_MIN without overflowing subtraction.
-        lower = Expr("pmax", (time, ibex.lit(minimum + tolerance))) - tolerance
-        matched = matched & (ticks(renamed[right_on]) >= lower)
+    if tolerance is not None and tolerance < 2**64 - 1:
+        # Every pair of signed ticks is within UINT64_MAX. Below that, clamp
+        # the bound and split wide tolerances into representable subtractions.
+        lower = Expr("pmax", (time, ibex.lit(minimum + tolerance)))
+        if tolerance >= 2**63:
+            lower = lower - (2**63 - 1)
+            tolerance -= 2**63 - 1
+        lower = lower - tolerance
+        matched = matched & (search_ticks(renamed[right_on]) >= lower)
     fields = {name: ibex.col(name) for name in left_columns}
     for name in right_columns:
         if name in right_by or (name == right_on == left_on and coalesce):

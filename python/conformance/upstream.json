@@ -18,7 +18,11 @@
     "tests/unit/operations/aggregation/test_vertical.py",
     "tests/unit/operations/arithmetic/test_arithmetic.py",
     "tests/unit/operations/test_window.py",
-    "tests/unit/operations/test_over.py"
+    "tests/unit/operations/test_over.py",
+    "tests/unit/operations/namespaces/string/test_string.py::test_replace_column_pattern",
+    "tests/unit/operations/namespaces/string/test_string.py::test_string_from_code_point",
+    "tests/unit/operations/namespaces/string/test_pad.py",
+    "tests/unit/io/test_parquet.py::test_regex_contains_prefiltering"
   ],
   "required_pass_queries": {
     "tests/unit/operations/test_select.py::test_select_by_col_list": [
@@ -3731,6 +3735,56 @@
       1
     ],
     "tests/unit/operations/test_group_by.py::test_group_by_shorthand_quantile": [
+      1
+    ],
+    "tests/unit/operations/namespaces/string/test_string.py::test_replace_column_pattern[in-memory]": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "tests/unit/operations/namespaces/string/test_string.py::test_replace_column_pattern[streaming]": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "tests/unit/operations/namespaces/string/test_string.py::test_string_from_code_point[Int8]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/namespaces/string/test_string.py::test_string_from_code_point[UInt16]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/namespaces/string/test_string.py::test_string_from_code_point[Int32]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/namespaces/string/test_string.py::test_string_from_code_point[Int64]": [
+      1,
+      2
+    ],
+    "tests/unit/io/test_parquet.py::test_regex_contains_prefiltering": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "tests/unit/operations/namespaces/string/test_pad.py::test_pad_end_unicode": [
+      1,
+      2
+    ],
+    "tests/unit/operations/namespaces/string/test_pad.py::test_pad_start_unicode": [
+      1,
+      2
+    ],
+    "tests/unit/operations/namespaces/string/test_pad.py::test_str_zfill_unicode_not_respected": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_sort.py::test_sorted_slice_after_function_20712": [
       1
     ]
   },

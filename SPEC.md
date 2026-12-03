@@ -4513,6 +4513,11 @@ extern implementations. The recommended path for custom scalar logic is
 | `is_nan(x)`     | `Float64 -> Bool`                  |
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
 | `strip_chars(s[, chars])`, `strip_chars_start`, `strip_chars_end` | `String` result. Trim Unicode White_Space or a supplied set of code points from both ends, the start, or the end. An empty set preserves the input. |
+| `from_code_point(n)` | `Int -> String`. Encode one Unicode scalar value as UTF-8. Surrogates and out-of-range integers raise an error. |
+| `pad_start(s, width[, fill])`, `pad_end(s, width[, fill])` | Pad to a minimum width in Unicode code points with one fill character (default space). |
+| `zfill(s, width)` | Pad to width with zeros after an optional leading sign. |
+| `regex_escape(s)` | Quote regex metacharacters so the string matches literally. |
+| `regex_extract(s, pattern, group)` | `(String, String, Int) -> String`. Group zero selects the whole match. Missing matches and absent groups yield null. |
 | `regex_contains(s, pattern)` | `(String, String) -> Bool`. Search anywhere using RE2. |
 | `regex_replace(s, pattern, replacement[, limit])` | `String`. Replace the first match by default, up to a nonnegative limit, or all matches for a negative limit. |
 | `contains_fragments(s, pattern)` | `(String, String) -> Bool` (ordered literal search, see below) |
@@ -4633,7 +4638,7 @@ out of scope.
 
 #### Regular expressions
 
-`regex_contains` and `regex_replace` use the UTF-8 syntax of RE2 (pinned to
+`regex_contains`, `regex_extract` and `regex_replace` use the UTF-8 syntax of RE2 (pinned to
 2022-06-01). Patterns can be fixed or supplied by another String column.
 Both functions propagate nulls. Invalid patterns produce an execution error.
 Ibex disallows the byte-matching escape `\C` to preserve UTF-8 strings.

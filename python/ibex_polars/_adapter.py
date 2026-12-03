@@ -13,6 +13,7 @@ import math
 import operator
 import os
 import re
+import string
 import warnings
 from collections import Counter
 from datetime import date, datetime
@@ -161,36 +162,6 @@ def _encrypted_parquet_footer(path):
             return file.read(4) == b"PARE"
     except OSError:
         return False  # the native reader reports a missing or short file
-
-
-# Tokens whose meaning agrees in RE2 and the pinned Polars regex dialect.
-# In particular, Perl character classes and word boundaries differ on Unicode.
-_REGEX_TOKEN = re.compile(
-    r"\\(?:[nrtAz]|[.^$*+?{}\[\]\\()|])|"
-    r"\[\^?(?:[A-Za-z0-9 _]|-(?!-))+\]|"
-    r"\(\?P<(?P<name>[A-Za-z_][A-Za-z0-9_]*)>|\(\?:|\(\?(?P<flags>is?|si?)[:)]|"
-    r"\{[0-9]+(?:,[0-9]*)?\}|\((?!\?)|[^\\\[\]{}(]"
-)
-
-
-def _require_portable_regex(pattern, *, allow_re2_casefold):
-    import ibex_pyarrow
-
-    pos = 0
-    names = set()
-    while pos < len(pattern):
-        token = _REGEX_TOKEN.match(pattern, pos)
-        if token is None or token["name"] in names:
-            raise NotImplementedError("regular-expression syntax outside the Polars/RE2 subset")
-        if token["name"]:
-            names.add(token["name"])
-        # The pinned engines have different Unicode case tables for newer letters.
-        if not allow_re2_casefold and token["flags"] and "i" in token["flags"] and not pattern.isascii():
-            raise NotImplementedError("case-insensitive regular-expression patterns must be ASCII by default; "
-                                      "use IbexEngine(allow_re2_casefold=True) for RE2 Unicode case folding")
-        pos = token.end()
-    if not ibex_pyarrow.accepts_regex(pattern):
-        raise NotImplementedError("regular-expression pattern rejected by RE2")
 
 
 def _integer_bounds(dtype):
@@ -943,6 +914,22 @@ class Adapter:
                 expr = self._membership(value)
                 self.expressions[key] = expr
                 return expr
+            if name in ("PadStart", "PadEnd", "ZFill") and len(value.input) == 2:
+                width_node = self.visitor.view_expression(value.input[1])
+                if type(width_node).__name__ == "Literal" and width_node.dtype == pl.UInt64:
+                    if width_node.value is None:
+                        width = _null_literal(pl.Int64)
+                    elif width_node.value <= 2**63 - 1:
+                        width = ibex.lit(width_node.value)
+                    else:
+                        raise NotImplementedError("padding width exceeds Int64")
+                else:
+                    width = self.expression(value.input[1])
+                op = {"PadStart": "pad_start", "PadEnd": "pad_end", "ZFill": "zfill"}[name]
+                fill = () if name == "ZFill" else (ibex.lit(value.function_data[1]),)
+                expr = Expr(op, (self.expression(value.input[0]), width, *fill))
+                self.expressions[key] = expr
+                return expr
             args = tuple(self.expression(child) for child in value.input)
             if name == "fused" and len(args) == 3 and len(value.function_data) == 2:
                 operation = value.function_data[1]
@@ -979,18 +966,51 @@ class Adapter:
                     expr = Expr(op, args)
                 else:
                     expr = Expr("case", (Expr("is_null", (chars,)), whitespace, Expr(op, args)))
+            elif name == "EscapeRegex" and len(args) == 1:
+                expr = Expr("regex_escape", args)
+            elif name == "ConcatHorizontal" and len(value.function_data) == 3:
+                separator, ignore_nulls = value.function_data[1:]
+                if ignore_nulls or any(self.visitor.get_dtype(child) != pl.String for child in value.input):
+                    raise NotImplementedError("string concatenation requires string operands and propagates nulls")
+                joined = []
+                for arg in args:
+                    if joined and separator:
+                        joined.append(ibex.lit(separator))
+                    joined.append(arg)
+                expr = Expr("__interp", tuple(joined))
+            elif name == "ToInteger" and len(args) == 2:
+                target = self.visitor.get_dtype(node)
+                if target not in _INTEGER_LAYOUTS:
+                    raise NotImplementedError(f"unsupported string-to-integer result type {target}")
+                expr = Expr("string_to_integer", (*args, *_integer_bounds(target), value.function_data[1]))
+            elif name == "FromCodePoint" and len(args) == 1:
+                expr = Expr("from_code_point", args)
+            elif name == "Extract" and len(args) == 2:
+                import ibex_pyarrow
+
+                pattern = args[1]
+                if pattern._op in ("null", "typed_null"):
+                    expr = Expr("typed_null", (args[0],))
+                elif pattern._op == "lit" and isinstance(pattern._args[0], str):
+                    translated = ibex_pyarrow.polars_regex(pattern._args[0], self.allow_re2_casefold)
+                    expr = Expr("regex_extract", (args[0], ibex.lit(translated), ibex.lit(value.function_data[1])))
+                else:
+                    expr = Expr("string_regex_search", (*args, value.function_data[1], False, True, self.allow_re2_casefold))
             elif (name == "Replace" and len(args) == 3 and len(value.function_data) == 3
                   and value.function_data[2] is False):
+                import ibex_pyarrow
+
                 text, pattern, replacement = args
-                if pattern._op != "lit" or replacement._op != "lit":
-                    raise NotImplementedError("regex replacement requires a fixed pattern and replacement")
                 limit = value.function_data[1]
-                if limit > 1:
-                    raise NotImplementedError("Polars bounded regex replacement above one match")
-                if not isinstance(pattern._args[0], str) or not isinstance(replacement._args[0], str):
-                    raise NotImplementedError("regex replacement requires string literals")
-                _require_portable_regex(pattern._args[0], allow_re2_casefold=self.allow_re2_casefold)
-                expr = Expr("regex_replace", (*args, ibex.lit(limit)))
+                if limit == 0 and pattern._op == "lit":
+                    expr = text if replacement._op == "lit" else Expr("string_regex_replace", (*args, limit, self.allow_re2_casefold))
+                elif pattern._op == replacement._op == "lit":
+                    translated = ibex_pyarrow.polars_regex(pattern._args[0], self.allow_re2_casefold)
+                    if limit > 1 and any(c in string.punctuation for c in pattern._args[0]):
+                        raise pl.exceptions.ComputeError("regex replacement with 'n > 1' not yet supported")
+                    expr = Expr("regex_replace", (text, ibex.lit(translated), replacement, ibex.lit(limit)))
+                else:
+                    expr = Expr("string_regex_replace", (*args, limit, self.allow_re2_casefold))
             elif (name == "Replace" and len(args) == 3 and len(value.function_data) == 3
                   and value.function_data[2] is True):
                 limit = value.function_data[1]
@@ -1004,6 +1024,14 @@ class Adapter:
                 expr = Expr("string_replace", (*args, limit))
             elif name in ("StartsWith", "EndsWith", "Contains") and len(args) == 2:
                 pattern = self.visitor.view_expression(value.input[1])
+                if name == "Contains" and len(value.function_data) == 3 and (
+                        type(pattern).__name__ != "Literal" or pattern.value is None):
+                    if args[1]._op in ("null", "typed_null"):
+                        expr = Expr("typed_null", (Expr("is_null", (args[0],)),))
+                    else:
+                        expr = Expr("string_regex_search", (*args, -1, *value.function_data[1:], self.allow_re2_casefold))
+                    self.expressions[key] = expr
+                    return expr
                 if type(pattern).__name__ != "Literal" or pattern.dtype != pl.String or not isinstance(pattern.value, str):
                     raise NotImplementedError("string matching requires a non-null literal pattern")
                 alternatives = [pattern.value]
@@ -1016,8 +1044,10 @@ class Adapter:
                             raise NotImplementedError("contains supports at most 256 literal alternatives")
                         if any(char in r".^$*+?{}[]\()" for alternative in alternatives
                                for part in alternative.split(".*") for char in part):
-                            _require_portable_regex(pattern.value, allow_re2_casefold=self.allow_re2_casefold)
-                            expr = Expr("regex_contains", args)
+                            import ibex_pyarrow
+
+                            translated = ibex_pyarrow.polars_regex(pattern.value, self.allow_re2_casefold)
+                            expr = Expr("regex_contains", (args[0], ibex.lit(translated)))
                             self.expressions[key] = expr
                             return expr
                 elif len(value.function_data) != 1:
@@ -1586,7 +1616,7 @@ class Adapter:
         # min(case { p => x, else => null })) or a column function's result:
         # compute such an operand into a column first.
         def needs_column(expr):
-            return expr._op in ("udf", "contains_fragments", "string_replace", "case", "in_list") or any(
+            return expr._op in ("udf", "contains_fragments", "string_replace", "string_regex_replace", "string_regex_search", "case", "in_list") or any(
                 isinstance(arg, Expr) and needs_column(arg) for arg in expr._args)
 
         def prepare_udf_operand(expr):
@@ -2027,7 +2057,7 @@ class Adapter:
 
         def needs_projection(expr):
             if expr._op in ("polars_round", "square", "abs", "sqrt", "exp", "floor", "ceil",
-                            "string_length", "byte_length", "contains_fragments", "regex_contains", "regex_replace",
+                            "string_length", "byte_length", "contains_fragments", "regex_contains", "regex_extract", "from_code_point", "regex_replace", "string_regex_replace",
                             "strip_chars", "strip_chars_start", "strip_chars_end", "string_replace", "is_nan", "time_part", "time_of_day", "==", ">",
                             # when/then/otherwise over reductions, such as the
                             # unsimplified count-guarded sum, and its conditions.

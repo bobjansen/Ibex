@@ -188,7 +188,8 @@ On 2026-12-01 the pinned selection had 2,319 matching queries across 549
 fully passing tests, with 1,200 rejections, 491 tests with unsupported queries
 and 1,044 unexercised tests, and zero mismatches. All 2,319 matching queries,
 802 more than before, are now in `required_pass_queries`.
-Numeric quantiles add `test_group_by_shorthand_quantile` (2,320 required).
+Numeric quantiles add `test_group_by_shorthand_quantile` (2,320 required). String extraction, per-row replacement, Unicode code points,
+padding, and Parquet regex filtering bring the required baseline to 2,348 queries.
 
 Expand `targets` to more upstream modules or use `--select` to investigate.
 When support improves, add newly passing query ordinals from the report to

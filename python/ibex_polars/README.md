@@ -348,11 +348,15 @@ ASCII ranges and repetitions. ASCII patterns can use inline or scoped case-insen
 matching, including `(?i).*FOO` and `(?i:foo)`, on Unicode input. The pinned
 engines use different Unicode case tables for some non-ASCII pattern literals.
 Use `IbexEngine(allow_re2_casefold=True)` to allow those patterns in searches and
-replacements and use RE2’s Unicode case-folding rules. Unicode-sensitive escapes such as `\d` and
-`\b` and per-row regex patterns are currently refused. Regex-mode `replace`
-and `replace_all` accept fixed patterns and fixed replacements with captures.
-The Polars adapter supports at most one match for bounded regex replacement.
-All three `strip_chars` variants accept omitted, literal or per-row character sets.
+replacements and use RE2’s Unicode case-folding rules. The adapter translates `\d`, `\w` and `\s` outside bracket expressions using
+the pinned Polars Unicode character classes. Word boundaries such as `\b` are unsupported.
+Search, extraction, and replacement accept pattern columns. Replacements can also
+come from a column. `str.escape_regex` quotes regex metacharacters. `str.extract` returns null for an absent match or group.
+`str.from_code_point` encodes integer code points as UTF-8. `str.to_integer`
+accepts bases 2 through 36, including a base column, for integer result types
+representable by native Int64.
+`str.pad_start`, `str.pad_end`, and `str.zfill` support literal widths in Unicode
+characters. All three `strip_chars` variants accept omitted, literal or per-row character sets.
 
 To reproduce the warmed single-thread string-search comparison from the repository root, run
 

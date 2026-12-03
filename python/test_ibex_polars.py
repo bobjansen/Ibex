@@ -1068,7 +1068,7 @@ class EngineTests(unittest.TestCase):
                 self.equal(source.select(pl.col("s").str.contains("abc")))
         for pattern in ("a.b", "a*", "^a", "a$", "a.*b+", "(?s)a.*b", "[a-c]+"):
             self.equal(frame.lazy().select(pl.col("s").str.contains(pattern)))
-        for pattern in ("[", r"\d", r"\b", "[a-z&&b-d]"):
+        for pattern in ("[", r"\D", r"\b", "[a-z&&b-d]"):
             with self.assertRaisesRegex(NotImplementedError, "regular-expression"):
                 self.engine.prepare(frame.lazy().filter(pl.col("s").str.contains(pattern)))
 
@@ -1135,6 +1135,42 @@ class EngineTests(unittest.TestCase):
                                      ("a*", "<$0>"), ("", "_"), ("(x)?a", "$1!"), ("ab", "$unknown")]:
             for method in ("replace", "replace_all"):
                 self.equal(frame.select(getattr(pl.col("s").str, method)(pattern, replacement)))
+
+    def test_regex_extract_and_pattern_columns(self):
+        frame = pl.LazyFrame({"s": ["ab١٢", "a", "", "é", "a_b", None, "𞗱"],
+                              "p": [r"(\d+)", "(a)?", "()", r"(\w)", None, ".", r"(\d)"],
+                              "r": ["<$1>", "$0", "_", "?", "!", "", "$0"]})
+        for group in (0, 1, 2):
+            self.equal(frame.select(pl.col("s").str.extract(pl.col("p"), group)))
+            self.equal(frame.select(pl.col("s").str.extract(r"(\w+)?(\d*)", group)))
+        for literal in (True, False):
+            self.equal(frame.select(pl.col("s").str.contains(pl.col("p"), literal=literal)))
+        nonnull_patterns = frame.filter(pl.col("p").is_not_null())
+        self.equal(nonnull_patterns.select(pl.col("s").str.replace_all(pl.col("p"), pl.col("r"))))
+
+    def test_string_integer_bases_and_invalid_patterns(self):
+        frame = pl.LazyFrame({"s": ["+7f", "128", " 2", "-0", "1", None, "+-1"], "b": [16, 10, 8, 2, None, 1, 16]})
+        for dtype in (pl.Int8, pl.Int64, pl.UInt32):
+            self.equal(frame.select(pl.col("s").str.to_integer(base="b", dtype=dtype, strict=False)))
+        with self.assertRaisesRegex(pl.exceptions.ComputeError, "strict integer parsing failed"):
+            frame.select(pl.col("s").str.to_integer(base="b", dtype=pl.Int8)).collect(engine=self.engine)
+        patterns = pl.LazyFrame({"s": ["aaa", "A", None], "p": ["[", "A", None]})
+        self.equal(patterns.select(pl.col("s").str.contains(pl.col("p"), strict=False)))
+        self.equal(patterns.select(pl.col("s").str.replace("[", "x", n=0)))
+        self.equal(patterns.select(pl.lit("ABC").str.extract(pl.col("p").str.escape_regex(), 0)))
+
+    def test_string_padding(self):
+        frame = pl.LazyFrame({"s": ["+42", "-7", "東京", "é", None, ""]})
+        text = pl.col("s").str
+        self.equal(frame.select(text.zfill(5).alias("z"), text.pad_start(3, "日").alias("left"),
+                                text.pad_end(5, "😀").alias("right"), text.pad_end(0).alias("zero")))
+
+    def test_string_from_code_point(self):
+        frame = pl.LazyFrame({"n": [0, 127, 128, 0x7ff, 0x800, 0xffff, 0x10000, 0x10ffff, None]})
+        self.equal(frame.select(pl.col("n").str.from_code_point()))
+        for n in (-1, 0xd800, 0x110000):
+            with self.assertRaisesRegex(pl.exceptions.ComputeError, "invalid Unicode code point"):
+                pl.LazyFrame({"n": [n]}).select(pl.col("n").str.from_code_point()).collect(engine=self.engine)
 
     def test_strip_chars(self):
         frame = pl.LazyFrame({"s": ["abbaXbaa", "　é😀é", "\x85x\u2009", " a ", None, "", "\u200bx\u200b"],

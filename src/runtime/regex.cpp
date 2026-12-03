@@ -120,6 +120,19 @@ bool regex_matches(const CompiledRegex& regex, std::string_view text) {
     return re2::RE2::PartialMatch(piece(text), *regex);
 }
 
+auto extract_regex(const CompiledRegex& regex, std::string_view text, std::int64_t group)
+    -> std::optional<std::string> {
+    if (group < 0 || group > regex->NumberOfCapturingGroups())
+        return std::nullopt;
+    const auto input = piece(text);
+    std::vector<re2::StringPiece> groups(static_cast<std::size_t>(group) + 1);
+    if (!regex->Match(input, 0, input.size(), re2::RE2::UNANCHORED, groups.data(),
+                      static_cast<int>(groups.size())) ||
+        !groups.back().data())
+        return std::nullopt;
+    return std::string(groups.back().data(), groups.back().size());
+}
+
 auto replace_regex(const CompiledRegex& regex, std::string_view text, std::string_view replacement,
                    std::int64_t limit) -> std::string {
     const auto input = piece(text);

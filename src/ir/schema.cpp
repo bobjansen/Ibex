@@ -249,8 +249,11 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             call->callee == "__ibex_rolling_rank_by" || call->callee == "rolling_count") {
             return ColumnType::Int64;
         }
-        if (call->callee == "regex_replace" || call->callee == "strip_chars" ||
-            call->callee == "strip_chars_start" || call->callee == "strip_chars_end") {
+        if (call->callee == "pad_start" || call->callee == "pad_end" || call->callee == "zfill" ||
+            call->callee == "regex_escape" || call->callee == "from_code_point" ||
+            call->callee == "regex_extract" || call->callee == "regex_replace" ||
+            call->callee == "strip_chars" || call->callee == "strip_chars_start" ||
+            call->callee == "strip_chars_end") {
             return ColumnType::String;
         }
         if (call->callee == "length" || call->callee == "byte_length") {

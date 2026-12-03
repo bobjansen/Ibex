@@ -1457,6 +1457,138 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                 });
         }
 
+        for (const auto* name : {"pad_start", "pad_end", "zfill"}) {
+            m.emplace(
+                name,
+                BuiltinFn{
+                    .min_args = 2,
+                    .max_args = static_cast<std::int16_t>(std::string_view(name) == "zfill" ? 2 : 3),
+                    .infer = [](std::string_view fn, const std::vector<ExprType>& types) -> IT {
+                        if (types[0] != ExprType::String || types[1] != ExprType::Int ||
+                            (types.size() == 3 && types[2] != ExprType::String))
+                            return std::unexpected(std::string(fn) +
+                                                   ": expected (String, Int[, String])");
+                        return ExprType::String;
+                    },
+                    .exec = ScalarExec{.eval = [](std::string_view fn,
+                                                  const std::vector<ScalarValue>& args) -> IV {
+                        std::string_view text = std::get<std::string>(args[0]);
+                        const auto width = std::get<std::int64_t>(args[1]);
+                        const std::string_view fill =
+                            args.size() == 3 ? std::string_view(std::get<std::string>(args[2]))
+                            : fn == "zfill"  ? "0"
+                                             : " ";
+                        if (width < 0 || fill.empty() ||
+                            utf8_codepoint_advance(fill, 0) != fill.size())
+                            return std::unexpected(
+                                std::string(fn) +
+                                ": expected a nonnegative width and a single fill character");
+                        auto padding = width - utf8_codepoint_count(text);
+                        if (padding <= 0)
+                            return args[0];
+                        std::string out;
+                        if (static_cast<std::uint64_t>(padding) >
+                            (out.max_size() - text.size()) / fill.size())
+                            return std::unexpected(std::string(fn) +
+                                                   ": padded string is too large");
+                        out.reserve(text.size() + static_cast<std::size_t>(padding) * fill.size());
+                        if (fn == "pad_end") {
+                            out.append(text);
+                            text = {};
+                        } else if (fn == "zfill" &&
+                                   (text.starts_with('+') || text.starts_with('-'))) {
+                            out.push_back(text.front());
+                            text.remove_prefix(1);
+                        }
+                        if (fill.size() == 1)
+                            out.append(static_cast<std::size_t>(padding), fill.front());
+                        else
+                            for (; padding > 0; --padding)
+                                out.append(fill);
+                        out.append(text);
+                        return ScalarValue{std::move(out)};
+                    }}});
+        }
+
+        m.emplace(
+            "regex_escape",
+            BuiltinFn{.min_args = 1,
+                      .max_args = 1,
+                      .infer = [](std::string_view, const std::vector<ExprType>& types) -> IT {
+                          if (types[0] != ExprType::String)
+                              return std::unexpected("regex_escape: expected String");
+                          return ExprType::String;
+                      },
+                      .exec = ScalarExec{
+                          .eval = [](std::string_view, const std::vector<ScalarValue>& args) -> IV {
+                              constexpr std::string_view metacharacters = R"(#$&()*+-.?[\]^{|}~)";
+                              std::string escaped;
+                              for (char c : std::get<std::string>(args[0])) {
+                                  if (metacharacters.contains(c))
+                                      escaped.push_back('\\');
+                                  escaped.push_back(c);
+                              }
+                              return ScalarValue{std::move(escaped)};
+                          }}});
+
+        m.emplace(
+            "from_code_point",
+            BuiltinFn{.min_args = 1,
+                      .max_args = 1,
+                      .infer = [](std::string_view, const std::vector<ExprType>& types) -> IT {
+                          if (types[0] != ExprType::Int)
+                              return std::unexpected(
+                                  "from_code_point: expected an integer code point");
+                          return ExprType::String;
+                      },
+                      .exec = ScalarExec{.eval = [](std::string_view,
+                                                    const std::vector<ScalarValue>& args) -> IV {
+                          const auto value = std::get<std::int64_t>(args[0]);
+                          if (value < 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
+                              return std::unexpected("invalid Unicode code point: " +
+                                                     std::to_string(value));
+                          if (value < 0x80)
+                              return ScalarValue{std::string(1, static_cast<char>(value))};
+                          const unsigned width = value < 0x800 ? 2 : value < 0x10000 ? 3 : 4;
+                          auto bits = static_cast<unsigned>(value);
+                          std::string bytes(width, '\0');
+                          for (auto index = width - 1; index > 0; --index) {
+                              bytes[index] = static_cast<char>(0x80U | (bits & 0x3fU));
+                              bits >>= 6;
+                          }
+                          bytes[0] = static_cast<char>((width == 2   ? 0xc0U
+                                                        : width == 3 ? 0xe0U
+                                                                     : 0xf0U) |
+                                                       bits);
+                          return ScalarValue{std::move(bytes)};
+                      }}});
+
+        m.emplace(
+            "regex_extract",
+            BuiltinFn{
+                .min_args = 3,
+                .max_args = 3,
+                .null_policy = NullPolicy::Handles,
+                .infer = [](std::string_view, const std::vector<ExprType>& types) -> IT {
+                    if (types[0] != ExprType::String || types[1] != ExprType::String ||
+                        types[2] != ExprType::Int)
+                        return std::unexpected("regex_extract: expected (String, String, Int)");
+                    return ExprType::String;
+                },
+                .exec = ScalarExec{.eval = [](std::string_view,
+                                              const std::vector<ScalarValue>& args) -> IV {
+                    if (std::ranges::any_of(args, [](const auto& a) { return is_null_scalar(a); }))
+                        return ScalarValue{NullScalar{ScalarKind::String}};
+                    auto regex = compile_regex(std::get<std::string>(args[1]));
+                    if (!regex)
+                        return std::unexpected(regex.error());
+                    auto match = extract_regex(*regex, std::get<std::string>(args[0]),
+                                               std::get<std::int64_t>(args[2]));
+                    if (!match)
+                        return ScalarValue{NullScalar{ScalarKind::String}};
+                    return ScalarValue{std::move(*match)};
+                }}});
+
         m.emplace(
             "regex_replace",
             BuiltinFn{.min_args = 3,

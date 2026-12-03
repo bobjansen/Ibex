@@ -221,10 +221,30 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             finite = f"(({render(scaled)} > -{inf}) && ({render(scaled)} < {inf}))"
             return (f"case {{ {render(safe)} => ({rounded} / {factor_ref}), "
                     f"{finite} => ({render(scaled)} / {factor_ref}), else => {render(value)} }}")
-        if op == "string_replace":
+        if op == "string_to_integer":
             import ibex_pyarrow
 
-            *operands, limit = args
+            text, base, minimum, maximum, strict = args
+            name = f"__ibex_udf_string_to_integer_{len(udfs)}"
+            udf_declarations[name] = f'extern fn {name}(s: Series<String>, b: Series<Int64>) -> Series<Int64> from "";\n'
+            udfs[name] = None if state["validate_only"] else (
+                ibex_pyarrow.bind_string_to_integer(minimum, maximum, strict), "Int64", True)
+            return f"{name}({render(text)}, {render(base)})"
+        if op == "string_regex_search":
+            import ibex_pyarrow
+
+            text, pattern, group, literal, strict, allow_casefold = args
+            kind = "Bool" if group < 0 else "String"
+            name = f"__ibex_udf_regex_search_{len(udfs)}"
+            udf_declarations[name] = f'extern fn {name}(s: Series<String>, p: Series<String>) -> Series<{kind}> from "";\n'
+            udfs[name] = None if state["validate_only"] else (
+                ibex_pyarrow.bind_regex_search(group, literal, strict, allow_casefold), kind, True)
+            return f"{name}({render(text)}, {render(pattern)})"
+        if op in ("string_replace", "string_regex_replace"):
+            import ibex_pyarrow
+
+            operands, limit = args[:3], args[3]
+            regex_mode = op == "string_regex_replace"
             specs = tuple(arg._args[0] if arg._op == "lit" else
                           None if arg._op in ("null", "typed_null") else ... for arg in operands)
             columns = [arg for arg, spec in zip(operands, specs) if spec is ...]
@@ -234,6 +254,8 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
                     raise NotImplementedError("null scalar string replacement requires Polars error handling")
                 if text is None:
                     return render(Expr("typed_null", (Expr("lit", ("",)),)))
+                if regex_mode and replacement is not None:
+                    raise NotImplementedError("scalar regex replacement requires a string pattern")
                 return bind(text if replacement is None else text.replace(pattern, replacement, limit))
             if specs[0] is not ... and specs[1] is not ... and specs[2] is ...:
                 raise NotImplementedError("fixed source and pattern with a replacement column")
@@ -244,14 +266,14 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             parameters = ", ".join(f"x{i}: Series<String>" for i in range(len(columns)))
             udf_declarations[name] = f'extern fn {name}({parameters}) -> Series<String> from "";\n'
             udfs[name] = None if state["validate_only"] else (
-                ibex_pyarrow.bind_string_replace(limit, specs), "String", not full_column)
+                ibex_pyarrow.bind_string_replace(limit, specs, regex_mode, args[4] if regex_mode else False), "String", not full_column)
             return f"{name}(" + ", ".join(render(column) for column in columns) + ")"
         if op == "contains_fragments":
             child, pattern = args
             return f"contains_fragments({render(child)}, {bind(pattern)})"
         if op == "like":
             return f"like({render(args[0])}, {render(args[1])})"
-        if op in ("substring", "regex_contains", "regex_replace", "strip_chars", "strip_chars_start", "strip_chars_end"):
+        if op in ("substring", "pad_start", "pad_end", "zfill", "__interp", "regex_escape", "from_code_point", "regex_extract", "regex_contains", "regex_replace", "strip_chars", "strip_chars_start", "strip_chars_end"):
             return op + "(" + ", ".join(render(arg) for arg in args) + ")"
         if op == "string_length":
             return f"length({render(args[0])})"
@@ -1114,7 +1136,15 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if target != pa.float64() or original not in numeric:
                 raise NotImplementedError("only numeric casts to Float64 are supported by this adapter")
             return target
-        if op == "string_replace":
+        if op == "string_to_integer":
+            if dtype(args[0]) not in (pa.string(), pa.large_string()) or not pa.types.is_integer(dtype(args[1])):
+                raise TypeError("integer parsing requires string values and integer bases")
+            return pa.int64()
+        if op == "string_regex_search":
+            if any(dtype(arg) not in (pa.string(), pa.large_string()) for arg in args[:2]):
+                raise TypeError("regex search requires two strings")
+            return pa.bool_() if args[2] < 0 else pa.large_string()
+        if op in ("string_replace", "string_regex_replace"):
             if any(dtype(arg) not in (pa.string(), pa.large_string(), pa.null()) for arg in args[:3]):
                 raise NotImplementedError("literal replacement requires string operands")
             return pa.large_string()
@@ -1122,6 +1152,22 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) not in (pa.string(), pa.large_string()):
                 raise TypeError("string matching requires a string operand")
             return pa.bool_()
+        if op in ("pad_start", "pad_end", "zfill"):
+            if dtype(args[0]) not in (pa.string(), pa.large_string()) or not pa.types.is_integer(dtype(args[1])):
+                raise TypeError("string padding requires a string and integer width")
+            return pa.large_string()
+        if op in ("regex_escape", "__interp"):
+            if any(dtype(arg) not in (pa.string(), pa.large_string(), pa.null()) for arg in args):
+                raise TypeError("expected string operands")
+            return pa.large_string()
+        if op == "from_code_point":
+            if not pa.types.is_integer(dtype(args[0])):
+                raise TypeError("from_code_point requires an integer")
+            return pa.large_string()
+        if op == "regex_extract":
+            if any(dtype(arg) not in (pa.string(), pa.large_string()) for arg in args[:2]) or dtype(args[2]) != pa.int64():
+                raise TypeError("regex_extract requires two strings and an integer group")
+            return pa.large_string()
         if op == "regex_replace":
             if any(dtype(arg) not in (pa.string(), pa.large_string()) for arg in args[:3]) or dtype(args[3]) != pa.int64():
                 raise TypeError("regex_replace requires three strings and an integer limit")

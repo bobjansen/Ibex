@@ -197,6 +197,12 @@ const BUILTINS: Builtin[] = [
   { name: "strip_chars", signature: "strip_chars(value[, characters])", summary: "Trim characters from both ends." },
   { name: "strip_chars_start", signature: "strip_chars_start(value[, characters])", summary: "Trim leading characters." },
   { name: "strip_chars_end", signature: "strip_chars_end(value[, characters])", summary: "Trim trailing characters." },
+  { name: "from_code_point", signature: "from_code_point(n)", summary: "Encode a Unicode scalar value." },
+  { name: "pad_start", signature: "pad_start(value, width[, fill])", summary: "Pad leading characters." },
+  { name: "pad_end", signature: "pad_end(value, width[, fill])", summary: "Pad trailing characters." },
+  { name: "zfill", signature: "zfill(value, width)", summary: "Pad with zeros after a leading sign." },
+  { name: "regex_escape", signature: "regex_escape(value)", summary: "Quote regex metacharacters." },
+  { name: "regex_extract", signature: "regex_extract(value, pattern, group)", summary: "Extract a numbered RE2 capture." },
   { name: "regex_contains", signature: "regex_contains(value, pattern)", summary: "Search for an RE2 pattern." },
   { name: "regex_replace", signature: "regex_replace(value, pattern, replacement[, limit])", summary: "Replace RE2 matches." },
   {

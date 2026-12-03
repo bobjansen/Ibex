@@ -29,7 +29,10 @@ find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
 
 Python3_add_library(ibex_pyarrow MODULE WITH_SOABI
     ibex_pyarrow_module.cpp
+    polars_regex.cpp
 )
+
+target_include_directories(ibex_pyarrow SYSTEM PRIVATE "${ibex_re2_SOURCE_DIR}")
 
 target_link_libraries(ibex_pyarrow
     PRIVATE

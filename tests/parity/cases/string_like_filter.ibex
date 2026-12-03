@@ -7,7 +7,8 @@ let parts = Table {
 parts[filter like(p_name, pattern) || like(p_type, "%BRASS")]
      [update { promo = like(p_type, "SMALL%"), plain = !like(p_name, "%green%"),
                same_line = contains_fragments(p_name, "forest.*green"),
+               captured = regex_extract(p_name, "(green|blue)", 1), symbol = pad_start(from_code_point(128512), 2, "."),
                colour = regex_contains(p_name, "(green|blue)$"),
                label = regex_replace(strip_chars(p_name), "(green)", "<$1>", -1) }]
-     [select { p_name, p_size, promo, plain, same_line, colour, label }]
+     [select { p_name, p_size, promo, plain, same_line, colour, label, captured, symbol }]
      [order { p_size asc }];

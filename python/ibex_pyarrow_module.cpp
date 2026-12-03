@@ -7,10 +7,12 @@
 #include <ibex/interop/arrow_c_data.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 
+#include <charconv>
 #include <chrono>
 #include <stdexcept>
 
 #include "ibex/core/time.hpp"
+#include "polars_regex.hpp"
 #ifdef IBEX_HAS_PARQUET_BACKEND
 #include <ibex/parquet/backend.hpp>
 #endif
@@ -1341,6 +1343,7 @@ PyObject* export_result_table_or_none(const std::shared_ptr<const ibex::runtime:
 }
 
 constexpr auto kNativePredicateCapsule = "ibex_pyarrow.native_predicate";
+constexpr auto kNativeIntCapsule = "ibex_pyarrow.native_int";
 constexpr auto kNativeStringCapsule = "ibex_pyarrow.native_string";
 
 PyObject* native_column_capsule(ibex::runtime::ExternColumnFn fn, const char* name) {
@@ -1405,10 +1408,138 @@ auto replace_literal(std::string_view text, std::string_view pattern, std::strin
     return buffer;
 }
 
+PyObject* py_bind_string_to_integer(PyObject* /*self*/, PyObject* params) {
+    long long minimum, maximum;
+    int strict;
+    if (!PyArg_ParseTuple(params, "LLp", &minimum, &maximum, &strict))
+        return nullptr;
+    return native_column_capsule(
+        [=](const ibex::runtime::ExternArgs& args,
+            std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            auto texts = args.column_as<std::string>(0);
+            auto bases = args.column_as<std::int64_t>(1);
+            if (!texts || !bases || (*texts)->size() != rows || (*bases)->size() != rows)
+                return std::unexpected("integer parsing requires matching string and base columns");
+            StringRange text{*texts, args.column_validity(0), {}};
+            const auto* base_validity = args.column_validity(1);
+            ibex::Column<std::int64_t> output;
+            output.reserve(rows);
+            std::optional<ibex::runtime::ValidityBitmap> validity;
+            for (std::size_t row = 0; row < rows; ++row) {
+                const auto source = text.at(row);
+                bool valid = source && (!base_validity || (*base_validity)[row]);
+                std::int64_t value = 0;
+                if (valid) {
+                    auto base = (**bases)[row];
+                    if (base < 2 || base > 36)
+                        return std::unexpected("`to_integer` called with invalid base '" +
+                                               std::to_string(base) + "'");
+                    auto digits = *source;
+                    const bool positive = digits.starts_with('+');
+                    if (positive)
+                        digits.remove_prefix(1);
+                    if (digits.empty() || (digits.starts_with('-') && (minimum == 0 || positive))) {
+                        valid = false;
+                    } else {
+                        auto [end, error] =
+                            std::from_chars(digits.data(), digits.data() + digits.size(), value,
+                                            static_cast<int>(base));
+                        valid = error == std::errc{} && end == digits.data() + digits.size() &&
+                                value >= minimum && value <= maximum;
+                    }
+                    if (!valid && strict)
+                        return std::unexpected("strict integer parsing failed for '" +
+                                               std::string(*source) + "' in base " +
+                                               std::to_string(base));
+                }
+                if (!valid) {
+                    if (!validity)
+                        validity.emplace(rows, true);
+                    validity->set(row, false);
+                }
+                output.push_back(value);
+            }
+            return ibex::runtime::ExternColumn{.column = std::move(output),
+                                               .validity = std::move(validity)};
+        },
+        kNativeIntCapsule);
+}
+
+// A dynamic regex is compiled only after the row's operands are known to be
+// valid. A zero-based capture selects extraction; a negative one selects search.
+PyObject* py_bind_regex_search(PyObject* /*self*/, PyObject* params) {
+    long long group;
+    int literal, strict, allow_casefold;
+    if (!PyArg_ParseTuple(params, "Lppp", &group, &literal, &strict, &allow_casefold))
+        return nullptr;
+    return native_column_capsule(
+        [=](const ibex::runtime::ExternArgs& args,
+            std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            auto texts = args.column_as<std::string>(0);
+            auto patterns = args.column_as<std::string>(1);
+            if (!texts || !patterns || (*texts)->size() != rows || (*patterns)->size() != rows)
+                return std::unexpected("regex search requires two matching string columns");
+            StringRange text{*texts, args.column_validity(0), {}};
+            StringRange pattern{*patterns, args.column_validity(1), {}};
+            ibex::Column<bool> found;
+            ibex::Column<std::string> captures;
+            if (group < 0)
+                found.resize(rows);
+            else
+                captures.reserve(rows);
+            ibex::runtime::CompiledRegex compiled;
+            std::optional<std::string_view> previous;
+            std::optional<ibex::runtime::ValidityBitmap> validity;
+            for (std::size_t row = 0; row < rows; ++row) {
+                const auto value = text.at(row);
+                const auto pat = pattern.at(row);
+                bool valid = value && pat;
+                std::optional<std::string> capture;
+                if (valid && literal) {
+                    found.set(row, value->contains(*pat));
+                } else if (valid) {
+                    if (previous != pat) {
+                        auto portable = ibex::python::polars_regex(*pat, allow_casefold != 0);
+                        if (!portable)
+                            return std::unexpected(portable.error());
+                        auto regex = ibex::runtime::compile_regex(*portable);
+                        if (!regex && strict)
+                            return std::unexpected(regex.error());
+                        compiled = regex ? std::move(*regex) : nullptr;
+                        previous = pat;
+                    }
+                    valid = compiled != nullptr;
+                    if (valid && group < 0)
+                        found.set(row, ibex::runtime::regex_matches(compiled, *value));
+                    else if (valid) {
+                        capture = ibex::runtime::extract_regex(compiled, *value, group);
+                        valid = capture.has_value();
+                    }
+                }
+                if (!valid) {
+                    if (!validity)
+                        validity.emplace(rows, true);
+                    validity->set(row, false);
+                }
+                if (group >= 0)
+                    captures.push_back(capture.value_or(""));
+            }
+            ibex::runtime::ColumnValue result =
+                group < 0 ? ibex::runtime::ColumnValue{std::move(found)}
+                          : ibex::runtime::ColumnValue{std::move(captures)};
+            return ibex::runtime::ExternColumn{.column = std::move(result),
+                                               .validity = std::move(validity)};
+        },
+        group < 0 ? kNativePredicateCapsule : kNativeStringCapsule);
+}
+
 PyObject* py_bind_string_replace(PyObject* /*self*/, PyObject* params) {
     long long limit = 0;
     PyObject* specs = nullptr;
-    if (!PyArg_ParseTuple(params, "LO!:bind_string_replace", &limit, &PyTuple_Type, &specs)) {
+    int regex_mode = 0;
+    int allow_casefold = 0;
+    if (!PyArg_ParseTuple(params, "LO!|pp:bind_string_replace", &limit, &PyTuple_Type, &specs,
+                          &regex_mode, &allow_casefold)) {
         return nullptr;
     }
     try {
@@ -1432,7 +1563,7 @@ PyObject* py_bind_string_replace(PyObject* /*self*/, PyObject* params) {
             }
         }
         return native_column_capsule(
-            [operands = std::move(operands), limit](
+            [operands = std::move(operands), limit, regex_mode, allow_casefold](
                 const ibex::runtime::ExternArgs& args,
                 std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
                 std::array<StringRange, 3> ranges;
@@ -1465,6 +1596,8 @@ PyObject* py_bind_string_replace(PyObject* /*self*/, PyObject* params) {
                 std::optional<ibex::runtime::ValidityBitmap> validity;
                 result.reserve(rows);
                 std::string buffer;
+                std::string_view previous;
+                ibex::runtime::CompiledRegex compiled;
                 for (std::size_t row = 0; row < rows; ++row) {
                     const auto src = ranges[0].at(row);
                     const auto pattern = ranges[1].at(row);
@@ -1480,6 +1613,31 @@ PyObject* py_bind_string_replace(PyObject* /*self*/, PyObject* params) {
                             validity.emplace(rows, true);
                         }
                         validity->set(row, false);
+                    }
+                    if (regex_mode && pattern && limit != 0 && (replacement || many_values)) {
+                        if (limit > 1 && std::ranges::any_of(*pattern, [](unsigned char c) {
+                                return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) ||
+                                       (c >= 91 && c <= 96) || (c >= 123 && c <= 126);
+                            })) {
+                            return std::unexpected(
+                                "regex replacement with 'n > 1' not yet supported");
+                        }
+                        if (!compiled || previous != *pattern) {
+                            auto portable =
+                                ibex::python::polars_regex(*pattern, allow_casefold != 0);
+                            if (!portable)
+                                return std::unexpected(portable.error());
+                            auto regex = ibex::runtime::compile_regex(*portable);
+                            if (!regex)
+                                return std::unexpected(regex.error());
+                            compiled = std::move(*regex);
+                            previous = *pattern;
+                        }
+                        result.push_back(
+                            src && replacement
+                                ? ibex::runtime::replace_regex(compiled, *src, *replacement, limit)
+                                : std::string(src.value_or("")));
+                        continue;
                     }
                     result.push_back(
                         src && pattern && replacement
@@ -1650,7 +1808,8 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
         PyObject* callable = PyTuple_GET_ITEM(value, 0);
         const bool predicate = PyCapsule_IsValid(callable, kNativePredicateCapsule) != 0;
         const bool string_result = PyCapsule_IsValid(callable, kNativeStringCapsule) != 0;
-        const bool native = predicate || string_result;
+        const bool int_result = PyCapsule_IsValid(callable, kNativeIntCapsule) != 0;
+        const bool native = predicate || string_result || int_result;
         if (!native && PyCallable_Check(callable) == 0) {
             return std::unexpected("udf '" + *name + "' is not callable");
         }
@@ -1663,8 +1822,10 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
             return std::unexpected("udf '" + *name + "': unsupported result type '" + *type_name +
                                    "' (Int64, Float64, Bool, String, Date or Timestamp)");
         }
-        if (native && ((predicate && !elementwise) ||
-                       *kind != (predicate ? ibex::ScalarKind::Bool : ibex::ScalarKind::String))) {
+        if (native &&
+            ((predicate && !elementwise) || *kind != (predicate    ? ibex::ScalarKind::Bool
+                                                      : int_result ? ibex::ScalarKind::Int
+                                                                   : ibex::ScalarKind::String))) {
             return std::unexpected("invalid native column function result declaration");
         }
         out.push_back(
@@ -2613,9 +2774,29 @@ PyObject* py_accepts_regex(PyObject* /*self*/, PyObject* object) {
     }
 }
 
+PyObject* py_polars_regex(PyObject* /*self*/, PyObject* params) {
+    const char* data = nullptr;
+    Py_ssize_t size = 0;
+    int allow_casefold = 0;
+    if (!PyArg_ParseTuple(params, "s#p", &data, &size, &allow_casefold))
+        return nullptr;
+    try {
+        auto pattern = ibex::python::polars_regex({data, static_cast<std::size_t>(size)}, allow_casefold != 0);
+        if (!pattern)
+            return set_python_error_from_message(PyExc_NotImplementedError, pattern.error());
+        if (!ibex::runtime::compile_regex(*pattern))
+            return set_python_error_from_message(PyExc_NotImplementedError, "regular-expression pattern rejected by RE2");
+        return PyUnicode_FromStringAndSize(pattern->data(), static_cast<Py_ssize_t>(pattern->size()));
+    } catch (const std::exception& error) {
+        return set_python_error_from_message(PyExc_RuntimeError, error.what());
+    }
+}
+
 PyMethodDef kModuleMethods[] = {
-    {"accepts_regex", py_accepts_regex, METH_O,
-     "Check whether the native RE2 runtime accepts a pattern."},
+    {"accepts_regex", py_accepts_regex, METH_O, "Check whether the native RE2 runtime accepts a pattern."},
+    {"bind_string_to_integer", py_bind_string_to_integer, METH_VARARGS, "Bind integer parsing for a string column."},
+    {"bind_regex_search", py_bind_regex_search, METH_VARARGS, "Bind a per-row string search or extract."},
+    {"polars_regex", py_polars_regex, METH_VARARGS, "Translate a portable Polars regex to RE2."},
     {.ml_name = "left_row_mask",
      .ml_meth = py_left_row_mask,
      .ml_flags = METH_VARARGS,

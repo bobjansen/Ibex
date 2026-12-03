@@ -222,6 +222,10 @@
             <tr><td><code>minute(t)</code></td><td>Minute component from Timestamp.</td></tr>
             <tr><td><code>second(t)</code></td><td>Second component from Timestamp.</td></tr>
             <tr><td><code>round(x, mode)</code></td><td>Round Float to Int with a <code>RoundMode</code>: <code>Nearest</code>, <code>Bankers</code>, <code>Floor</code>, <code>Ceil</code>, or <code>Trunc</code> (or qualified, <code>RoundMode::Nearest</code>). An Int is returned unchanged; a <code>Decimal(p, s)</code> rounds exactly to a scale-zero Decimal.</td></tr>
+            <tr><td><code>pad_start(s, width[, fill])</code>, <code>pad_end(s, width[, fill])</code>, <code>zfill(s, width)</code></td><td>Pad to a minimum character width. Zero filling preserves a leading sign.</td></tr>
+            <tr><td><code>regex_escape(s)</code></td><td>Quote regex metacharacters in a string.</td></tr>
+            <tr><td><code>regex_extract(s, pattern, group)</code></td><td>Extract a numbered capture or the whole match (group zero). An absent group or match yields null.</td></tr>
+            <tr><td><code>from_code_point(n)</code></td><td>Encode a Unicode scalar value as a UTF-8 string.</td></tr>
             <tr><td><code>regex_contains(s, pattern)</code>, <code>regex_replace(s, pattern, replacement[, limit])</code></td><td>Search or replace with RE2. Replacement defaults to the first match. A negative limit replaces all. Use <code>$1</code> for a capture.</td></tr>
             <tr><td><code>strip_chars(s[, chars])</code>, <code>strip_chars_start</code>, <code>strip_chars_end</code></td><td>Trim surrounding, leading, or trailing Unicode whitespace or a set of literal characters.</td></tr>
             <tr><td><code>contains_fragments(s, pattern)</code></td><td>Search anywhere for ordered literals. Each <code>.*</code> gap can span any characters except a line feed. All other characters are literal. A null argument yields null.</td></tr>

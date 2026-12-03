@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -16,6 +17,8 @@ namespace ibex::runtime {
 using CompiledRegex = std::shared_ptr<const re2::RE2>;
 auto compile_regex(std::string_view pattern) -> std::expected<CompiledRegex, std::string>;
 bool regex_matches(const CompiledRegex& regex, std::string_view text);
+auto extract_regex(const CompiledRegex& regex, std::string_view text, std::int64_t group)
+    -> std::optional<std::string>;
 auto replace_regex(const CompiledRegex& regex, std::string_view text, std::string_view replacement,
                    std::int64_t limit) -> std::string;
 bool is_fragment_regex(std::string_view pattern);

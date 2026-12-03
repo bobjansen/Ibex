@@ -616,8 +616,12 @@ class Adapter:
                 # An invalid query: Polars itself raises this SchemaError.
                 raise pl.exceptions.SchemaError(
                     f"invalid series dtype: expected `Boolean`, got `{condition}` in a when() condition")
-            expr = Expr("case", (self.expression(value.predicate), self.expression(value.truthy),
-                                 self.expression(value.falsy)))
+            predicate = self.expression(value.predicate)
+            truthy, falsy = self.expression(value.truthy), self.expression(value.falsy)
+            if truthy._op == falsy._op == "null":
+                # A native case needs one typed arm; a Null result rides Int64.
+                truthy = falsy = _null_literal(pl.Int64)
+            expr = Expr("case", (predicate, truthy, falsy))
         elif kind == "Agg":
             if len(value.arguments) != 1:
                 raise NotImplementedError(f"unsupported aggregate {value.name}")

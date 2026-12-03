@@ -32,11 +32,10 @@ once its first one is fixed.
 Four mixed-dtype division comparisons changed which cast they reported first
 between runs. All four still decline.
 
-List columns and Float32 account for 412 first blockers in the latest run. UInt64 contributes 205
-deferred cases, and 11 depend on temporal literal precision the visitor discards.
-Together these account for 628 declines. Of the remaining 1,188, 340 concern
-128-bit integers. Their priority is still open. These figures do not establish a
-percentage of all in-scope Polars functionality.
+Int128 and UInt128 are out of scope and account for 340 first blockers. List
+operations and Float32 account for another 412. Setting aside 205 deferred
+UInt64 cases and 11 cases where the visitor discards temporal precision leaves
+**848 declined comparisons for prioritization** in the selected suite.
 
 **Forward as-of joins are the next coverage target.** They account for 252
 first blockers and give a concrete financial query: find the first quote at or

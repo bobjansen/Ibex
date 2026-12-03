@@ -3,12 +3,22 @@
 This optional harness runs **unmodified upstream tests and assertions** from
 [Polars 2.2.0](https://github.com/pola-rs/polars/tree/08b2814ce6386c0efe0fea512912353f42a8b7b6/py-polars/tests).
 `upstream.json` pins the release commit, the content digest of the complete
-Python test tree and its pytest configuration, ten test modules,
+Python test tree and its pytest configuration, the test targets,
 and query comparisons that must keep passing. Nothing is vendored or rewritten.
 
-The selected modules cover projection, updates, comparisons, filtering, sorting,
-grouping, vertical reductions, arithmetic, and window expressions. This is a compatibility target,
-not a claim that all these operations or dtypes are implemented.
+The targets are the modules under `tests/unit/{operations,lazyframe,expr,
+functions,sql,datatypes,dataframe}` (and `test_schema.py`) with at least one
+matching comparison, plus a few single tests elsewhere. This is a compatibility
+target, not a claim that all these operations or dtypes are implemented. A full
+run takes about seven minutes on a recent desktop.
+
+`excluded_tests` are deselected from the target run, each with its reason:
+results that tie or depend on unspecified order in a way no comparison can
+check, and tests that fail against Polars itself under the harness.
+`lazyframe/test_query_monitoring.py`, which asserts Polars engine internals, is
+not a target. Both processes run with `POLARS_MAX_THREADS=4` and a fixed
+Hypothesis seed, so query ordinals do not depend on the machine's core count or
+on randomly drawn examples.
 
 ## Run
 
@@ -214,6 +224,12 @@ Forward as-of joins and shared improvements to tolerance and batch ordering add
 263 required comparisons, bringing the baseline to 3,007. Null right keys across
 quote batches add six forward and six backward comparisons, for 3,019 total. Native nearest joins
 add 270 required comparisons, bringing the baseline to 3,289.
+
+On 2026-12-03 the targets grew to 146 whole modules of the wide selection, and
+the required baseline from 3,289 to 12,228 comparisons. Not required, although
+they pass: property tests (their examples may differ between Python versions),
+tests whose query sequence differed between four runs, and comparisons of a
+slice taken from rows in no specified order.
 
 Expand `targets` to more upstream modules or use `--select` to investigate.
 When support improves, add newly passing query ordinals from the report to

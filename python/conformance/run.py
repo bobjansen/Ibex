@@ -74,6 +74,9 @@ def main():
     env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1", PYTEST_ADDOPTS="")
     for variable in ("IBEX_CONFORMANCE_BASELINE", "IBEX_CONFORMANCE_MODE", "IBEX_CONFORMANCE_OUTPUT", "PYTEST_PLUGINS"):
         env.pop(variable, None)
+    # One thread count on every machine: some queries, and a few upstream
+    # assertions against Polars itself, depend on it.
+    env["POLARS_MAX_THREADS"] = "4"
     # Put upstream tests (but not src/polars) on the import path. Use the
     # installed pinned wheel and this worktree's adapter in both processes.
     env["PYTHONPATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]),
@@ -86,6 +89,8 @@ def main():
     command = [sys.executable, "-m", "pytest", "-p", "xdist.plugin", "-p", "conformance.plugin",
                "-o", "addopts=", "--import-mode=importlib", *markers,
                "-o", f"cache_dir={output / 'pytest-cache'}", "--tb=short", "-q", *selected]
+    if not (args.select or args.full_suite):
+        command += [f"--deselect={node}" for node in pin["excluded_tests"]]
     for mode in ("reference", "candidate"):
         env["IBEX_CONFORMANCE_MODE"] = mode
         env["IBEX_CONFORMANCE_OUTPUT"] = str(output / f"{mode}.json")

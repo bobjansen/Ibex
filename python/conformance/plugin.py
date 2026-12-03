@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
+import hypothesis.core
 import polars as pl
 import pytest
 
@@ -111,6 +112,11 @@ def classify(row, mode="candidate"):
 
 
 def pytest_configure(config):
+    # Property tests draw their examples from a fixed seed, as
+    # `--hypothesis-seed` does, so both processes and every run see the same
+    # queries and their one-based ordinals stay meaningful. (Loading
+    # Hypothesis' own pytest plugin would also mark and deselect those tests.)
+    hypothesis.core.global_force_seed = 0
     pin = json.loads(Path(__file__).with_name("upstream.json").read_text())
     config.pluginmanager.register(Plugin(os.environ["IBEX_CONFORMANCE_MODE"],
                                         os.environ["IBEX_CONFORMANCE_OUTPUT"],

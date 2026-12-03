@@ -38,13 +38,16 @@ strategies, so the large single blockers in the pinned selection are gone.
 
 ## Where it stands
 
-| | Pinned (22 targets) | Wide survey (298 files) |
+| | Target run (151 targets) | Wide survey (298 files) |
 |---|---:|---:|
-| Matching comparisons | 3,289 | 15,797 |
-| Declined | 1,271 | 25,987 |
-| ...out of scope by first blocker (before the step 1 fixes) | 1,024 | 9,035 |
-| ...in scope by first blocker (before the step 1 fixes) | 247 | 16,876 |
-| Mismatched comparisons | 0 | 569 (559 order only) |
+| Matching comparisons | 16,183 | 16,514 |
+| ...required | 12,228 | — |
+| Declined | 22,733 | 25,881 |
+| Mismatched comparisons | 0 | 12 |
+
+The scope split of declines was last measured before step 1, on the 22-target
+selection (247 in scope of 1,271) and the wide survey (16,876 of 25,911). The
+step 3 and 4 tables below come from those reports.
 
 Counts are first blockers per collected query. Parametrization inflates them,
 and fixing one blocker exposes the next, including out-of-scope ones. Rank work
@@ -68,7 +71,7 @@ systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 timeout 1800 \
   --upstream .polars-upstream --report-dir build/survey-wide --hang-timeout 90 "${args[@]}"
 ```
 
-The pinned run is the same command without `--select`. The run exits 1 while
+The target run is the same command without `--select`. The run exits 1 while
 there are mismatches. Local, ignored results of this survey:
 `build/survey-wide2/` (`report.json`, `content.py` listing the mismatches that
 are not order only), `build/survey-wide/analyze.py` (scope filter and themes,
@@ -106,21 +109,18 @@ it from the plan visitor.
 `lazyframe/test_query_monitoring.py` asserts Polars engine internals; leave it
 out of the targets.
 
-**Needs the user's decision:** how to compare unguaranteed order. Today's only
-mechanism is a per-test `unordered_tests` entry with a reason, and the README
-rules out blanket sorting. Options: add entries per test; teach the probe to
-compare unordered only when the plan has a join with unspecified order and
-nothing later fixes it; or make Ibex reproduce Polars' order. Recommended: the
-probe rule, if triage shows Polars itself is unstable there. Never weaken a
-comparison to hide a content difference.
+Order policy (decided 2026-12-03): a rule in the harness,
+`conformance/order.py`, compares order only as far as the plan specifies it.
+See the conformance README. With it the wide survey has 12 mismatches, all tie
+or unordered-slice choices now listed in `excluded_tests` or `unordered_tests`.
 
-## Step 2: lock in what already passes
+## Step 2: lock in what already passes (done)
 
-Add the wide-survey modules without mismatches to `targets` in
-`upstream.json`, and their passing ordinals to `required_pass_queries`. Without
-this, 13,000 passing comparisons have no regression guard. Exclude ordinals
-whose result depends on unspecified order. Check the CI run time first. Fix the
-README, which still says "ten test modules".
+The targets are now 146 whole modules plus the earlier single tests, with
+12,228 required comparisons and no mismatches (16,183 matching in the target
+run). Verified on 24 and 4 cores. The run takes about 7.5 minutes locally; the
+CTest timeout is now 1800 s. Not yet verified in CI (Python 3.12 there, 3.14
+locally), so the first run may report environment differences.
 
 ## Step 3: in-scope declines, pinned selection (247)
 

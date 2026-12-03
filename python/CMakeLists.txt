@@ -243,7 +243,7 @@ if(IBEX_BUILD_TESTS AND IBEX_PYARROW_IMPORT_RESULT EQUAL 0)
                     --upstream "${IBEX_POLARS_UPSTREAM_DIR}"
                     --report-dir "${PROJECT_BINARY_DIR}/polars-conformance-results"
             )
-            set_tests_properties(ibex_polars_upstream PROPERTIES LABELS "python;conformance" TIMEOUT 300)
+            set_tests_properties(ibex_polars_upstream PROPERTIES LABELS "python;conformance" TIMEOUT 1800)
         endif()
     elseif(IBEX_POLARS_UPSTREAM_DIR)
         message(FATAL_ERROR "Upstream conformance requires Polars 2.2.0")

@@ -194,7 +194,7 @@ Null columns add eight required comparisons, bringing the total to 2,356.
 Mixed-precision timestamp and duration comparisons add 20, for 2,376 required queries. Timestamped Parquet filtering and multi-file timezone normalization add seven, bringing the baseline to 2,383.
 Duration scaling and compound timestamp offsets add four required queries (2,387 total).
 Fixed-width timestamp groups add 14 required comparisons, bringing the baseline to 2,401.
-Backward as-of join coverage adds 326 required comparisons, for a total of 2,727.
+Backward as-of join coverage adds 326 required comparisons, for a total of 2,727. Date indices in backward as-of joins add another 17, bringing the baseline to 2,744.
 
 Expand `targets` to more upstream modules or use `--select` to investigate.
 When support improves, add newly passing query ordinals from the report to

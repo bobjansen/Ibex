@@ -159,9 +159,10 @@ Explicit ordering uses native row positions and a final sort. Semi/anti support
 execute within one native pipeline call, with separate prepared input bindings.
 
 Backward `join_asof` uses the native TimeFrame join. Its index can be an
-integer, Datetime, Duration, or Time column, with one optional string or
+integer, Date, Datetime, Duration, or Time column, with one optional string or
 integer grouping column. It supports strict or inclusive matches and
-tolerances that Polars resolves to integral ticks. Equal-time quotes retain
+tolerances that Polars resolves to integral ticks. Date indices use signed
+calendar days throughout, including dates outside the nanosecond timestamp range. Equal-time quotes retain
 arrival order, and trades retain their input order across symbols. The adapter
 checks ordering on resident inputs. For Parquet, sort on the time key or on
 the group and time keys before joining. Forward and nearest as-of strategies,

@@ -61,20 +61,22 @@
 
 namespace {
 
-#ifdef IBEX_HAS_PARQUET_BACKEND
-void register_first_party_backends(ibex::runtime::ExternRegistry& externs) {
-    ibex::parquet::register_backend(externs);
+template <typename Temporal, typename Rep>
+void register_temporal_ticks(ibex::runtime::ExternRegistry& externs, const char* name,
+                             Rep Temporal::* member) {
     externs.register_column(
-        "__ibex_timestamp_ticks", ibex::ScalarKind::Int,
-        [](const ibex::runtime::ExternArgs& args,
-           std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
-            auto stamps = args.column_as<ibex::Timestamp>(0);
-            if (!stamps || (*stamps)->size() != rows)
-                return std::unexpected("timestamp ticks require a Timestamp column");
+        name, ibex::ScalarKind::Int,
+        [member](const ibex::runtime::ExternArgs& args,
+                 std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            auto values = args.column_as<Temporal>(0);
+            if (!values)
+                return std::unexpected(values.error());
+            if ((*values)->size() != rows)
+                return std::unexpected("temporal column length mismatch");
             ibex::Column<std::int64_t> ticks;
             ticks.reserve(rows);
-            for (const auto& stamp : (*stamps)->span())
-                ticks.push_back(stamp.nanos);
+            for (const auto& value : (*values)->span())
+                ticks.push_back(value.*member);
             const auto* validity = args.column_validity(0);
             return ibex::runtime::ExternColumn{
                 .column = std::move(ticks),
@@ -82,9 +84,14 @@ void register_first_party_backends(ibex::runtime::ExternRegistry& externs) {
         },
         true);
 }
-#else
-void register_first_party_backends(ibex::runtime::ExternRegistry& /*externs*/) {}
+
+void register_first_party_backends(ibex::runtime::ExternRegistry& externs) {
+#ifdef IBEX_HAS_PARQUET_BACKEND
+    ibex::parquet::register_backend(externs);
+    register_temporal_ticks(externs, "__ibex_timestamp_ticks", &ibex::Timestamp::nanos);
 #endif
+    register_temporal_ticks(externs, "__ibex_date_days", &ibex::Date::days);
+}
 
 enum class ImportedColumnKind : std::uint8_t {
     Bool,

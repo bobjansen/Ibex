@@ -57,6 +57,22 @@ class JoinTests(unittest.TestCase):
                         by_right="ticker", suffix="_quote", tolerance="1us", allow_exact_matches=exact)
                     self.equal(query)
 
+    def test_backward_asof_daily_fixings(self):
+        # Day counts well outside the timestamp[ns] range stay exact. Keep the
+        # fixing date visible to check its dtype and the duplicate-day choice.
+        positions = pl.LazyFrame({"day": [None, -200001, -200000, -199999, 200001]},
+                                 schema_overrides={"day": pl.Date})
+        fixings = pl.DataFrame({"fixing": [None, -200000, -200000, 199999], "rate": [0, 1, 2, 3]},
+                               schema_overrides={"fixing": pl.Date})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixings.parquet"
+            fixings.write_parquet(path)
+            for right in (fixings.lazy(), pl.scan_parquet(path).sort("fixing", maintain_order=True)):
+                for exact in (True, False):
+                    for tolerance in (None, 0, "36h", "2d"):
+                        self.equal(positions.join_asof(right, left_on="day", right_on="fixing",
+                                                       allow_exact_matches=exact, tolerance=tolerance))
+
     def test_backward_asof_integer_boundaries(self):
         lo, hi = -(2**63), 2**63 - 1
         left = pl.LazyFrame({"t": [None, lo, lo + 1, 0, hi]})

@@ -1,5 +1,58 @@
 # Unsupported-feature survey
 
+## Pinned Polars 2.2.0 selected suite
+
+Of the 1,833 declined comparisons after the initial backward as-of join implementation,
+17 now match with Date indices. That leaves 1,816 declines and 2,744 required matches.
+The counts cover the first blocker recorded for each lazy collection. Repeated collects
+and parametrized tests contribute separately. A query may expose another blocker
+once its first one is fixed.
+
+| First blocker | Before Date joins | After Date joins |
+|---|---:|---:|
+| List storage or list-producing operations | 371 | 371 |
+| Float32 | 43 | 41 |
+| UInt64 | 207 | 205 |
+| Temporal literal precision lost in the visitor | 11 | 11 |
+| Int128 or UInt128 | 340 | 340 |
+| Other input types or struct construction | 53 | 53 |
+| Nearest as-of strategy | 273 | 273 |
+| Forward as-of strategy | 252 | 252 |
+| Backward as-of key type | 59 | 42 |
+| Backward as-of ordering proof | 29 | 29 |
+| Backward as-of tolerance range | 11 | 11 |
+| Time-bucket index or window options | 32 | 32 |
+| Ordering, gather, or slice | 37 | 37 |
+| Other grouping, windows, or reductions | 25 | 25 |
+| Other casts | 16 | 20 |
+| Temporal mean or median | 13 | 13 |
+| Other expressions and plan operations | 61 | 61 |
+| **Total** | **1,833** | **1,816** |
+
+Four mixed-dtype division comparisons changed which cast they reported first
+between runs. All four still decline.
+
+List columns and Float32 account for 412 first blockers in the latest run. UInt64 contributes 205
+deferred cases, and 11 depend on temporal literal precision the visitor discards.
+Together these account for 628 declines. Of the remaining 1,188, 340 concern
+128-bit integers. Their priority is still open. These figures do not establish a
+percentage of all in-scope Polars functionality.
+
+**Forward as-of joins are the next coverage target.** They account for 252
+first blockers and give a concrete financial query: find the first quote at or
+after an event. Forward matching also supplies the later candidate needed for
+nearest joins (273 first blockers), where equidistant neighbors and duplicate
+keys need separate tests. For daily reporting, time-bucket indices and window
+options account for another 32, and temporal mean or median for 13.
+
+Reproduce the breakdown on a conformance report with
+`python3 python/conformance/declines.py build/date-asof-suite/report.json --details`.
+A list-valued input or `implode` result counts toward the List bucket. A list
+literal alone can occur in a scalar operation, so it stays in the expression
+bucket. The historical run below used a different upstream pin and selection.
+
+## Historical Polars 2.0.0 survey
+
 This survey analyzes the initial pinned Polars 2.0.0 run described in
 [README.md](README.md), plus the adapter's explicit capability checks. It does
 not change engine support. There were 1,578 rejected lazy collections across

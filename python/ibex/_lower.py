@@ -241,9 +241,10 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             udfs[name] = None if state["validate_only"] else (
                 ibex_pyarrow.bind_temporal_arithmetic(operator, unit, floating), result, True)
             return f"{name}({render(x)}, {render(y)})"
-        if op == "timestamp_ticks":
-            name = "__ibex_timestamp_ticks"
-            udf_declarations[name] = f'extern fn {name}(s: Series<Timestamp>) -> Series<Int64> from "";\n'
+        if op in ("date_days", "timestamp_ticks"):
+            name = "__ibex_" + op
+            kind = "Date" if op == "date_days" else "Timestamp"
+            udf_declarations[name] = f'extern fn {name}(s: Series<{kind}>) -> Series<Int64> from "";\n'
             return f"{name}({render(args[0])})"
         if op == "string_to_integer":
             import ibex_pyarrow
@@ -1063,6 +1064,8 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
             if dtype(args[0]) != pa.int64() or dtype(args[1]) not in (pa.int64(), pa.float64()):
                 raise TypeError("temporal arithmetic requires integer ticks and a numeric operand")
             return pa.float64() if args[2] == "ratio" else pa.int64()
+        if op == "date_days" and dtype(args[0]) == pa.date32():
+            return pa.int64()
         if op == "timestamp_ticks" and pa.types.is_timestamp(columns[args[0]._name]):
             return pa.int64()
         if op == "col":

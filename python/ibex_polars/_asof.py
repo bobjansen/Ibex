@@ -74,7 +74,7 @@ def backward_asof(adapter, node, schema, integer_types):
     left, left_on, left_columns = side(node.input_left, node.left_on, left_by)
     right, right_on, right_columns = side(node.input_right, node.right_on, right_by)
     key_type = left_columns[left_on]
-    if key_type != right_columns[right_on] or (key_type not in integer_types and not is_temporal(key_type)):
+    if key_type != right_columns[right_on] or (key_type not in (*integer_types, pl.Date) and not is_temporal(key_type)):
         raise NotImplementedError("as-of time keys require matching integer or temporal types")
     if left_by and left_columns[left_by[0]] != right_columns[right_by[0]]:
         raise NotImplementedError("as-of grouping keys require matching types")
@@ -98,11 +98,15 @@ def backward_asof(adapter, node, schema, integer_types):
         occupied.add(name)
         return name
 
+    def ticks(name):
+        column = ibex.col(name)
+        return Expr("date_days", (column,)) if key_type == pl.Date else column
+
     row, left_index, right_index = fresh("row"), fresh("left_time"), fresh("right_time")
     renamed = {name: fresh(f"r{i}") for i, name in enumerate(right_columns)}
     right = right.filter(~Expr("is_null", (ibex.col(right_on),))).select([
-        *(ibex.col(name).alias(alias) for name, alias in renamed.items()), ibex.col(right_on).alias(right_index)])
-    time = ibex.col(left_on)
+        *(ibex.col(name).alias(alias) for name, alias in renamed.items()), ticks(right_on).alias(right_index)])
+    time = ticks(left_on)
     search = Expr("fill_null", (time, ibex.lit(0)))
     minimum = -(2**63)
     if not exact:
@@ -118,7 +122,7 @@ def backward_asof(adapter, node, schema, integer_types):
     if tolerance is not None:
         # Saturate the lookback at INT64_MIN without overflowing subtraction.
         lower = Expr("pmax", (time, ibex.lit(minimum + tolerance))) - tolerance
-        matched = matched & (ibex.col(renamed[right_on]) >= lower)
+        matched = matched & (ticks(renamed[right_on]) >= lower)
     fields = {name: ibex.col(name) for name in left_columns}
     for name in right_columns:
         if name in right_by or (name == right_on == left_on and coalesce):

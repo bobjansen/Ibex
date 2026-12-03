@@ -666,38 +666,34 @@ inline auto time_to_nanoseconds(const arrow::DataType& type) {
     };
 }
 
+inline auto timestamp_to_nanoseconds(const arrow::DataType& type) {
+    const auto unit = static_cast<const arrow::TimestampType&>(type).unit();
+    const std::int64_t scale = unit == arrow::TimeUnit::SECOND  ? 1'000'000'000
+                               : unit == arrow::TimeUnit::MILLI ? 1'000'000
+                               : unit == arrow::TimeUnit::MICRO ? 1'000
+                                                                : 1;
+    return [scale](std::int64_t value) {
+        std::int64_t nanos;
+        if (__builtin_mul_overflow(value, scale, &nanos))
+            throw std::runtime_error("parquet::read: timestamp outside the Int64 nanosecond range");
+        return ibex::Timestamp{nanos};
+    };
+}
+
 inline void append_timestamp_column(const std::shared_ptr<arrow::ChunkedArray>& chunked,
                                     const std::shared_ptr<arrow::DataType>& type,
                                     std::vector<ibex::Timestamp>& out) {
-    // Scale Arrow timestamp units to nanoseconds (Ibex's storage unit).
-    const auto unit = std::static_pointer_cast<arrow::TimestampType>(type)->unit();
-    std::int64_t scale = 1;
-    switch (unit) {
-        case arrow::TimeUnit::SECOND:
-            scale = 1'000'000'000;
-            break;
-        case arrow::TimeUnit::MILLI:
-            scale = 1'000'000;
-            break;
-        case arrow::TimeUnit::MICRO:
-            scale = 1'000;
-            break;
-        case arrow::TimeUnit::NANO:
-            scale = 1;
-            break;
-    }
+    const auto unit = static_cast<const arrow::TimestampType&>(*type).unit();
     for (const auto& chunk : chunked->chunks()) {
         if (chunk->type_id() != arrow::Type::TIMESTAMP) {
             throw std::runtime_error("parquet::read: unsupported timestamp column type");
         }
         // A nanosecond column needs no rescaling, so it is already ibex::Timestamp's
         // layout and copies wholesale.
-        if (scale == 1) {
+        if (unit == arrow::TimeUnit::NANO) {
             append_same_layout<arrow::TimestampArray>(*chunk, out);
         } else {
-            append_converted<arrow::TimestampArray>(*chunk, out, [scale](std::int64_t value) {
-                return ibex::Timestamp{value * scale};
-            });
+            append_converted<arrow::TimestampArray>(*chunk, out, timestamp_to_nanoseconds(*type));
         }
     }
 }
@@ -2771,18 +2767,9 @@ inline auto plan_sharded_column(parquet::arrow::FileReader& reader, const arrow:
             if (metadata.schema()->Column(leaf_index)->physical_type() == parquet::Type::INT96) {
                 return std::nullopt;
             }
-            const auto unit = static_cast<const arrow::TimestampType&>(*field.type()).unit();
-            std::int64_t scale = 1;
-            if (unit == arrow::TimeUnit::SECOND) {
-                scale = 1'000'000'000;
-            } else if (unit == arrow::TimeUnit::MILLI) {
-                scale = 1'000'000;
-            } else if (unit == arrow::TimeUnit::MICRO) {
-                scale = 1'000;
-            }
             planned.decode_range = sharded_numeric<parquet::Int64Type, ibex::Timestamp, false>(
                 planned.entry, leaf_index, selection, output_rows,
-                [scale](std::int64_t value) { return ibex::Timestamp{value * scale}; });
+                timestamp_to_nanoseconds(*field.type()));
             break;
         }
         case arrow::Type::DICTIONARY:
@@ -2962,15 +2949,6 @@ inline auto direct_column(parquet::arrow::FileReader& reader, const arrow::Field
         case arrow::Type::TIMESTAMP: {
             ibex::Column<ibex::Timestamp> out;
             out.reserve(output_rows);
-            const auto unit = static_cast<const arrow::TimestampType&>(*field.type()).unit();
-            std::int64_t scale = 1;
-            if (unit == arrow::TimeUnit::SECOND) {
-                scale = 1'000'000'000;
-            } else if (unit == arrow::TimeUnit::MILLI) {
-                scale = 1'000'000;
-            } else if (unit == arrow::TimeUnit::MICRO) {
-                scale = 1'000;
-            }
 
             const auto physical =
                 reader.parquet_reader()->metadata()->schema()->Column(leaf_index)->physical_type();
@@ -2985,7 +2963,7 @@ inline auto direct_column(parquet::arrow::FileReader& reader, const arrow::Field
             } else {
                 emitted = decode_numeric_column<parquet::Int64Type, ibex::Timestamp, false>(
                     reader, leaf_index, selection, groups, out, validity,
-                    [scale](std::int64_t value) { return ibex::Timestamp{value * scale}; });
+                    timestamp_to_nanoseconds(*field.type()));
             }
             verify(emitted);
             entry.column = std::make_shared<ibex::runtime::ColumnValue>(std::move(out));
@@ -3444,11 +3422,15 @@ inline auto read_column_stats(const parquet::FileMetaData& metadata,
         const auto field = arrow_schema.GetFieldByName(descr->Column(leaf)->path()->ToDotString());
         if (!field)
             continue;
-        // Footer bounds are in file units. Rescaled clock columns must not
+        // Footer bounds are in file units. Rescaled temporal columns must not
         // use those bounds to prune predicates over nanosecond values.
         if ((field->type()->id() == arrow::Type::TIME32 ||
              field->type()->id() == arrow::Type::TIME64) &&
             static_cast<const arrow::TimeType&>(*field->type()).unit() != arrow::TimeUnit::NANO)
+            continue;
+        if (field->type()->id() == arrow::Type::TIMESTAMP &&
+            static_cast<const arrow::TimestampType&>(*field->type()).unit() !=
+                arrow::TimeUnit::NANO)
             continue;
         leaves.push_back(leaf);
     }

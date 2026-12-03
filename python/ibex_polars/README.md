@@ -442,9 +442,11 @@ and must remain within its nanosecond range.
 Millisecond/microsecond timestamp literals and exact duration literals are
 supported. Nanosecond timestamp literals reject explicitly because the pinned
 Polars visitor converts them to microsecond-resolution Python datetimes.
-Datetime and Duration Parquet scans are also explicitly unsupported for now: the native
-reader needs checked temporal rescaling and duration/zone handling first.
-There is no fallback to a Polars or PyArrow data read.
+Local Parquet scans support INT64-encoded timestamps in milliseconds,
+microseconds, and nanoseconds. The native reader checks that each timestamp
+fits in signed nanoseconds. Results retain the Polars unit and time zone,
+including across files with matching schemas. Duration columns and legacy
+INT96 timestamp reads remain unsupported.
 
 Reuse the same Engine and lazy query for repeated analytics. Its bounded cache
 (32 plans by default) retains translated plans and prepared resident inputs,

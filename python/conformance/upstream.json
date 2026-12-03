@@ -24,7 +24,9 @@
     "tests/unit/operations/namespaces/string/test_pad.py",
     "tests/unit/io/test_parquet.py::test_regex_contains_prefiltering",
     "tests/unit/sql/test_regex.py::test_regexp_replace_whole_match_and_null",
-    "tests/unit/sql/test_regex.py::test_regexp_matches_null"
+    "tests/unit/sql/test_regex.py::test_regexp_matches_null",
+    "tests/unit/io/test_parquet.py::test_filter_pyarrow_timestamp_seconds_28609",
+    "tests/unit/io/test_parquet.py::test_utc_timezone_normalization_13670"
   ],
   "required_pass_queries": {
     "tests/unit/operations/test_select.py::test_select_by_col_list": [
@@ -3840,6 +3842,23 @@
       2,
       3,
       4
+    ],
+    "tests/unit/io/test_parquet.py::test_filter_pyarrow_timestamp_seconds_28609[ms-prefiltered]": [
+      1
+    ],
+    "tests/unit/io/test_parquet.py::test_filter_pyarrow_timestamp_seconds_28609[ms-none]": [
+      1
+    ],
+    "tests/unit/io/test_parquet.py::test_filter_pyarrow_timestamp_seconds_28609[us-prefiltered]": [
+      1
+    ],
+    "tests/unit/io/test_parquet.py::test_filter_pyarrow_timestamp_seconds_28609[us-none]": [
+      1
+    ],
+    "tests/unit/io/test_parquet.py::test_utc_timezone_normalization_13670": [
+      1,
+      2,
+      3
     ]
   },
   "unordered_tests": {

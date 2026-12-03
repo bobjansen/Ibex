@@ -105,9 +105,8 @@ _UNREADABLE_PARQUET_TYPES = tuple(
     if dtype is not None)
 
 
-# (path, file signature) -> ordered schema and first unreadable column. Reading a
-# footer costs ~2 ms on a large file; a stat validates the cached answer, as
-# the native reader validates its own footer cache.
+# Cache the ordered schema, first unreadable column and INT96 fields by file version.
+# A stat validates the cached footer without rereading it on each plan.
 _PARQUET_COLUMN_CHECKS: dict = {}
 
 
@@ -119,7 +118,7 @@ def _file_signature(path):
     return status.st_size, status.st_mtime_ns, status.st_ino
 
 
-def _check_parquet_file_columns(path):
+def _check_parquet_file_columns(path, timestamp_names):
     """Refuse a file whose schema (from its footer) has a column Ibex cannot read."""
     signature = _file_signature(path)
     if signature is None:
@@ -132,12 +131,17 @@ def _check_parquet_file_columns(path):
             return
         unreadable = next(((name, dtype) for name, dtype in schema.items()
                            if dtype.base_type() in _UNREADABLE_PARQUET_TYPES), None)
-        if unreadable is None and any(dtype.base_type() == pl.Categorical for dtype in schema.values()):
-            # The native categorical decoder requires a dictionary page even
-            # when Arrow schema metadata labels a plain string column categorical.
+        int96 = set()
+        if unreadable is None and any(dtype.base_type() in (pl.Categorical, pl.Datetime)
+                                      for dtype in schema.values()):
             import pyarrow.parquet as pq
             metadata = pq.read_metadata(path)
+            physical = metadata.schema
             for column, (name, dtype) in enumerate(schema.items()):
+                if dtype.base_type() == pl.Datetime and physical.column(column).physical_type == "INT96":
+                    int96.add(name)
+                # The native categorical decoder requires a dictionary page even
+                # when Arrow schema metadata labels a plain string column categorical.
                 if dtype.base_type() == pl.Categorical and any(
                     not metadata.row_group(group).column(column).has_dictionary_page
                     for group in range(metadata.num_row_groups)
@@ -145,12 +149,14 @@ def _check_parquet_file_columns(path):
                     raise NotImplementedError(f"plain-encoded Parquet categorical column {name}")
         if len(_PARQUET_COLUMN_CHECKS) >= 1024:
             _PARQUET_COLUMN_CHECKS.clear()
-        _PARQUET_COLUMN_CHECKS[key] = tuple(schema.items()), unreadable
-    fields, unreadable = _PARQUET_COLUMN_CHECKS[key]
+        _PARQUET_COLUMN_CHECKS[key] = tuple(schema.items()), unreadable, int96
+    fields, unreadable, int96 = _PARQUET_COLUMN_CHECKS[key]
     if unreadable is not None:
         name, dtype = unreadable
         raise NotImplementedError(
             f"Parquet files with a {dtype.base_type()} column ({name}) are not supported yet")
+    if int96.intersection(timestamp_names):
+        raise NotImplementedError("legacy INT96 Parquet timestamps are unsupported")
     return fields
 
 
@@ -2677,17 +2683,18 @@ class Adapter:
                 if _encrypted_parquet_footer(path):
                     raise NotImplementedError("encrypted Parquet files are not supported")
             for name, dtype in schema.items():
-                if is_temporal(dtype) and dtype != pl.Time:
-                    raise NotImplementedError("temporal Parquet scans are not supported yet")
+                if dtype.base_type() == pl.Duration:
+                    raise NotImplementedError("Duration Parquet scans are not supported yet")
                 if dtype.base_type() not in _SUPPORTED_INPUT_TYPES:
                     raise NotImplementedError(f"unsupported Parquet column {name}: {dtype}")
             # Then the columns the query does not read (see the helper).
-            first_schema = _check_parquet_file_columns(paths[0])
+            timestamp_names = tuple(name for name, dtype in schema.items() if dtype.base_type() == pl.Datetime)
+            first_schema = _check_parquet_file_columns(paths[0], timestamp_names)
             for path in paths[1:]:
-                if _check_parquet_file_columns(path) != first_schema:
+                if _check_parquet_file_columns(path, timestamp_names) != first_schema:
                     raise NotImplementedError("multi-file Parquet scans require matching file schemas")
             options = node.file_options
-            if len(paths) > 1 or options.row_index is not None:
+            if len(paths) > 1 or options.row_index is not None or timestamp_names:
                 self.scan_files.update((path, _file_signature(path)) for path in paths)
             for name in ("row_count", "include_file_paths", "hive_options",
                          "column_mapping", "default_values", "deletion_files", "table_statistics"):
@@ -2715,9 +2722,15 @@ class Adapter:
             cloud = json.loads(node.scan_type[2]) or {}  # JSON null: no cloud options
             if cloud.get("config") is not None or cloud.get("credential_provider") is not None:
                 raise NotImplementedError("cloud scan configuration is not supported")
-            frame = ibex.scan_parquet(paths[0])
+            ticks = tuple(Expr("timestamp_ticks", (ibex.col(name),)).alias(name) for name in timestamp_names)
+
+            def scan_file(path):
+                frame = ibex.scan_parquet(path)
+                return frame._append("hstack", ticks) if ticks else frame
+
+            frame = scan_file(paths[0])
             if len(paths) > 1:
-                frame = frame._append("union", tuple(ibex.scan_parquet(path) for path in paths[1:]))
+                frame = frame._append("union", tuple(scan_file(path) for path in paths[1:]))
             scan_slice = options.n_rows
             if options.row_index is not None:
                 import pyarrow.parquet as pq

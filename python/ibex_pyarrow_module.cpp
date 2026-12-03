@@ -63,6 +63,23 @@ namespace {
 #ifdef IBEX_HAS_PARQUET_BACKEND
 void register_first_party_backends(ibex::runtime::ExternRegistry& externs) {
     ibex::parquet::register_backend(externs);
+    externs.register_column(
+        "__ibex_timestamp_ticks", ibex::ScalarKind::Int,
+        [](const ibex::runtime::ExternArgs& args,
+           std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            auto stamps = args.column_as<ibex::Timestamp>(0);
+            if (!stamps || (*stamps)->size() != rows)
+                return std::unexpected("timestamp ticks require a Timestamp column");
+            ibex::Column<std::int64_t> ticks;
+            ticks.reserve(rows);
+            for (const auto& stamp : (*stamps)->span())
+                ticks.push_back(stamp.nanos);
+            const auto* validity = args.column_validity(0);
+            return ibex::runtime::ExternColumn{
+                .column = std::move(ticks),
+                .validity = validity ? std::optional{*validity} : std::nullopt};
+        },
+        true);
 }
 #else
 void register_first_party_backends(ibex::runtime::ExternRegistry& /*externs*/) {}

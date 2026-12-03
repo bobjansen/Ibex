@@ -221,6 +221,10 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             finite = f"(({render(scaled)} > -{inf}) && ({render(scaled)} < {inf}))"
             return (f"case {{ {render(safe)} => ({rounded} / {factor_ref}), "
                     f"{finite} => ({render(scaled)} / {factor_ref}), else => {render(value)} }}")
+        if op == "timestamp_ticks":
+            name = "__ibex_timestamp_ticks"
+            udf_declarations[name] = f'extern fn {name}(s: Series<Timestamp>) -> Series<Int64> from "";\n'
+            return f"{name}({render(args[0])})"
         if op == "string_to_integer":
             import ibex_pyarrow
 
@@ -1021,6 +1025,8 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
 
     def infer(expr):
         op, args = expr._op, expr._args
+        if op == "timestamp_ticks" and pa.types.is_timestamp(columns[args[0]._name]):
+            return pa.int64()
         if op == "col":
             if args[0] not in columns:
                 raise ValueError(f"column not found: {args[0]}")

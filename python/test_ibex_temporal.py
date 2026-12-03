@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import polars as pl
 from polars.testing import assert_frame_equal
@@ -186,12 +187,59 @@ class TemporalTests(unittest.TestCase):
                         "t;", str(Path(directory) / "bad.parquet"), schema.__arrow_c_schema__(),
                         tables={"t": pa.table({"x": [tick]})})
 
-    def test_temporal_parquet_is_explicitly_unsupported(self):
+    @unittest.skipIf(os.environ.get("IBEX_TEST_PARQUET") == "0", "Parquet backend disabled")
+    def test_parquet_timestamps(self):
         with tempfile.TemporaryDirectory() as directory:
-            for dtype in (pa.timestamp("us"), pa.duration("us")):
-                path = Path(directory) / "input.parquet"
-                pq.write_table(pa.table({"x": pa.array([0, 1, None], type=dtype)}), path)
-                with self.assertRaisesRegex(NotImplementedError, "temporal Parquet"):
+            for unit, scale in (("ms", 1_000_000), ("us", 1000), ("ns", 1)):
+                for zone in (None, "UTC", "America/New_York"):
+                    # Adjacent ticks straddle the repeated hour at the end of DST.
+                    transition = 1_730_613_600_000_000_000 // scale
+                    dtype = pa.timestamp(unit, tz=zone)
+                    path = Path(directory) / "trades.parquet"
+                    times = [-1, None, 0, transition - 1, transition, transition + 1]
+                    pq.write_table(pa.table({"t": pa.array(times, dtype), "id": range(len(times))}),
+                                   path, row_group_size=2)
+                    frame = pl.scan_parquet(path)
+                    self.equal(frame)
+                    self.equal(frame.select(lo=pl.col("t").min(), hi=pl.col("t").max()))
+                    if unit != "ns":
+                        cutoff = datetime(1970, 1, 1, tzinfo=ZoneInfo(zone) if zone else None)
+                        self.equal(frame.filter(pl.col("t") > pl.lit(cutoff, dtype=pl.Datetime(unit, zone))).select("id"))
+                    self.equal(frame.filter(pl.col("t") > pl.col("t").min()).select("id"))
+                    self.equal(pl.scan_parquet([path, path]).slice(4, 5))
+            pq.write_table(pa.table({
+                "quote": pa.array([1001, -1, None], pa.timestamp("ns", tz="UTC")),
+                "trade": pa.array([1, 0, 9], pa.timestamp("us", tz="UTC")),
+            }), path)
+            frame = pl.scan_parquet(path)
+            self.equal(frame)
+            self.equal(frame.filter(pl.col("quote") <= pl.col("trade")))
+            for values in ([], [None, None], [-(2**63), 2**63 - 1]):
+                pq.write_table(pa.table({"t": pa.array(values, pa.timestamp("ns"))}), path)
+                self.equal(pl.scan_parquet(path))
+
+    @unittest.skipIf(os.environ.get("IBEX_TEST_PARQUET") == "0", "Parquet backend disabled")
+    def test_parquet_timestamp_range(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trades.parquet"
+            for unit, scale in (("us", 1000), ("ms", 1_000_000)):
+                limit = (2**63 - 1) // scale
+                dtype = pa.timestamp(unit)
+                pq.write_table(pa.table({"t": pa.array([-limit, limit], dtype)}), path)
+                self.equal(pl.scan_parquet(path))
+                for ticks in (-limit - 1, limit + 1):
+                    pq.write_table(pa.table({"t": pa.array([None, ticks], dtype)}), path)
+                    with self.assertRaisesRegex(NotImplementedError, "Int64 nanosecond range"):
+                        pl.scan_parquet(path).collect(engine=IbexEngine())
+
+    def test_parquet_duration_and_legacy_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.parquet"
+            for dtype, legacy, reason in ((pa.duration("us"), False, "Duration Parquet"),
+                                          (pa.timestamp("us"), True, "INT96")):
+                pq.write_table(pa.table({"x": pa.array([0, 1, None], type=dtype)}), path,
+                               use_deprecated_int96_timestamps=legacy)
+                with self.assertRaisesRegex(NotImplementedError, reason):
                     pl.scan_parquet(path).collect(engine=IbexEngine())
 
 

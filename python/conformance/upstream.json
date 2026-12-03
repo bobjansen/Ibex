@@ -3859,6 +3859,14 @@
       1,
       2,
       3
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_arithmetic_duration_div_multiply": [
+      1,
+      2
+    ],
+    "tests/unit/operations/arithmetic/test_arithmetic.py::test_compound_duration_21389": [
+      1,
+      2
     ]
   },
   "unordered_tests": {

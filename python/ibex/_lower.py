@@ -221,6 +221,17 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             finite = f"(({render(scaled)} > -{inf}) && ({render(scaled)} < {inf}))"
             return (f"case {{ {render(safe)} => ({rounded} / {factor_ref}), "
                     f"{finite} => ({render(scaled)} / {factor_ref}), else => {render(value)} }}")
+        if op == "temporal_arithmetic":
+            import ibex_pyarrow
+
+            x, y, operator, unit, floating = args
+            name = f"__ibex_udf_temporal_arithmetic_{len(udfs)}"
+            rhs = "Float64" if floating else "Int64"
+            result = "Float64" if operator == "ratio" else "Int64"
+            udf_declarations[name] = f'extern fn {name}(x: Series<Int64>, y: Series<{rhs}>) -> Series<{result}> from "";\n'
+            udfs[name] = None if state["validate_only"] else (
+                ibex_pyarrow.bind_temporal_arithmetic(operator, unit, floating), result, True)
+            return f"{name}({render(x)}, {render(y)})"
         if op == "timestamp_ticks":
             name = "__ibex_timestamp_ticks"
             udf_declarations[name] = f'extern fn {name}(s: Series<Timestamp>) -> Series<Int64> from "";\n'
@@ -1025,6 +1036,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
 
     def infer(expr):
         op, args = expr._op, expr._args
+        if op == "temporal_arithmetic":
+            if dtype(args[0]) != pa.int64() or dtype(args[1]) not in (pa.int64(), pa.float64()):
+                raise TypeError("temporal arithmetic requires integer ticks and a numeric operand")
+            return pa.float64() if args[2] == "ratio" else pa.int64()
         if op == "timestamp_ticks" and pa.types.is_timestamp(columns[args[0]._name]):
             return pa.int64()
         if op == "col":

@@ -25,6 +25,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/like.hpp>
 #include <ibex/runtime/regex.hpp>
+#include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <Python.h>
@@ -1361,6 +1362,7 @@ PyObject* export_result_table_or_none(const std::shared_ptr<const ibex::runtime:
 
 constexpr auto kNativePredicateCapsule = "ibex_pyarrow.native_predicate";
 constexpr auto kNativeIntCapsule = "ibex_pyarrow.native_int";
+constexpr auto kNativeFloatCapsule = "ibex_pyarrow.native_float";
 constexpr auto kNativeStringCapsule = "ibex_pyarrow.native_string";
 
 PyObject* native_column_capsule(ibex::runtime::ExternColumnFn fn, const char* name) {
@@ -1423,6 +1425,106 @@ auto replace_literal(std::string_view text, std::string_view pattern, std::strin
     }
     buffer.append(text.substr(copied));
     return buffer;
+}
+
+// A broadcast Float64 divisor can use multiplication by its reciprocal. Polars
+// also uses direct division for equal-length batches, including singleton
+// batches within a parallel query. The visitor does not expose that batching.
+constexpr auto kAmbiguousDivision = "temporal division depends on Polars batch rounding";
+
+auto duration_ticks(double value) -> std::optional<std::int64_t> {
+    if (value >= -0x1p63 && value < 0x1p63)
+        return static_cast<std::int64_t>(value);
+    return std::nullopt;
+}
+
+// Inputs are in the Polars result unit. Integer operations wrap in that unit;
+// conversion of a valid result to the adapter's nanosecond storage is checked.
+template <typename Factor, bool Ratio = false>
+auto temporal_arithmetic(char op, std::int64_t unit) -> ibex::runtime::ExternColumnFn {
+    return [=](const ibex::runtime::ExternArgs& args,
+               std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+        auto left = args.column_as<std::int64_t>(0);
+        auto right = args.column_as<Factor>(1);
+        if (!left || !right || (*left)->size() != rows || (*right)->size() != rows)
+            return std::unexpected("temporal arithmetic requires aligned operand columns");
+        const auto* lv = args.column_validity(0);
+        const auto* rv = args.column_validity(1);
+        using Output = std::conditional_t<Ratio, double, std::int64_t>;
+        ibex::Column<Output> output;
+        output.reserve(rows);
+        std::optional<ibex::runtime::ValidityBitmap> validity;
+        for (std::size_t row = 0; row < rows; ++row) {
+            bool valid = (!lv || (*lv)[row]) && (!rv || (*rv)[row]);
+            Output ticks = 0;
+            if (valid) {
+                const auto x = (**left)[row];
+                const auto y = (**right)[row];
+                if constexpr (Ratio) {
+                    const auto divisor = static_cast<double>(y);
+                    ticks = static_cast<double>(x) / divisor;
+                    if (!std::isnan(ticks) && ticks != static_cast<double>(x) * (1.0 / divisor))
+                        return std::unexpected(kAmbiguousDivision);
+                } else if constexpr (std::is_same_v<Factor, double>) {
+                    const auto value = static_cast<double>(x);
+                    const auto result = duration_ticks(op == '*' ? value * y : value / y);
+                    if (op == 's' && result != duration_ticks(value * (1.0 / y)))
+                        return std::unexpected(kAmbiguousDivision);
+                    valid = result.has_value();
+                    ticks = result.value_or(0);
+                } else {
+                    switch (op) {
+                        case '+':
+                            (void)__builtin_add_overflow(x, y, &ticks);
+                            break;
+                        case '-':
+                            (void)__builtin_sub_overflow(x, y, &ticks);
+                            break;
+                        case '*':
+                            (void)__builtin_mul_overflow(x, y, &ticks);
+                            break;
+                        default:
+                            valid = y != 0;
+                            ticks = ibex::runtime::safe_ifloordiv(x, y);
+                    }
+                }
+            }
+            if (!valid) {
+                if (!validity)
+                    validity.emplace(rows, true);
+                validity->set(row, false);
+            }
+            if constexpr (!Ratio) {
+                if (__builtin_mul_overflow(ticks, unit, &ticks))
+                    return std::unexpected("temporal result outside the Int64 nanosecond range");
+            }
+            output.push_back(ticks);
+        }
+        return ibex::runtime::ExternColumn{.column = std::move(output),
+                                           .validity = std::move(validity)};
+    };
+}
+
+PyObject* py_bind_temporal_arithmetic(PyObject*, PyObject* params) {
+    const char* op;
+    long long unit;
+    int floating;
+    if (!PyArg_ParseTuple(params, "sLp", &op, &unit, &floating))
+        return nullptr;
+    if (!floating && std::string_view(op) == "ratio")
+        return native_column_capsule(temporal_arithmetic<std::int64_t, true>('/', 1),
+                                     kNativeFloatCapsule);
+    if (floating && std::string_view(op) == "scalar_div")
+        op = "s";
+    if (std::string_view(op).size() != 1 ||
+        std::string_view(floating ? "*/s" : "+-*/").find(*op) == std::string_view::npos ||
+        (unit != 1 && unit != 1000 && unit != 1000000)) {
+        PyErr_SetString(PyExc_ValueError, "invalid temporal operation or unit");
+        return nullptr;
+    }
+    return native_column_capsule(floating ? temporal_arithmetic<double>(*op, unit)
+                                          : temporal_arithmetic<std::int64_t>(*op, unit),
+                                 kNativeIntCapsule);
 }
 
 PyObject* py_bind_string_to_integer(PyObject* /*self*/, PyObject* params) {
@@ -1826,7 +1928,8 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
         const bool predicate = PyCapsule_IsValid(callable, kNativePredicateCapsule) != 0;
         const bool string_result = PyCapsule_IsValid(callable, kNativeStringCapsule) != 0;
         const bool int_result = PyCapsule_IsValid(callable, kNativeIntCapsule) != 0;
-        const bool native = predicate || string_result || int_result;
+        const bool float_result = PyCapsule_IsValid(callable, kNativeFloatCapsule) != 0;
+        const bool native = predicate || string_result || int_result || float_result;
         if (!native && PyCallable_Check(callable) == 0) {
             return std::unexpected("udf '" + *name + "' is not callable");
         }
@@ -1840,9 +1943,10 @@ auto parse_udfs(PyObject* udfs_obj) -> std::expected<std::vector<PythonUdf>, std
                                    "' (Int64, Float64, Bool, String, Date or Timestamp)");
         }
         if (native &&
-            ((predicate && !elementwise) || *kind != (predicate    ? ibex::ScalarKind::Bool
-                                                      : int_result ? ibex::ScalarKind::Int
-                                                                   : ibex::ScalarKind::String))) {
+            ((predicate && !elementwise) || *kind != (predicate      ? ibex::ScalarKind::Bool
+                                                      : float_result ? ibex::ScalarKind::Double
+                                                      : int_result   ? ibex::ScalarKind::Int
+                                                                     : ibex::ScalarKind::String))) {
             return std::unexpected("invalid native column function result declaration");
         }
         out.push_back(
@@ -2811,6 +2915,8 @@ PyObject* py_polars_regex(PyObject* /*self*/, PyObject* params) {
 
 PyMethodDef kModuleMethods[] = {
     {"accepts_regex", py_accepts_regex, METH_O, "Check whether the native RE2 runtime accepts a pattern."},
+    {"bind_temporal_arithmetic", py_bind_temporal_arithmetic, METH_VARARGS,
+     "Bind temporal arithmetic in the given unit."},
     {"bind_string_to_integer", py_bind_string_to_integer, METH_VARARGS, "Bind integer parsing for a string column."},
     {"bind_regex_search", py_bind_regex_search, METH_VARARGS, "Bind a per-row string search or extract."},
     {"polars_regex", py_polars_regex, METH_VARARGS, "Translate a portable Polars regex to RE2."},

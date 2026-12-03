@@ -553,7 +553,9 @@ class Adapter:
             if is_temporal(left_type) or is_temporal(right_type):
                 clock_difference = left_type == right_type == pl.Time and operator == "-"
                 if operator not in ("==", "!=", "<", "<=", ">", ">=") and not clock_difference:
-                    raise NotImplementedError("temporal arithmetic is not supported yet")
+                    expr = self._temporal_arithmetic(node, value, operator, left_type, right_type)
+                    self.expressions[key] = expr
+                    return expr
                 if left_type.base_type() != right_type.base_type():
                     raise NotImplementedError("comparison between these temporal types is unsupported")
                 if left_type.base_type() == pl.Datetime and (left_type.time_zone is None) != (right_type.time_zone is None):
@@ -1420,6 +1422,48 @@ class Adapter:
                                  ibex.lit(False) if present is None else present))
         return expr
 
+    def _temporal_arithmetic(self, node, value, op, left_type, right_type):
+        left, right = value.left, value.right
+        lhs, rhs = left_type.base_type(), right_type.base_type()
+        result = self.visitor.get_dtype(node)
+        if lhs == rhs == pl.Duration and op == "/" and result == pl.Float64:
+            # Polars casts the divisor to the dividend's unit before dividing.
+            unit = NANOS_PER_UNIT[left_type.time_unit]
+            x = self._arithmetic_ticks(left, left_type, unit)
+            y = self._arithmetic_ticks(right, right_type, unit)
+            if x._row_reference and not y._row_reference:
+                return Expr("temporal_arithmetic", (x, y, "ratio", 1, False))
+            return Expr("cast", (x, pa.float64())) / Expr("cast", (y, pa.float64()))
+        if result.base_type() not in (pl.Datetime, pl.Duration):
+            raise NotImplementedError("unsupported temporal arithmetic result")
+        unit = NANOS_PER_UNIT[result.time_unit]
+        if op in ("+", "-") and lhs in (pl.Datetime, pl.Duration) and rhs in (pl.Datetime, pl.Duration):
+            if lhs == rhs == pl.Datetime and (op != "-" or left_type.time_zone != right_type.time_zone):
+                raise NotImplementedError("timestamp subtraction requires matching timezones")
+            if lhs == pl.Duration and rhs == pl.Datetime and op == "-":
+                raise NotImplementedError("cannot subtract a timestamp from a duration")
+            x = self._arithmetic_ticks(left, left_type, unit)
+            y = self._arithmetic_ticks(right, right_type, unit)
+            floating = False
+        else:
+            if op == "*" and rhs == pl.Duration:
+                left, right, left_type, right_type = right, left, right_type, left_type
+            if (op not in ("*", "/") or left_type.base_type() != pl.Duration
+                    or right_type not in (*_INTEGER_LAYOUTS, pl.Float64)):
+                raise NotImplementedError("unsupported temporal arithmetic operands")
+            x = self._arithmetic_ticks(left, left_type, unit)
+            y = self.expression(right)
+            floating = right_type == pl.Float64
+            if floating and op == "/" and x._row_reference and not y._row_reference:
+                op = "scalar_div"
+        return Expr("temporal_arithmetic", (x, y, op, unit, floating))
+
+    def _arithmetic_ticks(self, node, dtype, unit):
+        child = self._coarsening_cast(node, dtype)
+        if child is not None and NANOS_PER_UNIT[dtype.time_unit] == unit:
+            node, dtype = child, self.visitor.get_dtype(child)
+        return self._unit_ticks(self.expression(node), dtype, unit)
+
     def _temporal_comparison_operands(self, left, right, dtype):
         nodes = (left, right)
         children = [self._coarsening_cast(node, dtype) for node in nodes]
@@ -1442,9 +1486,16 @@ class Adapter:
         # Compare in the common unit. Multiplying a rounded timestamp back to
         # nanoseconds can underflow for values near the Int64 lower endpoint.
         ticks = self.expression(node if child is None else child)
-        unit = ibex.lit(NANOS_PER_UNIT[dtype.time_unit])
+        source = dtype if child is None else self.visitor.get_dtype(child)
+        return self._unit_ticks(ticks, source, NANOS_PER_UNIT[dtype.time_unit])
+
+    @staticmethod
+    def _unit_ticks(ticks, source, nanos):
+        if nanos == 1:
+            return ticks
+        unit = ibex.lit(nanos)
         quotient = Expr("floordiv", (ticks, unit))
-        if child is not None and dtype.base_type() == pl.Duration:
+        if source.base_type() == pl.Duration and NANOS_PER_UNIT[source.time_unit] < nanos:
             # Durations truncate toward zero, timestamps round down.
             adjust = (ticks < ibex.lit(0)) & (Expr("floormod", (ticks, unit)) != ibex.lit(0))
             quotient = quotient + Expr("case", (adjust, ibex.lit(1), ibex.lit(0)))

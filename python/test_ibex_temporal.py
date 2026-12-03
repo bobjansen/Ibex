@@ -117,6 +117,59 @@ class TemporalTests(unittest.TestCase):
             n, u = pl.col("n"), pl.col("u")
             self.equal(frame.select(lt=n < u, reverse=u == n, ne=n.ne_missing(u)))
 
+    def test_elapsed_time_and_timestamp_offsets(self):
+        for zone in (None, "America/New_York"):
+            # The first two instants straddle the repeated hour at the end of DST.
+            base = 1_730_613_600_000_000_000
+            f = pl.LazyFrame({
+                "t": pl.Series([base - 1, base, -1, None], dtype=pl.Datetime("ns", zone)),
+                "s": pl.Series([base // 1000, base // 1000 - 1, 0, 0], dtype=pl.Datetime("us", zone)),
+                "d": pl.Series([1001, -1001, -1, None], dtype=pl.Duration("ns")),
+                "u": pl.Series([1, 1, -1, 0], dtype=pl.Duration("us")),
+            })
+            t, s, d, u = (pl.col(k) for k in ("t", "s", "d", "u"))
+            self.equal(f.select(elapsed=t - s, offset=s + d, reversed=d + s, prior=t - u,
+                                delta=d - u, total=u + d))
+            self.equal(f.filter((t - s) < timedelta(0)))
+            self.equal(f.select(lag=t - s.cast(pl.Datetime("ns", zone)),
+                                milliseconds=t + u.cast(pl.Duration("ms"))))
+
+    def test_duration_scaling_and_ratios(self):
+        d, u, i, v = (pl.col(k) for k in ("d", "u", "i", "v"))
+        f = pl.LazyFrame({
+            "d": pl.Series([-5001, 5, 0, 1, -1, 9, None], dtype=pl.Duration("ns")),
+            "u": pl.Series([1, 0, 0, 1, 1, None, 2], dtype=pl.Duration("us")),
+            "i": [2, -2, 0, 0, -1, 1, None],
+            "v": [2.5, -2.5, 0.0, float("inf"), float("nan"), None, 2.0],
+        })
+        self.equal(f.select(product=i * d, scaled=d * v, quotient=d / i, fractional=d / v,
+                            ratio=d / u, reverse=u / d))
+
+    def test_scalar_duration_division_rounding(self):
+        # Direct division and multiplication by the rounded reciprocal can
+        # differ by a tick. Polars can take either path depending on batching.
+        ticks = -8_972_494_100_769_473
+        frame = pl.LazyFrame({"d": pl.Series([ticks, ticks + 1], dtype=pl.Duration("ns")),
+                              "factor": [1.1, 1.1]})
+        d = pl.col("d")
+        self.equal(frame.select(d / pl.col("factor")))
+        with self.assertRaisesRegex(NotImplementedError, "batch rounding"):
+            frame.select(d / 1.1).collect(engine=IbexEngine())
+        self.equal(frame.select(d / pl.lit(2).cast(pl.Duration("ns"))))
+
+    def test_temporal_arithmetic_endpoints(self):
+        for unit in ("ns", "us"):
+            scale = 1 if unit == "ns" else 1000
+            limit = (2**63 - 1) // scale
+            f = pl.LazyFrame({"t": pl.Series([limit, -limit], dtype=pl.Datetime(unit)),
+                              "d": pl.Series([1, -2], dtype=pl.Duration(unit))})
+            q = f.select(pl.col("t") + pl.col("d"))
+            if unit == "ns":
+                self.equal(q)
+            else:
+                with self.assertRaisesRegex(NotImplementedError, "Int64 nanosecond range"):
+                    q.collect(engine=IbexEngine())
+
     def test_supported_timestamp_literals(self):
         for unit in ("ms", "us"):
             for zone in (None, "UTC"):

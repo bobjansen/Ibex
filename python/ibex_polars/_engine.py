@@ -394,7 +394,9 @@ def _polars_cast_errors():
                 or "invalid Unicode code point:" in str(error) or "strict integer parsing failed" in str(error)
                 or "called with invalid base" in str(error)):
             raise pl.exceptions.ComputeError(str(error)) from error
-        if "timestamp outside the Int64 nanosecond range" in str(error):
+        if ("timestamp outside the Int64 nanosecond range" in str(error)
+                or "temporal result outside the Int64 nanosecond range" in str(error)
+                or "temporal division depends on Polars batch rounding" in str(error)):
             raise NotImplementedError(str(error)) from error
         if "regular-expression" in str(error):
             raise NotImplementedError(str(error)) from error

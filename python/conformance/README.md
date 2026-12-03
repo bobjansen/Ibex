@@ -192,6 +192,7 @@ Numeric quantiles add `test_group_by_shorthand_quantile` (2,320 required). Strin
 padding, and Parquet regex filtering bring the required baseline to 2,348 queries. Scalar projections and resident
 Null columns add eight required comparisons, bringing the total to 2,356.
 Mixed-precision timestamp and duration comparisons add 20, for 2,376 required queries. Timestamped Parquet filtering and multi-file timezone normalization add seven, bringing the baseline to 2,383.
+Duration scaling and compound timestamp offsets add four required queries (2,387 total).
 
 Expand `targets` to more upstream modules or use `--select` to investigate.
 When support improves, add newly passing query ordinals from the report to

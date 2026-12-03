@@ -434,10 +434,18 @@ filters, sorting, grouping/row counts, min/max, and duration sums. Casts to fine
 units are supported. Mixed-unit timestamp and duration comparisons use the
 common unit chosen by Polars. Timestamps round down and durations truncate
 toward zero, including before the Unix epoch and for negative intervals.
-Standalone precision-losing unit casts, timezone changes, temporal
-arithmetic/means, calendar operations and dynamic/rolling groups remain
-unsupported. Duration sums use native Int64 arithmetic
-and must remain within its nanosecond range.
+Subtracting two timestamps produces an elapsed duration. Adding or subtracting
+a duration shifts a timestamp by elapsed time, including across daylight saving
+transitions. Durations support addition, subtraction, multiplication and division
+by supported integer or Float64 factors, and division by another duration for a
+Float64 ratio. Operations use Polars' logical tick units. A result that cannot
+be represented in signed Int64 nanoseconds is rejected at execution. For scalar
+floating-point division and ratios with a scalar duration divisor, Polars can
+use either direct division or multiplication by a reciprocal depending on batch
+length. Ibex accepts results where both produce the same output value.
+Standalone precision-losing unit casts, timezone changes, temporal means,
+calendar operations and dynamic/rolling groups remain unsupported.
+Duration sums use native Int64 arithmetic and must remain within its nanosecond range.
 
 Millisecond/microsecond timestamp literals and exact duration literals are
 supported. Nanosecond timestamp literals reject explicitly because the pinned

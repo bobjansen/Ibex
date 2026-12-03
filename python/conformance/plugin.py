@@ -6,12 +6,26 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import sys
 from unittest.mock import patch
 
 import polars as pl
 import pytest
 
 from .probe import Probe
+
+
+def intercept(probe):
+    """The LazyFrame.collect replacement for one test body."""
+    def collect(frame, *args, **kwargs):
+        caller = Path(sys._getframe(1).f_code.co_filename)
+        if "duckdb" in caller.parts:
+            # DuckDB, the SQL tests' reference, collects registered frames on
+            # its own threads: not a test's collection, and concurrent probes
+            # would count each other's native calls.
+            return probe.original(frame, *args, **kwargs)
+        return probe.collect(frame, *args, **kwargs)
+    return collect
 
 
 class Plugin:
@@ -47,9 +61,7 @@ class Plugin:
             if unordered is not None:
                 row["comparison_policy"] = ({"unordered_queries": unordered["queries"], "reason": unordered["reason"]}
                                             if isinstance(unordered, dict) else {"check_row_order": False, "reason": unordered})
-            def collect(frame, *args, **kwargs):
-                return probe.collect(frame, *args, **kwargs)
-            with patch.object(pl.LazyFrame, "collect", collect):
+            with patch.object(pl.LazyFrame, "collect", intercept(probe)):
                 yield
             row["queries"] = probe.events
 

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import polars as pl
 
-from conformance.plugin import classify
+from conformance.plugin import classify, intercept
 from conformance.probe import Probe
 from conformance.run import support_regressions, upstream_digest
 
@@ -47,6 +47,13 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(event["status"], "pass")
         event, _ = self.compare(calls=0)
         self.assertEqual(event["status"], "mismatch")
+
+    def test_reference_database_collections_are_not_probed(self):
+        probe = Probe(lambda frame: frame)
+        namespace = {"collect": intercept(probe)}
+        source = "result = collect('frame')"
+        exec(compile(source, "/site-packages/duckdb/_sources/polars.py", "exec"), namespace)
+        self.assertEqual((namespace["result"], probe.events), ("frame", []))
 
     def test_unsupported_only_before_execution(self):
         event, _ = self.compare(error=NotImplementedError("join"), calls=0)

@@ -68,6 +68,12 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(event["status"], "mismatch")
                 self.assertIs(actual, candidate)
 
+    def test_a_reordered_result_is_a_mismatch_marked_order_only(self):
+        reference = pl.DataFrame({"x": [1, 2]})
+        for candidate, marked in ((reference.reverse(), True), (pl.DataFrame({"x": [2, 3]}), False)):
+            event, _ = self.compare(reference=reference, candidate=candidate)
+            self.assertEqual((event["status"], event.get("order_only", False)), ("mismatch", marked))
+
     def test_order_is_checked(self):
         event, _ = self.compare(reference=pl.DataFrame({"x": [1, 2]}),
                                 candidate=pl.DataFrame({"x": [2, 1]}))

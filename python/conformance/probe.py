@@ -11,6 +11,15 @@ from polars.testing import assert_frame_equal
 from ibex_polars import IbexEngine
 
 
+def _same_rows(candidate, reference):
+    """Whether two results differ in nothing but the order of their rows."""
+    try:
+        assert_frame_equal(candidate, reference, check_row_order=False, rel_tol=1e-12, abs_tol=1e-9)
+    except Exception:  # columns that cannot be sorted raise their own errors
+        return False
+    return True
+
+
 class Probe:
     def __init__(self, original, *, check_row_order=True, unordered_queries=(), allowed_rows=None, random_rank=False):
         self.original = original
@@ -101,6 +110,9 @@ class Probe:
                             assert set(rows) <= domain, "selected row outside pinned input domain"
                 except AssertionError as error:
                     event["reason"] = str(error)
+                    if result == "matching_frame" and ordered and _same_rows(candidate, reference):
+                        # Diagnosis only: it remains a mismatch.
+                        event["order_only"] = True
                 else:
                     event.update(status="pass", result=result)
                 # Upstream assertions also inspect actual accepted Ibex results.

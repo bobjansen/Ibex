@@ -40,6 +40,33 @@ class JoinTests(unittest.TestCase):
             actual = query.collect(engine=IbexEngine(), optimizations=flags)
             assert_frame_equal(actual, expected, check_row_order=ordered)
 
+    def test_backward_asof_trade_and_quote(self):
+        # The tape is ordered within each symbol. Equal-time quotes must
+        # retain arrival order even when the native TimeFrame sorts by time.
+        dtype = pl.Datetime("us", "UTC")
+        trades = pl.DataFrame({"t": [2, 1, 3, None, 7], "symbol": ["a", "b", "a", "a", "b"],
+                               "price": [4, 5, 6, 7, 8]}, schema_overrides={"t": dtype})
+        quotes = pl.DataFrame({"u": [None, 1, 1, 2, 2], "ticker": ["a", "a", "b", "a", "a"],
+                               "price": [99, 10, 11, 12, 13]}, schema_overrides={"u": dtype})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "quotes.parquet"
+            quotes.write_parquet(path)
+            for right in (quotes.lazy(), pl.scan_parquet(path).sort(["ticker", "u"], maintain_order=True)):
+                for exact in (True, False):
+                    query = trades.lazy().join_asof(right, left_on="t", right_on="u", by_left="symbol",
+                        by_right="ticker", suffix="_quote", tolerance="1us", allow_exact_matches=exact)
+                    self.equal(query)
+
+    def test_backward_asof_integer_boundaries(self):
+        lo, hi = -(2**63), 2**63 - 1
+        left = pl.LazyFrame({"t": [None, lo, lo + 1, 0, hi]})
+        right = pl.LazyFrame({"t": [lo, hi], "quote": [1, 2]})
+        for exact in (True, False):
+            for tolerance in (None, 0, 1, hi):
+                self.equal(left.join_asof(right, on="t", coalesce=False, tolerance=tolerance,
+                                          allow_exact_matches=exact))
+            self.equal(left.join_asof(right.head(0), on="t", allow_exact_matches=exact))
+
     def test_join_kinds_nulls_coalescing_and_suffixes(self):
         left = pl.LazyFrame({"a": [1, 2, None, 2], "v": ["a", "b", None, "d"]})
         right = pl.LazyFrame({"b": [2, 3, None, 2], "v": ["x", "y", "z", None]})

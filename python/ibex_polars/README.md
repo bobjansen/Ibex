@@ -158,8 +158,14 @@ Explicit ordering uses native row positions and a final sort. Semi/anti support
 `none`, `left`, and `left_right` ordering. Both inputs and all later operations
 execute within one native pipeline call, with separate prepared input bindings.
 
-As-of/non-equi joins, computed keys, and nondefault cardinality validation are
-unsupported. The pinned visitor omits the validation option, so preparation
+Backward `join_asof` uses the native TimeFrame join. Its index can be an
+integer, Datetime, Duration, or Time column, with one optional string or
+integer grouping column. It supports strict or inclusive matches and
+tolerances that Polars resolves to integral ticks. Equal-time quotes retain
+arrival order, and trades retain their input order across symbols. The adapter
+checks ordering on resident inputs. For Parquet, sort on the time key or on
+the group and time keys before joining. Forward and nearest as-of strategies,
+computed join keys, and nondefault cardinality validation are unsupported. The pinned visitor omits the validation option, so preparation
 serializes the original plan metadata once to reject unsupported assertions.
 This includes resident input serialization and can be a substantial one-time
 cost; prepared collections cache the plan/bindings. Join benchmarks report
@@ -250,7 +256,7 @@ PYTHONPATH=build-release/python:python IBEX_CORES=8 POLARS_MAX_THREADS=8 taskset
 Supported operations include resident DataFrame scans, local Parquet scans over files
 with identical ordered schemas (including file lists, expanded globs and BytesIO inputs),
 filters, projections, simultaneous row-local column updates, numeric sums/means, first/last reductions, non-null column counts, row counts,
-frame-sized scalar repeats, distinct rows, row slices, equality/cross joins,
+frame-sized scalar repeats, distinct rows, row slices, equality/cross joins, backward as-of joins,
 numeric inequality joins with a provably singleton input, filtered distinct
 counts over integer/Boolean/string values, Unicode string slices with literal
 offsets and nonnegative literal lengths,

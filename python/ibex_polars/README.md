@@ -429,6 +429,26 @@ column precision are preserved without Python datetime conversion.
 
 Indexed rolling sums and means support Datetime indices with fixed elapsed-time intervals, Date indices with whole-day intervals, and Int32, UInt32 or Int64 indices with integer intervals. All four interval closures work, including on unsorted input, duplicate indices and within partitions. Calendar months and calendar days/weeks in timezones other than UTC remain unsupported.
 
+Use `group_by_dynamic` on a sorted Datetime column to build fixed-width bars.
+For example, this produces one row per symbol and occupied minute, retaining
+trade order when timestamps tie.
+
+```python
+price = pl.col("price")
+bars = trades.group_by_dynamic("timestamp", every="1m", group_by="symbol").agg(
+    open=price.first(), high=price.max(), low=price.min(), close=price.last(),
+    trades=pl.len(),
+)
+```
+
+The index must be non-null and ascending within each partition. String and
+integer partition keys, offsets, left- or right-closed buckets, all three label
+choices, and `include_boundaries` are supported. The period must equal the
+stride, with `start_by="window"`. Zoned elapsed-time grids align to the local
+clock at the first trade in each partition and then advance by fixed intervals.
+A local grid anchor crossing a timezone transition is explicitly declined.
+Calendar-day widths are supported for naive and UTC timestamps.
+
 The temporal subset covers projection/aliases, null checks, comparisons,
 filters, sorting, grouping/row counts, min/max, and duration sums. Casts to finer
 units are supported. Mixed-unit timestamp and duration comparisons use the
@@ -444,7 +464,7 @@ floating-point division and ratios with a scalar duration divisor, Polars can
 use either direct division or multiplication by a reciprocal depending on batch
 length. Ibex accepts results where both produce the same output value.
 Standalone precision-losing unit casts, timezone changes, temporal means,
-calendar operations and dynamic/rolling groups remain unsupported.
+calendar arithmetic and overlapping dynamic windows remain unsupported.
 Duration sums use native Int64 arithmetic and must remain within its nanosecond range.
 
 Millisecond/microsecond timestamp literals and exact duration literals are

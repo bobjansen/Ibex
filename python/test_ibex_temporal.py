@@ -170,6 +170,58 @@ class TemporalTests(unittest.TestCase):
                 with self.assertRaisesRegex(NotImplementedError, "Int64 nanosecond range"):
                     q.collect(engine=IbexEngine())
 
+    @unittest.skipIf(os.environ.get("IBEX_TEST_PARQUET") == "0", "Parquet backend disabled")
+    def test_minute_bars_from_parquet(self):
+        # Distinct instants on either side of the repeated hour in New York.
+        transition = 1_730_613_600_000_000_000
+        ticks = [transition + n for n in (-1, -1, 0, 0, 1, 180_000_000_000)]
+        trades = pl.DataFrame({
+            "t": pl.Series(ticks, dtype=pl.Datetime("ns", "America/New_York")),
+            "symbol": ["ZZ", "Q", "ZZ", "ZZ", "Q", "ZZ"],
+            "price": [4.1, 8.0, None, 4.3, 8.2, 4.4],
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / f"trades-{n}.parquet" for n in range(2)]
+            for path, part in zip(files, (trades.head(3), trades.tail(3))):
+                part.write_parquet(path, row_group_size=1)
+            p = pl.col("price")
+            bars = pl.scan_parquet(files).group_by_dynamic("t", every="1m", group_by="symbol").agg(
+                open=p.first(), high=p.max(), low=p.min(), close=p.last(), trades=pl.len())
+            self.equal(bars)
+            self.equal(bars.slice(1, 3))
+
+    def test_tumbling_window_boundaries_and_labels(self):
+        symbols = ["b", "aa", "a" * 256, None, "b" * 254, "b", "aa", "b"]
+        for unit in ("ms", "us", "ns"):
+            ticks = [-61, -60, -3, -2, -1, 0, 1, 120]
+            frame = pl.LazyFrame({"t": pl.Series(ticks, dtype=pl.Datetime(unit)), "s": symbols})
+            for closed in ("left", "right"):
+                for label in ("left", "right", "datapoint"):
+                    bars = frame.group_by_dynamic(
+                        "t", every=f"60{unit}", offset=f"-2{unit}", group_by="s",
+                        closed=closed, label=label, include_boundaries=True,
+                    ).agg(first_trade=pl.col("t").first(), n=pl.len())
+                    self.equal(bars)
+            self.equal(frame.head(0).group_by_dynamic("t", every="1m", group_by="s",
+                                                      include_boundaries=True).agg(pl.len()))
+
+    def test_time_bucket_index_validation(self):
+        for ticks, keys, error in (([2, 1], None, pl.exceptions.InvalidOperationError),
+                                  ([2, 1], ["a", "a"], pl.exceptions.ComputeError),
+                                  ([None, 1], None, pl.exceptions.ComputeError),
+                                  ([1, None], None, pl.exceptions.InvalidOperationError)):
+            f = pl.LazyFrame({"t": pl.Series(ticks, dtype=pl.Datetime("ms")), "s": keys or ["a", "a"]})
+            q = f.group_by_dynamic("t", every="1m", group_by="s" if keys else None).agg(pl.len())
+            with self.assertRaises(error):
+                q.collect(engine=IbexEngine())
+        # Only the rows within a symbol must be sorted.
+        f = pl.LazyFrame({"t": pl.Series([3, -2, 4, -1], dtype=pl.Datetime("ns")), "s": ["a", "b"] * 2})
+        self.equal(f.group_by_dynamic("t", every="1m", group_by="s").agg(pl.len()))
+        for ticks in (-(2**63), 2**63 - 1):
+            f = pl.LazyFrame({"t": pl.Series([ticks], dtype=pl.Datetime("ns"))})
+            with self.assertRaisesRegex(NotImplementedError, "time bucket boundary"):
+                f.group_by_dynamic("t", every="1m").agg(pl.len()).collect(engine=IbexEngine())
+
     def test_supported_timestamp_literals(self):
         for unit in ("ms", "us"):
             for zone in (None, "UTC"):

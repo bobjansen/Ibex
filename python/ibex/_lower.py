@@ -221,6 +221,15 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             finite = f"(({render(scaled)} > -{inf}) && ({render(scaled)} < {inf}))"
             return (f"case {{ {render(safe)} => ({rounded} / {factor_ref}), "
                     f"{finite} => ({render(scaled)} / {factor_ref}), else => {render(value)} }}")
+        if op == "time_bucket":
+            import ibex_pyarrow
+
+            index, position, *options = args
+            name = f"__ibex_udf_time_bucket_{len(udfs)}"
+            udf_declarations[name] = f'extern fn {name}(t: Series<Int64>, pos: Series<Int64>) -> Series<Int64> from "";\n'
+            udfs[name] = None if state["validate_only"] else (
+                ibex_pyarrow.bind_time_bucket(*options), "Int64", False)
+            return f"{name}({render(index)}, {render(position)})"
         if op == "temporal_arithmetic":
             import ibex_pyarrow
 
@@ -1036,6 +1045,10 @@ def _validate_types(frame, *, widen_numeric_inputs=False):
 
     def infer(expr):
         op, args = expr._op, expr._args
+        if op == "time_bucket":
+            if any(dtype(arg) != pa.int64() for arg in args[:2]):
+                raise TypeError("time buckets require an integer index and partition position")
+            return pa.int64()
         if op == "temporal_arithmetic":
             if dtype(args[0]) != pa.int64() or dtype(args[1]) not in (pa.int64(), pa.float64()):
                 raise TypeError("temporal arithmetic requires integer ticks and a numeric operand")

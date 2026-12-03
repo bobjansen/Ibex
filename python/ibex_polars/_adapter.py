@@ -2045,6 +2045,92 @@ class Adapter:
             i = end + 1
         return frame, fields
 
+    def _dynamic_group(self, frame, node, schema):
+        options = node.options.dynamic
+        index = options.index_column
+        inputs = self.visitor.get_schema()
+        dtype = inputs[index]
+        if dtype.base_type() != pl.Datetime:
+            raise NotImplementedError("time buckets require a Datetime index")
+        if (options.period != options.every or options.start_by != "window_bound"
+                or options.closed_window not in ("left", "right")
+                or options.label not in ("left", "right", "data_point")):
+            raise NotImplementedError("unsupported dynamic window placement or closure")
+
+        def elapsed(duration):
+            months, weeks, days, nanos, integer, negative = duration
+            if (months or weeks or integer or
+                    (days and (nanos or dtype.time_zone not in (None, "UTC")))):
+                raise NotImplementedError("time buckets require fixed elapsed intervals")
+            value = days * NANOS_PER_DAY + nanos
+            if value >= 2**63 or value % NANOS_PER_UNIT[dtype.time_unit]:
+                raise NotImplementedError("time bucket interval does not fit the index precision")
+            return -value if negative else value
+
+        width, offset = elapsed(options.every), elapsed(options.offset)
+        if width <= 0:
+            raise NotImplementedError("time buckets require a positive interval")
+        occupied = set(inputs) | set(schema)
+        def fresh(name):
+            while name in occupied:
+                name += "_"
+            occupied.add(name)
+            return name
+
+        keys, order, nulls_last = [], [], []
+        for key in node.keys:
+            expr = self.expression(key.node)
+            if expr._op != "col" or expr._name != key.output_name:
+                raise NotImplementedError("computed time-bucket partition keys are unsupported")
+            name = expr._name
+            if inputs[name] == pl.String:
+                # Polars orders partitions by its encoded rows. A UTF-8 field
+                # starts with its length, or 254 and a little-endian u32 for
+                # longer strings. Null has prefix 255.
+                size = Expr("byte_length", (expr,))
+                swapped = ibex.lit(0)
+                for byte in range(4):
+                    part = Expr("floordiv", (size, ibex.lit(256**byte)))
+                    swapped = swapped + Expr("floormod", (part, ibex.lit(256))) * ibex.lit(256**(3-byte))
+                length_order = Expr("case", (size < ibex.lit(254), size, ibex.lit(254) + swapped))
+                prefix = fresh("_ibex_symbol_length")
+                frame = frame._append("hstack", (length_order.alias(prefix),))
+                order.append(prefix)
+                nulls_last.append(True)
+            elif inputs[name] not in _INTEGER_LAYOUTS:
+                raise NotImplementedError("time-bucket partition keys require strings or integers")
+            keys.append(name)
+            order.append(name)
+            nulls_last.append(inputs[name] == pl.String)
+
+        position = ibex.lit(0)
+        if keys:
+            frame = frame.sort(order, nulls_last=nulls_last, maintain_order=True)
+            pos = fresh("_ibex_partition_row")
+            frame = frame._append("window", (keys, (Expr("window_row_number", (0,)).alias(pos),), None))
+            position = ibex.col(pos)
+        bucket = fresh("_ibex_bucket")
+        zone = dtype.time_zone if dtype.time_zone not in (None, "UTC") else ""
+        lower = Expr("time_bucket", (ibex.col(index), position, width, offset,
+                                     options.closed_window == "right", bool(keys), zone))
+        frame = frame._append("hstack", (lower.alias(bucket),))
+        fields = [self.named(agg) for agg in node.aggs]
+        if any(not field._aggregate for field in fields):
+            raise NotImplementedError("time buckets require scalar reductions")
+        if options.label == "data_point":
+            fields.append(ibex.col(index).first().alias(index))
+        frame = self._aggregate_projection(frame, fields, keys=[*keys, bucket], maintain_order=True)
+        lower = ibex.col(bucket)
+        upper = lower + ibex.lit(width)
+        outputs = {index: {"left": lower, "right": upper, "data_point": ibex.col(index)}[options.label]}
+        if options.include_boundaries:
+            outputs.update(_lower_boundary=lower, _upper_boundary=upper)
+        frame = frame.select([outputs[name].alias(name) if name in outputs else ibex.col(name)
+                              for name in schema])
+        if node.options.slice is not None:
+            frame = frame.slice(*node.options.slice)
+        return frame
+
     def _rolling_group_edges(self, frame, node, schema):
         rolling = node.options.rolling
         index = rolling.index_column
@@ -2972,6 +3058,8 @@ class Adapter:
                 expressions = tuple(self.named(expr) for expr in node.exprs)
                 frame, expressions = self._window_fields(frame, expressions, schema)
                 frame = self._hstack(frame, expressions, list(schema), node_id)
+            elif kind == "GroupBy" and node.options.dynamic is not None and not node.apply:
+                frame = self._dynamic_group(frame, node, schema)
             elif kind == "GroupBy" and node.options.rolling is not None and not node.apply:
                 frame = self._rolling_group_edges(frame, node, schema)
                 if node.options.slice is not None:

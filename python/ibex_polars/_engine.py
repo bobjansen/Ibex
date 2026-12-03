@@ -387,6 +387,12 @@ def _polars_cast_errors():
     try:
         yield
     except RuntimeError as error:
+        if "argument in operation 'group_by_dynamic' is not sorted" in str(error):
+            raise pl.exceptions.InvalidOperationError(str(error)) from error
+        if "input data is not sorted" in str(error) or "null values in dynamic group_by" in str(error):
+            raise pl.exceptions.ComputeError(str(error)) from error
+        if "time bucket boundary outside" in str(error) or "time bucket anchor crosses" in str(error):
+            raise NotImplementedError(str(error)) from error
         if str(error).startswith("Decimal(): decimal overflow:"):
             raise pl.exceptions.InvalidOperationError(str(error)) from error
         if ("cannot be 'null' in 'replace' expression" in str(error)

@@ -26,7 +26,10 @@
     "tests/unit/sql/test_regex.py::test_regexp_replace_whole_match_and_null",
     "tests/unit/sql/test_regex.py::test_regexp_matches_null",
     "tests/unit/io/test_parquet.py::test_filter_pyarrow_timestamp_seconds_28609",
-    "tests/unit/io/test_parquet.py::test_utc_timezone_normalization_13670"
+    "tests/unit/io/test_parquet.py::test_utc_timezone_normalization_13670",
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy",
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy_schema",
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_empty_include_boundaries_columns"
   ],
   "required_pass_queries": {
     "tests/unit/operations/test_select.py::test_select_by_col_list": [
@@ -3865,6 +3868,44 @@
       2
     ],
     "tests/unit/operations/arithmetic/test_arithmetic.py::test_compound_duration_21389": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy[None-1h]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy[None-every1]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy[tzinfo1-1h]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy[tzinfo1-every1]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy[tzinfo2-1h]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy[tzinfo2-every1]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy_schema[index0-2d-True-in-memory]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy_schema[index0-2d-True-streaming]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy_schema[index0-2d-False-in-memory]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_lazy_schema[index0-2d-False-streaming]": [
+      1
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_empty_include_boundaries_columns[index0-1h-in-memory]": [
+      1,
+      2
+    ],
+    "tests/unit/operations/test_group_by_dynamic.py::test_group_by_dynamic_empty_include_boundaries_columns[index0-1h-streaming]": [
       1,
       2
     ]

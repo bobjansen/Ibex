@@ -193,6 +193,7 @@ padding, and Parquet regex filtering bring the required baseline to 2,348 querie
 Null columns add eight required comparisons, bringing the total to 2,356.
 Mixed-precision timestamp and duration comparisons add 20, for 2,376 required queries. Timestamped Parquet filtering and multi-file timezone normalization add seven, bringing the baseline to 2,383.
 Duration scaling and compound timestamp offsets add four required queries (2,387 total).
+Fixed-width timestamp groups add 14 required comparisons, bringing the baseline to 2,401.
 
 Expand `targets` to more upstream modules or use `--select` to investigate.
 When support improves, add newly passing query ordinals from the report to

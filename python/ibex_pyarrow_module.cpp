@@ -1505,6 +1505,110 @@ auto temporal_arithmetic(char op, std::int64_t unit) -> ibex::runtime::ExternCol
     };
 }
 
+// A partition is contiguous after the stable key sort. Its first instant
+// fixes the phase of a zoned elapsed-time grid for the whole partition.
+PyObject* py_bind_time_bucket(PyObject*, PyObject* params) {
+    long long width, offset;
+    int right_closed, grouped;
+    const char* zone_name;
+    if (!PyArg_ParseTuple(params, "LLpps", &width, &offset, &right_closed, &grouped, &zone_name))
+        return nullptr;
+    if (width <= 0) {
+        PyErr_SetString(PyExc_ValueError, "time bucket width must be positive");
+        return nullptr;
+    }
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+    const std::chrono::time_zone* zone = nullptr;
+    try {
+        if (*zone_name)
+            zone = std::chrono::locate_zone(zone_name);
+    } catch (const std::exception& e) {
+        return set_python_error_from_message(PyExc_NotImplementedError, e.what());
+    }
+#else
+    if (*zone_name) {
+        PyErr_SetString(PyExc_NotImplementedError,
+                        "zoned time buckets require time zone database support");
+        return nullptr;
+    }
+#endif
+    return native_column_capsule(
+        [=](const ibex::runtime::ExternArgs& args,
+            std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
+            auto times = args.column_as<std::int64_t>(0);
+            auto positions = args.column_as<std::int64_t>(1);
+            if (!times || !positions || (*times)->size() != rows || (*positions)->size() != rows)
+                return std::unexpected("time bucket requires aligned integer columns");
+            constexpr auto unsorted =
+                "argument in operation 'group_by_dynamic' is not sorted, "
+                "please sort the 'expr/series/column' first";
+            const auto* valid = args.column_validity(0);
+            if (valid) {
+                bool has_null = false;
+                bool seen_value = false;
+                std::int64_t last = 0;
+                for (std::size_t row = 0; row < rows; ++row) {
+                    if (!(*valid)[row]) {
+                        if (!grouped && seen_value)
+                            return std::unexpected(unsorted);
+                        has_null = true;
+                    } else {
+                        const auto t = (**times)[row];
+                        if (!grouped && seen_value && t < last)
+                            return std::unexpected(unsorted);
+                        last = t;
+                        seen_value = true;
+                    }
+                }
+                if (has_null)
+                    return std::unexpected(
+                        "null values in dynamic group_by not supported, fill nulls.");
+            }
+            ibex::Column<std::int64_t> output;
+            output.reserve(rows);
+            std::int64_t previous = 0;
+            __int128_t phase = offset;
+            for (std::size_t row = 0; row < rows; ++row) {
+                const auto t = (**times)[row];
+                if (row == 0 || (grouped && (**positions)[row] == 0)) {
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+                    if (zone) {
+                        using namespace std::chrono;
+                        const sys_time<nanoseconds> instant{nanoseconds{t}};
+                        const auto info = zone->get_info(floor<seconds>(instant));
+                        const auto shift = duration_cast<nanoseconds>(info.offset).count();
+                        const __int128_t local = static_cast<__int128_t>(t) + shift;
+                        const auto remainder = (local % width + width) % width;
+                        // The offset at the input instant identifies the correct
+                        // occurrence of an ambiguous local boundary during a fold.
+                        const auto truncated = static_cast<__int128_t>(t) - remainder;
+                        if (truncated < INT64_MIN ||
+                            floor<seconds>(sys_time<nanoseconds>{
+                                nanoseconds{static_cast<std::int64_t>(truncated)}}) < info.begin)
+                            return std::unexpected(
+                                "time bucket anchor crosses a timezone transition");
+                        phase = static_cast<__int128_t>(offset) - shift;
+                    }
+#endif
+                } else if (t < previous) {
+                    return std::unexpected(grouped ? "input data is not sorted" : unsorted);
+                }
+                previous = t;
+                const auto delta = static_cast<__int128_t>(t) - phase;
+                auto remainder = (delta % width + width) % width;
+                if (right_closed && remainder == 0)
+                    remainder = width;
+                const auto lower = static_cast<__int128_t>(t) - remainder;
+                if (lower < INT64_MIN || lower + width > INT64_MAX)
+                    return std::unexpected(
+                        "time bucket boundary outside the Int64 nanosecond range");
+                output.push_back(static_cast<std::int64_t>(lower));
+            }
+            return ibex::runtime::ExternColumn{.column = std::move(output), .validity = {}};
+        },
+        kNativeIntCapsule);
+}
+
 PyObject* py_bind_temporal_arithmetic(PyObject*, PyObject* params) {
     const char* op;
     long long unit;
@@ -2915,6 +3019,7 @@ PyObject* py_polars_regex(PyObject* /*self*/, PyObject* params) {
 
 PyMethodDef kModuleMethods[] = {
     {"accepts_regex", py_accepts_regex, METH_O, "Check whether the native RE2 runtime accepts a pattern."},
+    {"bind_time_bucket", py_bind_time_bucket, METH_VARARGS, "Bind fixed timestamp buckets."},
     {"bind_temporal_arithmetic", py_bind_temporal_arithmetic, METH_VARARGS,
      "Bind temporal arithmetic in the given unit."},
     {"bind_string_to_integer", py_bind_string_to_integer, METH_VARARGS, "Bind integer parsing for a string column."},

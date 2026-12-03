@@ -40,11 +40,11 @@ strategies, so the large single blockers in the pinned selection are gone.
 
 | | Pinned (22 targets) | Wide survey (298 files) |
 |---|---:|---:|
-| Matching comparisons | 3,289 | 16,301 |
-| Declined | 1,271 | 25,911 |
-| ...out of scope by first blocker | 1,024 | 9,035 |
-| ...in scope by first blocker | 247 | 16,876 |
-| Mismatched comparisons | 0 | 550 |
+| Matching comparisons | 3,289 | 15,797 |
+| Declined | 1,271 | 25,987 |
+| ...out of scope by first blocker (before the step 1 fixes) | 1,024 | 9,035 |
+| ...in scope by first blocker (before the step 1 fixes) | 247 | 16,876 |
+| Mismatched comparisons | 0 | 569 (559 order only) |
 
 Counts are first blockers per collected query. Parametrization inflates them,
 and fixing one blocker exposes the next, including out-of-scope ones. Rank work
@@ -70,9 +70,9 @@ systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 timeout 1800 \
 
 The pinned run is the same command without `--select`. The run exits 1 while
 there are mismatches. Local, ignored results of this survey:
-`build/survey-wide/` (`report.json`, `analyze.py` for the scope filter and
-themes), `build/survey-wide-order/` (`ordercheck.py`, a pytest plugin that
-re-compares each mismatch ignoring row order), and
+`build/survey-wide2/` (`report.json`, `content.py` listing the mismatches that
+are not order only), `build/survey-wide/analyze.py` (scope filter and themes,
+reads the earlier report), and
 `build/native-asof-suite/report.json` (pinned). `conformance/declines.py`
 buckets the pinned report; its buckets fit the wide one poorly.
 

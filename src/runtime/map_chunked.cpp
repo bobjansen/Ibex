@@ -299,9 +299,6 @@ class ChunkedFilterTailOperator final : public Operator {
             if (!filtered.has_value()) {
                 return std::unexpected(std::move(filtered.error()));
             }
-            if (filtered->columns.empty()) {
-                continue;
-            }
             if (filtered->rows() == 0) {
                 schema_.hold(chunk_to_table(std::move(filtered.value())));
                 continue;
@@ -364,6 +361,9 @@ class ChunkedFilterTailOperator final : public Operator {
             // column after the first.
             const std::size_t dst_rows = out.rows();
             const std::size_t src_rows = src_t.rows();
+            if (n_cols == 0) {
+                out.logical_rows = dst_rows + src_rows;
+            }
             for (std::size_t i = 0; i < n_cols; ++i) {
                 if (src_t.columns[i].name != out.columns[i].name) {
                     return std::unexpected("tail: chunk schema mismatch (column name)");

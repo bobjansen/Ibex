@@ -1330,6 +1330,10 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
         }
     }
 
+    if (input.columns.empty()) {
+        output.logical_rows = rows;
+    }
+
     // A gather either subsets the rows or reorders them; under neither does a
     // group boundary stop existing, so the whole claim rides along and only the
     // ordering is restated when the caller imposed a new one. Dropping the

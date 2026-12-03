@@ -2,6 +2,8 @@
 # Copyright (C) 2026 Bob Jansen
 """Row slices lower to head/tail, or to seq/filter with bounds resolved at the current stage."""
 
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -40,6 +42,14 @@ class SliceTests(unittest.TestCase):
                     self.assertEqual(result.columns, list(data))
         with self.assertRaises(ValueError):
             ibex.DataFrame({"x": [1]}).lazy()[::0]
+
+    def test_parquet_slices_keep_height_with_no_column_projected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rows.parquet"
+            pl.DataFrame({"x": range(10)}).write_parquet(path)
+            for offset, length in ((-5, 5), (-5, 10), (-5, 2), (-20, 15), (2, 3), (8, 10)):
+                with self.subTest(offset=offset, length=length):
+                    self.equal(pl.scan_parquet(path).slice(offset, length).select(pl.len()))
 
     def test_polars_offset_length_head_and_tail(self):
         for size in (0, 1, 3, 12):

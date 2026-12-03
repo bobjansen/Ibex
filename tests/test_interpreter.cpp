@@ -2196,6 +2196,27 @@ TEST_CASE("Interpret global tail preserves current order of last rows") {
     REQUIRE((*x)[1] == 40);
 }
 
+TEST_CASE("Interpret head and tail keep the row count of a column-less frame") {
+    const auto rows = [](const char* source) {
+        runtime::TableRegistry registry;
+        runtime::Table table;
+        table.logical_rows = 10;
+        registry.emplace("t", std::move(table));
+        auto ir = require_ir(source);
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE(result.has_value());
+        return result->rows();
+    };
+
+    CHECK(rows("t[head 3];") == 3);
+    CHECK(rows("t[tail 3];") == 3);
+    CHECK(rows("t[tail 30];") == 10);
+    CHECK(rows("t[tail 0];") == 0);
+    CHECK(rows("t[filter 1 == 1][head 3];") == 3);
+    CHECK(rows("t[filter 1 == 1][tail 3];") == 3);
+    CHECK(rows("t[filter 1 == 0][tail 3];") == 0);
+}
+
 TEST_CASE("Interpret grouped tail keeps last rows per group in encounter order") {
     runtime::Table table;
     table.add_column("symbol", Column<std::string>{"A", "B", "A", "A", "B"});
@@ -18126,7 +18147,8 @@ TEST_CASE("contains_fragments respects line feeds with dynamic and computed patt
     }
 }
 
-TEST_CASE("native regex applies pattern columns and reports invalid patterns", "[interpreter][regex]") {
+TEST_CASE("native regex applies pattern columns and reports invalid patterns",
+          "[interpreter][regex]") {
     runtime::Table t;
     t.add_column("value", Column<std::string>{"a12", "é", "foo\nbar", ""});
     t.add_column("pat", Column<std::string>{"([0-9]+)", "^.", "foo.*bar", "^$"});

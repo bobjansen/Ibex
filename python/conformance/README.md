@@ -106,7 +106,22 @@ The run fails on mismatches, baseline/collection failures, incomplete runs,
 zero passing comparisons, or regressions of previously passing queries in
 `required_pass_queries`. Explicitly unsupported features do not fail the run.
 
-Row order is checked by default. `unordered_tests` names individual tests whose
+Row order is checked wherever the plan specifies it. When a result differs
+from Polars only in row order, `conformance/order.py` walks the optimized plan:
+
+* A join, group-by, distinct or `unique` expression without `maintain_order`
+  leaves the order unspecified, and the rows are compared as a set.
+* A later sort, or a join with `maintain_order="left"` or `"right"`, requires
+  its key columns, or that side's columns, in the same sequence. Only rows that
+  tie on them may be reordered.
+* Everything else stays strict, including plan nodes the walk does not know and
+  sorts whose key columns are not in the output.
+
+Such a pass is reported as `matching_unspecified_order` with the columns it
+was held to; a reordering the plan does not allow is a mismatch marked
+`order_only`. Values, names, dtypes and the row multiset are always checked.
+
+`unordered_tests` names individual tests whose
 upstream assertions explicitly ignore order, with the reason recorded in each
 report. For tests that mix unordered groups with ordered windows or projections,
 the entry lists only the one-based collection ordinals that compare unordered groups.

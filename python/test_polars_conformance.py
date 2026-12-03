@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import polars as pl
 
+from conformance.order import row_order
 from conformance.plugin import classify, intercept
 from conformance.probe import Probe
 from conformance.run import support_regressions, upstream_digest
@@ -151,6 +152,84 @@ class ProbeTests(unittest.TestCase):
             with self.subTest(events=events):
                 self.assertEqual(classify({"pytest": "passed", "queries": [{"status": status} for status in events]}), expected)
         self.assertEqual(classify({"pytest": "failed", "queries": [{"status": "unsupported"}]}), "mismatch")
+
+
+class RowOrderTests(unittest.TestCase):
+    left = pl.LazyFrame({"k": [1, 2, 3], "v": [3, 1, 2]})
+    right = pl.LazyFrame({"k": [3, 2, 1], "w": [1, 1, 2]})
+
+    def check(self, expected, query):
+        for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+            with self.subTest(plan=query.explain(), flags=flags):
+                self.assertEqual(row_order(query, flags), expected)
+
+    def test_sources_and_row_operations_keep_the_order(self):
+        self.check(None, self.left)
+        self.check(None, self.left.filter(pl.col("v") > 1).with_columns(pl.col("v") + 1).head(2))
+        self.check(None, self.left.sort("v", maintain_order=True))
+        self.check(None, pl.concat([self.left, self.left]))
+
+    def test_operations_without_maintain_order_specify_none(self):
+        for how in ("inner", "left", "right", "full", "semi", "anti"):
+            self.check((), self.left.join(self.right, on="k", how=how))
+        self.check((), self.left.join(self.right, how="cross"))
+        self.check((), self.left.group_by("k").agg(pl.col("v").sum()))
+        self.check((), self.left.unique())
+        self.check((), self.left.select(pl.col("v").unique()))
+        self.check((), self.left.join(self.right, on="k").filter(pl.col("v") > 0).with_columns(x=1))
+        self.check((), pl.concat([self.left, self.left.unique()]))
+
+    def test_maintain_order_keeps_a_specified_input_order(self):
+        for how in ("left_right", "right_left"):
+            self.check(None, self.left.join(self.right, on="k", maintain_order=how))
+        self.check(("k", "v"), self.left.join(self.right, on="k", maintain_order="left"))
+        self.check(("w",), self.left.join(self.right, on="k", maintain_order="right"))
+        self.check(None, self.left.group_by("k", maintain_order=True).agg(pl.col("v").sum()))
+        self.check(None, self.left.unique(maintain_order=True))
+        grouped = self.left.group_by("k").agg(pl.col("v").sum())
+        self.check((), grouped.unique(maintain_order=True))
+        self.check((), grouped.join(self.right, on="k", maintain_order="left"))
+        self.check(("w",), grouped.join(self.right, on="k", maintain_order="right"))
+
+    def test_a_sort_orders_by_its_keys_only(self):
+        joined = self.left.join(self.right, on="k")
+        self.check(("w",), joined.sort("w"))
+        self.check(("w",), joined.sort("w", maintain_order=True))
+        self.check(("v", "w"), joined.sort("w").sort("v", maintain_order=True))
+        self.check(("w",), self.right.sort("w"))
+        self.check(("w",), joined.sort("w").select("w", "v"))
+        # With the key gone or replaced, the order cannot be checked.
+        self.check(None, joined.sort("w").select("v"))
+        self.check(None, joined.sort("w").with_columns(w=pl.col("v")))
+        self.check(None, joined.sort(pl.col("w") + 1))
+        self.check(None, joined.select(pl.col("v").sort()))
+
+    def test_probe_relaxes_only_what_the_plan_leaves_open(self):
+        def compare(query, candidate):
+            import ibex_pyarrow
+
+            engine = object()
+
+            def collect(frame, **kwargs):
+                if kwargs.get("engine") is engine:
+                    ibex_pyarrow.execute_pipeline("not executed by this bookkeeping test")
+                    return candidate
+                return frame.collect()
+
+            probe = Probe(collect)
+            with patch("conformance.probe.IbexEngine", return_value=engine), \
+                    patch.object(ibex_pyarrow, "execute_pipeline", return_value=None):
+                probe.collect(query)
+            return probe.events[0]["status"]
+
+        joined = self.left.join(self.right, on="k")
+        rows = joined.sort("w", "k").collect()
+        ties_swapped = rows[[1, 0, 2]]
+        self.assertEqual(compare(joined, rows.reverse()), "pass")
+        self.assertEqual(compare(joined, rows.with_columns(v=pl.col("v") + 1)), "mismatch")
+        self.assertEqual(compare(joined.sort("w"), ties_swapped), "pass")
+        self.assertEqual(compare(joined.sort("w"), rows.reverse()), "mismatch")
+        self.assertEqual(compare(self.left, self.left.collect().reverse()), "mismatch")
 
 
 class PinTests(unittest.TestCase):

@@ -8,7 +8,7 @@ name: Python wheels
 #   prerelease, so a machine without a compiler can install the current main:
 #     pip install --pre ibex-polars --find-links https://github.com/<repo>/releases/expanded_assets/wheels-latest
 # - release.yml calls this and attaches the wheels to the tagged release.
-# - Run it by hand to build any ref, optionally with macOS (Apple silicon).
+# - Run it by hand to build any ref.
 
 on:
   push:
@@ -34,11 +34,6 @@ on:
         description: "Git ref to build (default: the selected branch)"
         required: false
         type: string
-      macos:
-        description: Also build macOS arm64 wheels
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -48,27 +43,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  matrix:
-    runs-on: ubuntu-latest
-    outputs:
-      include: ${{ steps.set.outputs.include }}
-    steps:
-      - id: set
-        env:
-          MACOS: ${{ inputs.macos || false }}
-        run: |
-          include='[{"os":"ubuntu-24.04","platform":"linux-x86_64"},{"os":"windows-latest","platform":"windows-x86_64"}'
-          if [ "$MACOS" = "true" ]; then
-            include="$include"',{"os":"macos-15","platform":"macos-arm64"}'
-          fi
-          echo "include=$include]" >> "$GITHUB_OUTPUT"
-
   wheels:
-    needs: matrix
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.matrix.outputs.include) }}
+        include:
+          - { os: ubuntu-24.04, platform: linux-x86_64 }
+          - { os: windows-latest, platform: windows-x86_64 }
+          - { os: macos-15, platform: macos-arm64 }
 
     runs-on: ${{ matrix.os }}
 

@@ -7,8 +7,8 @@ DataFrame.
 ## Install
 
 Prebuilt `ibex-polars` wheels cover Python 3.11–3.14 on Linux x86_64
-(glibc 2.28+) and Windows x86_64; no compiler is needed. Install the v0.5.2
-release:
+(glibc 2.28+), Windows x86_64 and, from v0.5.3, macOS 15+ on Apple silicon; no
+compiler is needed. Install the v0.5.2 release:
 
 ```bash
 pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.2
@@ -38,7 +38,7 @@ result = (
 
 Queries the engine cannot run raise an error instead of silently falling back
 to Polars. [The engine README](ibex_polars/README.md) covers what is
-supported, writing results with `sink_parquet`, and macOS wheels.
+supported and writing results with `sink_parquet`.
 
 ## Performance
 

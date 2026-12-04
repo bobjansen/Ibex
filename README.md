@@ -598,7 +598,8 @@ result = query.collect(engine=engine)
 Reuse the Engine and query to retain prepared resident inputs; every collection
 executes again. Unsupported plans fail explicitly. The experiment pins
 Polars 2.2.0 and its private plan visitor. Prebuilt `ibex-polars` wheels
-(Linux x86_64, Windows x86_64) install without a compiler:
+(Linux x86_64, Windows x86_64, and macOS Apple silicon from v0.5.3) install
+without a compiler:
 `pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.2`.
 See
 [scope and setup](python/ibex_polars/README.md) and

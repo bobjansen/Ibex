@@ -27,8 +27,10 @@ writes, cloud storage, and file objects. Use the eager sink with IbexEngine.
 
 ## Install
 
-Prebuilt wheels cover Python 3.11–3.14 on Linux x86_64 (glibc 2.28+) and
-Windows x86_64; no compiler is needed. Install the v0.5.2 release:
+Prebuilt wheels cover Python 3.11–3.14 on Linux x86_64 (glibc 2.28+), Windows
+x86_64 and macOS 15+ on Apple silicon; no compiler is needed. macOS wheels are
+in `wheels-latest` (below) and in releases from v0.5.3. Install the v0.5.2
+release:
 
 ```bash
 pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.2
@@ -45,9 +47,6 @@ pip install --pre ibex-polars --find-links https://github.com/bobjansen/Ibex/rel
 
 Its wheels carry development versions (such as `0.5.3.dev12`), and pip skips
 those unless given `--pre`.
-
-macOS (Apple silicon) wheels are built only on request, by running the
-"Python wheels" workflow by hand with the macOS option.
 
 The wheel bundles the native bridge and its Arrow/Parquet libraries and pulls
 in `polars==2.2.0`, `pyarrow` and `numpy`. To build one from a checkout

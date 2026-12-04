@@ -128,10 +128,17 @@ jobs:
           echo "CMAKE_ARGS=-DCMAKE_TOOLCHAIN_FILE=$vcpkg_root/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md" >> "$GITHUB_ENV"
           # pyproject builds in <drive>:/ibx/<tag>, outside the checkout, so
           # the base directory is the drive root (e.g. D:\).
+          # Identify cl.exe by its contents. Jobs land on different runner image
+          # versions that ship the same toolset, and ccache's default check (size
+          # and mtime) then misses the whole restored cache: 20-30 minutes for
+          # the first wheel instead of 4.
           {
             echo "CMAKE_GENERATOR=Ninja"
             echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE:0:3}"
+            echo "CCACHE_COMPILERCHECK=content"
           } >> "$GITHUB_ENV"
+          # The statistics travel with the cache; report this job's alone.
+          ccache --zero-stats
 
       - name: Install ccache (macOS)
         if: runner.os == 'macOS'

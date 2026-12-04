@@ -53,9 +53,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, platform: linux-x86_64 }
-          - { os: windows-latest, platform: windows-x86_64 }
-          - { os: macos-15, platform: macos-arm64 }
+          - { os: ubuntu-24.04, platform: linux-x86_64, ccache: linux-x86_64-clang }
+          - { os: windows-latest, platform: windows-x86_64, ccache: windows-x86_64 }
+          - { os: macos-15, platform: macos-arm64, ccache: macos-arm64 }
 
     runs-on: ${{ matrix.os }}
 
@@ -82,16 +82,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: wheels-ccache-${{ matrix.platform }}-${{ github.sha }}
-          restore-keys: wheels-ccache-${{ matrix.platform }}-
+          key: wheels-ccache-${{ matrix.ccache }}-${{ github.sha }}
+          restore-keys: wheels-ccache-${{ matrix.ccache }}-
 
       # The Linux builds run in the manylinux container, which sees the runner's
-      # filesystem under /host. This replaces pyproject's Linux environment.
+      # filesystem under /host. This replaces pyproject's Linux environment, so
+      # it repeats the compiler settings from there.
       - name: Point the manylinux container at the cache
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          echo "CIBW_ENVIRONMENT_LINUX=CCACHE_DIR=/host$CCACHE_DIR CCACHE_MAXSIZE=$CCACHE_MAXSIZE CCACHE_BASEDIR=/project CMAKE_BUILD_PARALLEL_LEVEL=4" >> "$GITHUB_ENV"
+          compiler="CC=/opt/clang/bin/clang CXX=/opt/clang/bin/clang++ CMAKE_ARGS=-DIBEX_ZSTD_C_COMPILER=/opt/rh/gcc-toolset-14/root/usr/bin/gcc"
+          echo "CIBW_ENVIRONMENT_LINUX=$compiler CCACHE_DIR=/host$CCACHE_DIR CCACHE_MAXSIZE=$CCACHE_MAXSIZE CCACHE_BASEDIR=/project CMAKE_BUILD_PARALLEL_LEVEL=4" >> "$GITHUB_ENV"
 
       # Compiler launchers (ccache) need a single-config generator, so build
       # with Ninja inside the MSVC developer environment instead of the

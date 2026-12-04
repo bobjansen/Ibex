@@ -97,11 +97,20 @@ build-frontend = "build"
 test-command = "python {project}/python/test_wheel_smoke.py"
 
 [tool.cibuildwheel.linux]
-manylinux-x86_64-image = "manylinux_2_28"
+# The Linux wheels are built with Clang, which runs the engine's hot loops
+# faster than the image's GCC. The image is pinned by date because
+# cibuildwheel's own pin predates manylinux-install-clang; bump it and the
+# Clang version below by hand.
+manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64:2026.11.21-1"
 archs = ["x86_64"]
-# Every Python version rebuilds the same Arrow; ccache makes versions 2..N cheap.
-before-all = "dnf install -y epel-release && dnf install -y ccache || true"
-environment = { CCACHE_BASEDIR = "/project", CCACHE_DIR = "/project/.ccache-wheel", CMAKE_BUILD_PARALLEL_LEVEL = "4" }
+# Parquet builds zstd with GCC even under Clang, which decompresses faster. If
+# that GCC is not found the build silently uses Clang for zstd too, so check it
+# here. Every Python version rebuilds the same Arrow; ccache makes versions 2..N
+# cheap.
+before-all = "dnf install -y epel-release && dnf install -y ccache && manylinux-install-clang -v 21.1.8.1 && /opt/clang/bin/clang --version && /opt/rh/gcc-toolset-14/root/usr/bin/gcc --version | grep 'Free Software Foundation'"
+# .github/workflows/wheels.yml replaces this environment; keep the compiler
+# settings there in step.
+environment = { CC = "/opt/clang/bin/clang", CXX = "/opt/clang/bin/clang++", CMAKE_ARGS = "-DIBEX_ZSTD_C_COMPILER=/opt/rh/gcc-toolset-14/root/usr/bin/gcc", CCACHE_BASEDIR = "/project", CCACHE_DIR = "/project/.ccache-wheel", CMAKE_BUILD_PARALLEL_LEVEL = "4" }
 
 [tool.cibuildwheel.macos]
 archs = ["arm64"]

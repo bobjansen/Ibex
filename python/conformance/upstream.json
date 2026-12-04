@@ -6308,6 +6308,10 @@
     "tests/unit/sql/test_catalogs.py::test_create_catalog_table_as_select_not_serializable": "Fails against Polars itself under the harness."
   },
   "unordered_tests": {
+    "tests/unit/operations/test_join.py::test_join_preserve_order_left": {
+      "queries": [5],
+      "reason": "A right join keeping the left order leaves the unmatched right rows in any order, as upstream's own assertion allows; Polars streaming returns both."
+    },
     "tests/unit/lazyframe/test_sort_collapse.py::test_sort_node_collapse[False-False-col0-col0]": "Upstream checks row order only when both sorts maintain order; the projection drops the sort keys.",
     "tests/unit/lazyframe/test_sort_collapse.py::test_sort_node_collapse[False-False-col0-col1]": "Upstream checks row order only when both sorts maintain order; the projection drops the sort keys.",
     "tests/unit/lazyframe/test_sort_collapse.py::test_sort_node_collapse[False-False-col1-col0]": "Upstream checks row order only when both sorts maintain order; the projection drops the sort keys.",

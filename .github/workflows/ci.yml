@@ -125,9 +125,13 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Test
+        env:
+          # The `slow` label is interpreter-codegen parity, about 16 minutes in
+          # a sanitized Debug build. The Release legs run it.
+          CTEST_EXCLUDE_LABEL: ${{ matrix.build_type == 'Debug' && '-LE slow' || '' }}
         run: |
           # Everything except the known wall-clock-timing flake, fail-fast.
-          ctest --test-dir build --output-on-failure --parallel 4 \
+          ctest --test-dir build --output-on-failure --parallel 4 $CTEST_EXCLUDE_LABEL \
             -E '^StreamBuffered feeds a TimeBucket stream from a producer thread$'
           # The StreamBuffered producer-thread test is a macOS timing race, not
           # a logic bug — retry just it so a transient miss doesn't fail CI.

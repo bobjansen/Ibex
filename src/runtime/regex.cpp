@@ -4,8 +4,18 @@
 #include <ibex/runtime/regex.hpp>
 
 #include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
 #include <list>
+#include <memory>
+#include <optional>
 #include <re2/re2.h>
+#include <re2/stringpiece.h>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace ibex::runtime {
@@ -24,7 +34,7 @@ void expand(std::string& out, std::string_view replacement, const re2::RE2& rege
     while (!replacement.empty()) {
         const auto dollar = replacement.find('$');
         out.append(replacement.substr(0, dollar));
-        if (dollar == replacement.npos)
+        if (dollar == std::string_view::npos)
             break;
         replacement.remove_prefix(dollar + 1);
         if (replacement.starts_with('$')) {
@@ -40,11 +50,11 @@ void expand(std::string& out, std::string_view replacement, const re2::RE2& rege
             while (end < replacement.size() && capture_name_byte(replacement[end]))
                 ++end;
         }
-        if (end == replacement.npos || end == 0) {
+        if (end == std::string_view::npos || end == 0) {
             out.push_back('$');
             continue;
         }
-        auto name = replacement.substr(braces ? 1 : 0, end - (braces ? 1 : 0));
+        const auto name = replacement.substr(braces ? 1 : 0, end - (braces ? 1 : 0));
         replacement.remove_prefix(end + (braces ? 1 : 0));
         std::size_t index = 0;
         if (name.empty())
@@ -67,7 +77,7 @@ void expand(std::string& out, std::string_view replacement, const re2::RE2& rege
 bool is_fragment_regex(std::string_view pattern) {
     while (!pattern.empty()) {
         const auto at = pattern.find_first_of(R"(.^$*+?{}[]\()|)");
-        if (at == pattern.npos)
+        if (at == std::string_view::npos)
             return true;
         pattern.remove_prefix(at);
         if (!pattern.starts_with(".*"))
@@ -144,8 +154,8 @@ auto replace_regex(const CompiledRegex& regex, std::string_view text, std::strin
     bool matched = false;
     while (limit != 0 && regex->Match(input, pos, input.size(), re2::RE2::UNANCHORED, groups.data(),
                                       static_cast<int>(groups.size()))) {
-        auto begin = static_cast<std::size_t>(groups[0].data() - input.data());
-        auto end = begin + groups[0].size();
+        const auto begin = static_cast<std::size_t>(groups[0].data() - input.data());
+        const auto end = begin + groups[0].size();
         if (!matched || end != emitted || begin != end) {
             out.append(text.substr(emitted, begin - emitted));
             expand(out, replacement, *regex, groups);

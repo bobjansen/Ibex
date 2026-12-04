@@ -1,0 +1,27 @@
+name: Checks
+
+# Seconds-long checks that read documentation too, so they run on every push.
+# ci.yml, adbc.yml and wheels.yml skip pushes that only touch documentation.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  spdx-headers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check SPDX license headers
+        run: python3 scripts/spdx-headers.py --check
+
+  bundled-io-imports:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check bundled I/O examples use imports
+        run: ./scripts/check-bundled-io-imports.sh

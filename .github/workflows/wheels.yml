@@ -13,6 +13,11 @@ name: Python wheels
 on:
   push:
     branches: [main]
+    # A push is skipped only if every file it changes matches. Anything else,
+    # including a new kind of file, runs. checks.yml covers documentation.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
     paths:
       - python/**

@@ -3,17 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    # A push is skipped only if every file it changes matches. Anything else,
+    # including a new kind of file, runs. checks.yml covers documentation.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
     branches: [main]
 
-jobs:
-  spdx-headers:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-      - name: Check SPDX license headers
-        run: python3 scripts/spdx-headers.py --check
+# A newer push to the same branch or pull request replaces the run before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
+jobs:
   ibex-dplyr:
     runs-on: ubuntu-24.04
     strategy:
@@ -320,6 +323,3 @@ jobs:
         run: |
           find src include tests tools -name '*.cpp' -o -name '*.hpp' | \
             xargs ./scripts/clang-format.sh --dry-run --Werror
-
-      - name: Check bundled I/O examples use imports
-        run: ./scripts/check-bundled-io-imports.sh

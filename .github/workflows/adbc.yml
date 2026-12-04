@@ -6,9 +6,19 @@ name: ADBC
 on:
   push:
     branches: [main, adbc, 'adbc-**']
+    # A push is skipped only if every file it changes matches. Anything else,
+    # including a new kind of file, runs. checks.yml covers documentation.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+# A newer push to the same branch or pull request replaces the run before it.
+concurrency:
+  group: adbc-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   # The plugin builds its driver manager from the pinned Apache release; the

@@ -43,6 +43,21 @@ if(IBEX_USE_CCACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_
     endif()
 endif()
 
+# Debug information is most of a Debug tree: every executable and plugin that
+# links the runtime carries its own copy. Compressed sections roughly halve
+# those files, and gdb and lldb read them as before. Set before any target so
+# the fetched dependencies get it too.
+option(IBEX_COMPRESS_DEBUG_INFO "Compress debug sections with zstd (ELF)" ON)
+if(IBEX_COMPRESS_DEBUG_INFO AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include(CheckLinkerFlag)
+    check_linker_flag(CXX "-gz=zstd" IBEX_HAS_GZ_ZSTD)
+    if(IBEX_HAS_GZ_ZSTD)
+        add_compile_options(
+            "$<$<AND:$<CONFIG:Debug,RelWithDebInfo>,$<COMPILE_LANGUAGE:C,CXX>>:-gz=zstd>")
+        add_link_options("$<$<CONFIG:Debug,RelWithDebInfo>:-gz=zstd>")
+    endif()
+endif()
+
 # Project options
 option(IBEX_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 option(IBEX_ENABLE_LTO "Enable link-time optimization in Release" OFF)

@@ -3653,6 +3653,33 @@ auto select_bounds(const std::vector<BoundsSpec>& specs, const std::vector<SetSp
     return selected;
 }
 
+/// Writes `rows.begin + i` to `out`, ascending, for each `i` below `rows.count`
+/// where `keeps(i)` is 1. Count first, then left-pack with an unconditional
+/// store.
+///
+/// `keeps` returns 0 or 1 and must not use `&&`, `||` or a per-row null test:
+/// GCC 14, which builds the Linux wheels, compiled that form to a conditional
+/// jump per row, which made PDS-H q04 (63% kept) 1.3x slower than with Clang.
+template <typename Keeps>
+void pack_kept_rows(RowRange rows, Selection& out, Keeps keeps) {
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < rows.count; ++i) {
+        kept += keeps(i);
+    }
+    // One slot of slack so the unconditional store below always lands
+    // in-bounds, including on the final rejected row. Every slot below `kept`
+    // is written, so there is nothing to zero first.
+    out.resize(kept + 1);
+    auto* const dst = out.data();
+    const std::size_t begin = rows.begin;
+    std::size_t pos = 0;
+    for (std::size_t i = 0; i < rows.count; ++i) {
+        dst[pos] = begin + i;
+        pos += keeps(i);
+    }
+    out.resize(kept);
+}
+
 /// One range's survivors of `conjunct`, as ascending SOURCE row indices.
 ///
 /// `compute_mask` produces a DENSE mask under a non-whole range, so mask row i
@@ -3667,26 +3694,15 @@ auto select_conjunct_range(const ir::Expr& conjunct, const Table& input,
     if (!mask) {
         return std::unexpected(mask.error());
     }
-    const std::size_t n = rows.count;
-    const auto* valid = mask->valid ? mask->valid->data() : nullptr;
     const auto* values = mask->value.data();
-    const auto keeps = [&](std::size_t i) {
-        return values[i] != 0 && (valid == nullptr || valid[i] != 0);
-    };
-
-    std::size_t kept = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        kept += static_cast<std::size_t>(keeps(i));
+    if (!mask->valid) {
+        pack_kept_rows(rows, out, [values](std::size_t i) { return std::size_t{values[i] != 0}; });
+    } else {
+        const auto* valid = mask->valid->data();
+        pack_kept_rows(rows, out, [values, valid](std::size_t i) {
+            return std::size_t{values[i] != 0} & std::size_t{valid[i] != 0};
+        });
     }
-    // One slot of slack so the unconditional store below always lands
-    // in-bounds, including on the final rejected row.
-    out.assign(kept + 1, 0);
-    std::size_t pos = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        out[pos] = rows.begin + i;
-        pos += static_cast<std::size_t>(keeps(i));
-    }
-    out.resize(kept);
     return {};
 }
 

@@ -604,3 +604,42 @@ TEST_CASE("filter_selection: mixed policies and NaN-only bounds agree across wor
         }
     }
 }
+
+TEST_CASE("filter_selection: a column-against-column filter packs the surviving rows",
+          "[filter][selection]") {
+    // Nothing here fuses into a range, so the selection comes straight from the
+    // predicate's mask, with and without nulls. Sizes straddle the point where
+    // that pass splits into ranges.
+    for (const std::size_t rows : {std::size_t{1}, std::size_t{257}, std::size_t{300'000}}) {
+        for (const bool nullable : {false, true}) {
+            CAPTURE(rows, nullable);
+            std::vector<std::int64_t> left;
+            std::vector<std::int64_t> right;
+            runtime::ValidityBitmap validity(rows, true);
+            std::vector<std::size_t> expected;
+            for (std::size_t i = 0; i < rows; ++i) {
+                left.push_back(static_cast<std::int64_t>((i * 7919) % 101));
+                right.push_back(static_cast<std::int64_t>((i * 104'729) % 97));
+                const bool null = nullable && i % 5 == 0;
+                validity.set(i, !null);
+                if (!null && left.back() < right.back()) {
+                    expected.push_back(i);
+                }
+            }
+            runtime::Table table;
+            if (nullable) {
+                table.add_column("a", Column<std::int64_t>{std::move(left)}, std::move(validity));
+            } else {
+                table.add_column("a", Column<std::int64_t>{std::move(left)});
+            }
+            table.add_column("b", Column<std::int64_t>{std::move(right)});
+
+            const ir::Expr predicate{
+                .node = ir::CompareExpr{
+                    .op = ir::CompareOp::Lt,
+                    .left = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "a"}}),
+                    .right = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "b"}})}};
+            CHECK(select(table, {predicate}) == expected);
+        }
+    }
+}

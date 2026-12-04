@@ -8,13 +8,13 @@ DataFrame.
 
 Prebuilt `ibex-polars` wheels cover Python 3.11–3.14 on Linux x86_64
 (glibc 2.28+), Windows x86_64 and macOS 15+ on Apple silicon; no compiler is
-needed. Install the v0.5.3 release:
+needed. Install the v0.5.4 release:
 
 ```bash
-pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.3
+pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.4
 ```
 
-For another release, replace `v0.5.3` with its tag. To track the current
+For another release, replace `v0.5.4` with its tag. To track the current
 `main`, use `wheels-latest` instead and add `--pre`, since its wheels carry
 development versions. The wheel pulls in
 `polars==2.2.0`, `pyarrow` and `numpy`; the engine only works with that exact

@@ -19,10 +19,10 @@ Raw samples stay on the measuring machine; they are not versioned.
 ## Current figures: v0.5.1 (2026-12-04)
 
 Quote these. Ratios are geometric means of per-case IbexEngine time divided by
-Polars 2.2.0 streaming time, so below 1 means Ibex is faster. The published
-wheel (the v0.5.1 manylinux wheel, built with GCC) is what `pip install`
-gives you. The local build is a Clang Release build of the tag (`6d9f4986`).
-Later releases have not been re-measured.
+Polars 2.2.0 streaming time, so below 1 means Ibex is faster. The wheel
+columns are the published v0.5.1 manylinux wheel, built with GCC; the local
+build is a Clang Release build of the tag (`6d9f4986`). Later releases have not
+been re-measured. From v0.5.4 the Linux wheels are built with Clang.
 
 | Suite | Cases | Wheel, 8 cores | Ibex faster | Wheel, 1 core | Ibex faster | Local, 8 cores | Local, 1 core |
 |---|---:|---:|---:|---:|---:|---:|---:|

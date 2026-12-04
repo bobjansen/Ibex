@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 namespace ibex::runtime {
@@ -91,6 +93,31 @@ constexpr auto safe_iabs(T a) noexcept -> T {
     } else {
         return a;
     }
+}
+
+// Int64 arithmetic that wraps in two's complement instead of overflowing, and a
+// multiplication that reports overflow. Used in place of the GCC/Clang overflow
+// builtins, which MSVC does not have.
+constexpr auto wrapping_iadd(std::int64_t a, std::int64_t b) noexcept -> std::int64_t {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) + static_cast<std::uint64_t>(b));
+}
+
+constexpr auto wrapping_isub(std::int64_t a, std::int64_t b) noexcept -> std::int64_t {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) - static_cast<std::uint64_t>(b));
+}
+
+constexpr auto wrapping_imul(std::int64_t a, std::int64_t b) noexcept -> std::int64_t {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) * static_cast<std::uint64_t>(b));
+}
+
+/// `value * scale` for a positive `scale`, or nothing if it does not fit.
+constexpr auto checked_scale(std::int64_t value, std::int64_t scale) noexcept
+    -> std::optional<std::int64_t> {
+    if (value > std::numeric_limits<std::int64_t>::max() / scale ||
+        value < std::numeric_limits<std::int64_t>::min() / scale) {
+        return std::nullopt;
+    }
+    return value * scale;
 }
 
 }  // namespace ibex::runtime

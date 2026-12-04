@@ -34,6 +34,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -673,10 +674,10 @@ inline auto timestamp_to_nanoseconds(const arrow::DataType& type) {
                                : unit == arrow::TimeUnit::MICRO ? 1'000
                                                                 : 1;
     return [scale](std::int64_t value) {
-        std::int64_t nanos;
-        if (__builtin_mul_overflow(value, scale, &nanos))
+        const auto nanos = ibex::runtime::checked_scale(value, scale);
+        if (!nanos)
             throw std::runtime_error("parquet::read: timestamp outside the Int64 nanosecond range");
-        return ibex::Timestamp{nanos};
+        return ibex::Timestamp{*nanos};
     };
 }
 

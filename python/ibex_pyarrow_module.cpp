@@ -1482,13 +1482,13 @@ auto temporal_arithmetic(char op, std::int64_t unit) -> ibex::runtime::ExternCol
                 } else {
                     switch (op) {
                         case '+':
-                            (void)__builtin_add_overflow(x, y, &ticks);
+                            ticks = ibex::runtime::wrapping_iadd(x, y);
                             break;
                         case '-':
-                            (void)__builtin_sub_overflow(x, y, &ticks);
+                            ticks = ibex::runtime::wrapping_isub(x, y);
                             break;
                         case '*':
-                            (void)__builtin_mul_overflow(x, y, &ticks);
+                            ticks = ibex::runtime::wrapping_imul(x, y);
                             break;
                         default:
                             valid = y != 0;
@@ -1502,8 +1502,10 @@ auto temporal_arithmetic(char op, std::int64_t unit) -> ibex::runtime::ExternCol
                 validity->set(row, false);
             }
             if constexpr (!Ratio) {
-                if (__builtin_mul_overflow(ticks, unit, &ticks))
+                const auto scaled = ibex::runtime::checked_scale(ticks, unit);
+                if (!scaled)
                     return std::unexpected("temporal result outside the Int64 nanosecond range");
+                ticks = *scaled;
             }
             output.push_back(ticks);
         }
@@ -1574,7 +1576,7 @@ PyObject* py_bind_time_bucket(PyObject*, PyObject* params) {
             ibex::Column<std::int64_t> output;
             output.reserve(rows);
             std::int64_t previous = 0;
-            __int128_t phase = offset;
+            ibex::Int128 phase = offset;
             for (std::size_t row = 0; row < rows; ++row) {
                 const auto t = (**times)[row];
                 if (row == 0 || (grouped && (**positions)[row] == 0)) {
@@ -1584,28 +1586,28 @@ PyObject* py_bind_time_bucket(PyObject*, PyObject* params) {
                         const sys_time<nanoseconds> instant{nanoseconds{t}};
                         const auto info = zone->get_info(floor<seconds>(instant));
                         const auto shift = duration_cast<nanoseconds>(info.offset).count();
-                        const __int128_t local = static_cast<__int128_t>(t) + shift;
+                        const ibex::Int128 local = static_cast<ibex::Int128>(t) + shift;
                         const auto remainder = (local % width + width) % width;
                         // The offset at the input instant identifies the correct
                         // occurrence of an ambiguous local boundary during a fold.
-                        const auto truncated = static_cast<__int128_t>(t) - remainder;
+                        const auto truncated = static_cast<ibex::Int128>(t) - remainder;
                         if (truncated < INT64_MIN ||
                             floor<seconds>(sys_time<nanoseconds>{
                                 nanoseconds{static_cast<std::int64_t>(truncated)}}) < info.begin)
                             return std::unexpected(
                                 "time bucket anchor crosses a timezone transition");
-                        phase = static_cast<__int128_t>(offset) - shift;
+                        phase = static_cast<ibex::Int128>(offset) - shift;
                     }
 #endif
                 } else if (t < previous) {
                     return std::unexpected(grouped ? "input data is not sorted" : unsorted);
                 }
                 previous = t;
-                const auto delta = static_cast<__int128_t>(t) - phase;
+                const auto delta = static_cast<ibex::Int128>(t) - phase;
                 auto remainder = (delta % width + width) % width;
                 if (right_closed && remainder == 0)
                     remainder = width;
-                const auto lower = static_cast<__int128_t>(t) - remainder;
+                const auto lower = static_cast<ibex::Int128>(t) - remainder;
                 if (lower < INT64_MIN || lower + width > INT64_MAX)
                     return std::unexpected(
                         "time bucket boundary outside the Int64 nanosecond range");

@@ -47,11 +47,12 @@
 
   <section class="section">
     <p class="section-label">Status</p>
-    <h2>Experimental, built from source</h2>
+    <h2>Experimental, with prebuilt wheels</h2>
     <p>
       The engine runs every query of the
       <a href="https://github.com/pola-rs/polars-benchmark" target="_blank" rel="noopener">PDS-H benchmark</a>
-      unchanged, with results that match Polars in full. It is still
+      with results that match Polars in full; the published timings fix a bug
+      in upstream Q16 for both engines. It is still
       experimental, and the adapter is pinned to <strong>Polars 2.2.0</strong>,
       because it reads Polars' internal plan format, which can change between
       releases.

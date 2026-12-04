@@ -603,22 +603,19 @@ Polars 2.2.0 and its private plan visitor. Prebuilt `ibex-polars` wheels
 See
 [scope and setup](python/ibex_polars/README.md) and
 [resident-table measurements](python/performance.md#resident-grouped-mean-through-ibexengine).
-The [PDS-H comparison](python/performance.md#pds-h-through-ibexengine-scale-10) runs all 22 unchanged
-upstream queries on SF10 through the engine; every result matches Polars,
-including row order and dtypes. Against Polars 2.2 streaming, re-run in the
-same sitting (2026-11-28, `f6fb69f4`, i7-13700 locked at 3.2 GHz), the
-geometric mean of per-query time ratios is **0.97× at eight threads** and
-**0.93× at one thread** (below 1 means Ibex is faster). Ibex is faster on
-10/22 queries at eight threads and 14/22 at one; the largest remaining
-eight-thread gaps are Q16 (1.40×), Q21 (1.18×) and Q09 (1.12×). Polars 2.2
-is itself about 5% faster than 2.1 on these queries, which accounts for the
-change from 0.92× and 0.88× against 2.1. On the h2o db-benchmark's
-in-memory 10M-row frames, the
-[groupby](python/performance.md#h2o-groupby-through-ibexengine) geomeans
-are **0.54–0.69× at eight threads** and **0.38–0.55× at one** across the
-five datasets. The [joins](python/performance.md#h2o-joins-through-ibexengine)
-are **1.13×** and **0.78×**: the small and medium inner joins still lose at
-eight threads.
+The [PDS-H comparison](python/performance.md#pds-h-through-ibexengine-scale-10) runs all 22
+upstream queries on SF10 through the engine, with a fix for a bug in upstream
+Q16 applied to both engines; every result matches Polars, including row order
+and dtypes (Q11 may reorder ties). With the published v0.5.1 Linux wheel
+against Polars 2.2.0 streaming (2026-12-04, i7-13700 locked at 3.2 GHz), the
+geometric mean of per-query time ratios is **0.99× on eight cores** and
+**0.97× on one** (below 1 means Ibex is faster). Ibex is faster on 11/22
+queries on eight cores and 12/22 on one; the largest eight-core gaps are Q16
+(1.40×), Q04 (1.37×) and Q21 (1.25×). On the h2o db-benchmark's in-memory
+10M-row frames, [groupby](python/performance.md#h2o-groupby-through-ibexengine)
+is **0.65×** on eight cores and **0.47×** on one, and
+[joins](python/performance.md#h2o-joins-through-ibexengine) are **1.16×** and
+**0.79×**: the small and medium inner joins lose on eight cores.
 
 ## IPython and Jupyter
 

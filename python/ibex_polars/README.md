@@ -177,16 +177,11 @@ cost; prepared collections cache the plan/bindings. Join benchmarks report
 preparation separately from hot execution/export timings. Polars scheduling
 hints are not forwarded to native scheduling.
 
-Native substring uses bounded codepoint scans without an offset array. Paired
-SF10 Q22 collections improve from 536 to 385 ms at eight threads and from
-1,193 to 1,030 ms at one thread, with complete result equality. See the
-[PDS-H performance summary](../performance.md#pds-h-through-ibexengine-scale-10) for measurements.
-The complete 22-query suite has geometric-mean runtime ratios versus
-streaming Polars of 1.10× at one thread and 1.37× at eight; versus in-memory
-Polars, the ratios are 0.84× and 1.02×. Every measured result matches.
-The later Q10 follow-up preserves original floating-key labels while enabling
-streaming aggregation, improving paired medians 1,172 → 719 ms at eight
-threads and 4,136 → 3,966 ms at one. The suite ratios above predate that change.
+With the published v0.5.1 Linux wheel against Polars 2.2.0 streaming, PDS-H at
+scale 10 takes 0.99× Polars' time on eight cores and 0.97× on one (geometric
+means; Q16 has an upstream bug fixed for both engines). See the
+[performance summary](../performance.md#pds-h-through-ibexengine-scale-10) for
+per-query and h2o measurements.
 
 ## Python functions (UDFs)
 

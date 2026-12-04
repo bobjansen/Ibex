@@ -42,14 +42,14 @@ supported and writing results with `sink_parquet`.
 
 ## Performance
 
-With the published v0.5.1 Linux wheel, on 8 cores and on 1, against Polars
+With the published v0.5.4 Linux wheel, on 8 cores and on 1, against Polars
 2.2.0's streaming engine:
 
-- **PDS-H** (TPC-H style, scale factor 10, 22 queries): about level, at 0.99×
-  and 0.97× Polars' time. Every result matches Polars. Both engines run Q16
-  with a fix for a bug in the upstream query.
-- **h2o group-by** (10M rows): faster, at 0.65× and 0.47×.
-- **h2o joins** (10M rows): mixed, at 1.16× and 0.79×.
+- **PDS-H** (TPC-H style, scale factor 10, 22 queries): slightly faster, at
+  0.95× and 0.92× Polars' time. Every result matches Polars. Both engines run
+  Q16 with a fix for a bug in the upstream query.
+- **h2o group-by** (10M rows): faster, at 0.62× and 0.45×.
+- **h2o joins** (10M rows): mixed, at 1.13× and 0.79×.
 
 These are geometric means of per-query time ratios and exclude IbexEngine's
 one-off preparation of each query. The [performance summary](performance.md)

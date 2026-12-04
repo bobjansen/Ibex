@@ -606,15 +606,15 @@ See
 The [PDS-H comparison](python/performance.md#pds-h-through-ibexengine-scale-10) runs all 22
 upstream queries on SF10 through the engine, with a fix for a bug in upstream
 Q16 applied to both engines; every result matches Polars, including row order
-and dtypes (Q11 may reorder ties). With the published v0.5.1 Linux wheel
+and dtypes (Q11 may reorder ties). With the published v0.5.4 Linux wheel
 against Polars 2.2.0 streaming (2026-12-04, i7-13700 locked at 3.2 GHz), the
-geometric mean of per-query time ratios is **0.99× on eight cores** and
-**0.97× on one** (below 1 means Ibex is faster). Ibex is faster on 11/22
-queries on eight cores and 12/22 on one; the largest eight-core gaps are Q16
-(1.40×), Q04 (1.37×) and Q21 (1.25×). On the h2o db-benchmark's in-memory
+geometric mean of per-query time ratios is **0.95× on eight cores** and
+**0.92× on one** (below 1 means Ibex is faster). Ibex is faster on 11/22
+queries on eight cores and 14/22 on one; the largest eight-core gaps are Q16
+(1.37×), Q09 (1.14×) and Q21 (1.13×). On the h2o db-benchmark's in-memory
 10M-row frames, [groupby](python/performance.md#h2o-groupby-through-ibexengine)
-is **0.65×** on eight cores and **0.47×** on one, and
-[joins](python/performance.md#h2o-joins-through-ibexengine) are **1.16×** and
+is **0.62×** on eight cores and **0.45×** on one, and
+[joins](python/performance.md#h2o-joins-through-ibexengine) are **1.13×** and
 **0.79×**: the small and medium inner joins lose on eight cores.
 
 ## IPython and Jupyter

@@ -177,8 +177,8 @@ cost; prepared collections cache the plan/bindings. Join benchmarks report
 preparation separately from hot execution/export timings. Polars scheduling
 hints are not forwarded to native scheduling.
 
-With the published v0.5.1 Linux wheel against Polars 2.2.0 streaming, PDS-H at
-scale 10 takes 0.99× Polars' time on eight cores and 0.97× on one (geometric
+With the published v0.5.4 Linux wheel against Polars 2.2.0 streaming, PDS-H at
+scale 10 takes 0.95× Polars' time on eight cores and 0.92× on one (geometric
 means; Q16 has an upstream bug fixed for both engines). See the
 [performance summary](../performance.md#pds-h-through-ibexengine-scale-10) for
 per-query and h2o measurements.

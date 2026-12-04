@@ -16,19 +16,19 @@ those cores, and both engines get the same budget (`IBEX_CORES` and
 `POLARS_MAX_THREADS`). Every result is checked against Polars before timing.
 Raw samples stay on the measuring machine; they are not versioned.
 
-## Current figures: v0.5.1 (2026-12-04)
+## Current figures: v0.5.4 (2026-12-04)
 
 Quote these. Ratios are geometric means of per-case IbexEngine time divided by
 Polars 2.2.0 streaming time, so below 1 means Ibex is faster. The wheel
-columns are the published v0.5.1 manylinux wheel, built with GCC; the local
-build is a Clang Release build of the tag (`6d9f4986`). Later releases have not
-been re-measured. From v0.5.4 the Linux wheels are built with Clang.
+columns are the published v0.5.4 manylinux wheel, built with Clang, which is
+what `pip install` gives you; the local build is a Clang Release build of the
+tag (`d187f241`), measured in the same sitting.
 
 | Suite | Cases | Wheel, 8 cores | Ibex faster | Wheel, 1 core | Ibex faster | Local, 8 cores | Local, 1 core |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| PDS-H, scale 10 | 22 | **0.99×** | 11/22 | **0.97×** | 12/22 | 0.95× (12/22) | 0.92× (14/22) |
-| H2O groupby, 10M rows, five data shapes | 50 | **0.65×** | 40/50 | **0.47×** | 45/50 | 0.62× (42/50) | 0.45× (45/50) |
-| H2O joins, 10M rows | 5 | **1.16×** | 2/5 | **0.79×** | 4/5 | 1.12× (2/5) | 0.80× (3/5) |
+| PDS-H, scale 10 | 22 | **0.95×** | 11/22 | **0.92×** | 14/22 | 0.95× (12/22) | 0.92× (16/22) |
+| H2O groupby, 10M rows, five data shapes | 50 | **0.62×** | 42/50 | **0.45×** | 45/50 | 0.60× (44/50) | 0.44× (45/50) |
+| H2O joins, 10M rows | 5 | **1.13×** | 2/5 | **0.79×** | 4/5 | 1.14× (2/5) | 0.82× (3/5) |
 
 PDS-H uses medians over six interleaved rounds; h2o uses each query's minimum
 of five runs after a warmup. Preparation is outside the timed collections.
@@ -192,31 +192,30 @@ quantile and +0.06% for standard deviation in 15 interleaved runs.
 ## PDS-H through `IbexEngine` (scale 10)
 
 Upstream `polars-benchmark` query functions (with the Q16 correction above) on
-upstream-generated Parquet. Published v0.5.1 wheel against Polars 2.2.0
+upstream-generated Parquet. Published v0.5.4 wheel against Polars 2.2.0
 streaming, 2026-12-04, locked at 3.2 GHz, six interleaved rounds; all 22
 answers match at both budgets, including row order and dtypes (Q11 may reorder
 ties).
 
 | Query | 8 threads | 1 thread | Query | 8 threads | 1 thread |
 |---|---:|---:|---|---:|---:|
-| Q01 | 0.95 | 0.85 | Q12 | 1.00 | 0.99 |
-| Q02 | 0.91 | 1.07 | Q13 | 0.73 | 0.67 |
-| Q03 | 1.00 | 0.95 | Q14 | 1.07 | 0.97 |
-| Q04 | 1.37 | 1.54 | Q15 | 0.99 | 0.97 |
-| Q05 | 1.05 | 0.98 | Q16 | 1.40 | 1.23 |
-| Q06 | 1.03 | 1.09 | Q17 | 0.99 | 1.07 |
-| Q07 | 1.05 | 0.95 | Q18 | 0.60 | 0.54 |
-| Q08 | 1.05 | 1.01 | Q19 | 1.01 | 1.05 |
-| Q09 | 1.16 | 1.02 | Q20 | 0.87 | 0.86 |
-| Q10 | 0.82 | 0.76 | Q21 | 1.25 | 1.16 |
-| Q11 | 0.70 | 0.77 | Q22 | 1.20 | 1.34 |
+| Q01 | 0.97 | 0.84 | Q12 | 0.96 | 0.98 |
+| Q02 | 0.84 | 1.07 | Q13 | 0.72 | 0.67 |
+| Q03 | 0.97 | 0.94 | Q14 | 1.09 | 0.98 |
+| Q04 | 1.00 | 1.14 | Q15 | 0.98 | 0.96 |
+| Q05 | 1.04 | 0.97 | Q16 | 1.37 | 1.15 |
+| Q06 | 0.90 | 0.91 | Q17 | 1.04 | 1.05 |
+| Q07 | 1.05 | 0.94 | Q18 | 0.59 | 0.52 |
+| Q08 | 1.05 | 0.99 | Q19 | 1.00 | 1.04 |
+| Q09 | 1.14 | 1.01 | Q20 | 0.86 | 0.85 |
+| Q10 | 0.81 | 0.75 | Q21 | 1.13 | 1.00 |
+| Q11 | 0.71 | 0.75 | Q22 | 1.02 | 1.15 |
 
-Geometric mean **0.99× at 8 threads** (faster on 11/22; summed medians 6.68 s
-against 6.77 s) and **0.97× at 1 thread** (12/22; 44.3 s against 47.1 s). The
-largest gaps at 8 threads are Q16 (1.40×, 88 ms against 63), Q04 (1.37×), Q21
-(1.25×), Q22 (1.20×) and Q09 (1.16×); at one thread Q04 (1.54×), Q22 (1.34×),
-Q16 (1.23×) and Q21 (1.16×). The local Clang build is closer on Q04: the wheel
-takes about 1.35× its time there.
+Geometric mean **0.95× at 8 threads** (faster on 11/22; summed medians 6.53 s
+against 6.83 s) and **0.92× at 1 thread** (14/22; 43.0 s against 47.7 s). The
+largest gaps at 8 threads are Q16 (1.37×, 87 ms against 64), Q09 (1.14×), Q21
+(1.13×) and Q14 (1.09×); at one thread Q22 (1.15×), Q16 (1.15×) and Q04
+(1.14×).
 
 For the native hand-written Ibex queries against Polars and DuckDB on AWS,
 see the [published benchmark snapshot](../benchmarking/aws/README.md#published-benchmark-snapshot).
@@ -225,32 +224,32 @@ see the [published benchmark snapshot](../benchmarking/aws/README.md#published-b
 
 The h2o db-benchmark's Polars groupby queries, unchanged, on resident 10M-row
 frames: `G1_1e7_*` with K groups per id column, one dataset with 5% nulls and
-one pre-sorted. Published v0.5.1 wheel against Polars 2.2.0 streaming,
+one pre-sorted. Published v0.5.4 wheel against Polars 2.2.0 streaming,
 2026-12-04, locked at 3.2 GHz; ratios of each question's minimum over five runs
 after a warmup, every answer validated. Each cell is **8 threads / 1 thread**.
 
 | Question | K=1e2 | K=1e2, 5% NA | K=1e2, sorted | K=1e1 | K=2e0 |
 |---|---:|---:|---:|---:|---:|
-| q1 sum v1 by id1 | 0.29 / 0.16 | 0.66 / 0.44 | 0.63 / 0.45 | 0.40 / 0.17 | 0.43 / 0.22 |
-| q2 sum v1 by id1:id2 | 0.53 / 0.26 | 0.79 / 0.62 | 0.64 / 0.33 | 0.35 / 0.16 | 0.54 / 0.18 |
-| q3 sum v1 mean v3 by id3 | 0.80 / 0.39 | 0.83 / 0.55 | 0.77 / 0.40 | 0.77 / 0.35 | 0.95 / 0.49 |
-| q4 mean v1:v3 by id4 | 0.60 / 0.39 | 0.89 / 0.71 | 0.61 / 0.39 | 0.64 / 0.40 | 0.79 / 0.50 |
-| q5 sum v1:v3 by id6 | 0.76 / 0.43 | 0.89 / 0.64 | 0.80 / 0.42 | 0.78 / 0.53 | 0.94 / 0.73 |
-| q6 median v3 sd v3 by id4 id5 | 0.55 / 0.53 | 0.68 / 0.63 | 0.59 / 0.53 | 0.37 / 0.55 | 0.46 / 0.73 |
-| q7 max v1 - min v2 by id3 | 0.99 / 0.51 | 1.07 / 0.67 | 1.01 / 0.50 | 0.92 / 0.49 | 1.03 / 0.60 |
-| q8 largest two v3 by id6 | 0.31 / 0.45 | 0.32 / 0.67 | 0.31 / 0.46 | 0.13 / 0.27 | 0.06 / 0.19 |
-| q9 regression v1 v2 by id2 id4 | 0.72 / 0.49 | 0.84 / 0.61 | 0.74 / 0.50 | 1.01 / 0.50 | 2.48 / 0.74 |
-| q10 sum v3 count by id1:id6 | 1.12 / 1.01 | 1.25 / 1.26 | 1.10 / 1.03 | 1.13 / 1.08 | 1.17 / 1.16 |
-| **geomean** | **0.61 / 0.42** | **0.78 / 0.66** | **0.68 / 0.48** | **0.55 / 0.39** | **0.65 / 0.47** |
+| q1 sum v1 by id1 | 0.32 / 0.17 | 0.52 / 0.38 | 0.58 / 0.52 | 0.41 / 0.19 | 0.38 / 0.24 |
+| q2 sum v1 by id1:id2 | 0.53 / 0.26 | 0.63 / 0.51 | 0.65 / 0.37 | 0.37 / 0.16 | 0.37 / 0.19 |
+| q3 sum v1 mean v3 by id3 | 0.77 / 0.39 | 0.84 / 0.49 | 0.81 / 0.39 | 0.70 / 0.32 | 0.91 / 0.46 |
+| q4 mean v1:v3 by id4 | 0.61 / 0.36 | 0.67 / 0.53 | 0.57 / 0.36 | 0.67 / 0.36 | 0.80 / 0.50 |
+| q5 sum v1:v3 by id6 | 0.70 / 0.42 | 0.76 / 0.50 | 0.71 / 0.42 | 0.77 / 0.51 | 0.90 / 0.68 |
+| q6 median v3 sd v3 by id4 id5 | 0.55 / 0.51 | 0.62 / 0.56 | 0.57 / 0.52 | 0.37 / 0.52 | 0.46 / 0.74 |
+| q7 max v1 - min v2 by id3 | 0.99 / 0.49 | 1.07 / 0.60 | 1.00 / 0.51 | 0.91 / 0.47 | 0.99 / 0.58 |
+| q8 largest two v3 by id6 | 0.30 / 0.45 | 0.30 / 0.55 | 0.30 / 0.44 | 0.13 / 0.27 | 0.06 / 0.18 |
+| q9 regression v1 v2 by id2 id4 | 0.62 / 0.42 | 0.77 / 0.52 | 0.76 / 0.44 | 0.88 / 0.43 | 1.35 / 0.46 |
+| q10 sum v3 count by id1:id6 | 1.10 / 1.09 | 1.19 / 1.20 | 1.17 / 1.12 | 1.17 / 1.09 | 1.17 / 1.24 |
+| **geomean** | **0.60 / 0.41** | **0.69 / 0.56** | **0.67 / 0.48** | **0.55 / 0.38** | **0.58 / 0.44** |
 
-Ibex is faster on 40 of the 50 eight-thread cells and 45 of the 50 one-thread
+Ibex is faster on 42 of the 50 eight-thread cells and 45 of the 50 one-thread
 cells. The consistent loss is q10, a sum and count keyed by all six id columns
-(1.01–1.26×); q7 is about level at eight threads (0.92–1.07×). The worst cell
-is q9 with two groups per id column at eight threads (2.48×). q8 (the two
-largest values per group) is where Ibex gains most. Polars 2.2's `corr` is null
-for a group without a complete pair and NaN wherever else it is undefined; Ibex
-matches that with the native `corr_or_nan`, which keeps q9 on the fused paired
-pass.
+(1.09–1.24×); q7 is about level at eight threads (0.91–1.07×). The worst cell
+is q9 with two groups per id column at eight threads (1.35×, 25 ms against 19).
+q8 (the two largest values per group) is where Ibex gains most. Polars 2.2's
+`corr` is null for a group without a complete pair and NaN wherever else it is
+undefined; Ibex matches that with the native `corr_or_nan`, which keeps q9 on
+the fused paired pass.
 
 ## h2o joins through `IbexEngine`
 
@@ -259,15 +258,15 @@ run and method as the groupby table:
 
 | Question | 8 threads | 1 thread |
 |---|---:|---:|
-| q1 small inner on int | 1.46 | 0.98 |
-| q2 medium inner on int | 1.43 | 1.07 |
-| q3 medium outer (left) on int | 0.88 | 0.58 |
-| q4 medium inner on factor | 1.41 | 0.96 |
-| q5 big inner on int | 0.83 | 0.51 |
-| **geomean** | **1.16** | **0.79** |
+| q1 small inner on int | 1.48 | 1.00 |
+| q2 medium inner on int | 1.51 | 1.09 |
+| q3 medium outer (left) on int | 0.77 | 0.58 |
+| q4 medium inner on factor | 1.36 | 0.95 |
+| q5 big inner on int | 0.80 | 0.50 |
+| **geomean** | **1.13** | **0.79** |
 
-The three small and medium inner joins lose at eight threads, by 12–13 ms each
-(q1: 38.8 ms against 26.6). A profile on 2026-11-28 showed that Ibex's probe is
+The three small and medium inner joins lose at eight threads, by 11–15 ms each
+(q1: 37.9 ms against 25.7). A profile on 2026-11-28 showed that Ibex's probe is
 cheaper than Polars', but the result is built in two serial steps: the native
 join gathers the right columns and returns left row numbers, then Polars
 filters the original frame's left columns. Most of the extra CPU is the

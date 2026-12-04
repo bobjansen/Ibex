@@ -90,7 +90,19 @@ IBEX_LIBS=(
 )
 
 TMPDIR_WORK="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_WORK"' EXIT
+# bash 3.2 (macOS) can abort on an error and still exit 0 once an EXIT trap has
+# run, so only a script that reached its last line may report success.
+completed=0
+cleanup() {
+    local status=$?
+    rm -rf "$TMPDIR_WORK"
+    if ((!completed && status == 0)); then
+        echo "parity: script stopped before running every case" >&2
+        status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
 # Each case's binary is deleted as soon as it has run. A debug binary statically
 # links the runtime (and Arrow, for the ADBC cases), so keeping all ~70 until
 # exit outgrew a tmpfs /tmp (7.8G) and failed the suite at link time with
@@ -141,8 +153,8 @@ for case_file in "$CASES_DIR"/*.ibex; do
         fail=1
         continue
     fi
-    "$CXX" "${EXTRA_CXXFLAGS[@]}" -std="$CXX_STD_FLAG" \
-        "${IBEX_INCS[@]}" "$cpp_file" "$STRUCTURED_RUNNER" "${IBEX_LIBS[@]}" "${EXTRA_LDFLAGS[@]}" -o "$bin_file"
+    "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" \
+        "${IBEX_INCS[@]}" "$cpp_file" "$STRUCTURED_RUNNER" "${IBEX_LIBS[@]}" ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} -o "$bin_file"
     if ! "$bin_file" "$case_file"; then
         echo "parity mismatch: $name" >&2
         fail=1
@@ -200,8 +212,8 @@ if [[ -d "$EFFECT_CASES_DIR" ]]; then
             EFFECT_LIBS=("$BUILD_DIR/libs/adbc/libibex_adbc.a" "$BUILD_DIR/src/interop/libibex_interop.a"
                 "$BUILD_DIR/libs/adbc/libibex_adbc_driver_manager.a" "${IBEX_LIBS[@]}" -ldl)
         fi
-        "$CXX" "${EXTRA_CXXFLAGS[@]}" -std="$CXX_STD_FLAG" "${EFFECT_INCS[@]}" "$cpp_file" \
-            "${EFFECT_LIBS[@]}" "${EXTRA_LDFLAGS[@]}" -o "$bin_file"
+        "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" "${EFFECT_INCS[@]}" "$cpp_file" \
+            "${EFFECT_LIBS[@]}" ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} -o "$bin_file"
         rm -f /tmp/ibex_parity_"$name"*
         if ! "$bin_file" >"$TMPDIR_WORK/effect_$name.compiled.out" 2>&1; then
             echo "parity mismatch: effect case $name — the transpiled program failed:" >&2
@@ -244,4 +256,5 @@ for marker in "$CASES_DIR"/*.unsupported; do
     fi
 done
 
+completed=1
 exit "$fail"

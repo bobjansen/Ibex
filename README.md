@@ -27,7 +27,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/bobjansen/Ibex/rel
 
 The installer downloads the release archive for your platform, verifies its
 checksum, unpacks it into `~/.ibex` (`%LOCALAPPDATA%\Programs\Ibex` on Windows)
-and puts `ibex` on your `PATH`. `IBEX_VERSION=v0.5.2` pins a release and
+and puts `ibex` on your `PATH`. `IBEX_VERSION=v0.5.3` pins a release and
 `IBEX_HOME` picks the directory. On Linux, `ibex` needs the system readline
 and curl libraries (`sudo apt install libreadline8t64 libcurl4t64`); the
 installer names them if they are missing.
@@ -598,9 +598,8 @@ result = query.collect(engine=engine)
 Reuse the Engine and query to retain prepared resident inputs; every collection
 executes again. Unsupported plans fail explicitly. The experiment pins
 Polars 2.2.0 and its private plan visitor. Prebuilt `ibex-polars` wheels
-(Linux x86_64, Windows x86_64, and macOS Apple silicon from v0.5.3) install
-without a compiler:
-`pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.2`.
+(Linux x86_64, Windows x86_64, macOS Apple silicon) install without a compiler:
+`pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.3`.
 See
 [scope and setup](python/ibex_polars/README.md) and
 [resident-table measurements](python/performance.md#resident-grouped-mean-through-ibexengine).

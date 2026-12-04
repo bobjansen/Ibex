@@ -63,17 +63,17 @@
     <h2>Install the wheel</h2>
     <p>
       Prebuilt wheels cover Python 3.11&ndash;3.14 on Linux x86_64
-      (glibc 2.28+), Windows x86_64 and macOS 15+ on Apple silicon (in
-      releases from v0.5.3); no compiler is needed. They bundle the
+      (glibc 2.28+), Windows x86_64 and macOS 15+ on Apple silicon; no
+      compiler is needed. They bundle the
       native bridge and its Arrow libraries, and pull in
       <code>polars==2.2.0</code>, <code>pyarrow</code> and <code>numpy</code>.
-      Install the v0.5.2 release:
+      Install the v0.5.3 release:
     </p>
-<pre><code>pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.2</code></pre>
+<pre><code>pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.5.3</code></pre>
     <p>
       Every tagged
       <a href="https://github.com/bobjansen/Ibex/releases" target="_blank" rel="noopener">release</a>
-      from v0.5.0 on attaches wheels; replace <code>v0.5.2</code> with the
+      from v0.5.0 on attaches wheels (macOS from v0.5.3); replace <code>v0.5.3</code> with the
       tag you want. To track the current <code>main</code>, use the
       <code>wheels-latest</code> prerelease, which CI rebuilds on every push
       to <code>main</code>:
@@ -81,7 +81,7 @@
 <pre><code>pip install --pre ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/wheels-latest</code></pre>
     <p>
       Its wheels carry development versions (such as
-      <code>0.5.3.dev12</code>), and pip skips those unless given
+      <code>0.5.4.dev12</code>), and pip skips those unless given
       <code>--pre</code>.
     </p>
     <p>

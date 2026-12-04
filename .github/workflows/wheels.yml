@@ -152,6 +152,25 @@ jobs:
           package-dir: python
           output-dir: wheelhouse
 
+      # Linux CI runs these suites against the source tree; macOS has no other
+      # leg that does, and the smoke test alone would not find a clash with
+      # pyarrow's libraries. Copied elsewhere so the installed wheel is tested.
+      - name: Test setup-python (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Test the installed wheel (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-test"
+          "$RUNNER_TEMP/wheel-test/bin/pip" install wheelhouse/*-cp312-*.whl
+          cp python/test_ibex_polars.py python/test_ibex_lazy.py python/bench_pdsh_engine.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          wheel-test/bin/python test_ibex_lazy.py
+          wheel-test/bin/python test_ibex_polars.py
+
       - name: ccache statistics
         if: always() && runner.os != 'Linux'
         shell: bash

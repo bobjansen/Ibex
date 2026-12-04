@@ -69,6 +69,15 @@ target_compile_definitions(ibex_pyarrow
         PY_SSIZE_T_CLEAN
 )
 
+# With Arrow linked in statically (libs/parquet), export only what Python and
+# Polars look up, so that none of its symbols meet pyarrow's.
+if(APPLE AND IBEX_ARROW_STATIC)
+    set(_ibex_exports "${CMAKE_CURRENT_SOURCE_DIR}/ibex_pyarrow.exports")
+    target_link_options(ibex_pyarrow PRIVATE "LINKER:-exported_symbols_list,${_ibex_exports}")
+    set_property(TARGET ibex_pyarrow APPEND PROPERTY LINK_DEPENDS "${_ibex_exports}")
+    unset(_ibex_exports)
+endif()
+
 set_target_properties(ibex_pyarrow PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/python"

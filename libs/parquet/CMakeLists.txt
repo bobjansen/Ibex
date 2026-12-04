@@ -98,8 +98,23 @@ FetchContent_Declare(
                    -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/patches/arrow-s3-module-only.patch
                    -P ${CMAKE_CURRENT_LIST_DIR}/../../cmake/ApplyPatchOnce.cmake
 )
-set(ARROW_BUILD_SHARED ON CACHE BOOL "" FORCE)
-set(ARROW_BUILD_STATIC OFF CACHE BOOL "" FORCE)
+# Static Arrow is for the macOS Python extension, which shares its process with
+# pyarrow's Arrow. Dyld merges exported weak symbols across all loaded images,
+# so two shared Arrows end up sharing state (the filesystem registry first:
+# "scheme 'file' is already registered"). Linked in statically behind the
+# extension's export list (python/ibex_pyarrow.exports), ours stays private.
+set(_ibex_arrow_static_default OFF)
+if(APPLE AND DEFINED SKBUILD AND IBEX_PARQUET_LOCAL_ONLY)
+    set(_ibex_arrow_static_default ON)
+endif()
+option(IBEX_ARROW_STATIC "Link Arrow and Parquet statically" ${_ibex_arrow_static_default})
+if(IBEX_ARROW_STATIC)
+    set(ARROW_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ARROW_BUILD_STATIC ON CACHE BOOL "" FORCE)
+else()
+    set(ARROW_BUILD_SHARED ON CACHE BOOL "" FORCE)
+    set(ARROW_BUILD_STATIC OFF CACHE BOOL "" FORCE)
+endif()
 # Shared libraries require PIC; set it ourselves so Arrow's own CMakeLists
 # doesn't have to warn and flip it on for us.
 set(ARROW_POSITION_INDEPENDENT_CODE ON CACHE BOOL "" FORCE)
@@ -462,6 +477,10 @@ else()
     endif()
 endif()
 
+if(IBEX_ARROW_STATIC AND ARROW_S3)
+    message(FATAL_ERROR "IBEX_ARROW_STATIC supports local files only: set IBEX_PARQUET_S3=OFF")
+endif()
+
 # The HTTPS reader's libcurl (cmake/LazyCurl.cmake).
 function(ibex_parquet_use_curl target)
     if(NOT IBEX_PARQUET_LOCAL_ONLY)
@@ -469,7 +488,13 @@ function(ibex_parquet_use_curl target)
     endif()
 endfunction()
 
-if(TARGET arrow_shared AND TARGET parquet_shared)
+if(IBEX_ARROW_STATIC)
+    if(NOT TARGET arrow_static OR NOT TARGET parquet_static)
+        message(FATAL_ERROR "Arrow static targets not found (arrow_static/parquet_static).")
+    endif()
+    target_link_libraries(ibex_parquet PRIVATE parquet_static arrow_static)
+    ibex_parquet_use_curl(ibex_parquet)
+elseif(TARGET arrow_shared AND TARGET parquet_shared)
     target_link_libraries(ibex_parquet PRIVATE arrow_shared parquet_shared)
     ibex_parquet_use_curl(ibex_parquet)
     set(_ibex_arrow_shared_targets arrow_shared parquet_shared)

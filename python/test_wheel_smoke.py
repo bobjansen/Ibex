@@ -13,6 +13,7 @@ import tempfile
 
 import polars as pl
 from polars.testing import assert_frame_equal
+import pyarrow.parquet as pq
 
 import ibex_pyarrow
 from ibex_polars import IbexEngine, udf
@@ -32,6 +33,9 @@ def main():
         path = Path(directory) / "frame.parquet"
         frame.write_parquet(path)
         scan = pl.scan_parquet(path).group_by("g").agg(total=pl.sum("x")).sort("g")
+        assert_frame_equal(scan.collect(engine=engine), scan.collect())
+        # pyarrow brings its own Arrow into this process; both must still work.
+        assert pq.read_table(path).num_rows == frame.height
         assert_frame_equal(scan.collect(engine=engine), scan.collect())
 
     # The UDF's plugin library lies inside this environment, unlike in the

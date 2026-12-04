@@ -51,6 +51,16 @@ def _series_adapter(function):
     return call
 
 
+def _plugin_expression(function_name, arguments, kwargs, elementwise):
+    from polars.plugins import register_plugin_function
+
+    # Without use_abs_path Polars shortens a library under sys.prefix (an
+    # installed wheel) to a relative path, which udf_from_plugin cannot match.
+    return register_plugin_function(plugin_path=plugin_path(), function_name=function_name,
+                                    args=arguments, kwargs=kwargs, is_elementwise=elementwise,
+                                    use_abs_path=True)
+
+
 def udf(function, return_dtype, *, is_elementwise=False):
     """A Python function of `pl.Series` as a column expression IbexEngine runs natively.
 
@@ -75,8 +85,6 @@ def udf(function, return_dtype, *, is_elementwise=False):
 
     The expression runs only on IbexEngine; a Polars engine reports so.
     """
-    from polars.plugins import register_plugin_function
-
     check_plugin_abi()
     # A dtype class compares equal to its instances (pl.Int64 == pl.Int64()).
     match = next((entry for key, entry in _RESULT_TYPES.items() if return_dtype == key), None)
@@ -93,9 +101,7 @@ def udf(function, return_dtype, *, is_elementwise=False):
             raise TypeError("a UDF takes at least one column argument")
         expressions = [pl.col(argument) if isinstance(argument, str) else argument
                        for argument in arguments]
-        return register_plugin_function(plugin_path=plugin_path(), function_name=function_name,
-                                        args=expressions, kwargs=kwargs,
-                                        is_elementwise=registered.elementwise)
+        return _plugin_expression(function_name, expressions, kwargs, registered.elementwise)
 
     call.__name__ = getattr(function, "__name__", "udf")
     return call
@@ -148,13 +154,9 @@ def plugin_abi_problem():
     <name>, <kwargs>, <elementwise>)` and both inputs, with kwargs the
     restricted unpickler reads back.
     """
-    from polars.plugins import register_plugin_function
-
     kwargs = {"id": 0, "process": _udf.PROCESS_TOKEN}
     try:
-        probe = register_plugin_function(
-            plugin_path=plugin_path(), function_name="ibex_udf_float64",
-            args=[pl.col("a"), pl.col("s")], kwargs=kwargs, is_elementwise=True)
+        probe = _plugin_expression("ibex_udf_float64", [pl.col("a"), pl.col("s")], kwargs, True)
         frame = pl.LazyFrame({"a": [1.0], "s": ["x"]}).select(probe.alias("b"))
         schema = frame.collect_schema()
     except Exception as error:  # Polars' plugin and planning errors vary by version

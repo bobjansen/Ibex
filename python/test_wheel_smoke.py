@@ -3,8 +3,9 @@
 """Smoke test for an installed ibex-polars wheel (cibuildwheel's test-command).
 
 Checks that the native bridge and its bundled Arrow/Parquet libraries load from
-the wheel, and that an in-memory and a Parquet-scan query run in Ibex. The full
-suites (test_ibex_polars.py and friends) run against the source tree in CI.
+the wheel, and that an in-memory query, a Parquet scan and a Python UDF run in
+Ibex. The full suites (test_ibex_polars.py and friends) run against the source
+tree in CI.
 """
 
 from pathlib import Path
@@ -14,7 +15,7 @@ import polars as pl
 from polars.testing import assert_frame_equal
 
 import ibex_pyarrow
-from ibex_polars import IbexEngine
+from ibex_polars import IbexEngine, udf
 
 
 def main():
@@ -32,6 +33,12 @@ def main():
         frame.write_parquet(path)
         scan = pl.scan_parquet(path).group_by("g").agg(total=pl.sum("x")).sort("g")
         assert_frame_equal(scan.collect(engine=engine), scan.collect())
+
+    # The UDF's plugin library lies inside this environment, unlike in the
+    # source tree, which changes how Polars records its path.
+    double = udf(lambda s: s * 2, pl.Float64)
+    doubled = frame.lazy().select(double("y")).collect(engine=engine)
+    assert_frame_equal(doubled, frame.select(pl.col("y") * 2))
     print("ibex-polars wheel smoke test passed")
 
 

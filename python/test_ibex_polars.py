@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import random
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -3639,6 +3640,21 @@ class UdfTests(unittest.TestCase):
         # Another library's plugin is not ours.
         self.assertIsNone(udf_from_plugin(("ffi_plugin", "/elsewhere.so", "ibex_udf_float64",
                                            unknown, True)))
+
+    def test_a_library_inside_the_environment(self):
+        # An installed wheel: Polars shortens a plugin path under sys.prefix to
+        # a relative one, which resolves against the current directory.
+        from ibex_polars import _udf as polars_udf
+        inside = os.path.dirname(os.path.realpath(polars_udf.plugin_path()))
+        polars_udf.check_plugin_abi.cache_clear()
+        try:
+            with patch.object(sys, "prefix", inside):
+                double = self.udf(lambda x: x * 2, pl.Float64)
+                out = pl.LazyFrame({"x": [1.5, None]}).select(double("x")).collect(engine=self.engine)
+        finally:
+            polars_udf.check_plugin_abi.cache_clear()
+        self.assertEqual(out["x"].to_list(), [3.0, None])
+
 
 if __name__ == "__main__":
     unittest.main()

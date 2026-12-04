@@ -4,6 +4,12 @@ pytest==9.0.3
 hypothesis==6.170.9
 # Loaded on every run for its xdist_group marker; the upstream release's pin.
 pytest-xdist==3.8.0
+# Upstream tests skip, or fail to import, without these; the required list
+# in upstream.json counts the comparisons they make.
+duckdb==2.0.0
+fsspec
+pyiceberg==0.12.0
+sqlalchemy==2.1.9
 numpy
 pyarrow
 msgpack>=1.0

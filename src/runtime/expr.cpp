@@ -1462,7 +1462,8 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                 name,
                 BuiltinFn{
                     .min_args = 2,
-                    .max_args = static_cast<std::int16_t>(std::string_view(name) == "zfill" ? 2 : 3),
+                    .max_args =
+                        static_cast<std::int16_t>(std::string_view(name) == "zfill" ? 2 : 3),
                     .infer = [](std::string_view fn, const std::vector<ExprType>& types) -> IT {
                         if (types[0] != ExprType::String || types[1] != ExprType::Int ||
                             (types.size() == 3 && types[2] != ExprType::String))
@@ -1491,7 +1492,8 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                             (out.max_size() - text.size()) / fill.size())
                             return std::unexpected(std::string(fn) +
                                                    ": padded string is too large");
-                        out.reserve(text.size() + static_cast<std::size_t>(padding) * fill.size());
+                        out.reserve(text.size() +
+                                    (static_cast<std::size_t>(padding) * fill.size()));
                         if (fn == "pad_end") {
                             out.append(text);
                             text = {};
@@ -1523,7 +1525,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                           .eval = [](std::string_view, const std::vector<ScalarValue>& args) -> IV {
                               constexpr std::string_view metacharacters = R"(#$&()*+-.?[\]^{|}~)";
                               std::string escaped;
-                              for (char c : std::get<std::string>(args[0])) {
+                              for (const char c : std::get<std::string>(args[0])) {
                                   if (metacharacters.contains(c))
                                       escaped.push_back('\\');
                                   escaped.push_back(c);
@@ -1619,7 +1621,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                     .min_args = 1,
                     .max_args = 2,
                     .infer = [](std::string_view fn, const std::vector<ExprType>& types) -> IT {
-                        for (auto type : types) {
+                        for (const auto type : types) {
                             if (type != ExprType::String) {
                                 return std::unexpected(std::string(fn) +
                                                        ": arguments must be String");

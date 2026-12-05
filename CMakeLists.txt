@@ -12,7 +12,7 @@ if(NOT DEFINED CMAKE_C_COMPILER AND DEFINED CMAKE_CXX_COMPILER)
 endif()
 
 project(Ibex
-    VERSION 0.5.4
+    VERSION 0.6.0
     DESCRIPTION "Statically typed DSL for columnar DataFrame manipulation"
     LANGUAGES C CXX
 )

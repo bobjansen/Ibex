@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Bob Jansen
 
 # libcurl for the plugins' HTTPS readers (csv::read, parquet::read), loaded on

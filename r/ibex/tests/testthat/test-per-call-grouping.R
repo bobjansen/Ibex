@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Bob Jansen
 
 # `.by` is dplyr's per-call grouping: it names the keys for one verb and leaves

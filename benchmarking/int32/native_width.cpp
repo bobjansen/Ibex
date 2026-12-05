@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 // Width-control experiment using Ibex Column and its robin_hood dependency.
 #include <ibex/core/column.hpp>

@@ -14,12 +14,9 @@ contributions.
 
 In short, the CLA is a license, not a copyright transfer: you keep ownership
 of your contribution, and you grant Bob Jansen the right to distribute it as
-part of Ibex — under AGPL-3.0-only and under separately negotiated commercial
-licenses — together with a patent license covering the contribution. The
-operative terms are those in the CLA itself, not this summary. It is required
-so that Ibex can remain AGPL-licensed while Bob Jansen retains the option to
-offer commercial licenses for Ibex. If you cannot agree to it, please do not
-submit the contribution.
+part of Ibex under Apache-2.0, together with a patent license covering the
+contribution. The operative terms are those in the CLA itself, not this
+summary. If you cannot agree to it, please do not submit the contribution.
 
 ## Attribution
 

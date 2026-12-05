@@ -22,7 +22,7 @@ You grant Bob Jansen and his successors and assigns a perpetual, worldwide,
 non-exclusive, royalty-free, irrevocable copyright license to use,
 reproduce, modify, prepare derivative works of, publicly display, publicly
 perform, sublicense, and distribute your Contributions, including as part
-of Ibex under open-source licenses (such as AGPL-3.0-only) or separately
+of Ibex under open-source licenses (such as Apache-2.0) or separately
 negotiated commercial licenses.
 
 ## 2. Patent license

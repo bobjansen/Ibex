@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: Apache-2.0
 -- Copyright (C) 2026 Bob Jansen
 --
 -- One table with a column per PostgreSQL type the walkthrough checks. Row 3 is

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Bob Jansen
 
 # The `ibex-polars` wheel: the IbexEngine for Polars (`ibex_polars`), the
@@ -20,7 +20,7 @@ name = "ibex-polars"
 dynamic = ["version"]
 description = "Run Polars lazy queries on the Ibex columnar engine"
 readme = "ibex_polars/README.md"
-license = "AGPL-3.0-only"
+license = "Apache-2.0"
 authors = [{ name = "Bob Jansen" }]
 requires-python = ">=3.11"
 # The adapter translates Polars' internal plan visitor, which is

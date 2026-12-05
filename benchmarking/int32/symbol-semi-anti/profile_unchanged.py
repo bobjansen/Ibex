@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Bob Jansen
 """GDB script: isolate/profile symbol semi/anti joins in an unchanged ibex_bench executable.
 

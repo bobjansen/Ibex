@@ -3,35 +3,44 @@
 ## Ibex
 
 Unless a file states otherwise, Ibex is Copyright (C) 2026 Bob Jansen and is
-licensed under the GNU Affero General Public License, version 3 only
-(`AGPL-3.0-only`).  The complete license text is in [`LICENSE`](LICENSE).
+licensed under the Apache License, Version 2.0 (`Apache-2.0`).  The complete
+license text is in [`LICENSE`](LICENSE).
 
-AGPLv3 is intended to keep externally provided, modified Ibex services open:
-when a modified version supports remote network interaction, its operator must
-offer the Corresponding Source of that version to the users who interact with
-it (AGPLv3 section 13).  This repository does not add a separate SaaS-use
-restriction or a custom "commercial use" condition; doing so would be
-incompatible with the standard AGPL grant.
+### Why Apache 2.0
 
-Bob Jansen owns the copyright in Ibex-authored material.  Contributor
-material remains owned by its respective authors, but accepted contributors
-grant Bob Jansen the rights described in the Contributor License Agreement
-([`.github/CLA.md`](.github/CLA.md)), including the right to include their
-contributions in separately licensed commercial versions of Ibex.
+Ibex was previously licensed under `AGPL-3.0-only`.  It moved to Apache 2.0
+following [issue #33](https://github.com/bobjansen/Ibex/issues/33).
 
-Commercial licenses may be offered by Bob Jansen under his own copyright and
-the relicensing rights granted by contributors.  A commercial license is only
-available by a separate written agreement; it is not granted by this
-repository or by the AGPL.  Do not submit code that is subject to terms that
-prevent the CLA grant; see [`CONTRIBUTING.md`](CONTRIBUTING.md) for the
-contribution process.
+Apache 2.0 is the natural choice for a query engine.  The engines Ibex is
+measured against and meant to sit beside are all permissively licensed:
+Polars (MIT), DuckDB (MIT), data.table (MPL-2.0), Apache Arrow, DataFusion
+and Spark (Apache-2.0).  An engine is infrastructure that gets embedded in
+other products, services and pipelines, and many organisations will not adopt
+AGPL software, or only after a lengthy legal review.  A copyleft license
+would rule Ibex out for exactly the users an engine is built for.
 
-This is a project licensing notice, not legal advice.  Obtain counsel before
-selling commercial licenses or enforcing rights in a particular jurisdiction.
+Among the permissive licenses, Apache 2.0 adds an explicit patent grant from
+every contributor, with a defensive termination clause, which matters for
+performance-oriented code.  It is also the license of the Arrow ecosystem that
+Ibex reads and writes.
+
+All prior Ibex code was written by Bob Jansen, with AI assistance, so the
+relicensing applies to the whole history of the project.  Releases published
+before the change remain available under the AGPL terms they shipped with.
+
+### Contributions
+
+Contributions are accepted under Apache 2.0 (section 5 of the license) and
+under the Contributor License Agreement ([`.github/CLA.md`](.github/CLA.md)).
+Contributor material remains owned by its respective authors.  Do not submit
+code that is subject to terms that conflict with Apache 2.0 or the CLA; see
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for the contribution process.
+
+This is a project licensing notice, not legal advice.
 
 ## ibex and Poorman-derived material
 
-The `r/ibex` package is part of Ibex and is AGPL-3.0-only except for the
+The `r/ibex` package is part of Ibex and is Apache-2.0 except for the
 Poorman-derived test material described below.  Its package metadata points to
 the repository-level [`LICENSE`](LICENSE).
 
@@ -42,9 +51,7 @@ Poorman license is MIT and is preserved at
 
 - Copyright (c) 2020 Nathan Eastwood.
 - The MIT notice remains applicable to the Poorman-derived material.
-- That material is not asserted to be Copyright (C) 2026 Bob Jansen and must
-  not be included in a commercial Ibex license unless the required rights and
-  notices have been separately confirmed.
+- That material is not asserted to be Copyright (C) 2026 Bob Jansen.
 
 The full tracked Poorman snapshot is not vendored; only adapted test cases and
 the required MIT attribution are present.

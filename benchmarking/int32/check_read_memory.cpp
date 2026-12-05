@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 // Standalone mechanism check: peak RSS before/after logical reads of compact
 // storage. Compile the identical source against each revision's column.hpp.

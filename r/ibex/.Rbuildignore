@@ -5,3 +5,4 @@
 ^src/ibex-build$
 ^.*\.Rproj$
 ^\.Rproj\.user$
+^LICENSE$

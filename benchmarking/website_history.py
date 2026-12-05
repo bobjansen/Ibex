@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 """Publish immutable benchmark/methodology pairs and a browsable history index.
 
 Seed an existing page: python3 benchmarking/website_history.py docs/benchmarks.html

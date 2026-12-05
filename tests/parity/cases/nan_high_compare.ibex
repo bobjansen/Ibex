@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 // Internal frontend entry points must preserve their policy in generated C++.
 let t = Table { x = [-1.0, 0.0, 1.0, NULL] };

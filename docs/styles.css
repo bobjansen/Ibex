@@ -1110,3 +1110,195 @@ table.bench {
   color: inherit;
 }
 
+
+/* ── Polars landing page ─────────────────────────────────────────────────── */
+
+.stat-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.8rem;
+  margin-top: 1.4rem;
+}
+
+.stat-tile {
+  background: #fffdf8;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 0.9rem 1rem;
+}
+
+.stat-tile .value {
+  display: block;
+  font-size: 2rem;
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--ink);
+}
+
+.stat-tile .label {
+  display: block;
+  margin-top: 0.3rem;
+  color: var(--muted);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.diff-grid .step-label { margin-bottom: 0.35rem; }
+
+.diff-add { background: rgba(0, 145, 134, 0.22); border-radius: 3px; padding: 0 0.15rem; }
+
+.flow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.8rem;
+  margin-top: 1.2rem;
+  counter-reset: flow;
+}
+
+.flow .card { margin: 0; position: relative; }
+
+.flow .card::before {
+  counter-increment: flow;
+  content: counter(flow);
+  display: inline-grid;
+  place-items: center;
+  width: 1.6rem;
+  height: 1.6rem;
+  margin-bottom: 0.5rem;
+  border-radius: 50%;
+  background: rgba(10, 127, 121, 0.1);
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+
+.speed-chart {
+  background: #fffdf8;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 1.1rem 1.2rem 1rem;
+  margin-top: 1.2rem;
+}
+
+.speed-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.2rem;
+  margin-bottom: 0.9rem;
+}
+
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  overflow: hidden;
+}
+
+.seg button {
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  border: 0;
+  background: #fff;
+  color: var(--muted);
+  padding: 0.38rem 0.75rem;
+  cursor: pointer;
+}
+
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.seg button:focus-visible { outline: 2px solid var(--accent-2); outline-offset: -2px; }
+
+.speed-chart h3 { margin: 0; }
+
+.speed-summary {
+  margin: 0.2rem 0 0.6rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.speed-summary strong { color: var(--ink); }
+
+.speed-plot { position: relative; }
+
+.speed-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: inherit;
+}
+
+.speed-grid { stroke: #ebe4d8; stroke-width: 1; }
+.speed-parity { stroke: #9aa3a6; stroke-width: 1; }
+.speed-tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.speed-side { fill: var(--muted); font-size: 11px; font-weight: 600; }
+.speed-label { fill: var(--ink); font-size: 12px; }
+.speed-value { fill: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.speed-bar.win { fill: #009186; }
+.speed-bar.loss { fill: #e0772a; }
+.speed-hit { fill: transparent; cursor: default; }
+.speed-hit:hover, .speed-hit:focus { fill: rgba(25, 32, 34, 0.04); outline: none; }
+
+.speed-tip {
+  position: absolute;
+  z-index: 2;
+  min-width: 11rem;
+  max-width: 15rem;
+  background: var(--ink);
+  color: #f4efe7;
+  border-radius: 8px;
+  padding: 0.5rem 0.7rem;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  pointer-events: none;
+  box-shadow: 0 8px 20px rgba(25, 32, 34, 0.2);
+}
+
+.speed-tip span { color: #b9c6c2; }
+
+.speed-chart details { margin-top: 0.7rem; font-size: 0.86rem; }
+.speed-chart summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+
+.faq details {
+  border-bottom: 1px solid var(--line);
+  padding: 0.75rem 0;
+}
+
+.faq summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.faq details p {
+  color: var(--muted);
+  font-size: 0.92rem;
+  margin: 0.45rem 0 0;
+  max-width: 70ch;
+}
+
+.polars-banner {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  gap: 1.4rem;
+  align-items: center;
+  background: linear-gradient(145deg, rgba(229, 245, 242, 0.9), rgba(255, 250, 240, 0.9));
+  border: 1px solid rgba(10, 127, 121, 0.25);
+  border-radius: 18px;
+  padding: 1.35rem;
+}
+
+.polars-banner pre { margin: 0; }
+
+@media (max-width: 760px) {
+  .stat-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .diff-grid, .flow, .polars-banner { grid-template-columns: 1fr; }
+}
+
+.stat-tile .label code { overflow-wrap: anywhere; }

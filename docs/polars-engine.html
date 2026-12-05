@@ -22,6 +22,7 @@
       <a class="nav-link" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
       <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
+      <a class="nav-link" href="./polars.html">For Polars</a>
       <a class="nav-link" href="./reference.html">Reference</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
@@ -41,6 +42,7 @@
       <a class="button primary" href="#quickstart">Quickstart</a>
       <a class="button" href="#support">What is supported</a>
       <a class="button" href="#udfs">Python UDFs</a>
+      <a class="button" href="./polars.html">Why switch: benchmarks</a>
       <a class="button" href="./docs.html">Back to Docs</a>
     </div>
   </section>
@@ -440,8 +442,8 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
       <tbody>
         <tr>
           <td>Sources and sinks</td>
-          <td>Resident <code>DataFrame</code>s; one local Parquet file via <code>scan_parquet</code>; <code>pl.concat</code> and <code>pl.union</code> of supported frames; <code>collect</code> and <code>sink_parquet</code>.</td>
-          <td>Several or remote files, CSV and NDJSON scans; other sinks; lazy sinks (<code>lazy=True</code>); background and async collection. Datetime and Duration columns in Parquet scans.</td>
+          <td>Resident <code>DataFrame</code>s; local Parquet via <code>scan_parquet</code>, including file lists and globs over files with one schema; <code>pl.concat</code> and <code>pl.union</code> of supported frames; <code>collect</code> and <code>sink_parquet</code>.</td>
+          <td>Remote files, CSV and NDJSON scans; other sinks; lazy sinks (<code>lazy=True</code>); background and async collection. Duration columns and INT96 timestamps in Parquet scans.</td>
         </tr>
         <tr>
           <td>Column types</td>
@@ -470,8 +472,8 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
         </tr>
         <tr>
           <td>Group-by</td>
-          <td>Column keys, with or without <code>maintain_order</code>; <code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>count</code>, <code>len</code>, <code>n_unique</code>, <code>first</code>, <code>last</code>, <code>median</code>, <code>std</code> (ddof 1), Pearson <code>corr</code>; filtered aggregates such as <code>x.filter(p).sum()</code>; <code>sort_by(...).first()</code>/<code>.last()</code>; <code>any</code> and <code>all</code> (nulls ignored); literal outputs; <code>quantile</code> with a literal probability and any interpolation method, on integer, Float64 and temporal columns; <code>head(n)</code> per group and <code>agg(x.top_k(k)).explode(x)</code>.</td>
-          <td>Computed or renamed keys; Float32 quantiles and quantiles with a computed probability; <code>var</code> and <code>std</code> with another ddof, Spearman <code>corr</code>; list-valued results (<code>agg(pl.col(x))</code>, <code>implode</code>); <code>group_by_dynamic</code>, <code>rolling</code> groups (beyond the row-index form below), <code>map_groups</code>.</td>
+          <td>Column keys, with or without <code>maintain_order</code>; <code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>count</code>, <code>len</code>, <code>n_unique</code>, <code>first</code>, <code>last</code>, <code>median</code>, <code>std</code> (ddof 1), Pearson <code>corr</code>; filtered aggregates such as <code>x.filter(p).sum()</code>; <code>sort_by(...).first()</code>/<code>.last()</code>; <code>any</code> and <code>all</code> (nulls ignored); literal outputs; <code>quantile</code> with a literal probability and any interpolation method, on integer, Float64 and temporal columns; <code>head(n)</code> per group and <code>agg(x.top_k(k)).explode(x)</code>; <code>group_by_dynamic</code> fixed-width time buckets on a sorted Datetime column.</td>
+          <td>Computed or renamed keys; Float32 quantiles and quantiles with a computed probability; <code>var</code> and <code>std</code> with another ddof, Spearman <code>corr</code>; list-valued results (<code>agg(pl.col(x))</code>, <code>implode</code>); <code>group_by_dynamic</code> with a period that differs from <code>every</code>, <code>rolling</code> groups (beyond the row-index form below), <code>map_groups</code>.</td>
         </tr>
         <tr>
           <td>Windows (<code>over</code>)</td>
@@ -485,8 +487,8 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
         </tr>
         <tr>
           <td>Joins</td>
-          <td>Equality joins (<code>inner</code>, <code>left</code>, <code>right</code>, <code>full</code>, <code>semi</code>, <code>anti</code>) on one or more keys, with suffixes and <code>nulls_equal</code>; cross joins; <code>join_where</code> against a single-row side.</td>
-          <td><code>join_asof</code>, general <code>join_where</code>, <code>validate</code> other than the default.</td>
+          <td>Equality joins (<code>inner</code>, <code>left</code>, <code>right</code>, <code>full</code>, <code>semi</code>, <code>anti</code>) on one or more keys, with suffixes and <code>nulls_equal</code>; cross joins; <code>join_where</code> against a single-row side; <code>join_asof</code> with the backward, forward and nearest strategies, an optional <code>by</code> column, <code>tolerance</code> and strict matching.</td>
+          <td>General <code>join_where</code>, computed as-of keys, <code>validate</code> other than the default.</td>
         </tr>
         <tr>
           <td>Python functions</td>
@@ -519,6 +521,13 @@ returns.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>)
   <section class="section" id="benchmark">
     <p class="section-label">Performance</p>
     <h2>Measure it on your own machine</h2>
+    <p>
+      With the published v0.5.4 wheel against Polars 2.2.0 streaming, the h2o
+      groupby suite takes 0.62&times; Polars' time on eight cores and
+      0.45&times; on one, and PDS-H at scale 10 takes 0.95&times; and
+      0.92&times; (geometric means). The h2o joins still trail on eight cores
+      (1.13&times;). <a href="./polars.html#numbers">Per-query charts</a>.
+    </p>
     <p>
       <code>python/bench_polars_engines.sh</code> runs the same Polars code on
       Polars' streaming engine and on <code>IbexEngine</code>, over PDS-H

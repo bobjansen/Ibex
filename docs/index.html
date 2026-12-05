@@ -43,7 +43,7 @@
     <div class="cta-row">
       <a class="button primary" href="./docs.html">Read the docs</a>
       <a class="button" href="./benchmarks.html">See the benchmarks</a>
-      <a class="button" href="./polars.html">Speed up your Polars code</a>
+      <a class="button" href="./polars.html">Polars engine</a>
       <a class="button" href="https://github.com/bobjansen/Ibex/releases" target="_blank" rel="noopener">Download a release &#8599;</a>
       <a class="button" href="#install">Install &darr;</a>
     </div>
@@ -90,17 +90,18 @@
   <section class="section polars-banner" aria-labelledby="polars-banner-title">
     <div>
       <p class="section-label">Already on Polars?</p>
-      <h2 id="polars-banner-title">Run your Polars code on Ibex, unchanged</h2>
+      <h2 id="polars-banner-title">Polars queries on the Ibex engine</h2>
       <p class="section-sub">
         <code>IbexEngine</code> executes ordinary Polars lazy queries on Ibex's
-        native engine and hands back a Polars <code>DataFrame</code>. On the
-        h2o groupby suite it is <strong>2.2&times; faster</strong> than Polars
-        streaming on one core and <strong>1.6&times;</strong> on eight, and it
-        runs all 22 PDS-H queries with identical answers.
+        engine and returns a Polars <code>DataFrame</code>. It is
+        experimental and runs all 22 PDS-H queries with results matching
+        Polars. On the h2o groupby suite it takes 0.45&times; Polars'
+        streaming time on one core and 0.62&times; on eight; joins are
+        currently slower on eight cores.
       </p>
       <div class="cta-row">
-        <a class="button primary" href="./polars.html">Ibex for Polars users</a>
-        <a class="button" href="./polars.html#numbers">See the numbers</a>
+        <a class="button primary" href="./polars.html">Polars engine overview</a>
+        <a class="button" href="./polars.html#numbers">Benchmarks</a>
       </div>
     </div>
 <pre><code><span class="kw">import</span> polars <span class="kw">as</span> pl
@@ -142,7 +143,7 @@ df = query.<span class="fn-name">collect</span>(engine=<span class="fn-name">Ibe
         caught before the pipeline runs.</p>
         <p>From Python, existing Polars lazy queries run on Ibex with
         <code>collect(engine=IbexEngine())</code>, including all 22 PDS-H queries.
-        <a href="./polars.html">Why Polars users switch</a> or
+        <a href="./polars.html">See the overview</a> or
         <a href="./polars-engine.html">install and use the Polars engine</a>.</p>
       </article>
     </div>

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Ibex | A faster engine for your Polars code</title>
-  <meta name="description" content="IbexEngine runs unchanged Polars lazy queries on Ibex's native columnar engine: 2.2× faster than Polars streaming on the h2o groupby suite on one core, all 22 PDS-H queries with identical answers, and no silent fallback." />
+  <title>Ibex | Running Polars queries on Ibex</title>
+  <meta name="description" content="IbexEngine is an experimental Polars execution engine that runs unchanged Polars lazy queries on Ibex. Benchmarks against Polars streaming on PDS-H and the h2o db-benchmark, coverage, and installation." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
@@ -33,17 +33,16 @@
   <section class="hero hero-home">
     <img class="hero-logo" src="./Ibex.png" alt="Ibex logo" />
     <p class="eyebrow">IbexEngine for Polars</p>
-    <h1>Your Polars code. A faster engine.</h1>
+    <h1>Run Polars queries on Ibex</h1>
     <p class="lead">
-      Keep the Polars API you know. <code>ibex-polars</code> plugs Ibex's
-      native columnar engine in underneath it: Polars still builds and
-      optimizes the plan, Ibex executes all of it, and you get a real
-      Polars <code>DataFrame</code> back. Changing engines is one argument to
-      <code>collect</code>.
+      <code>ibex-polars</code> is an experimental Polars execution engine.
+      Polars builds and optimizes the plan as usual, Ibex executes it, and the
+      result is a Polars <code>DataFrame</code>. You select it with one
+      argument to <code>collect</code>.
     </p>
     <div class="cta-row">
-      <a class="button primary" href="#install">pip install ibex-polars</a>
-      <a class="button" href="#numbers">See the numbers</a>
+      <a class="button primary" href="#install">Install</a>
+      <a class="button" href="#numbers">Benchmarks</a>
       <a class="button" href="./polars-engine.html">Read the engine guide</a>
     </div>
 
@@ -52,35 +51,35 @@
          conformance count on polars-engine.html. Keep all three in step. -->
     <div class="stat-tiles" aria-label="IbexEngine headline figures">
       <div class="stat-tile">
-        <span class="value">2.2×</span>
-        <span class="label">faster than Polars streaming on the h2o groupby suite, one core (1.6× on eight)</span>
+        <span class="value">0.45×</span>
+        <span class="label">of Polars streaming time on the h2o groupby suite, one core (0.62× on eight)</span>
       </div>
       <div class="stat-tile">
         <span class="value">22 / 22</span>
-        <span class="label">PDS-H queries run, with answers identical to Polars</span>
+        <span class="label">PDS-H queries supported, with results matching Polars</span>
       </div>
       <div class="stat-tile">
-        <span class="value">0</span>
-        <span class="label">wrong answers across 3,519 queries from Polars' own test suite</span>
+        <span class="value">2,320</span>
+        <span class="label">of 3,519 queries from Polars' test suite run with matching results; the rest are refused</span>
       </div>
       <div class="stat-tile">
-        <span class="value">1 line</span>
-        <span class="label">to change: <code>collect(engine=IbexEngine())</code></span>
+        <span class="value">Pinned</span>
+        <span class="label">to Polars 2.2.0, because the adapter reads Polars' internal plan format</span>
       </div>
     </div>
   </section>
 
   <!-- The one-line change -->
   <section class="section">
-    <p class="section-label">No rewrite</p>
-    <h2>Same query, same result type, different engine</h2>
+    <p class="section-label">Usage</p>
+    <h2>Choosing the engine</h2>
     <p class="section-sub">
-      There is no new API to learn and no port to maintain. Build lazy queries
-      exactly as you do today, then choose the engine where you collect.
+      The query itself does not change. The engine is chosen when the query is
+      collected.
     </p>
     <div class="diff-grid">
       <div>
-        <p class="step-label">Today, on Polars</p>
+        <p class="step-label">Polars engine</p>
 <pre><code><span class="kw">import</span> polars <span class="kw">as</span> pl
 
 
@@ -95,7 +94,7 @@ query = (
 df = query.<span class="fn-name">collect</span>()</code></pre>
       </div>
       <div>
-        <p class="step-label">Tomorrow, on Ibex</p>
+        <p class="step-label">IbexEngine</p>
 <pre><code><span class="kw">import</span> polars <span class="kw">as</span> pl
 <span class="diff-add"><span class="kw">from</span> ibex_polars <span class="kw">import</span> IbexEngine</span>
 
@@ -106,14 +105,13 @@ query = (
     .<span class="fn-name">agg</span>(avg_price=pl.<span class="fn-name">col</span>(<span class="str">"price"</span>).<span class="fn-name">mean</span>())
 )
 
-<span class="cm"># still a pl.DataFrame</span>
+<span class="cm"># returns a pl.DataFrame</span>
 df = query.<span class="fn-name">collect</span>(<span class="diff-add">engine=<span class="fn-name">IbexEngine</span>()</span>)</code></pre>
       </div>
     </div>
     <p class="section-sub" style="margin-top: 0.8rem;">
-      Prefer not to touch call sites at all?
       <code>pl.Config.set_engine_affinity(IbexEngine())</code> makes Ibex the
-      default for every lazy collect, and
+      default for lazy collection, and
       <code>sink_parquet(path, engine=engine)</code> streams results straight
       to a file.
     </p>
@@ -121,14 +119,15 @@ df = query.<span class="fn-name">collect</span>(<span class="diff-add">engine=<s
 
   <!-- Numbers -->
   <section class="section home-proof" id="numbers">
-    <p class="section-label">Measured, not claimed</p>
-    <h2>Faster on most of the queries people actually run</h2>
+    <p class="section-label">Benchmarks</p>
+    <h2>Results against Polars streaming</h2>
     <p class="section-sub">
-      The benchmark code is the public Polars code for two well-known suites,
-      unchanged. The same lazy query is collected on Polars 2.2.0's streaming
-      engine and on <code>IbexEngine</code>, with the same thread budget, and
-      every answer is checked against Polars before it is timed. Losses are
-      shown too.
+      Both suites use their published Polars code, unchanged. Each lazy query
+      is collected on Polars 2.2.0's streaming engine and on
+      <code>IbexEngine</code> with the same thread budget, and each result is
+      checked against Polars before timing. Results vary by query: Ibex is
+      ahead on most grouped aggregations, roughly level on PDS-H, and behind
+      on several joins at eight cores.
     </p>
 
     <div class="speed-chart" data-speed-chart data-suite="groupby" data-threads="1">
@@ -220,24 +219,24 @@ df = query.<span class="fn-name">collect</span>(<span class="diff-add">engine=<s
 
     <div class="grid-3 proof-grid">
       <article class="card proof-card">
-        <span class="proof-stat">1.6–2.2×</span>
-        <h3>h2o groupby</h3>
-        <p>Faster on 42 of 50 cells on eight cores and 45 of 50 on one. The
-        top-two-per-group question runs more than 15× faster with two groups
-        per key.</p>
+        <span class="proof-stat">0.62× / 0.45×</span>
+        <h3>h2o groupby, 8 / 1 cores</h3>
+        <p>Ibex is faster on 42 of 50 cases on eight cores and 45 of 50 on one.
+        The question grouping by all six id columns is slower on both.</p>
       </article>
       <article class="card proof-card">
         <span class="proof-stat">6.53 s</span>
         <h3>PDS-H total, 8 cores</h3>
         <p>Summed medians over all 22 queries, against 6.83 s for Polars
-        streaming; 43.0 s against 47.7 s on one core. Q18 runs 1.7× faster on eight cores and 1.9× on one.</p>
+        streaming; 43.0 s against 47.7 s on one core. Ibex is faster on 11 of
+        22 queries on eight cores.</p>
       </article>
       <article class="card proof-card">
-        <span class="proof-stat">1.27×</span>
-        <h3>h2o joins, 1 core</h3>
-        <p>Faster on four of five joins on one core. On eight cores
-        the small and medium inner joins still trail Polars; that gap is
-        being worked on.</p>
+        <span class="proof-stat">1.13× / 0.79×</span>
+        <h3>h2o joins, 8 / 1 cores</h3>
+        <p>On eight cores the small and medium inner joins are slower than
+        Polars, mostly in building the result; on one core Ibex is faster on
+        four of five.</p>
       </article>
     </div>
     <p class="bench-note">
@@ -256,19 +255,18 @@ df = query.<span class="fn-name">collect</span>(<span class="diff-add">engine=<s
   <!-- How it works -->
   <section class="section">
     <p class="section-label">How it works</p>
-    <h2>Polars plans it. Ibex runs it.</h2>
+    <h2>From Polars plan to native execution</h2>
     <div class="flow">
       <article class="card">
         <h3>Polars builds the plan</h3>
         <p>Your lazy query goes through Polars' own optimizer: predicate and
-        projection pushdown, common-subplan elimination, everything you get
-        today.</p>
+        projection pushdown and common-subplan elimination.</p>
       </article>
       <article class="card">
         <h3>Ibex translates it</h3>
         <p>A version-pinned adapter turns the optimized plan into a typed Ibex
-        program. Literals cross as typed bindings, never as pasted text.
-        <code>engine.explain(query)</code> shows you the program.</p>
+        program; literals are passed as typed bindings.
+        <code>engine.explain(query)</code> prints the program.</p>
       </article>
       <article class="card">
         <h3>Native code executes it</h3>
@@ -281,27 +279,27 @@ df = query.<span class="fn-name">collect</span>(<span class="diff-add">engine=<s
 
   <!-- Why it is fast / why it is safe -->
   <section class="section">
-    <p class="section-label">Why switch</p>
-    <h2>Speed you can trust</h2>
+    <p class="section-label">Details</p>
+    <h2>Performance and correctness</h2>
     <div class="grid-2">
       <article class="card">
-        <span class="tour-tag">Fast</span>
-        <h3>Built for grouped, ordered, columnar work</h3>
+        <span class="tour-tag">Performance</span>
+        <h3>Where the time goes</h3>
         <ul>
-          <li>Per-core speed first: the h2o groupby suite runs 2.2× faster than Polars on one core.</li>
-          <li>Fused kernels for paired statistics, top-k per group and ordered first/last.</li>
-          <li>Categorical keys stay as codes end to end, in and out.</li>
-          <li>Shared subplans run once: PDS-H Q22 went from 379 ms to 214 ms on eight cores.</li>
+          <li>Single-core throughput is the focus; multi-core scaling is still being extended, which is why some gaps are larger at eight cores.</li>
+          <li>Dedicated kernels for paired statistics, top-k per group and ordered first/last.</li>
+          <li>Categorical keys are processed as codes rather than strings.</li>
+          <li>Shared subplans run once per collection (PDS-H Q22: 379 ms to 214 ms on eight cores).</li>
           <li>Prepared plans are cached, so repeated collects skip translation.</li>
         </ul>
       </article>
       <article class="card">
-        <span class="tour-tag">Correct</span>
-        <h3>Never a quietly different answer</h3>
+        <span class="tour-tag">Correctness</span>
+        <h3>Unsupported plans fail early</h3>
         <ul>
-          <li><strong>No silent fallback:</strong> a plan Ibex cannot run raises before anything executes, naming the construct.</li>
-          <li>Polars' own test suite is the yardstick: 2,320 of 3,519 queries run with identical results, 1,199 are refused up front, none disagrees.</li>
-          <li>Polars semantics are kept, down to null-first sorting, NaN ordering, narrow-integer wrapping and the zero sum of an empty group.</li>
+          <li>There is no automatic fallback: a plan Ibex cannot translate raises <code>NotImplementedError</code> before execution, naming the construct.</li>
+          <li>Of 3,519 queries from ten Polars test modules, 2,320 run with results matching Polars, 1,199 are refused, and none currently produces a different result.</li>
+          <li>The adapter follows Polars semantics for null-first sorting, NaN ordering, narrow-integer wrapping and empty sums. Float32 is computed in Float64, which can differ in edge cases.</li>
           <li>Every benchmark answer is checked against Polars before it is timed.</li>
         </ul>
       </article>
@@ -309,20 +307,20 @@ df = query.<span class="fn-name">collect</span>(<span class="diff-add">engine=<s
     <div class="grid-2">
       <article class="card">
         <span class="tour-tag">Python</span>
-        <h3>Bring your NumPy functions</h3>
+        <h3>Python functions</h3>
         <p>Wrap a Python function with <code>ibex_polars.udf</code> and it runs
         inside the native query, on several threads when it is elementwise and
-        releases the GIL. A NumPy <code>log1p(abs(x))</code> in a grouped sum
-        over 10M rows took 34 ms against 40 ms with Polars'
-        <code>map_batches</code>. <a href="./polars-engine.html#udfs">Python UDFs &#8594;</a></p>
+        releases the GIL. Polars' own <code>map_batches</code> and
+        <code>map_elements</code> are not supported. <a href="./polars-engine.html#udfs">Python UDFs &#8594;</a></p>
       </article>
       <article class="card">
-        <span class="tour-tag">Breadth</span>
-        <h3>Much more than a demo subset</h3>
-        <p>Joins of every equality kind, as-of joins, window functions with
+        <span class="tour-tag">Scope</span>
+        <h3>Coverage</h3>
+        <p>Supported areas include equality and as-of joins, window functions with
         <code>over</code> and <code>order_by</code>, rolling sums, means, extrema
         and ranks, <code>group_by_dynamic</code> bars, quantiles, regex search,
-        Datetime with time zones, and local Parquet in and out.
+        Datetime with time zones, and local Parquet. Several areas, such as
+        pivots, list and struct columns and remote files, are not supported yet.
         <a href="./polars-engine.html#support">Full coverage table &#8594;</a></p>
       </article>
     </div>
@@ -331,7 +329,7 @@ df = query.<span class="fn-name">collect</span>(<span class="diff-add">engine=<s
   <!-- Install -->
   <section class="section" id="install">
     <p class="section-label">Install</p>
-    <h2>Try it on your own queries in a minute</h2>
+    <h2>Installing the wheel</h2>
     <p class="section-sub">
       Prebuilt wheels for Python 3.11&ndash;3.14 on Linux x86_64, Windows
       x86_64 and macOS on Apple silicon. No compiler needed; the wheel pulls in
@@ -343,7 +341,7 @@ df = query.<span class="fn-name">collect</span>(<span class="diff-add">engine=<s
 <pre><code>pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.6.0</code></pre>
       </div>
       <div>
-        <p class="step-label">2 &mdash; collect on Ibex, with Polars as the explicit backstop</p>
+        <p class="step-label">2 &mdash; collect on Ibex, falling back to Polars explicitly</p>
 <pre><code><span class="kw">from</span> ibex_polars <span class="kw">import</span> IbexEngine
 
 engine = <span class="fn-name">IbexEngine</span>()
@@ -356,14 +354,14 @@ engine = <span class="fn-name">IbexEngine</span>()
     <div class="cta-row">
       <a class="button primary" href="./polars-engine.html">Engine guide</a>
       <a class="button" href="https://github.com/bobjansen/Ibex/releases" target="_blank" rel="noopener">Releases &#8599;</a>
-      <a class="button" href="./index.html">Meet the Ibex language</a>
+      <a class="button" href="./index.html">The Ibex language</a>
     </div>
   </section>
 
   <!-- FAQ -->
   <section class="section faq">
     <p class="section-label">Questions</p>
-    <h2>Before you switch</h2>
+    <h2>FAQ</h2>
     <details>
       <summary>Do I have to rewrite anything?</summary>
       <p>No. Imports and query bodies stay as they are; the PDS-H and h2o

@@ -24,6 +24,7 @@
       <a class="nav-link" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
       <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
+      <a class="nav-link" href="./polars.html">For Polars</a>
       <a class="nav-link" href="./reference.html">Reference</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
@@ -42,6 +43,7 @@
     <div class="cta-row">
       <a class="button primary" href="./docs.html">Read the docs</a>
       <a class="button" href="./benchmarks.html">See the benchmarks</a>
+      <a class="button" href="./polars.html">Speed up your Polars code</a>
       <a class="button" href="https://github.com/bobjansen/Ibex/releases" target="_blank" rel="noopener">Download a release &#8599;</a>
       <a class="button" href="#install">Install &darr;</a>
     </div>
@@ -83,6 +85,35 @@
     </div>
   </section>
 
+  <!-- Polars users. Figures from python/performance.md, "Current figures:
+       v0.5.4"; keep them in step with polars.html. -->
+  <section class="section polars-banner" aria-labelledby="polars-banner-title">
+    <div>
+      <p class="section-label">Already on Polars?</p>
+      <h2 id="polars-banner-title">Run your Polars code on Ibex, unchanged</h2>
+      <p class="section-sub">
+        <code>IbexEngine</code> executes ordinary Polars lazy queries on Ibex's
+        native engine and hands back a Polars <code>DataFrame</code>. On the
+        h2o groupby suite it is <strong>2.2&times; faster</strong> than Polars
+        streaming on one core and <strong>1.6&times;</strong> on eight, and it
+        runs all 22 PDS-H queries with identical answers.
+      </p>
+      <div class="cta-row">
+        <a class="button primary" href="./polars.html">Ibex for Polars users</a>
+        <a class="button" href="./polars.html#numbers">See the numbers</a>
+      </div>
+    </div>
+<pre><code><span class="kw">import</span> polars <span class="kw">as</span> pl
+<span class="kw">from</span> ibex_polars <span class="kw">import</span> IbexEngine
+
+lazy = pl.<span class="fn-name">scan_parquet</span>(<span class="str">"trades.parquet"</span>)
+query = lazy.<span class="fn-name">group_by</span>(<span class="str">"symbol"</span>).<span class="fn-name">agg</span>(
+    pl.<span class="fn-name">col</span>(<span class="str">"price"</span>).<span class="fn-name">mean</span>())
+
+<span class="cm"># the only change</span>
+df = query.<span class="fn-name">collect</span>(engine=<span class="fn-name">IbexEngine</span>())</code></pre>
+  </section>
+
   <section class="section home-next">
     <div class="grid-3">
       <article class="card">
@@ -111,7 +142,8 @@
         caught before the pipeline runs.</p>
         <p>From Python, existing Polars lazy queries run on Ibex with
         <code>collect(engine=IbexEngine())</code>, including all 22 PDS-H queries.
-        <a href="./polars-engine.html">Install and use the Polars engine</a>.</p>
+        <a href="./polars.html">Why Polars users switch</a> or
+        <a href="./polars-engine.html">install and use the Polars engine</a>.</p>
       </article>
     </div>
   </section>

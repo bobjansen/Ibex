@@ -261,6 +261,7 @@ Decisions:
 | `list_first(xs)`, `list_last(xs)` | `T` | null | `get(xs, 0)` / `get(xs, -1)`: the element itself, null when it is null or the list is empty. Prefixed because the aggregates `first` / `last` already exist and skip nulls; an unprefixed overload would be ambiguous under `by`, where `first(xs)` already means "the group's first list". |
 | `list_sort(xs)`, `list_sort(xs, desc)` | `List<T>` | null | `order`'s rules inside each list: nulls last in both directions, NaN above every number. Same length as `xs`. |
 | `contains(xs, v)` | `Bool` | null | SQL three-valued with null elements |
+| `contains_null(xs)` | `Bool` | null | whether any element is null; `false` for `[]`. Mainly the filter that proves `list_elements` (see below). |
 | `list_sum`, `list_mean`, `list_min`, `list_max` | as the matching aggregate over the cell | null | reuse the aggregate's type rules (Decimal sum is `Decimal(38, s)`, statistical functions refused for Decimal) |
 | `join_str(xs, sep)` | `String` | null | `List<String>` only |
 

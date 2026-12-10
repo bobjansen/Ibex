@@ -1,6 +1,7 @@
-# Total functions: `default =`, `err(...)` and proofs
+# Total functions: `default =`, `panic(...)` and proofs
 
-**Status: proposal, 2026-12-10. Nothing implemented.** Written while designing
+**Status: proposal, 2026-12-10; open questions answered the same day (see
+"Decisions"). Nothing implemented.** Written while designing
 list columns (`plans/list-columns-plan.md` on branch
 `claude/confident-fermi-5du1wq`), whose `list_first` / `list_min` / `get`
 raised the question for every partial function. The list work waits on this
@@ -28,7 +29,7 @@ zero or NaN that appears several operators later, or never.
 
 The proposal: every partial function either **is proved total** for the input
 it gets, or **states its fallback** at the call. The fallback is a value, an
-explicit `null`, or `err("...")`, an escape hatch for users who know
+explicit `null`, or `panic("...")`, an escape hatch for users who know
 something the compiler does not, or who would rather the job fail.
 
 ## Inventory
@@ -64,19 +65,19 @@ and stay as they are.
 | `x / y` (Float64 result) | `y == 0` | ±inf, NaN |
 | `log(x)` | `x <= 0` | -inf, NaN |
 | `sqrt(x)` | `x < 0` | NaN |
-| `x % y`, `floordiv`, `floormod` (Int64) | `y == 0` | **0** (SPEC ~553, the "safe-arithmetic rule") |
+| `x % y`, `floordiv`, `floormod` (Int64) | `y == 0` | **0** (SPEC ~553, the "safe-arithmetic rule"); becomes **null** (decided) |
 
 The float cases are total in IEEE arithmetic and stay so: making `/` require a
-proof would make arithmetic unusable. The integer zero-divisor rule is a
-silent zero like `lag`'s, but changing it is a separate decision (it matches
-no reference engine's error either: Polars gives null). Recorded under open
-questions. This plan only gives them an opt-in strict
-form through `err` in a `case` (below). Optional lint warnings are an open
-question.
+proof would make arithmetic unusable. NaN and ±inf are answers and valid
+floats, so they never need a default. The integer zero-divisor rule is a
+silent zero like `lag`'s, and gets the same fix: it returns null (as Polars
+does), made in migration step 1 together with `lag` and `rolling_std`. A
+strict form is available through `panic` in a `case` (below). Lint warnings
+on unproved divisors are deferred to a future `strict` mode.
 
 ### C. Existing runtime errors
 
-These already fail loudly; the plan does not change them, but `err` gives the
+These already fail loudly; the plan does not change them, but `panic` gives the
 same failure a user-chosen message, and several gain a total spelling:
 
 | Error | SPEC | Total spelling, if any |
@@ -118,18 +119,18 @@ case.
 A named argument on every function in class A (and the casts in class C).
 Its value is one of:
 
-1. **An expression of the result type**: `min(x, default = 0)`,
-   `std(r, default = 0.0)`, `lag(p, 1, default = p)`. Allowed expressions in
-   v1 are literals, scalars, and anything already constant in the function's
-   context. In a grouped aggregate that includes group keys and other
-   aggregates of the same group. In a window or row function it includes
-   columns of the current row, so `lag(p, 1, default = p)` means "the change
-   is zero on the first row".
+1. **A constant of the result type**: `min(x, default = 0)`,
+   `std(r, default = 0.0)`, `lag(p, 1, default = 0.0)`. In v1 the default
+   must be constant: a literal, a scalar, or a constant expression of them,
+   evaluated once. Defaults that vary per group or row (group keys, other
+   aggregates, the current row's columns, as in `lag(p, 1, default = p)`)
+   are a later extension; until then `coalesce(lag(p, 1, default = null), p)`
+   spells the per-row case.
 2. **`null`**, which keeps today's semantics and says so:
    `min(x, default = null)`. The result is Maybe-null. This is the spelling
    the Polars engine and any SQL-facing frontend generate, since those
    semantics are their contract.
-3. **`err("message")`**, which fails the query when this call has no answer
+3. **`panic("message")`**, which fails the query when this call has no answer
    (below).
 
 A plain built-in currently cannot take named arguments; `rank` and `rep`
@@ -138,30 +139,34 @@ documented exception, accepted on every function in class A. `default` is
 not a keyword (only C++ code uses it); it stays an argument name.
 
 Typing: the default must have the function's result type, with the usual
-widening (an `Int64` literal for a `Float64` result is fine). `err(...)` has
+widening (an `Int64` literal for a `Float64` result is fine). `panic(...)` has
 the bottom type and fits any slot.
 
-### `err("message")`
+### `panic("message")`
 
 A built-in expression of the bottom type. When evaluated, it raises a runtime
 error and does not return. It is allowed:
 
 - as the value of `default =`;
 - as a `case` arm, including `else`:
-  `case { y == 0 => err("zero divisor"), else => x / y }`. This also gives a
+  `case { y == 0 => panic("zero divisor"), else => x / y }`. This also gives a
   strict division without a new operator;
-- anywhere a value of any type is expected (`coalesce(x, err("x missing"))`).
+- anywhere a value of any type is expected (`coalesce(x, panic("x missing"))`).
 
 Laziness is the point, and the runtime already provides it: untaken `case`
 arms are not evaluated per row (`src/runtime/expr.cpp`, "an arm a row does
-not take cannot fail it or call an extern for it"). `default = err(...)`
+not take cannot fail it or call an extern for it"). `default = panic(...)`
 lowers to the same check, so a query fails only if a row or group reaches it.
 
 The error message the user sees adds context to theirs: the function, the
 output column and the operator, then the group key values (grouped) or row
-index (row-wise). For example: `err: "first element expected" in
+index (row-wise). For example: `panic: "first element expected" in
 list_first(xs) for column 'head', group (sym = "ABC")`. v1 takes a string
-literal message only; formatting values into it can come later.
+literal message only. Formatting values into it
+(`panic("no price for {sym}")`) is wanted but not required for v1.
+
+The name is `panic` rather than `err`: Ibex has no error handling, so the
+call cannot be caught, and `panic` says so.
 
 ### When `default` is required
 
@@ -175,7 +180,7 @@ the fact:
 
 ```
 error: min(px) may have no answer: px may be null in every row of a group
-  help: add `default = <value>`, `default = null` or `default = err("...")`
+  help: add `default = <value>`, `default = null` or `default = panic("...")`
   help: or filter first: `filter !is_null(px)`
 ```
 
@@ -188,7 +193,7 @@ The facts and where they come from:
 | input has ≥ 1 row | **new**: a lower-bound row count proof (see below) | ungrouped versions of the above |
 | ≥ k values per group | **new, mostly unprovable**; at most from literal tables or `filter count() >= k`-style group filters | `std`, `cov`, `corr`, `skew`, `kurtosis` |
 | list length ≥ 1, elements Never null | list plan: `list_min_length` and `list_elements` facts | `list_first`, `list_last`, `list_min`, `list_max`, `get(xs, 0)` |
-| constant offset at frame start | none; always unprovable | `lag`/`lead` always need `default` |
+| constant offset at frame start | none; always unprovable | `lag`/`lead` need `default`, except in a filter (below) |
 
 Consequences worth stating up front:
 
@@ -211,19 +216,38 @@ Consequences worth stating up front:
   table will need a default, which matches SQL's real behaviour (`SELECT
   min(x) FROM t` is NULL on an empty table).
 
+### Partial functions inside `filter`
+
+A `filter` already has a total meaning for null: a row whose predicate is
+null does not match. So the documented `filter num == lag(num, 1)` is total
+today: the first row has no previous row and is not kept.
+
+That reading is only obvious when the null cannot be flipped. Under `!` or
+`||`, SQL's three-valued logic makes the outcome hard to predict:
+`filter !(num == lag(num, 1))` also drops the first row, which a reader who
+wanted "rows that changed" may not expect.
+
+Rule (proposed): a call needs no `default` when its value is a direct operand
+of a comparison, and that comparison is a top-level conjunct of a `filter`
+predicate (joined only by `&&`, with no `!`, `||` or `case` above it). There,
+"no answer" means "the row does not match". Everywhere else, including under
+`!` or `||` inside a filter, the usual requirement applies. The check is
+syntactic and cheap. It covers every class-A function, not only `lag`, so
+`filter list_first(xs) > 0` needs no default either.
+
 ### Optimizer and parity
 
-`err` makes evaluation order visible, so the optimizer must preserve **which
-rows and groups reach an `err`**:
+`panic` makes evaluation order visible, so the optimizer must preserve **which
+rows and groups reach an `panic`**:
 
 - No filter pushdown or reordering across a projection or aggregate that
-  contains `err`, when the move would change which rows reach it. A filter
+  contains `panic`, when the move would change which rows reach it. A filter
   that only removes rows can be pushed below; one that adds rows (an outer
-  join's padding) cannot. The simplest v1 rule: an expression with `err` is a
+  join's padding) cannot. The simplest v1 rule: an expression with `panic` is a
   barrier for predicate pushdown in both directions, and it is relaxed later
   case by case.
-- No speculative evaluation of `err` arms (vectorized kernels that compute
-  both arms and blend must treat an `err` arm as "fail if any selected row
+- No speculative evaluation of `panic` arms (vectorized kernels that compute
+  both arms and blend must treat an `panic` arm as "fail if any selected row
   takes it").
 - Short-circuit kernels for `default = <value>` are free: the value is
   computed only for groups with no answer.
@@ -245,21 +269,22 @@ only.
 Every existing query that uses a class-A function on a Maybe-null column, or
 ungrouped, would stop compiling. Staged:
 
-1. **Add** `default =` (all three forms) and `err`, with the proofs, and no
-   requirement. Fix the two silent zeros: `lag`/`lead` in `update` and
-   `rolling_std` return null without a default (a behaviour change, made
-   once, and justified by "zero is a wrong value").
+1. **Add** `default =` (all three forms) and `panic`, with the proofs, and no
+   requirement. Fix the three silent zeros: `lag`/`lead` in `update`,
+   `rolling_std`, and integer `%`/`floordiv`/`floormod` by zero return null
+   without a default (a behaviour change, made once, and justified by "zero
+   is a wrong value").
 2. **Warn** on every call that would need a default, with the fix-it text
    above. Update the examples, docs, `tests/` and benchmarks to compile without
    warnings. This step measures the real cost: how many calls in `examples/`
    and the PDS-H/h2o queries need a default, and which proof rules would
    remove the most of them.
-3. **Require** it (error). Optionally first behind a `strict` flag or a
-   per-file pragma, then by default.
+3. **Require** it (error). Ibex has no `strict` mode yet; if one is added
+   first, the requirement goes behind it before becoming the default.
 
 ## Phases
 
-1. `err` as an expression: parser (built-in call, bottom type), type
+1. `panic` as an expression: parser (built-in call, bottom type), type
    checker, runtime (`case` arm laziness already in place), codegen, error
    message context, parity cases that must fail.
 2. `default =` on the aggregates: typing, the "no answer" check in the
@@ -273,33 +298,35 @@ ungrouped, would stop compiling. Staged:
    the list facts prove non-emptiness.
 6. Migration step 3.
 
+## Decisions (2026-12-10)
+
+- **Named only, for now.** `default` is never positional; `first(xs, 0)`
+  reads like an index.
+- **`default = null` is allowed** in Ibex syntax. The goal is totality, and
+  `default = null` is a stated fallback. Separate names such as
+  `min_or_null` (or the existing `corr_or_nan`) are strictly worse: they
+  split one function into a family.
+- **`panic`, not `err`.** Ibex has no error handling, so the call is not
+  catchable.
+- **Message formatting** is nice to have, not v1.
+- **Class B lints** only under a `strict` mode, which does not exist yet.
+- **NaN is an answer** and a valid float: `corr_or_nan` and `mean` of an
+  all-NaN group need no default.
+- **Constant defaults** only in v1.
+- **Integer `%`/`floordiv`/`floormod` by zero return null** (migration step
+  1).
+- **Partial functions in `filter`:** the top-level-conjunct rule above
+  (proposed in answer to the question; to confirm).
+
 ## Open questions
 
-- **Named, not positional.** `first(xs, 0)` reads like an index. The plan
-  uses `default =` only; is a positional form ever allowed?
-- **Is `default = null` in Ibex syntax a smell?** It is needed for frontends
-  and keeps a way to say "SQL semantics, on purpose". Alternative: a separate
-  `min_or_null`. Named argument preferred, so the family stays one name.
-- **Name `err`** versus `fail`, `error`, `panic`. A column named `err` would
-  shadow it under the usual resolution order (column → lexical → built-in);
-  is that acceptable, or should `err` be reserved?
-- **Message formatting**: `err("no price for {sym}")` with column/key
-  interpolation, checked at compile time.
-- **Class B lints**: warn on `x / y` when `y` is a column that is not proved
-  non-zero? Probably too noisy; maybe only under `strict`.
-- **NaN-producing aggregates** (`corr_or_nan`) and `mean` of an all-NaN
-  group: NaN is an answer, so no default; confirm.
-- **`default` evaluated per group or once?** A constant expression is
-  evaluated once; one using group keys per group. Does any form need to see
-  the group's rows (e.g. `default = first_null(x)`)? Probably not in v1.
+- **Reserve `panic`?** A column named `panic` would shadow it under the usual
+  resolution order (column → lexical → built-in). Reserving it as a keyword
+  avoids the surprise; it is unlikely to clash with real column names.
 - **Error collection**: fail on the first error, or collect up to N failing
   groups into the message? First error in v1.
-- **Integer `%`/`floordiv`/`floormod` by zero** return 0. Keep, make it
-  null, or require a proof or `default`? Out of scope for v1, but the same
-  argument as `lag`'s zero applies.
-- **Lag in `filter`** already gives null (no match). Does it need a default,
-  or is "out of range rows never match" accepted as total? Requiring one there
-  would break the documented `num == lag(num, 1)` pattern.
+- **Deprecate `corr_or_nan`?** With `corr(x, y, default = NaN)` it is
+  redundant; keep it as an alias or remove it in migration step 3.
 
 ## Not verified
 

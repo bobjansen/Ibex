@@ -258,6 +258,8 @@ Decisions:
 |---|---|---|---|
 | `length(xs)` | `Int64` | null | overloads the existing `length(s)` (SPEC 12, String); counts null elements |
 | `get(xs, i)` | `T` | null | 0-based; out of range is null, not an error, and negative indexes count from the end, as in Polars. SPEC 4 rule 5 stays true: `[` after an expression is always a clause, so there is no `xs[i]`. |
+| `list_first(xs)`, `list_last(xs)` | `T` | null | `get(xs, 0)` / `get(xs, -1)`: the element itself, null when it is null or the list is empty. Prefixed because the aggregates `first` / `last` already exist and skip nulls; an unprefixed overload would be ambiguous under `by`, where `first(xs)` already means "the group's first list". |
+| `list_sort(xs)`, `list_sort(xs, desc)` | `List<T>` | null | `order`'s rules inside each list: nulls last in both directions, NaN above every number. Same length as `xs`. |
 | `contains(xs, v)` | `Bool` | null | SQL three-valued with null elements |
 | `list_sum`, `list_mean`, `list_min`, `list_max` | as the matching aggregate over the cell | null | reuse the aggregate's type rules (Decimal sum is `Decimal(38, s)`, statistical functions refused for Decimal) |
 | `join_str(xs, sep)` | `String` | null | `List<String>` only |
@@ -266,6 +268,56 @@ All are offsets-driven loops over the shared child; none materializes
 per-row vectors. The element reductions should share code with the grouped
 aggregates, since a list column is already a CSR grouping (offsets + values),
 the same shape as `GroupedRowPlan`.
+
+#### Proving `list_first(xs)` non-null: length and element facts
+
+`list_first(xs)` is null for three different reasons: `xs` is null, `xs` is
+empty, or its first element is null. Ibex has no `T?` type to put in a
+signature: a column's type is `T`, and whether it can hold a null is a
+*proof* (`ir::Nullability`, `Never` / `Maybe`, rules in
+`src/ir/nullability.cpp`) that lets externs skip a runtime null check and
+feeds several rewrites (null-flag aggregates, count-distinct and semi-join
+reductions, sort-key reduction). So the answer to "the result type is `T?`
+although the list is plainly non-empty" is to prove the three facts, not to
+add a type. A list column's schema field gains two facts beside its own
+`nulls`:
+
+- `list_min_length` (`std::uint32_t`, 0 = no proof): every *valid* list in
+  the column has at least this many elements. It says nothing about null
+  lists, so empty and null stay separate facts (see *Empty and null lists*).
+- `list_elements` (`Nullability`): no element of any valid list is null.
+
+Then `list_first(xs)` / `list_last(xs)` are `Never` null exactly when `xs` is
+`Never` null, `list_min_length >= 1` and `list_elements` is `Never`. Likewise
+`get(xs, i)` for a literal `i` when `list_min_length > i` (or `>= -i` for a
+negative `i`), and `list_min` / `list_max` / `list_sum` when the length is at
+least 1 and elements are null-free (a Float64 NaN is a value, not a null).
+
+Each rule carries its argument, as the existing nullability rules do:
+
+| Producer | `list_min_length` | `list_elements` | Argument |
+|---|---|---|---|
+| `implode(col)` under `by` | 1 | `col`'s nullability | a grouped aggregate emits one row per group that occurred, so each list holds at least one row's value: the same argument `aggregate_nullability` already makes for grouped `min` |
+| `implode(col)` without `by` | 0 | `col`'s nullability | the single row is emitted over an empty input too |
+| `split(s, sep)` | 1 | `Never` | splitting never yields an empty list: `""` splits to `[""]`, as in Polars, DuckDB and Python (checked 2026-12-10; PostgreSQL's `string_to_array('', ',')` gives `{}` instead, so this is a choice Ibex makes and documents) |
+| list literal `[[…], …]` | shortest literal list | `Never` unless an element is `null` | read off the literal |
+| `list_sort`, `list_reverse` | input's | input's | a permutation of each list |
+| `list_unique` | `min(input's, 1)` | input's | a non-empty list keeps at least one distinct value |
+| `filter length(xs) > 0` (or `>= k`) | 1 (or `k`) for the rows kept | — | a row is kept only when the predicate is true; null is not true, so `xs` is also proved non-null, as `filter_nullability` argues for `!is_null(x)` |
+| `filter !contains_null(xs)` | — | `Never` | as above |
+| join padding (outer side) | unchanged | unchanged | padding adds null *lists*, which the facts do not cover; the column's own `nulls` becomes `Maybe` as for any padded column |
+| Arrow / Parquet import, extern returns | 0 | `Maybe` | never from data or a producer's promise: `Never` "means an operator's definition rules nulls out, never that a source promised it" (`ir/node.hpp`) |
+| anything unmodelled (element filters, slices) | 0 | `Maybe` | the ⊥ every rule falls back to |
+
+The escape hatch when no rule applies is the same as for nulls: a
+`filter length(xs) > 0` costs one pass over the offsets and turns into a proof
+for everything downstream.
+
+Rejected: a `NonEmptyList<T>` (or `List1<T>`) type. Nullability is already a
+proof rather than part of the type, and users never write it; making
+non-emptiness a type would need conversions and ascriptions that the proof
+infers for free, and an ascription asserting it would be exactly the
+"producer's promise" the proof rules exclude.
 
 ## I/O
 

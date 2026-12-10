@@ -65,7 +65,7 @@ Decisions and their reasons:
   bytes per row in offsets only, small beside the child unless most lists are
   empty. Export is `+L`, which PyArrow, Polars, R arrow and DuckDB accept; a
   checked narrowing to `+l` on export is needed only for a consumer that
-  insists (not yet verified for every ADBC driver's parameter binding). This
+  insists; none of the ADBC drivers tested does (see *ADBC binding* below). This
   differs from `Column<std::string>` (uint32, `u` only); the gather/slice
   kernels should be templated on offset width rather than copied.
 - **The child is shared and immutable.** A gather (filter, sort, join payload)
@@ -205,6 +205,30 @@ the same shape as `GroupedRowPlan`.
   `+vl` (list view) and `+w:n` (fixed-size) stay refused. This is the change
   that lets the Polars engine stop refusing `pl.List` frames, and lets ADBC
   PostgreSQL arrays arrive as lists.
+- **ADBC binding** (`adbc_query` / `adbc_execute` parameters and
+  `adbc_write` ingest share one path: `export_table_to_arrow` then
+  `AdbcStatementBind`, `libs/adbc/adbc_client.cpp` `BoundTable::bind`).
+  Tested 2026-12-10 by binding one record batch through the C API, as Ibex
+  does, against PostgreSQL 16:
+
+  | Driver | `list` / `large_list` | Element nulls |
+  |---|---|---|
+  | SQLite 1.12.0 (pinned) | both refused, `NOT_IMPLEMENTED: Column 0 has unsupported type list` / `large_list`; no array type | n/a |
+  | PostgreSQL 1.12.0 (pinned) | both accepted identically, as parameters and ingest, for Int64, Float64, Bool, String (`utf8` and `large_utf8` children), Date, Timestamp (tz), Decimal | **written as the type's zero** (`0`, `0.0`, `false`, `""`, 1970-01-01), silently, for both widths. Reads are correct: `ARRAY[3, NULL]` reads back with a null element. |
+  | PostgreSQL 1.13.0 (latest on PyPI) | as 1.12.0 | preserved |
+  | DuckDB 1.5.6, MySQL 0.6.1 | not tested: the driver registry host was not reachable from the test sandbox | |
+
+  So the offset width does not matter to any tested driver: there is no case
+  for narrowing on export. What does matter: (1) bump the pinned PostgreSQL
+  driver to 1.13.0 before list binding ships, or refuse binding a list column
+  with element nulls on 1.12.x; (2) SQLite's refusal reaches the user as the
+  driver's message, which should be wrapped to name the Ibex column and
+  suggest `join_str`. Reading back, PostgreSQL returns `numeric[]` as a list
+  of an `arrow.opaque` string extension (not decimal128) and timestamps at
+  microseconds, so a `List<Decimal>` written to PostgreSQL reads back as a
+  list of strings (scalar `numeric` has the same shape; `arrow_c_data.cpp`
+  has no extension-specific handling for it). DuckDB and MySQL still need
+  the same test.
 - **Parquet:** reading the 3-level `LIST` annotation with repetition levels is
   its own piece of work in `libs/parquet` (the decoder is flat-only today; four
   throw sites). Phase 3.

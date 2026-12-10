@@ -513,7 +513,10 @@ python3 demo/kafka/ohlc_ws_client.py --port 8776</code></pre>
           without needing <code>dbc</code>. On Windows, run
           <code>powershell -ExecutionPolicy Bypass -File scripts\install_adbc_driver.ps1 sqlite</code>;
           the bypass lasts for that one process and is needed because Windows
-          refuses unsigned scripts that came from a download.
+          refuses unsigned scripts that came from a download. It installs
+          drivers for the CPU it runs on, x64 or Arm64 (DuckDB and MySQL:
+          x64 only); pass <code>-Arch amd64</code> for an x64 Ibex running
+          under emulation on Windows on Arm.
         </p>
         <p>
           Columns arrive as the matching Ibex type; <code>float32</code> widens

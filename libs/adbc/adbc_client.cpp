@@ -278,7 +278,13 @@ struct DriverQuirks {
     /// reports the connection busy, and the driver skips the BEGIN of the
     /// next transaction, whose first statement then commits on its own and
     /// survives a rollback. adbc::begin runs a query first, which makes libpq
-    /// discard the result.
+    /// discard the result. Fixed in the 1.13.0 driver (checked 2026-12-10:
+    /// a rollback after an ingest, a failed ingest or a query undoes the
+    /// first statement there, and does not on 1.12.0), which is the pinned
+    /// one. Kept because a connection cannot tell which it has: both report
+    /// ADBC_INFO_DRIVER_VERSION as "unknown", and a 1.12.x driver installed
+    /// another way would silently lose the rollback. It costs one query per
+    /// adbc::begin.
     bool leaves_result_unread = false;
     /// Drops the error of a failed bulk ingest (DuckDB 1.5.6: the appender
     /// flushes in its destructor, whose error is discarded, typically a

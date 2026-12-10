@@ -28,43 +28,46 @@
 # download each tarball once and record its SHA-256.
 set -euo pipefail
 
-ADBC_VERSION="1.12.0"
+# 1.13.0 is the first release whose PostgreSQL driver writes a null element of
+# a bound list (array) parameter or ingested list column as NULL; 1.12.0 wrote
+# the type's zero (0, "", false), silently.
+ADBC_VERSION="1.13.0"
 
 # wheel_for NAME PLATFORM -> "FILENAME SHA256 URL", or nothing if unsupported.
 wheel_for() {
     case "$1/$2" in
     sqlite/linux_amd64)
-        echo "adbc_driver_sqlite-1.12.0-py3-none-manylinux_2_28_x86_64.whl" \
-            "3005a80bedf6624c6856da98037ea943a791aa8e82dad458259e0558be32912c" \
-            "https://files.pythonhosted.org/packages/69/10/a3156f19fadd254a4f58a328a8aa9472c981ff93bb4d23f3c22a4341796e/adbc_driver_sqlite-1.12.0-py3-none-manylinux_2_28_x86_64.whl" ;;
+        echo "adbc_driver_sqlite-1.13.0-py3-none-manylinux_2_28_x86_64.whl" \
+            "fb51f307cb3c45aa5476c84eae83781079939832f35dd54611dbe6095627ca3d" \
+            "https://files.pythonhosted.org/packages/57/57/a4433a1c5e52d52358d390f5c99f5878d3fa1c7a1ff6618a40e13918901f/adbc_driver_sqlite-1.13.0-py3-none-manylinux_2_28_x86_64.whl" ;;
     sqlite/linux_arm64)
-        echo "adbc_driver_sqlite-1.12.0-py3-none-manylinux_2_28_aarch64.whl" \
-            "c987d03e3f4850e57f218c8a0b9d224209123af642469ee1f36901c5a51725bd" \
-            "https://files.pythonhosted.org/packages/6c/99/415bf90eb912403d2d5d0c31baa1cedf200bd510f40027ee8fd3421c4c02/adbc_driver_sqlite-1.12.0-py3-none-manylinux_2_28_aarch64.whl" ;;
+        echo "adbc_driver_sqlite-1.13.0-py3-none-manylinux_2_28_aarch64.whl" \
+            "9fb6ff7adf05c01a9cd5ef5c62c926f6af6720f774e824829c7f648b801848af" \
+            "https://files.pythonhosted.org/packages/8e/eb/974d9af8b401b141f00431bde238a36359d33e706edf8dbcf6b17dbababc/adbc_driver_sqlite-1.13.0-py3-none-manylinux_2_28_aarch64.whl" ;;
     sqlite/macos_arm64)
-        echo "adbc_driver_sqlite-1.12.0-py3-none-macosx_11_0_arm64.whl" \
-            "5a81f53791e4aec69afbf8f77dac6acf48749fd84684e86601eafdd36d2eb7c3" \
-            "https://files.pythonhosted.org/packages/e6/31/5d1d637e6ae76fcc57d5116d537aa78d2ab687354d5a0b2d527e085b61d4/adbc_driver_sqlite-1.12.0-py3-none-macosx_11_0_arm64.whl" ;;
+        echo "adbc_driver_sqlite-1.13.0-py3-none-macosx_11_0_arm64.whl" \
+            "e2003654d198b00cf3b9e72f0d7c2414afab2511dd00bbe0ec9a1980bf2ef0eb" \
+            "https://files.pythonhosted.org/packages/c9/93/a5ce6d47b993336fde99178f2cb8079e18d0c0edfacf9c68af5c34957643/adbc_driver_sqlite-1.13.0-py3-none-macosx_11_0_arm64.whl" ;;
     sqlite/macos_amd64)
-        echo "adbc_driver_sqlite-1.12.0-py3-none-macosx_10_15_x86_64.whl" \
-            "2d5b3e9d0b5dbc66324b0ccf2ded886e3781f901be986892d319529b05536d3b" \
-            "https://files.pythonhosted.org/packages/a1/f7/c35740269d3a5e3aa07b9ab155d4e943a7f5267f64d8f7396d5e14184a02/adbc_driver_sqlite-1.12.0-py3-none-macosx_10_15_x86_64.whl" ;;
+        echo "adbc_driver_sqlite-1.13.0-py3-none-macosx_10_15_x86_64.whl" \
+            "7044692c252985411f6ec4bf7947ff4e1b20f77c048f1e15438b2a4455941b79" \
+            "https://files.pythonhosted.org/packages/ad/e9/0dcdee1f5438c514cd7846398073e271a008b927f8337e273027482b2225/adbc_driver_sqlite-1.13.0-py3-none-macosx_10_15_x86_64.whl" ;;
     postgresql/linux_amd64)
-        echo "adbc_driver_postgresql-1.12.0-py3-none-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl" \
-            "2c2dc9c29db07ba3e0caf293c57a7ab1259dd772d3725ff1f1aeedb7a1895dd4" \
-            "https://files.pythonhosted.org/packages/00/bb/ee19e7d56824c05892f82a3a2abca94fd2345b7de3dc22baac9e65a46acc/adbc_driver_postgresql-1.12.0-py3-none-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl" ;;
+        echo "adbc_driver_postgresql-1.13.0-py3-none-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl" \
+            "a86819ba7c79b1d067c4a5344358b4d346bab58e888d7879ed2b25d97cc59ba1" \
+            "https://files.pythonhosted.org/packages/37/6b/dd22c016305e84b8b9959784e77bbd20c454bd82463dc8de5a839abde206/adbc_driver_postgresql-1.13.0-py3-none-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl" ;;
     postgresql/linux_arm64)
-        echo "adbc_driver_postgresql-1.12.0-py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl" \
-            "b523f15051b27eef18c3a822296c2d94b894be552a0dbe49fe14059e2c706155" \
-            "https://files.pythonhosted.org/packages/93/60/3b018e75661ac14a7aab7bb5cc1a95d72ddb9684abaee1e88a685406df81/adbc_driver_postgresql-1.12.0-py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl" ;;
+        echo "adbc_driver_postgresql-1.13.0-py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl" \
+            "f2f3c51076fc27ba768bad2dc4cc3888655ac719473aa7d933b2813860491014" \
+            "https://files.pythonhosted.org/packages/a8/07/3c6c59a60fb423df8e5912f6442c1c2a0a966d5a0b8dc82de0807b8256d2/adbc_driver_postgresql-1.13.0-py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl" ;;
     postgresql/macos_arm64)
-        echo "adbc_driver_postgresql-1.12.0-py3-none-macosx_11_0_arm64.whl" \
-            "03c617aee8796f38a0a2f1af50ceae92d40f0974f3abbe7eefbaf009fecdc5ce" \
-            "https://files.pythonhosted.org/packages/2f/d3/f17e69423ed7217b70155d8e531c5cf6fb74f3b598a583e6cfe541dc3e7e/adbc_driver_postgresql-1.12.0-py3-none-macosx_11_0_arm64.whl" ;;
+        echo "adbc_driver_postgresql-1.13.0-py3-none-macosx_11_0_arm64.whl" \
+            "7981ae7c5ecd7ba4c649cd00a96e81cf0e39475d3fa472901c5fd19b4e9de4a8" \
+            "https://files.pythonhosted.org/packages/04/2f/79e0e9b471293320a79805a6dd77199ceaf8d73789dce35af5959b2db778/adbc_driver_postgresql-1.13.0-py3-none-macosx_11_0_arm64.whl" ;;
     postgresql/macos_amd64)
-        echo "adbc_driver_postgresql-1.12.0-py3-none-macosx_10_15_x86_64.whl" \
-            "28548d9e16497d2cb4750bc8e9e1abad3d0f981c7c0ff7afe70323f4b71c70aa" \
-            "https://files.pythonhosted.org/packages/7d/ba/152bbe1d4a1cc13e2da72e76a5045ee25338bc75294f1ebf04c90b787287/adbc_driver_postgresql-1.12.0-py3-none-macosx_10_15_x86_64.whl" ;;
+        echo "adbc_driver_postgresql-1.13.0-py3-none-macosx_10_15_x86_64.whl" \
+            "12fd64bf6ec16705d30d26c38ac2cc47fe8c7006ac2902c43234d61cb6ae8a43" \
+            "https://files.pythonhosted.org/packages/25/3c/9f62b28e0a61e0af885e5e7271a78fc899dac3e9641c42aab01f7fe716bb/adbc_driver_postgresql-1.13.0-py3-none-macosx_10_15_x86_64.whl" ;;
     esac
 }
 

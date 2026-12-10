@@ -5,7 +5,7 @@
 # by name. The Windows counterpart of scripts/install_adbc_driver.sh.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\install_adbc_driver.ps1 sqlite postgresql duckdb mysql
-#   ... [-Dest DIR] [-NoRegistry] sqlite
+#   ... [-Dest DIR] [-NoRegistry] [-Arch amd64|arm64] sqlite
 #
 # sqlite and postgresql are Apache Arrow ADBC's own builds, taken from their
 # PyPI wheels (a wheel is a zip; Python is not involved). duckdb (DuckDB
@@ -21,11 +21,16 @@
 # bare driver name on Windows. With -NoRegistry a manifest DIR\<name>.toml is
 # written instead; then set ADBC_DRIVER_PATH=DIR at run time.
 #
-# To bump a wheel driver: change $AdbcVersion and every hash in $Wheels, taking
-# them from https://pypi.org/pypi/adbc-driver-<name>/<version>/json. To bump a
-# registry driver: change its entry in $RegistryDrivers; the registry index
-# (https://dbc-cdn.columnar.tech/index.yaml) has no checksums, so download the
-# tarball once and record its SHA-256.
+# -Arch is the CPU of the Ibex build that will load the drivers, which need
+# not be the machine's: an x64 Ibex running under emulation on Windows on Arm
+# needs amd64 drivers. It defaults to the CPU this PowerShell runs as. sqlite
+# and postgresql have arm64 builds; duckdb and mysql are pinned for amd64 only.
+#
+# To bump a wheel driver: change $AdbcVersion and every File, Sha256 and Url in
+# $Wheels, taking them from https://pypi.org/pypi/adbc-driver-<name>/<version>/json.
+# To bump a registry driver: change its entry in $RegistryDrivers; the registry
+# index (https://dbc-cdn.columnar.tech/index.yaml) has no checksums, so
+# download the tarball once and record its SHA-256.
 
 # PositionalBinding off: otherwise a bare driver name binds to -Dest, the first
 # declared parameter, and -Drivers is reported missing.
@@ -33,6 +38,8 @@
 param(
     [string]$Dest = (Join-Path $env:LOCALAPPDATA 'ADBC\Drivers'),
     [switch]$NoRegistry,
+    [ValidateSet('amd64', 'arm64')]
+    [string]$Arch,
     [Parameter(Mandatory = $true, Position = 0, ValueFromRemainingArguments = $true)]
     [string[]]$Drivers
 )
@@ -40,29 +47,47 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest is very slow with it
 
-$AdbcVersion = '1.12.0'
+# 1.13.0 is the first release with Windows arm64 wheels, and the first whose
+# PostgreSQL driver writes a null element of a bound list (array) parameter or
+# ingested list column as NULL (1.12.0 wrote the type's zero, silently).
+$AdbcVersion = '1.13.0'
 
-# Windows x64 only: Apache publishes no Windows arm64 wheels.
+# Per driver, one wheel per CPU.
 $Wheels = @{
     'sqlite' = @{
-        File   = 'adbc_driver_sqlite-1.12.0-py3-none-win_amd64.whl'
-        Sha256 = '0982bfc06158c2140b5c490b1a1325019c827b158f8432a30d49c8a0c18533ad'
-        Url    = 'https://files.pythonhosted.org/packages/f4/d9/3245d741936100365ea77c434f84a0985523467bd812e5e11bb9b36d7152/adbc_driver_sqlite-1.12.0-py3-none-win_amd64.whl'
+        'amd64' = @{
+            File   = 'adbc_driver_sqlite-1.13.0-py3-none-win_amd64.whl'
+            Sha256 = '87396ae95c1d0a10d95ea644afb6ae9843a64148a09c3e56fa7870ee03944a22'
+            Url    = 'https://files.pythonhosted.org/packages/1f/07/4e5551f023ad741cd6ba959bbd51d50dc224936cc1f20ca82560820643ec/adbc_driver_sqlite-1.13.0-py3-none-win_amd64.whl'
+        }
+        'arm64' = @{
+            File   = 'adbc_driver_sqlite-1.13.0-py3-none-win_arm64.whl'
+            Sha256 = '94e0348eca2813a866bf553e2fd6121c179145f15817c8d18bff2752307378be'
+            Url    = 'https://files.pythonhosted.org/packages/03/ef/cabba36d8cb660689fd1d043258fc8ef9d0e2d73721ebfddbb50b56b9847/adbc_driver_sqlite-1.13.0-py3-none-win_arm64.whl'
+        }
     }
     'postgresql' = @{
-        File   = 'adbc_driver_postgresql-1.12.0-py3-none-win_amd64.whl'
-        Sha256 = '5a3b5262eed6f28fb4c782b532e6a65caed1f2268fab7be736335ead49eed9dc'
-        Url    = 'https://files.pythonhosted.org/packages/9d/02/7aa782cbb0134b09d1e67757c81332e0cd5e5697beecc8852468482193b0/adbc_driver_postgresql-1.12.0-py3-none-win_amd64.whl'
+        'amd64' = @{
+            File   = 'adbc_driver_postgresql-1.13.0-py3-none-win_amd64.whl'
+            Sha256 = 'c97a0b71e7205b7aac7f8bcd85a41280ef56e2d788110d2572c52ac3d447e25d'
+            Url    = 'https://files.pythonhosted.org/packages/82/8f/519def2e78e435139de9de645933cfcfe38ca997193d5d23365406d228b8/adbc_driver_postgresql-1.13.0-py3-none-win_amd64.whl'
+        }
+        'arm64' = @{
+            File   = 'adbc_driver_postgresql-1.13.0-py3-none-win_arm64.whl'
+            Sha256 = 'ed770fddf8b5fedf98e36b728224f1a5df3c0e1daaea1abc6feb41a765c7aa79'
+            Url    = 'https://files.pythonhosted.org/packages/21/d6/7e0176a984252e22f1428b8e9d5cce9b201ad521f424be40f2ac048fb37c/adbc_driver_postgresql-1.13.0-py3-none-win_arm64.whl'
+        }
     }
 }
 
 $Registry = 'https://dbc-cdn.columnar.tech'
 
-# Windows x64 tarballs. Entrypoint $null means the default (AdbcDriverInit).
+# Sha256 per CPU: only amd64 tarballs are pinned so far. Entrypoint $null
+# means the default (AdbcDriverInit).
 $RegistryDrivers = @{
     'duckdb' = @{
         Version    = 'v1.5.6'
-        Sha256     = '58e7cd73ef89b02b609849fc589b6896aa8fd007e5e474944ecd02b3ce809c06'
+        Sha256     = @{ 'amd64' = '58e7cd73ef89b02b609849fc589b6896aa8fd007e5e474944ecd02b3ce809c06' }
         Library    = 'duckdb.dll'
         Entrypoint = 'duckdb_adbc_init'
         License    = 'MIT'
@@ -70,7 +95,7 @@ $RegistryDrivers = @{
     }
     'mysql' = @{
         Version    = 'v0.6.1'
-        Sha256     = '7e6787e048720a5f03c07b47e516e5773fa0e0316b2775f933c51f00148d5087'
+        Sha256     = @{ 'amd64' = '7e6787e048720a5f03c07b47e516e5773fa0e0316b2775f933c51f00148d5087' }
         Library    = 'libadbc_driver_mysql.dll'
         Entrypoint = $null
         License    = 'Apache-2.0'
@@ -78,10 +103,17 @@ $RegistryDrivers = @{
     }
 }
 
-$arch = $env:PROCESSOR_ARCHITECTURE
-if ($arch -ne 'AMD64') {
-    throw "install_adbc_driver: unsupported CPU '$arch' (only x64 drivers are published)"
+if (-not $Arch) {
+    $Arch = switch ($env:PROCESSOR_ARCHITECTURE) {
+        'AMD64' { 'amd64' }
+        'ARM64' { 'arm64' }
+        default {
+            throw "install_adbc_driver: unsupported CPU '$env:PROCESSOR_ARCHITECTURE' (amd64 and arm64 are)"
+        }
+    }
 }
+# The platform key the ADBC driver manager compiled into Ibex looks up.
+$Platform = "windows_$Arch"
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -118,7 +150,7 @@ function Register-Driver([string]$name, [string]$Target, [string]$Version, [stri
         if ($Entrypoint) {
             $lines += @('[Driver]', "entrypoint = '$Entrypoint'", '')
         }
-        $lines += @('[Driver.shared]', "windows_amd64 = '$Target'")
+        $lines += @('[Driver.shared]', "$Platform = '$Target'")
         # TOML: no byte-order mark (Windows PowerShell's UTF8 encoding adds one).
         [System.IO.File]::WriteAllLines($manifest, $lines, (New-Object System.Text.UTF8Encoding $false))
         Write-Host "  manifest $manifest -> set ADBC_DRIVER_PATH=$Dest, then adbc::connect(`"$name`", ...)"
@@ -145,7 +177,7 @@ try {
         New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
         if ($Wheels.ContainsKey($name)) {
-            $wheel = $Wheels[$name]
+            $wheel = $Wheels[$name][$Arch]
             $download = Join-Path $work $wheel.File
             Get-PinnedFile $wheel.Url $download $wheel.Sha256
 
@@ -168,9 +200,13 @@ try {
                 'Apache-2.0' $null
         } elseif ($RegistryDrivers.ContainsKey($name)) {
             $d = $RegistryDrivers[$name]
-            $file = "${name}_windows_amd64_$($d.Version).tar.gz"
+            $sha = $d.Sha256[$Arch]
+            if (-not $sha) {
+                throw "install_adbc_driver: no pinned $Platform build of '$name' (pinned: $(($d.Sha256.Keys | ForEach-Object { "windows_$_" }) -join ', ')); install it by hand and pass its path to adbc::connect"
+            }
+            $file = "${name}_${Platform}_$($d.Version).tar.gz"
             $download = Join-Path $work $file
-            Get-PinnedFile "$Registry/$name/$($d.Version)/$file" $download $d.Sha256
+            Get-PinnedFile "$Registry/$name/$($d.Version)/$file" $download $sha
 
             # tar.exe (bsdtar) ships with Windows 10 1803 and later.
             & tar.exe -xzf $download -C $targetDir $d.Library
@@ -180,7 +216,7 @@ try {
             $target = Join-Path $targetDir $d.Library
             Write-Host "Installed $target"
             Register-Driver $name $target $d.Version `
-                "$($d.Publisher) (driver registry $file, sha256 $($d.Sha256))" `
+                "$($d.Publisher) (driver registry $file, sha256 $sha)" `
                 $d.License $d.Entrypoint
         } else {
             $known = @($Wheels.Keys) + @($RegistryDrivers.Keys)

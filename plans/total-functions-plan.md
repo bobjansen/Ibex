@@ -158,10 +158,9 @@ Like `NULL`, `panic` takes its type from the other alternatives, and in other
 positions (`abs(panic(..))`, a bare `update { y = panic(..) }`) there is none to
 take, so they are type errors.
 
-Laziness is the point, and the runtime already provides it: untaken `case`
-arms are not evaluated per row (`src/runtime/expr.cpp`, "an arm a row does
-not take cannot fail it or call an extern for it"). `default = panic(...)`
-lowers to the same check, so a query fails only if a row or group reaches it.
+When a `panic` fails the query is defined under "Poison values" below:
+evaluating one yields a poisoned value, and the query fails only when a
+poisoned value is collected.
 
 The error message the user sees adds context to theirs: the function, the
 output column and the operator, then the group key values (grouped) or row
@@ -242,25 +241,11 @@ syntactic and cheap. It covers every class-A function, not only `lag`, so
 
 ### Optimizer and parity
 
-`panic` makes evaluation order visible, so the optimizer must preserve **which
-rows and groups reach an `panic`**:
-
-- No filter pushdown or reordering across a projection or aggregate that
-  contains `panic`, when the move would change which rows reach it. A filter
-  that only removes rows can be pushed below; one that adds rows (an outer
-  join's padding) cannot. The simplest v1 rule: an expression with `panic` is a
-  barrier for predicate pushdown in both directions, and it is relaxed later
-  case by case.
-- No speculative evaluation of `panic` arms (vectorized kernels that compute
-  both arms and blend must treat an `panic` arm as "fail if any selected row
-  takes it").
-- Short-circuit kernels for `default = <value>` are free: the value is
-  computed only for groups with no answer.
-
-`ibex_compile` must give the same error for the same input. The error does
-not have to come from the same row when several rows would fail; the query
-fails either way. The parity suite gets cases that must fail, with the
-expected message matched as a prefix.
+Under poison semantics the result, success or failure, is a property of the
+query and not of the plan, so the optimizer needs no `panic` barriers (see
+"What happens to phase 1's optimizer barriers" below). `ibex_compile` must
+fail with the same panic for the same input; the parity suite has cases that
+must fail (`tests/parity/cases/<name>.fails`).
 
 ### Polars engine and other frontends
 
@@ -268,6 +253,283 @@ Frontends that promise Polars or SQL semantics emit `default = null` (or
 `default = NaN` where Polars gives NaN), so their behaviour does not change
 and they never hit the requirement. The rule applies to Ibex surface syntax
 only.
+
+## Poison values: when a `panic` fires
+
+**Decided 2026-12-10, replacing phase 1's eager rule.** Phase 1 failed the
+query as soon as any row *reached* a `panic`, and blocked the optimizer
+rewrites that would change which rows reach one. That rejects valid
+programs: `t[update { r = case { x == 2 => panic(..), .. } }][filter x != 2]`
+fails although no row with `x == 2` is in the result, and whether such a
+program fails depends on which rewrites ran. Option 1 of the discussion
+(fire only for rows that reach the result, rows dropped later unspecified)
+kept that dependency. Lazy thunks (Haskell-style) were rejected as well:
+they defer *evaluation*, and Ibex's kernels evaluate whole columns.
+
+The rule: **`panic("m")` does not fail anything when evaluated. It yields a
+poisoned value. Poison propagates through every computation whose result
+depends on it, and the query fails only when a poisoned value is
+collected.** A poisoned value that is filtered away, projected away, or not
+needed by an aggregate never fails the query. The result is a property of
+the query, not of the plan, so every rewrite that is valid for nulls is
+valid again.
+
+### Storage
+
+A poisoned cell is stored as a **null** (validity bit cleared) **plus** an
+entry in a sparse side table:
+
+```cpp
+// include/ibex/runtime/poison.hpp
+struct PoisonSet {                  // immutable once built; shared, like a Column
+    std::vector<std::uint32_t> rows;   // ascending, unique, chunk-local row index
+    std::vector<std::uint16_t> sites;  // parallel to rows: which panic
+};
+using PoisonPtr = std::shared_ptr<const PoisonSet>;  // nullptr: no poison
+```
+
+- It sits beside `validity` in `ColumnEntry`, `ComputedColumn` and
+  `ColResult` (with the same `offset` rule as `ColResult::validity`). A
+  `Chunk` also carries a **row poison** set for rows whose *membership* is
+  poisoned (below).
+- `sites` index a per-query **panic site table** built at lowering: message,
+  operator, output column, source position. Every `panic` call in the IR
+  gets a site id (`CallExpr` carries it as a literal argument), so the site
+  is 2 bytes per poisoned row and messages are never copied.
+- Invariant: **every poisoned row is also null** in the column's validity. A
+  kernel that has not learned about poison therefore never reads a
+  poisoned payload; it sees a null. That is the safe failure for *reading*,
+  but it is exactly the silent failure for *propagation* (the poison is
+  lost and the row becomes an ordinary null), which is what the test
+  strategy below targets.
+- Cost when nothing is poisoned: one null-pointer check per column per
+  kernel dispatch, nothing per row. Poison is rare, so it is sparse; a
+  dense second bitmap would cost memory on every poisoned column for no
+  gain.
+- Not considered further: a sentinel in the payload (Int64, Bool and
+  Decimal have no spare bit pattern; only Float64 could use a NaN payload).
+
+### One type so kernels do not handle poison by hand
+
+Validity already flows through about 1,500 sites in 53 runtime files. Poison
+must follow it through all of them, so it rides in the same value:
+
+```cpp
+struct Nullness {                          // replaces std::optional<ValidityBitmap>
+    std::optional<ValidityBitmap> validity;
+    PoisonPtr poison;                      // poisoned rows ⊆ null rows
+};
+```
+
+Step 0 of the work is a mechanical refactor that replaces
+`std::optional<ValidityBitmap>` in `ColumnEntry`, `ComputedColumn`,
+`ColResult` and `Chunk` by `Nullness`, with no poison yet. After it, every
+helper that moves validity moves poison too, because the signatures force
+it:
+
+| Helper (`poison.hpp` / existing) | Poison rule |
+|---|---|
+| `gather(Nullness, Selection)` (was `gather_validity`, `kernel_gather.hpp`) | remap rows through the selection; rows not selected drop their poison |
+| `slice(Nullness, RowRange)` (was `morsel.hpp` `gather_validity`) | keep rows in range, rebase |
+| `append(Nullness&, prev_rows, const Nullness&, rows)` (was `materialize_append_validity`) | concatenate, offset by `prev_rows` |
+| `merge_propagating(span<const Nullness*>)` (was `merge_validity`) | null if any input null; poisoned if any input poisoned, site of the **leftmost** poisoned input (deterministic) |
+| `poison_of(row)`, `any_poison()` | queries for the few hand-written kernels |
+| `fire_if_poisoned(const Nullness&, Collector)` | the one place that turns poison into the error |
+
+A CI lint (like the existing clang-tidy gate) forbids
+`std::optional<ValidityBitmap>` outside `poison.hpp`, so new code cannot
+build a column that silently drops poison.
+
+**Fast paths decline, they do not learn.** Every specialised kernel (fused
+numeric trees, direct case/coalesce plans in `kernel_update.cpp`, SIMD
+filters, the Int32 compact path, the hash aggregate's typed slots) checks
+`any_poison()` on its inputs **at dispatch** and declines, exactly as it
+already declines unsupported shapes. Only the generic evaluator and the
+generic operator paths implement poison. Poison is rare, so the slow path
+costs nothing in practice, and the number of places with real poison logic
+stays small.
+
+### Propagation, by kind
+
+Ordered by risk: the first two groups are where a kernel that treats poison
+as null silently loses it.
+
+**1. Null-absorbing and null-aware scalars** (a poisoned value is *not* null:
+its null-ness is unknown too).
+
+| Function | Rule | Code |
+|---|---|---|
+| `is_null(x)`, `is_not_null(x)`, `x is null` | poisoned where `x` is | `IsNullExpr` in `filter.cpp`, `expr.cpp` |
+| `coalesce(a, b, ..)` | per row, scan left to right: a non-null value wins; a poisoned argument poisons the result; a later argument is not needed once one is non-null or poisoned. `coalesce(x, panic(..))` poisons exactly the rows where `x` is null. | `eval_coalesce_column` (`filter.cpp`), `coalesce_kernel` (`expr.cpp`), `try_coalesce_update` and the direct validity plans (`kernel_update.cpp`) |
+| `fill_null(x, v)` | as `coalesce(x, v)` | `fill_null_kernel` (`expr.cpp`), `kernel_update.cpp` |
+| `null_if_nan`, `null_if_not_finite` | poisoned where `x` is | `float_clean_kernel` (`expr.cpp`) |
+| `case { c1 => v1, .., else => e }` | a poisoned condition poisons the row (the arm is unknown); otherwise the taken arm's value, poison included; untaken arms are irrelevant | `eval_case_columns` (`expr.cpp`), `make_direct_case_plan` and `DirectValidityKind::Case` (`kernel_update.cpp`), REPL scalar `case` (`repl.cpp`) |
+| `&&`, `\|\|`, `!` | Kleene logic with poison as a third unknown: `false && P` is `false`, `true \|\| P` is `true`, otherwise poisoned. This makes `filter y != 0 && case { y == 0 => panic(..), .. }` succeed, which phase 1 could not. | `compute_mask` (`filter.cpp`), `kernel_filter.cpp` |
+| `regex_extract` and other `NullBehavior::Introduces` functions | poisoned where an input is | `expr.cpp` |
+| `fill_forward`, `fill_backward` | a poisoned cell is an unknown *value*, so it fills the nulls after (before) it with poison | transform kernels (`expr.cpp`, `update.cpp`) |
+
+**2. Null-skipping aggregates.** A group's result is poisoned when any of
+its input rows is poisoned (the aggregate would have to know whether the
+row is null, and if not, its value). `count()` reads no value and is never
+poisoned by a column; it is poisoned by row poison (below). Later refinement,
+not v1: `first`/`last` need only rows up to the one they return.
+
+| Aggregate | Code |
+|---|---|
+| `sum`, `mean`, `min`, `max`, `sql_min`, `sql_max` | `aggregate.cpp`, `aggregate_chunked.cpp`, `decimal_aggregate.cpp` |
+| `count(x)`, `count_distinct` | as above; `hyperloglog.hpp`; IR `null_flag_aggregates.cpp` (rewrites `count(x)` to a sum over a 0/1 flag: the flag of a poisoned row is poisoned) and `count_distinct_reduction.cpp` |
+| `std`, `var`, `skew`, `kurtosis` | `welford.hpp` |
+| `cov`, `corr` (and `corr_or_nan` until it is removed) | `paired_aggregate.cpp` |
+| `median`, `quantile` | `polars_quantile.cpp` |
+| `first`, `last`, `first_null`, `last_null` | `ordered_endpoints.cpp` |
+| `ewma` | `aggregate.cpp` |
+| `default = ..` (phase 2) | `default = panic(..)` poisons the groups with no answer |
+
+Implementation: the generic aggregate path computes the group of each
+poisoned row (the poison set is sparse, so this is a short loop) and
+poisons those groups' outputs. Typed hash-aggregate slots decline when an
+input is poisoned. `aggregate_prefilter.cpp` (filter pushed into an
+aggregate) needs no change once filters are poison-aware.
+
+**3. Windows and transforms** (output row reads other rows):
+`lag`/`lead` (the source row's poison moves with it), `rolling_*` (any
+poisoned row in the window), `cumsum`/`cumprod` (every row from the first
+poisoned one on), `rank` (poisoned key: see keys below), `ordered_diff`,
+`resample`. Code: `window.cpp`, `polars_rolling.cpp`, `rank_window.cpp`,
+`ordered_diff.cpp`, transform entries in `expr.cpp`/`update.cpp`.
+
+**4. Row-local scalars** (`NullBehavior::Propagates`): arithmetic,
+comparisons (including `__ibex_nan_high_*`), casts, math, string, date and
+regex functions, `floordiv`/`floormod`, `round`. Rule: `merge_propagating`.
+Code: the generic per-row loop in `eval_call_columns`, `evaluate_field`,
+`eval_value_vec`; the fused kernels (`try_fast_update_numeric_expr`,
+`unary_math_over_column`, `numeric_cast_kernel`, `like_kernel`,
+`string_length_kernel`, `floor_divmod_kernel`) decline.
+
+**5. Row movers** (remap through `gather`/`slice`/`append`, no logic of
+their own once `Nullness` is in place): filter and selections
+(`kernel_filter.cpp`, `filter.cpp`, `bound_filter.hpp`,
+`static_range_filter.cpp`), gather (`kernel_gather.hpp`), sort and TopK
+(`sort.cpp`, `ordered_chunked.cpp`), joins (`join.cpp`, `join_chunked.cpp`,
+`semi_anti_join.cpp`, asof/nearest), head/tail, `distinct`
+(`distinct_chunked.cpp`), reshape (`reshape.cpp`: melt carries values;
+dcast/transpose values carry, pivot keys are keys), chunk materialisation
+and conversion (`operator.hpp`, `chunk_conversion.cpp`,
+`materialized_node.cpp`, `pipeline.cpp`), morsels (`morsel.hpp`), lazy
+tables and sources (`lazy_table.cpp`), `map_chunked.cpp`, Int32 compaction
+(`table_narrow.cpp`), categorical dictionary translation (`operator.hpp`
+`translate`: a poisoned row is a null code). Left-join padding is null,
+never poison.
+
+### Filters: row poison instead of a decision
+
+A filter whose predicate is poisoned for a row cannot decide whether the row
+exists. It does not fail; it keeps the row and adds it to the chunk's **row
+poison** set. Row poison then behaves like a poisoned row-existence bit:
+
+- a later filter that is definitely `false` for the row drops it, and its
+  poison with it; an inner or semi join that finds no match drops it too;
+- every column value of a row-poisoned row counts as poisoned when
+  collected;
+- aggregates: a group containing a row-poisoned row has poisoned results,
+  `count()` included; a group made only of such rows is itself row-poisoned;
+- join output rows inherit row poison from either side;
+- `head n`/`tail n` and windows are positional: a row-poisoned row among the
+  rows they read poisons the positions after it (their content depends on
+  whether it exists);
+- `order` is unaffected (removing a row does not reorder the others).
+
+This is what lets the optimizer push a filter holding a `panic` below a join
+again: the rows the join would have dropped carry row poison into the join
+and are dropped there.
+
+### Collection: where poison fires
+
+The query fails with the panic's message when a poisoned value or a
+row-poisoned row reaches:
+
+- **the result**: the table or scalar a statement returns (REPL display,
+  `ibex_eval`, the generated program's return, `structured_runner`);
+- **a sink**: `csv::write` and every other table-sink extern;
+- **an extern call**: scalar extern arguments, column-function arguments,
+  table arguments, `map { }` rows;
+- **an export**: Arrow C data export (Python bridge, Polars engine), ADBC
+  parameter binding;
+- **a value that must be present**: `scalar(t, c)`, a row count (`head n`,
+  `rep`), a rolling window size, a `let` scalar binding;
+- **a key** whose value decides structure rather than content: join keys,
+  `by` keys, `order` keys, `distinct` keys, dcast pivot keys, `rank` keys.
+  (Representable in principle, as row poison is for filters; out of scope for
+  v1, and rare: a key computed by an expression holding `panic`.)
+
+A `let t = ..` table binding is not collection: the bound table keeps its
+poison, and a later statement that reads it fires or not by the same rules.
+
+The error is `panic: <message>` plus context from the site table and the
+collection point: the operator and column of the `panic`, where it was
+collected (result, sink, key, ...), and the row index or group key. When
+several poisoned values are collected, the one reported is the first in
+result order (deterministic; serial and parallel agree, per CONTRACTS §7).
+
+### What happens to phase 1's optimizer barriers
+
+All four are removed, and `contains_panic` stops being an optimizer
+concept:
+
+| Phase 1 barrier | Why it is no longer needed |
+|---|---|
+| filter not moved below an `update` holding a panic (R12) | rows the filter drops carry their poison away |
+| filter holding a panic not merged into the filter below (R19) | `false && P` is `false` |
+| filter holding a panic not fused with `head`/`tail` (R7/R8) | the fused operator keeps row-poisoned rows in its count; positional rule above |
+| conjunct holding a panic not pushed below a join | row poison is dropped by the join with the row |
+
+Dead-column elimination becomes valid too: a column nothing reads is never
+collected. The only rewrites that still need care move **key** uses to more
+rows (join reordering, key restriction pushdown) when the key may be
+poisoned. That needs a small IR analysis, `Poisonability` (`Never`/`Maybe`,
+alongside `Nullability`): `Maybe` for an expression holding `panic` and for
+anything computed from a `Maybe` column, and for columns of bound tables the
+runtime reports as poisoned. It is `Never` for nearly every column, so the
+rewrites keep firing.
+
+### Test strategy
+
+The failure to guard against is a kernel that treats poison as null: the
+query then succeeds with a null (or a value computed from a null) where it
+should have failed. Four layers:
+
+1. **Substitution property (catches dropped poison).** If a query succeeds
+   with some cells poisoned, then no poisoned value was collected, so the
+   result must not depend on those cells. Run it again with the poisoned
+   cells replaced by a null, by two different random values of the type,
+   and by the column's own values: every run must give the identical
+   result. A kernel that dropped poison usually lets the substituted values
+   change the output, and the test names the query and the cell.
+2. **Poison-injection mode** (`IBEX_POISON_INJECT=<seed>` in the runtime,
+   honoured by `ibex_eval`, `structured_runner` and the generated program):
+   every source (scan, `Table { }`, lazy CSV/Parquet chunk) poisons a seeded
+   random sample of cells and, separately, whole columns. Applied to the
+   parity cases, the e2e corpus, `examples/` and the PDS-H/h2o queries, it
+   gives thousands of poison placements for free. For each run:
+   - success ⇒ the substitution property above must hold;
+   - failure ⇒ the error must be a `panic` from an injected site, and the
+     interpreter and the transpiled program must agree (both fail, same
+     site) — the existing parity harness with a `.fails`-style comparison.
+   A whole poisoned column must fire exactly when the query's result
+   depends on that column, which the substitution runs decide.
+3. **Invariant checks in debug builds**: at every operator boundary, poisoned
+   rows ⊆ null rows, rows in range and ascending, and the number of poisoned
+   rows only shrinks through operators that drop rows (filters, joins,
+   projections, aggregates collapse it per group) — a gather that lost
+   entries trips it.
+4. **Unit tests per table row above**: one test per rule (each
+   null-absorbing function, each aggregate, each window function, each
+   collection point), plus the phase 1 cases inverted where the semantics
+   changed (`panic_filter_after_update` now succeeds).
+
+A static complement: the `Nullness` lint (no raw validity outside
+`poison.hpp`) and a dispatch audit listing every fast path's `any_poison()`
+decline, checked in review.
 
 ## Migration
 
@@ -289,7 +551,7 @@ ungrouped, would stop compiling. Staged:
 
 ## Phases
 
-1. **Done (2026-12-10).** `panic` as an expression: reserved keyword, parser,
+1. **Done (2026-12-10), eager semantics; superseded by 1b.** `panic` as an expression: reserved keyword, parser,
    type checker (case arms, coalesce's last argument), runtime (fires only for
    rows that reach it, including the scalar and REPL `case` paths), codegen
    (no change needed: it re-enters the runtime), parity cases that must fail
@@ -299,6 +561,22 @@ ungrouped, would stop compiling. Staged:
    `panic: <message>`; adding the column, operator and group key is left for
    later, as is evaluating `&&`/`||` lazily (both sides run on every row; SPEC
    §2.7 says so).
+1b. **Poison values** (this plan's "Poison values" section), in order:
+   1. `Nullness` refactor: validity and poison in one type, no poison yet;
+      the lint. No behaviour change; the full suite and benchmarks must not
+      move.
+   2. `PoisonSet`, the site table, the helpers, collection points firing,
+      the debug invariants and the injection/substitution harness, with
+      `panic` producing poison in `case` and `coalesce`; SPEC §2.7 rewritten
+      to the poison rule.
+   3. Propagation group by group, in the order of the tables above
+      (null-absorbing scalars, aggregates, windows, row-local scalars), each
+      with its unit tests and with every fast path declining; the injection
+      harness runs on the parity corpus from the first group on.
+   4. Row poison for filters; Kleene `&&`/`||`.
+   5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add
+      `Poisonability` for key-moving rewrites. Flip
+      `panic_filter_after_update` to a succeeding case.
 2. `default =` on the aggregates: typing, the "no answer" check in the
    aggregate kernels (they already track whether a group saw a value, since
    they return null today), Nullability::Never for value defaults.
@@ -311,6 +589,12 @@ ungrouped, would stop compiling. Staged:
 6. Migration step 3.
 
 ## Decisions (2026-12-10)
+
+- **Poison values, not eager panics** (supersedes phase 1's rule): a
+  `panic` yields a poisoned value; the query fails only when one is
+  collected. Chosen because the eager rule, and the "fires only for rows in
+  the result" alternative, reject valid programs depending on which
+  rewrites run; preferred over lazy thunks.
 
 - **Named only, for now.** `default` is never positional; `first(xs, 0)`
   reads like an index.
@@ -347,6 +631,15 @@ ungrouped, would stop compiling. Staged:
   (proposed in answer to the question; to confirm).
 
 ## Open questions
+
+- **Poisoned keys.** v1 fires on a poisoned join/group/order/distinct key.
+  Representing them (a poisoned key matches nothing but marks its rows) is
+  possible; worth it?
+- **`first`/`last` precision.** v1 poisons the whole group; the exact rule
+  only needs rows up to the one returned.
+- **Bound tables across statements.** A `let` binding keeps poison; the
+  REPL then displays nothing for it. Should `:schema`/`:head` show which
+  columns carry poison?
 
 - **Error collection**: fail on the first error, or collect up to N failing
   groups into the message? First error in v1.

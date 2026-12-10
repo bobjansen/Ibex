@@ -66,6 +66,7 @@ in [correlation-and-duckdb-refresh.md](correlation-and-duckdb-refresh.md).
 
 | Plan | Notes |
 |---|---|
+| [total-functions-plan.md](total-functions-plan.md) | Proposal (2026-12-10): partial functions (empty/all-null aggregates, `std` under 2 values, `lag`/`lead` past the edge, list accessors) must be proved total or take `default = <value> \| null \| err("...")`; `err` also gives strict `case` arms. Blocks the list-columns plan (branch `claude/confident-fermi-5du1wq`). |
 | [streaming-pipelines-plan.md](streaming-pipelines-plan.md) | Proposal (2026-10-20): one worker takes one decode unit through the whole pipeline (probes, maps, per-worker sinks), for the 8-core idle and miss-cost gap measured on AWS. Records the q09 deadlock diagnosis of the (since deleted) `IBEX_PROBE_MORSELS` path. |
 | [in-subquery-plan.md](in-subquery-plan.md) | Proposal: `x in (table_expr)` / `!(x in …)` as semi / null-aware anti join — a sibling of `exists`; readability, not new queries |
 | [extern-series-arguments-plan.md](extern-series-arguments-plan.md) | Proposal: `Series<T>` as a first-class extern argument, starting with CSV null tokens |

@@ -28,9 +28,11 @@ all representable.
 Out (v1), deliberately: nested lists (`List<List<T>>`), structs, fixed-size
 arrays (`pl.Array`), `List<Categorical>` as a physical child (dictionary
 children are decoded to String on import), lists as join / group / sort /
-distinct keys, lists in `window` / rolling kernels, codegen (`ibex_compile`)
-support. The representation below leaves room for nesting; nothing else in v1
-does.
+distinct keys, lists in `window` / rolling kernels. The representation
+below leaves room for nesting; nothing else in v1 does.
+
+`ibex_compile` is **in** v1: every list feature lands in the interpreter and
+the transpiler together (see *Compiled programs*).
 
 ## Representation
 
@@ -238,23 +240,52 @@ the same shape as `GroupedRowPlan`.
 - **REPL / table printing:** `[fx, rates]`, `[]`, `null`, with elements
   printed by the existing scalar formatter.
 
+## Compiled programs (`ibex_compile`)
+
+Parity is the rule: `tests/parity/` requires every case to transpile and match
+the interpreter, and no case carries an `.unsupported` marker today. A list
+feature that worked only in the REPL would add the first ones. So no list
+feature lands interpreter-only; each phase ships with parity cases that cover
+it, and those cases are its acceptance test.
+
+That costs little, because generated code calls `ibex::ops::*`, which
+re-enters the interpreter's kernels (`include/ibex/codegen/emitter.hpp`): the
+two can only diverge in plan construction and expression evaluation, never in
+a kernel. Per feature:
+
+| Feature | Emitter work |
+|---|---|
+| element functions (`length`, `get`, `contains`, `list_*`, `split`, `join_str`) | none: `emit_expr` emits every call as `ibex::ops::fn_call("name", …)`, the interpreter's own builtin dispatch |
+| `implode` | one `AggFunc` case in `emit_agg_func` |
+| `explode` | one `emit_node` case for `ExplodeNode`, plus an `ibex::ops::explode` wrapper |
+| nested-bracket literals in `Table { }` | a C++ spelling: `ibex::runtime::list_column<T>(…)` beside `decimal_column`, with outer validity through the existing `emit_validity` and element nulls as `std::optional<T>` |
+| `List<T>` in schemas and `as` ascriptions | `ColumnType::List` plus the element type in the schema the program builds (`emitter.cpp:1083–1118`) |
+| `Series<List<T>>` extern parameters and returns | new plugin ABI (`ibex::Column<ibex::List>` in plugin headers). **Refused in both paths in v1**, so parity holds by construction. Codegen today refuses a Decimal `Series` argument (`emitter.cpp:2037`) that the interpreter may accept; lists should not add another one-sided refusal. |
+
+`Column<List>` lives in a public header (`core/column.hpp`), so phase 1 also
+rebuilds the plugins (`scripts/ibex-plugin-build.sh`, AGENTS.md).
+
 ## Phases
 
 1. **Representation, carry and interop.** `Column<List>` + `ListChild` +
    `FlatColumnValue` in core; `ValidityBitmap` moved to core; `ColumnType::List`
    and the parser type; carry/refuse at every visit site; table printing;
-   Arrow import/export; nested-bracket literals in `Table { }`. Exit test: a
-   Polars frame with a `List<Int64>` and a `List<String>` column round-trips
-   through `IbexEngine` unchanged through filter, select, sort-by-other-column
-   and a join on another key.
+   Arrow import/export; nested-bracket literals in `Table { }`, emitted by
+   `ibex_compile` as well. Exit tests: a Polars frame with a `List<Int64>` and
+   a `List<String>` column round-trips through `IbexEngine` unchanged through
+   filter, select, sort-by-other-column and a join on another key; parity
+   cases carrying list literals through the same operators (with null lists,
+   empty lists and null elements) transpile and match.
 2. **Language.** `implode`, `explode`, `split`, the element functions,
    SPEC.md §3 and §12 + `docs/index.html` + an `examples/lists.ibex` (AGENTS.md
-   "New syntax" rule), parity cases under `tests/parity/cases`.
+   "New syntax" rule), with the emitter cases above and parity cases under
+   `tests/parity/cases` for each form.
 3. **Parquet nested read/write; streaming.** `LIST` decoding, then lists in the
    chunked/streaming paths (payload only).
 4. **Later, each on its own merits:** lists as keys (lexicographic order and
    equality, null elements last), `List<List<T>>` (move `ColumnValue` to core),
-   codegen, `List<Categorical>` children.
+   `Series<List<T>>` extern parameters, `List<Categorical>` children. Each
+   keeps the parity rule.
 
 ## Open questions
 

@@ -1,6 +1,9 @@
 # `List<T>` columns — exploration and plan
 
-Status: **proposal, 2026-12-10.** Nothing implemented. This note records what
+Status: **proposal, 2026-12-10; on hold** until
+`plans/total-functions-plan.md` (branch `claude/total-functions-plan`) is
+settled, since it decides how `list_first`, `list_min`, `get` and friends
+handle an empty list. Nothing implemented. This note records what
 adding a column whose cells are variable-length lists would take, grounded in
 the tree at `526a5e9`, and proposes a phased path. Decimal
 (`ce228b6d`, `1e1453ed`) is the precedent for adding a column type and is cited

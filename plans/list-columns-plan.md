@@ -283,14 +283,15 @@ the same shape as `GroupedRowPlan`.
 
   | Driver | `list` / `large_list` | Element nulls |
   |---|---|---|
-  | SQLite 1.12.0, and 1.13.0 (pinned since 2026-12-10) | both refused, `NOT_IMPLEMENTED: Column 0 has unsupported type list` / `large_list`; no array type | n/a |
-  | PostgreSQL 1.12.0 (pinned until 2026-12-10) | both accepted identically, as parameters and ingest, for Int64, Float64, Bool, String (`utf8` and `large_utf8` children), Date, Timestamp (tz), Decimal | **written as the type's zero** (`0`, `0.0`, `false`, `""`, 1970-01-01), silently, for both widths. Reads are correct: `ARRAY[3, NULL]` reads back with a null element. |
-  | PostgreSQL 1.13.0 (pinned since 2026-12-10) | as 1.12.0 | preserved |
+  | SQLite 1.12.0 (pinned on `main`) and 1.13.0 (#66) | both refused, `NOT_IMPLEMENTED: Column 0 has unsupported type list` / `large_list`; no array type | n/a |
+  | PostgreSQL 1.12.0 (pinned on `main`) | both accepted identically, as parameters and ingest, for Int64, Float64, Bool, String (`utf8` and `large_utf8` children), Date, Timestamp (tz), Decimal | **written as the type's zero** (`0`, `0.0`, `false`, `""`, 1970-01-01), silently, for both widths. Reads are correct: `ARRAY[3, NULL]` reads back with a null element. |
+  | PostgreSQL 1.13.0 (pinned by #66) | as 1.12.0 | preserved |
   | DuckDB 1.5.6, MySQL 0.6.1 | not tested: the driver registry host was not reachable from the test sandbox | |
 
   So the offset width does not matter to any tested driver: there is no case
-  for narrowing on export. What does matter: (1) the pinned PostgreSQL
-  driver is now 1.13.0 (`scripts/install_adbc_driver.sh` / `.ps1`); a user
+  for narrowing on export. What does matter: (1) #66 pins the PostgreSQL
+  driver to 1.13.0 (`scripts/install_adbc_driver.sh` / `.ps1`); it must
+  land before list binding ships; a user
   with 1.12.x installed should still have a list column with element nulls
   refused, since the driver reports the same vendor name; (2) SQLite's refusal reaches the user as the
   driver's message, which should be wrapped to name the Ibex column and

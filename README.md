@@ -844,6 +844,10 @@ with Windows PowerShell, registering each driver under `HKCU\SOFTWARE\ADBC\Drive
 powershell -ExecutionPolicy Bypass -File scripts\install_adbc_driver.ps1 sqlite
 ```
 
+It installs drivers for the CPU it runs on, x64 or Arm64; pass `-Arch amd64` when
+an x64 Ibex runs under emulation on Windows on Arm. DuckDB and MySQL are pinned
+for x64 only.
+
 `-ExecutionPolicy Bypass` applies to that one PowerShell process only. Without
 it, a copy of the script that came from a download (a zip or a CI artifact, not
 a `git clone`) is refused as "not digitally signed"; `Unblock-File` on the

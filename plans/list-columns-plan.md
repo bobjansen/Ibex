@@ -176,13 +176,81 @@ through the functions below.
 | Form | Meaning | Polars | Notes |
 |---|---|---|---|
 | `implode(col)` aggregate | the group's values as one list, in row order | `implode` | nulls kept as null elements. Not `collect`: that name is taken (SPEC 12.5.1, materialize). |
-| `explode col` clause | one output row per element; other columns repeat | `explode` | new clause keyword next to `melt`; empty and null lists produce **no** row (Polars' `explode` keeps one null row; we pick SQL `UNNEST` semantics and document it) |
+| `explode col` clause | one output row per element; other columns repeat | `explode` | new clause keyword next to `melt`. Empty and null lists produce **no** row by default (SQL `UNNEST`); see *Empty and null lists* below for why, and for the options the Polars engine needs |
 | `split(s, sep)` | `String -> List<String>` | `str.split` | the common way lists arise from CSV |
 
 `explode` lowers to a new IR node (`ExplodeNode`) rather than reusing
 `MeltNode`: melt widens over *columns*, explode over *cell lengths*, and its
 output cardinality is `sum(len)`, which `estimate_cardinality` must treat as
 unknown.
+
+#### Empty and null lists
+
+Measured 2026-12-10 on five rows, `1 [1, 2]`, `2 []`, `3 NULL`, `4 [NULL]`,
+`5 [3]`. Each cell is the rows an input produces: `-` none, `{NULL}` one row
+holding null.
+
+| Engine / form | `[]` | `NULL` | `[NULL]` |
+|---|---|---|---|
+| PostgreSQL 16 `select id, unnest(xs)`, `cross join lateral unnest(xs)` | - | - | {NULL} |
+| DuckDB 2.0.1, same two forms | - | - | {NULL} |
+| PostgreSQL / DuckDB `left join lateral unnest(xs) on true` | {NULL} | {NULL} | {NULL} |
+| pandas 3.1.2 `explode()` | {NULL} | {NULL} | {NULL} |
+| Polars 1.44.2 `explode()` | {NULL} | {NULL} | {NULL} |
+| **Polars 2.2.0 `explode()` (default `empty_as_null=False, keep_nulls=True`)** | **-** | **{NULL}** | {NULL} |
+| Polars 2.2.0 `empty_as_null=True` | {NULL} | {NULL} | {NULL} |
+| Polars 2.2.0 `keep_nulls=False` | - | - | {NULL} |
+| Polars 2.2.0 `empty_as_null=True, keep_nulls=False` | {NULL} | - | {NULL} |
+
+What this means for Ibex:
+
+1. **Three families, and one is asymmetric.** SQL's inner forms drop both;
+   the outer forms, pandas and Polars 1.x keep one null row for both; Polars
+   2.x by default drops `[]` but keeps `NULL`. Polars 1.44.2 warns that the
+   default changes in 2.0, so a Polars query's meaning changed between
+   versions: the engine must translate the flags it is given, never assume a
+   default.
+2. **Keeping a row makes three inputs one output.** In every mode that keeps
+   a row, `[]`, `NULL` and `[NULL]` all become one row holding null, and
+   nothing in that row tells them apart. Explode-then-implode is therefore
+   not an inverse: `[]`, `NULL` and `[NULL]` all come back as `[NULL]`
+   (Polars 1.x, Polars 2.x with `empty_as_null=True`, SQL `left join` +
+   `array_agg`/`list`), and under the Polars 2.x default `[]`'s row is gone
+   while `NULL` comes back as `[NULL]`.
+3. **A position column separates a null element from padding, but not empty
+   from null.** PostgreSQL `with ordinality` gives `[NULL]` position 1 and
+   the padded rows of `[]` and `NULL` a null position, so re-aggregating with
+   `filter (where n is not null)` restores `[NULL]`, but turns both `[]` and
+   `NULL` into `[]`. Filtering on the value instead (`u is not null`) is a
+   bug that is easy to write: it also empties `[NULL]` (checked on DuckDB).
+   Telling `[]` from `NULL` needs the original's validity, which explode
+   throws away.
+4. **Even length disagrees within one engine.** PostgreSQL
+   `cardinality('{}')` is 0 but `array_length('{}', 1)` is NULL; Polars and
+   DuckDB `len` give 0 for `[]` and null for `NULL`. Ibex's `length` takes
+   the second rule (0 / null) and has no NULL-for-empty variant.
+
+Decisions:
+
+- `explode xs` drops `[]` and `NULL` alike (SQL inner `UNNEST`). It is the
+  only symmetric rule that loses nothing silently: its row count is exactly
+  `sum(length(xs))` with a null length counted as 0, and nothing in the
+  output stands for something that was not there.
+- Two independent options cover every combination, so the Polars engine can
+  translate all four flag pairs instead of declining: keep a null row for
+  empty lists, and keep a null row for null lists (`empty_as_null` and
+  `keep_nulls`). Spelling is open (a parameter list on the clause, say
+  `explode xs { empty = row, null = row }`).
+- An optional position output (`explode xs at i`, 1-based, null on a padded
+  row) is what makes an outer explode reversible for `[NULL]`; the docs show
+  the pattern, and that `[]` vs `NULL` must be captured *before* exploding
+  (`n = length(xs)`: 0 vs null).
+- `implode` of a group of rows that are all padding gives `[NULL]`, as in
+  every engine above; the docs say so next to `explode`, with the
+  position-filter pattern to undo it.
+- Parity cases (interpreter and `ibex_compile`) cover all five shapes under
+  every option combination, and the Polars engine's tests cover the four
+  flag pairs against Polars itself.
 
 ### Element functions (row-wise, `List<T>` in)
 
@@ -289,9 +357,7 @@ rebuilds the plugins (`scripts/ibex-plugin-build.sh`, AGENTS.md).
 
 ## Open questions
 
-- `explode` on an empty/null list: no row (SQL `UNNEST`, proposed) or one null
-  row (Polars). The Polars engine would need a compensating union for the
-  latter; picking SQL semantics keeps the core rule simple.
+- How to spell `explode`'s two keep options and its position output.
 - Equality on lists in `filter` (`tags == [["fx"]]`)? Probably wait for the
   keys phase, since it needs the same comparison kernel.
 - Should a gather share the child and rewrite offsets (cheaper filters, larger

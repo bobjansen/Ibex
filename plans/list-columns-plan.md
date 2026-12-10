@@ -1,0 +1,239 @@
+# `List<T>` columns — exploration and plan
+
+Status: **proposal, 2026-12-10.** Nothing implemented. This note records what
+adding a column whose cells are variable-length lists would take, grounded in
+the tree at `526a5e9`, and proposes a phased path. Decimal
+(`ce228b6d`, `1e1453ed`) is the precedent for adding a column type and is cited
+throughout.
+
+## Why
+
+- **Interop refuses lists today.** `describe_arrow_type` already names
+  `list<…>` / `large_list<…>` precisely so `unsupported_column_error` can refuse
+  them (`src/interop/arrow_c_data.cpp:1040`); Parquet throws
+  `nested columns are not supported` (`libs/parquet/parquet.hpp:1873`); the
+  Polars engine refuses any frame with a `pl.List` column up front
+  (`_UNREADABLE_PARQUET_TYPES`, `python/ibex_polars/_adapter.py:104`). ADBC
+  PostgreSQL arrays are told to `array_to_string` themselves.
+- **Common query shapes need them:** tags / multi-valued attributes, "all fills
+  of this order" (`implode` per group, then per-list reductions), splitting a
+  delimited string into rows, and round-tripping Polars frames that carry lists.
+
+## Scope
+
+In (v1): `List<T>` for `T` in Int64, Float64, Bool, String, Date, Timestamp,
+Decimal(p, s). Null lists, empty lists and null elements are all distinct and
+all representable.
+
+Out (v1), deliberately: nested lists (`List<List<T>>`), structs, fixed-size
+arrays (`pl.Array`), `List<Categorical>` as a physical child (dictionary
+children are decoded to String on import), lists as join / group / sort /
+distinct keys, lists in `window` / rolling kernels, codegen (`ibex_compile`)
+support. The representation below leaves room for nesting; nothing else in v1
+does.
+
+## Representation
+
+Arrow `list<T>` layout, the same shape `Column<std::string>` already uses for
+bytes (`include/ibex/core/column.hpp:1428`):
+
+```
+Column<List>
+  offsets_ : uint32[rows + 1]       offsets_[0] = 0, non-decreasing
+  child_   : shared_ptr<const ListChild>
+ListChild
+  values   : FlatColumnValue        variant of the v1 element columns
+  validity : optional<ValidityBitmap>   element nulls
+```
+
+Row `i` is the half-open slice `child.values[offsets[i], offsets[i+1])`; its
+length is `offsets[i+1] - offsets[i]`. A null *list* is a row-level null in the
+row's `ColumnEntry::validity`, exactly like every other column; a null *element*
+is a bit in `ListChild::validity`. An empty list is a valid row with equal
+offsets.
+
+Decisions and their reasons:
+
+- **uint32 offsets**, matching `Column<std::string>` and Arrow `+l`, so Arrow
+  import/export is zero-copy (adopted storage with an `external_owner_`, as the
+  string column does). `+L` (int64 offsets) is accepted on import by narrowing,
+  refused past 2^32 − 1 child elements, as strings are.
+- **The child is shared and immutable.** A gather (filter, sort, join payload)
+  rewrites only offsets when it can: a row-range selection is an offset slice
+  with no child copy; an index gather builds new offsets and *compacts* the
+  child (gathering element ranges), because sharing a child under scattered
+  offsets would hold the whole input's elements alive and break the
+  `offsets[0] = 0` / contiguity invariant that Arrow export needs.
+- **`FlatColumnValue` lives in core.** `ColumnValue` is defined in
+  `include/ibex/runtime/interpreter.hpp:51`, and core cannot name it, while
+  `std::variant` needs complete alternatives. v1 sidesteps the recursion with a
+  separate, non-recursive variant of the element columns in
+  `core/column.hpp`. Nesting later means moving `ColumnValue` itself into core
+  and making the child a `shared_ptr<const ColumnValue>` (a pointer member is
+  fine with an incomplete type). `ValidityBitmap` must move to core in either
+  case; it is self-contained.
+- **Element type is column metadata.** Add `ColumnMeta::list_element`
+  (element kind plus element `DecimalType` / zone), the same way Decimal put
+  `(p, s)` on `ColumnMeta::decimal` so it rides `with_meta_of` through every
+  operator. It is redundant with the child's variant index on a non-empty column
+  but is what an *empty* `List<Decimal(10,2)>` column needs.
+- **Variant index:** `Column<List>` is appended *last* to `ColumnValue`, after
+  `Column<Decimal>`, so no existing index moves (the Decimal comment at
+  `interpreter.hpp:50` makes the same promise).
+
+### Rejected: encoding lists inside an existing column type
+
+Storing a serialized list in `Column<std::string>` tagged by `ColumnMeta`
+would compile on day one, and every operator that does not check the tag would
+then sort, hash, compare and print byte blobs silently. That is exactly the
+class of bug `with_meta_of` was introduced to stop. A new variant alternative
+makes every unhandled site a compile error instead.
+
+## Cost: where it lands
+
+Measured on the current tree:
+
+| | count |
+|---|---|
+| `std::visit` call sites under `src/` + `include/` | 228 |
+| `ColumnValue` mentions | 544 |
+| `case ScalarType::` arms | 27 |
+| explicit `is_same_v<…, Column<Decimal>>` special cases the Decimal work needed | 13 |
+| existing special cases for `Column<std::string>` / `Column<Categorical>` / `Column<bool>` | 44 / 55 / 32 |
+
+Decimal needed only 13 special cases because `Decimal` satisfies
+`ColumnElement` (`std::regular && std::totally_ordered`): the generic
+`[&](const auto& col)` fallbacks (`get(col, i) < get(col, i - 1)` in
+`sort.cpp:651`, hashing, `push_back(value_type)`) just instantiated. A list cell
+is a non-owning view with no `<`, no hash and no arithmetic, so **most generic
+fallbacks will fail to compile** for `Column<List>`. The volume is closer to
+the String + Categorical specializations than to Decimal's. The work is
+mechanical but broad (expr, reshape, window, aggregate_chunked, filter, repl,
+codegen are the heaviest visit users) and splits into:
+
+1. **Carry** (must work in v1): column copy / slice / gather / concat,
+   projection, rename, filter (row selection), join and sort *payload*, `head`,
+   chunked/streaming scan buffers, table printing, `:schema`.
+2. **Refuse by name** (v1): any kernel that compares, hashes, orders or
+   computes on cell values — keys of `by`, `join … on`, `order`, `distinct`,
+   `count_distinct`, `min`/`max`, arithmetic, `window`. A shared
+   `if constexpr (is_list_column_v<ColT>)` guard that returns
+   `"column `x` is List<T>; …"` keeps each site to a few lines.
+3. **New list kernels** (below).
+
+A useful first step is to add the alternative with an empty `Column<List>`
+skeleton and let the compiler enumerate the sites; the error list is the work
+list.
+
+## Language surface
+
+### Types
+
+- `List<T>` in every type position that takes a column type: schema fields
+  (`DataFrame<{ id: Int64, tags: List<String> }>`), `Series<List<T>>` /
+  `Column<List<T>>` parameters and returns, `as` ascriptions.
+- `List` is parsed **contextually** inside type arguments rather than becoming
+  a global keyword (`Series` is a keyword, `lexer.cpp:83`); a reserved `List`
+  would break any user column or binding named `List`.
+- IR: `ColumnType::List` plus `SchemaField::list_element`
+  (`std::optional<ListElement>`), mirroring how `ColumnType::Decimal` carries
+  `SchemaField::decimal` (`include/ibex/ir/node.hpp:629`) so the enum stays one
+  byte. Schema propagation (`src/ir/schema.cpp`) and ascription checks compare
+  the element type too.
+
+### Literals
+
+`[1, 2, 3]` is already a `Series<Int64>` (SPEC 3.x, `Table { x = [1, 2, 3] }`),
+so a list column is written as nested brackets:
+
+```ibex
+let orders = Table {
+    id   = [1, 2, 3],
+    tags = [["fx", "rates"], [], ["eq"]],   // List<String>, row 2 empty
+};
+```
+
+A null list is `null` in the outer brackets; the element type is taken from the
+elements as for flat literals, and an all-empty/all-null literal needs an
+ascription. No list *scalar* exists in v1: a `ScalarValue` stays a scalar, so
+`let xs = [1, 2]` keeps meaning a Series. A list cell enters expressions only
+through the functions below.
+
+### Constructing and flattening
+
+| Form | Meaning | Polars | Notes |
+|---|---|---|---|
+| `implode(col)` aggregate | the group's values as one list, in row order | `implode` | nulls kept as null elements. Not `collect`: that name is taken (SPEC 12.5.1, materialize). |
+| `explode col` clause | one output row per element; other columns repeat | `explode` | new clause keyword next to `melt`; empty and null lists produce **no** row (Polars' `explode` keeps one null row; we pick SQL `UNNEST` semantics and document it) |
+| `split(s, sep)` | `String -> List<String>` | `str.split` | the common way lists arise from CSV |
+
+`explode` lowers to a new IR node (`ExplodeNode`) rather than reusing
+`MeltNode`: melt widens over *columns*, explode over *cell lengths*, and its
+output cardinality is `sum(len)`, which `estimate_cardinality` must treat as
+unknown.
+
+### Element functions (row-wise, `List<T>` in)
+
+| Function | Result | Null list | Notes |
+|---|---|---|---|
+| `length(xs)` | `Int64` | null | overloads the existing `length(s)` (SPEC 12, String); counts null elements |
+| `get(xs, i)` | `T` | null | 0-based; out of range is null, not an error, and negative indexes count from the end, as in Polars. SPEC 4 rule 5 stays true: `[` after an expression is always a clause, so there is no `xs[i]`. |
+| `contains(xs, v)` | `Bool` | null | SQL three-valued with null elements |
+| `list_sum`, `list_mean`, `list_min`, `list_max` | as the matching aggregate over the cell | null | reuse the aggregate's type rules (Decimal sum is `Decimal(38, s)`, statistical functions refused for Decimal) |
+| `join_str(xs, sep)` | `String` | null | `List<String>` only |
+
+All are offsets-driven loops over the shared child; none materializes
+per-row vectors. The element reductions should share code with the grouped
+aggregates, since a list column is already a CSR grouping (offsets + values),
+the same shape as `GroupedRowPlan`.
+
+## I/O
+
+- **Arrow C Data** (Python, R, ADBC): import `+l` / `+L` with a supported child
+  (zero-copy for `+l`), decode a dictionary child to String; export as `+l`.
+  `+vl` (list view) and `+w:n` (fixed-size) stay refused. This is the change
+  that lets the Polars engine stop refusing `pl.List` frames, and lets ADBC
+  PostgreSQL arrays arrive as lists.
+- **Parquet:** reading the 3-level `LIST` annotation with repetition levels is
+  its own piece of work in `libs/parquet` (the decoder is flat-only today; four
+  throw sites). Phase 3.
+- **CSV:** no list syntax. Writing a list column is refused with a pointer to
+  `join_str`; reading uses `split`.
+- **REPL / table printing:** `[fx, rates]`, `[]`, `null`, with elements
+  printed by the existing scalar formatter.
+
+## Phases
+
+1. **Representation, carry and interop.** `Column<List>` + `ListChild` +
+   `FlatColumnValue` in core; `ValidityBitmap` moved to core; `ColumnType::List`
+   and the parser type; carry/refuse at every visit site; table printing;
+   Arrow import/export; nested-bracket literals in `Table { }`. Exit test: a
+   Polars frame with a `List<Int64>` and a `List<String>` column round-trips
+   through `IbexEngine` unchanged through filter, select, sort-by-other-column
+   and a join on another key.
+2. **Language.** `implode`, `explode`, `split`, the element functions,
+   SPEC.md §3 and §12 + `docs/index.html` + an `examples/lists.ibex` (AGENTS.md
+   "New syntax" rule), parity cases under `tests/parity/cases`.
+3. **Parquet nested read/write; streaming.** `LIST` decoding, then lists in the
+   chunked/streaming paths (payload only).
+4. **Later, each on its own merits:** lists as keys (lexicographic order and
+   equality, null elements last), `List<List<T>>` (move `ColumnValue` to core),
+   codegen, `List<Categorical>` children.
+
+## Open questions
+
+- `explode` on an empty/null list: no row (SQL `UNNEST`, proposed) or one null
+  row (Polars). The Polars engine would need a compensating union for the
+  latter; picking SQL semantics keeps the core rule simple.
+- Equality on lists in `filter` (`tags == [["fx"]]`)? Probably wait for the
+  keys phase, since it needs the same comparison kernel.
+- Should a gather share the child and rewrite offsets (cheaper filters, larger
+  retained memory) with compaction deferred to export? Measure on a realistic
+  shape before choosing; v1 compacts.
+
+## Not verified
+
+This note was written without a build: the sandbox it was explored in could not
+fetch the re2 dependency, so the "let the compiler enumerate the sites" count
+above is still to be taken. The counts in the cost table are `grep` counts on
+`526a5e9`.

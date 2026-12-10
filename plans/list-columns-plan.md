@@ -34,12 +34,13 @@ does.
 
 ## Representation
 
-Arrow `list<T>` layout, the same shape `Column<std::string>` already uses for
-bytes (`include/ibex/core/column.hpp:1428`):
+Arrow `large_list<T>` (`+L`) layout: the offsets-plus-buffer shape
+`Column<std::string>` uses for bytes (`include/ibex/core/column.hpp:1428`),
+with 64-bit offsets and a typed child in place of the bytes:
 
 ```
 Column<List>
-  offsets_ : uint32[rows + 1]       offsets_[0] = 0, non-decreasing
+  offsets_ : int64[rows + 1]        offsets_[0] = 0, non-decreasing
   child_   : shared_ptr<const ListChild>
 ListChild
   values   : FlatColumnValue        variant of the v1 element columns
@@ -54,10 +55,19 @@ offsets.
 
 Decisions and their reasons:
 
-- **uint32 offsets**, matching `Column<std::string>` and Arrow `+l`, so Arrow
-  import/export is zero-copy (adopted storage with an `external_owner_`, as the
-  string column does). `+L` (int64 offsets) is accepted on import by narrowing,
-  refused past 2^32 − 1 child elements, as strings are.
+- **int64 offsets (`+L`), not int32 (`+l`).** Polars stores lists as
+  `large_list`, so the main producer's offsets *and* child are adopted
+  zero-copy (an `external_owner_`, as the string column does). A `+l` input is
+  widened: one pass over `rows + 1` offsets, the child still adopted, and the
+  widening cannot fail; narrowing `+L` would need a range check and an error
+  path on the common route. 64-bit offsets also remove the 2^31 − 1
+  total-element cap that a large `explode` / `implode` could hit. The cost is 4
+  bytes per row in offsets only, small beside the child unless most lists are
+  empty. Export is `+L`, which PyArrow, Polars, R arrow and DuckDB accept; a
+  checked narrowing to `+l` on export is needed only for a consumer that
+  insists (not yet verified for every ADBC driver's parameter binding). This
+  differs from `Column<std::string>` (uint32, `u` only); the gather/slice
+  kernels should be templated on offset width rather than copied.
 - **The child is shared and immutable.** A gather (filter, sort, join payload)
   rewrites only offsets when it can: a row-range selection is an offset slice
   with no child copy; an index gather builds new offsets and *compacts* the
@@ -189,8 +199,9 @@ the same shape as `GroupedRowPlan`.
 
 ## I/O
 
-- **Arrow C Data** (Python, R, ADBC): import `+l` / `+L` with a supported child
-  (zero-copy for `+l`), decode a dictionary child to String; export as `+l`.
+- **Arrow C Data** (Python, R, ADBC): import `+L` zero-copy and `+l` by
+  widening the offsets, with a supported child; decode a dictionary child to
+  String; export as `+L`.
   `+vl` (list view) and `+w:n` (fixed-size) stay refused. This is the change
   that lets the Polars engine stop refusing `pl.List` frames, and lets ADBC
   PostgreSQL arrays arrive as lists.

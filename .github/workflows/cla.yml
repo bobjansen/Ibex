@@ -25,4 +25,4 @@ jobs:
           path-to-signatures: signatures/version1/cla.json
           path-to-document: https://github.com/${{ github.repository }}/blob/main/.github/CLA.md
           branch: cla-signatures
-          allowlist: bobjansen, dependabot[bot]
+          allowlist: bobjansen, claude, dependabot[bot]

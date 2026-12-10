@@ -40,7 +40,7 @@ Each class needs a different treatment.
 
 | Function | Has no answer when | Today |
 |---|---|---|
-| `min`, `max`, `sql_min`, `sql_max`, `mean`, `median`, `quantile` | no non-null value in the group | null |
+| `sum`, `min`, `max`, `sql_min`, `sql_max`, `mean`, `median`, `quantile` | no non-null value in the group | null |
 | `first`, `last` | no non-null value | null |
 | `first_null`, `last_null` | empty group | null (a null *element* is an answer) |
 | `std`, `skew`, `kurtosis` | fewer than 2 (or 3, 4) non-null values | null |
@@ -55,8 +55,8 @@ Each class needs a different treatment.
 | `rolling_ewma` | no non-null value in the window | null |
 | list plan: `list_first`, `list_last`, `list_min`, `list_max`, `get(xs, i)` | empty list, index out of range | null (as proposed) |
 
-`sum` (0 over no values), `count`, `count_distinct` and `count()` are total
-and stay as they are.
+`count`, `count_distinct` and `count()` are total and stay as they are.
+(`sum` is not: SPEC §3 gives null for a group with no valid observations.)
 
 ### B. IEEE special values
 
@@ -151,7 +151,12 @@ error and does not return. It is allowed:
 - as a `case` arm, including `else`:
   `case { y == 0 => panic("zero divisor"), else => x / y }`. This also gives a
   strict division without a new operator;
-- anywhere a value of any type is expected (`coalesce(x, panic("x missing"))`).
+- as the last argument of `coalesce`: `coalesce(x, panic("x missing"))`.
+
+Phase 1 accepts exactly these two places (plus `default =` once it exists).
+Like `NULL`, `panic` takes its type from the other alternatives, and in other
+positions (`abs(panic(..))`, a bare `update { y = panic(..) }`) there is none to
+take, so they are type errors.
 
 Laziness is the point, and the runtime already provides it: untaken `case`
 arms are not evaluated per row (`src/runtime/expr.cpp`, "an arm a row does
@@ -284,9 +289,16 @@ ungrouped, would stop compiling. Staged:
 
 ## Phases
 
-1. `panic` as an expression: parser (built-in call, bottom type), type
-   checker, runtime (`case` arm laziness already in place), codegen, error
-   message context, parity cases that must fail.
+1. **Done (2026-12-10).** `panic` as an expression: reserved keyword, parser,
+   type checker (case arms, coalesce's last argument), runtime (fires only for
+   rows that reach it, including the scalar and REPL `case` paths), codegen
+   (no change needed: it re-enters the runtime), parity cases that must fail
+   (`tests/parity/cases/<name>.fails`), and the optimizer barriers: no filter
+   merge, filter-past-update, filter/head fusion or join pushdown that would
+   change which rows reach a panic. Not done: the error message carries only
+   `panic: <message>`; adding the column, operator and group key is left for
+   later, as is evaluating `&&`/`||` lazily (both sides run on every row; SPEC
+   §2.7 says so).
 2. `default =` on the aggregates: typing, the "no answer" check in the
    aggregate kernels (they already track whether a group saw a value, since
    they return null today), Nullability::Never for value defaults.

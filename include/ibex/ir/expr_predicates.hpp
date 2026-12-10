@@ -107,6 +107,16 @@ struct BuiltinFunctionInfo {
 /// which every caller must treat as the conservative answer.
 [[nodiscard]] auto scalar_null_behavior(std::string_view name) -> std::optional<NullBehavior>;
 
+/// True for `panic("message")` as the parser builds it: a call of `panic`
+/// with one String literal argument.
+[[nodiscard]] auto is_panic_call(const Expr& expr) -> bool;
+
+/// The message of a `panic` call; empty when `expr` is not one.
+[[nodiscard]] auto panic_message(const Expr& expr) -> std::string;
+
+/// True if a `panic` appears anywhere in `expr`.
+[[nodiscard]] auto contains_panic(const Expr& expr) -> bool;
+
 /// Classify a known built-in by name. Unknown names have no classification.
 /// The runtime builtin registry (builtins() in src/runtime/expr.cpp) checks at
 /// construction that this table agrees with every entry's execution payload.

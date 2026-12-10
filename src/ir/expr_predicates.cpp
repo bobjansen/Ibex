@@ -99,6 +99,9 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     // a `case` ran serially outside every map kernel. A null condition falls
     // through to the next arm, so nulls are absorbed, as for `coalesce`.
     {"__case", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Absorbs}},
+    // `panic("message")` fails the query on the rows that reach it; it never
+    // yields a value, so it is row-local and may run on any subset of rows.
+    {"panic", {.kind = FnKind::Scalar}},
     {"acos", {.kind = FnKind::Scalar}},
     {"asin", {.kind = FnKind::Scalar}},
     {"atan", {.kind = FnKind::Scalar}},
@@ -261,6 +264,50 @@ auto no_call_of_kind(const Expr& expr, BadKind bad) -> bool {
 }
 
 }  // namespace
+
+auto is_panic_call(const Expr& expr) -> bool {
+    const auto* call = std::get_if<CallExpr>(&expr.node);
+    if (call == nullptr || call->callee != "panic" || call->args.size() != 1 ||
+        !call->named_args.empty()) {
+        return false;
+    }
+    const auto* literal = std::get_if<Literal>(&call->args.front()->node);
+    return literal != nullptr && std::holds_alternative<std::string>(literal->value);
+}
+
+auto panic_message(const Expr& expr) -> std::string {
+    if (!is_panic_call(expr)) {
+        return {};
+    }
+    const auto& call = std::get<CallExpr>(expr.node);
+    return std::get<std::string>(std::get<Literal>(call.args.front()->node).value);
+}
+
+auto contains_panic(const Expr& expr) -> bool {
+    // Not `every_call`: that walk treats a RankExpr as disqualifying, and a
+    // rank holds no expression a panic could hide in.
+    return std::visit(
+        [](const auto& n) -> bool {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return contains_panic(*n.left) || contains_panic(*n.right);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return contains_panic(*n.left) || (n.right != nullptr && contains_panic(*n.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return contains_panic(*n.operand);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                return n.callee == "panic" ||
+                       std::ranges::any_of(n.args,
+                                           [](const auto& a) { return contains_panic(*a); }) ||
+                       std::ranges::any_of(n.named_args, [](const auto& na) {
+                           return contains_panic(*na.value);
+                       });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
 
 auto is_row_local_update_expr(const Expr& expr) -> bool {
     return no_call_of_kind(

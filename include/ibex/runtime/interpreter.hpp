@@ -1363,6 +1363,16 @@ inline constexpr std::string_view kUntypedNullError =
     "NULL has no type here: give it one with a cast, `Int64(NULL)`, or a declaration, "
     "`let x: Int64 = NULL;`";
 
+/// The error for a `panic` outside the places that give it a type.
+inline constexpr std::string_view kUntypedPanicError =
+    "panic(...) has no type of its own: use it as a `case` value arm or as the last "
+    "argument of `coalesce`";
+
+/// The runtime error a reached `panic("message")` raises.
+[[nodiscard]] inline auto panic_error(std::string_view message) -> std::string {
+    return "panic: " + std::string(message);
+}
+
 /// The type `expr` would have as a scalar, as a null of that type: what
 /// `case { c => 1, else => NULL }` is when it takes the NULL arm. An error
 /// when the expression has no type (a NULL nothing types).

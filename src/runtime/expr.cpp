@@ -2593,6 +2593,9 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
             }
             return std::unexpected(std::string(kUntypedNullError));
         }
+        if (call->callee == "panic") {
+            return std::unexpected(std::string(kUntypedPanicError));
+        }
         if (call->callee == "__case") {
             if (call->args.empty() || call->args.size() % 2 == 0) {
                 return std::unexpected("case: expected condition/value arm pairs followed by else");
@@ -2617,8 +2620,9 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
             values.push_back(call->args.size() - 1);
             for (const std::size_t i : values) {
                 const auto* null_arm = std::get_if<ir::CallExpr>(&call->args[i]->node);
-                if (null_arm != nullptr && null_arm->callee == "__null") {
-                    continue;
+                if ((null_arm != nullptr && null_arm->callee == "__null") ||
+                    ir::is_panic_call(*call->args[i])) {
+                    continue;  // NULL and panic take the type of the other arms
                 }
                 auto type = infer_expr_type(*call->args[i], input, scalars, externs);
                 if (!type) {
@@ -2638,7 +2642,8 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
                 }
             }
             if (!result.has_value()) {
-                return std::unexpected("case: at least one arm must provide a non-NULL value");
+                return std::unexpected(
+                    "case: at least one arm must provide a value (not NULL or panic)");
             }
             return categorical_result ? ExprType::Categorical : *result;
         }
@@ -2652,7 +2657,15 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
             }
             std::vector<ExprType> arg_types;
             arg_types.reserve(call->args.size());
-            for (const auto& arg : call->args) {
+            for (std::size_t a = 0; a < call->args.size(); ++a) {
+                const auto& arg = call->args[a];
+                // `coalesce(x, ..., panic("..."))`: a panic last takes the type
+                // of the other arguments. Anywhere else it is an error below.
+                if (call->callee == "coalesce" && a + 1 == call->args.size() && a > 0 &&
+                    ir::is_panic_call(*arg)) {
+                    arg_types.push_back(arg_types.front());
+                    continue;
+                }
                 auto t = infer_expr_type(*arg, input, scalars, externs);
                 if (!t) {
                     return t;
@@ -2843,7 +2856,8 @@ auto infer_decimal_type(const ir::Expr& expr, const Table& input, const ScalarRe
                     continue;  // a condition, not a value arm
                 }
                 const auto* null_arm = std::get_if<ir::CallExpr>(&call->args[i]->node);
-                if (null_arm != nullptr && null_arm->callee == "__null") {
+                if ((null_arm != nullptr && null_arm->callee == "__null") ||
+                    ir::is_panic_call(*call->args[i])) {
                     continue;
                 }
                 auto t = infer_decimal_type(*call->args[i], input, scalars);
@@ -3198,6 +3212,11 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         if (rows_of[arm].empty() || is_null_call(value)) {
             continue;  // untaken, or a NULL arm: null of the case's type
         }
+        if (ir::is_panic_call(value)) {
+            // Only the rows that take an arm evaluate it, so a panic arm fails
+            // the query exactly when some row takes it.
+            return std::unexpected(panic_error(ir::panic_message(value)));
+        }
         auto evaluated = eval_over_rows(value, input, range, rows_of[arm], ctx);
         if (!evaluated) {
             return std::unexpected(evaluated.error());
@@ -3304,6 +3323,31 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     }
     if (call.callee == "__null") {
         return std::unexpected(std::string(kUntypedNullError));
+    }
+    if (call.callee == "coalesce" && call.args.size() >= 2 &&
+        ir::is_panic_call(*call.args.back())) {
+        // `coalesce(a, ..., panic("m"))`: the other arguments' coalesce, and
+        // the panic for the rows it leaves null. Evaluated without the panic,
+        // so a row that has a value never reaches it.
+        std::expected<ComputedColumn, std::string> rest;
+        if (call.args.size() == 2) {
+            rest = evaluate_field(*call.args.front(), input, range, ctx);
+        } else {
+            ir::CallExpr others{.callee = "coalesce", .args = {}, .named_args = {}};
+            others.args.assign(call.args.begin(), std::prev(call.args.end()));
+            rest = evaluate_field(ir::Expr{.node = std::move(others)}, input, range, ctx);
+        }
+        if (!rest) {
+            return rest;
+        }
+        if (rest->validity.has_value()) {
+            for (std::size_t row = 0; row < range.count; ++row) {
+                if (!(*rest->validity)[row]) {
+                    return std::unexpected(panic_error(ir::panic_message(*call.args.back())));
+                }
+            }
+        }
+        return rest;
     }
     const auto* entry = find_builtin(call.callee);
     const auto* scalar_exec = entry != nullptr ? std::get_if<ScalarExec>(&entry->exec) : nullptr;

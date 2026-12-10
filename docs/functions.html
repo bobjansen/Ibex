@@ -175,6 +175,7 @@
             <tr><td><code>fill_forward(col)</code></td><td>Fill missing values using the last earlier non-missing value.</td></tr>
             <tr><td><code>fill_backward(col)</code></td><td>Fill missing values using the next later non-missing value.</td></tr>
             <tr><td><code>coalesce(a, b, ...)</code></td><td>First non-null argument per row; arguments share one type.</td></tr>
+            <tr><td><code>panic("message")</code></td><td>Fail the query with <code>message</code> when a row reaches it. Allowed as a <code>case</code> value arm or the last argument of <code>coalesce</code>, where it takes the other arguments' type.</td></tr>
             <tr><td><code>null_if_nan(x)</code></td><td>Turn <code>NaN</code> cells into null; existing nulls stay null.</td></tr>
             <tr><td><code>null_if_not_finite(x)</code></td><td>Turn <code>NaN</code>/<code>&plusmn;Inf</code> cells into null.</td></tr>
             <tr><td><code>is_nan(x)</code></td><td><code>Bool</code>: true for a valid <code>NaN</code> cell; null cells stay null.</td></tr>

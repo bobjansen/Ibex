@@ -1,0 +1,16 @@
+// `panic` arms and a trailing `panic` in coalesce that no row reaches: the
+// query runs, and the optimizer keeps the filters that guard them in place.
+let trades = Table {
+    sym = ["A", "B", "C", "D", "E"],
+    qty = [10, 0, 5, 20, 1],
+    px = [1.5, 2.0, NULL, 4.0, 9.0],
+};
+let symbols = Table { sym = ["A", "B", "D"], venue = ["X", "Y", "X"] };
+
+let priced = trades[filter qty > 0][filter case { qty <= 0 => panic("qty filtered above"), else => true }][filter !is_null(px)][update {
+    notional = case { qty == 0 => panic("unreachable"), else => Float64(qty) * px },
+    price = coalesce(px, panic("px filtered above")),
+}];
+let joined = priced join symbols on sym;
+// "E" has no venue, so the join drops it before this filter sees it.
+joined[filter case { sym == "E" => panic("E was joined away"), else => true }][select { sym, venue, notional, price }];

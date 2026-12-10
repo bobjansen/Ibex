@@ -69,6 +69,7 @@ auto tokenize(std::string_view source) -> std::vector<Token> {
         {"as", TokenKind::KeywordAs},
         {"case", TokenKind::KeywordCase},
         {"else", TokenKind::KeywordElse},
+        {"panic", TokenKind::KeywordPanic},
         {"NULL", TokenKind::KeywordNull},
         {"Int", TokenKind::KeywordInt},
         {"Int32", TokenKind::KeywordInt32},

@@ -1448,6 +1448,27 @@ class Parser {
             expr->node = CallExpr{.callee = "__null", .args = {}, .named_args = {}};
             return expr;
         }
+        // `panic("message")`: fails the query when a row reaches it. Like
+        // `NULL` it has no type of its own, so it is only accepted where the
+        // context gives one (a `case` value arm, `coalesce`'s last argument);
+        // the type checker enforces that.
+        if (match(TokenKind::KeywordPanic)) {
+            if (!consume(TokenKind::LParen, "expected '(' after 'panic'")) {
+                return nullptr;
+            }
+            if (!consume(TokenKind::StringLiteral,
+                         "panic: the message must be a string literal")) {
+                return nullptr;
+            }
+            std::vector<ExprPtr> args;
+            args.push_back(make_literal(unescape_string(previous().lexeme)));
+            if (!consume(TokenKind::RParen, "expected ')' after the panic message")) {
+                return nullptr;
+            }
+            auto expr = std::make_unique<Expr>();
+            expr->node = CallExpr{.callee = "panic", .args = std::move(args), .named_args = {}};
+            return expr;
+        }
         // `^name` — the scope-escape primary (SPEC.md Section 6.2). It is a
         // prefix on a bare identifier, not a unary operator: `^42`, `^(expr)`
         // and `^f(x)` are parse errors.

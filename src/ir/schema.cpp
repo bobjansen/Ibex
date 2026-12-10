@@ -5,6 +5,7 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/column_name_map.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/nullability.hpp>
@@ -204,8 +205,9 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             std::optional<ColumnType> result;
             for (std::size_t i = 1; i < call->args.size(); i += 2) {
                 const auto* null_arm = std::get_if<CallExpr>(&call->args[i]->node);
-                if (null_arm != nullptr && null_arm->callee == "__null") {
-                    continue;
+                if ((null_arm != nullptr && null_arm->callee == "__null") ||
+                    is_panic_call(*call->args[i])) {
+                    continue;  // NULL and panic take the type of the other arms
                 }
                 const auto type = expr_type(*call->args[i], input);
                 if (!type.has_value()) {

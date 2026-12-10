@@ -1,0 +1,21 @@
+// panic("message"): fail the query when a row reaches it, instead of
+// returning a silent null or infinity. Only rows that reach it fail.
+
+let quotes = Table {
+    sym = ["A", "B", "C"],
+    bid = [9.5, 19.0, NULL],
+    ask = [10.5, 21.0, 31.0],
+    prev = [10.0, 20.0, 0.0],
+};
+
+// Every quote kept here has a bid, so the coalesce never reaches its panic,
+// and the result column is never null.
+let quoted = quotes[filter !is_null(bid), update { mid = coalesce(bid, panic("quote without a bid")) / 2.0 + ask / 2.0 }];
+
+// The `case` arm stands where `x / 0` would otherwise give an infinity. "C"
+// has a zero previous price, but it was dropped above, so no row reaches it.
+quoted[update { ret = case { prev == 0.0 => panic("zero previous price"), else => mid / prev - 1.0 } }];
+
+// Over all quotes, "C" would reach both panics and the query would fail:
+//   quotes[update { ret = case { prev == 0.0 => panic("zero previous price"), else => ask / prev } }];
+//   error: panic: zero previous price

@@ -315,18 +315,29 @@ ungrouped, would stop compiling. Staged:
 - **Constant defaults** only in v1.
 - **Integer `%`/`floordiv`/`floormod` by zero return null** (migration step
   1).
+- **`panic` is reserved** as a keyword, so a column named `panic` cannot
+  shadow it.
+- **`corr_or_nan` is removed**, not kept as an alias (there are no users to
+  migrate). It goes in phase 2, once `corr(x, y, default = ...)` exists. To
+  carry over:
+  - It is not exactly `corr(x, y, default = NaN)`: it gives NaN where `corr`
+    is undefined (a constant side, one pair) but **null** with no complete
+    pair, which is what Polars does. The Polars engine (`python/ibex/_lower.py`,
+    PDS-H q9) needs that split. Either the lowering emits a `case` on the
+    pair count around `corr(..., default = NaN)`, or the "no answer" cases of
+    `corr` are split so the default applies only to "undefined" and no pairs
+    stays null. To decide in phase 2.
+  - It keeps q9 as one fused paired aggregate (`python/performance.md`); the
+    replacement must lower to the same kernel.
+  - Touches: SPEC (~812, ~835, ~2989), `examples/correlation.ibex`, the REPL
+    completion list, `ir::AggFunc::CorrOrNan`, `tests/test_interpreter.cpp`.
 - **Partial functions in `filter`:** the top-level-conjunct rule above
   (proposed in answer to the question; to confirm).
 
 ## Open questions
 
-- **Reserve `panic`?** A column named `panic` would shadow it under the usual
-  resolution order (column → lexical → built-in). Reserving it as a keyword
-  avoids the surprise; it is unlikely to clash with real column names.
 - **Error collection**: fail on the first error, or collect up to N failing
   groups into the message? First error in v1.
-- **Deprecate `corr_or_nan`?** With `corr(x, y, default = NaN)` it is
-  redundant; keep it as an alias or remove it in migration step 3.
 
 ## Not verified
 

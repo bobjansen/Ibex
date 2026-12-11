@@ -72,6 +72,7 @@
 #include <ibex/ir/pending_order.hpp>
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/replayable.hpp>
+#include <ibex/ir/no_answer.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/parser/ast.hpp>
 #include <ibex/parser/effects.hpp>
@@ -2500,7 +2501,8 @@ class Lowerer {
             }(),
             .return_call = std::move(return_call_),
             .return_expr = std::move(return_expr_),
-            .functions = {}};
+            .functions = {},
+            .warnings = {}};
     }
 
     auto lower_script(const Program& program) -> ScriptPlanResult {
@@ -7652,6 +7654,26 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     // TopK heap-select, and no other canonicalize rewrite reached it either.
     const auto optimization_context = build_optimization_context(*effects);
     ir::OptimizationStats optimization_stats;
+    // Partial calls without a fallback, on the plans as lowered (the
+    // optimizer's fusions hide the `coalesce` a default became).
+    const auto warn_about = [&](const ir::Node& plan) {
+        for (auto& warning : ir::calls_without_answer(plan, source_schemas)) {
+            lowered->warnings.push_back(std::move(warning));
+        }
+    };
+    for (const auto& shared : lowered->shared_bindings) {
+        if (shared.plan != nullptr) {
+            warn_about(*shared.plan);
+        }
+    }
+    for (const auto& sink : lowered->sinks) {
+        if (sink.input != nullptr) {
+            warn_about(*sink.input);
+        }
+    }
+    if (lowered->result != nullptr) {
+        warn_about(*lowered->result);
+    }
     for (auto& shared : lowered->shared_bindings) {
         if (auto err = ir::check_column_refs(*shared.plan, source_schemas)) {
             return std::unexpected(LowerError{.message = *err});

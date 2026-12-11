@@ -44,6 +44,7 @@
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/table_format.hpp>
 #include <ibex/runtime/warnings.hpp>
+#include <ibex/ir/no_answer.hpp>
 
 #include <algorithm>
 #include <array>
@@ -121,6 +122,15 @@ auto equality_joins_as_keys(ir::NodePtr plan, const ir::SourceSchemas& schemas) 
         runtime::warn(warning);
     }
     return std::move(rewritten.plan);
+}
+
+/// The partial calls in a statement's plan, as lowered, that state no
+/// fallback and are not proved to have an answer (plans/total-functions-plan.md,
+/// migration step 2), as warnings.
+void warn_calls_without_answer(const ir::Node& plan, const ir::SourceSchemas& schemas) {
+    for (const auto& warning : ir::calls_without_answer(plan, schemas)) {
+        runtime::warn(warning);
+    }
 }
 
 /// A `let` of a table expression held as its plan rather than its value
@@ -4100,6 +4110,7 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
     // must precede canonicalize; `push_semi_joins_down` reads what
     // `push_filters_into_joins` leaves behind, and both must land before
     // `required_columns` computes column demand below.
+    warn_calls_without_answer(*lowered.value(), context.source_schemas);
     lowered.value() = equality_joins_as_keys(std::move(lowered.value()), context.source_schemas);
     lowered.value() =
         ir::push_filters_into_joins(std::move(lowered.value()), context.source_schemas);
@@ -7373,6 +7384,7 @@ void print_physical_explain(const parser::Expr& expr, const runtime::TableRegist
         return;
     }
     lowered.value() = runtime::bind_plan_constants(std::move(lowered.value()), scalars);
+    warn_calls_without_answer(*lowered.value(), context.source_schemas);
     lowered.value() = equality_joins_as_keys(std::move(lowered.value()), context.source_schemas);
     lowered.value() =
         ir::push_filters_into_joins(std::move(lowered.value()), context.source_schemas);

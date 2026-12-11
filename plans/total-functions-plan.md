@@ -947,8 +947,38 @@ ungrouped, would stop compiling. Staged:
      `panic_scalar_default_keeps`, `rolling_default`, `decimal_date_default`,
      `subquery_default`, `panic_subquery_default_keeps`. The parity runner now
      accepts a `.fails` case whose scalar `let` fails.
-4. Proof rules into SPEC plus the warning (migration step 2), and the row
-   lower-bound analysis.
+4. **Done (2026-12-12).** Proof rules into SPEC plus the warning (migration
+   step 2), and the row lower-bound analysis.
+   - SPEC §7.1 "When a default is needed": the proof table, when a group is
+     never empty, how a fallback is stated, and the filter rule (a direct
+     operand of a top-level conjunct's comparison needs none), with examples.
+   - `ir::calls_without_answer` (`src/ir/no_answer.cpp`) walks a plan as
+     lowered (before the optimizer's fusions hide the `coalesce` a default
+     became): an aggregate's result is covered when the node above reads it
+     only inside a `coalesce` that is not its last argument; an update's,
+     filter's and window's calls likewise. Nullability is `infer_schema`'s,
+     plus the filters below an unknown-schema source
+     (`filtered_present`). `ir::min_row_count` is the row lower bound: a
+     literal table, an ungrouped aggregate, `Table(n)`, `rbind`, through
+     row-keeping operators and a left/asof join's left side; a filter or a
+     scan gives 0.
+   - `default = null` is now `coalesce(f(..))` (coalesce takes one argument,
+     as SPEC's `T{1+}` already said), so the stated null is visible to the
+     check; `lag`/`lead` keep their named argument.
+   - Reported as warnings by the REPL (so ibex_eval and the R session) and by
+     ibex_compile (`ScriptPlan::warnings` from `lower_script`). The Python
+     bridge lowers with `lower()`/`lower_expr` and does not report them.
+   - Measured on examples/, benchmarking/, demo/ and python/ (99 scripts,
+     lowered without their data, statement by statement): 89 distinct
+     warnings in 36 scripts. By kind: `sum` of a maybe-null column 24,
+     `mean` 14, ungrouped `sum` over a maybe-empty input 11, `first` 9,
+     `min`/`max` 11 (+7 ungrouped), `last` 3, `median` 2, rolling 3,
+     `lag`/`lead` 3. 19 scripts have statements that do not lower without
+     their data, so this is a lower bound. Every source column is Maybe-null
+     (a CSV can grow an empty field), which is what most of these are.
+   - Not yet: migrating those scripts (examples, benchmarks, docs) to state
+     their defaults; the Python and R frontends should emit
+     `default = null` where their SQL/dplyr semantics are the contract.
 5. The list plan picks this up: `list_first(xs)` etc. need `default` unless
    the list facts prove non-emptiness.
 6. Migration step 3.

@@ -3139,9 +3139,45 @@ t[select { first_fill = first(px, default = panic("no price")) }, by sym]
 
 It applies wherever the aggregate stands: grouped or not, in `select`,
 `update` and `resample`. `count`, `count()` and `count_distinct` always have an
-answer and refuse one; `first_null`, `last_null`, `corr_or_nan`, `lag`/`lead`,
-the rolling functions and the other built-ins refuse it too (not yet
-supported), rather than ignore it.
+answer and refuse one; `first_null`, `last_null`, `corr_or_nan` and the other
+built-ins refuse it too (not yet supported), rather than ignore it. `lag`/`lead`
+(§9.4), the rolling functions (§9.3), the casts (§3) and `scalar()` (§12.2)
+take their own.
+
+**When a default is needed.** A call to a function that can have no answer
+needs `default =` unless the compiler proves it always has one. For now a
+call that needs one and has none is a **warning** (it will become an error);
+the result is null there, as before. The proofs are:
+
+| The call | Has an answer when |
+|---|---|
+| `sum`, `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, ...) **and** its group is never empty |
+| the same, as `rolling_*` | its column is never null (a window holds its own row) |
+| `std`, `skew`, `kurtosis`, `cov`, `corr`, and their rolling forms | never proved: they need 2 (3, 4) values per group |
+| `lag`, `lead` | never proved: the edge rows have no row at the offset |
+
+A group is never empty under `by` and `resample` (each group or bucket is
+made by its rows), in an `update` (the row's own group holds it), and
+ungrouped when the input provably has at least one row: a literal table with
+rows, an ungrouped aggregate, or either of those through operators that keep
+every row (`update`, `order`, `select` of columns, `rename`, a left join's
+left side). A `filter` or a scanned source proves no row, so an ungrouped
+aggregate of a table read from a file needs a default, as `SELECT min(x) FROM t`
+is null over an empty `t`.
+
+A call states its fallback with `default =` (a value, `null` or `panic`), or
+by standing inside a `coalesce` with a later argument. And a call that is a
+direct operand of a comparison which is a top-level conjunct of a `filter`
+(joined to the rest only by `&&`, with no `!`, `||` or `case` above it) needs
+none: no answer is null there, and the row does not match.
+
+```
+t[select { m = min(px) }, by sym]                            // warns: px may be null
+t[filter !is_null(px)][select { m = min(px) }, by sym]       // proved
+t[select { m = min(px, default = null) }, by sym]            // stated
+t[filter px > lag(px, 1)]                                    // a top-level comparison
+t[update { up = px > lag(px, 1) }]                           // warns
+```
 
 All other functions (user-defined externs, built-in scalars) are **scalar
 functions**.

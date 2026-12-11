@@ -2242,8 +2242,10 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                       .null_policy = NullPolicy::Handles,
                       .scalar_kernel = ScalarKernel::Coalesce,
                       .infer = [](std::string_view, const std::vector<ExprType>& a) -> IT {
-                          if (a.size() < 2) {
-                              return std::unexpected("coalesce: expected at least 2 arguments");
+                          // One argument is that argument: `f(.., default = null)`
+                          // is `coalesce(f(..))`, which states the null.
+                          if (a.empty()) {
+                              return std::unexpected("coalesce: expected an argument");
                           }
                           const bool categorical = std::ranges::any_of(
                               a, [](ExprType type) { return type == ExprType::Categorical; });

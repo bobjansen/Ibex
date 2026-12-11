@@ -1328,7 +1328,7 @@ TEST_CASE("emitter: a deferred scalar step runs where it is, not before the othe
     ir::DeferredScalarBinding binding;
     binding.name = "k";
     binding.sources.push_back(ir::DeferredScalarSource{
-        .tmp_name = "__ibex_scalar_src_0", .plan = std::move(deferred_plan), .column = "v"});
+        .tmp_name = "__ibex_scalar_src_0", .plan = std::move(deferred_plan), .column = "v", .fallback = std::nullopt});
     binding.value = ir::Expr{.node = ir::ColumnRef{.name = "__ibex_scalar_src_0", .lexical = true}};
 
     codegen::Emitter::Script script;

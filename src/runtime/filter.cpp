@@ -2027,8 +2027,8 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
                           const ScalarRegistry* scalars, RowRange rows)
     -> std::expected<ComputedColumn, std::string> {
     const std::size_t n = rows.count;
-    if (call.args.size() < 2) {
-        return std::unexpected("coalesce: expected at least 2 arguments");
+    if (call.args.empty()) {
+        return std::unexpected("coalesce: expected an argument");
     }
     // An integer literal after a Float64 or Decimal first argument takes its
     // type (`coalesce(mean(x), 0)`, `sum(d, default = 0)`): exact for a

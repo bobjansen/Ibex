@@ -1907,7 +1907,7 @@ class Parser {
         // 2): its value where the aggregate has no answer. A null-skipping
         // aggregate is null exactly then, so `f(.., default = d)` is
         // `coalesce(f(..), d)`, wherever the call stands (grouped or not, in
-        // `select`, `update` or `resample`); `default = null` is `f(..)`.
+        // `select`, `update` or `resample`); `default = null` is `coalesce(f(..))`.
         auto defaulted = std::ranges::find_if(
             named_args, [](const NamedArg& named) { return named.name == "default"; });
         ExprPtr default_value;
@@ -1938,13 +1938,14 @@ class Parser {
         if (default_value == nullptr) {
             return expr;
         }
-        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
-            literal != nullptr && literal->callee == "__null") {
-            return expr;  // `default = null`: the aggregate's own null
-        }
         std::vector<ExprPtr> alternatives;
         alternatives.push_back(std::move(expr));
-        alternatives.push_back(std::move(default_value));
+        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
+            literal == nullptr || literal->callee != "__null") {
+            alternatives.push_back(std::move(default_value));
+        }
+        // `default = null` is `coalesce(f(..))`: the aggregate's own null,
+        // stated (the no-answer warning looks for the coalesce).
         auto wrapped = std::make_unique<Expr>();
         wrapped->node =
             CallExpr{.callee = "coalesce", .args = std::move(alternatives), .named_args = {}};

@@ -1,0 +1,5 @@
+// `default = panic(..)` poisons the groups with no answer; the filter drops
+// the one group without a min (g == 2), so nothing is collected.
+let t = Table { g = [1, 1, 2, 3], x = [1, 2, null, 7] };
+
+t[select { m = min(x, default = panic("no min")) }, by g][filter g != 2][order { g }];

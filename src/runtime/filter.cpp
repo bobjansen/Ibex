@@ -2029,6 +2029,38 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
     if (call.args.size() < 2) {
         return std::unexpected("coalesce: expected at least 2 arguments");
     }
+    // An integer literal after a Float64 or Decimal first argument takes its
+    // type (`coalesce(mean(x), 0)`, `sum(d, default = 0)`): exact for a
+    // decimal, as Int64 meets decimals everywhere.
+    if (const auto first = infer_expr_type(*call.args[0], input, scalars, nullptr);
+        first.has_value() && (*first == ExprType::Double || *first == ExprType::Decimal) &&
+        std::ranges::any_of(call.args.begin() + 1, call.args.end(), [](const ir::ExprPtr& arg) {
+            const auto* literal = std::get_if<ir::Literal>(&arg->node);
+            return literal != nullptr && std::holds_alternative<std::int64_t>(literal->value);
+        })) {
+        ir::CallExpr widened{.callee = call.callee, .args = {}, .named_args = {}};
+        for (const auto& arg : call.args) {
+            const auto* literal = std::get_if<ir::Literal>(&arg->node);
+            const auto* integer =
+                literal == nullptr ? nullptr : std::get_if<std::int64_t>(&literal->value);
+            if (integer == nullptr || &arg == &call.args.front()) {
+                widened.args.push_back(ir::make_expr_ptr(*arg));
+                continue;
+            }
+            ir::Literal out;
+            if (*first == ExprType::Double) {
+                out.value = static_cast<double>(*integer);
+            } else {
+                const std::string digits = std::to_string(*integer < 0 ? -*integer : *integer);
+                out.value = DecimalValue{
+                    .units = static_cast<Int128>(*integer),
+                    .type = DecimalType{.precision = static_cast<std::uint8_t>(digits.size()),
+                                        .scale = 0}};
+            }
+            widened.args.push_back(ir::make_expr_ptr(ir::Expr{.node = std::move(out)}));
+        }
+        return eval_coalesce_column(widened, input, scalars, rows);
+    }
     // Eager type check, mirroring registry inference (which the update ladders
     // bypass): without it a mismatched later argument would only error when a
     // null row actually reaches it. Inferred, so no argument is evaluated for it.
@@ -2044,7 +2076,7 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
             return std::unexpected(type.error());
         }
         if (t0.has_value() && *type != *t0) {
-            return std::unexpected("coalesce: arguments must share one type");
+            return std::unexpected(coalesce_type_error(*t0, *type));
         }
         t0 = *type;
     }

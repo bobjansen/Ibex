@@ -72,6 +72,38 @@ namespace ibex::runtime {
 
 namespace {
 
+/// An `ExprType` as the language spells it, for messages.
+auto user_type_name(ExprType type) -> std::string {
+    switch (type) {
+        case ExprType::Int:
+            return "Int64";
+        case ExprType::Double:
+            return "Float64";
+        case ExprType::Bool:
+            return "Bool";
+        case ExprType::String:
+            return "String";
+        case ExprType::Categorical:
+            return "Categorical";
+        case ExprType::Date:
+            return "Date";
+        case ExprType::Timestamp:
+            return "Timestamp";
+        case ExprType::Decimal:
+            return "Decimal";
+    }
+    return "?";
+}
+
+}  // namespace
+
+auto coalesce_type_error(ExprType first, ExprType other) -> std::string {
+    return "coalesce: arguments must share one type, got " + user_type_name(first) + " and " +
+           user_type_name(other) + " (an aggregate's `default =` must have its result type)";
+}
+
+namespace {
+
 constexpr auto rng_func_returns_int(std::string_view name) -> bool;
 
 }  // namespace
@@ -2148,9 +2180,13 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                           const bool categorical = std::ranges::any_of(
                               a, [](ExprType type) { return type == ExprType::Categorical; });
                           for (const auto& t : a) {
-                              if (t != a[0] && (t != ExprType::String || !categorical) &&
+                              // An Int64 after a Float64 or Decimal: an integer
+                              // literal widens (`eval_coalesce_column`).
+                              const bool widens = t == ExprType::Int && (a[0] == ExprType::Double ||
+                                                                         a[0] == ExprType::Decimal);
+                              if (t != a[0] && !widens && (t != ExprType::String || !categorical) &&
                                   (t != ExprType::Categorical || a[0] != ExprType::String)) {
-                                  return std::unexpected("coalesce: arguments must share one type");
+                                  return std::unexpected(coalesce_type_error(a[0], t));
                               }
                           }
                           return categorical ? ExprType::Categorical : a[0];

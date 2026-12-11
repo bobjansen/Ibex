@@ -6702,10 +6702,25 @@ class Lowerer {
                                                    .right = ir::make_expr_ptr(std::move(*right))}};
             }
             const auto* call = std::get_if<CallExpr>(&expr.node);
+            if (call != nullptr && !parse_agg_func(call->callee).has_value() &&
+                call->named_args.empty()) {
+                // A scalar call over aggregate results (`coalesce(min(x), 0)`,
+                // which `default =` is): its arguments lowered here too.
+                ir::CallExpr lowered_call{.callee = call->callee, .args = {}, .named_args = {}};
+                for (const auto& arg : call->args) {
+                    auto lowered_arg = lower_agg_expr(*arg);
+                    if (!lowered_arg) {
+                        return std::unexpected(lowered_arg.error());
+                    }
+                    lowered_call.args.push_back(ir::make_expr_ptr(std::move(*lowered_arg)));
+                }
+                return ir::Expr{.node = std::move(lowered_call)};
+            }
             if (call == nullptr || !parse_agg_func(call->callee).has_value()) {
                 return std::unexpected(
                     LowerError{.message = "resample select: aggregate expressions may contain only "
-                                          "aggregate calls, arithmetic, and literals"});
+                                          "aggregate calls, scalar calls, arithmetic, and "
+                                          "literals"});
             }
             const auto func = *parse_agg_func(call->callee);
             const std::string alias = make_temp();
@@ -6744,7 +6759,7 @@ class Lowerer {
             }
             lowered.final_columns.push_back(field.name);
             const auto* call = std::get_if<CallExpr>(&field.expr->node);
-            if (call == nullptr) {
+            if (call == nullptr || !parse_agg_func(call->callee).has_value()) {
                 auto expr = lower_agg_expr(*field.expr);
                 if (!expr)
                     return std::unexpected(expr.error());

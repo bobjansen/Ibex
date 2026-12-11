@@ -896,9 +896,23 @@ ungrouped, would stop compiling. Staged:
       optimizer test now checks results, not barriers. Found on the way:
       compiled `scalar(<subquery>)` saw the hidden column's rows
       (`scalar_of_table` now collects first).
-2. `default =` on the aggregates: typing, the "no answer" check in the
-   aggregate kernels (they already track whether a group saw a value, since
-   they return null today), Nullability::Never for value defaults.
+2. **Done (2026-12-11).** `default =` on the aggregates. The null-skipping
+   aggregates are null exactly when they have no answer, so no kernel
+   changes: the parser reads `f(.., default = d)` as `coalesce(f(..), d)`
+   (and `default = null` as `f(..)`), which every route already lowers and
+   runs (grouped and ungrouped `select`, grouped `update`, `resample`, whose
+   select now accepts scalar calls over aggregates), and the compiled
+   program alike. Nullability::Never for a value default and the per-group
+   poison of `default = panic(..)` follow from `coalesce`'s existing rules.
+   `coalesce` now widens an integer literal to a Float64 or Decimal first
+   argument (`sum(d, default = 0)`), and its type error names the types and
+   the default. `default =` is refused, not ignored, on every other
+   built-in (it was silently ignored before): `count`/`count_distinct`
+   (total), `first_null`/`last_null` (a null first element is an answer, so
+   their default would need an empty-input test: not yet), `corr_or_nan`,
+   and the step-3 functions. Tests: test_default.cpp, parity
+   `aggregate_default`, `panic_default(_keeps)`. Open: `corr_or_nan`'s
+   replacement (asked).
 3. `default =` on `lag`/`lead`, the rolling functions, `scalar()` and the
    string-to-number casts.
 4. Proof rules into SPEC plus the warning (migration step 2), and the row

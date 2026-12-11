@@ -1,0 +1,4 @@
+// `default = panic(..)` poisons g == 2, which has no min; the result keeps it.
+let t = Table { g = [1, 1, 2, 3], x = [1, 2, null, 7] };
+
+t[select { m = min(x, default = panic("no min")) }, by g];

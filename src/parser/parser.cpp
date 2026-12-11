@@ -67,12 +67,15 @@
 #include <ibex/core/enums.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/format.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/parser/ast.hpp>
 #include <ibex/parser/effects.hpp>
 #include <ibex/parser/lexer.hpp>
 #include <ibex/parser/names.hpp>
 #include <ibex/parser/parser.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -1456,8 +1459,7 @@ class Parser {
             if (!consume(TokenKind::LParen, "expected '(' after 'panic'")) {
                 return nullptr;
             }
-            if (!consume(TokenKind::StringLiteral,
-                         "panic: the message must be a string literal")) {
+            if (!consume(TokenKind::StringLiteral, "panic: the message must be a string literal")) {
                 return nullptr;
             }
             std::vector<ExprPtr> args;
@@ -1873,11 +1875,76 @@ class Parser {
         if (!consume(TokenKind::RParen, "expected ')' after argument list")) {
             return nullptr;
         }
+        // `default =` on an aggregate (plans/total-functions-plan.md, phase
+        // 2): its value where the aggregate has no answer. A null-skipping
+        // aggregate is null exactly then, so `f(.., default = d)` is
+        // `coalesce(f(..), d)`, wherever the call stands (grouped or not, in
+        // `select`, `update` or `resample`); `default = null` is `f(..)`.
+        const auto defaulted = std::ranges::find_if(
+            named_args, [](const NamedArg& named) { return named.name == "default"; });
+        ExprPtr default_value;
+        if (defaulted != named_args.end()) {
+            if (!default_takes_effect(callee)) {
+                if (!default_is_refused(callee)) {
+                    // A user function may name a parameter `default`.
+                    auto expr = std::make_unique<Expr>();
+                    expr->node = CallExpr{.callee = std::move(callee),
+                                          .args = std::move(args),
+                                          .named_args = std::move(named_args)};
+                    return expr;
+                }
+                return fail_expr(previous(), default_unsupported_message(callee));
+            }
+            default_value = std::move(defaulted->value);
+            named_args.erase(defaulted);
+        }
         auto expr = std::make_unique<Expr>();
         expr->node = CallExpr{.callee = std::move(callee),
                               .args = std::move(args),
                               .named_args = std::move(named_args)};
-        return expr;
+        if (default_value == nullptr) {
+            return expr;
+        }
+        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
+            literal != nullptr && literal->callee == "__null") {
+            return expr;  // `default = null`: the aggregate's own null
+        }
+        std::vector<ExprPtr> alternatives;
+        alternatives.push_back(std::move(expr));
+        alternatives.push_back(std::move(default_value));
+        auto wrapped = std::make_unique<Expr>();
+        wrapped->node =
+            CallExpr{.callee = "coalesce", .args = std::move(alternatives), .named_args = {}};
+        return wrapped;
+    }
+
+    /// The aggregates whose "no answer" is their null result.
+    static auto default_takes_effect(std::string_view callee) -> bool {
+        static constexpr std::array<std::string_view, 15> kAggregates{
+            "sum",    "mean",     "min", "max",  "sql_min",  "sql_max", "first", "last",
+            "median", "quantile", "std", "skew", "kurtosis", "cov",     "corr"};
+        return std::ranges::find(kAggregates, callee) != kAggregates.end() || callee == "ewma";
+    }
+
+    static auto default_unsupported_message(std::string_view callee) -> std::string {
+        const std::string name(callee);
+        if (callee == "count" || callee == "count_distinct") {
+            return name + " always has an answer (0 for no rows), so it takes no 'default ='";
+        }
+        if (callee == "first_null" || callee == "last_null") {
+            return "'default =' on " + name +
+                   " is not supported yet: a null first element is its answer, so the default "
+                   "would apply only to an empty input";
+        }
+        return "'default =' is not supported by " + name + " yet";
+    }
+
+    /// A built-in that does not take `default =` (yet): refused rather than
+    /// ignored.
+    static auto default_is_refused(std::string_view callee) -> bool {
+        return ir::builtin_function_info(callee) != nullptr || callee == "lag" ||
+               callee == "lead" || callee == "count" || callee == "count_distinct" ||
+               callee == "first_null" || callee == "last_null" || callee == "corr_or_nan";
     }
 
     /// Parse `[expr, expr, ...]` — an array literal (column vector).

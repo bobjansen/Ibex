@@ -3092,6 +3092,32 @@ t[filter false, select { n = count(), m = mean(v) }]   // 1 row: n = 0, m = null
 t[filter false, select { n = count() }, by g]           // 0 rows
 ```
 
+**`default =`.** An aggregate that can have no answer (an empty or all-null
+group, too few values for a statistic, a constant side of `corr`) takes a
+named argument `default`, the value it gives there instead of null: `sum`,
+`mean`, `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `median`,
+`quantile`, `std`, `skew`, `kurtosis`, `cov`, `corr` and `ewma`. It is not a
+null filler: these aggregates skip nulls, so they are null exactly when they
+have no answer, and `f(x, default = d)` is `coalesce(f(x), d)`. The default is
+one of:
+
+- a constant of the aggregate's result type (an integer literal widens to a
+  `Float64` or `Decimal` result); the result is then never null;
+- `null`, which keeps the aggregate's own null and says so;
+- `panic("message")`, which poisons each group with no answer (§2.7): the
+  query fails only if such a group is collected.
+
+```
+t[select { lo = min(px, default = 0.0), sd = std(r, default = 0.0) }, by sym]
+t[select { first_fill = first(px, default = panic("no price")) }, by sym]
+```
+
+It applies wherever the aggregate stands: grouped or not, in `select`,
+`update` and `resample`. `count`, `count()` and `count_distinct` always have an
+answer and refuse one; `first_null`, `last_null`, `corr_or_nan`, `lag`/`lead`,
+the rolling functions and the other built-ins refuse it too (not yet
+supported), rather than ignore it.
+
 All other functions (user-defined externs, built-in scalars) are **scalar
 functions**.
 
@@ -3694,8 +3720,8 @@ accepted wherever the callee declares its parameters: user-defined functions,
 `kafka::recv(brokers = ..., topic = ...)`). A callee with no declaration cannot
 take named arguments; passing them is a compile-time error. The exceptions are
 the few built-ins that document their own named parameters (such as `rank`'s
-sort flags and `rep`'s `times` / `length_out`); these are described with the
-respective built-in.
+sort flags, `rep`'s `times` / `length_out`, and the aggregates' `default`,
+§7.1); these are described with the respective built-in.
 
 ### 10.1 Function Effect Annotations
 

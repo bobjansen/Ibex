@@ -604,9 +604,14 @@ ungrouped, would stop compiling. Staged:
    later, as is evaluating `&&`/`||` lazily (both sides run on every row; SPEC
    §2.7 says so).
 1b. **Poison values** (this plan's "Poison values" section), in order:
-   1. `Nullness` refactor: validity and poison in one type, no poison yet;
-      the lint. No behaviour change; the full suite and benchmarks must not
-      move.
+   1. **Done (2026-12-11).** `Nullness` (`interpreter.hpp`) replaces
+      `std::optional<ValidityBitmap>` in `ColumnEntry`, `ComputedColumn` and
+      `ColResult::owned_validity`. It derives from that optional and converts
+      both ways, so no call site changed and the layout is identical
+      (`static_assert`). Deferred to 1b.2, where they start to matter: making
+      the conversion from a raw optional explicit, which makes the compiler
+      list every site that builds null-ness from scratch (each needs a P1-P5
+      rule); `ColResult`'s borrowed `const ValidityBitmap*`; and the lint.
    2. `PoisonSet`, the site table, the helpers, collection points firing,
       the debug invariants and the injection/substitution harness, with
       `panic` producing poison in `case` and `coalesce`; SPEC §2.7 rewritten
@@ -631,6 +636,9 @@ ungrouped, would stop compiling. Staged:
 6. Migration step 3.
 
 ## Decisions (2026-12-10)
+
+- **Row poison for filters** (2026-12-11): a filter whose predicate is
+  poisoned for a row keeps the row as a poisoned row instead of failing.
 
 - **Poison values, not eager panics** (supersedes phase 1's rule): a
   `panic` yields a poisoned value; the query fails only when one is

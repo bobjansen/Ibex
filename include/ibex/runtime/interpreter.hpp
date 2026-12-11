@@ -426,12 +426,36 @@ class ValidityBitmap {
     }
 };
 
+/// A column's null-ness: its validity bitmap (`nullopt`: every row is valid).
+///
+/// Its own type, not a bare `std::optional<ValidityBitmap>`, so that what
+/// travels with validity travels in one value: the poison set of
+/// `plans/total-functions-plan.md` ("Poison values") joins it here, and every
+/// helper that gathers, slices or appends validity then carries it too. For
+/// now it is exactly the optional it derives from, and converts to and from
+/// one freely.
+class Nullness : public std::optional<ValidityBitmap> {
+   public:
+    using Base = std::optional<ValidityBitmap>;
+    using Base::Base;
+    using Base::operator=;
+
+    Nullness() = default;
+    // NOLINTBEGIN(google-explicit-constructor,hicpp-explicit-conversions):
+    // a drop-in for the optional it replaces, which converts implicitly.
+    Nullness(const Base& other) : Base(other) {}
+    Nullness(Base&& other) noexcept : Base(std::move(other)) {}
+    // NOLINTEND(google-explicit-constructor,hicpp-explicit-conversions)
+};
+static_assert(sizeof(Nullness) == sizeof(std::optional<ValidityBitmap>),
+              "Nullness adds no state until the poison set joins it");
+
 struct ColumnEntry {
     std::string name;
     std::shared_ptr<ColumnValue> column;
     // Validity bitmap: true = valid (not null), false = null.
     // nullopt means every row is valid — the common case, with zero overhead.
-    std::optional<ValidityBitmap> validity;
+    Nullness validity;
 };
 
 /// Returns true if row `row` of `entry` is null.

@@ -61,7 +61,7 @@ struct Plan;
 
 struct ComputedColumn {
     ColumnValue column;
-    std::optional<ValidityBitmap> validity;
+    Nullness validity;
 };
 
 /// A half-open row range `[begin, begin + count)` of some table.
@@ -136,7 +136,7 @@ class PredicateInput {
 struct ColResult {
     std::variant<const ColumnValue*, ColumnValue> data;
     const ValidityBitmap* validity = nullptr;      // source column validity (no-copy)
-    std::optional<ValidityBitmap> owned_validity;  // for computed expressions
+    Nullness owned_validity;                       // for computed expressions
     /// Logical row 0 of this result lives at index `offset` of `data` (and of
     /// `validity`). Non-zero only for a column borrowed from the table under a
     /// non-whole `RowRange`; an owned computed column is dense, so 0.

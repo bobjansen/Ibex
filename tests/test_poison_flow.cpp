@@ -431,3 +431,47 @@ TEST_CASE("order-dependent functions poison the rows that read a poisoned one",
     CHECK(run_x("fill_forward(r)", "x != 3").has_value());
     CHECK_FALSE(run_x("fill_forward(r)", "x == 3").has_value());
 }
+
+TEST_CASE("rolling and time windows poison the rows whose window holds a poisoned row",
+          "[poison][flow][window]") {
+    // ts = 1s..6s, x = 1..6, g = x % 2; r is poisoned at x == 2 (t = 2s).
+    runtime::Table t;
+    Column<Timestamp> ts;
+    Column<std::int64_t> x;
+    for (std::int64_t i = 1; i <= 6; ++i) {
+        ts.push_back(Timestamp{i * 1'000'000'000});
+        x.push_back(i);
+    }
+    t.add_column("ts", std::move(ts));
+    t.add_column("x", std::move(x));
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    const std::string base =
+        "as_timeframe(t, \"ts\")[update { g = x % 2, "
+        "r = case { x == 2 => panic(\"x is 2\"), else => x * 10 } }]";
+    const auto ok = [&](const std::string& step, const std::string& keep) {
+        auto result = run(base + step + "[filter " + keep + "];", registry);
+        INFO(step << " keeping " << keep << ": "
+                  << (result.has_value() ? std::string("ok") : result.error()));
+        return result.has_value();
+    };
+
+    // A count window: rolling_sum(r, 2) reads rows x and x - 1.
+    CHECK(ok("[update { s = rolling_sum(r, 2) }]", "x != 2 && x != 3"));
+    CHECK_FALSE(ok("[update { s = rolling_sum(r, 2) }]", "x == 3"));
+    // Grouped: x == 2 is in group 0, which holds 2, 4, 6.
+    CHECK(ok("[update { s = rolling_sum(r, 2) }, by g]", "x != 2 && x != 4"));
+    CHECK_FALSE(ok("[update { s = rolling_sum(r, 2) }, by g]", "x == 4"));
+    // A duration in the call: (t - 2s, t] holds 2s at t = 2s and 3s.
+    CHECK(ok("[update { s = rolling_mean(r, 2s) }]", "x >= 4"));
+    CHECK_FALSE(ok("[update { s = rolling_mean(r, 2s) }]", "x == 3"));
+    // A window clause: a rolling call and an aggregate both use the clause.
+    CHECK(ok("[window 2s, update { s = rolling_sum(r), m = sum(r) }]", "x >= 4"));
+    CHECK_FALSE(ok("[window 2s, update { m = sum(r) }]", "x == 3"));
+    CHECK(ok("[window 2s, update { m = max(r) }, by g]", "x != 2 && x != 4 || x == 1"));
+    CHECK_FALSE(ok("[window 3s, update { m = max(r) }, by g]", "x == 4"));
+    // An aligned window covers its bucket: [0s, 10s) holds every row.
+    CHECK_FALSE(ok("[window 10s aligned, update { m = sum(r) }]", "x == 5"));
+    // A field that does not read r carries nothing.
+    CHECK(ok("[window 2s, update { m = sum(x) }]", "x != 2"));
+}

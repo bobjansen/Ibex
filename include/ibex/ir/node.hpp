@@ -1234,10 +1234,17 @@ class WindowNode final : public Node {
     [[nodiscard]] auto aligned() const noexcept -> bool { return aligned_; }
     void set_aligned(bool value) noexcept { aligned_ = value; }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when the update's
+    /// input or fields may hold poison: the runtime then applies rule P5 per
+    /// window (`window_update_carrying_poison`).
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     Duration duration_;
     bool select_only_ = false;
     bool aligned_ = false;
+    bool carry_poison_ = false;
 };
 
 /// Melt node: unpivots wide-format columns into long-format (variable, value) rows.

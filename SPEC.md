@@ -469,8 +469,11 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   each aggregation that reads it (`count()` does not read it), in `select`
   and in a grouped `update`, where it poisons every row of the group (an
   order-dependent call there poisons the rows of the group after the
-  poisoned one); and through
-  `order`, which moves each row's poison with it (its keys are collected);
+  poisoned one); and through rolling calls (`rolling_sum(r, 3)`,
+  `rolling_mean(r, 5s)`) and `window` clauses, where a row is poisoned when
+  its window holds a poisoned row (an aligned window: its bucket; a call
+  with no window of its own in a `window` clause uses the clause's); and
+  through `order`, which moves each row's poison with it (its keys are collected);
   and through joins, where an output row takes the poison of the input rows
   it is built from (keys and the columns a join predicate reads are
   collected). A `let` binding, and a function's table argument, hold their

@@ -1003,7 +1003,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                     *out_ << ",\n         ";
                 first = false;
                 *out_ << "ibex::ops::make_field(\"" << escape_string(f.alias) << "\", "
-                      << emit_expr(f.expr) << ")";
+                      << emit_expr(f.expr) << (f.carry_poison ? ", true" : "") << ")";
             }
             *out_ << "},\n        {";
             bool first_group = true;

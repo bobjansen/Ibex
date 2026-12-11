@@ -32,6 +32,7 @@
 #include <cstring>
 #include <expected>
 #include <functional>
+#include <map>
 #include <optional>
 #include <robin_hood.h>
 #include <string>
@@ -2045,6 +2046,29 @@ enum class FloatCleanMode : std::uint8_t {
 [[nodiscard]] auto group_rows_of(const Table& input, const std::vector<ir::ColumnRef>& group_by,
                                  const ExecutionContext& exec)
     -> std::expected<std::vector<std::vector<std::size_t>>, std::string>;
+/// The enclosing `window` clause of a field, for `spread_rows`.
+struct WindowClause {
+    std::int64_t nanos = 0;
+    bool aligned = false;
+};
+/// Rule P5 for `ir::FieldPoisonRule::Spread` (poison_update.cpp): the rows
+/// of `input` (each with the panic it takes) whose value of `expr` reads a
+/// poisoned row through an aggregate (its group, one of `groups`) or a
+/// rolling call (its window: per call, else `clause`, else the group); and,
+/// where `null_at` says the result is null, the rows its other inputs
+/// poison. Added to `out`.
+[[nodiscard]] auto spread_rows(
+    const ir::Expr& expr, const Table& input, const std::vector<std::vector<std::size_t>>& groups,
+    const WindowClause* clause, const std::function<bool(std::size_t)>& null_at,
+    std::map<std::uint32_t, PanicSiteId>& out) -> std::expected<void, std::string>;
+/// A `window` clause's update whose input or fields may hold poison
+/// (poison_update.cpp): run over its source with the poison set aside, then
+/// rule P5 per window, the rows followed through a row-id column (a grouped
+/// window reorders them).
+[[nodiscard]] auto window_update_carrying_poison(
+    Table source, const ir::WindowNode& window, const ir::UpdateNode& update,
+    const ScalarRegistry* scalars, const ExternRegistry* externs,
+    const ExecutionContext& exec) -> std::expected<Table, std::string>;
 /// A grouped `update` whose input or fields may hold poison
 /// (plans/total-functions-plan.md, 1b.3; poison_update.cpp): its fields run
 /// one at a time, row-local ones as an ungrouped update, which carries

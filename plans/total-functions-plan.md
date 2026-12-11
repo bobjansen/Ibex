@@ -755,9 +755,21 @@ ungrouped, would stop compiling. Staged:
         Keys are collected. A `panic` inside a group-reading field is
         collected where it is computed. Compiled programs set the flag from
         the step's input (`ibex::ops::update`), as for aggregates.
-      - **Next**, each with its unit tests and its P1-P5 rule: rolling and
-        time windows. The injection/substitution harness
-        can now inject through a bound poisoned table.
+      - **Done:** rolling and time windows. `FieldPoisonRule::Spread` also
+        covers rolling calls. A rolling call poisons each row whose window
+        holds a poisoned row (`spread_rows`, poison_update.cpp): a count
+        window (`rolling_sum(r, 3)`) the row and the ones before it; a
+        duration (`rolling_mean(r, 5s)`, or a `window 5s` clause) the rows
+        in `(t - 5s, t]`; an aligned clause its bucket; an aggregate in a
+        `window` clause its window. A marked `WindowNode` (the flag set by
+        settle, or by `ibex::ops::window_update` / `windowed_update` from
+        the step's input) runs `window_update_carrying_poison`: the input's
+        poison set aside, a row-id column added, the windowed update run,
+        then each field's rule applied (Ordered per group). Keys are
+        collected; the time index cannot be updated, so holds no poison.
+      - **Next**, each with its unit tests and its P1-P5 rule: resample;
+        `distinct`, `head`, `tail`, top-k. The injection/substitution
+        harness can now inject through a bound poisoned table.
    4. Row poison for filters; Kleene `&&`/`||`.
    5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add
       `Poisonability` for key-moving rewrites. Flip

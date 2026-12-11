@@ -41,6 +41,7 @@
 #include <ctime>
 #include <expected>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -3829,6 +3830,41 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
     if (rule == ir::FieldPoisonRule::Ordered) {
         if (auto applied = apply_ordered_poison(expr, input, range, ctx, *field); !applied) {
             return std::unexpected(std::move(applied.error()));
+        }
+        return field;
+    }
+    if (rule == ir::FieldPoisonRule::Spread) {
+        // Rolling calls with their own windows (an aggregate needs a group,
+        // which an ungrouped update has not: it is the whole range).
+        if (range.begin != 0 || range.count != input.rows()) {
+            return std::unexpected(panic_error(panic_site(inputs->sites.front()).message));
+        }
+        std::vector<std::size_t> all(range.count);
+        for (std::size_t r = 0; r < all.size(); ++r) {
+            all[r] = r;
+        }
+        const std::vector<std::vector<std::size_t>> groups{std::move(all)};
+        auto& validity = field->validity;
+        std::map<std::uint32_t, PanicSiteId> poisoned;
+        if (auto spread = spread_rows(
+                expr, input, groups, nullptr,
+                [&](std::size_t row) { return validity.has_value() && !(*validity)[row]; },
+                poisoned);
+            !spread) {
+            return std::unexpected(std::move(spread.error()));
+        }
+        if (!poisoned.empty()) {
+            if (!validity.has_value()) {
+                validity = Nullness(Nullness::Base(ValidityBitmap(range.count, true)),
+                                    std::move(validity.poison));
+            }
+            PoisonSet set;
+            for (const auto& [row, site] : poisoned) {
+                validity->set(row, false);
+                set.rows.push_back(row);
+                set.sites.push_back(site);
+            }
+            poison::add(validity.poison, poison::make(std::move(set)));
         }
         return field;
     }

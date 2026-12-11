@@ -79,12 +79,12 @@ auto is_aggregate_callee(const std::string& callee) -> bool {
     return info != nullptr && info->kind == FnKind::Aggregate;
 }
 
-/// `is_poison_transparent`, with aggregate calls over transparent arguments
-/// allowed as leaves; `saw` is set when one is found.
+/// `is_poison_transparent`, with aggregate and rolling calls over
+/// transparent arguments allowed as leaves; `saw` is set when one is found.
 // NOLINTNEXTLINE(misc-no-recursion)
 auto is_spread_transparent(const Expr& expr, bool& saw) -> bool {
     if (const auto* call = std::get_if<CallExpr>(&expr.node);
-        call != nullptr && is_aggregate_callee(call->callee)) {
+        call != nullptr && (is_aggregate_callee(call->callee) || is_rolling_func(call->callee))) {
         saw = true;
         const auto transparent = [](const ExprPtr& arg) {
             return arg != nullptr && is_poison_transparent(*arg);
@@ -241,6 +241,69 @@ void forbid_reads(const Expr& expr, Allowed& allowed) {
     }
 }
 
+void mark(Node& node, const Allowed& allowed);
+
+/// The marks of an update's fields, given what its consumers allow; returns
+/// what it allows its input. `windowed`: the fields run over each row's
+/// window (a `window` clause), where only a field passing poison on by rule
+/// P1, P2 or P5 carries it, and a `panic` is collected where it is computed.
+auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowed) -> Allowed {
+    const bool grouped = !update.group_by().empty();
+    // A field read by a field beside it cannot carry: that reader would see
+    // it before the clause's rules apply. A field reading its own name reads
+    // the input column, not itself.
+    Allowed reads = Allowed::everything();
+    for (const auto& field : update.fields()) {
+        Allowed by_field = Allowed::everything();
+        forbid_reads(field.expr, by_field);
+        for (const auto& name : by_field.names) {
+            if (name != field.alias) {
+                reads.forbid(name);
+            }
+        }
+    }
+    Allowed below = allowed;
+    for (const auto& field : update.fields()) {
+        below.permit(field.alias);  // overwritten, so never read
+    }
+    for (auto& field : update.mutable_fields()) {
+        // A field that carries poison may read poisoned columns when its
+        // expression passes their poison on (P1-P5). Whether it actually
+        // reads one is decided bottom-up (`settle`).
+        const auto rule = field_poison_rule(field.expr);
+        const bool row_local =
+            is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
+        bool passes_on = rule != FieldPoisonRule::Collects;
+        bool makes_poison = contains_panic(field.expr);
+        if (windowed) {
+            passes_on = !makes_poison &&
+                        (rule == FieldPoisonRule::Transparent || rule == FieldPoisonRule::Spread ||
+                         rule == FieldPoisonRule::Ordered);
+            makes_poison = false;
+        } else if (!row_local) {
+            // A field that reads its row's group or neighbours: rule P5. An
+            // aggregate needs a group (`grouped_update_carrying_poison`); a
+            // rolling call with its own window and an order-dependent call
+            // need none. A `panic` inside it is collected where it is
+            // computed.
+            passes_on = !makes_poison && (rule == FieldPoisonRule::Ordered ||
+                                          (rule == FieldPoisonRule::Spread &&
+                                           (grouped || !contains_aggregate_call(field.expr))));
+            makes_poison = false;
+        }
+        const bool carries =
+            allowed.allows(field.alias) && reads.allows(field.alias) && (makes_poison || passes_on);
+        field.carry_poison = carries;
+        if (!(carries && passes_on)) {
+            forbid_reads(field.expr, below);
+        }
+    }
+    for (const auto& key : update.group_by()) {
+        below.forbid(key.name);  // decides the groups
+    }
+    return below;
+}
+
 void mark(Node& node, const Allowed& allowed) {
     Allowed below = Allowed::nothing();
     switch (node.kind()) {
@@ -295,54 +358,40 @@ void mark(Node& node, const Allowed& allowed) {
             if (!update.tuple_fields().empty() || update.guard() != nullptr) {
                 break;  // tuple and guarded updates do not carry poison yet
             }
-            const bool grouped = !update.group_by().empty();
-            // A field read by a field beside it cannot carry: that reader
-            // would see it before the clause's rules apply.
-            // A field reading its own name reads the input column, not
-            // itself.
-            Allowed reads = Allowed::everything();
-            for (const auto& field : update.fields()) {
-                Allowed by_field = Allowed::everything();
-                forbid_reads(field.expr, by_field);
-                for (const auto& name : by_field.names) {
-                    if (name != field.alias) {
-                        reads.forbid(name);
+            below = mark_update_fields(update, allowed, /*windowed=*/false);
+            break;
+        }
+        case NodeKind::Window: {
+            // A `window` clause over its update: the update's fields are
+            // evaluated over each row's window (`window_update_carrying_poison`).
+            const auto& window = static_cast<const WindowNode&>(node);
+            auto& children = node.mutable_children();
+            if (children.size() != 1 || children.front() == nullptr ||
+                children.front()->kind() != NodeKind::Update) {
+                break;
+            }
+            auto& update = static_cast<UpdateNode&>(*children.front());
+            if (!update.tuple_fields().empty() || update.guard() != nullptr) {
+                break;
+            }
+            // `window` + `select` keeps the time index, the keys and the
+            // fields: every other column is dropped.
+            Allowed fields_allowed = allowed;
+            if (window.select_only()) {
+                fields_allowed = Allowed::everything();
+                for (const auto& field : update.fields()) {
+                    if (!allowed.allows(field.alias)) {
+                        fields_allowed.forbid(field.alias);
                     }
                 }
             }
-            below = allowed;
-            for (const auto& field : update.fields()) {
-                below.permit(field.alias);  // overwritten, so never read
-            }
-            for (auto& field : update.mutable_fields()) {
-                // A field that carries poison may read poisoned columns when
-                // its expression passes their poison on (P1-P4). Whether it
-                // actually reads one is decided bottom-up (`settle`).
-                const auto rule = field_poison_rule(field.expr);
-                const bool row_local =
-                    is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
-                bool passes_on = rule != FieldPoisonRule::Collects;
-                bool makes_poison = contains_panic(field.expr);
-                if (!row_local) {
-                    // A field that reads its row's group or neighbours: rule
-                    // P5 in a grouped update (`grouped_update_carrying_poison`)
-                    // and, for an order-dependent call, in an ungrouped one.
-                    // A `panic` inside it is collected where it is computed.
-                    passes_on = !makes_poison && (rule == FieldPoisonRule::Ordered ||
-                                                  (grouped && rule == FieldPoisonRule::Spread));
-                    makes_poison = false;
-                }
-                const bool carries = allowed.allows(field.alias) && reads.allows(field.alias) &&
-                                     (makes_poison || passes_on);
-                field.carry_poison = carries;
-                if (!(carries && passes_on)) {
-                    forbid_reads(field.expr, below);
+            const Allowed update_below = mark_update_fields(update, fields_allowed, true);
+            for (auto& child : update.mutable_children()) {
+                if (child != nullptr) {
+                    mark(*child, update_below);
                 }
             }
-            for (const auto& key : update.group_by()) {
-                below.forbid(key.name);  // decides the groups
-            }
-            break;
+            return;
         }
         case NodeKind::Aggregate: {
             // Rule P5: a poisoned row poisons its group's result of each
@@ -466,6 +515,12 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
         case NodeKind::Filter:
         case NodeKind::Order:
             return input;
+        case NodeKind::Window: {
+            // The update below settled its fields; what may be poisoned
+            // above is what it passes on.
+            static_cast<WindowNode&>(node).set_carry_poison(!input.empty());
+            return input;
+        }
         case NodeKind::Project: {
             std::set<std::string> out;
             for (const auto& column : static_cast<const ProjectNode&>(node).columns()) {

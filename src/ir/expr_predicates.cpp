@@ -172,6 +172,8 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"__ibex_try_Int64", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
     {"__ibex_try_Float32", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
     {"__ibex_try_Float64", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Decimal", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Date", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
 });
 
 }  // namespace

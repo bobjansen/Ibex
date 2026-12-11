@@ -1638,6 +1638,7 @@ class Parser {
             if (!consume(TokenKind::LParen, "expected '(' after Decimal in cast expression")) {
                 return nullptr;
             }
+            const std::size_t arg_at = current_;
             auto arg = parse_expression();
             if (!arg) {
                 return nullptr;
@@ -1664,8 +1665,16 @@ class Parser {
                 return nullptr;
             }
             auto scale = read_int("scale");
-            if (!scale.has_value() ||
-                !consume(TokenKind::RParen, "expected ')' after Decimal cast")) {
+            if (!scale.has_value()) {
+                return nullptr;
+            }
+            ExprPtr default_value;
+            if (auto parsed = parse_cast_default(); !parsed.has_value()) {
+                return nullptr;
+            } else {
+                default_value = std::move(*parsed);
+            }
+            if (!consume(TokenKind::RParen, "expected ')' after Decimal cast")) {
                 return nullptr;
             }
             if (*precision < 1 || *precision > decimal::kMaxPrecision || *scale < 0 ||
@@ -1674,6 +1683,13 @@ class Parser {
                                                  ", " + std::to_string(*scale) +
                                                  "): precision must be 1..38 and scale "
                                                  "0..precision");
+            }
+            if (default_value != nullptr) {
+                std::vector<ExprPtr> type_args;
+                type_args.push_back(make_literal(*precision));
+                type_args.push_back(make_literal(*scale));
+                return cast_with_default("Decimal", std::move(arg), std::move(type_args),
+                                         std::move(default_value), arg_at);
             }
             if (is_null_literal(*arg)) {
                 return make_typed_null(
@@ -1703,20 +1719,16 @@ class Parser {
                 if (!arg) {
                     return nullptr;
                 }
-                if (is_number_cast(type_name) && check(TokenKind::Comma) &&
-                    peek_next().kind == TokenKind::Identifier && peek_next().lexeme == "default") {
-                    advance();  // ','
-                    advance();  // 'default'
-                    if (!consume(TokenKind::Eq, "expected '=' after 'default'")) {
+                auto default_value = parse_cast_default();
+                if (!default_value.has_value()) {
+                    return nullptr;
+                }
+                if (*default_value != nullptr) {
+                    if (!consume(TokenKind::RParen, "expected ')' after the cast's default")) {
                         return nullptr;
                     }
-                    auto default_value = parse_expression();
-                    if (!default_value ||
-                        !consume(TokenKind::RParen, "expected ')' after the cast's default")) {
-                        return nullptr;
-                    }
-                    return cast_with_default(std::move(type_name), std::move(arg),
-                                             std::move(default_value), arg_at);
+                    return cast_with_default(std::move(type_name), std::move(arg), {},
+                                             std::move(*default_value), arg_at);
                 }
                 if (!consume(TokenKind::RParen, "expected ')' after cast argument")) {
                     return nullptr;
@@ -1939,14 +1951,28 @@ class Parser {
         return wrapped;
     }
 
-    static auto is_number_cast(std::string_view callee) -> bool {
-        return callee == "Int64" || callee == "Int32" || callee == "Int" || callee == "Float64" ||
-               callee == "Float32";
+    /// A cast's `, default = d` before its ')': `d`, nullptr when there is
+    /// none, nullopt on a parse error.
+    auto parse_cast_default() -> std::optional<ExprPtr> {
+        if (!check(TokenKind::Comma) || peek_next().kind != TokenKind::Identifier ||
+            peek_next().lexeme != "default") {
+            return ExprPtr{};
+        }
+        advance();  // ','
+        advance();  // 'default'
+        if (!consume(TokenKind::Eq, "expected '=' after 'default'")) {
+            return std::nullopt;
+        }
+        auto value = parse_expression();
+        if (!value) {
+            return std::nullopt;
+        }
+        return value;
     }
 
-    /// `Int64(x, default = d)` (and the other number casts): `d` where the
-    /// cast has no answer (a string that does not parse, a Float that is not
-    /// whole), while a null `x` stays null. It is
+    /// `Int64(x, default = d)` (and every other cast but `String`): `d` where
+    /// the cast has no answer (a string that does not parse, a Float that is
+    /// not whole, a day count out of range), while a null `x` stays null. It is
     ///
     ///     case { is_null(x) => null, else => coalesce(__ibex_try_Int64(x), d) }
     ///
@@ -1954,8 +1980,8 @@ class Parser {
     /// `panic` default and its poison follow `coalesce`'s rules. `x` is read
     /// twice: the second copy is parsed again from its tokens, at
     /// `first_arg_at`.
-    auto cast_with_default(std::string callee, ExprPtr value, ExprPtr default_value,
-                           std::size_t first_arg_at) -> ExprPtr {
+    auto cast_with_default(std::string callee, ExprPtr value, std::vector<ExprPtr> type_args,
+                           ExprPtr default_value, std::size_t first_arg_at) -> ExprPtr {
         const auto make_call = [](std::string name, std::vector<ExprPtr> call_args) {
             auto expr = std::make_unique<Expr>();
             expr->node =
@@ -1964,6 +1990,9 @@ class Parser {
         };
         std::vector<ExprPtr> try_args;
         try_args.push_back(std::move(value));
+        for (auto& type_arg : type_args) {
+            try_args.push_back(std::move(type_arg));  // Decimal's precision and scale
+        }
         auto attempt = make_call("__ibex_try_" + callee, std::move(try_args));
         if (const auto* null_call = std::get_if<CallExpr>(&default_value->node);
             null_call != nullptr && null_call->callee == "__null") {

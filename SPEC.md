@@ -583,16 +583,20 @@ is a fractional value for a `String → Int` cast (`Int64("3.9")`). Null stays
 null. This is the idiom for reading a typed value out of a text column, such as
 the `value` column of `args::parse` (Section 12.1).
 
-**`default =` on a number cast.** `Int64`, `Int32`, `Int`, `Float64` and
-`Float32` take a named argument `default`, the value where the cast has no
-answer: a string that does not parse, or a `Float` or `Decimal` that is not
-whole for an `Int` cast. A null input is not a failure and stays null. The
-default is a value of the cast's type, `null` (the failures become null), or
-`panic("message")`, which poisons only the rows that fail (§2.7):
+**`default =` on a cast.** `Int64`, `Int32`, `Int`, `Float64`, `Float32`,
+`Decimal` and `Date` take a named argument `default` (after the precision
+and scale for `Decimal`), the value where the cast has no answer: a string
+that does not parse, a `Float` or `Decimal` that is not whole for an `Int`
+cast, a value that does not fit a `Decimal(p, s)`, an `Int` day count out of
+`Date`'s range. A null input is not a failure and stays null. The default is
+a value of the cast's type (an integer literal widens to `Float64` or
+`Decimal`), `null` (the failures become null), or `panic("message")`, which
+poisons only the rows that fail (§2.7):
 
 ```
 csv[update { qty = Int64(qty_text, default = 0) }]
 csv[update { px = Float64(px_text, default = panic("bad price")) }]
+csv[update { fee = Decimal(fee_text, 10, 2, default = 0) }]
 ```
 
 **Bool → Int casts** map `false` to `0` and `true` to `1`, which is what makes a
@@ -2827,6 +2831,15 @@ from a one-row table (Section 12). Arity tells the two apart.
 A subquery whose aggregate is null (no rows, or only null values, for anything
 but a count) yields a **null scalar** (Section 6.7); in `filter … == scalar(…)`
 the comparison is then null and the row is dropped (Section 3), matching SQL.
+
+Per outer row the subquery is one ungrouped aggregate, so it always has one
+row: over no matching inner rows a count is 0 and an aggregate with
+`default = d` (§7.1) is `d`, as it would be on its own. `scalar()` here
+takes no `default` of its own; put it on the aggregate:
+
+```
+t[filter v >= scalar(u[filter k == outer(k), select { m = max(w, default = 0) }])]
+```
 
 ### 5.8 Exists Subqueries
 

@@ -1,0 +1,9 @@
+// An aggregate's `default =` in a correlated `scalar()` subquery: a key with
+// no inner rows takes the default (as an ungrouped aggregate over no rows
+// would), not null.
+let t = Table { k = [1, 2, 3], v = [5, 0, 7] };
+let u = Table { k = [1, 1, 3], w = [4, 6, 9] };
+
+t[filter v >= scalar(u[filter k == outer(k), select { m = max(w, default = 0) }])];
+t[filter v < scalar(u[filter k == outer(k), select { m = max(w, default = -1) }])];
+t[filter k != 2 && v <= scalar(u[filter k == outer(k), select { m = max(w, default = panic("no w")) }])];

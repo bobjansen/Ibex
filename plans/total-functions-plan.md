@@ -929,17 +929,23 @@ ungrouped, would stop compiling. Staged:
      `case { is_null(x) => null, else => coalesce(__ibex_try_<cast>(x), d) }`:
      `__ibex_try_<cast>` is the cast with failures null, so a null input stays
      null and `panic` poisons only the failing rows. `x` is parsed twice from
-     its tokens. Not yet: `Decimal(x, p, s, default = ..)` and `Date`.
+     its tokens. `Decimal(x, p, s, default = ..)` and `Date(x, default = ..)`
+     followed the same way (`__ibex_try_Decimal`, `__ibex_try_Date`).
      Found on the way: a `case` with a `null` arm was not row-local (`__null`
      was an unknown call), so it never carried poison.
    - `scalar(t[, c], default = d)` in a scalar `let` and at the REPL: `d`
      for a table with no row (`DeferredScalarSource::fallback`,
      `extract_scalar_or`); a literal, `null` or `panic`. A null cell stays
-     null; more than one row stays an error. The `filter` subquery form does
-     not take it yet.
+     null; more than one row stays an error. A `filter` subquery always has
+     one row per outer row (an ungrouped aggregate), so `scalar()` there
+     refuses `default`, pointing at the aggregate's. Found on the way: a
+     correlated subquery's missing keys were null even when the aggregate
+     had a default (only a bare count was patched to 0); the left join's
+     missing groups now take the selected column's value over no rows.
    - Tests: test_default.cpp; parity `lag_default`, `panic_lag_default(_keeps)`,
      `cast_default`, `panic_cast_default_keeps`, `scalar_default`,
-     `panic_scalar_default_keeps`, `rolling_default`. The parity runner now
+     `panic_scalar_default_keeps`, `rolling_default`, `decimal_date_default`,
+     `subquery_default`, `panic_subquery_default_keeps`. The parity runner now
      accepts a `.fails` case whose scalar `let` fails.
 4. Proof rules into SPEC plus the warning (migration step 2), and the row
    lower-bound analysis.

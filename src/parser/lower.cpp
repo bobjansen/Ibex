@@ -844,7 +844,7 @@ auto as_call(const Expr& expr, std::string_view callee) -> const CallExpr* {
 /// tells them apart.
 auto as_scalar_subquery(const Expr& expr) -> const CallExpr* {
     const auto* call = as_call(expr, "scalar");
-    if (call == nullptr || call->args.size() != 1 || !call->named_args.empty()) {
+    if (call == nullptr || call->args.size() != 1) {
         return nullptr;
     }
     return call;
@@ -4694,14 +4694,17 @@ class Lowerer {
         /// == outer(x)`): one name cannot be two columns, but one join key's
         /// `left` can be repeated across two keys.
         std::vector<ir::JoinKey> keys;
-        /// The selected column is a count, whose value over no rows is 0.
-        bool counts = false;
+        /// The selected column's value over no rows, when it is not null: 0
+        /// for a count, `d` for an aggregate with `default = d`. A key with
+        /// no inner rows is a missing group of the caller's left join, which
+        /// takes this value.
+        std::optional<ir::Expr> empty_value;
     };
 
     struct ReusableScalarSubquery {
         const Expr* argument;
         std::string alias;
-        bool coalesce_count;
+        std::optional<ir::Expr> empty_value;  // for a missing group
     };
 
     /// Lower a `filter` predicate over `input`.
@@ -5134,6 +5137,14 @@ class Lowerer {
                 .message = "scalar(): a correlated subquery must be one whole side of the "
                            "comparison, not part of a larger expression"});
         }
+        if (!subquery->named_args.empty()) {
+            // Per outer row the subquery is an ungrouped aggregate: one row,
+            // always, so there is no "no row" for a `default` to cover.
+            return std::unexpected(LowerError{
+                .message = "scalar(): a filter subquery always has one row (its aggregate's), so "
+                           "it takes no named argument; give the aggregate the default, e.g. "
+                           "`select { m = max(w, default = 0) }`"});
+        }
         const Expr& value = on_left ? right : left;
         if (contains_call(value, "scalar")) {
             return std::unexpected(LowerError{
@@ -5146,13 +5157,13 @@ class Lowerer {
         }
 
         std::string alias;
-        bool coalesce_count = false;
+        std::optional<ir::Expr> empty_value;
         const auto found = std::ranges::find_if(reusable, [&](const ReusableScalarSubquery& prior) {
             return same_subquery_expr(prior.argument, subquery->args.front().get());
         });
         if (found != reusable.end()) {
             alias = found->alias;
-            coalesce_count = found->coalesce_count;
+            empty_value = found->empty_value;
         } else {
             alias = next_scalar_alias(*input);
             auto subplan = lower_scalar_subquery(*subquery, *input, alias);
@@ -5160,14 +5171,16 @@ class Lowerer {
                 return std::unexpected(subplan.error());
             }
             const bool correlated = !subplan->keys.empty();
-            coalesce_count = correlated && subplan->counts;
+            if (correlated) {
+                empty_value = std::move(subplan->empty_value);
+            }
             // Reuse only repeatable plans. In particular, identical calls to a
             // generator or an extern must keep their independent evaluations.
             std::uint64_t unused_id = 0;
             if (ir::clone_replayable_subplan(*subplan->plan, unused_id) != nullptr) {
                 reusable.push_back({.argument = subquery->args.front().get(),
                                     .alias = alias,
-                                    .coalesce_count = coalesce_count});
+                                    .empty_value = empty_value});
             }
 
             // Missing correlated groups are null (coalesced to 0 for counts).
@@ -5185,11 +5198,10 @@ class Lowerer {
             return std::unexpected(lowered_value.error());
         }
         auto scalar_ref = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = alias}});
-        if (coalesce_count) {
+        if (empty_value.has_value()) {
             ir::CallExpr coalesce{.callee = "coalesce", .args = {}, .named_args = {}};
             coalesce.args.push_back(std::move(scalar_ref));
-            coalesce.args.push_back(
-                ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}}));
+            coalesce.args.push_back(ir::make_expr_ptr(std::move(*empty_value)));
             scalar_ref = ir::make_expr_ptr(ir::Expr{.node = std::move(coalesce)});
         }
         auto value_ref = ir::make_expr_ptr(std::move(lowered_value.value()));
@@ -5276,6 +5288,28 @@ class Lowerer {
             return std::unexpected(
                 LowerError{.message = "scalar(): a count must be the whole selected column, e.g. "
                                       "`select { n = count() }`, not part of a larger expression"});
+        }
+        std::optional<ir::Expr> empty_value;
+        if (counts) {
+            empty_value = ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}};
+        } else if (const auto* defaulted = as_call(selected, "coalesce");
+                   defaulted != nullptr && defaulted->args.size() == 2 &&
+                   !expr_contains_builtin_aggregate(*defaulted->args[1])) {
+            // `agg(x, default = d)`, i.e. `coalesce(agg(x), d)`: over no rows
+            // the aggregate is null, so the value is `d` (a constant: it
+            // reads no column).
+            auto fallback = lower_expr_to_ir(*defaulted->args[1]);
+            if (!fallback.has_value()) {
+                return std::unexpected(fallback.error());
+            }
+            std::vector<ir::ColumnRef> read;
+            ir::collect_expr_columns(*fallback, read);
+            if (std::ranges::any_of(read, [](const ir::ColumnRef& ref) { return !ref.lexical; })) {
+                return std::unexpected(LowerError{
+                    .message = "scalar(): the subquery's default must be a constant; it is the "
+                               "value where no inner row matches"});
+            }
+            empty_value = std::move(*fallback);
         }
 
         // The filter is optional: an uncorrelated subquery has nothing to capture,
@@ -5379,8 +5413,9 @@ class Lowerer {
         for (const auto& capture : captures) {
             keys.emplace_back(capture.outer, capture.inner, /*fold=*/true);
         }
-        return ScalarSubqueryPlan{
-            .plan = std::move(plan), .keys = std::move(keys), .counts = counts};
+        return ScalarSubqueryPlan{.plan = std::move(plan),
+                                  .keys = std::move(keys),
+                                  .empty_value = std::move(empty_value)};
     }
 
     /// Read `inner_column == outer(outer_column)` (either way round).

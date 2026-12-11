@@ -283,3 +283,43 @@ TEST_CASE("default = on scalar() covers a table with no row", "[default][scalar]
     REQUIRE_FALSE(mistyped.has_value());
     CHECK(mistyped.error().find("default") != std::string::npos);
 }
+
+TEST_CASE("default = on the Decimal and Date casts", "[default][cast]") {
+    auto cast =
+        run("let t = Table { s = [\"1.25\", \"x\", null], n = [1, 3000000000, null] };\n"
+            "t[update { d = Decimal(s, 6, 2, default = 0), e = Decimal(s, 6, 2, default = null), "
+            "dt = Date(n, default = date\"1970-01-01\") }];");
+    REQUIRE(cast.has_value());
+    CHECK(nulls(*cast, "d") == 1);  // only the null input
+    CHECK(nulls(*cast, "e") == 2);
+    CHECK(nulls(*cast, "dt") == 1);
+    auto kept =
+        run("let t = Table { n = [1, 3000000000] };\n"
+            "t[update { d = Date(n, default = panic(\"bad day\")) }];");
+    REQUIRE_FALSE(kept.has_value());
+    CHECK(kept.error() == "panic: bad day");
+}
+
+TEST_CASE("an aggregate's default reaches a correlated subquery's missing keys",
+          "[default][subquery]") {
+    constexpr const char* kTables =
+        "let t = Table { k = [1, 2, 3], v = [5, 0, 7] };\n"
+        "let u = Table { k = [1, 1, 3], w = [4, 6, 9] };\n";
+    // Key 2 has no inner rows: max over none, so its default 0.
+    auto matched = run(std::string(kTables) +
+                       "t[filter v >= scalar(u[filter k == outer(k), "
+                       "select { m = max(w, default = 0) }])];");
+    REQUIRE(matched.has_value());
+    CHECK(values<std::int64_t>(*matched, "k") == std::vector<std::int64_t>{2});
+    auto panicked = run(std::string(kTables) +
+                        "t[filter v <= scalar(u[filter k == outer(k), "
+                        "select { m = max(w, default = panic(\"no w\")) }])];");
+    REQUIRE_FALSE(panicked.has_value());
+    CHECK(panicked.error() == "panic: no w");
+    // The subquery always has one row, so scalar() itself takes no default.
+    auto refused = run(std::string(kTables) +
+                       "t[filter v >= scalar(u[filter k == outer(k), select { m = max(w) }], "
+                       "default = 0)];");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("give the aggregate the default") != std::string::npos);
+}

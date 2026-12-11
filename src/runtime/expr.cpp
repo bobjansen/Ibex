@@ -1414,6 +1414,24 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                 }},
             });
 
+        // `Decimal(x, p, s, default = d)`: as the number casts' try forms.
+        m.emplace(
+            "__ibex_try_Decimal",
+            try_cast(m.at("Decimal"),
+                     [](std::string_view name, const std::vector<ScalarValue>& a) -> IV {
+                         const auto* p = std::get_if<std::int64_t>(&a[1]);
+                         const auto* s = std::get_if<std::int64_t>(&a[2]);
+                         const DecimalType t{
+                             .precision = static_cast<std::uint8_t>(p != nullptr ? *p : 0),
+                             .scale = static_cast<std::uint8_t>(s != nullptr ? *s : 0)};
+                         if (is_null_scalar(a.front())) {
+                             return ScalarValue{NullScalar{ScalarKind::Decimal, t}};
+                         }
+                         const auto cast = name.substr(kTryPrefix.size());
+                         auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+                         return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Decimal, t}}};
+                     }));
+
         // year / month / day / hour / minute / second: Date|Timestamp -> Int.
         const BuiltinFn date_part{
             .min_args = 1,
@@ -1473,6 +1491,19 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                     return std::unexpected(std::string(name) + "(): cannot cast to Date");
                 }},
             });
+
+        // `Date(x, default = d)`: the out-of-range Int day counts take `d`.
+        m.emplace("__ibex_try_Date",
+                  try_cast(m.at("Date"),
+                           [](std::string_view name, const std::vector<ScalarValue>& a) -> IV {
+                               if (is_null_scalar(a.front())) {
+                                   return ScalarValue{NullScalar{ScalarKind::Date}};
+                               }
+                               const auto cast = name.substr(kTryPrefix.size());
+                               auto value =
+                                   std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+                               return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Date}}};
+                           }));
 
         // is_nan: Float64 -> Bool.
         m.emplace("is_nan",
@@ -2915,7 +2946,8 @@ auto infer_decimal_type(const ir::Expr& expr, const Table& input, const ScalarRe
                               std::max<int>(1, input_type->precision - input_type->scale + 1)));
             return DecimalType{.precision = precision, .scale = 0};
         }
-        if (call->callee == "Decimal" && call->args.size() == 3) {
+        if ((call->callee == "Decimal" || call->callee == "__ibex_try_Decimal") &&
+            call->args.size() == 3) {
             const auto* p = std::get_if<ir::Literal>(&call->args[1]->node);
             const auto* s = std::get_if<ir::Literal>(&call->args[2]->node);
             const auto* pi = p != nullptr ? std::get_if<std::int64_t>(&p->value) : nullptr;

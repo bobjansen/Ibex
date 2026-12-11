@@ -604,17 +604,90 @@ ungrouped, would stop compiling. Staged:
    later, as is evaluating `&&`/`||` lazily (both sides run on every row; SPEC
    §2.7 says so).
 1b. **Poison values** (this plan's "Poison values" section), in order:
-   1. `Nullness` refactor: validity and poison in one type, no poison yet;
-      the lint. No behaviour change; the full suite and benchmarks must not
-      move.
-   2. `PoisonSet`, the site table, the helpers, collection points firing,
-      the debug invariants and the injection/substitution harness, with
-      `panic` producing poison in `case` and `coalesce`; SPEC §2.7 rewritten
-      to the poison rule.
-   3. Propagation group by group, in the order of the tables above
-      (null-absorbing scalars, aggregates, windows, row-local scalars), each
-      with its unit tests and its P1-P5 rule attached; the injection
-      harness runs on the parity corpus from the first group on.
+   1. **Done (2026-12-11).** `Nullness` (`interpreter.hpp`) replaces
+      `std::optional<ValidityBitmap>` in `ColumnEntry`, `ComputedColumn` and
+      `ColResult::owned_validity`. It derives from that optional and converts
+      both ways, so no call site changed and the layout is identical
+      (`static_assert`). Deferred to 1b.2, where they start to matter: making
+      the conversion from a raw optional explicit, which makes the compiler
+      list every site that builds null-ness from scratch (each needs a P1-P5
+      rule); `ColResult`'s borrowed `const ValidityBitmap*`; and the lint.
+   2. **Done (2026-12-11).** `poison.hpp`: `PoisonSet`, the process-wide
+      panic site table, and the row-space helpers (`slice`, `gather`,
+      `append`, `merge` with the leftmost site winning, `keep_if`), with
+      unit tests. `Nullness` carries a `PoisonPtr`, and its conversion from a
+      raw optional is explicit: each of the ~90 places that build null-ness
+      says either `Nullness::fresh` (a kernel computed it) or
+      `Nullness::rebuilt_from(source, ..)` / `expect_unpoisoned()` (an
+      operator moved rows and does not carry poison yet, so it throws rather
+      than drop it). Morsel slicing and chunk materialization already carry
+      poison. `case` panic arms and `coalesce(.., panic)` now yield poison
+      (null plus site) instead of failing; `evaluate_field` is the
+      collection point for now and reports the first poisoned row's panic,
+      after an always-on check that the poison set is well formed and its
+      rows are null and in range. `evaluate_field_carrying` returns the
+      poison uncollected for the evaluators that apply a rule (the nested
+      `coalesce`). Behaviour is unchanged except that the panic reported is
+      the first poisoned row's rather than the first arm's. SPEC §2.7
+      states the poison rule, with the conservative current behaviour.
+      Moved to 1b.3, where they first have something to test: the
+      injection/substitution harness (poison injected at sources would only
+      hit the `rebuilt_from` guards today), `ColResult`'s borrowed
+      `const ValidityBitmap*`, and the lint.
+   3. Propagation, grown consumer by consumer. **Approach (2026-12-11):** an
+      IR pass, `mark_poison_carrying` (`poison_carrying.hpp`), runs last on
+      each result plan (script, `lower`, and the REPL's statements) and sets
+      `FieldSpec::carry_poison` on the `update` fields that hold a `panic`
+      and whose column reaches only operators that carry poison. A marked
+      field is evaluated with `evaluate_field_carrying` and keeps its poison
+      in the table; an unmarked one is collected where it is computed, as
+      in 1b.2. So poison is never dropped by an operator that has not been
+      taught yet: it never reaches one. Each operator taught to carry
+      poison joins the pass's set. Codegen forwards the mark
+      (`make_field(.., true)`), each `ibex::ops` step runs with
+      `ExecutionContext::collect_poison = false`, and the generated program
+      collects its result (`ibex::ops::checked_result`).
+      - **Done:** the result (`interpret` collects the first poisoned row,
+        lowest row then leftmost column; `interpret_chunks` per chunk),
+        `select`, `rename`, a `filter` whose predicate does not read the
+        column (serial, morsel-parallel and chunked gathers; a parallel
+        gather turns serial when a source is poisoned), and an ungrouped,
+        untupled `update` that does not read it. `panic_filter_after_update`
+        now succeeds in both paths; `panic_filter_keeps_poison` fails.
+        `test_poison_flow.cpp` covers each consumer at 10 and 3M rows.
+      - **Done:** fields that read a poisoned column through column
+        references, literals, arithmetic, comparisons and `&&`/`||`/`!`
+        (`ir::is_poison_transparent`). They take the inputs' poison where
+        their result is null (P1 and P2 in one post-pass,
+        `evaluate_field_carrying`), and the pass then lets that field's
+        own consumers carry it. A transparent field keeps its mark only when
+        it reads a column that may be poisoned (bottom-up `settle`), so
+        ordinary fields keep their parallel route. Safety nets, each a
+        collection point rather than a silent drop: an expression that is
+        not transparent collects the poison of the columns it reads
+        (`input_poison`); `evaluate_field_maybe_parallel` sends a field that
+        reads poison to the field evaluator instead of its direct kernels;
+        `update_row_local_chunk` takes the `update_table` bridge for a chunk
+        that holds poison or a field that carries it. The last one closed a
+        real silent drop found by `r * 2` over a chunk. Guarded updates no
+        longer pass poison through (their kept rows read the old values).
+      - **Done:** scalar built-ins whose null behaviour is `Propagates` or
+        `Introduces` are transparent (P1). A null-inspecting call at the top
+        of a field over transparent arguments (`x is null`, `coalesce`,
+        `case`, `fill_null` with a literal value) is `Inspecting`
+        (`ir::field_poison_rule`): `apply_inspecting_poison` evaluates its
+        arguments again with their poison, only when one reads poison, walks
+        the poisoned rows, and overwrites those the rule finds poisoned
+        (P3, P4). Nested under another expression such a call would hide
+        poison from the outer rule, so there it collects. An unmarked field
+        that reads poison applies the same rules and then collects, so
+        `coalesce(x, p)` with a valued `x` does not fail. `gather_rows`
+        carries poison (it serves `case`'s per-arm row subsets).
+      - **Next**, each with its unit tests and its P1-P5 rule: aggregates;
+        windows;
+        sort and joins; then `let` bindings (today a `let` collects its
+        table when bound). The injection/substitution harness comes with the
+        first group that reads poisoned columns.
    4. Row poison for filters; Kleene `&&`/`||`.
    5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add
       `Poisonability` for key-moving rewrites. Flip
@@ -631,6 +704,9 @@ ungrouped, would stop compiling. Staged:
 6. Migration step 3.
 
 ## Decisions (2026-12-10)
+
+- **Row poison for filters** (2026-12-11): a filter whose predicate is
+  poisoned for a row keeps the row as a poisoned row instead of failing.
 
 - **Poison values, not eager panics** (supersedes phase 1's rule): a
   `panic` yields a poisoned value; the query fails only when one is

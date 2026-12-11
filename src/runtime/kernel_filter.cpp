@@ -212,6 +212,12 @@ void gather_chunk_selection_into(Chunk& output, const ChunkView& input,
                                                     .begin = 0,
                                                     .count = selection.kept});
         }
+        // Poison travels with the same rows. Disjoint writers add theirs in
+        // any order; a parallel gather is serial when a source is poisoned
+        // (filter_gather_is_thread_safe).
+        poison::add(dst_entry.validity.poison,
+                    poison::select_words(src_entry.validity.poison, selection.keep_words.data(),
+                                         selection.keep_words.size(), row_base, 0));
     }
 }
 

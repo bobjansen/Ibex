@@ -61,7 +61,7 @@ struct Plan;
 
 struct ComputedColumn {
     ColumnValue column;
-    std::optional<ValidityBitmap> validity;
+    Nullness validity;
 };
 
 /// A half-open row range `[begin, begin + count)` of some table.
@@ -136,7 +136,7 @@ class PredicateInput {
 struct ColResult {
     std::variant<const ColumnValue*, ColumnValue> data;
     const ValidityBitmap* validity = nullptr;      // source column validity (no-copy)
-    std::optional<ValidityBitmap> owned_validity;  // for computed expressions
+    Nullness owned_validity;                       // for computed expressions
     /// Logical row 0 of this result lives at index `offset` of `data` (and of
     /// `validity`). Non-zero only for a column borrowed from the table under a
     /// non-whole `RowRange`; an owned computed column is dense, so 0.
@@ -1326,7 +1326,9 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
         if (entry.validity.has_value()) {
             ValidityBitmap dst_bm(rows, false);
             gather_validity_range(dst_bm, *entry.validity, idx, 0, rows);
-            output.columns.back().validity = std::move(dst_bm);
+            output.columns.back().validity =
+                Nullness(std::move(dst_bm),
+                         poison::gather(entry.validity.poison, std::span<const Idx>(idx)));
         }
     }
 
@@ -2000,8 +2002,20 @@ enum class FloatCleanMode : std::uint8_t {
 // builtin cannot honour a partial range — see `is_range_native_expr`, which is
 // the authority on which expressions may be given one, and `evaluate_field`'s
 // own asserts for what happens if that gate and this function disagree.
+//
+// Poison is collected here: a `panic` a row reached fails the field. Until the
+// operators carry poison (plans/total-functions-plan.md, step 1b.3) this is
+// where every poisoned value is collected; `evaluate_field_carrying` returns it
+// instead, for the evaluators that apply a poison rule themselves.
 [[nodiscard]] auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
                                   const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string>;
+/// The poison of the columns `expr` reads over `range`, renumbered from 0,
+/// the leftmost reference's panic first (rule P1); nullptr when none is.
+[[nodiscard]] auto input_poison(const ir::Expr& expr, const Table& input,
+                                RowRange range) -> PoisonPtr;
+[[nodiscard]] auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
+                                           const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string>;
 [[nodiscard]] auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_lag,
                                         const ScalarRegistry* scalars,

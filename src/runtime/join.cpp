@@ -1359,7 +1359,8 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                 // Broadcast validity along with the value. A null's stored
                 // payload must not become a real value in the predicate.
                 if (is_null(column, l)) {
-                    batch.columns.back().validity = ValidityBitmap(n_right, false);
+                    batch.columns.back().validity =
+                        Nullness::rebuilt_from(column.validity, ValidityBitmap(n_right, false));
                 }
             }
             for (const auto& item : nlj_right) {

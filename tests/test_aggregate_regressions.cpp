@@ -123,7 +123,7 @@ TEST_CASE("sorted aggregate preserves null keys introduced in later chunks", "[a
     sorted(first);
     runtime::Chunk later;
     later.add_column("k", Column<std::int64_t>{0, 0});
-    later.columns[0].validity = runtime::ValidityBitmap(2, false);
+    later.columns[0].validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(2, false));
     later.add_column("v", Column<std::int64_t>{20, 30});
     sorted(later);
     std::size_t preceding_groups = 0;
@@ -145,7 +145,7 @@ TEST_CASE("sorted aggregate preserves null keys introduced in later chunks", "[a
     }
     runtime::Chunk tail;
     tail.add_column("k", Column<std::int64_t>{0});
-    tail.columns[0].validity = runtime::ValidityBitmap(1, false);
+    tail.columns[0].validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(1, false));
     tail.add_column("v", Column<std::int64_t>{50});
     sorted(tail);
     const bool first_later_valid = (*later.columns[0].validity)[0];
@@ -284,7 +284,7 @@ TEST_CASE("Boolean first last skip nulls and preserve all-null groups",
     runtime::Table t;
     t.add_column("k", Column<std::int64_t>{1, 1, 1, 1, 2, 2});
     t.add_column("v", Column<bool>{false, true, false, true, true, false});
-    t.columns[1].validity = runtime::ValidityBitmap(6, false);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(6, false));
     if (!all_null) {
         t.columns[1].validity->set(1, true);
         t.columns[1].validity->set(2, true);
@@ -309,7 +309,8 @@ TEST_CASE("Boolean first last skip nulls and preserve all-null groups",
             }
             c.add_column("k", std::move(k));
             c.add_column("v", std::move(v));
-            c.columns[1].validity = runtime::ValidityBitmap(2, false);
+            c.columns[1].validity =
+                ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(2, false));
             for (std::size_t row = 0; row < 2; ++row) {
                 c.columns[1].validity->set(row, (*t.columns[1].validity)[begin + row]);
             }
@@ -445,7 +446,7 @@ TEST_CASE("categorical first and last keep codes, and survive a dictionary chang
         }
         c.add_column("k", std::move(k));
         if (with_nulls) {
-            c.add_column("v", std::move(v), std::move(validity));
+            c.add_column("v", std::move(v), ibex::runtime::Nullness::fresh(std::move(validity)));
         } else {
             c.add_column("v", std::move(v));
         }
@@ -542,9 +543,11 @@ TEST_CASE("text partials retain row order, lexical extrema and nulls",
         chunk.add_column("k", std::move(ints));
     }
     if (categorical) {
-        chunk.add_column("v", std::move(cat_values), std::move(validity));
+        chunk.add_column("v", std::move(cat_values),
+                         ibex::runtime::Nullness::fresh(std::move(validity)));
     } else {
-        chunk.add_column("v", std::move(strings), std::move(validity));
+        chunk.add_column("v", std::move(strings),
+                         ibex::runtime::Nullness::fresh(std::move(validity)));
     }
     const auto by = grouping == "global" ? std::vector<ir::ColumnRef>{}
                                          : std::vector<ir::ColumnRef>{{.name = "k"}};
@@ -613,7 +616,8 @@ TEST_CASE("global text first and last keep the first and last non-null value",
             c.add_column("v", std::move(v));
         }
         if (with_nulls) {
-            c.columns[0].validity = runtime::ValidityBitmap(values.size(), true);
+            c.columns[0].validity =
+                ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(values.size(), true));
             c.columns[0].validity->set(0, false);
             if (last_part) {
                 c.columns[0].validity->set(values.size() - 1, false);
@@ -681,7 +685,7 @@ TEST_CASE("null-preserving edge aggregates select rows rather than present value
                                          Timestamp{5}, Timestamp{6}});
     for (std::size_t i = 1; i < t.columns.size(); ++i) {
         auto& validity = t.columns[i].validity;
-        validity = runtime::ValidityBitmap(6, true);
+        validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(6, true));
         validity->set(0, first_valid);
         validity->set(2, last_valid);
         // The second group is entirely null.
@@ -883,7 +887,7 @@ TEST_CASE("null-preserving aggregates compose and broadcast nulls", "[aggregate]
     runtime::Table t;
     t.add_column("k", Column<std::int64_t>{1, 1, 1});
     t.add_column("x", Column<std::int64_t>{10, 20, 30});
-    t.columns[1].validity = runtime::ValidityBitmap(3, true);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(3, true));
     t.columns[1].validity->set(0, false);
     const auto source =
         GENERATE("t[select { a = first_null(x) + sum(x), z = last_null(x + 1) }];",
@@ -907,7 +911,7 @@ TEST_CASE("resample null-preserving edges keep bucket boundary nulls", "[aggrega
     runtime::Table t;
     t.add_column("ts", Column<Timestamp>{Timestamp{0}, Timestamp{1}, Timestamp{10}, Timestamp{11}});
     t.add_column("x", Column<std::int64_t>{1, 2, 3, 4});
-    t.columns[1].validity = runtime::ValidityBitmap(4, true);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(4, true));
     t.columns[1].validity->set(0, false);
     t.columns[1].validity->set(3, false);
     t.set_properties(runtime::TableProperties::time_frame("ts"));

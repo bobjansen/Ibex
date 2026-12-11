@@ -200,7 +200,8 @@ auto roll(const Column<T>& col, const std::optional<ValidityBitmap>& validity, F
     if (frame.size == 0) {
         out.resize(n);
         return {.column = std::move(out),
-                .validity = Mean ? std::optional{ValidityBitmap(n, false)} : std::nullopt};
+                .validity =
+                    Nullness::fresh(Mean ? std::optional{ValidityBitmap(n, false)} : std::nullopt)};
     }
     out.resize_for_overwrite(n);
     auto* dest = out.data();
@@ -245,7 +246,7 @@ auto roll(const Column<T>& col, const std::optional<ValidityBitmap>& validity, F
         }
     };
     visit_windows(n, frame, partitions, dest, valid, scan);
-    return {.column = std::move(out), .validity = std::move(valid)};
+    return {.column = std::move(out), .validity = Nullness::fresh(std::move(valid))};
 }
 
 // rand 0.10 draws a usize range that fits UInt32 from the high word of
@@ -270,7 +271,7 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
     Column<Out> out;
     if (!frame.size) {
         out.resize(n);
-        return {.column = std::move(out), .validity = ValidityBitmap(n, false)};
+        return {.column = std::move(out), .validity = Nullness::fresh(ValidityBitmap(n, false))};
     }
     out.resize_for_overwrite(n);
     auto* dest = out.data();
@@ -453,7 +454,7 @@ auto rolling_rank(std::size_t n, Key key, const std::optional<ValidityBitmap>& v
                           scan(length, position, mark_null, bounds, 0, length);
                       });
     }
-    return {.column = std::move(out), .validity = std::move(valid)};
+    return {.column = std::move(out), .validity = Nullness::fresh(std::move(valid))};
 }
 
 }  // namespace
@@ -526,7 +527,8 @@ auto polars_rolling_edge(const ir::CallExpr& call, const Table& input)
         *key->column);
     auto [result, validity] =
         gather_column_with_nulls(*payload->column, winners.data(), rows, rows, nullptr);
-    return ComputedColumn{.column = std::move(result), .validity = std::move(validity)};
+    return ComputedColumn{.column = std::move(result),
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 auto polars_rolling_column(const ir::CallExpr& call, const Table& input,

@@ -121,7 +121,8 @@ auto ordered_diff_column(const ir::CallExpr& call, const Table& input, RollingPa
     }
     ValidityBitmap bitmap(n, false);
     pack_nonzero_bytes_into(valid.data(), n, bitmap.words_data());
-    return ComputedColumn{.column = std::move(result), .validity = std::move(bitmap)};
+    return ComputedColumn{.column = std::move(result),
+                          .validity = Nullness::fresh(std::move(bitmap))};
 }
 
 }  // namespace ibex::runtime

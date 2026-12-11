@@ -2319,7 +2319,8 @@ class ChunkedOrderedLimitOperator final : public Operator {
                 auto& out_entry = out.columns[col];
                 if (entry.row.valid[col] == 0U) {
                     if (!out_entry.validity.has_value()) {
-                        out_entry.validity = ValidityBitmap(column_size(out_col) - 1, true);
+                        out_entry.validity =
+                            Nullness::fresh(ValidityBitmap(column_size(out_col) - 1, true));
                     }
                     ValidityBitmap* const validity = &*out_entry.validity;
                     validity->push_back(false);

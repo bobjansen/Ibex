@@ -100,7 +100,7 @@ auto global_aggregate_of_empty(const std::vector<ColumnEntry>& empty_columns,
                         .column = std::make_shared<ColumnValue>(std::move(column)),
                         .validity = std::nullopt};
         if (!counts) {
-            out.validity = ValidityBitmap(1, false);
+            out.validity = Nullness::fresh(ValidityBitmap(1, false));
         }
         row.push_back(std::move(out));
     }
@@ -1962,7 +1962,8 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             if (out_it == output->index.end()) {
                 return std::unexpected("missing aggregate column in output");
             }
-            output->columns[out_it->second].validity = std::move(agg_validity_out[i]);
+            output->columns[out_it->second].validity =
+                Nullness::fresh(std::move(agg_validity_out[i]));
         }
 
         // A null key was appended as its payload; mark it null.
@@ -1980,7 +1981,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             if (out_it == output->index.end()) {
                 return std::unexpected("missing group-by column in output");
             }
-            output->columns[out_it->second].validity = std::move(valid);
+            output->columns[out_it->second].validity = Nullness::fresh(std::move(valid));
         }
 
         return output;
@@ -2721,7 +2722,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             continue;
         }
         if (const auto pos = output->index.find(group_by[ci].name); pos != output->index.end()) {
-            output->columns[pos->second].validity = std::move(key_validity[ci]);
+            output->columns[pos->second].validity = Nullness::fresh(std::move(key_validity[ci]));
         }
     }
 

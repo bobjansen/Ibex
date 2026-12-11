@@ -520,14 +520,14 @@ void Table::add_column(std::string name, ColumnValue column) {
 void Table::add_column(std::string name, ColumnValue column, ValidityBitmap validity) {
     if (const auto it = index.find(name); it != index.end()) {
         columns[it->second].column = std::make_shared<ColumnValue>(std::move(column));
-        columns[it->second].validity = std::move(validity);
+        columns[it->second].validity = Nullness::fresh(std::move(validity));
         return;
     }
     const std::size_t pos = columns.size();
     columns.push_back(ColumnEntry{
         .name = std::move(name),
         .column = std::make_shared<ColumnValue>(std::move(column)),
-        .validity = std::move(validity),
+        .validity = Nullness::fresh(std::move(validity)),
     });
     index[columns.back().name] = pos;
 }
@@ -541,7 +541,7 @@ void Table::replace_column(std::size_t pos, ColumnValue column,
                            std::optional<ValidityBitmap> validity) {
     auto& entry = columns.at(pos);
     entry.column = std::make_shared<ColumnValue>(std::move(column));
-    entry.validity = std::move(validity);
+    entry.validity = Nullness::fresh(std::move(validity));
 }
 
 void Table::rename_column(std::size_t pos, std::string name) {
@@ -562,21 +562,26 @@ auto Table::mutable_column(std::size_t pos) -> ColumnValue& {
 }
 
 void Table::add_column_from(std::string name, const ColumnEntry& source) {
-    add_column_shared(std::move(name), source.column, source.validity);
+    // Shares the entry whole, poison included: the column moves no rows.
+    // Copy first: `source` may live in this table and be moved by the insert.
+    Nullness validity = source.validity;
+    const std::string key = name;
+    add_column_shared(std::move(name), source.column, std::nullopt);
+    columns[index.at(key)].validity = std::move(validity);
 }
 
 void Table::add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
                               std::optional<ValidityBitmap> validity) {
     if (const auto it = index.find(name); it != index.end()) {
         columns[it->second].column = std::move(column);
-        columns[it->second].validity = std::move(validity);
+        columns[it->second].validity = Nullness::fresh(std::move(validity));
         return;
     }
     const std::size_t pos = columns.size();
     columns.push_back(ColumnEntry{
         .name = std::move(name),
         .column = std::move(column),
-        .validity = std::move(validity),
+        .validity = Nullness::fresh(std::move(validity)),
     });
     index[columns.back().name] = pos;
 }
@@ -620,7 +625,28 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
-    return materialize_operator(std::move(op.value()));
+    auto table = materialize_operator(std::move(op.value()));
+    if (table.has_value() && exec.collect_poison) {
+        if (auto error = collect_table_poison(*table)) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    return table;
+}
+
+auto collect_table_poison(const Table& table) -> std::optional<std::string> {
+    const PoisonSet* first = nullptr;
+    for (const auto& entry : table.columns) {
+        const auto& poison = entry.validity.poison;
+        if (poison != nullptr && !poison->empty() &&
+            (first == nullptr || poison->rows.front() < first->rows.front())) {
+            first = poison.get();
+        }
+    }
+    if (first == nullptr) {
+        return std::nullopt;
+    }
+    return panic_error(panic_site(first->sites.front()).message);
 }
 
 auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
@@ -638,7 +664,14 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
-    return drain_operator_chunks(std::move(op.value()), sink);
+    // Chunks arrive in result order, so the first poisoned one is collected.
+    return drain_operator_chunks(std::move(op.value()),
+                                 [&sink](Table chunk) -> std::expected<void, std::string> {
+                                     if (auto error = collect_table_poison(chunk)) {
+                                         return std::unexpected(std::move(*error));
+                                     }
+                                     return sink(std::move(chunk));
+                                 });
 }
 
 auto interpret(const ir::Node& node, const TableRegistry& registry, const ScalarRegistry* scalars,

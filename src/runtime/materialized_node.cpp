@@ -77,10 +77,10 @@ auto map_column_from_scalars(const std::vector<ScalarValue>& values)
             }
             validity.push_back(true);
         }
-        return ComputedColumn{.column = ColumnValue{std::move(column)},
-                              .validity = any_null
-                                              ? std::optional<ValidityBitmap>{std::move(validity)}
-                                              : std::nullopt};
+        return ComputedColumn{
+            .column = ColumnValue{std::move(column)},
+            .validity = Nullness::fresh(
+                any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt)};
     };
 
     for (const auto& value : values) {
@@ -784,11 +784,12 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                         }
                         auto& dst_col = dst.mutable_column(col);
                         append_value(dst_col, *src.columns[col].column, row);
+                        src.columns[col].validity.expect_unpoisoned();
                         const bool null = is_null(src.columns[col], row);
                         if (null) {
                             if (!dst.columns[col].validity.has_value()) {
                                 dst.columns[col].validity =
-                                    ValidityBitmap(column_size(dst_col) - 1, true);
+                                    Nullness::fresh(ValidityBitmap(column_size(dst_col) - 1, true));
                             }
                             dst.columns[col].validity->push_back(false);
                         } else if (dst.columns[col].validity.has_value()) {
@@ -807,7 +808,8 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     const std::size_t out_pos = out.columns.size() - 1;
                     append_value(out.mutable_column(out_pos), *entry.column, r);
                     if (is_null(entry, r)) {
-                        out.columns.back().validity = ValidityBitmap{false};
+                        out.columns.back().validity =
+                            Nullness::rebuilt_from(entry.validity, ValidityBitmap{false});
                     }
                 }
                 // A one-row slice inherits the time index only: a single row

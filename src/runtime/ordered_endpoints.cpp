@@ -375,7 +375,8 @@ auto grouped_endpoint(const ir::CallExpr& call, const Table& input,
     auto [out, validity] =
         gather_column_with_nulls(*payload->column, winners.data(), winners.size(),
                                  payload->validity ? std::optional{n} : std::nullopt, nullptr);
-    return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+    return ComputedColumn{.column = std::move(out),
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 auto try_ordered_endpoints(const ir::AggregateNode& agg, const ir::Node& child,

@@ -14,6 +14,7 @@
 #include <ibex/runtime/aggregate_phase_policy.hpp>
 #include <ibex/runtime/join_threshold_policy.hpp>
 #include <ibex/runtime/operator_grain_policy.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -426,12 +427,88 @@ class ValidityBitmap {
     }
 };
 
+/// A column's null-ness: its validity bitmap (`nullopt`: every row is valid)
+/// and its poison (`nullptr`: none), which travel together.
+///
+/// Every poisoned row is also null in the bitmap (plans/total-functions-plan.md,
+/// "Poison values"), so code that knows nothing of poison reads a poisoned
+/// cell as a null and never its payload. What such code must not do is build
+/// a column's null-ness afresh from another column's bitmap, which would drop
+/// that column's poison. So a `Nullness` is never made implicitly from a bare
+/// bitmap: `Nullness::fresh` spells out "a kernel computed this validity",
+/// whose poison the caller applies by rule, and the helpers below (`slice`,
+/// `gather_nullness`, `append_nullness`) carry poison wherever rows move.
+class Nullness : public std::optional<ValidityBitmap> {
+   public:
+    using Base = std::optional<ValidityBitmap>;
+
+    PoisonPtr poison;
+
+    Nullness() = default;
+    // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions): "all valid".
+    Nullness(std::nullopt_t) noexcept {}
+    explicit Nullness(Base validity, PoisonPtr poisoned = nullptr) noexcept
+        : Base(std::move(validity)), poison(std::move(poisoned)) {}
+
+    /// Validity a kernel computed, with no poison of its own: the caller adds
+    /// the output's poison from its inputs by the function's rule.
+    [[nodiscard]] static auto fresh(Base validity) -> Nullness {
+        return Nullness(std::move(validity));
+    }
+    [[nodiscard]] static auto fresh(ValidityBitmap validity) -> Nullness {
+        return Nullness(Base(std::move(validity)));
+    }
+    [[nodiscard]] static auto fresh(const std::vector<bool>& validity) -> Nullness {
+        return fresh(ValidityBitmap(validity));
+    }
+
+    /// Validity an operator rebuilt from `source`'s, moving rows, without
+    /// carrying `source`'s poison yet. Fails loudly rather than drop poison:
+    /// every caller is a place the poison work (plans/total-functions-plan.md,
+    /// step 1b.3) still has to teach to carry it.
+    [[nodiscard]] static auto rebuilt_from(const Nullness& source, Base validity) -> Nullness {
+        source.expect_unpoisoned();
+        return Nullness(std::move(validity));
+    }
+    [[nodiscard]] static auto rebuilt_from(const Nullness& source,
+                                           ValidityBitmap validity) -> Nullness {
+        return rebuilt_from(source, Base(std::move(validity)));
+    }
+
+    /// All rows valid and none poisoned.
+    void reset() noexcept {
+        Base::reset();
+        poison.reset();
+    }
+
+    [[nodiscard]] auto validity() const noexcept -> const Base& { return *this; }
+    [[nodiscard]] auto poisoned() const noexcept -> bool { return poison != nullptr; }
+
+    /// Throws if poisoned: for an operator that moves rows and does not carry
+    /// poison yet (step 1b.3), so poison is never silently dropped.
+    void expect_unpoisoned() const {
+        if (poison != nullptr) {
+            throw std::logic_error("poison reached an operator that does not carry it yet");
+        }
+    }
+};
+
+/// Collection (plans/total-functions-plan.md, "Collection"): the error a
+/// poisoned column raises where its values are needed, naming the panic of
+/// its first poisoned row; nullopt when it holds no poison.
+[[nodiscard]] inline auto collect_poison(const Nullness& nullness) -> std::optional<std::string> {
+    if (nullness.poison == nullptr || nullness.poison->empty()) {
+        return std::nullopt;
+    }
+    return panic_error(panic_site(nullness.poison->sites.front()).message);
+}
+
 struct ColumnEntry {
     std::string name;
     std::shared_ptr<ColumnValue> column;
     // Validity bitmap: true = valid (not null), false = null.
     // nullopt means every row is valid — the common case, with zero overhead.
-    std::optional<ValidityBitmap> validity;
+    Nullness validity;
 };
 
 /// Returns true if row `row` of `entry` is null.
@@ -989,6 +1066,12 @@ struct ParallelPipelineStats {
 };
 
 struct ExecutionContext {
+    /// Whether `interpret()` collects its result's poison (fails with the
+    /// panic of a poisoned value in it). False only where the result is an
+    /// intermediate table the caller passes on, such as each `ibex::ops` step
+    /// of a compiled program, which collects at its own result instead.
+    bool collect_poison = true;
+
     /// Deferred lazy scans the whole-script driver installed for this query, or
     /// null when the query has none. Not owned: the driver keeps the registry
     /// alive for the whole `interpret()` call.
@@ -1275,6 +1358,11 @@ class ExternArgs;
     -> std::expected<Table, std::string>;
 
 /// Receives a query's result one chunk at a time; an error stops the query.
+/// Collection of a whole table (the result of a statement): the error of its
+/// first poisoned value in result order (lowest row, then leftmost column),
+/// or nullopt when it holds none.
+[[nodiscard]] auto collect_table_poison(const Table& table) -> std::optional<std::string>;
+
 using TableChunkSink = std::function<std::expected<void, std::string>(Table)>;
 
 /// `interpret()` that hands each result chunk to `sink` as it is produced
@@ -1367,11 +1455,6 @@ inline constexpr std::string_view kUntypedNullError =
 inline constexpr std::string_view kUntypedPanicError =
     "panic(...) has no type of its own: use it as a `case` value arm or as the last "
     "argument of `coalesce`";
-
-/// The runtime error a reached `panic("message")` raises.
-[[nodiscard]] inline auto panic_error(std::string_view message) -> std::string {
-    return "panic: " + std::string(message);
-}
 
 /// The type `expr` would have as a scalar, as a null of that type: what
 /// `case { c => 1, else => NULL }` is when it takes the NULL arm. An error

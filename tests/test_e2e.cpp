@@ -2422,7 +2422,7 @@ auto make_wide_pipeline_table(std::size_t rows) -> runtime::TableRegistry {
     t.add_column("price", std::move(price));
     t.add_column("qty", std::move(qty));
     t.add_column("symbol", std::move(symbol));
-    t.columns[1].validity = std::move(qty_valid);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(qty_valid));
 
     runtime::TableRegistry reg;
     reg.emplace("t", std::move(t));
@@ -3240,7 +3240,7 @@ auto make_bit_packed_table(std::size_t rows) -> runtime::TableRegistry {
     t.add_column("price", std::move(price));
     t.add_column("qty", std::move(qty));
     t.add_column("flag", std::move(flag));
-    t.columns[1].validity = std::move(qty_valid);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(qty_valid));
 
     runtime::TableRegistry reg;
     reg.emplace("t", std::move(t));
@@ -3353,7 +3353,7 @@ TEST_CASE("E2E: a grouped windowed update spreads its groups across threads", "[
         t.add_column("ts", std::move(ts));
         t.add_column("symbol", std::move(symbol));
         t.add_column("price", std::move(price));
-        t.columns[1].validity = std::move(symbol_valid);
+        t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(symbol_valid));
         t.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
         runtime::TableRegistry tables;
         tables.emplace("t", std::move(t));

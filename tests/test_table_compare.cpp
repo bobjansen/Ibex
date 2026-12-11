@@ -28,7 +28,8 @@ TEST_CASE("structured table comparator reports validity and categorical backing"
     expected.add_column("kind", Column<Categorical>{{"a", "b"}, {0, 1}},
                         runtime::ValidityBitmap{true, false});
     auto validity_changed = expected;
-    validity_changed.columns[0].validity = runtime::ValidityBitmap{true, true};
+    validity_changed.columns[0].validity =
+        ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, true});
     REQUIRE(runtime::compare_tables(expected, validity_changed).has_value());
     CHECK(runtime::compare_tables(expected, validity_changed)->location ==
           "column 0 row 1 validity");

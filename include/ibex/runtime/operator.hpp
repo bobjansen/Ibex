@@ -82,8 +82,7 @@ struct Chunk {
     /// input by absolute index.
     std::size_t row_offset = 0;
 
-    void add_column(std::string name, ColumnValue column,
-                    std::optional<ValidityBitmap> validity = std::nullopt) {
+    void add_column(std::string name, ColumnValue column, Nullness validity = std::nullopt) {
         columns.push_back(ColumnEntry{
             .name = std::move(name),
             .column = std::make_shared<ColumnValue>(std::move(column)),
@@ -95,8 +94,7 @@ struct Chunk {
         columns.at(pos).column = std::make_shared<ColumnValue>(std::move(column));
     }
 
-    void replace_column(std::size_t pos, ColumnValue column,
-                        std::optional<ValidityBitmap> validity) {
+    void replace_column(std::size_t pos, ColumnValue column, Nullness validity) {
         auto& entry = columns.at(pos);
         entry.column = std::make_shared<ColumnValue>(std::move(column));
         entry.validity = std::move(validity);
@@ -202,6 +200,14 @@ inline void materialize_append_validity(std::optional<ValidityBitmap>& dst_valid
     } else {
         dst_valid->resize(prev_rows + src_rows, true);
     }
+}
+
+/// `materialize_append_validity`, for a column's whole null-ness: its poison
+/// is appended with its validity.
+inline void append_nullness(Nullness& dst, std::size_t prev_rows, const Nullness& src,
+                            std::size_t src_rows) {
+    materialize_append_validity(dst, prev_rows, src, src_rows);
+    poison::append(dst.poison, prev_rows, src.poison);
 }
 
 /// Append every value of `src_value` onto `dst_value`. Both must already hold
@@ -527,8 +533,8 @@ class MaterializeOperator {
                     std::visit([&](auto& dst) { dst.reserve(reserved[i]); }, dst_col);
                 }
                 append_column_values(dst_col, *chunk.columns[i].column);
-                materialize_append_validity(result.columns[i].validity, prev_rows,
-                                            chunk.columns[i].validity, src_rows);
+                append_nullness(result.columns[i].validity, prev_rows, chunk.columns[i].validity,
+                                src_rows);
             }
             // `chunk` goes out of scope here, releasing its memory before
             // the next `child_->next()` call.

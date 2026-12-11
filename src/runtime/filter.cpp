@@ -1790,7 +1790,7 @@ inline auto mask_to_bool_result(Mask m, std::size_t n) -> ColResult {
     if (m.valid.has_value()) {
         ValidityBitmap vb(n, false);
         pack_nonzero_bytes_into(m.valid->data(), n, vb.words_data());
-        r.owned_validity = std::move(vb);
+        r.owned_validity = Nullness::fresh(std::move(vb));
     }
     return r;
 }
@@ -1830,7 +1830,7 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                         if (const auto* null = std::get_if<NullScalar>(&it->second)) {
                             auto [column, validity] = null_column(*null, n);
                             ColResult r{std::move(column)};
-                            r.owned_validity = std::move(validity);
+                            r.owned_validity = Nullness::fresh(std::move(validity));
                             return r;
                         }
                         // Broadcast scalar into a full column (a decimal keeps
@@ -1890,8 +1890,8 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                     if (!dec)
                         return std::unexpected(dec.error());
                     ColResult res{std::move(*dec)};
-                    res.owned_validity = merge_validity(lhs->get_validity(), lhs->offset,
-                                                        rhs->get_validity(), rhs->offset, n);
+                    res.owned_validity = Nullness::fresh(merge_validity(
+                        lhs->get_validity(), lhs->offset, rhs->get_validity(), rhs->offset, n));
                     return res;
                 }
                 auto result = arith_vec(node.op, deref_col(*lhs), lhs->offset, deref_col(*rhs),
@@ -1899,8 +1899,8 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                 if (!result)
                     return std::unexpected(result.error());
                 ColResult res{std::move(*result)};
-                res.owned_validity = merge_validity(lhs->get_validity(), lhs->offset,
-                                                    rhs->get_validity(), rhs->offset, n);
+                res.owned_validity = Nullness::fresh(merge_validity(
+                    lhs->get_validity(), lhs->offset, rhs->get_validity(), rhs->offset, n));
                 return res;
             } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
                 // A row-local builtin's kernel only for the whole table; over a
@@ -2145,7 +2145,7 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
             out.push_back(Decimal{units});
         }
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(validity)};
+                              .validity = Nullness::fresh(std::move(validity))};
     }
     return std::visit(
         [&](const auto& c0) -> std::expected<ComputedColumn, std::string> {
@@ -2178,7 +2178,7 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
                 }
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(validity)};
+                                  .validity = Nullness::fresh(std::move(validity))};
         },
         deref_col(cols[0]));
 }
@@ -2880,6 +2880,12 @@ void gather_selection_into(Table& output, const Table& input,
                                        .begin = dst.row,
                                        .count = sel.kept});
         }
+        // Poison travels with the same rows. Disjoint writers add theirs in
+        // any order; a parallel gather is serial when a source is poisoned
+        // (filter_gather_is_thread_safe).
+        poison::add(dst_entry.validity.poison,
+                    poison::select_words(src_entry.validity.poison, sel.keep_words.data(),
+                                         sel.keep_words.size(), rows.begin, dst.row));
     }
 }
 
@@ -2890,6 +2896,12 @@ auto filter_gather_is_thread_safe(const Table& input, const std::vector<std::siz
     // ordered merger — never a silent data race. Every kind below either stores
     // at least one addressable unit per row (disjoint rows are then disjoint
     // memory) or is bit-packed and written through `or_bits_into_word`.
+    // A poisoned column is not: its poison set is one shared value.
+    if (std::ranges::any_of(src_of_dst, [&](std::size_t src_idx) {
+            return input.columns[src_idx].validity.poisoned();
+        })) {
+        return false;
+    }
     return std::ranges::all_of(src_of_dst, [&](std::size_t src_idx) {
         return std::visit(
             [](const auto& col) {

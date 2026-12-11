@@ -1253,7 +1253,7 @@ TEST_CASE("emitter: a script's result reuses the table its sink consumed", "[cod
     const auto first = out.find("csv::read(\"in.csv\")");
     REQUIRE(first != std::string::npos);
     CHECK(out.find("csv::read(\"in.csv\")", first + 1) == std::string::npos);
-    CHECK(contains(out, "ibex::ops::print(t0)"));
+    CHECK(contains(out, "ibex::ops::print(ibex::ops::checked_result(t0))"));
 }
 
 TEST_CASE("emitter: a scan of a shared binding resolves to the step that built it", "[codegen]") {
@@ -1271,7 +1271,7 @@ TEST_CASE("emitter: a scan of a shared binding resolves to the step that built i
 
     const auto out = emit_script_to_string(script);
     CHECK(contains(out, "auto t0 = ibex::ext::csv::read(\"in.csv\")"));
-    CHECK(contains(out, "ibex::ops::print(t0)"));
+    CHECK(contains(out, "ibex::ops::print(ibex::ops::checked_result(t0))"));
 }
 
 TEST_CASE("emitter: a bound sink and a bound call store their results as scalars", "[codegen]") {

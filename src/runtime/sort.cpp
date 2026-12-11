@@ -570,7 +570,8 @@ auto gather_rows_parallel(const Table& input, const std::vector<Idx>& idx,
     for (const auto& entry : input.columns) {
         output.add_column(entry.name, make_gather_column(*entry.column, rows));
         if (entry.validity.has_value()) {
-            output.columns.back().validity = ValidityBitmap(rows, false);
+            output.columns.back().validity =
+                Nullness::rebuilt_from(entry.validity, ValidityBitmap(rows, false));
         }
     }
 

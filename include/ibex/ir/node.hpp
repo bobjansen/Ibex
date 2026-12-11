@@ -361,6 +361,10 @@ inline constexpr std::string_view kColumnArgCallee = "__column";
 struct FieldSpec {
     std::string alias;
     Expr expr;
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when every consumer
+    /// of this field's column carries poison: a `panic` it reaches then stays
+    /// a poisoned value in the table instead of failing the field.
+    bool carry_poison = false;
 };
 
 /// A tuple-assignment field: multiple aliases bound to columns of a
@@ -943,6 +947,7 @@ class UpdateNode final : public Node {
           group_by_(std::move(group_by)) {}
 
     [[nodiscard]] auto fields() const noexcept -> const std::vector<FieldSpec>& { return fields_; }
+    [[nodiscard]] auto mutable_fields() noexcept -> std::vector<FieldSpec>& { return fields_; }
     [[nodiscard]] auto tuple_fields() const noexcept -> const std::vector<TupleFieldSpec>& {
         return tuple_fields_;
     }

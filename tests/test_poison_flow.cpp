@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Bob Jansen
+
+// Poison through the operators that carry it (plans/total-functions-plan.md,
+// step 1b.3): a poisoned value that is filtered or projected away does not
+// fail the query; one that reaches the result does, with its own panic. Each
+// case runs small (serial) and large (morsel-parallel and chunked), since
+// those are different gathers and each must carry the poison.
+
+#include <ibex/core/column.hpp>
+#include <ibex/ir/node.hpp>
+#include <ibex/parser/lower.hpp>
+#include <ibex/parser/parser.hpp>
+#include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison.hpp>
+
+#include <catch2/catch_message.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace ibex;
+
+namespace {
+
+auto run(const std::string& source,
+         const runtime::TableRegistry& registry) -> std::expected<runtime::Table, std::string> {
+    auto parsed = parser::parse(source);
+    if (!parsed) {
+        return std::unexpected(parsed.error().message);
+    }
+    auto lowered = parser::lower(*parsed);
+    if (!lowered) {
+        return std::unexpected(lowered.error().message);
+    }
+    return runtime::interpret(**lowered, registry);
+}
+
+// `t` with `x = 0..n-1` and `p = x`, where `p` is poisoned at `rows` by the
+// panic "p at <row>" (a null plus the poison entry, as a carried field leaves
+// it).
+auto poisoned_table(std::size_t n, const std::vector<std::uint32_t>& rows) -> runtime::Table {
+    Column<std::int64_t> x;
+    Column<std::int64_t> p;
+    for (std::size_t i = 0; i < n; ++i) {
+        x.push_back(static_cast<std::int64_t>(i));
+        p.push_back(static_cast<std::int64_t>(i));
+    }
+    runtime::ValidityBitmap valid(n, true);
+    runtime::PoisonSet set;
+    for (const auto row : rows) {
+        valid.set(row, false);
+        set.rows.push_back(row);
+        set.sites.push_back(runtime::intern_panic_site("p at " + std::to_string(row)));
+    }
+    runtime::Table t;
+    t.add_column("x", std::move(x));
+    t.add_column("p", std::move(p));
+    t.columns[1].validity =
+        runtime::Nullness(std::move(valid), runtime::poison::make(std::move(set)));
+    return t;
+}
+
+}  // namespace
+
+TEST_CASE("poison is carried through filter, select, rename and update", "[poison][flow]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{3'000'000});
+    const std::uint32_t a = 3;
+    const std::uint32_t b = n == 10 ? 7 : 2'500'001;
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {a, b}));
+    const auto x_is = [](std::uint32_t row) { return "x == " + std::to_string(row); };
+    INFO("rows: " << n);
+
+    SECTION("a filter that drops every poisoned row succeeds") {
+        auto out = run("t[filter !(" + x_is(a) + ") && !(" + x_is(b) + ")];", registry);
+        REQUIRE(out.has_value());
+        CHECK(out->rows() == n - 2);
+    }
+    SECTION("a filter that keeps one reports it") {
+        auto out = run("t[filter x > " + std::to_string(a) + "];", registry);
+        REQUIRE_FALSE(out.has_value());
+        CHECK(out.error() == "panic: p at " + std::to_string(b));
+    }
+    SECTION("the first poisoned row in result order is reported") {
+        auto out = run("t[filter x >= 0];", registry);
+        REQUIRE_FALSE(out.has_value());
+        CHECK(out.error() == "panic: p at " + std::to_string(a));
+    }
+    SECTION("projecting the column away succeeds") {
+        auto out = run("t[select { x }];", registry);
+        REQUIRE(out.has_value());
+        CHECK(out->rows() == n);
+    }
+    SECTION("a rename keeps it") {
+        auto out = run("t[rename { q = p }];", registry);
+        REQUIRE_FALSE(out.has_value());
+        CHECK(out.error() == "panic: p at " + std::to_string(a));
+    }
+    SECTION("arithmetic and comparisons pass it on to the field that reads it") {
+        auto kept = run("t[update { y = p * 2 + x, z = p > 1 }][select { x, y, z }];", registry);
+        REQUIRE_FALSE(kept.has_value());
+        CHECK(kept.error() == "panic: p at " + std::to_string(a));
+        auto dropped = run("t[update { y = p * 2 + x }][filter !(" + x_is(a) + ") && !(" + x_is(b) +
+                               ")][select { y }];",
+                           registry);
+        REQUIRE(dropped.has_value());
+        CHECK(dropped->rows() == n - 2);
+        // A null-propagating call passes it on (P1). The marks track the
+        // poison `panic` fields make, not a source's, so `y` here is not
+        // marked and is collected where it is computed, even projected away.
+        auto called = run("t[update { y = abs(p) }][select { x }];", registry);
+        REQUIRE_FALSE(called.has_value());
+        auto called_kept = run("t[update { y = abs(p) }][select { y }];", registry);
+        REQUIRE_FALSE(called_kept.has_value());
+        CHECK(called_kept.error() == "panic: p at " + std::to_string(a));
+    }
+    SECTION("null-inspecting calls decide from the poison of what they read") {
+        // coalesce: a poisoned first argument poisons the row; one after a
+        // value is never reached.
+        auto first = run("t[update { y = coalesce(p, x) }][select { y }];", registry);
+        REQUIRE_FALSE(first.has_value());
+        CHECK(first.error() == "panic: p at " + std::to_string(a));
+        auto after = run("t[update { y = coalesce(x, p) }][select { y }];", registry);
+        REQUIRE(after.has_value());
+        auto filled = run("t[update { y = fill_null(p, 0) }][select { y }];", registry);
+        REQUIRE_FALSE(filled.has_value());
+        CHECK(filled.error() == "panic: p at " + std::to_string(a));
+        // Whether a poisoned value is null is unknown.
+        auto tested = run("t[update { y = is_null(p) }][select { y }];", registry);
+        REQUIRE_FALSE(tested.has_value());
+        auto dropped = run("t[update { y = is_null(p) }][filter !(" + x_is(a) + ") && !(" +
+                               x_is(b) + ")][select { y }];",
+                           registry);
+        REQUIRE(dropped.has_value());
+        // case: a poisoned condition poisons the row; a poisoned value only
+        // where its arm is taken.
+        auto condition =
+            run("t[update { y = case { p > 100 => 1, else => 0 } }][select { y }];", registry);
+        REQUIRE_FALSE(condition.has_value());
+        CHECK(condition.error() == "panic: p at " + std::to_string(a));
+        auto untaken =
+            run("t[update { y = case { x >= 0 => x, else => p } }][select { y }];", registry);
+        REQUIRE(untaken.has_value());
+        auto taken = run("t[update { y = case { x == " + std::to_string(b) +
+                             " => p, else => x } }][select { y }];",
+                         registry);
+        REQUIRE_FALSE(taken.has_value());
+        CHECK(taken.error() == "panic: p at " + std::to_string(b));
+        // Nested under arithmetic, coalesce would hide poison from the
+        // arithmetic's rule, so it collects instead.
+        auto nested = run("t[update { y = coalesce(x, p) + 1 }][select { y }];", registry);
+        REQUIRE_FALSE(nested.has_value());
+    }
+    SECTION("an update that does not read it keeps it, and a later filter drops it") {
+        auto kept = run("t[update { y = x + 1 }];", registry);
+        REQUIRE_FALSE(kept.has_value());
+        auto dropped = run("t[update { y = x + 1 }][filter !(" + x_is(a) + ") && !(" + x_is(b) +
+                               ")][select { y }];",
+                           registry);
+        REQUIRE(dropped.has_value());
+        CHECK(dropped->rows() == n - 2);
+    }
+}
+
+TEST_CASE("a panic in an update is carried to a later filter", "[poison][flow][panic]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{3'000'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    const std::string update = "t[update { r = case { x == 4 => panic(\"x is 4\"), else => x } }]";
+
+    auto dropped = run(update + "[filter x != 4];", registry);
+    REQUIRE(dropped.has_value());
+    CHECK(dropped->rows() == n - 1);
+
+    auto kept = run(update + "[filter x != 5];", registry);
+    REQUIRE_FALSE(kept.has_value());
+    CHECK(kept.error() == "panic: x is 4");
+
+    auto projected = run(update + "[select { x }];", registry);
+    REQUIRE(projected.has_value());
+
+    // Arithmetic and comparisons pass `r`'s poison on (rule P1), so the
+    // reading field is poisoned at the same row, and the filter drops it.
+    auto read = run(update + "[update { s = r + 1 }][filter x != 4][select { s }];", registry);
+    REQUIRE(read.has_value());
+    CHECK(read->rows() == n - 1);
+    auto read_kept = run(update + "[update { s = r * 2 > 3 }][select { s }];", registry);
+    REQUIRE_FALSE(read_kept.has_value());
+    CHECK(read_kept.error() == "panic: x is 4");
+
+    // `false && p` is false and `true || p` is true: not poisoned (rule P2).
+    auto decided = run(update +
+                           "[update { s = r > 0 && x > 100, u = r > 0 || x >= 0 }]"
+                           "[select { s, u }];",
+                       registry);
+    REQUIRE(decided.has_value());
+    auto undecided = run(update + "[update { s = r > 0 || x > 100 }][select { s }];", registry);
+    REQUIRE_FALSE(undecided.has_value());
+    CHECK(undecided.error() == "panic: x is 4");
+
+    // A null-propagating call passes it on too (rule P1).
+    auto called = run(update + "[update { s = abs(r) }][filter x != 4][select { s }];", registry);
+    REQUIRE(called.has_value());
+    // A window function does not yet, so `r` is collected where it is
+    // computed, filtered row or not.
+    auto windowed =
+        run(update + "[update { s = cumsum(r) }][filter x != 4][select { s }];", registry);
+    REQUIRE_FALSE(windowed.has_value());
+    CHECK(windowed.error() == "panic: x is 4");
+}

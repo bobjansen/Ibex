@@ -1354,12 +1354,10 @@ auto try_write_compiled_numeric_update_expr(const ir::Expr& expr, const Table& i
 }
 
 // Append a computed field column, carrying its validity bitmap when present.
+// Its whole null-ness is kept: a field marked `carry_poison` brings poison.
 auto add_computed_column(Table& table, const std::string& alias, ComputedColumn col) -> void {
-    if (col.validity.has_value()) {
-        table.add_column(alias, std::move(col.column), std::move(*col.validity));
-    } else {
-        table.add_column(alias, std::move(col.column));
-    }
+    table.add_column(alias, std::move(col.column));
+    table.columns[table.index.at(alias)].validity = std::move(col.validity);
 }
 
 }  // namespace
@@ -2950,7 +2948,7 @@ auto broadcast_general_group_aggregates(const Table& staged,
             for_row_ranges(&exec, rows, [&](std::size_t lo, std::size_t hi) {
                 gather_validity_range(validity, *result->validity, indices, lo, hi);
             });
-            entry.validity = std::move(validity);
+            entry.validity = Nullness::rebuilt_from(result->validity, std::move(validity));
         }
         broadcast.push_back(std::move(entry));
     }
@@ -4066,7 +4064,8 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         }
         const auto idx_it = output.index.find(written_field_names[f]);
         if (idx_it != output.index.end()) {
-            output.columns[idx_it->second].validity = std::move(output_validity[f]);
+            output.columns[idx_it->second].validity =
+                Nullness::fresh(std::move(output_validity[f]));
         }
     }
 
@@ -4254,9 +4253,21 @@ auto has_shift_call(const ir::Expr& expr) -> bool {
 }
 
 auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
-                                   const ColumnEvalCtx& ctx, const ExecutionContext& exec)
+                                   const ColumnEvalCtx& ctx, const ExecutionContext& exec,
+                                   bool carry_poison = false)
     -> std::expected<ComputedColumn, std::string> {
     const std::size_t rows = table.rows();
+    if (carry_poison) {
+        // Its poison stays in the table, so it takes the one route that
+        // returns poison uncollected. Only a field holding a `panic` is
+        // marked, and that is never a hot path.
+        return evaluate_field_carrying(expr, table, RowRange::whole(rows), ctx);
+    }
+    if (input_poison(expr, table, RowRange::whole(rows)) != nullptr) {
+        // Unmarked, yet it reads poison: the direct kernels below would drop
+        // it, so the field evaluator collects it instead.
+        return evaluate_field(expr, table, RowRange::whole(rows), ctx);
+    }
     const PredicateInput direct_input(table);
     // `table` is the whole input, so a numeric tree may read a row's
     // neighbours here: `x - lag(x, 1)` reads x[r - 1] in place instead of first
@@ -4285,8 +4296,8 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
                 }
                 if (kernel::write_direct_numeric_tree_range(*plan, RowRange::whole(rows), window)) {
                     return ComputedColumn{.column = std::move(values),
-                                          .validity = collect_expr_validity(expr, direct_input,
-                                                                            RowRange::whole(rows))};
+                                          .validity = Nullness::fresh(collect_expr_validity(
+                                              expr, direct_input, RowRange::whole(rows)))};
                 }
             }
         }
@@ -4313,7 +4324,7 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         Column<Categorical> categorical(route.categorical->dictionary, route.categorical->index,
                                         std::move(codes));
         return ComputedColumn{.column = ColumnValue{std::move(categorical)},
-                              .validity = std::move(*validity)};
+                              .validity = Nullness::fresh(std::move(*validity))};
     };
 
     // Nesting: the pipeline's fused FilterUpdateProject operator calls
@@ -4478,7 +4489,7 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
             field.expr, output,
             ColumnEvalCtx{
                 .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec},
-            exec);
+            exec, field.carry_poison);
         if (!col) {
             return std::unexpected(col.error());
         }
@@ -6114,7 +6125,8 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         }
         const auto idx_it = output.index.find(written_field_names[f]);
         if (idx_it != output.index.end()) {
-            output.columns[idx_it->second].validity = std::move(output_validity[f]);
+            output.columns[idx_it->second].validity =
+                Nullness::fresh(std::move(output_validity[f]));
         }
     }
 

@@ -3718,6 +3718,8 @@ auto apply_inspecting_poison(const ir::Expr& field_expr, const Table& input, Row
     return {};
 }
 
+}  // namespace
+
 /// Rule P5 for an order-dependent call at the top of a field (`lag`, `lead`,
 /// `cumsum`, `cumprod`, `fill_forward`, `fill_backward`) over a transparent
 /// argument: its output rows that read a poisoned row become poisoned nulls.
@@ -3805,8 +3807,6 @@ auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange ran
     validity.poison = poison::merge(both);
     return {};
 }
-
-}  // namespace
 
 auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                              const ColumnEvalCtx& ctx)

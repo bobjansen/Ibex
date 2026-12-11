@@ -743,8 +743,20 @@ ungrouped, would stop compiling. Staged:
         which mark the whole program). Still collected at bind: the
         whole-script planner's shared bindings (scripts with lazy file
         sources), which run unmarked.
+      - **Done:** grouped updates (`update { .. }, by g`). Marked when a
+        field carries or its input may hold poison (`UpdateNode::carry_poison`),
+        it runs whole-table, field by field (`grouped_update_carrying_poison`,
+        poison_update.cpp): a row-local field as an ungrouped update; a
+        group-reading one over the input with its poison set aside, then
+        rule P5 per group. `FieldPoisonRule::Spread` (aggregate calls over
+        transparent arguments inside a transparent expression: `sum(r)`,
+        `x - mean(x)`) poisons every row of a group whose aggregates read a
+        poisoned row; `Ordered` applies the ungrouped rule within each group.
+        Keys are collected. A `panic` inside a group-reading field is
+        collected where it is computed. Compiled programs set the flag from
+        the step's input (`ibex::ops::update`), as for aggregates.
       - **Next**, each with its unit tests and its P1-P5 rule: rolling and
-        time windows; grouped updates. The injection/substitution harness
+        time windows. The injection/substitution harness
         can now inject through a bound poisoned table.
    4. Row poison for filters; Kleene `&&`/`||`.
    5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add

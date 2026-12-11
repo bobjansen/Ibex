@@ -339,6 +339,15 @@ auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields,
     ir::Builder b;
     runtime::TableRegistry reg;
     auto upd_node = make_update_node(b, t, fields, tuple_sources, group_by, std::nullopt, reg);
+    if (tuple_sources.empty()) {
+        // As for an aggregate, read off the step's input and the program's
+        // marks: a grouped update that may see poison applies rule P5.
+        const bool poisoned =
+            std::ranges::any_of(
+                t.columns, [](const runtime::ColumnEntry& e) { return e.validity.poisoned(); }) ||
+            std::ranges::any_of(fields, [](const ir::FieldSpec& f) { return f.carry_poison; });
+        ir::node_cast<ir::UpdateNode>(*upd_node).set_carry_poison(poisoned);
+    }
     return delegate_with_registry(std::move(upd_node), reg);
 }
 

@@ -997,11 +997,18 @@ class UpdateNode final : public Node {
         return guard_.has_value() ? &*guard_ : nullptr;
     }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) on a grouped
+    /// update whose input or fields may hold poison: the runtime then runs it
+    /// field by field with rule P5 per group (`grouped_update_carrying_poison`).
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     std::vector<FieldSpec> fields_;
     std::vector<TupleFieldSpec> tuple_fields_;
     std::vector<ColumnRef> group_by_;
     std::optional<Expr> guard_;
+    bool carry_poison_ = false;
 };
 
 /// Rename node: renames specified columns while keeping all others intact.

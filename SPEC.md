@@ -466,7 +466,10 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   functions, and (at the top of the field) `is null`, `coalesce`, `case`,
   `lag`, `lead`, `cumsum`, `cumprod`, `fill_forward` and `fill_backward`;
   and through aggregates, where a poisoned row poisons its group's result of
-  each aggregation that reads it (`count()` does not read it); and through
+  each aggregation that reads it (`count()` does not read it), in `select`
+  and in a grouped `update`, where it poisons every row of the group (an
+  order-dependent call there poisons the rows of the group after the
+  poisoned one); and through
   `order`, which moves each row's poison with it (its keys are collected);
   and through joins, where an output row takes the poison of the input rows
   it is built from (keys and the columns a join predicate reads are

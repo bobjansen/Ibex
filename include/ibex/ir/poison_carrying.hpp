@@ -67,7 +67,16 @@ enum class FieldPoisonRule : std::uint8_t {
     /// first poisoned one on, `fill_forward` / `fill_backward` poison the
     /// poisoned row and the nulls they would fill from it.
     Ordered,
+    /// A transparent expression in which aggregate calls over transparent
+    /// arguments stand as leaves, such as `sum(r)` or `x - mean(x)` (rule
+    /// P5): every row of a group (the whole table, ungrouped) in which an
+    /// aggregate reads a poisoned row is a poisoned null; elsewhere, as
+    /// `Transparent`.
+    Spread,
 };
+
+/// True when `expr` holds an aggregate call (`sum`, `mean`, ...).
+[[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
 
 [[nodiscard]] auto field_poison_rule(const Expr& expr) -> FieldPoisonRule;
 

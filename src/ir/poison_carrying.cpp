@@ -72,9 +72,91 @@ auto peel_poison_wrappers(const Expr& expr) -> const Expr& {
     return *at;
 }
 
+namespace {
+
+auto is_aggregate_callee(const std::string& callee) -> bool {
+    const auto* info = builtin_function_info(callee);
+    return info != nullptr && info->kind == FnKind::Aggregate;
+}
+
+/// `is_poison_transparent`, with aggregate calls over transparent arguments
+/// allowed as leaves; `saw` is set when one is found.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto is_spread_transparent(const Expr& expr, bool& saw) -> bool {
+    if (const auto* call = std::get_if<CallExpr>(&expr.node);
+        call != nullptr && is_aggregate_callee(call->callee)) {
+        saw = true;
+        const auto transparent = [](const ExprPtr& arg) {
+            return arg != nullptr && is_poison_transparent(*arg);
+        };
+        return std::ranges::all_of(call->args, transparent) &&
+               std::ranges::all_of(call->named_args,
+                                   [&](const NamedArg& named) { return transparent(named.value); });
+    }
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ColumnRef> || std::is_same_v<T, Literal>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return node.left != nullptr && node.right != nullptr &&
+                       is_spread_transparent(*node.left, saw) &&
+                       is_spread_transparent(*node.right, saw);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return node.left != nullptr && is_spread_transparent(*node.left, saw) &&
+                       (node.right == nullptr || is_spread_transparent(*node.right, saw));
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                const auto behavior = scalar_null_behavior(node.callee);
+                if (node.callee == "panic" || !behavior.has_value() ||
+                    *behavior == NullBehavior::Absorbs || !node.named_args.empty()) {
+                    return false;
+                }
+                return std::ranges::all_of(node.args, [&](const ExprPtr& arg) {
+                    return arg != nullptr && is_spread_transparent(*arg, saw);
+                });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto contains_aggregate_call(const Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                return is_aggregate_callee(node.callee) ||
+                       std::ranges::any_of(node.args,
+                                           [](const ExprPtr& arg) {
+                                               return arg != nullptr &&
+                                                      contains_aggregate_call(*arg);
+                                           }) ||
+                       std::ranges::any_of(node.named_args, [](const NamedArg& named) {
+                           return named.value != nullptr && contains_aggregate_call(*named.value);
+                       });
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                return (node.left != nullptr && contains_aggregate_call(*node.left)) ||
+                       (node.right != nullptr && contains_aggregate_call(*node.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return node.operand != nullptr && contains_aggregate_call(*node.operand);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
 auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
     if (is_poison_transparent(top)) {
         return FieldPoisonRule::Transparent;
+    }
+    if (bool saw = false; is_spread_transparent(top, saw) && saw) {
+        return FieldPoisonRule::Spread;
     }
     const Expr& expr = peel_poison_wrappers(top);
     // An argument of an inspecting call: transparent, or a NULL or `panic`
@@ -210,10 +292,10 @@ void mark(Node& node, const Allowed& allowed) {
         }
         case NodeKind::Update: {
             auto& update = static_cast<UpdateNode&>(node);
-            if (!update.group_by().empty() || !update.tuple_fields().empty() ||
-                update.guard() != nullptr) {
-                break;  // grouped, tuple and guarded updates do not carry poison yet
+            if (!update.tuple_fields().empty() || update.guard() != nullptr) {
+                break;  // tuple and guarded updates do not carry poison yet
             }
+            const bool grouped = !update.group_by().empty();
             // A field read by a field beside it cannot carry: that reader
             // would see it before the clause's rules apply.
             // A field reading its own name reads the input column, not
@@ -236,13 +318,29 @@ void mark(Node& node, const Allowed& allowed) {
                 // A field that carries poison may read poisoned columns when
                 // its expression passes their poison on (P1-P4). Whether it
                 // actually reads one is decided bottom-up (`settle`).
-                const bool passes_on = field_poison_rule(field.expr) != FieldPoisonRule::Collects;
+                const auto rule = field_poison_rule(field.expr);
+                const bool row_local =
+                    is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
+                bool passes_on = rule != FieldPoisonRule::Collects;
+                bool makes_poison = contains_panic(field.expr);
+                if (!row_local) {
+                    // A field that reads its row's group or neighbours: rule
+                    // P5 in a grouped update (`grouped_update_carrying_poison`)
+                    // and, for an order-dependent call, in an ungrouped one.
+                    // A `panic` inside it is collected where it is computed.
+                    passes_on = !makes_poison && (rule == FieldPoisonRule::Ordered ||
+                                                  (grouped && rule == FieldPoisonRule::Spread));
+                    makes_poison = false;
+                }
                 const bool carries = allowed.allows(field.alias) && reads.allows(field.alias) &&
-                                     (contains_panic(field.expr) || passes_on);
+                                     (makes_poison || passes_on);
                 field.carry_poison = carries;
                 if (!(carries && passes_on)) {
                     forbid_reads(field.expr, below);
                 }
+            }
+            for (const auto& key : update.group_by()) {
+                below.forbid(key.name);  // decides the groups
             }
             break;
         }
@@ -403,6 +501,10 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
                     });
                 }
             }
+            const bool carried =
+                !input.empty() || std::ranges::any_of(update.fields(), [](const FieldSpec& f) {
+                    return f.carry_poison;
+                });
             for (const auto& field : update.fields()) {
                 if (field.carry_poison) {
                     out.insert(field.alias);
@@ -410,6 +512,7 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
                     out.erase(field.alias);
                 }
             }
+            update.set_carry_poison(!update.group_by().empty() && carried);
             return out;
         }
         case NodeKind::Aggregate: {

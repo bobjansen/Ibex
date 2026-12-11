@@ -363,6 +363,50 @@ TEST_CASE("a join gives each output row its input rows' poison", "[poison][flow]
     REQUIRE_FALSE(keyed.has_value());
 }
 
+TEST_CASE("a grouped update poisons by group", "[poison][flow][grouped]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    // Group g = x % 2; the panic poisons x == 4, in group 0.
+    const std::string update =
+        "t[update { g = x % 2, r = case { x == 4 => panic(\"x is 4\"), else => x } }]";
+
+    // An aggregate poisons every row of the group that holds x == 4.
+    auto odd =
+        run(update + "[update { s = sum(r), d = r - mean(r) }, by g][filter g == 1];", registry);
+    REQUIRE(odd.has_value());
+    CHECK(odd->rows() == n / 2);
+    auto even =
+        run(update + "[update { s = sum(r) }, by g][filter x != 4][select { s }];", registry);
+    REQUIRE_FALSE(even.has_value());
+    CHECK(even.error() == "panic: x is 4");
+    auto dropped = run(update + "[update { s = sum(r) }, by g][select { x, g }];", registry);
+    REQUIRE(dropped.has_value());
+
+    // A row-local field and an aggregate of an unpoisoned column carry as
+    // in an ungrouped update.
+    auto local = run(update + "[update { s = r * 2, m = max(x) }, by g][filter x != 4];", registry);
+    REQUIRE(local.has_value());
+    CHECK(local->rows() == n - 1);
+
+    // An order-dependent call: within the group, the rows after x == 4.
+    auto lagged = run(update +
+                          "[update { l = lag(r, 1) }, by g][filter x != 4 && x != 6]"
+                          "[select { l }];",
+                      registry);
+    REQUIRE(lagged.has_value());
+    auto lag_kept =
+        run(update + "[update { l = lag(r, 1) }, by g][filter x != 4][select { l }];", registry);
+    REQUIRE_FALSE(lag_kept.has_value());
+    CHECK(lag_kept.error() == "panic: x is 4");
+
+    // A poisoned key decides the groups: collected.
+    auto keyed = run(update + "[update { s = sum(x) }, by r][select { x }];", registry);
+    REQUIRE_FALSE(keyed.has_value());
+    CHECK(keyed.error() == "panic: x is 4");
+}
+
 TEST_CASE("order-dependent functions poison the rows that read a poisoned one",
           "[poison][flow][window]") {
     runtime::TableRegistry registry;

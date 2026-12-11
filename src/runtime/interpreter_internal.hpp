@@ -2036,6 +2036,24 @@ enum class FloatCleanMode : std::uint8_t {
 [[nodiscard]] auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                                            const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string>;
+/// Rule P5 for `FieldPoisonRule::Ordered` (expr.cpp): poisons the rows of
+/// `field`, computed from `expr` over `range`, that read a poisoned row.
+[[nodiscard]] auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
+                                        const ColumnEvalCtx& ctx,
+                                        ComputedColumn& field) -> std::expected<void, std::string>;
+/// The rows of each group of `input` by `group_by`, ascending (update.cpp).
+[[nodiscard]] auto group_rows_of(const Table& input, const std::vector<ir::ColumnRef>& group_by,
+                                 const ExecutionContext& exec)
+    -> std::expected<std::vector<std::vector<std::size_t>>, std::string>;
+/// A grouped `update` whose input or fields may hold poison
+/// (plans/total-functions-plan.md, 1b.3; poison_update.cpp): its fields run
+/// one at a time, row-local ones as an ungrouped update, which carries
+/// poison, and the rest over the input with its poison set aside, then rule
+/// P5 per group. A poisoned key is collected.
+[[nodiscard]] auto grouped_update_carrying_poison(
+    Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
+    const ExternRegistry* externs,
+    const ExecutionContext& exec) -> std::expected<Table, std::string>;
 [[nodiscard]] auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_lag,
                                         const ScalarRegistry* scalars,
                                         const ExternRegistry* externs)

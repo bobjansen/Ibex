@@ -8,11 +8,13 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/env.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/query_lease.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
@@ -166,6 +168,25 @@ auto format_tables(const TableRegistry& registry) -> std::string {
     (void)std::fwrite(detail.data(), sizeof(char), detail.size(), stderr);
     (void)std::fputc('\n', stderr);
     std::abort();
+}
+
+void check_poison_invariants(const Table& table, std::string_view where) {
+    const std::size_t rows = table.rows();
+    for (const auto& entry : table.columns) {
+        const auto& poison = entry.validity.poison;
+        if (poison == nullptr) {
+            continue;
+        }
+        const bool in_range = poison->empty() || poison->rows.back() < rows;
+        const bool null = entry.validity.has_value() &&
+                          std::ranges::none_of(poison->rows, [&](std::uint32_t row) {
+                              return row < entry.validity->size() && (*entry.validity)[row];
+                          });
+        if (!poison->well_formed() || !in_range || !null) {
+            invariant_violation(std::string(where) + ": malformed poison set in column '" +
+                                entry.name + "'");
+        }
+    }
 }
 
 auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns)
@@ -654,6 +675,40 @@ void find_scanned_poison(const ir::Node& node, const TableRegistry& registry,
     }
 }
 
+/// The poisoned columns of each registered table `node` scans and passes on.
+void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
+                        ir::SourcePoison& found) {
+    if (node.kind() == ir::NodeKind::Scan) {
+        const auto& scan = ir::node_cast<ir::ScanNode>(node);
+        if (const auto it = registry.find(scan.source_name()); it != registry.end()) {
+            for (const auto& entry : it->second.columns) {
+                if (entry.validity.poisoned() && scan.poison_allowance().allows(entry.name)) {
+                    found[scan.source_name()].insert(entry.name);
+                }
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Update) {
+        for (const auto& tuple : ir::node_cast<ir::UpdateNode>(node).tuple_fields()) {
+            if (tuple.source != nullptr) {
+                find_passed_poison(*tuple.source, registry, found);
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Construct) {
+        for (const auto& column : ir::node_cast<ir::ConstructNode>(node).columns()) {
+            if (column.expr_node != nullptr) {
+                find_passed_poison(*column.expr_node, registry, found);
+            }
+        }
+    }
+    for (const auto& child : node.children()) {
+        if (child != nullptr) {
+            find_passed_poison(*child, registry, found);
+        }
+    }
+}
+
 auto collect_scanned_poison(const ir::Node& node,
                             const TableRegistry& registry) -> std::optional<std::string> {
     const PoisonSet* first = nullptr;
@@ -662,6 +717,29 @@ auto collect_scanned_poison(const ir::Node& node,
         return std::nullopt;
     }
     return panic_error(panic_site(first->sites.front()).message);
+}
+
+/// Collection at the scans; then, when they pass poison on, the plan marked
+/// again knowing the tables actually scanned (a plan lowered without knowing
+/// its sources' poison would otherwise run poison-blind kernels for the
+/// operators that apply a rule to it, and collect in the fields that read it). One query runs at a
+/// time (the lease), and the flags are a function of the plan and these tables, so setting them on
+/// the plan is safe.
+auto prepare_scanned_poison(const ir::Node& node,
+                            const TableRegistry& registry) -> std::optional<std::string> {
+    if (auto error = collect_scanned_poison(node, registry)) {
+        return error;
+    }
+    ir::SourcePoison passed;
+    find_passed_poison(node, registry, passed);
+    if (poison_injection().has_value()) {
+        passed[ir::kLiteralSources];  // the testing hook poisons literals
+    }
+    if (!passed.empty()) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): see above.
+        ir::mark_poison_carrying(const_cast<ir::Node&>(node), &passed);
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -681,7 +759,7 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
         return std::unexpected(tuned.error());
     }
     if (exec.collect_scanned_poison) {
-        if (auto error = collect_scanned_poison(node, registry)) {
+        if (auto error = prepare_scanned_poison(node, registry)) {
             return std::unexpected(std::move(*error));
         }
     }
@@ -725,7 +803,7 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
         return std::unexpected(tuned.error());
     }
     if (exec.collect_scanned_poison) {
-        if (auto error = collect_scanned_poison(node, registry)) {
+        if (auto error = prepare_scanned_poison(node, registry)) {
             return std::unexpected(std::move(*error));
         }
     }

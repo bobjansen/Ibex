@@ -1345,9 +1345,20 @@ class ConstructNode final : public Node {
         return row_count_;
     }
 
+    /// Which literal columns the consumers carry poison through, as for a
+    /// scan. A literal holds poison only under the testing hook
+    /// (`runtime::inject_source_poison`), which collects any other.
+    [[nodiscard]] auto poison_allowance() const noexcept -> const ScanNode::PoisonAllowance& {
+        return poison_allowance_;
+    }
+    void set_poison_allowance(ScanNode::PoisonAllowance allowance) {
+        poison_allowance_ = std::move(allowance);
+    }
+
    private:
     std::vector<ConstructColumn> columns_;
     std::optional<Expr> row_count_;
+    ScanNode::PoisonAllowance poison_allowance_;
 };
 
 /// Stream node: wires a source extern, an anonymous transform, and a sink extern into a
@@ -1582,12 +1593,18 @@ class TopKNode final : public Node {
         return group_by_;
     }
     [[nodiscard]] auto keep_mode() const noexcept -> KeepMode { return keep_mode_; }
+    /// Set by `mark_poison_carrying` (or a compiled step) when the input may
+    /// hold poison: the bounded heap copies cells one by one, so the runtime
+    /// then runs it with the poison set aside (`select_rows_carrying_poison`).
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
 
    private:
     std::vector<OrderKey> keys_;
     std::size_t count_;
     std::vector<ColumnRef> group_by_;
     KeepMode keep_mode_;
+    bool carry_poison_ = false;
 };
 
 /// The `NodeKind` tag a concrete node type carries. Specialized for every type

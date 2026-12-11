@@ -65,7 +65,11 @@ auto materialize_operator(OperatorPtr op) -> std::expected<Table, std::string> {
     // over this while losing that overlap (q19 +1.9%, q14 +0.8%).
     (void)pipeline_executor_detail::unbatch_pipeline_output(*op);
     MaterializeOperator sink{std::move(op)};
-    return sink.run();
+    auto table = sink.run();
+    if (table.has_value()) {
+        check_poison_invariants(*table, "materialize_operator");
+    }
+    return table;
 }
 
 auto drain_operator_chunks(OperatorPtr op, const TableChunkSink& sink)

@@ -1751,6 +1751,15 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
                                            const std::vector<ir::ColumnRef>& group_by,
                                            const std::vector<ir::AggSpec>& aggregations,
                                            Table& output) -> std::expected<void, std::string>;
+/// Runs a row-selecting step (each output row is one input row, the columns
+/// kept) over an input with no poison.
+using RowSelectionRunner = std::function<std::expected<Table, std::string>(Table input)>;
+/// A row-selecting step whose input may hold poison: `select` runs on the
+/// input with its poison set aside and a row-id column added, and each
+/// output row then takes its input row's poison. For kernels that copy cells
+/// one by one and would drop it (the bounded-heap top-k).
+[[nodiscard]] auto select_rows_carrying_poison(const Table& input, const RowSelectionRunner& select)
+    -> std::expected<Table, std::string>;
 /// Runs one join over two inputs (`join_tables` or a kernel), poison-free.
 using JoinRunner =
     std::function<std::expected<Table, std::string>(const Table& left, const Table& right)>;

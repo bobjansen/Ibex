@@ -21,6 +21,7 @@
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/interrupt.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -1048,6 +1049,16 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                             "Table constructor: all columns must have the same length ('" +
                             result.columns[i].name + "' has " + std::to_string(len) +
                             " elements, expected " + std::to_string(n_rows) + ")");
+                    }
+                }
+            }
+            // A literal is a source: the testing hook poisons (or substitutes)
+            // its cells when IBEX_POISON_INJECT is set.
+            for (const auto& col : cn.columns()) {
+                if (!col.expr_node) {
+                    if (auto panic = inject_source_poison(result, col.name,
+                                                          cn.poison_allowance().allows(col.name))) {
+                        return std::unexpected(std::move(*panic));
                     }
                 }
             }

@@ -474,6 +474,9 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   its window holds a poisoned row (an aligned window: its bucket; a call
   with no window of its own in a `window` clause uses the clause's); and
   through `order`, which moves each row's poison with it (its keys are collected);
+  and through `resample`, as an aggregate whose groups are its buckets; and
+  through `head`, `tail` and top-k (`order` then `head`), whose kept rows keep
+  their poison (group and sort keys are collected), and `rbind`;
   and through joins, where an output row takes the poison of the input rows
   it is built from (keys and the columns a join predicate reads are
   collected). A `let` binding, and a function's table argument, hold their
@@ -483,8 +486,9 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   So a poisoned
   row that such a `filter` drops, a column `select` drops, or a group a later
   `filter` drops, does not fail the query. Every other use of a poisoned value
-  (a rolling or other function, a filter predicate, a grouping, sort or join
-  key, `head`, or `tail`) is still a collection point, so there a
+  (a function not listed above, a filter predicate, a grouping, sort or
+  join key, or `distinct`, which compares every column it keeps) is still a
+  collection point, so there a
   `panic` fails
   the query when a row reaches it, and plan rewrites do not change which rows
   reach one: a

@@ -257,6 +257,11 @@ auto top_k(const runtime::Table& t, const std::vector<ir::OrderKey>& keys, std::
     auto scan_node = b.scan(kSrcKey);
     const auto keep = keep_first ? ir::TopKNode::KeepMode::First : ir::TopKNode::KeepMode::Last;
     auto topk_node = b.top_k(keys, count, to_col_refs(group_by), keep);
+    // The interpreter reads this off the plan's mark.
+    ir::node_cast<ir::TopKNode>(*topk_node)
+        .set_carry_poison(std::ranges::any_of(t.columns, [](const runtime::ColumnEntry& entry) {
+            return entry.validity.poisoned();
+        }));
     topk_node->add_child(std::move(scan_node));
     return delegate(std::move(topk_node), t);
 }

@@ -10,6 +10,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 
 #include <cstddef>
 #include <cstdint>

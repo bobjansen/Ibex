@@ -1838,6 +1838,59 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
 }
 #endif
 
+namespace {
+
+/// A resample's bucket grid: a zoned time index buckets on LOCAL boundaries;
+/// an unzoned one is an instant with no wall clock attached, so it keeps the
+/// UTC grid (SPEC 2.4).
+struct BucketGrid {
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+    const std::chrono::time_zone* zone = nullptr;
+#else
+    std::optional<std::string_view> zone;
+#endif
+    std::int64_t dur_ns = 1;
+
+    /// The start of the bucket holding `nanos`.
+    [[nodiscard]] auto start(std::int64_t nanos) const -> std::int64_t {
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+        if (zone != nullptr) {
+            return zoned_bucket_start(zone, nanos, dur_ns);
+        }
+#else
+        if (zone.has_value()) {
+            return local_bucket_start(*zone, nanos, dur_ns);
+        }
+#endif
+        std::int64_t q = nanos / dur_ns;
+        if (nanos < 0 && nanos % dur_ns != 0) {
+            --q;  // floor for negative timestamps
+        }
+        return q * dur_ns;
+    }
+};
+
+auto bucket_grid(const Column<Timestamp>& ts_col, const std::string& ts_name,
+                 std::int64_t dur_ns) -> std::expected<BucketGrid, std::string> {
+    BucketGrid grid;
+    grid.dur_ns = dur_ns;
+    if (const auto& zone_id = ts_col.meta().zone; zone_id.has_value()) {
+        const std::string& name = zone_name(*zone_id);
+        if (!is_known_zone(name)) {
+            return std::unexpected("resample: unknown time zone '" + name + "' on time index '" +
+                                   ts_name + "'");
+        }
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+        grid.zone = std::chrono::locate_zone(name);
+#else
+        grid.zone = name;
+#endif
+    }
+    return grid;
+}
+
+}  // namespace
+
 auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
                          const std::vector<ir::ColumnRef>& extra_group_by,
                          const std::vector<ir::AggSpec>& aggregations, const ExecutionContext* exec)
@@ -1857,42 +1910,15 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
     if (dur_ns <= 0)
         return std::unexpected("resample: duration must be positive");
 
-    // A zoned time index buckets on LOCAL boundaries; an unzoned one is an
-    // instant with no wall clock attached, so it keeps the UTC grid (SPEC 2.4).
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-    const std::chrono::time_zone* zone = nullptr;
-#else
-    std::optional<std::string_view> zone;
-#endif
-    if (const auto& zone_id = ts_col->meta().zone; zone_id.has_value()) {
-        const std::string& name = zone_name(*zone_id);
-        if (!is_known_zone(name)) {
-            return std::unexpected("resample: unknown time zone '" + name + "' on time index '" +
-                                   ts_name + "'");
-        }
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-        zone = std::chrono::locate_zone(name);
-#else
-        zone = name;
-#endif
+    auto grid = bucket_grid(*ts_col, ts_name, dur_ns);
+    if (!grid.has_value()) {
+        return std::unexpected(std::move(grid.error()));
     }
+    const auto& zone = grid->zone;
 
     const auto rows = input.rows();
     const auto bucket_of = [&](std::size_t i) -> std::int64_t {
-        const std::int64_t nanos = (*ts_col)[i].nanos;
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-        if (zone != nullptr) {
-            return zoned_bucket_start(zone, nanos, dur_ns);
-        }
-#else
-        if (zone.has_value()) {
-            return local_bucket_start(*zone, nanos, dur_ns);
-        }
-#endif
-        std::int64_t q = nanos / dur_ns;
-        if (nanos < 0 && nanos % dur_ns != 0)
-            --q;  // floor for negative timestamps
-        return q * dur_ns;
+        return grid->start((*ts_col)[i].nanos);
     };
 
     // Fast vectorised path: bucket-only grouping with simple numeric reducers
@@ -2376,15 +2402,11 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
         return std::move(*fast);
     }
 
-    // Build bucket column: floor(ts.nanos / dur_ns) * dur_ns
+    // Build bucket column: each row's bucket start on the grid above.
     Column<std::int64_t> bucket_col;
     bucket_col.reserve(rows);
     for (std::size_t i = 0; i < rows; ++i) {
-        const std::int64_t nanos = (*ts_col)[i].nanos;
-        std::int64_t q = nanos / dur_ns;
-        if (nanos < 0 && nanos % dur_ns != 0)
-            --q;  // floor for negative timestamps
-        bucket_col.push_back(q * dur_ns);
+        bucket_col.push_back(bucket_of(i));
     }
 
     // Clone input, add _bucket column
@@ -2423,6 +2445,56 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
     return out;
 }
 
+/// Rule P5 for a resample: a poisoned row poisons its bucket's (and group's)
+/// result of each aggregation that reads it, as `aggregate` does with the
+/// bucket start as one more key. Poison reaches a resample only when the
+/// plan's marks let it (otherwise it is collected before), so there is no
+/// flag to check: a table with no poison costs one scan of its columns.
+auto poison_resample_buckets(const Table& input, ir::Duration bucket_dur,
+                             const std::vector<ir::ColumnRef>& extra_group_by,
+                             const std::vector<ir::AggSpec>& aggregations,
+                             Table& output) -> std::expected<void, std::string> {
+    const bool poisoned = std::ranges::any_of(
+        input.columns, [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
+    if (!poisoned || !input.time_index().has_value()) {
+        return {};
+    }
+    const std::string& ts_name = *input.time_index();
+    const auto* ts_entry = input.find_entry(ts_name);
+    const auto* ts_col =
+        ts_entry != nullptr ? std::get_if<Column<Timestamp>>(ts_entry->column.get()) : nullptr;
+    if (ts_col == nullptr) {
+        return std::unexpected("resample: time index must be a Timestamp column");
+    }
+    if (auto panic = collect_poison(ts_entry->validity); panic.has_value()) {
+        return std::unexpected(std::move(*panic));  // it decides the buckets
+    }
+    auto grid = bucket_grid(*ts_col, ts_name, bucket_dur.count());
+    if (!grid.has_value()) {
+        return std::unexpected(std::move(grid.error()));
+    }
+    // The input with its time index replaced by each row's bucket start: the
+    // output's time index holds those, so it matches like a key.
+    Column<Timestamp> starts;
+    starts.reserve(ts_col->size());
+    for (std::size_t i = 0; i < ts_col->size(); ++i) {
+        starts.push_back(Timestamp{grid->start((*ts_col)[i].nanos)});
+    }
+    starts.set_meta(ts_col->meta());
+    Table keyed;
+    for (const auto& entry : input.columns) {
+        if (entry.name == ts_name) {
+            keyed.add_column(ts_name, std::move(starts));
+        } else {
+            keyed.add_column_shared(entry.name, entry.column, entry.validity);
+        }
+    }
+    std::vector<ir::ColumnRef> keys;
+    keys.push_back(ir::ColumnRef{.name = ts_name});
+    keys.insert(keys.end(), extra_group_by.begin(), extra_group_by.end());
+    return poison_aggregate_groups(keyed, keys, aggregations, output);
+}
+
 /// Public entry: run the resample, then tag the result with the grouping.
 ///
 /// The tag lives here rather than inside the implementation because that
@@ -2435,7 +2507,15 @@ auto resample_table(const Table& input, ir::Duration bucket_dur,
                     const std::vector<ir::AggSpec>& aggregations, const ExecutionContext* exec)
     -> std::expected<Table, std::string> {
     auto result = resample_table_impl(input, bucket_dur, extra_group_by, aggregations, exec);
-    if (!result.has_value() || extra_group_by.empty()) {
+    if (!result.has_value()) {
+        return result;
+    }
+    if (auto poisoned =
+            poison_resample_buckets(input, bucket_dur, extra_group_by, aggregations, *result);
+        !poisoned.has_value()) {
+        return std::unexpected(std::move(poisoned.error()));
+    }
+    if (extra_group_by.empty()) {
         return result;
     }
     Table& out = result.value();

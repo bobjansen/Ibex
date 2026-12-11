@@ -740,9 +740,9 @@ ungrouped, would stop compiling. Staged:
         (`SourcePoison`) so the fields reading them keep their marks;
         `interpret` collects, before running, any other poisoned column a
         scan reads (`collect_scanned_poison`; off for compiled programs,
-        which mark the whole program). Still collected at bind: the
-        whole-script planner's shared bindings (scripts with lazy file
-        sources), which run unmarked.
+        which mark the whole program). The whole-script planner (scripts
+        with lazy file sources) marks each plan it runs after its own
+        passes, and its shared bindings hold their poison like a `let`.
       - **Done:** grouped updates (`update { .. }, by g`). Marked when a
         field carries or its input may hold poison (`UpdateNode::carry_poison`),
         it runs whole-table, field by field (`grouped_update_carrying_poison`,
@@ -767,9 +767,63 @@ ungrouped, would stop compiling. Staged:
         poison set aside, a row-id column added, the windowed update run,
         then each field's rule applied (Ordered per group). Keys are
         collected; the time index cannot be updated, so holds no poison.
-      - **Next**, each with its unit tests and its P1-P5 rule: resample;
-        `distinct`, `head`, `tail`, top-k. The injection/substitution
-        harness can now inject through a bound poisoned table.
+      - **Done:** resample, as an aggregate keyed by each row's bucket
+        start (`poison_resample_buckets`, window.cpp, unconditional: poison
+        reaches a resample only when the marks let it). `head`, `tail`,
+        `filter` + `head`/`tail` and `rbind` keep each kept row's poison
+        (their kernels gather or slice it); group keys, sort keys and a
+        fused filter's predicate are collected. Top-k's bounded heap copies
+        cells one by one, so a marked `TopKNode` (settle, or
+        `ibex::ops::top_k` from its input) runs it over the input with the
+        poison set aside and a row-id column (`select_rows_carrying_poison`).
+        `distinct` compares every column it keeps, so it collects. Fixed on
+        the way: the generic resample path bucketed a zoned index on UTC
+        days (the fast paths on local ones).
+      - **Done:** the runtime safety net for source poison. `interpret` and
+        `interpret_chunks`, when their scans pass poison on, mark the plan
+        again knowing the tables actually scanned
+        (`prepare_scanned_poison`), so a plan lowered without knowing its
+        sources (`parser::lower` then `interpret` over a poisoned registry,
+        as the injection harness will do) flags its aggregates, joins,
+        windows and top-k, and its fields carry a source's poison like a
+        `panic`'s.
+      - **Done:** the injection/substitution harness (layers 1 and 2 of
+        "Testing"). `IBEX_POISON_INJECT=<seed>[,cells|columns][,poison|null|value]`
+        (`poison_inject.hpp`) poisons a seeded fifth of each `Table { }`
+        literal's cells, or half its columns whole, in the interpreter, the
+        REPL and compiled programs alike (the cells depend only on the seed,
+        the column name and the row). A literal is a source like a scan:
+        `ConstructNode::poison_allowance` collects what no consumer carries,
+        and the runtime marks a plan knowing that literals may be poisoned
+        (`ir::kLiteralSources`) while the hook is on; `ibex_compile
+        --poison-literals` marks the same way. `PARITY_INJECT_SEEDS=N`
+        (`run_parity.sh`, three seeds in CI) runs each parity case under
+        each injection: the interpreter and the transpiled program must
+        fail on the same injected panic or give the same table, and a table
+        must not change when the injected cells are left as they were,
+        nulled, or given other values (Int64, Float64, Bool). Found on the
+        way: an aggregate's mark collected every column no aggregation
+        reads, which it drops (now allowed). Not done: the e2e corpus,
+        `examples/` and the PDS-H/h2o queries (their sources are files; the
+        hook covers literals only).
+      - **Done:** layer 3, as an always-on check where an operator's output
+        is materialized (`check_poison_invariants`, cheap: it touches only
+        poisoned rows): each poisoned column's rows ascending, unique, in
+        range and null. Not done: "the number of poisoned rows only
+        shrinks", which needs each operator's row mapping.
+      - **Closed without change:** `ColResult`'s borrowed
+        `const ValidityBitmap*` and the `std::optional<ValidityBitmap>`
+        lint. Poison does not ride through expression kernels: they compute
+        over nulls, and the field's rule is applied after them from its
+        inputs' poison (`evaluate_field_carrying`), so a kernel cannot lose
+        it. And `Nullness` converts from a raw optional only explicitly
+        (`fresh`, `rebuilt_from`), which the 142 kernel-local optionals do
+        not reach. What neither catches, an operator that moves rows and
+        calls the result `fresh` (top-k's heap did), is what the harness
+        and the per-operator tests are for. Likewise the registry check
+        that every built-in names its poison rule: the rules derive from
+        the null behaviour the registry already requires of every scalar
+        built-in (`field_poison_rule`), and a call without one collects.
    4. Row poison for filters; Kleene `&&`/`||`.
    5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add
       `Poisonability` for key-moving rewrites. Flip

@@ -34,6 +34,9 @@ namespace ibex::ir {
 /// poisoned columns (a `let` that bound a poisoned table), so that the
 /// fields reading them keep their marks.
 using SourcePoison = std::map<std::string, std::set<std::string>>;
+/// A `SourcePoison` key: the literal columns of every `Table { }` may hold
+/// poison (the testing hook `runtime::inject_source_poison` is on).
+inline constexpr const char* kLiteralSources = "\x1fliterals";
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
 
 /// True when an expression anywhere in `plan` calls `panic`: its result may

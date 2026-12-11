@@ -1,0 +1,8 @@
+// r is poisoned at x == 2 (t = 2s): keeping the 2s bucket [2s, 4s) collects it.
+let t = Table { ts = [1000000000, 2000000000, 3000000000, 4000000000, 5000000000, 6000000000],
+                x = [1, 2, 3, 4, 5, 6] };
+let tf = as_timeframe(t, "ts");
+
+tf[update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }]
+  [resample 2s, select { s = sum(r), m = min(x) }]
+  [filter m == 2];

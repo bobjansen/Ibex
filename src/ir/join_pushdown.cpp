@@ -6,6 +6,7 @@
 #include <ibex/ir/join_pushdown.hpp>
 #include <ibex/ir/mapped_join_keys.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 
 #include <algorithm>
@@ -188,8 +189,12 @@ auto classify(const Expr& conjunct, const SchemaInfo& left, const SchemaInfo& ri
     if (!is_subset_evaluable_expr(conjunct)) {
         return Destination::Above;
     }
-    // Below the join, a `panic` would be evaluated on rows the join drops.
-    if (contains_panic(conjunct)) {
+    // Below the join, a `panic` is evaluated on rows the join drops: right
+    // only where the filter keeps such a row as a poisoned row, which the
+    // join then drops (`ir::predicate_evaluates_poison`, and a side whose
+    // rows the join carries; see `rewrite_filter_over_join`). A key-only
+    // conjunct would go to both sides; it stays above.
+    if (contains_panic(conjunct) && !predicate_evaluates_poison(conjunct)) {
         return Destination::Above;
     }
     robin_hood::unordered_set<std::string> refs;
@@ -342,6 +347,12 @@ auto rewrite_filter_over_join(NodePtr node, const SourceSchemas& sources) -> Nod
         // test runs against, which is sound too (equivalent to adding it as
         // a join condition) but is a different argument this pass does not
         // make yet.
+        // A pushed `panic` keeps its undecided rows as row poison, which the
+        // join carries only without a suffix clause (`mark_poison_carrying`).
+        if (contains_panic(*conjunct) &&
+            (dest == Destination::BothSides || join.suffix().present)) {
+            dest = Destination::Above;
+        }
         if ((kind == JoinKind::Left || kind == JoinKind::Semi || kind == JoinKind::Anti) &&
             dest != Destination::Left) {
             dest = dest == Destination::BothSides ? Destination::Left : Destination::Above;

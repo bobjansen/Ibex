@@ -12,6 +12,7 @@
 
 #include <ibex/format.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -1124,6 +1125,21 @@ auto build_operator_from_physical_plan(const physical::Plan& plan, const ir::Nod
 
 namespace {
 
+/// A fused filter and `head`/`tail` whose predicate holds a `panic` its rule
+/// passes on (`filter_limit_evaluating_poison`).
+auto poison_filter_limit(const ir::Node& node) -> bool {
+    if (node.children().size() != 1) {
+        return false;
+    }
+    if (node.kind() == ir::NodeKind::FilterHead) {
+        return ir::predicate_evaluates_poison(ir::node_cast<ir::FilterHeadNode>(node).predicate());
+    }
+    if (node.kind() == ir::NodeKind::FilterTail) {
+        return ir::predicate_evaluates_poison(ir::node_cast<ir::FilterTailNode>(node).predicate());
+    }
+    return false;
+}
+
 /// True when `node` is an aggregate or join marked to carry poison, or a chain of
 /// row-local operators over one. Such a plan skips the physical planner,
 /// whose fused aggregates do not apply rule P5: the aggregate is built by
@@ -1144,6 +1160,13 @@ auto feeds_poison_breaker(const ir::Node& node) -> bool {
         if (at->kind() == ir::NodeKind::Window) {
             return ir::node_cast<ir::WindowNode>(*at).carry_poison();
         }
+        if (at->kind() == ir::NodeKind::Filter &&
+            ir::filter_evaluates_poison(ir::node_cast<ir::FilterNode>(*at))) {
+            return true;
+        }
+        if (poison_filter_limit(*at)) {
+            return true;
+        }
         const auto kind = at->kind();
         if ((kind != ir::NodeKind::Filter && kind != ir::NodeKind::Project &&
              kind != ir::NodeKind::Rename && kind != ir::NodeKind::Update) ||
@@ -1153,6 +1176,45 @@ auto feeds_poison_breaker(const ir::Node& node) -> bool {
         at = at->children().front().get();
     }
     return false;
+}
+
+/// A filter that keeps the rows whose predicate is poisoned as row-poisoned
+/// rows: its input materialized, then `filter_keeping_row_poison`.
+auto build_poison_filter(const ir::FilterNode& filter, const TableRegistry& registry,
+                         const ScalarRegistry* scalars, const ExternRegistry* externs,
+                         const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
+    auto input = materialize_plan(*filter.children().front(), registry, scalars, externs, exec);
+    if (!input.has_value()) {
+        return std::unexpected(std::move(input.error()));
+    }
+    const ColumnEvalCtx ctx{.scalars = scalars, .externs = externs, .exec = &exec};
+    auto kept =
+        filter_keeping_row_poison(*input, filter.predicate(), ctx, filter.carry_row_poison());
+    if (!kept.has_value()) {
+        return std::unexpected(std::move(kept.error()));
+    }
+    return make_table_source(std::move(*kept));
+}
+
+auto build_poison_filter_limit(const ir::Node& node, const TableRegistry& registry,
+                               const ScalarRegistry* scalars, const ExternRegistry* externs,
+                               const ExecutionContext& exec)
+    -> std::expected<OperatorPtr, std::string> {
+    auto input = materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+    if (!input.has_value()) {
+        return std::unexpected(std::move(input.error()));
+    }
+    const ColumnEvalCtx ctx{.scalars = scalars, .externs = externs, .exec = &exec};
+    const bool tail = node.kind() == ir::NodeKind::FilterTail;
+    const ir::Expr& predicate = tail ? ir::node_cast<ir::FilterTailNode>(node).predicate()
+                                     : ir::node_cast<ir::FilterHeadNode>(node).predicate();
+    const std::size_t count = tail ? ir::node_cast<ir::FilterTailNode>(node).count()
+                                   : ir::node_cast<ir::FilterHeadNode>(node).count();
+    auto kept = filter_limit_evaluating_poison(*input, predicate, count, tail, ctx);
+    if (!kept.has_value()) {
+        return std::unexpected(std::move(kept.error()));
+    }
+    return make_table_source(std::move(*kept));
 }
 
 /// An aggregate whose inputs may be poisoned: the whole-table kernel, then
@@ -1207,6 +1269,14 @@ auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
                     join.null_match(), join.expect(), join.take(), join.asof());
     if (!output.has_value()) {
         return std::unexpected(std::move(output.error()));
+    }
+    if (join.collect_row_poison()) {
+        if (const auto* rows = output->find_entry(ir::kRowPoisonColumn)) {
+            if (auto error = collect_poison(rows->validity)) {
+                return std::unexpected(std::move(*error));
+            }
+        }
+        strip_row_poison_column(*output);
     }
     return make_table_source(std::move(*output));
 }
@@ -1265,6 +1335,15 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
         node.children().size() == 2) {
         return build_poison_join(ir::node_cast<ir::JoinNode>(node), registry, scalars, externs,
                                  exec);
+    }
+    if (node.kind() == ir::NodeKind::Filter &&
+        ir::filter_evaluates_poison(ir::node_cast<ir::FilterNode>(node)) &&
+        !node.children().empty()) {
+        return build_poison_filter(ir::node_cast<ir::FilterNode>(node), registry, scalars, externs,
+                                   exec);
+    }
+    if (poison_filter_limit(node)) {
+        return build_poison_filter_limit(node, registry, scalars, externs, exec);
     }
     if (node.kind() == ir::NodeKind::Aggregate &&
         ir::node_cast<ir::AggregateNode>(node).carry_poison()) {

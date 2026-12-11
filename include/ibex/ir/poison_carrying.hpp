@@ -37,12 +37,35 @@ using SourcePoison = std::map<std::string, std::set<std::string>>;
 /// A `SourcePoison` key: the literal columns of every `Table { }` may hold
 /// poison (the testing hook `runtime::inject_source_poison` is on).
 inline constexpr const char* kLiteralSources = "\x1fliterals";
+/// The hidden column that holds row poison: a row a filter kept because its
+/// predicate was poisoned is null and poisoned here (its other columns are
+/// untouched). Operators that carry row poison keep it with the row; the
+/// result is collected with it and then loses it.
+inline constexpr const char* kRowPoisonColumn = "\x1frow_poison";
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
+
+/// True when a predicate holds a `panic` whose poison its rule passes on
+/// (`FieldPoisonRule::Nested` or `Inspecting`): the filter evaluates it with
+/// its poison and decides each row by Kleene logic, so a row that a guard
+/// (`y != 0 && ..`) drops never reaches the `panic`. A filter that does not
+/// carry row poison then collects only the rows it cannot decide.
+[[nodiscard]] auto predicate_evaluates_poison(const Expr& predicate) -> bool;
+
+/// A filter that runs whole-table with its predicate's poison: one that
+/// carries row poison, or whose predicate `predicate_evaluates_poison`.
+[[nodiscard]] auto filter_evaluates_poison(const FilterNode& filter) -> bool;
 
 /// True when an expression anywhere in `plan` calls `panic`: its result may
 /// hold poison. A `let` binds such a plan rather than its table, so that
 /// each read collects only the poison that read reaches.
 [[nodiscard]] auto plan_contains_panic(const Node& plan) -> bool;
+
+/// Poisonability, for the rewrites that read a key on more rows than the
+/// plan as written does (join reordering): false only when nothing in
+/// `plan` can be poisoned -- no `panic`, no scan of a source in `poisoned`,
+/// and no literal when `literals` may be.
+[[nodiscard]] auto may_hold_poison(const Node& plan, const std::set<std::string>& poisoned,
+                                   bool literals) -> bool;
 
 /// True when `expr` passes poison on by rules P1 and P2 alone: column
 /// references, literals, arithmetic, comparisons and `&&` / `||` / `!`. Its
@@ -76,7 +99,23 @@ enum class FieldPoisonRule : std::uint8_t {
     /// aggregate reads a poisoned row is a poisoned null; elsewhere, as
     /// `Transparent`.
     Spread,
+    /// Rules P1-P4 applied at every level of a row-local expression, so that
+    /// a null-inspecting call or a `panic` may stand below other operators:
+    /// `y != 0 && case { y == 0 => panic(..), else => x / y > 0 }`. `&&` and
+    /// `||` decide as Kleene logic (`false && p` is `false`). The runtime
+    /// computes its value with each `panic` read as a NULL, then its poison
+    /// bottom-up (`evaluate_field_carrying`).
+    Nested,
 };
+
+/// True when `expr` is row-local and every operator in it passes poison on
+/// by rules P1-P4: the expressions `FieldPoisonRule::Nested` covers.
+[[nodiscard]] auto is_nested_transparent(const Expr& expr) -> bool;
+
+/// `expr` with each `panic` read as a NULL: a case arm becomes `NULL`, and
+/// coalesce's last argument is dropped. Its value is the expression's at
+/// every row a `panic` does not reach.
+[[nodiscard]] auto without_panics(const Expr& expr) -> Expr;
 
 /// True when `expr` holds an aggregate call (`sum`, `mean`, ...).
 [[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;

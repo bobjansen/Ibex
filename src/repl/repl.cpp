@@ -527,8 +527,8 @@ class KeepPoisonOf {
     const std::set<std::string>& lazy_callees, const runtime::ExternRegistry& externs,
     const runtime::ScalarRegistry& scalars, bool root_order_insensitive = false,
     const LazyTableRegistry& bound_lazy_sources = {},
-    const runtime::TableChunkSink* chunk_sink = nullptr,
-    bool keep_poison = false) -> std::expected<runtime::Table, std::string>;
+    const runtime::TableChunkSink* chunk_sink = nullptr, bool keep_poison = false)
+    -> std::expected<runtime::Table, std::string>;
 
 struct BoundCallArg {
     const parser::Param* param = nullptr;
@@ -2878,8 +2878,8 @@ auto is_repl_call(const parser::CallExpr& call, const FunctionRegistry& function
         return true;
     }
     return !(call.callee == "__null" || call.callee == "panic" || call.callee == "__interp" ||
-             call.callee == "round" ||
-             is_cast_callee(call.callee) || runtime::is_scalar_builtin(call.callee));
+             call.callee == "round" || is_cast_callee(call.callee) ||
+             runtime::is_scalar_builtin(call.callee));
 }
 
 /// True when `expr` holds a call only the REPL can evaluate.
@@ -6421,7 +6421,13 @@ void collect_shared_plan_max_id(const ir::Node& node, std::uint64_t& out) {
     for (const auto& [name, table] : base_tables) {
         schemas.insert_or_assign(name, table_schema_info(table));
         row_counts.insert_or_assign(name, table.rows());
+        if (std::ranges::any_of(table.columns, [](const runtime::ColumnEntry& entry) {
+                return entry.validity.poisoned();
+            })) {
+            source_stats.poisoned.insert(name);
+        }
     }
+    source_stats.literals_poisoned = runtime::poison_injection().has_value();
     for (const auto& source : sources) {
         const auto* function = externs.find(source.callee);
         auto args = literal_args(source.args, scalars, externs);

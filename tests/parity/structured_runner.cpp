@@ -59,8 +59,8 @@ auto without_empty_bitmaps(ibex::runtime::Table table) -> ibex::runtime::Table {
 /// giving the same table; and a table they give must not depend on the
 /// poisoned cells, so it must equal the case's result with those cells
 /// left as they were, nulled, or given other values.
-auto check_injection(const std::string& spec, const std::function<Run()>& interpret,
-                     int& collected) -> bool {
+auto check_injection(const std::string& spec, const std::function<Run()>& interpret, int& collected)
+    -> bool {
     using ibex::runtime::PoisonInjection;
     auto injection = ibex::runtime::parse_poison_injection(spec);
     if (!injection.has_value()) {

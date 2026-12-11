@@ -23,6 +23,7 @@ add_library(ibex_runtime STATIC
     filter.cpp
     interpreter.cpp
     poison.cpp
+    poison_filter.cpp
     poison_inject.cpp
     poison_aggregate.cpp
     poison_join.cpp

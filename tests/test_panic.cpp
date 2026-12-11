@@ -51,7 +51,8 @@ auto int_column(const runtime::Table& table, const std::string& name) -> std::ve
 
 auto panic_expr(std::string message) -> ir::Expr {
     ir::CallExpr call{.callee = "panic", .args = {}, .named_args = {}};
-    call.args.push_back(ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::move(message)}}));
+    call.args.push_back(
+        ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::move(message)}}));
     return ir::Expr{.node = std::move(call)};
 }
 
@@ -215,7 +216,7 @@ TEST_CASE("a panic yields no value, so it never makes a result nullable", "[pani
     CHECK_FALSE(ir::contains_panic(ir::Expr{.node = ir::ColumnRef{.name = "x"}}));
 }
 
-TEST_CASE("the optimizer does not change which rows reach a panic", "[panic][optimizer]") {
+TEST_CASE("the optimizer does not change whether a panic fires", "[panic][optimizer]") {
     // A filter after an update: x == 2 is poisoned, and the filter drops it
     // before the result collects it (step 1b.3), so the query succeeds.
     auto update_then_filter =
@@ -239,9 +240,44 @@ TEST_CASE("the optimizer does not change which rows reach a panic", "[panic][opt
     REQUIRE(above_join.has_value());
     CHECK(above_join->rows() == 2);
 
-    // head after a filter reads every row the filter sees.
+    // head after a filter: a row after the ones taken cannot change the
+    // result, so its panic does not fire (the fused filter never reaches
+    // it); one before the last row taken does.
     auto head = run(std::string(kTable) +
                     "t[filter case { x == 3 => panic(\"third row\"), else => true }][head 1];");
-    REQUIRE_FALSE(head.has_value());
-    CHECK(head.error() == "panic: third row");
+    REQUIRE(head.has_value());
+    CHECK(int_column(*head, "x") == std::vector<std::int64_t>{1});
+    auto head_reached =
+        run(std::string(kTable) +
+            "t[filter case { x == 1 => panic(\"first row\"), else => true }][head 2];");
+    REQUIRE_FALSE(head_reached.has_value());
+    CHECK(head_reached.error() == "panic: first row");
+    auto tail = run(std::string(kTable) +
+                    "t[filter case { x == 1 => panic(\"first row\"), else => true }][tail 1];");
+    REQUIRE(tail.has_value());
+    CHECK(int_column(*tail, "x") == std::vector<std::int64_t>{3});
+
+    // Merged filters drop a row the first one drops for a null, too.
+    auto null_guard =
+        run("let t = Table { x = [1, 2, 3, 4], y = [1, 0, null, 2] };\n"
+            "t[filter y != 0][filter case { y == 0 || is_null(y) => panic(\"dropped\"), "
+            "else => true }];");
+    REQUIRE(null_guard.has_value());
+    CHECK(int_column(*null_guard, "x") == std::vector<std::int64_t>{1, 4});
+
+    // A filter pushed below a join keeps its undecided rows as poisoned
+    // rows, which the join drops when they do not match; with an aggregate
+    // above, the join collects the ones it keeps.
+    const std::string joined = std::string(kTable) +
+                               "let k = Table { x = [1, 2], w = [10, 20] };\n"
+                               "let j = t join k on x;\n";
+    auto counted = run(
+        joined +
+        "j[filter case { y == 0 => panic(\"y is 0\"), else => true }][select { n = count() }];");
+    REQUIRE_FALSE(counted.has_value());
+    CHECK(counted.error() == "panic: y is 0");
+    auto counted_away = run(
+        joined +
+        "j[filter case { x == 3 => panic(\"x is 3\"), else => true }][select { n = count() }];");
+    REQUIRE(counted_away.has_value());
 }

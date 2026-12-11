@@ -709,8 +709,8 @@ void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
     }
 }
 
-auto collect_scanned_poison(const ir::Node& node,
-                            const TableRegistry& registry) -> std::optional<std::string> {
+auto collect_scanned_poison(const ir::Node& node, const TableRegistry& registry)
+    -> std::optional<std::string> {
     const PoisonSet* first = nullptr;
     find_scanned_poison(node, registry, first);
     if (first == nullptr) {
@@ -725,8 +725,8 @@ auto collect_scanned_poison(const ir::Node& node,
 /// operators that apply a rule to it, and collect in the fields that read it). One query runs at a
 /// time (the lease), and the flags are a function of the plan and these tables, so setting them on
 /// the plan is safe.
-auto prepare_scanned_poison(const ir::Node& node,
-                            const TableRegistry& registry) -> std::optional<std::string> {
+auto prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry)
+    -> std::optional<std::string> {
     if (auto error = collect_scanned_poison(node, registry)) {
         return error;
     }
@@ -768,10 +768,21 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
         return std::unexpected(std::move(op.error()));
     }
     auto table = materialize_operator(std::move(op.value()));
-    if (table.has_value() && exec.collect_poison) {
-        if (auto error = collect_table_poison(*table)) {
-            return std::unexpected(std::move(*error));
+    if (table.has_value()) {
+        if (exec.collect_poison) {
+            if (auto error = collect_table_poison(*table)) {
+                return std::unexpected(std::move(*error));
+            }
+        } else if (exec.keep_row_poison) {
+            return table;
+        } else if (const auto* rows = table->find_entry(ir::kRowPoisonColumn)) {
+            // A table kept with its poison (a `let`) holds no row poison:
+            // whether such a row exists is decided here.
+            if (auto error = collect_poison(rows->validity)) {
+                return std::unexpected(std::move(*error));
+            }
         }
+        strip_row_poison_column(*table);
     }
     return table;
 }
@@ -817,6 +828,7 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
                                      if (auto error = collect_table_poison(chunk)) {
                                          return std::unexpected(std::move(*error));
                                      }
+                                     strip_row_poison_column(chunk);
                                      return sink(std::move(chunk));
                                  });
 }

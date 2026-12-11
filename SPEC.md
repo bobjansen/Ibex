@@ -462,11 +462,12 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   (plans/total-functions-plan.md, steps 1b.3 to 1b.5). A poisoned column
   reaches the result through `select`, `rename`, unguarded `update` and
   `filter` when none of them reads it, and through `update` fields that read
-  it with arithmetic, comparisons and `&&` / `||` / `!`. So a poisoned row
-  that such a `filter` drops, or a column `select` drops, does not fail the
-  query. Every other use of a poisoned value (a function call, a filter
-  predicate, an aggregate, a join, `order`, or a `let` binding) is still a
-  collection point, so there a `panic` fails
+  it with arithmetic, comparisons, `&&` / `||` / `!`, null-propagating scalar
+  functions, and (at the top of the field) `is null`, `coalesce` and `case`.
+  So a poisoned row that such a `filter` drops, or a column `select` drops,
+  does not fail the query. Every other use of a poisoned value (a window or
+  other function, a filter predicate, an aggregate, a join, `order`, or a
+  `let` binding) is still a collection point, so there a `panic` fails
   the query when a row reaches it, and plan rewrites do not change which rows
   reach one: a
   filter is not moved below an `update` that holds one, a predicate holding one

@@ -15,6 +15,8 @@
 
 #include <ibex/ir/node.hpp>
 
+#include <cstdint>
+
 namespace ibex::ir {
 
 /// Mark `FieldSpec::carry_poison` on the `update` fields under `root` whose
@@ -31,5 +33,21 @@ void mark_poison_carrying(Node& root);
 /// (`false && p` is `false`, unpoisoned). Calls are not, yet: a null-inspecting
 /// one (`is_null`, `coalesce`, `case`) must not lose an input's poison.
 [[nodiscard]] auto is_poison_transparent(const Expr& expr) -> bool;
+
+/// How a field's expression passes on the poison of the columns it reads.
+enum class FieldPoisonRule : std::uint8_t {
+    /// It does not, yet: the poison of the columns it reads is collected.
+    Collects,
+    /// `is_poison_transparent`: its inputs' poison where its result is null.
+    Transparent,
+    /// A null-inspecting call at the top of the field, over transparent
+    /// arguments: `x is null`, `coalesce`, `fill_null` and `case`
+    /// (rules P3 and P4). A row its rule finds poisoned is overwritten with a
+    /// poisoned null. Nested deeper, such a call would hide poison from the
+    /// rule of the expression around it, so it is not accepted there.
+    Inspecting,
+};
+
+[[nodiscard]] auto field_poison_rule(const Expr& expr) -> FieldPoisonRule;
 
 }  // namespace ibex::ir

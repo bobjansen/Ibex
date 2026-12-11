@@ -671,9 +671,20 @@ ungrouped, would stop compiling. Staged:
         that holds poison or a field that carries it. The last one closed a
         real silent drop found by `r * 2` over a chunk. Guarded updates no
         longer pass poison through (their kept rows read the old values).
-      - **Next**, each with its unit tests and its P1-P5 rule: calls
-        (null-propagating builtins by P1; `is_null`, `coalesce`, `case`,
-        `fill_null` by P3/P4); aggregates; windows;
+      - **Done:** scalar built-ins whose null behaviour is `Propagates` or
+        `Introduces` are transparent (P1). A null-inspecting call at the top
+        of a field over transparent arguments (`x is null`, `coalesce`,
+        `case`, `fill_null` with a literal value) is `Inspecting`
+        (`ir::field_poison_rule`): `apply_inspecting_poison` evaluates its
+        arguments again with their poison, only when one reads poison, walks
+        the poisoned rows, and overwrites those the rule finds poisoned
+        (P3, P4). Nested under another expression such a call would hide
+        poison from the outer rule, so there it collects. An unmarked field
+        that reads poison applies the same rules and then collects, so
+        `coalesce(x, p)` with a valued `x` does not fail. `gather_rows`
+        carries poison (it serves `case`'s per-arm row subsets).
+      - **Next**, each with its unit tests and its P1-P5 rule: aggregates;
+        windows;
         sort and joins; then `let` bindings (today a `let` collects its
         table when bound). The injection/substitution harness comes with the
         first group that reads poisoned columns.

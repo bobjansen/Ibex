@@ -112,11 +112,51 @@ TEST_CASE("poison is carried through filter, select, rename and update", "[poiso
                            registry);
         REQUIRE(dropped.has_value());
         CHECK(dropped->rows() == n - 2);
-        // A call does not pass poison on yet: it collects it. (The optimizer
-        // may run a filter on `x` before this update, so none is used here.)
+        // A null-propagating call passes it on (P1). The marks track the
+        // poison `panic` fields make, not a source's, so `y` here is not
+        // marked and is collected where it is computed, even projected away.
         auto called = run("t[update { y = abs(p) }][select { x }];", registry);
         REQUIRE_FALSE(called.has_value());
-        CHECK(called.error() == "panic: p at " + std::to_string(a));
+        auto called_kept = run("t[update { y = abs(p) }][select { y }];", registry);
+        REQUIRE_FALSE(called_kept.has_value());
+        CHECK(called_kept.error() == "panic: p at " + std::to_string(a));
+    }
+    SECTION("null-inspecting calls decide from the poison of what they read") {
+        // coalesce: a poisoned first argument poisons the row; one after a
+        // value is never reached.
+        auto first = run("t[update { y = coalesce(p, x) }][select { y }];", registry);
+        REQUIRE_FALSE(first.has_value());
+        CHECK(first.error() == "panic: p at " + std::to_string(a));
+        auto after = run("t[update { y = coalesce(x, p) }][select { y }];", registry);
+        REQUIRE(after.has_value());
+        auto filled = run("t[update { y = fill_null(p, 0) }][select { y }];", registry);
+        REQUIRE_FALSE(filled.has_value());
+        CHECK(filled.error() == "panic: p at " + std::to_string(a));
+        // Whether a poisoned value is null is unknown.
+        auto tested = run("t[update { y = is_null(p) }][select { y }];", registry);
+        REQUIRE_FALSE(tested.has_value());
+        auto dropped = run("t[update { y = is_null(p) }][filter !(" + x_is(a) + ") && !(" +
+                               x_is(b) + ")][select { y }];",
+                           registry);
+        REQUIRE(dropped.has_value());
+        // case: a poisoned condition poisons the row; a poisoned value only
+        // where its arm is taken.
+        auto condition =
+            run("t[update { y = case { p > 100 => 1, else => 0 } }][select { y }];", registry);
+        REQUIRE_FALSE(condition.has_value());
+        CHECK(condition.error() == "panic: p at " + std::to_string(a));
+        auto untaken =
+            run("t[update { y = case { x >= 0 => x, else => p } }][select { y }];", registry);
+        REQUIRE(untaken.has_value());
+        auto taken = run("t[update { y = case { x == " + std::to_string(b) +
+                             " => p, else => x } }][select { y }];",
+                         registry);
+        REQUIRE_FALSE(taken.has_value());
+        CHECK(taken.error() == "panic: p at " + std::to_string(b));
+        // Nested under arithmetic, coalesce would hide poison from the
+        // arithmetic's rule, so it collects instead.
+        auto nested = run("t[update { y = coalesce(x, p) + 1 }][select { y }];", registry);
+        REQUIRE_FALSE(nested.has_value());
     }
     SECTION("an update that does not read it keeps it, and a later filter drops it") {
         auto kept = run("t[update { y = x + 1 }];", registry);
@@ -166,9 +206,13 @@ TEST_CASE("a panic in an update is carried to a later filter", "[poison][flow][p
     REQUIRE_FALSE(undecided.has_value());
     CHECK(undecided.error() == "panic: x is 4");
 
-    // A call does not pass poison on yet, so `r` is collected where it is
-    // computed, filtered row or not.
+    // A null-propagating call passes it on too (rule P1).
     auto called = run(update + "[update { s = abs(r) }][filter x != 4][select { s }];", registry);
-    REQUIRE_FALSE(called.has_value());
-    CHECK(called.error() == "panic: x is 4");
+    REQUIRE(called.has_value());
+    // A window function does not yet, so `r` is collected where it is
+    // computed, filtered row or not.
+    auto windowed =
+        run(update + "[update { s = cumsum(r) }][filter x != 4][select { s }];", registry);
+    REQUIRE_FALSE(windowed.has_value());
+    CHECK(windowed.error() == "panic: x is 4");
 }

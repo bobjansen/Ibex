@@ -1327,7 +1327,8 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
             ValidityBitmap dst_bm(rows, false);
             gather_validity_range(dst_bm, *entry.validity, idx, 0, rows);
             output.columns.back().validity =
-                Nullness::rebuilt_from(entry.validity, std::move(dst_bm));
+                Nullness(std::move(dst_bm),
+                         poison::gather(entry.validity.poison, std::span<const Idx>(idx)));
         }
     }
 

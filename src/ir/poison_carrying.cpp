@@ -28,11 +28,66 @@ auto is_poison_transparent(const Expr& expr) -> bool {
             } else if constexpr (std::is_same_v<T, LogicalExpr>) {
                 return node.left != nullptr && is_poison_transparent(*node.left) &&
                        (node.right == nullptr || is_poison_transparent(*node.right));
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                // A scalar built-in that is null when an argument is null
+                // (Propagates), or also at other rows (Introduces): rule P1.
+                const auto behavior = scalar_null_behavior(node.callee);
+                if (node.callee == "panic" || !behavior.has_value() ||
+                    *behavior == NullBehavior::Absorbs) {
+                    return false;
+                }
+                const auto transparent = [](const ExprPtr& arg) {
+                    return arg != nullptr && is_poison_transparent(*arg);
+                };
+                return std::ranges::all_of(node.args, transparent) &&
+                       std::ranges::all_of(node.named_args, [&](const NamedArg& named) {
+                           return transparent(named.value);
+                       });
             } else {
                 return false;
             }
         },
         expr.node);
+}
+
+namespace {
+
+auto is_null_literal_call(const Expr& expr) -> bool {
+    const auto* call = std::get_if<CallExpr>(&expr.node);
+    return call != nullptr && call->callee == "__null" && call->args.empty();
+}
+
+}  // namespace
+
+auto field_poison_rule(const Expr& expr) -> FieldPoisonRule {
+    if (is_poison_transparent(expr)) {
+        return FieldPoisonRule::Transparent;
+    }
+    // An argument of an inspecting call: transparent, or a NULL or `panic`
+    // alternative (no input of its own).
+    const auto argument_ok = [](const ExprPtr& arg) {
+        return arg != nullptr &&
+               (is_poison_transparent(*arg) || is_panic_call(*arg) || is_null_literal_call(*arg));
+    };
+    if (const auto* is_null = std::get_if<IsNullExpr>(&expr.node)) {
+        return is_null->operand != nullptr && is_poison_transparent(*is_null->operand)
+                   ? FieldPoisonRule::Inspecting
+                   : FieldPoisonRule::Collects;
+    }
+    if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
+        // `fill_null`'s value must be a literal on the general evaluator's
+        // route, which a field that carries poison takes.
+        const bool fill_literal = call->callee == "fill_null" && call->args.size() == 2 &&
+                                  call->args[1] != nullptr &&
+                                  std::holds_alternative<Literal>(call->args[1]->node);
+        const bool inspecting =
+            call->callee == "coalesce" || call->callee == "__case" || fill_literal;
+        if (inspecting && call->named_args.empty() && !call->args.empty() &&
+            std::ranges::all_of(call->args, argument_ok)) {
+            return FieldPoisonRule::Inspecting;
+        }
+    }
+    return FieldPoisonRule::Collects;
 }
 
 namespace {
@@ -131,13 +186,13 @@ void mark(Node& node, const Allowed& allowed) {
             }
             for (auto& field : update.mutable_fields()) {
                 // A field that carries poison may read poisoned columns when
-                // its expression passes their poison on (P1, P2). Whether it
+                // its expression passes their poison on (P1-P4). Whether it
                 // actually reads one is decided bottom-up (`settle`).
-                const bool carries =
-                    allowed.allows(field.alias) && reads.allows(field.alias) &&
-                    (contains_panic(field.expr) || is_poison_transparent(field.expr));
+                const bool passes_on = field_poison_rule(field.expr) != FieldPoisonRule::Collects;
+                const bool carries = allowed.allows(field.alias) && reads.allows(field.alias) &&
+                                     (contains_panic(field.expr) || passes_on);
                 field.carry_poison = carries;
-                if (!(carries && is_poison_transparent(field.expr))) {
+                if (!(carries && passes_on)) {
                     forbid_reads(field.expr, below);
                 }
             }

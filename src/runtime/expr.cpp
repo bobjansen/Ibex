@@ -3586,6 +3586,136 @@ namespace {
 auto evaluate_field_kernels(const ir::Expr& expr, const Table& input, RowRange range,
                             const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string>;
 
+/// One argument of a null-inspecting call, evaluated over the whole range
+/// with its poison: whether row `r` is poisoned, null, or (for a condition)
+/// true.
+struct InspectedArgument {
+    ComputedColumn column;
+    [[nodiscard]] auto poisoned(std::size_t row) const -> std::optional<PanicSiteId> {
+        return column.validity.poison == nullptr ? std::nullopt
+                                                 : column.validity.poison->site_of(row);
+    }
+    [[nodiscard]] auto null(std::size_t row) const -> bool {
+        return column.validity.has_value() && !(*column.validity)[row];
+    }
+    [[nodiscard]] auto truthy(std::size_t row) const -> bool {
+        const auto* bools = std::get_if<Column<bool>>(&column.column);
+        return bools != nullptr && !null(row) && (*bools)[row];
+    }
+};
+
+auto inspect_argument(const ir::Expr& arg, const Table& input, RowRange range,
+                      const ColumnEvalCtx& ctx) -> std::expected<InspectedArgument, std::string> {
+    auto column = evaluate_field_carrying(arg, input, range, ctx);
+    if (!column) {
+        return std::unexpected(std::move(column.error()));
+    }
+    return InspectedArgument{.column = std::move(*column)};
+}
+
+/// Rules P3 and P4 for a null-inspecting call at the top of a field
+/// (`x is null`, `coalesce`, `fill_null`, `case`) whose transparent arguments
+/// read `inputs`. Its kernel treated each poisoned cell as a null; this walks
+/// only the rows some argument is poisoned at, decides from the arguments'
+/// own poison whether the result depends on it, and overwrites those rows
+/// with a poisoned null. The arguments are evaluated again, with their
+/// poison, which only happens when one reads poison.
+auto apply_inspecting_poison(const ir::Expr& expr, const Table& input, RowRange range,
+                             const ColumnEvalCtx& ctx, ComputedColumn& field,
+                             const PoisonSet& inputs) -> std::expected<void, std::string> {
+    PoisonSet overrides;
+    const auto poison_row = [&](std::uint32_t row, PanicSiteId site) {
+        overrides.rows.push_back(row);
+        overrides.sites.push_back(site);
+    };
+    if (const auto* is_null = std::get_if<ir::IsNullExpr>(&expr.node)) {
+        // Whether a poisoned value is null is unknown: the test is poisoned.
+        auto operand = inspect_argument(*is_null->operand, input, range, ctx);
+        if (!operand) {
+            return std::unexpected(std::move(operand.error()));
+        }
+        if (operand->column.validity.poison != nullptr) {
+            overrides = *operand->column.validity.poison;
+        }
+    } else {
+        const auto& call = std::get<ir::CallExpr>(expr.node);
+        std::vector<std::optional<InspectedArgument>> args(call.args.size());
+        for (std::size_t i = 0; i < call.args.size(); ++i) {
+            const ir::Expr& arg = *call.args[i];
+            if (ir::is_panic_call(arg) || is_null_call(arg)) {
+                continue;  // no input of its own; a panic's poison is already in `field`
+            }
+            auto inspected = inspect_argument(arg, input, range, ctx);
+            if (!inspected) {
+                return std::unexpected(std::move(inspected.error()));
+            }
+            args[i] = std::move(*inspected);
+        }
+        for (const std::uint32_t row : inputs.rows) {
+            if (call.callee == "__case") {
+                // A poisoned condition leaves the arm unknown; otherwise the
+                // taken arm's value decides, poison included.
+                const std::size_t arms = call.args.size() / 2;
+                std::optional<std::size_t> taken;
+                bool decided = false;
+                for (std::size_t arm = 0; arm < arms; ++arm) {
+                    const auto& condition = args[2 * arm];
+                    if (!condition.has_value()) {
+                        continue;
+                    }
+                    if (const auto site = condition->poisoned(row)) {
+                        poison_row(row, *site);
+                        decided = true;
+                        break;
+                    }
+                    if (condition->truthy(row)) {
+                        taken = (2 * arm) + 1;
+                        break;
+                    }
+                }
+                if (decided) {
+                    continue;
+                }
+                const std::size_t value = taken.value_or(call.args.size() - 1);
+                if (args[value].has_value()) {
+                    if (const auto site = args[value]->poisoned(row)) {
+                        poison_row(row, *site);
+                    }
+                }
+            } else {
+                // coalesce / fill_null: left to right, the first argument
+                // that is poisoned or has a value decides.
+                for (const auto& arg : args) {
+                    if (!arg.has_value()) {
+                        continue;
+                    }
+                    if (const auto site = arg->poisoned(row)) {
+                        poison_row(row, *site);
+                        break;
+                    }
+                    if (!arg->null(row)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (overrides.empty()) {
+        return {};
+    }
+    auto& validity = field.validity;
+    if (!validity.has_value()) {
+        validity.emplace(range.count, true);
+    }
+    for (const std::uint32_t row : overrides.rows) {
+        validity->set(row, false);
+    }
+    // The rule's poison wins over a panic arm the kernel took at that row.
+    const std::array<PoisonPtr, 2> both{poison::make(std::move(overrides)), validity.poison};
+    validity.poison = poison::merge(both);
+    return {};
+}
+
 }  // namespace
 
 auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
@@ -3599,11 +3729,19 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
     if (inputs == nullptr) {
         return field;
     }
-    if (!ir::is_poison_transparent(expr)) {
+    const auto rule = ir::field_poison_rule(expr);
+    if (rule == ir::FieldPoisonRule::Collects) {
         // Its kernels would read the poisoned cells as nulls and lose the
         // poison, so they are collected here instead. The poison-carrying
         // marks keep poison away from such an expression; this is the net.
         return std::unexpected(panic_error(panic_site(inputs->sites.front()).message));
+    }
+    if (rule == ir::FieldPoisonRule::Inspecting) {
+        if (auto applied = apply_inspecting_poison(expr, input, range, ctx, *field, *inputs);
+            !applied) {
+            return std::unexpected(std::move(applied.error()));
+        }
+        return field;
     }
     // Rules P1 and P2: the inputs' poison where the result is null (a
     // poisoned row is null in every input, so a propagating kernel leaves it

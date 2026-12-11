@@ -46,6 +46,12 @@ enum class FieldPoisonRule : std::uint8_t {
     /// poisoned null. Nested deeper, such a call would hide poison from the
     /// rule of the expression around it, so it is not accepted there.
     Inspecting,
+    /// An order-dependent call at the top of the field over a transparent
+    /// argument, in an ungrouped update (rule P5): `lag` / `lead` move the
+    /// poison with the row, `cumsum` / `cumprod` poison every row from the
+    /// first poisoned one on, `fill_forward` / `fill_backward` poison the
+    /// poisoned row and the nulls they would fill from it.
+    Ordered,
 };
 
 [[nodiscard]] auto field_poison_rule(const Expr& expr) -> FieldPoisonRule;

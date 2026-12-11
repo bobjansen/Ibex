@@ -88,6 +88,18 @@ auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
                    ? FieldPoisonRule::Inspecting
                    : FieldPoisonRule::Collects;
     }
+    if (const auto* call = std::get_if<CallExpr>(&top.node)) {
+        const bool ordered = call->callee == "lag" || call->callee == "lead" ||
+                             call->callee == "cumsum" || call->callee == "cumprod" ||
+                             call->callee == "fill_forward" || call->callee == "fill_backward";
+        if (ordered && call->named_args.empty() && !call->args.empty() &&
+            call->args.front() != nullptr && is_poison_transparent(*call->args.front()) &&
+            std::ranges::all_of(call->args.begin() + 1, call->args.end(), [](const ExprPtr& arg) {
+                return arg != nullptr && std::holds_alternative<Literal>(arg->node);
+            })) {
+            return FieldPoisonRule::Ordered;
+        }
+    }
     if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
         // `fill_null`'s value must be a literal on the general evaluator's
         // route, which a field that carries poison takes.

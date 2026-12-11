@@ -699,7 +699,15 @@ ungrouped, would stop compiling. Staged:
         the poison `panic` makes, not a source's, and an unmarked aggregate
         has no safety net; sources are never poisoned today, and the
         injection harness will need one.
-      - **Next**, each with its unit tests and its P1-P5 rule: windows;
+      - **Done:** order-dependent calls at the top of an ungrouped update
+        field over a transparent argument with literal options
+        (`FieldPoisonRule::Ordered`, `apply_ordered_poison`): `lag`/`lead`
+        move the poison with the row, `cumsum`/`cumprod` poison every row
+        from the first poisoned one on, `fill_forward`/`fill_backward` the
+        poisoned row and the nulls they would fill from it. Rolling and
+        time-window functions, grouped and `window` updates still collect.
+      - **Next**, each with its unit tests and its P1-P5 rule: rolling and
+        time windows;
         sort and joins; then `let` bindings (today a `let` collects its
         table when bound). The injection/substitution harness comes with the
         first group that reads poisoned columns.

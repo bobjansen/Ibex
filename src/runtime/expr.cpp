@@ -3718,6 +3718,94 @@ auto apply_inspecting_poison(const ir::Expr& field_expr, const Table& input, Row
     return {};
 }
 
+/// Rule P5 for an order-dependent call at the top of a field (`lag`, `lead`,
+/// `cumsum`, `cumprod`, `fill_forward`, `fill_backward`) over a transparent
+/// argument: its output rows that read a poisoned row become poisoned nulls.
+/// The argument is evaluated again with its poison, only when it reads some.
+auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
+                          const ColumnEvalCtx& ctx,
+                          ComputedColumn& field) -> std::expected<void, std::string> {
+    const auto& call = std::get<ir::CallExpr>(expr.node);
+    auto arg = inspect_argument(*call.args.front(), input, range, ctx);
+    if (!arg) {
+        return std::unexpected(std::move(arg.error()));
+    }
+    const auto& poison = arg->column.validity.poison;
+    if (poison == nullptr) {
+        return {};
+    }
+    const std::size_t n = range.count;
+    PoisonSet out;
+    const auto add = [&](std::size_t row, PanicSiteId site) {
+        out.rows.push_back(static_cast<std::uint32_t>(row));
+        out.sites.push_back(site);
+    };
+    if (call.callee == "lag" || call.callee == "lead") {
+        std::size_t k = 1;
+        if (call.args.size() > 1) {
+            const auto* lit = std::get_if<ir::Literal>(&call.args[1]->node);
+            const auto* offset = lit != nullptr ? std::get_if<std::int64_t>(&lit->value) : nullptr;
+            if (offset == nullptr || *offset < 0) {
+                return std::unexpected(panic_error(panic_site(poison->sites.front()).message));
+            }
+            k = static_cast<std::size_t>(*offset);
+        }
+        for (std::size_t i = 0; i < poison->rows.size(); ++i) {
+            const std::size_t row = poison->rows[i];
+            if (call.callee == "lag" && row + k < n) {
+                add(row + k, poison->sites[i]);
+            } else if (call.callee == "lead" && row >= k) {
+                add(row - k, poison->sites[i]);
+            }
+        }
+    } else if (call.callee == "cumsum" || call.callee == "cumprod") {
+        // Every running total from the first poisoned row on depends on it.
+        const PanicSiteId site = poison->sites.front();
+        for (std::size_t row = poison->rows.front(); row < n; ++row) {
+            add(row, site);
+        }
+    } else {
+        // fill_forward / fill_backward: the poisoned row is unknown, and so
+        // is every null it would fill, up to the next row with a value.
+        const bool forward = call.callee == "fill_forward";
+        std::vector<std::pair<std::size_t, PanicSiteId>> rows;
+        for (std::size_t i = 0; i < poison->rows.size(); ++i) {
+            const std::size_t start = poison->rows[i];
+            const PanicSiteId site = poison->sites[i];
+            rows.emplace_back(start, site);
+            if (forward) {
+                for (std::size_t row = start + 1; row < n && arg->null(row) && !arg->poisoned(row);
+                     ++row) {
+                    rows.emplace_back(row, site);
+                }
+            } else {
+                for (std::size_t row = start; row-- > 0 && arg->null(row) && !arg->poisoned(row);) {
+                    rows.emplace_back(row, site);
+                }
+            }
+        }
+        std::ranges::sort(rows);
+        for (const auto& [row, site] : rows) {
+            if (out.rows.empty() || out.rows.back() != row) {
+                add(row, site);
+            }
+        }
+    }
+    if (out.empty()) {
+        return {};
+    }
+    auto& validity = field.validity;
+    if (!validity.has_value()) {
+        validity.emplace(n, true);
+    }
+    for (const std::uint32_t row : out.rows) {
+        validity->set(row, false);
+    }
+    const std::array<PoisonPtr, 2> both{poison::make(std::move(out)), validity.poison};
+    validity.poison = poison::merge(both);
+    return {};
+}
+
 }  // namespace
 
 auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
@@ -3737,6 +3825,12 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
         // poison, so they are collected here instead. The poison-carrying
         // marks keep poison away from such an expression; this is the net.
         return std::unexpected(panic_error(panic_site(inputs->sites.front()).message));
+    }
+    if (rule == ir::FieldPoisonRule::Ordered) {
+        if (auto applied = apply_ordered_poison(expr, input, range, ctx, *field); !applied) {
+            return std::unexpected(std::move(applied.error()));
+        }
+        return field;
     }
     if (rule == ir::FieldPoisonRule::Inspecting) {
         if (auto applied = apply_inspecting_poison(expr, input, range, ctx, *field, *inputs);

@@ -258,3 +258,28 @@ TEST_CASE("a poisoned row poisons its group's aggregate", "[poison][flow][aggreg
     REQUIRE_FALSE(keyed.has_value());
     CHECK(keyed.error() == "panic: x is 4");
 }
+
+TEST_CASE("order-dependent functions poison the rows that read a poisoned one",
+          "[poison][flow][window]") {
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(8, {}));
+    // x = 0..7; r is poisoned at x == 3.
+    const std::string update = "t[update { r = case { x == 3 => panic(\"x is 3\"), else => x } }]";
+    const auto run_x = [&](const std::string& field, const std::string& keep) {
+        return run(update + "[update { s = " + field + " }][filter " + keep + "][select { x, s }];",
+                   registry);
+    };
+    // lag(r, 2) reads row 3 at row 5; lead(r, 1) at row 2.
+    CHECK(run_x("lag(r, 2)", "x != 5").has_value());
+    CHECK_FALSE(run_x("lag(r, 2)", "x != 3").has_value());
+    CHECK(run_x("lead(r, 1)", "x != 2").has_value());
+    CHECK_FALSE(run_x("lead(r, 1)", "x != 3").has_value());
+    // cumsum: every row from 3 on.
+    CHECK(run_x("cumsum(r)", "x < 3").has_value());
+    auto later = run_x("cumsum(r)", "x == 7");
+    REQUIRE_FALSE(later.has_value());
+    CHECK(later.error() == "panic: x is 3");
+    // fill_forward fills nothing here (no nulls after row 3), so only row 3.
+    CHECK(run_x("fill_forward(r)", "x != 3").has_value());
+    CHECK_FALSE(run_x("fill_forward(r)", "x == 3").has_value());
+}

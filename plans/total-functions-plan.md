@@ -340,14 +340,54 @@ A CI lint (like the existing clang-tidy gate) forbids
 `std::optional<ValidityBitmap>` outside `poison.hpp`, so new code cannot
 build a column that silently drops poison.
 
-**Fast paths decline, they do not learn.** Every specialised kernel (fused
-numeric trees, direct case/coalesce plans in `kernel_update.cpp`, SIMD
-filters, the Int32 compact path, the hash aggregate's typed slots) checks
-`any_poison()` on its inputs **at dispatch** and declines, exactly as it
-already declines unsupported shapes. Only the generic evaluator and the
-generic operator paths implement poison. Poison is rare, so the slow path
-costs nothing in practice, and the number of places with real poison logic
-stays small.
+**Kernels keep running; poison is a sparse post-pass.** Because a poisoned
+cell is a null, every existing kernel, fast or generic, already computes the
+right thing for every *other* row and never reads the poisoned payload (it is
+the same zero stand-in a null stores). So no kernel hands off to a slower
+path. Each kernel runs unchanged, and the poison of its output is computed
+afterwards from the inputs' sparse poison sets, touching only poisoned rows.
+When no input carries poison (the normal case) the post-pass is a pointer
+check. Five rules cover everything; the right one is attached at the call
+site (registry entry, operator), so a kernel body never mentions poison:
+
+| Rule | Output poison | Kernel output at poisoned rows | Applies to |
+|---|---|---|---|
+| **P1 propagate** | union of the inputs' poison (leftmost site wins) | already null, nothing to fix | row-local scalars that propagate nulls (`NullBehavior::Propagates`), fused numeric trees, row movers |
+| **P2 three-valued** | input poison **∩ output nulls** | already right: `false && NULL` is `false` | `&&`, `\|\|`, `!` |
+| **P3 null-inspecting** | per-function rule on the poisoned rows only; those rows are overwritten with null + poison | wrong (computed as if absent), overwritten | `is_null`/`is_not_null`, `coalesce`, `fill_null`, `case` conditions, `count(x)`, `fill_forward`/`fill_backward`, `first_null`/`last_null` |
+| **P4 selecting** | the poison of the alternative each row took, not the union | right for unpoisoned rows | `case` value arms, the arguments of `coalesce`/`fill_null` after the first |
+| **P5 spreading** | each poisoned input row poisons the outputs that read it: its group, its window, the rows after it | the value computed without it, overwritten with null + poison | aggregates, windows and transforms |
+
+So P1 and P2 are a set union or intersection and need nothing per kernel.
+The real per-function work is P3, P4 and P5, and even there it is a loop
+over poisoned rows, never a second kernel:
+
+- **`coalesce(a, b, c)`** (P3 + P4): for a row poisoned in argument *k*,
+  the result is poisoned iff arguments 0..k-1 are all null there; the
+  kernel's output at that row is overwritten. A poisoned argument after a
+  non-null one is never reached and is dropped.
+- **`case`** (P3 + P4): a row whose condition is poisoned is overwritten
+  with poison; a row poisoned in a value arm keeps it only if it took that
+  arm. The direct case plans already hold each condition's mask, which is
+  all the post-pass needs.
+- **Aggregates** (P5): the kernel skips poisoned rows as nulls; the
+  post-pass looks up the group of each poisoned row (re-hashing its key, or
+  the row-to-group index where the kernel keeps one) and poisons that
+  group's output. In the partitioned hash aggregate the set of poisoned
+  groups is part of the partial state and is merged like the rest.
+- **`&&` / `||`** (P2), both orders, since evaluation order is not
+  observable: `false && P` and `P && false` are `false`; `true || P` and
+  `P || true` are `true`, with no poison, so `filter x > 0 || panic(..)`
+  keeps every row with `x > 0` and fails only if a row with `x <= 0` (or
+  null `x`) is collected. Every other combination (`true && P`,
+  `false || P`, `NULL && P` unless the other side is `false`, `!P`) is
+  poisoned. This is exactly SQL's three-valued logic with poison in the
+  place of `NULL`, which is why the intersection rule is enough: the kernel
+  already returns a non-null there.
+- **Windows** (P5): `lag`/`lead` shift the poison set; `rolling_*` poison
+  the outputs whose window contains a poisoned row; `cumsum`/`cumprod` poison
+  every later row of the partition; `fill_forward` poisons the nulls it would
+  fill from the poisoned row.
 
 ### Propagation, by kind
 
@@ -385,11 +425,9 @@ not v1: `first`/`last` need only rows up to the one they return.
 | `ewma` | `aggregate.cpp` |
 | `default = ..` (phase 2) | `default = panic(..)` poisons the groups with no answer |
 
-Implementation: the generic aggregate path computes the group of each
-poisoned row (the poison set is sparse, so this is a short loop) and
-poisons those groups' outputs. Typed hash-aggregate slots decline when an
-input is poisoned. `aggregate_prefilter.cpp` (filter pushed into an
-aggregate) needs no change once filters are poison-aware.
+Implementation: rule P5 above. The typed hash-aggregate slots run
+unchanged. `aggregate_prefilter.cpp` (filter pushed into an aggregate) needs
+no change once filters are poison-aware.
 
 **3. Windows and transforms** (output row reads other rows):
 `lag`/`lead` (the source row's poison moves with it), `rolling_*` (any
@@ -400,11 +438,14 @@ poisoned one on), `rank` (poisoned key: see keys below), `ordered_diff`,
 
 **4. Row-local scalars** (`NullBehavior::Propagates`): arithmetic,
 comparisons (including `__ibex_nan_high_*`), casts, math, string, date and
-regex functions, `floordiv`/`floormod`, `round`. Rule: `merge_propagating`.
-Code: the generic per-row loop in `eval_call_columns`, `evaluate_field`,
-`eval_value_vec`; the fused kernels (`try_fast_update_numeric_expr`,
+regex functions, `floordiv`/`floormod`, `round`. Rule P1 (union): no kernel
+changes, including the fused ones (`try_fast_update_numeric_expr`,
 `unary_math_over_column`, `numeric_cast_kernel`, `like_kernel`,
-`string_length_kernel`, `floor_divmod_kernel`) decline.
+`string_length_kernel`, `floor_divmod_kernel`); the post-pass is attached
+where `eval_call_columns`/`evaluate_field` dispatch. One check per kernel:
+it must not raise an error from a null row's stand-in payload (a cast or a
+decimal overflow on the zero under a null); kernels already skip nulls for
+this, and the injection tests confirm it.
 
 **5. Row movers** (remap through `gather`/`slice`/`append`, no logic of
 their own once `Nullness` is in place): filter and selections
@@ -528,8 +569,9 @@ should have failed. Four layers:
    changed (`panic_filter_after_update` now succeeds).
 
 A static complement: the `Nullness` lint (no raw validity outside
-`poison.hpp`) and a dispatch audit listing every fast path's `any_poison()`
-decline, checked in review.
+`poison.hpp`), and a registry check that every built-in names its poison
+rule (P1 to P5), as it already names its null behaviour; an unnamed one is a
+startup invariant violation, like an unclassified built-in today.
 
 ## Migration
 
@@ -571,7 +613,7 @@ ungrouped, would stop compiling. Staged:
       to the poison rule.
    3. Propagation group by group, in the order of the tables above
       (null-absorbing scalars, aggregates, windows, row-local scalars), each
-      with its unit tests and with every fast path declining; the injection
+      with its unit tests and its P1-P5 rule attached; the injection
       harness runs on the parity corpus from the first group on.
    4. Row poison for filters; Kleene `&&`/`||`.
    5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add

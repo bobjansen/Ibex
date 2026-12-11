@@ -799,9 +799,29 @@ class ScanNode final : public Node {
         ascribed_schema_ = AscribedSchema{.fields = std::move(fields), .open = open};
     }
 
+    /// The source columns this scan may pass on poisoned: those its
+    /// consumers carry poison through (`mark_poison_carrying`). Either every
+    /// column except `names`, or only `names`. A scan no pass marked allows
+    /// none, so a poisoned source column is collected where it is scanned.
+    struct PoisonAllowance {
+        bool all_except = false;
+        std::vector<std::string> names;
+
+        [[nodiscard]] auto allows(const std::string& name) const -> bool {
+            return all_except != (std::ranges::find(names, name) != names.end());
+        }
+    };
+    [[nodiscard]] auto poison_allowance() const noexcept -> const PoisonAllowance& {
+        return poison_allowance_;
+    }
+    void set_poison_allowance(PoisonAllowance allowance) {
+        poison_allowance_ = std::move(allowance);
+    }
+
    private:
     std::string source_name_;
     std::optional<AscribedSchema> ascribed_schema_;
+    PoisonAllowance poison_allowance_;
 };
 
 /// Filter node: applies a predicate to its child.
@@ -927,9 +947,17 @@ class AggregateNode final : public Node {
         return aggregations_;
     }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when an input column
+    /// of an aggregation may be poisoned and every consumer of its result
+    /// carries poison: the runtime then poisons the groups a poisoned row
+    /// belongs to (rule P5) instead of reading the row as a null.
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     std::vector<ColumnRef> group_by_;
     std::vector<AggSpec> aggregations_;
+    bool carry_poison_ = false;
 };
 
 /// Update node: adds or replaces columns while retaining all existing ones.
@@ -1130,6 +1158,12 @@ class JoinNode final : public Node {
     /// rewrite that moves its terms into `keys` (`join_predicate_keys.hpp`).
     void set_predicate(std::optional<Expr> predicate) { predicate_ = std::move(predicate); }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when an input
+    /// column may be poisoned and its consumers carry poison: the runtime then
+    /// moves each input row's poison to the output rows built from it.
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     JoinKind kind_;
     std::vector<JoinKey> keys_;
@@ -1140,6 +1174,7 @@ class JoinNode final : public Node {
     MatchSelection take_ = MatchSelection::All;
     AsofOptions asof_;
     std::vector<OrderKey> pending_order_;
+    bool carry_poison_ = false;
 };
 
 /// ResampleNode: time-bucket aggregation on a TimeFrame.

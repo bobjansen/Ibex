@@ -191,6 +191,26 @@ void collect_scan_names(const ir::Node& node, std::set<std::string>& out) {
     }
 }
 
+/// The poisoned columns of each bound table `plan` scans, for
+/// `ir::mark_poison_carrying`.
+auto source_poison(const ir::Node& plan, const runtime::TableRegistry& tables) -> ir::SourcePoison {
+    ir::SourcePoison found;
+    std::set<std::string> scanned;
+    collect_scan_names(plan, scanned);
+    for (const auto& name : scanned) {
+        const auto it = tables.find(name);
+        if (it == tables.end()) {
+            continue;
+        }
+        for (const auto& entry : it->second.columns) {
+            if (entry.validity.poisoned()) {
+                found[name].insert(entry.name);
+            }
+        }
+    }
+    return found;
+}
+
 /// Point every scan of a key of `to` at its value.
 // NOLINTNEXTLINE(misc-no-recursion)
 void rename_scans(ir::NodePtr& node, const std::map<std::string, std::string>& to) {
@@ -476,15 +496,38 @@ auto result_chunk_sink() -> ResultChunkSink& {
     return state;
 }
 
-[[nodiscard]] auto optimize_and_execute_plan(ir::NodePtr plan,
-                                             const runtime::TableRegistry& base_tables,
-                                             const std::set<std::string>& lazy_callees,
-                                             const runtime::ExternRegistry& externs,
-                                             const runtime::ScalarRegistry& scalars,
-                                             bool root_order_insensitive = false,
-                                             const LazyTableRegistry& bound_lazy_sources = {},
-                                             const runtime::TableChunkSink* chunk_sink = nullptr)
-    -> std::expected<runtime::Table, std::string>;
+// The value of the `let` being bound, while it is evaluated: its table keeps
+// its poison (plans/total-functions-plan.md, step 1b.3), which the binding
+// then holds for each read to collect what it reaches (`bind_table_let`).
+// Only the plan of that expression itself keeps it; one evaluated for it,
+// such as a function's table argument, is another expression and collects.
+auto let_value_keeping_poison() -> const parser::Expr*& {
+    static thread_local const parser::Expr* target = nullptr;
+    return target;
+}
+
+class KeepPoisonOf {
+   public:
+    explicit KeepPoisonOf(const parser::Expr& value) : previous_(let_value_keeping_poison()) {
+        let_value_keeping_poison() = &value;
+    }
+    ~KeepPoisonOf() { let_value_keeping_poison() = previous_; }
+    KeepPoisonOf(const KeepPoisonOf&) = delete;
+    auto operator=(const KeepPoisonOf&) -> KeepPoisonOf& = delete;
+    KeepPoisonOf(KeepPoisonOf&&) = delete;
+    auto operator=(KeepPoisonOf&&) -> KeepPoisonOf& = delete;
+
+   private:
+    const parser::Expr* previous_;
+};
+
+[[nodiscard]] auto optimize_and_execute_plan(
+    ir::NodePtr plan, const runtime::TableRegistry& base_tables,
+    const std::set<std::string>& lazy_callees, const runtime::ExternRegistry& externs,
+    const runtime::ScalarRegistry& scalars, bool root_order_insensitive = false,
+    const LazyTableRegistry& bound_lazy_sources = {},
+    const runtime::TableChunkSink* chunk_sink = nullptr,
+    bool keep_poison = false) -> std::expected<runtime::Table, std::string>;
 
 struct BoundCallArg {
     const parser::Param* param = nullptr;
@@ -4037,7 +4080,11 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
     }
     // `runtime::interpret` collects the table this returns, so its fields may
     // keep their poison up to there when nothing between reads it.
-    ir::mark_poison_carrying(*lowered.value());
+    // A `let` may have bound a poisoned table: the scans of it pass its
+    // poison on to the fields and operators that carry it.
+    const ir::SourcePoison poisoned_sources = source_poison(*lowered.value(), tables);
+    ir::mark_poison_carrying(*lowered.value(), &poisoned_sources);
+    const bool keep_poison = let_value_keeping_poison() == &expr;
 
     // A `let` passes `model_out` in case its value fits a model; any other
     // table it binds (the Polars adapter's shared caches) is planned like an
@@ -4061,7 +4108,7 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
             chunk_sink = sink.sink;
         }
         return optimize_and_execute_plan(std::move(*lowered), tables, lazy_callees, externs,
-                                         scalars, false, lazy_tables, chunk_sink);
+                                         scalars, false, lazy_tables, chunk_sink, keep_poison);
     }
 
     // Projection pushdown. Ask the plan which columns it actually reads from
@@ -4078,6 +4125,7 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
     // query, not a prelude to it — and it should be parallel on the same terms.
     runtime::ExecutionContext exec;
     runtime::configure_parallel_from_env(exec);
+    exec.collect_poison = !keep_poison;
 
     const runtime::TableRegistry* eval_tables = &tables;
     runtime::TableRegistry projected;
@@ -4235,6 +4283,32 @@ auto reads_bare_binding(const ir::Node& node, const ir::SourceSchemas& sources,
     });
 }
 
+/// Bind `let name = <table>`. A table that holds poison is bound as a plan
+/// scanning it under a hidden alias instead, so that every read of it is a
+/// plan: the scan passes on the poison that read carries and collects the
+/// rest, and a reader that is not a plan (a function argument, `scalar`, an
+/// extern) evaluates it, which collects (plans/total-functions-plan.md,
+/// step 1b.3).
+void bind_table_let(const std::string& name, runtime::Table table, runtime::TableRegistry& tables,
+                    LazyTableRegistry& lazy_tables) {
+    const bool poisoned = std::ranges::any_of(
+        table.columns, [](const runtime::ColumnEntry& entry) { return entry.validity.poisoned(); });
+    lazy_tables.erase(name);
+    if (!poisoned) {
+        tables.insert_or_assign(name, std::move(table));
+        return;
+    }
+    static std::uint64_t poisoned_counter = 0;
+    auto alias = std::string(kPlanAliasPrefix) + "_poisoned" + std::to_string(poisoned_counter++) +
+                 "_" + name;
+    auto schema = materialized_schema_info(table);
+    tables.erase(name);
+    tables.insert_or_assign(alias, std::move(table));
+    lazy_tables.plans.insert_or_assign(
+        name, PlanBinding{.plan = std::make_shared<const ir::ScanNode>(ir::NodeId{0}, alias),
+                          .schema = std::move(schema)});
+}
+
 /// Bind `let name = value` as a plan (`PlanBinding`) when its value is a
 /// table expression that may run later, and any number of times, with the
 /// same answer. Nullopt when it may not -- the caller then evaluates it now,
@@ -4308,7 +4382,10 @@ auto try_bind_plan_let(const parser::LetStmt& let, runtime::TableRegistry& table
     if (!schema.is_known()) {
         return std::nullopt;
     }
-    if (later_reads >= 2 && parser::plan_is_expensive(*plan)) {
+    // Not for a plan that may panic: its table could hold poison, which a
+    // binding would have to collect when bound. Bound as a plan, each read
+    // collects only the poison it reaches -- at the cost of re-running it.
+    if (later_reads >= 2 && parser::plan_is_expensive(*plan) && !ir::plan_contains_panic(*plan)) {
         return std::nullopt;
     }
 
@@ -5340,6 +5417,9 @@ auto run_function(parser::CallExpr& call, const parser::FunctionDecl& fn,
             }
             case parser::Type::Kind::DataFrame:
             case parser::Type::Kind::TimeFrame: {
+                // Bound like a `let`: the body's reads collect the poison
+                // they reach.
+                const KeepPoisonOf keep_poison(arg);
                 auto value = eval_table_expr(arg, tables, lazy_tables, scalars, columns, models,
                                              functions, compile_time_lists, extern_decls, externs);
                 if (!value) {
@@ -5349,7 +5429,8 @@ auto run_function(parser::CallExpr& call, const parser::FunctionDecl& fn,
                     return std::unexpected(call.callee + ": type mismatch for parameter '" +
                                            param.name + "': " + *err);
                 }
-                local_tables.insert_or_assign(param.name, std::move(value.value()));
+                bind_table_let(param.name, std::move(value.value()), local_tables,
+                               local_lazy_tables);
                 break;
             }
             case parser::Type::Kind::Resource:
@@ -5447,6 +5528,7 @@ auto run_function(parser::CallExpr& call, const parser::FunctionDecl& fn,
                 local_models.erase(let_stmt.name);
             } else if (type_is_table) {
                 runtime::ModelResult model_value;
+                const KeepPoisonOf keep_poison(*let_stmt.value);
                 auto value =
                     eval_table_expr(*let_stmt.value, local_tables, local_lazy_tables, local_scalars,
                                     local_columns, local_models, functions,
@@ -5459,7 +5541,8 @@ auto run_function(parser::CallExpr& call, const parser::FunctionDecl& fn,
                 }
                 auto table_value = narrow_to_declared(std::move(value.value()), *let_stmt.type);
                 auto compile_time_list = extract_compile_time_string_list(table_value);
-                local_tables.insert_or_assign(let_stmt.name, std::move(table_value));
+                bind_table_let(let_stmt.name, std::move(table_value), local_tables,
+                               local_lazy_tables);
                 if (compile_time_list.has_value()) {
                     local_compile_time_lists.insert_or_assign(let_stmt.name,
                                                               std::move(*compile_time_list));
@@ -5515,6 +5598,7 @@ auto run_function(parser::CallExpr& call, const parser::FunctionDecl& fn,
                 local_models.erase(let_stmt.name);
             } else {
                 runtime::ModelResult model_value;
+                const KeepPoisonOf keep_poison(*let_stmt.value);
                 auto value =
                     eval_expr_value(*let_stmt.value, local_tables, local_lazy_tables, local_scalars,
                                     local_columns, local_models, functions,
@@ -5539,7 +5623,8 @@ auto run_function(parser::CallExpr& call, const parser::FunctionDecl& fn,
                 } else {
                     auto table_value = std::get<runtime::Table>(std::move(value.value()));
                     auto compile_time_list = extract_compile_time_string_list(table_value);
-                    local_tables.insert_or_assign(let_stmt.name, std::move(table_value));
+                    bind_table_let(let_stmt.name, std::move(table_value), local_tables,
+                                   local_lazy_tables);
                     if (compile_time_list.has_value()) {
                         local_compile_time_lists.insert_or_assign(let_stmt.name,
                                                                   std::move(*compile_time_list));
@@ -6073,6 +6158,7 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                         continue;
                     }
                     runtime::ModelResult model_value;
+                    const KeepPoisonOf keep_poison(*let_stmt.value);
                     auto value = eval_table_expr(*let_stmt.value, tables, lazy_tables, scalars,
                                                  columns, models, functions, compile_time_lists,
                                                  extern_decls, externs, &model_value);
@@ -6086,8 +6172,7 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                     }
                     auto table_value = narrow_to_declared(std::move(value.value()), *let_stmt.type);
                     auto compile_time_list = extract_compile_time_string_list(table_value);
-                    lazy_tables.erase(let_stmt.name);
-                    tables.insert_or_assign(let_stmt.name, std::move(table_value));
+                    bind_table_let(let_stmt.name, std::move(table_value), tables, lazy_tables);
                     if (compile_time_list.has_value()) {
                         compile_time_lists.insert_or_assign(let_stmt.name,
                                                             std::move(*compile_time_list));
@@ -6161,6 +6246,7 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
             }
 
             runtime::ModelResult model_value;
+            const KeepPoisonOf keep_poison(*let_stmt.value);
             auto value =
                 eval_expr_value(*let_stmt.value, tables, lazy_tables, scalars, columns, models,
                                 functions, compile_time_lists, extern_decls, externs, &model_value);
@@ -6186,8 +6272,7 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
             } else {
                 auto table_value = std::get<runtime::Table>(std::move(value.value()));
                 auto compile_time_list = extract_compile_time_string_list(table_value);
-                lazy_tables.erase(let_stmt.name);
-                tables.insert_or_assign(let_stmt.name, std::move(table_value));
+                bind_table_let(let_stmt.name, std::move(table_value), tables, lazy_tables);
                 if (compile_time_list.has_value()) {
                     compile_time_lists.insert_or_assign(let_stmt.name,
                                                         std::move(*compile_time_list));
@@ -6309,8 +6394,8 @@ void collect_shared_plan_max_id(const ir::Node& node, std::uint64_t& out) {
     ir::NodePtr plan, const runtime::TableRegistry& base_tables,
     const std::set<std::string>& lazy_callees, const runtime::ExternRegistry& externs,
     const runtime::ScalarRegistry& scalars, bool root_order_insensitive,
-    const LazyTableRegistry& bound_lazy_sources, const runtime::TableChunkSink* chunk_sink)
-    -> std::expected<runtime::Table, std::string> {
+    const LazyTableRegistry& bound_lazy_sources, const runtime::TableChunkSink* chunk_sink,
+    bool keep_poison) -> std::expected<runtime::Table, std::string> {
     auto [rewritten, sources] = ir::hoist_extern_sources(std::move(plan), lazy_callees);
     runtime::TableRegistry tables = base_tables;
     LazyTableRegistry lazy_sources = bound_lazy_sources;
@@ -6595,6 +6680,7 @@ void collect_shared_plan_max_id(const ir::Node& node, std::uint64_t& out) {
     // the end of this function.
     runtime::ExecutionContext exec{.deferred_scans = &deferred_scans, .execution_profile = nullptr};
     runtime::configure_parallel_from_env(exec);
+    exec.collect_poison = !keep_poison;
     for (auto& [name, info] : ir::deferrable_probe_scans(*rewritten, deferrable_names, row_counts,
                                                          schemas, absorbed_scan_selectivity)) {
         const auto needed = demand.find(name);

@@ -4385,3 +4385,49 @@ TEST_CASE("ReplSession::execute captures output without redirecting fd 1", "[rep
     CHECK(first < table);
     CHECK(table < last);
 }
+
+TEST_CASE("REPL let bindings hold poison for each read to collect", "[repl][poison]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    const auto bound = session.execute(
+        "let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };\n"
+        // Typed, so evaluated now rather than bound as a plan.
+        "let u: DataFrame = t[update { r = case { x == 2 => panic(\"x is 2\"), else => x * 10 } "
+        "}];\n"
+        // Expensive and read more than once: also evaluated now, unless it
+        // may panic.
+        "let a = u[select { s = sum(r), m = max(x) }, by g];");
+    INFO("error: " << bound.error);
+    REQUIRE(bound.ok);
+
+    const auto fails = [&](const std::string& source) {
+        const auto result = session.execute(source);
+        INFO(source);
+        CHECK_FALSE(result.ok);
+        CHECK(result.error.find("panic: x is 2") != std::string::npos);
+    };
+    const auto rows = [&](const std::string& source) -> std::size_t {
+        const auto result = session.execute(source);
+        INFO(source << ": " << result.error);
+        REQUIRE(result.ok);
+        REQUIRE(result.table.has_value());
+        return result.table->rows();
+    };
+
+    // A read collects only the poison it reaches.
+    CHECK(rows("u[filter x != 2];") == 3);
+    CHECK(rows("u[select { x }];") == 4);
+    CHECK(rows("u[update { s = r * 2 }][filter x != 2];") == 3);
+    CHECK(rows("a[filter g == 2];") == 1);
+    CHECK(rows("a[select { m }];") == 2);
+    CHECK(rows("a[filter g == 2];") == 1);
+    fails("u;");
+    fails("u[filter x != 3];");
+    fails("a[filter g == 1];");
+    // A read that is not a plan evaluates the binding, which collects.
+    fails("scalar(u[filter x == 2], \"r\");");
+    CHECK(session.execute("scalar(u[filter x == 3], \"r\");").ok);
+    // An operator that does not carry poison yet collects it where it scans.
+    fails("u[head 1];");
+    fails("u[filter r > 10];");
+}

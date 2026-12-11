@@ -1,0 +1,7 @@
+// A `let` holds r's poison (x == 2) without collecting it: the read below
+// drops that row, so nothing is collected. The type annotation makes the
+// binding evaluate now rather than bind its plan.
+let t = Table { x = [1, 2, 3, 4] };
+let u: DataFrame = t[update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }];
+
+u[filter x != 2];

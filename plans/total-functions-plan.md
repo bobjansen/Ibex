@@ -683,11 +683,69 @@ ungrouped, would stop compiling. Staged:
         that reads poison applies the same rules and then collects, so
         `coalesce(x, p)` with a valued `x` does not fail. `gather_rows`
         carries poison (it serves `case`'s per-arm row subsets).
-      - **Next**, each with its unit tests and its P1-P5 rule: aggregates;
-        windows;
-        sort and joins; then `let` bindings (today a `let` collects its
-        table when bound). The injection/substitution harness comes with the
-        first group that reads poisoned columns.
+      - **Done:** aggregates (P5). The pass lets an aggregate read a
+        poisoned column when every aggregation reading it has a result its
+        consumers carry; keys are never allowed. `AggregateNode::carry_poison`
+        marks such a node, and the runtime builds it apart from the physical
+        planner (`build_poison_aggregate`: materialize the input,
+        `aggregate_table`, then `poison_aggregate_groups`, which finds each
+        poisoned row's group by its key among the output rows and poisons
+        that group's result of each aggregation reading the row). Operators
+        above it skip the planner too (`feeds_poison_aggregate`). A poisoned
+        key is collected. `count(x)` lowers to `Int64(x is not null)`, so
+        `Inspecting` now looks through one-argument null-propagating calls
+        (`peel_poison_wrappers`). Compiled programs set the mark from the
+        step's input in `ibex::ops::aggregate`. Known gap: the marks model
+        the poison `panic` makes, not a source's, and an unmarked aggregate
+        has no safety net; sources are never poisoned today, and the
+        injection harness will need one.
+      - **Done:** order-dependent calls at the top of an ungrouped update
+        field over a transparent argument with literal options
+        (`FieldPoisonRule::Ordered`, `apply_ordered_poison`): `lag`/`lead`
+        move the poison with the row, `cumsum`/`cumprod` poison every row
+        from the first poisoned one on, `fill_forward`/`fill_backward` the
+        poisoned row and the nulls they would fill from it. Rolling and
+        time-window functions, grouped and `window` updates still collect.
+      - **Done:** `order` by named keys moves each row's poison with it
+        (the parallel gather in `sort.cpp`; chunk concatenation in
+        `append_validity`, which had silently dropped a later chunk's
+        poison); its keys are collected, and a bare `order` (every column a
+        key) stops the marks. `head`, `tail` and top-k still stop them.
+      - **Done:** joins. An output row takes the poison of the input rows it
+        is built from, in the columns it takes from them; keys and the
+        columns a predicate reads are collected. One wrapper in
+        `join_table_impl` (`join_carrying_poison`, poison_join.cpp) serves
+        every kind and kernel: it sets the poison aside, adds a row-id
+        column to each poisoned side, runs the join and gathers the poison
+        through the ids. A marked join skips the streaming join and runs
+        whole-table (`build_poison_join`). Under a suffix clause a column is
+        carried only when both its plain and suffixed names are allowed. A
+        semi or anti join drops its right side's unread poison. Also fixed:
+        `Table::add_column_shared` sliced a `Nullness` to its bitmap and
+        silently dropped poison (now an overload), and an update field that
+        overwrites the column it reads no longer counts as reading a sibling.
+      - **Done:** `let` bindings and function table arguments (REPL and
+        statement path). A plan `let` was already inlined at each read; one
+        that may panic is now bound as a plan even when it is expensive and
+        read twice (`ir::plan_contains_panic`), trading a re-run for not
+        collecting at bind. A `let` evaluated now (typed, reading a bare
+        scalar, a function's local or argument) keeps its poison
+        (`KeepPoisonOf`: only that expression's own plan skips collection)
+        and, when it holds any, is bound as a plan scanning the table under a
+        hidden alias (`bind_table_let`), so every read is either a plan or an
+        evaluation of one, which collects. Scans now carry poison from a
+        source: `mark_poison_carrying` records on each `ScanNode` which
+        columns it may pass on (`poison_allowance`; an unmarked scan passes
+        none) and takes the bound tables' poisoned columns
+        (`SourcePoison`) so the fields reading them keep their marks;
+        `interpret` collects, before running, any other poisoned column a
+        scan reads (`collect_scanned_poison`; off for compiled programs,
+        which mark the whole program). Still collected at bind: the
+        whole-script planner's shared bindings (scripts with lazy file
+        sources), which run unmarked.
+      - **Next**, each with its unit tests and its P1-P5 rule: rolling and
+        time windows; grouped updates. The injection/substitution harness
+        can now inject through a bound poisoned table.
    4. Row poison for filters; Kleene `&&`/`||`.
    5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add
       `Poisonability` for key-moving rewrites. Flip

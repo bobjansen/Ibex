@@ -1120,10 +1120,104 @@ auto build_operator_from_physical_plan(const physical::Plan& plan, const ir::Nod
 
 namespace {
 
+/// True when `node` is an aggregate or join marked to carry poison, or a chain of
+/// row-local operators over one. Such a plan skips the physical planner,
+/// whose fused aggregates do not apply rule P5: the aggregate is built by
+/// `build_operator` itself (below), and the operators above it over that.
+auto feeds_poison_breaker(const ir::Node& node) -> bool {
+    const ir::Node* at = &node;
+    while (at != nullptr) {
+        if (at->kind() == ir::NodeKind::Aggregate) {
+            return ir::node_cast<ir::AggregateNode>(*at).carry_poison();
+        }
+        if (at->kind() == ir::NodeKind::Join) {
+            return ir::node_cast<ir::JoinNode>(*at).carry_poison();
+        }
+        const auto kind = at->kind();
+        if ((kind != ir::NodeKind::Filter && kind != ir::NodeKind::Project &&
+             kind != ir::NodeKind::Rename && kind != ir::NodeKind::Update) ||
+            at->children().size() != 1) {
+            return false;
+        }
+        at = at->children().front().get();
+    }
+    return false;
+}
+
+/// An aggregate whose inputs may be poisoned: the whole-table kernel, then
+/// rule P5 over the poisoned rows. Rare (a `panic` feeds it), so the
+/// streaming and fused aggregate routes are not worth teaching.
+auto build_poison_aggregate(const ir::AggregateNode& agg, const TableRegistry& registry,
+                            const ScalarRegistry* scalars, const ExternRegistry* externs,
+                            const ExecutionContext& exec)
+    -> std::expected<OperatorPtr, std::string> {
+    auto input = materialize_plan(*agg.children().front(), registry, scalars, externs, exec);
+    if (!input.has_value()) {
+        return std::unexpected(std::move(input.error()));
+    }
+    auto output = aggregate_table(*input, agg.group_by(), agg.aggregations(), &exec);
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    if (agg.group_by().empty() && output->rows() == 0 && !output->columns.empty()) {
+        Table row;
+        for (auto& entry : global_aggregate_of_empty(output->columns, agg.aggregations())) {
+            row.add_column_shared(std::move(entry.name), std::move(entry.column),
+                                  std::move(entry.validity));
+        }
+        output = std::move(row);
+    }
+    if (auto poisoned =
+            poison_aggregate_groups(*input, agg.group_by(), agg.aggregations(), *output);
+        !poisoned.has_value()) {
+        return std::unexpected(std::move(poisoned.error()));
+    }
+    return make_table_source(std::move(*output));
+}
+
+/// A join whose inputs may be poisoned: both inputs materialized, then
+/// `join_tables`, which moves each input row's poison to the output rows
+/// built from it. Rare (a `panic` feeds it), so the streaming join routes are
+/// not worth teaching.
+auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
+                       const ScalarRegistry* scalars, const ExternRegistry* externs,
+                       const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
+    auto left = materialize_plan(*join.children()[0], registry, scalars, externs, exec);
+    if (!left.has_value()) {
+        return std::unexpected(std::move(left.error()));
+    }
+    auto right = materialize_plan(*join.children()[1], registry, scalars, externs, exec);
+    if (!right.has_value()) {
+        return std::unexpected(std::move(right.error()));
+    }
+    const ir::Expr* predicate = join.predicate().has_value() ? &*join.predicate() : nullptr;
+    auto output =
+        join_tables(*left, *right, join.kind(), join.keys(), predicate, scalars, join.suffix(),
+                    join.null_match(), join.expect(), join.take(), join.asof());
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    return make_table_source(std::move(*output));
+}
+
 auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
                          const ScalarRegistry* scalars, const ExternRegistry* externs,
                          const ExecutionContext& exec, ModelResult* model_out)
     -> std::expected<OperatorPtr, std::string> {
+    if (node.kind() == ir::NodeKind::Join && ir::node_cast<ir::JoinNode>(node).carry_poison() &&
+        node.children().size() == 2) {
+        return build_poison_join(ir::node_cast<ir::JoinNode>(node), registry, scalars, externs,
+                                 exec);
+    }
+    if (node.kind() == ir::NodeKind::Aggregate &&
+        ir::node_cast<ir::AggregateNode>(node).carry_poison()) {
+        return build_poison_aggregate(ir::node_cast<ir::AggregateNode>(node), registry, scalars,
+                                      externs, exec);
+    }
+    // Not through the physical planner over an aggregate that carries
+    // poison: each operator is built over its child's operator, so that
+    // aggregate is built by the branch above.
+    const bool unplanned = feeds_poison_breaker(node);
     // Physical-plan seam (src/runtime/CONTRACTS.md section 0). One plan
     // per node, and it describes the whole map chain or migrated breaker. The
     // executor below is also callable with an already-built plan, which makes
@@ -1131,7 +1225,7 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
     const physical::Plan plan = physical::plan_physical(
         node, registry, externs, physical::deferred_source_schemas(exec.deferred_scans),
         exec.deferred_scans);
-    if (plan.migrated) {
+    if (plan.migrated && !unplanned) {
         return build_operator_from_physical_plan(plan, node, registry, scalars, externs, exec,
                                                  model_out);
     }

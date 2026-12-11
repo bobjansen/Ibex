@@ -656,7 +656,23 @@ auto bucket_rows_by_code(const std::uint32_t* codes, std::size_t n, std::size_t 
 
 }  // namespace
 
+namespace {
+
 // NOLINTNEXTLINE(readability-function-size)
+auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
+                       const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
+                       const ScalarRegistry* scalars, PredicateMaskEvaluator mask_evaluator,
+                       const ir::JoinSuffixPolicy& suffix,
+                       const std::vector<ir::OrderKey>& pending_order, ir::NullMatch null_match,
+                       const ir::JoinExpect& expect, ir::MatchSelection take,
+                       const ExecutionContext* exec,
+                       AsofOptions asof) -> std::expected<Table, std::string>;
+
+}  // namespace
+
+// Every whole-table join goes through here, so poison is carried (or a
+// poisoned key collected) whichever route reached it; the kernel below never
+// sees poison.
 auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                      const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
                      const ScalarRegistry* scalars, PredicateMaskEvaluator mask_evaluator,
@@ -665,6 +681,24 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                      const ir::JoinExpect& expect, ir::MatchSelection take,
                      const ExecutionContext* exec, AsofOptions asof)
     -> std::expected<Table, std::string> {
+    return join_carrying_poison(
+        left, right, kind, keys, predicate, suffix, [&](const Table& l, const Table& r) {
+            return join_table_kernel(l, r, kind, keys, predicate, scalars, mask_evaluator, suffix,
+                                     pending_order, null_match, expect, take, exec, asof);
+        });
+}
+
+namespace {
+
+// NOLINTNEXTLINE(readability-function-size)
+auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
+                       const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
+                       const ScalarRegistry* scalars, PredicateMaskEvaluator mask_evaluator,
+                       const ir::JoinSuffixPolicy& suffix,
+                       const std::vector<ir::OrderKey>& pending_order, ir::NullMatch null_match,
+                       const ir::JoinExpect& expect, ir::MatchSelection take,
+                       const ExecutionContext* exec,
+                       AsofOptions asof) -> std::expected<Table, std::string> {
     if (predicate == nullptr && kind != ir::JoinKind::Cross && keys.empty()) {
         return std::unexpected("join requires at least one key");
     }
@@ -2399,8 +2433,6 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
     materialize(li, ri);
     return join_failure(output);
 }
-
-namespace {
 
 /// The column a field counts, when the field is exactly what `count(col)`
 /// lowers to: `alias = Int64(col is not null)` (see `make_count_flag_field` in

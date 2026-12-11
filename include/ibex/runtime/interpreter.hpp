@@ -578,6 +578,10 @@ struct Table {
     /// Used by zero-copy projection/rename to avoid deep-copying key columns.
     void add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
                            std::optional<ValidityBitmap> validity = std::nullopt);
+    /// As above, keeping `validity`'s poison: a `Nullness` would otherwise
+    /// slice to its bitmap and silently drop it.
+    void add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
+                           Nullness validity);
     /// Share `source`'s storage and validity under `name`. Takes the entry
     /// whole rather than its parts, so the two cannot be mismatched at a call
     /// site. Column metadata needs no help here -- it lives on the column
@@ -1071,6 +1075,11 @@ struct ExecutionContext {
     /// intermediate table the caller passes on, such as each `ibex::ops` step
     /// of a compiled program, which collects at its own result instead.
     bool collect_poison = true;
+    /// Whether `interpret()` collects, before it runs, the poisoned columns
+    /// of a scanned table that the scan does not pass on
+    /// (`ir::ScanNode::poison_allowance`). False only where the caller
+    /// marked the program as a whole, as compiled programs do.
+    bool collect_scanned_poison = true;
 
     /// Deferred lazy scans the whole-script driver installed for this query, or
     /// null when the query has none. Not owned: the driver keeps the registry

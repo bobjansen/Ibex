@@ -187,6 +187,14 @@ TEST_CASE("a panic in an update is carried to a later filter", "[poison][flow][p
     auto projected = run(update + "[select { x }];", registry);
     REQUIRE(projected.has_value());
 
+    // A field that overwrites the column it reads carries too: it reads the
+    // input column, not itself.
+    auto overwrite =
+        run("t[update { p = case { x == 4 => panic(\"x is 4\"), else => p } }][filter x != 4];",
+            registry);
+    REQUIRE(overwrite.has_value());
+    CHECK(overwrite->rows() == n - 1);
+
     // Arithmetic and comparisons pass `r`'s poison on (rule P1), so the
     // reading field is poisoned at the same row, and the filter drops it.
     auto read = run(update + "[update { s = r + 1 }][filter x != 4][select { s }];", registry);
@@ -215,4 +223,167 @@ TEST_CASE("a panic in an update is carried to a later filter", "[poison][flow][p
         run(update + "[update { s = cumsum(r) }][filter x != 4][select { s }];", registry);
     REQUIRE_FALSE(windowed.has_value());
     CHECK(windowed.error() == "panic: x is 4");
+}
+
+TEST_CASE("a poisoned row poisons its group's aggregate", "[poison][flow][aggregate]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{3'000'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    // Group g = x % 2; the panic poisons x == 4, in group 0.
+    const std::string grouped =
+        "t[update { g = x % 2, r = case { x == 4 => panic(\"x is 4\"), else => x } }]"
+        "[select { s = sum(r), m = max(x), c = count(r), k = count() }, by g]";
+    const std::string odd_max = std::to_string(n % 2 == 0 ? n - 1 : n - 2);
+    const std::string even_max = std::to_string(n % 2 == 0 ? n - 2 : n - 1);
+
+    // The odd group holds no poisoned row: kept alone, it succeeds.
+    auto odd = run(grouped + "[filter m == " + odd_max + "];", registry);
+    REQUIRE(odd.has_value());
+    CHECK(odd->rows() == 1);
+    // The even group's sum and count(r) are poisoned.
+    auto even = run(grouped + "[filter m == " + even_max + "];", registry);
+    REQUIRE_FALSE(even.has_value());
+    CHECK(even.error() == "panic: x is 4");
+    // count() and max(x) do not read r: projecting the rest away succeeds.
+    auto unread = run(grouped + "[select { g, m, k }];", registry);
+    REQUIRE(unread.has_value());
+    CHECK(unread->rows() == 2);
+
+    // With no `by`, the one group is poisoned.
+    auto global =
+        run("t[update { r = case { x == 4 => panic(\"x is 4\"), else => x } }]"
+            "[select { s = sum(r) }];",
+            registry);
+    REQUIRE_FALSE(global.has_value());
+    CHECK(global.error() == "panic: x is 4");
+
+    // A poisoned key decides the groups: collected.
+    auto keyed =
+        run("t[update { r = case { x == 4 => panic(\"x is 4\"), else => x % 3 } }]"
+            "[select { k = count() }, by r];",
+            registry);
+    REQUIRE_FALSE(keyed.has_value());
+    CHECK(keyed.error() == "panic: x is 4");
+}
+
+TEST_CASE("a sort moves each row's poison with it", "[poison][flow][order]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{3'000'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    // One panic early and, on the large table, one in a later chunk, so the
+    // sort's concatenation and gather both have poison to move.
+    const std::string late = std::to_string(n == 10 ? 8 : 2'500'001);
+    const std::string update = "t[update { r = case { x == 4 => panic(\"x is 4\"), x == " + late +
+                               " => panic(\"x is late\"), else => x } }]";
+
+    auto dropped =
+        run(update + "[order { x desc }][filter x != 4 && x != " + late + "];", registry);
+    REQUIRE(dropped.has_value());
+    CHECK(dropped->rows() == n - 2);
+
+    // Descending, the late row comes first: its panic is the one raised.
+    auto kept = run(update + "[order { x desc }];", registry);
+    REQUIRE_FALSE(kept.has_value());
+    CHECK(kept.error() == "panic: x is late");
+    auto early = run(update + "[order { x desc }][filter x != " + late + "];", registry);
+    REQUIRE_FALSE(early.has_value());
+    CHECK(early.error() == "panic: x is 4");
+
+    // The poison stays on its row, so a later read finds it there.
+    auto read = run(update +
+                        "[order { x desc }][update { s = r + 1 }]"
+                        "[filter x != 4 && x != " +
+                        late + "][select { s }];",
+                    registry);
+    REQUIRE(read.has_value());
+    CHECK(read->rows() == n - 2);
+
+    // A poisoned key decides the order: collected.
+    auto keyed = run(update + "[order { r }][filter x != 4 && x != " + late + "];", registry);
+    REQUIRE_FALSE(keyed.has_value());
+}
+
+TEST_CASE("a join gives each output row its input rows' poison", "[poison][flow][join]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    const std::string left = "t[update { r = case { x == 4 => panic(\"x is 4\"), else => x } }]";
+    const std::string right =
+        "t[update { q = case { x == 2 => panic(\"x is 2\"), else => x } }][select { x, q }]";
+
+    // Left side poison: carried to the matching output row.
+    auto inner_ok =
+        run("(" + left + " join " + right + " on x)[filter x != 4 && x != 2];", registry);
+    REQUIRE(inner_ok.has_value());
+    CHECK(inner_ok->rows() == n - 2);
+    auto inner_left = run("(" + left + " join " + right + " on x)[filter x != 2];", registry);
+    REQUIRE_FALSE(inner_left.has_value());
+    CHECK(inner_left.error() == "panic: x is 4");
+    auto inner_right = run("(" + left + " join " + right + " on x)[filter x != 4];", registry);
+    REQUIRE_FALSE(inner_right.has_value());
+    CHECK(inner_right.error() == "panic: x is 2");
+
+    // Unmatched right rows of a left join hold no right poison; projecting
+    // the poisoned columns away succeeds.
+    auto left_join = run("(" + left + " left join " + right +
+                             "[filter x > 3] on x)[filter x != 4][select { x, q }];",
+                         registry);
+    REQUIRE(left_join.has_value());
+    CHECK(left_join->rows() == n - 1);
+    auto projected = run("(" + left + " join " + right + " on x)[select { x }];", registry);
+    REQUIRE(projected.has_value());
+    CHECK(projected->rows() == n);
+
+    // A semi join keeps the left rows, with their poison.
+    auto semi = run("(" + left + " semi join " + right + " on x)[filter x != 4];", registry);
+    REQUIRE(semi.has_value());
+    CHECK(semi->rows() == n - 1);
+
+    // Under a suffix clause the colliding columns are renamed, and the
+    // poison goes with them.
+    const std::string suffixed =
+        "(" + left +
+        " join t[update { r = case { x == 2 => panic(\"x is 2\"), else => p } }]"
+        " on x suffix { \"_l\", \"_r\" })";
+    auto suffix_ok = run(suffixed + "[filter x != 2 && x != 4];", registry);
+    REQUIRE(suffix_ok.has_value());
+    CHECK(suffix_ok->rows() == n - 2);
+    auto suffix_left = run(suffixed + "[filter x != 2][select { r_r }];", registry);
+    REQUIRE(suffix_left.has_value());
+    auto suffix_right = run(suffixed + "[filter x != 4][select { r_r }];", registry);
+    REQUIRE_FALSE(suffix_right.has_value());
+    CHECK(suffix_right.error() == "panic: x is 2");
+
+    // A poisoned key decides the matches: collected.
+    auto keyed =
+        run("(" + left + " join " + right + "[rename { r = x }] on r)[select { x }];", registry);
+    REQUIRE_FALSE(keyed.has_value());
+}
+
+TEST_CASE("order-dependent functions poison the rows that read a poisoned one",
+          "[poison][flow][window]") {
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(8, {}));
+    // x = 0..7; r is poisoned at x == 3.
+    const std::string update = "t[update { r = case { x == 3 => panic(\"x is 3\"), else => x } }]";
+    const auto run_x = [&](const std::string& field, const std::string& keep) {
+        return run(update + "[update { s = " + field + " }][filter " + keep + "][select { x, s }];",
+                   registry);
+    };
+    // lag(r, 2) reads row 3 at row 5; lead(r, 1) at row 2.
+    CHECK(run_x("lag(r, 2)", "x != 5").has_value());
+    CHECK_FALSE(run_x("lag(r, 2)", "x != 3").has_value());
+    CHECK(run_x("lead(r, 1)", "x != 2").has_value());
+    CHECK_FALSE(run_x("lead(r, 1)", "x != 3").has_value());
+    // cumsum: every row from 3 on.
+    CHECK(run_x("cumsum(r)", "x < 3").has_value());
+    auto later = run_x("cumsum(r)", "x == 7");
+    REQUIRE_FALSE(later.has_value());
+    CHECK(later.error() == "panic: x is 3");
+    // fill_forward fills nothing here (no nulls after row 3), so only row 3.
+    CHECK(run_x("fill_forward(r)", "x != 3").has_value());
+    CHECK_FALSE(run_x("fill_forward(r)", "x == 3").has_value());
 }

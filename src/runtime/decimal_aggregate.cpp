@@ -183,7 +183,7 @@ auto decimal_result(DecimalType type, const std::vector<Int128>& values,
                 validity.set(g, false);
             }
         }
-        result.validity = std::move(validity);
+        result.validity = Nullness::fresh(std::move(validity));
     }
     return result;
 }
@@ -315,7 +315,7 @@ auto aggregate_decimal_column(const ir::AggSpec& agg, const ColumnEntry& entry,
                         validity.set(g, false);
                     }
                 }
-                result.validity = std::move(validity);
+                result.validity = Nullness::fresh(std::move(validity));
             }
             return result;
         }

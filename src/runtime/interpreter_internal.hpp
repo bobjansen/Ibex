@@ -1326,7 +1326,8 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
         if (entry.validity.has_value()) {
             ValidityBitmap dst_bm(rows, false);
             gather_validity_range(dst_bm, *entry.validity, idx, 0, rows);
-            output.columns.back().validity = std::move(dst_bm);
+            output.columns.back().validity =
+                Nullness::rebuilt_from(entry.validity, std::move(dst_bm));
         }
     }
 
@@ -2000,8 +2001,16 @@ enum class FloatCleanMode : std::uint8_t {
 // builtin cannot honour a partial range — see `is_range_native_expr`, which is
 // the authority on which expressions may be given one, and `evaluate_field`'s
 // own asserts for what happens if that gate and this function disagree.
+//
+// Poison is collected here: a `panic` a row reached fails the field. Until the
+// operators carry poison (plans/total-functions-plan.md, step 1b.3) this is
+// where every poisoned value is collected; `evaluate_field_carrying` returns it
+// instead, for the evaluators that apply a poison rule themselves.
 [[nodiscard]] auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
                                   const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string>;
+[[nodiscard]] auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
+                                           const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string>;
 [[nodiscard]] auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_lag,
                                         const ScalarRegistry* scalars,

@@ -328,11 +328,11 @@ TEST_CASE("inner join: a large dense Int build side fills a direct-address table
     }
     runtime::Table build;
     build.add_column("k", std::move(bk));
-    build.columns.back().validity = std::move(b_valid);
+    build.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(b_valid));
     build.add_column("bv", std::move(bv));
     runtime::Table probe;
     probe.add_column("k", std::move(pk));
-    probe.columns.back().validity = std::move(p_valid);
+    probe.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(p_valid));
     probe.add_column("pv", std::move(pv));
     runtime::TableRegistry registry;
     registry.emplace("b", std::move(build));
@@ -417,11 +417,11 @@ TEST_CASE("inner join: a small dense Int build side probes by direct address",
         std::ranges::sort(want);
         runtime::Table left;
         left.add_column("k", std::move(lk));
-        left.columns.back().validity = std::move(lk_valid);
+        left.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(lk_valid));
         left.add_column("lv", std::move(lv));
         runtime::Table right;
         right.add_column("k", std::move(rk));
-        right.columns.back().validity = std::move(rk_valid);
+        right.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(rk_valid));
         right.add_column("rv", std::move(rv));
         runtime::TableRegistry registry;
         registry.emplace("lhs", std::move(left));
@@ -572,7 +572,7 @@ TEST_CASE("chunked semi/anti join: a multi-chunk right side matches one chunk",
     }
     runtime::Table right;
     right.add_column("id", std::move(right_id));
-    right.columns[0].validity = std::move(right_valid);
+    right.columns[0].validity = ibex::runtime::Nullness::fresh(std::move(right_valid));
 
     // One definition of the answer, hand-computed from the construction above.
     const auto left_matches = [](std::int64_t id) {
@@ -674,7 +674,7 @@ TEST_CASE("chunked semi/anti join: the swapped hash build probes duplicate and n
     }
     runtime::Table left;
     left.add_column("id", std::move(left_id));
-    left.columns[0].validity = std::move(left_valid);
+    left.columns[0].validity = ibex::runtime::Nullness::fresh(std::move(left_valid));
     left.add_column("row_no", std::move(row_no));
 
     runtime::TableRegistry registry;
@@ -782,7 +782,7 @@ TEST_CASE("chunked source preserves validity across a concatenating operator",
     runtime::Table table;
     table.add_column("key", std::move(key));
     table.add_column("value", std::move(value));
-    table.columns[1].validity = std::move(valid);
+    table.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(valid));
 
     runtime::TableRegistry registry;
     registry.emplace("t", table);
@@ -818,7 +818,7 @@ TEST_CASE("chunked source preserves validity that appears only in a later chunk"
     runtime::Table table;
     table.add_column("key", std::move(key));
     table.add_column("value", std::move(value));
-    table.columns[1].validity = std::move(valid);
+    table.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(valid));
 
     runtime::TableRegistry registry;
     registry.emplace("t", table);
@@ -970,7 +970,7 @@ TEST_CASE("chunked single-column distinct migrates partitioned values on a null 
         valid.push_back(true);
         valid.push_back(false);
         valid.push_back(true);
-        nullable_entry.validity = std::move(valid);
+        nullable_entry.validity = ibex::runtime::Nullness::fresh(std::move(valid));
         nullable.columns.push_back(std::move(nullable_entry));
         chunks.push_back(std::move(nullable));
 
@@ -1017,7 +1017,7 @@ TEST_CASE("chunked single-column distinct keeps one NaN across a null-chunk migr
         valid.push_back(true);
         valid.push_back(false);
         valid.push_back(true);
-        nullable_entry.validity = std::move(valid);
+        nullable_entry.validity = ibex::runtime::Nullness::fresh(std::move(valid));
         nullable.columns.push_back(std::move(nullable_entry));
         chunks.push_back(std::move(nullable));
         return std::expected<runtime::OperatorPtr, std::string>{
@@ -1234,7 +1234,7 @@ TEST_CASE("chunked aggregate: a narrow output still emits over the whole pool",
     runtime::Table table;
     table.add_column("k", std::move(key));
     table.add_column("v", std::move(value));
-    table.columns[1].validity = std::move(valid);
+    table.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(valid));
     runtime::TableRegistry registry;
     registry.emplace("t", std::move(table));
 
@@ -1807,7 +1807,7 @@ TEST_CASE("generic group-by keys: partitioned discovery equals a hand-computed g
     t.add_column("s", std::move(s));
     t.add_column("d", std::move(d));
     t.add_column("n", std::move(n));
-    t.columns.back().validity = std::move(n_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(n_valid));
     t.add_column("q", std::move(q));
     runtime::TableRegistry registry;
     registry.emplace("t", std::move(t));
@@ -2117,7 +2117,7 @@ TEST_CASE("a streamed aggregate joins small chunks into batches with the same an
                 runtime::ColumnEntry entry;
                 entry.name = std::move(name);
                 entry.column = std::make_shared<runtime::ColumnValue>(std::move(value));
-                entry.validity = std::move(validity);
+                entry.validity = ibex::runtime::Nullness::fresh(std::move(validity));
                 chunk.columns.push_back(std::move(entry));
             };
             add("c", Column<Categorical>(dictionary, std::move(codes)), std::nullopt);
@@ -2248,7 +2248,7 @@ TEST_CASE("a streamed aggregate's batch of shared-dictionary chunks joins column
                 runtime::ColumnEntry entry;
                 entry.name = std::move(name);
                 entry.column = std::make_shared<runtime::ColumnValue>(std::move(value));
-                entry.validity = std::move(validity);
+                entry.validity = ibex::runtime::Nullness::fresh(std::move(validity));
                 chunk.columns.push_back(std::move(entry));
             };
             add("c", shared.with_codes(std::move(codes)), std::nullopt);
@@ -2360,7 +2360,7 @@ TEST_CASE("Bool group-by keys take the integer key paths", "[runtime][chunked][a
     t.add_column("c", Column<Categorical>(labels, std::move(codes)));
     t.add_column("g", std::move(g));
     t.add_column("b", std::move(b));
-    t.columns.back().validity = std::move(b_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(b_valid));
     t.add_column("bn", std::move(bn));
     t.add_column("q", std::move(q));
     runtime::TableRegistry registry;
@@ -2531,13 +2531,13 @@ TEST_CASE("packed group-by keys: nullable key columns keep the packed path",
     }
     runtime::Table t;
     t.add_column("c", Column<Categorical>(labels, std::move(codes)));
-    t.columns.back().validity = std::move(c_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(c_valid));
     t.add_column("s", std::move(s));
-    t.columns.back().validity = std::move(s_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(s_valid));
     t.add_column("a", std::move(a));
-    t.columns.back().validity = std::move(a_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(a_valid));
     t.add_column("b", std::move(b));
-    t.columns.back().validity = std::move(b_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(b_valid));
     t.add_column("q", std::move(q));
     runtime::TableRegistry registry;
     registry.emplace("t", std::move(t));
@@ -2663,7 +2663,7 @@ TEST_CASE("chunked aggregate: a nullable Categorical key keeps the dense code pa
     }
     runtime::Table t;
     t.add_column("c", Column<Categorical>(labels, std::move(codes)));
-    t.columns.back().validity = std::move(c_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(c_valid));
     t.add_column("s", std::move(s));
     t.add_column("q", std::move(q));
     runtime::TableRegistry registry;
@@ -2781,7 +2781,7 @@ TEST_CASE("chunked aggregate: a Categorical key's null group survives bitmap-fre
                 for (const bool v : *valid) {
                     bits.push_back(v);
                 }
-                key.validity = std::move(bits);
+                key.validity = ibex::runtime::Nullness::fresh(std::move(bits));
             }
             runtime::ColumnEntry value;
             value.name = "q";
@@ -2904,10 +2904,10 @@ TEST_CASE("chunked aggregate: nullable multi-key Categoricals keep the dense cel
         runtime::Table t;
         t.add_column("c", Column<Categorical>(c_labels, std::move(c_codes)));
         if (c_nullable) {
-            t.columns.back().validity = std::move(c_valid);
+            t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(c_valid));
         }
         t.add_column("d", Column<Categorical>(d_labels, std::move(d_codes)));
-        t.columns.back().validity = std::move(d_valid);
+        t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(d_valid));
         t.add_column("s", std::move(s));
         t.add_column("q", std::move(q));
         runtime::TableRegistry registry;
@@ -3020,7 +3020,7 @@ TEST_CASE("chunked aggregate: multi-key Categorical null cells survive dictionar
                 for (const bool v : valid) {
                     bits.push_back(v);
                 }
-                entry.validity = std::move(bits);
+                entry.validity = ibex::runtime::Nullness::fresh(std::move(bits));
             }
             return entry;
         }
@@ -3167,11 +3167,11 @@ TEST_CASE("packed group-by keys: null masks of many new groups are filled per ro
     }
     runtime::Table t;
     t.add_column("c", Column<Categorical>(labels, std::move(codes)));
-    t.columns.back().validity = std::move(c_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(c_valid));
     t.add_column("a", std::move(a));
-    t.columns.back().validity = std::move(a_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(a_valid));
     t.add_column("b", std::move(b));
-    t.columns.back().validity = std::move(b_valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(b_valid));
     t.add_column("q", std::move(q));
     runtime::TableRegistry registry;
     registry.emplace("t", std::move(t));
@@ -3491,7 +3491,7 @@ TEST_CASE("std, alone or beside median: the per-range moment pass skips nulls an
     t.add_column("g", g);
     t.add_column("w", wide);
     t.add_column("v", v);
-    t.columns.back().validity = std::move(valid);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(valid));
     runtime::TableRegistry registry;
     registry.emplace("t", std::move(t));
 
@@ -4436,7 +4436,7 @@ TEST_CASE("chunked aggregate: packed keys keep Categorical columns as codes acro
             };
             add("a", std::move(a));
             if (nulls) {
-                chunk.columns.back().validity = std::move(a_valid);
+                chunk.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(a_valid));
             }
             add("b", std::move(b));
             add("c", std::move(c));
@@ -4567,7 +4567,7 @@ auto register_null_scores(runtime::ExternRegistry& externs, bool first_chunk_has
                             valid.set(i, false);
                         }
                     }
-                    k.validity = std::move(valid);
+                    k.validity = ibex::runtime::Nullness::fresh(std::move(valid));
                 }
                 runtime::ColumnEntry v;
                 v.name = "v";
@@ -4706,7 +4706,7 @@ TEST_CASE("top-k ranked in place takes the stable sort's head and tail rows",
                 runtime::ColumnEntry entry;
                 entry.name = std::move(name);
                 entry.column = std::make_shared<runtime::ColumnValue>(std::move(value));
-                entry.validity = std::move(validity);
+                entry.validity = ibex::runtime::Nullness::fresh(std::move(validity));
                 chunk.columns.push_back(std::move(entry));
             };
             add("flag", std::move(flag), std::move(flag_valid));
@@ -5114,8 +5114,8 @@ TEST_CASE("sparse nullable categorical pairs retain compact code keys across chu
                 "b", Cat(dictionary.dictionary_ptr(), dictionary.index_ptr(), std::move(cb)));
             table.add_column("v", std::move(values));
             if (nullable) {
-                table.columns[0].validity = std::move(va);
-                table.columns[1].validity = std::move(vb);
+                table.columns[0].validity = ibex::runtime::Nullness::fresh(std::move(va));
+                table.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(vb));
             }
             runtime::Chunk chunk;
             chunk.columns = std::move(table.columns);
@@ -5310,7 +5310,8 @@ TEST_CASE("wide and nullable categorical discovery keeps codes when its layout c
                                                placeholder.index_ptr(), std::move(codes[c])));
                 }
                 if (!validity[c].empty()) {
-                    table.columns[c].validity = std::move(validity[c]);
+                    table.columns[c].validity =
+                        ibex::runtime::Nullness::fresh(std::move(validity[c]));
                 }
             }
             runtime::Chunk chunk;
@@ -5403,7 +5404,7 @@ TEST_CASE("generic grouping never reads a categorical null payload",
     runtime::Table table;
     table.add_column("a",
                      Cat(dictionary.dictionary_ptr(), dictionary.index_ptr(), std::move(codes)));
-    table.columns.back().validity = std::move(valid);
+    table.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(valid));
     table.add_column("b", std::move(b));
     table.add_column("f", std::move(f));
     runtime::TableRegistry registry;

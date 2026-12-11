@@ -344,7 +344,7 @@ auto with_nulls(runtime::ColumnEntry entry, std::vector<bool> valid) -> runtime:
     for (const bool v : valid) {
         bitmap.push_back(v);
     }
-    entry.validity = std::move(bitmap);
+    entry.validity = ibex::runtime::Nullness::fresh(std::move(bitmap));
     return entry;
 }
 

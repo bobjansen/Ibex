@@ -856,7 +856,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         }
                     }
                     return ComputedColumn{.column = std::move(result),
-                                          .validity = std::move(out_valid)};
+                                          .validity = Nullness::fresh(std::move(out_valid))};
                 }
             },
             *src);
@@ -915,7 +915,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         }
                     }
                     return ComputedColumn{.column = std::move(result),
-                                          .validity = std::move(out_valid)};
+                                          .validity = Nullness::fresh(std::move(out_valid))};
                 } else if constexpr (!std::is_same_v<T, std::int64_t> &&
                                      !std::is_same_v<T, double>) {
                     return std::unexpected("rolling_sum: column must be numeric (Int or Float)");
@@ -1029,7 +1029,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                     } else {
                         run_rows(should_drop, std::false_type{});
                     }
-                    return ComputedColumn{std::move(result), std::move(out_valid)};
+                    return ComputedColumn{std::move(result), Nullness::fresh(std::move(out_valid))};
                 }
             },
             *src);
@@ -1105,7 +1105,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         }
                     }
                     return ComputedColumn{.column = std::move(result),
-                                          .validity = std::move(out_valid)};
+                                          .validity = Nullness::fresh(std::move(out_valid))};
                 }
             },
             *src);
@@ -1208,7 +1208,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         run_rows(should_drop, std::false_type{});
                     }
                     return ComputedColumn{.column = std::move(result),
-                                          .validity = std::move(out_valid)};
+                                          .validity = Nullness::fresh(std::move(out_valid))};
                 }
             },
             *src);
@@ -1343,7 +1343,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                             result_values[i] = (alpha * r) + (beta * bpow(count - 1) * first);
                         }
                         return ComputedColumn{.column = std::move(result),
-                                              .validity = std::move(out_valid)};
+                                              .validity = Nullness::fresh(std::move(out_valid))};
                     }
                     double r = 0.0;
                     std::size_t lo = 0;
@@ -1450,7 +1450,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         }
                     }
                     return ComputedColumn{.column = std::move(result),
-                                          .validity = std::move(out_valid)};
+                                          .validity = Nullness::fresh(std::move(out_valid))};
                 }
             },
             *src);
@@ -1536,7 +1536,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         }
                     }
                     return ComputedColumn{.column = std::move(result),
-                                          .validity = std::move(out_valid)};
+                                          .validity = Nullness::fresh(std::move(out_valid))};
                 }
             },
             *src);
@@ -1625,7 +1625,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         }
                     }
                     return ComputedColumn{.column = std::move(result),
-                                          .validity = std::move(out_valid)};
+                                          .validity = Nullness::fresh(std::move(out_valid))};
                 }
             },
             *src);
@@ -1670,7 +1670,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                             out_valid->set(i, false);
                         }
                     }
-                    return ComputedColumn{std::move(result), std::move(out_valid)};
+                    return ComputedColumn{std::move(result), Nullness::fresh(std::move(out_valid))};
                 }
             },
             *src);
@@ -1778,7 +1778,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                 } catch (const std::length_error& e) {
                     return std::unexpected(std::string(e.what()));
                 }
-                return ComputedColumn{std::move(result), std::move(out_valid)};
+                return ComputedColumn{std::move(result), Nullness::fresh(std::move(out_valid))};
             }
         },
         *src);

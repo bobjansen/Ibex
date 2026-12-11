@@ -93,7 +93,8 @@ TEST_CASE("ChunkView exposes position, index space, and typed views", "[kernel][
 TEST_CASE("ChunkView metadata map shares columns and preserves morsel identity", "[kernel][map]") {
     runtime::Chunk chunk;
     chunk.add_column("price", Column<std::int64_t>{10, 20});
-    chunk.add_column("vol", Column<double>{1.5, 2.5}, runtime::ValidityBitmap{true, false});
+    chunk.add_column("vol", Column<double>{1.5, 2.5},
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     chunk.row_offset = 64;
     chunk.sequence = 3;
     const auto input_column = chunk.columns[1].column;
@@ -175,7 +176,7 @@ TEST_CASE("Row-local update shares the fixed-width numeric writer with scalar bi
           "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("price", Column<std::int64_t>{10, 20, 30},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     runtime::ScalarRegistry scalars;
     scalars.emplace("delta", std::int64_t{7});
     const std::vector<ir::FieldSpec> fields{
@@ -202,7 +203,7 @@ TEST_CASE("Row-local update shares the fixed-width numeric writer with scalar bi
 TEST_CASE("Row-local update writes string interpolation into a presized slab", "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("name", Column<std::string>{"a", "", "c"},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     runtime::ScalarRegistry scalars;
     scalars.emplace("suffix", std::string{"!"});
 
@@ -236,7 +237,7 @@ TEST_CASE("Row-local interpolation reads categorical dictionary codes", "[kernel
     chunk.add_column("symbol",
                      Column<Categorical>{std::vector<std::string>{"AAPL", "GOOG"},
                                          Column<Categorical>::codes_storage{1, 0, 1}},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     ir::CallExpr interpolation{.callee = "__interp", .args = {}, .named_args = {}};
     interpolation.args.push_back(
         ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::string{"sym="}}}));
@@ -258,7 +259,8 @@ TEST_CASE("Row-local interpolation reads categorical dictionary codes", "[kernel
 
 TEST_CASE("Row-local interpolation formats date and timestamp columns", "[kernel][update]") {
     runtime::Chunk chunk;
-    chunk.add_column("day", Column<Date>{Date{0}, Date{1}}, runtime::ValidityBitmap{true, false});
+    chunk.add_column("day", Column<Date>{Date{0}, Date{1}},
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     chunk.add_column("time", Column<Timestamp>{Timestamp{0}, Timestamp{1'000'000'000}});
     ir::CallExpr interpolation{.callee = "__interp", .args = {}, .named_args = {}};
     interpolation.args.push_back(
@@ -341,8 +343,9 @@ TEST_CASE("Native filter chunk gather preserves packed, variable, and nullable c
     chunk.add_column("price", Column<std::int64_t>{10, 20, 30, 40});
     chunk.add_column("enabled", Column<bool>{true, false, true, true});
     chunk.add_column("symbol", Column<std::string>{"a", "bb", "ccc", "dddd"});
-    chunk.add_column("qty", Column<std::int64_t>{1, 2, 3, 4},
-                     runtime::ValidityBitmap{true, false, true, false});
+    chunk.add_column(
+        "qty", Column<std::int64_t>{1, 2, 3, 4},
+        ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true, false}));
     const ir::Expr predicate{
         .node = ir::CompareExpr{
             .op = ir::CompareOp::Ge,
@@ -381,7 +384,7 @@ TEST_CASE("Row-local alias update overwrites keys without copying its source", "
     runtime::Chunk chunk;
     chunk.add_column("price", Column<std::int64_t>{10, 20});
     chunk.add_column("replacement", Column<std::int64_t>{30, 40},
-                     runtime::ValidityBitmap{true, false});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     chunk.set_properties(runtime::TableProperties::sorted_by({{.name = "price"}}));
     const auto replacement = chunk.columns[1].column;
     const std::vector<ir::FieldSpec> fields{
@@ -417,7 +420,7 @@ TEST_CASE("Row-local alias update keeps the time-index write guard", "[kernel][u
 TEST_CASE("Row-local fill_null writes filled payloads and clears validity", "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("value", Column<std::int64_t>{10, 0, 30},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     ir::CallExpr call{
         .callee = "fill_null",
         .args = {ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "value"}}),
@@ -457,10 +460,12 @@ TEST_CASE("Row-local fill_null validates its literal even when the source is all
 TEST_CASE("Row-local coalesce chooses the first valid source and retains all-null validity",
           "[kernel][update]") {
     runtime::Chunk chunk;
-    chunk.add_column("left", Column<std::int64_t>{10, 0, 0, 0},
-                     runtime::ValidityBitmap{true, false, false, false});
-    chunk.add_column("right", Column<std::int64_t>{0, 20, 0, 0},
-                     runtime::ValidityBitmap{false, true, false, false});
+    chunk.add_column(
+        "left", Column<std::int64_t>{10, 0, 0, 0},
+        ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, false, false}));
+    chunk.add_column(
+        "right", Column<std::int64_t>{0, 20, 0, 0},
+        ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{false, true, false, false}));
     ir::CallExpr call{.callee = "coalesce",
                       .args = {ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "left"}}),
                                ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "right"}})},
@@ -484,7 +489,8 @@ TEST_CASE("Row-local coalesce chooses the first valid source and retains all-nul
 TEST_CASE("Row-local coalesce literal fallback makes a nullable result all-valid",
           "[kernel][update]") {
     runtime::Chunk chunk;
-    chunk.add_column("value", Column<double>{1.5, 0.0}, runtime::ValidityBitmap{true, false});
+    chunk.add_column("value", Column<double>{1.5, 0.0},
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     ir::CallExpr call{.callee = "coalesce",
                       .args = {ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "value"}}),
                                ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = 7.0}})},
@@ -505,7 +511,7 @@ TEST_CASE("Row-local CASE selects fixed-width literal arms with SQL null conditi
           "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("price", Column<std::int64_t>{5, 0, -2},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     auto condition = ir::Expr{
         .node = ir::CompareExpr{
             .op = ir::CompareOp::Gt,
@@ -560,7 +566,8 @@ TEST_CASE("Row-local CASE writes string slabs from literal arms", "[kernel][upda
 TEST_CASE("Row-local CASE carries selected string-arm validity", "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("price", Column<std::int64_t>{1, 2});
-    chunk.add_column("label", Column<std::string>{"yes", ""}, runtime::ValidityBitmap{true, false});
+    chunk.add_column("label", Column<std::string>{"yes", ""},
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     auto condition = ir::Expr{
         .node = ir::CompareExpr{
             .op = ir::CompareOp::Gt,
@@ -590,7 +597,7 @@ TEST_CASE("Row-local temporal parts preserve source validity", "[kernel][update]
     chunk.add_column(
         "time",
         Column<Timestamp>{Timestamp{0}, Timestamp{3LL * 60 * 60 * 1'000'000'000}, Timestamp{0}},
-        runtime::ValidityBitmap{true, true, false});
+        ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, true, false}));
     ir::CallExpr call{.callee = "hour",
                       .args = {ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "time"}})},
                       .named_args = {}};
@@ -659,9 +666,9 @@ TEST_CASE("Row-local fixed-width binary update uses all-valid column views", "[k
 TEST_CASE("Row-local fixed-width binary update ANDs nullable input validity", "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("left", Column<std::int64_t>{2, 3, 4},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     chunk.add_column("right", Column<std::int64_t>{5, 7, 11},
-                     runtime::ValidityBitmap{true, true, false});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, true, false}));
     const std::vector<ir::FieldSpec> fields{
         {.alias = "sum",
          .expr = ir::Expr{
@@ -682,7 +689,8 @@ TEST_CASE("Row-local fixed-width binary update ANDs nullable input validity", "[
 
 TEST_CASE("Row-local double binary update preserves nullable division", "[kernel][update]") {
     runtime::Chunk chunk;
-    chunk.add_column("numerator", Column<double>{6.0, 9.0}, runtime::ValidityBitmap{true, false});
+    chunk.add_column("numerator", Column<double>{6.0, 9.0},
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     chunk.add_column("denominator", Column<double>{2.0, 3.0});
     const std::vector<ir::FieldSpec> fields{
         {.alias = "quotient",
@@ -706,7 +714,7 @@ TEST_CASE("Row-local double binary update preserves nullable division", "[kernel
 TEST_CASE("Row-local unary Double update writes a nullable whole column", "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("price", Column<double>{1.0, 4.0, 9.0},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     ir::CallExpr sqrt_call{.callee = "sqrt", .args = {}, .named_args = {}};
     sqrt_call.args.push_back(ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "price"}}));
     const std::vector<ir::FieldSpec> fields{
@@ -728,7 +736,7 @@ TEST_CASE("Row-local numeric tree composes arithmetic clips and unary transforms
           "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("price", Column<double>{4.0, 25.0, 16.0},
-                     runtime::ValidityBitmap{true, true, false});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, true, false}));
     chunk.add_column("cap", Column<double>{9.0, 9.0, 9.0});
     const auto price = [] {
         return ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "price"}});
@@ -762,7 +770,7 @@ TEST_CASE("Row-local numeric tree composes arithmetic clips and unary transforms
 TEST_CASE("Row-local string length update reads slabs and categorical codes", "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("text", Column<std::string>{"café", "日本語"},
-                     runtime::ValidityBitmap{true, false});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     Column<Categorical> category(std::vector<std::string>{"é", "plain"});
     category.push_code(0);
     category.push_code(1);
@@ -793,7 +801,7 @@ TEST_CASE("Row-local Int64 division writes Double and preserves IEEE/null semant
           "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("numerator", Column<std::int64_t>{9, 1, 8},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     chunk.add_column("denominator", Column<std::int64_t>{2, 0, 0});
     const std::vector<ir::FieldSpec> fields{
         {.alias = "quotient",
@@ -840,7 +848,8 @@ TEST_CASE("Row-local Int64 literal division writes Double", "[kernel][update]") 
 
 TEST_CASE("Row-local mixed numeric update writes Double and ANDs validity", "[kernel][update]") {
     runtime::Chunk chunk;
-    chunk.add_column("whole", Column<std::int64_t>{7, 9}, runtime::ValidityBitmap{true, false});
+    chunk.add_column("whole", Column<std::int64_t>{7, 9},
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     chunk.add_column("fraction", Column<double>{2.5, 4.0});
     const std::vector<ir::FieldSpec> fields{
         {.alias = "remainder",
@@ -884,7 +893,7 @@ TEST_CASE("Row-local Int64 and Double literal update writes Double", "[kernel][u
 TEST_CASE("Row-local comparison update packs Bool and carries 3VL validity", "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("price", Column<std::int64_t>{10, 20, 30},
-                     runtime::ValidityBitmap{true, false, true});
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true}));
     const std::vector<ir::FieldSpec> fields{
         {.alias = "expensive",
          .expr = ir::Expr{
@@ -909,7 +918,8 @@ TEST_CASE("Row-local comparison update packs Bool and carries 3VL validity", "[k
 
 TEST_CASE("Row-local Int64 literal update preserves nullable source validity", "[kernel][update]") {
     runtime::Chunk chunk;
-    chunk.add_column("price", Column<std::int64_t>{10, 20}, runtime::ValidityBitmap{true, false});
+    chunk.add_column("price", Column<std::int64_t>{10, 20},
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     const std::vector<ir::FieldSpec> fields{
         {.alias = "doubled",
          .expr = ir::Expr{
@@ -953,7 +963,8 @@ TEST_CASE("Row-local Int64 literal modulo keeps zero-divisor semantics", "[kerne
 TEST_CASE("Row-local literal update replaces a nullable column with valid values",
           "[kernel][update]") {
     runtime::Chunk chunk;
-    chunk.add_column("price", Column<std::int64_t>{10, 20}, runtime::ValidityBitmap{true, false});
+    chunk.add_column("price", Column<std::int64_t>{10, 20},
+                     ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false}));
     const std::vector<ir::FieldSpec> fields{
         {.alias = "price", .expr = ir::Expr{.node = ir::Literal{.value = std::int64_t{7}}}}};
     const runtime::ExecutionContext exec{};

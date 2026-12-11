@@ -612,10 +612,28 @@ ungrouped, would stop compiling. Staged:
       the conversion from a raw optional explicit, which makes the compiler
       list every site that builds null-ness from scratch (each needs a P1-P5
       rule); `ColResult`'s borrowed `const ValidityBitmap*`; and the lint.
-   2. `PoisonSet`, the site table, the helpers, collection points firing,
-      the debug invariants and the injection/substitution harness, with
-      `panic` producing poison in `case` and `coalesce`; SPEC §2.7 rewritten
-      to the poison rule.
+   2. **Done (2026-12-11).** `poison.hpp`: `PoisonSet`, the process-wide
+      panic site table, and the row-space helpers (`slice`, `gather`,
+      `append`, `merge` with the leftmost site winning, `keep_if`), with
+      unit tests. `Nullness` carries a `PoisonPtr`, and its conversion from a
+      raw optional is explicit: each of the ~90 places that build null-ness
+      says either `Nullness::fresh` (a kernel computed it) or
+      `Nullness::rebuilt_from(source, ..)` / `expect_unpoisoned()` (an
+      operator moved rows and does not carry poison yet, so it throws rather
+      than drop it). Morsel slicing and chunk materialization already carry
+      poison. `case` panic arms and `coalesce(.., panic)` now yield poison
+      (null plus site) instead of failing; `evaluate_field` is the
+      collection point for now and reports the first poisoned row's panic,
+      after an always-on check that the poison set is well formed and its
+      rows are null and in range. `evaluate_field_carrying` returns the
+      poison uncollected for the evaluators that apply a rule (the nested
+      `coalesce`). Behaviour is unchanged except that the panic reported is
+      the first poisoned row's rather than the first arm's. SPEC §2.7
+      states the poison rule, with the conservative current behaviour.
+      Moved to 1b.3, where they first have something to test: the
+      injection/substitution harness (poison injected at sources would only
+      hit the `rebuilt_from` guards today), `ColResult`'s borrowed
+      `const ValidityBitmap*`, and the lint.
    3. Propagation group by group, in the order of the tables above
       (null-absorbing scalars, aggregates, windows, row-local scalars), each
       with its unit tests and its P1-P5 rule attached; the injection

@@ -235,7 +235,8 @@ auto fill_null_kernel(const ir::CallExpr& call, const Table& input, std::size_t 
     if (!res) {
         return std::unexpected(res.error());
     }
-    return ComputedColumn{.column = std::move(res->column), .validity = std::move(res->validity)};
+    return ComputedColumn{.column = std::move(res->column),
+                          .validity = Nullness::fresh(std::move(res->validity))};
 }
 
 auto float_clean_kernel(const ir::CallExpr& call, const Table& input, std::size_t /*rows*/,
@@ -247,7 +248,8 @@ auto float_clean_kernel(const ir::CallExpr& call, const Table& input, std::size_
     if (!res) {
         return std::unexpected(res.error());
     }
-    return ComputedColumn{.column = std::move(res->column), .validity = std::move(res->validity)};
+    return ComputedColumn{.column = std::move(res->column),
+                          .validity = Nullness::fresh(std::move(res->validity))};
 }
 
 auto coalesce_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
@@ -442,7 +444,8 @@ auto eval_with_timezone(const ir::CallExpr& call, const Table& input)
     }
     out.set_meta(ColumnMeta{.zone = intern_zone(*zone_text), .decimal = std::nullopt});
 
-    return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
+    return ComputedColumn{.column = ColumnValue{std::move(out)},
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 auto resolve_like_arg(const ir::Expr& expr, const Table& input, const ScalarRegistry* scalars)
@@ -571,9 +574,9 @@ auto like_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
             }
         }
 
-        return ComputedColumn{
-            .column = ColumnValue{std::move(out)},
-            .validity = merge_validity(value->validity, 0, pattern->validity, 0, rows)};
+        return ComputedColumn{.column = ColumnValue{std::move(out)},
+                              .validity = Nullness::fresh(
+                                  merge_validity(value->validity, 0, pattern->validity, 0, rows))};
     };
     if (call.callee == "regex_contains" &&
         (pattern->dense || pattern->categorical || !is_fragment_regex(pattern->scalar))) {
@@ -604,11 +607,12 @@ auto broadcast_cast_result(const ScalarValue& value, bool to_int, std::size_t ro
             Column<std::int64_t> col;
             col.resize(rows, 0);
             return ComputedColumn{.column = ColumnValue{std::move(col)},
-                                  .validity = std::move(none)};
+                                  .validity = Nullness::fresh(std::move(none))};
         }
         Column<double> col;
         col.resize(rows, 0.0);
-        return ComputedColumn{.column = ColumnValue{std::move(col)}, .validity = std::move(none)};
+        return ComputedColumn{.column = ColumnValue{std::move(col)},
+                              .validity = Nullness::fresh(std::move(none))};
     }
     return ComputedColumn{.column = broadcast_scalar_column(value, rows), .validity = std::nullopt};
 }
@@ -673,7 +677,8 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
 
     if (to_int) {
         if (const auto* ints = std::get_if<Column<std::int64_t>>(&col)) {
-            return ComputedColumn{.column = *ints, .validity = std::move(out_validity)};
+            return ComputedColumn{.column = *ints,
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         if (const auto* bools = std::get_if<Column<bool>>(&col)) {
             Column<std::int64_t> out;
@@ -690,7 +695,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
                 }
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(out_validity)};
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         if (const auto* dbls = std::get_if<Column<double>>(&col)) {
             Column<std::int64_t> out;
@@ -710,7 +715,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
                 op[i] = static_cast<std::int64_t>(dp[i]);
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(out_validity)};
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         if (const auto* strs = std::get_if<Column<std::string>>(&col)) {
             Column<std::int64_t> out;
@@ -729,7 +734,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
                 op[i] = *parsed;
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(out_validity)};
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         if (const auto* decs = std::get_if<Column<Decimal>>(&col)) {
             const int scale = decimal_type_of(*decs).scale;
@@ -749,7 +754,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
                 op[i] = *whole;
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(out_validity)};
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         return std::unexpected(call.callee + "(): cannot cast non-numeric to Int");
     }
@@ -763,10 +768,11 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
             op[i] = decimal::to_double((*decs)[i].units, scale);
         }
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(out_validity)};
+                              .validity = Nullness::fresh(std::move(out_validity))};
     }
     if (const auto* dbls = std::get_if<Column<double>>(&col)) {
-        return ComputedColumn{.column = *dbls, .validity = std::move(out_validity)};
+        return ComputedColumn{.column = *dbls,
+                              .validity = Nullness::fresh(std::move(out_validity))};
     }
     if (const auto* ints = std::get_if<Column<std::int64_t>>(&col)) {
         Column<double> out;
@@ -779,7 +785,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
             }
         });
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(out_validity)};
+                              .validity = Nullness::fresh(std::move(out_validity))};
     }
     if (const auto* strs = std::get_if<Column<std::string>>(&col)) {
         Column<double> out;
@@ -798,7 +804,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
             op[i] = *parsed;
         }
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(out_validity)};
+                              .validity = Nullness::fresh(std::move(out_validity))};
     }
     return std::unexpected(call.callee + "(): cannot cast non-numeric to Float");
 }
@@ -863,7 +869,8 @@ auto floor_divmod_kernel(const ir::CallExpr& call, const Table& input, std::size
             }
         }
     }
-    return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
+    return ComputedColumn{.column = ColumnValue{std::move(out)},
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 }  // namespace
@@ -1036,7 +1043,8 @@ auto string_length_kernel(const ir::CallExpr& call, const Table& input, std::siz
     if (value->validity != nullptr) {
         validity = *value->validity;
     }
-    return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
+    return ComputedColumn{.column = ColumnValue{std::move(out)},
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 }  // namespace
@@ -1957,8 +1965,9 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                           if (!res) {
                               return std::unexpected(res.error());
                           }
-                          return ComputedColumn{.column = std::move(res->column),
-                                                .validity = std::move(res->validity)};
+                          return ComputedColumn{
+                              .column = std::move(res->column),
+                              .validity = Nullness::fresh(std::move(res->validity))};
                       }},
                   });
         m.emplace("lead", m.at("lag"));
@@ -2048,8 +2057,9 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                           if (!res) {
                               return std::unexpected(res.error());
                           }
-                          return ComputedColumn{.column = std::move(res->column),
-                                                .validity = std::move(res->validity)};
+                          return ComputedColumn{
+                              .column = std::move(res->column),
+                              .validity = Nullness::fresh(std::move(res->validity))};
                       }},
                   });
         m.emplace("fill_backward", m.at("fill_forward"));
@@ -3207,15 +3217,17 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         rows_of[arm_of[row]].push_back(row);
     }
     std::vector<std::optional<RowsValue>> values(arms + 1);
+    std::vector<std::optional<PanicSiteId>> panic_arms(arms + 1);
     for (std::size_t arm = 0; arm <= arms; ++arm) {
         const ir::Expr& value = arm < arms ? *call.args[(2 * arm) + 1] : *call.args.back();
         if (rows_of[arm].empty() || is_null_call(value)) {
             continue;  // untaken, or a NULL arm: null of the case's type
         }
         if (ir::is_panic_call(value)) {
-            // Only the rows that take an arm evaluate it, so a panic arm fails
-            // the query exactly when some row takes it.
-            return std::unexpected(panic_error(ir::panic_message(value)));
+            // A panic arm poisons the rows that take it, and only those
+            // (rule P4): they are nulls of the case's type plus poison.
+            panic_arms[arm] = intern_panic_site(ir::panic_message(value));
+            continue;
         }
         auto evaluated = eval_over_rows(value, input, range, rows_of[arm], ctx);
         if (!evaluated) {
@@ -3231,9 +3243,14 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     std::visit([&](auto& col) { col.reserve(n); }, *column);
     ValidityBitmap validity(n, true);
     bool any_null = false;
+    PoisonSet poisoned;
     // A NULL arm, or an arm no row took: a null of the case's type.
     const ScalarValue case_null{null_of_column(*column)};
     for (std::size_t row = 0; row < n; ++row) {
+        if (const auto site = panic_arms[arm_of[row]]) {
+            poisoned.rows.push_back(static_cast<std::uint32_t>(row));
+            poisoned.sites.push_back(*site);
+        }
         const auto& taken = values[arm_of[row]];
         const ScalarValue value =
             taken.has_value() ? cell_value(taken->column, taken->by_row ? row : position[row])
@@ -3248,7 +3265,9 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     }
     return ComputedColumn{
         .column = std::move(*column),
-        .validity = any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt};
+        .validity =
+            Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt,
+                     poison::make(std::move(poisoned)))};
 }
 
 // Pass all loop state by value: stores through dst must not force reloads of
@@ -3290,7 +3309,8 @@ auto unary_math_over_column(UnaryMath fn, const ColResult& arg, std::size_t n, E
             } else {
                 std::copy_n(ints->integer_view() + arg.offset, n, out.data());
             }
-            return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+            return ComputedColumn{.column = std::move(out),
+                                  .validity = Nullness::fresh(std::move(validity))};
         }
         if (type != ExprType::Double) {
             return std::nullopt;
@@ -3302,14 +3322,16 @@ auto unary_math_over_column(UnaryMath fn, const ColResult& arg, std::size_t n, E
             out.data()[i] = static_cast<double>(src[i]);
         }
         apply_unary_math(fn, out.data(), out.data(), n);
-        return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+        return ComputedColumn{.column = std::move(out),
+                              .validity = Nullness::fresh(std::move(validity))};
     }
     if (const auto* doubles = std::get_if<Column<double>>(&source);
         doubles != nullptr && type == ExprType::Double) {
         Column<double> out;
         out.resize_for_overwrite(n);
         apply_unary_math(fn, doubles->data() + arg.offset, out.data(), n);
-        return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+        return ComputedColumn{.column = std::move(out),
+                              .validity = Nullness::fresh(std::move(validity))};
     }
     return std::nullopt;
 }
@@ -3329,24 +3351,30 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         // `coalesce(a, ..., panic("m"))`: the other arguments' coalesce, and
         // the panic for the rows it leaves null. Evaluated without the panic,
         // so a row that has a value never reaches it.
+        // The rows it leaves null are poisoned by the panic; a row the rest
+        // already poisoned keeps its own, leftmost, panic (rule P1).
         std::expected<ComputedColumn, std::string> rest;
         if (call.args.size() == 2) {
-            rest = evaluate_field(*call.args.front(), input, range, ctx);
+            rest = evaluate_field_carrying(*call.args.front(), input, range, ctx);
         } else {
             ir::CallExpr others{.callee = "coalesce", .args = {}, .named_args = {}};
             others.args.assign(call.args.begin(), std::prev(call.args.end()));
-            rest = evaluate_field(ir::Expr{.node = std::move(others)}, input, range, ctx);
+            rest = evaluate_field_carrying(ir::Expr{.node = std::move(others)}, input, range, ctx);
         }
-        if (!rest) {
+        if (!rest || !rest->validity.has_value()) {
             return rest;
         }
-        if (rest->validity.has_value()) {
-            for (std::size_t row = 0; row < range.count; ++row) {
-                if (!(*rest->validity)[row]) {
-                    return std::unexpected(panic_error(ir::panic_message(*call.args.back())));
-                }
+        const PanicSiteId site = intern_panic_site(ir::panic_message(*call.args.back()));
+        PoisonSet missing;
+        for (std::size_t row = 0; row < range.count; ++row) {
+            if (!(*rest->validity)[row]) {
+                missing.rows.push_back(static_cast<std::uint32_t>(row));
+                missing.sites.push_back(site);
             }
         }
+        const std::array<PoisonPtr, 2> sources{rest->validity.poison,
+                                               poison::make(std::move(missing))};
+        rest->validity.poison = poison::merge(sources);
         return rest;
     }
     const auto* entry = find_builtin(call.callee);
@@ -3477,7 +3505,8 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     }
     return ComputedColumn{
         .column = std::move(*column),
-        .validity = any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt};
+        .validity = Nullness::fresh(any_null ? std::optional<ValidityBitmap>{std::move(validity)}
+                                             : std::nullopt)};
 }
 
 }  // namespace
@@ -3514,6 +3543,30 @@ auto borrow_or_gather_range(const ColumnEntry& entry, RowRange range) -> ColumnV
 
 auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
                     const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
+    auto field = evaluate_field_carrying(expr, input, range, ctx);
+    if (field) {
+        if (const auto& poisoned = field->validity.poison) {
+            // Cheap, so always on: it touches only the poisoned rows. A
+            // poisoned row must be null, in range, and listed once in order.
+            const bool in_range = poisoned->empty() || poisoned->rows.back() < range.count;
+            const bool null = field->validity.has_value() &&
+                              std::ranges::none_of(poisoned->rows, [&](std::uint32_t row) {
+                                  return (*field->validity)[row];
+                              });
+            if (!poisoned->well_formed() || !in_range || !null) {
+                invariant_violation("evaluate_field: malformed poison set");
+            }
+        }
+        if (auto error = collect_poison(field->validity)) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    return field;
+}
+
+auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
+                             const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string> {
     const std::size_t table_rows = input.rows();
     const bool whole = range.is_whole(table_rows);
     // Row count of the *result*. The paths that honour a partial range produce
@@ -3580,8 +3633,9 @@ auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
     // pointers by `range.begin`. It declines anything it cannot compile.
     if (auto fast = try_fast_update_numeric_expr(expr, input, range, inferred.value(), ctx.scalars);
         fast.has_value()) {
-        return ComputedColumn{.column = std::move(fast.value()),
-                              .validity = collect_expr_validity(expr, input, range)};
+        return ComputedColumn{
+            .column = std::move(fast.value()),
+            .validity = Nullness::fresh(collect_expr_validity(expr, input, range))};
     }
     if (const auto* call = std::get_if<ir::CallExpr>(&expr.node)) {
         return eval_call_columns(*call, expr, input, range, ctx, inferred.value());
@@ -3600,12 +3654,16 @@ auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
             validity =
                 gather_validity(std::optional<ValidityBitmap>{*v}, res->offset, res->offset + rows);
         }
+        // A borrowed table column carries no poison yet: poison stops at the
+        // field boundary until propagation lands (plan step 1b.3).
         return ComputedColumn{.column = gather_range(**borrowed, res->offset, res->offset + rows),
-                              .validity = std::move(validity)};
+                              .validity = Nullness::fresh(std::move(validity))};
     }
-    std::optional<ValidityBitmap> validity;
-    if (const auto* v = res->get_validity()) {
-        validity = *v;
+    Nullness validity;
+    if (res->owned_validity.has_value() || res->owned_validity.poisoned()) {
+        validity = std::move(res->owned_validity);
+    } else if (const auto* v = res->get_validity()) {
+        validity = Nullness::fresh(*v);
     }
     return ComputedColumn{.column = std::move(std::get<ColumnValue>(res->data)),
                           .validity = std::move(validity)};
@@ -3803,7 +3861,7 @@ auto eval_cumsum_cumprod_column(const ir::CallExpr& call, const Table& input, bo
             output[i] = Decimal{sum};
         }
         return ComputedColumn{.column = ColumnValue{std::move(result)},
-                              .validity = std::move(result_validity)};
+                              .validity = Nullness::fresh(std::move(result_validity))};
     }
     return std::visit(
         [&](const auto& col) -> std::expected<ComputedColumn, std::string> {

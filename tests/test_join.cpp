@@ -1062,8 +1062,8 @@ TEST_CASE("join: dense right bitmap never matches a null probe key (adopted bitm
     }
     runtime::Table lhs;
     lhs.add_column("id", std::move(left_ids));
-    lhs.columns[0].validity = runtime::ValidityBitmap::from_external(
-        bytes, bytes->data(), kOffset, static_cast<std::size_t>(kLeftRows));
+    lhs.columns[0].validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap::from_external(
+        bytes, bytes->data(), kOffset, static_cast<std::size_t>(kLeftRows)));
     runtime::Table rhs;
     rhs.add_column("id", std::move(right_ids));
     runtime::TableRegistry tables;

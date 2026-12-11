@@ -74,8 +74,9 @@ auto write_direct_update(const Chunk& input, std::string alias, std::shared_ptr<
     }
 
     Chunk output = input;
-    const ColumnEntry entry{
-        .name = std::move(alias), .column = std::move(column), .validity = std::move(validity)};
+    const ColumnEntry entry{.name = std::move(alias),
+                            .column = std::move(column),
+                            .validity = Nullness::fresh(std::move(validity))};
     if (const auto existing = view.find_column(entry.name); existing.has_value()) {
         output.columns[*existing] = entry;
     } else {
@@ -2981,7 +2982,7 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
         }
         return std::optional<ComputedColumn>{
             ComputedColumn{.column = ColumnValue{std::move(strings)},
-                           .validity = merge_range_validity(pieces, rows, grain)}};
+                           .validity = Nullness::fresh(merge_range_validity(pieces, rows, grain))}};
     }
 
     if (route.categorical.has_value()) {
@@ -3017,7 +3018,7 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                                         std::move(codes));
         return std::optional<ComputedColumn>{
             ComputedColumn{.column = ColumnValue{std::move(categorical)},
-                           .validity = merge_range_validity(pieces, rows, grain)}};
+                           .validity = Nullness::fresh(merge_range_validity(pieces, rows, grain))}};
     }
 
     // The output representation: the update's inferred type when the caller has
@@ -3172,8 +3173,9 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
             return std::unexpected(piece.error());
         }
     }
-    return std::optional<ComputedColumn>{ComputedColumn{
-        .column = std::move(out), .validity = merge_range_validity(pieces, rows, grain)}};
+    return std::optional<ComputedColumn>{
+        ComputedColumn{.column = std::move(out),
+                       .validity = Nullness::fresh(merge_range_validity(pieces, rows, grain))}};
 }
 
 namespace {

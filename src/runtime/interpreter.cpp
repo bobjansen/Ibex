@@ -520,14 +520,14 @@ void Table::add_column(std::string name, ColumnValue column) {
 void Table::add_column(std::string name, ColumnValue column, ValidityBitmap validity) {
     if (const auto it = index.find(name); it != index.end()) {
         columns[it->second].column = std::make_shared<ColumnValue>(std::move(column));
-        columns[it->second].validity = std::move(validity);
+        columns[it->second].validity = Nullness::fresh(std::move(validity));
         return;
     }
     const std::size_t pos = columns.size();
     columns.push_back(ColumnEntry{
         .name = std::move(name),
         .column = std::make_shared<ColumnValue>(std::move(column)),
-        .validity = std::move(validity),
+        .validity = Nullness::fresh(std::move(validity)),
     });
     index[columns.back().name] = pos;
 }
@@ -541,7 +541,7 @@ void Table::replace_column(std::size_t pos, ColumnValue column,
                            std::optional<ValidityBitmap> validity) {
     auto& entry = columns.at(pos);
     entry.column = std::make_shared<ColumnValue>(std::move(column));
-    entry.validity = std::move(validity);
+    entry.validity = Nullness::fresh(std::move(validity));
 }
 
 void Table::rename_column(std::size_t pos, std::string name) {
@@ -562,21 +562,26 @@ auto Table::mutable_column(std::size_t pos) -> ColumnValue& {
 }
 
 void Table::add_column_from(std::string name, const ColumnEntry& source) {
-    add_column_shared(std::move(name), source.column, source.validity);
+    // Shares the entry whole, poison included: the column moves no rows.
+    // Copy first: `source` may live in this table and be moved by the insert.
+    Nullness validity = source.validity;
+    const std::string key = name;
+    add_column_shared(std::move(name), source.column, std::nullopt);
+    columns[index.at(key)].validity = std::move(validity);
 }
 
 void Table::add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
                               std::optional<ValidityBitmap> validity) {
     if (const auto it = index.find(name); it != index.end()) {
         columns[it->second].column = std::move(column);
-        columns[it->second].validity = std::move(validity);
+        columns[it->second].validity = Nullness::fresh(std::move(validity));
         return;
     }
     const std::size_t pos = columns.size();
     columns.push_back(ColumnEntry{
         .name = std::move(name),
         .column = std::move(column),
-        .validity = std::move(validity),
+        .validity = Nullness::fresh(std::move(validity)),
     });
     index[columns.back().name] = pos;
 }

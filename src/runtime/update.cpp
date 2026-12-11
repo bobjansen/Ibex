@@ -2950,7 +2950,7 @@ auto broadcast_general_group_aggregates(const Table& staged,
             for_row_ranges(&exec, rows, [&](std::size_t lo, std::size_t hi) {
                 gather_validity_range(validity, *result->validity, indices, lo, hi);
             });
-            entry.validity = std::move(validity);
+            entry.validity = Nullness::rebuilt_from(result->validity, std::move(validity));
         }
         broadcast.push_back(std::move(entry));
     }
@@ -4066,7 +4066,8 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         }
         const auto idx_it = output.index.find(written_field_names[f]);
         if (idx_it != output.index.end()) {
-            output.columns[idx_it->second].validity = std::move(output_validity[f]);
+            output.columns[idx_it->second].validity =
+                Nullness::fresh(std::move(output_validity[f]));
         }
     }
 
@@ -4285,8 +4286,8 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
                 }
                 if (kernel::write_direct_numeric_tree_range(*plan, RowRange::whole(rows), window)) {
                     return ComputedColumn{.column = std::move(values),
-                                          .validity = collect_expr_validity(expr, direct_input,
-                                                                            RowRange::whole(rows))};
+                                          .validity = Nullness::fresh(collect_expr_validity(
+                                              expr, direct_input, RowRange::whole(rows)))};
                 }
             }
         }
@@ -4313,7 +4314,7 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         Column<Categorical> categorical(route.categorical->dictionary, route.categorical->index,
                                         std::move(codes));
         return ComputedColumn{.column = ColumnValue{std::move(categorical)},
-                              .validity = std::move(*validity)};
+                              .validity = Nullness::fresh(std::move(*validity))};
     };
 
     // Nesting: the pipeline's fused FilterUpdateProject operator calls
@@ -6114,7 +6115,8 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         }
         const auto idx_it = output.index.find(written_field_names[f]);
         if (idx_it != output.index.end()) {
-            output.columns[idx_it->second].validity = std::move(output_validity[f]);
+            output.columns[idx_it->second].validity =
+                Nullness::fresh(std::move(output_validity[f]));
         }
     }
 

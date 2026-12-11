@@ -13,6 +13,7 @@
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison.hpp>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -22,6 +23,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "interpreter_internal.hpp"
 
 using namespace ibex;
 
@@ -122,6 +125,54 @@ TEST_CASE("coalesce reaches a trailing panic only for rows null in every argumen
     auto reached = run(table + "u[update { c = coalesce(a, panic(\"a missing\")) }];");
     REQUIRE_FALSE(reached.has_value());
     CHECK(reached.error() == "panic: a missing");
+}
+
+TEST_CASE("the panic reported is the first poisoned row's", "[panic][poison]") {
+    // Row 1 (y == 0) takes the second arm and row 2 (x == 3) the first. The
+    // collected error names the earliest row in result order, not the earlier
+    // arm: serial and parallel evaluation agree on it.
+    auto first_row = run(std::string(kTable) +
+                         "t[update { r = case { x == 3 => panic(\"x is 3\"), "
+                         "y == 0 => panic(\"y is 0\"), else => x } }];");
+    REQUIRE_FALSE(first_row.has_value());
+    CHECK(first_row.error() == "panic: y is 0");
+
+    // A row the inner coalesce already poisoned keeps its own panic.
+    const std::string table = "let u = Table { a = [1, NULL], b = [NULL, NULL] };\n";
+    auto nested = run(table +
+                      "u[update { c = coalesce(coalesce(a, panic(\"inner\")), panic(\"outer\")) "
+                      "}];");
+    REQUIRE_FALSE(nested.has_value());
+    CHECK(nested.error() == "panic: inner");
+}
+
+TEST_CASE("a panic evaluates to poison until it is collected", "[panic][poison]") {
+    runtime::Table t;
+    t.add_column("x", Column<std::int64_t>{1, 2, 3});
+    t.add_column("y", Column<std::int64_t>{10, 0, 5});
+
+    ir::CallExpr call{.callee = "__case", .args = {}, .named_args = {}};
+    ir::CompareExpr is_zero{
+        .op = ir::CompareOp::Eq,
+        .left = column("y"),
+        .right = ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}})};
+    call.args.push_back(ir::make_expr_ptr(ir::Expr{.node = std::move(is_zero)}));
+    call.args.push_back(ir::make_expr_ptr(panic_expr("zero divisor")));
+    call.args.push_back(column("x"));
+    const ir::Expr expr{.node = std::move(call)};
+
+    const runtime::ColumnEvalCtx ctx{};
+    auto carried = runtime::evaluate_field_carrying(expr, t, runtime::RowRange::whole(3), ctx);
+    REQUIRE(carried.has_value());
+    REQUIRE(carried->validity.poisoned());
+    CHECK(carried->validity.poison->rows == std::vector<std::uint32_t>{1});
+    REQUIRE(carried->validity.has_value());
+    CHECK_FALSE((*carried->validity)[1]);
+    CHECK(runtime::panic_site(carried->validity.poison->sites.front()).message == "zero divisor");
+
+    auto collected = runtime::evaluate_field(expr, t, runtime::RowRange::whole(3), ctx);
+    REQUIRE_FALSE(collected.has_value());
+    CHECK(collected.error() == "panic: zero divisor");
 }
 
 TEST_CASE("panic takes its type from its context", "[panic][types]") {

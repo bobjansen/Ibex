@@ -142,7 +142,7 @@ TEST_CASE("dictionary unification never reads a null row's code",
     runtime::ValidityBitmap valid;
     valid.push_back(false);
     valid.push_back(true);
-    second.columns[0].validity = std::move(valid);
+    second.columns[0].validity = ibex::runtime::Nullness::fresh(std::move(valid));
     chunks.push_back(std::move(second));
 
     auto out =

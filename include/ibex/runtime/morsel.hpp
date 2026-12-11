@@ -90,6 +90,12 @@ struct TableRangeMorsel {
     return out;
 }
 
+/// Rows `[begin, end)` of a column's null-ness: its validity and its poison.
+[[nodiscard]] inline auto slice_nullness(const Nullness& src, std::size_t begin,
+                                         std::size_t end) -> Nullness {
+    return Nullness(gather_validity(src, begin, end), poison::slice(src.poison, begin, end));
+}
+
 /// Materialize rows `[begin, end)` of `input` as a chunk stamped with its
 /// morsel identity (`sequence`, and `row_offset = begin`).
 ///
@@ -106,7 +112,7 @@ struct TableRangeMorsel {
         chunk.columns.push_back(ColumnEntry{
             .name = entry.name,
             .column = std::make_shared<ColumnValue>(gather_range(*entry.column, begin, end)),
-            .validity = gather_validity(entry.validity, begin, end),
+            .validity = slice_nullness(entry.validity, begin, end),
         });
     }
     if (input.columns.empty()) {

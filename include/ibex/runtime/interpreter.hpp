@@ -14,6 +14,7 @@
 #include <ibex/runtime/aggregate_phase_policy.hpp>
 #include <ibex/runtime/join_threshold_policy.hpp>
 #include <ibex/runtime/operator_grain_policy.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -426,29 +427,81 @@ class ValidityBitmap {
     }
 };
 
-/// A column's null-ness: its validity bitmap (`nullopt`: every row is valid).
+/// A column's null-ness: its validity bitmap (`nullopt`: every row is valid)
+/// and its poison (`nullptr`: none), which travel together.
 ///
-/// Its own type, not a bare `std::optional<ValidityBitmap>`, so that what
-/// travels with validity travels in one value: the poison set of
-/// `plans/total-functions-plan.md` ("Poison values") joins it here, and every
-/// helper that gathers, slices or appends validity then carries it too. For
-/// now it is exactly the optional it derives from, and converts to and from
-/// one freely.
+/// Every poisoned row is also null in the bitmap (plans/total-functions-plan.md,
+/// "Poison values"), so code that knows nothing of poison reads a poisoned
+/// cell as a null and never its payload. What such code must not do is build
+/// a column's null-ness afresh from another column's bitmap, which would drop
+/// that column's poison. So a `Nullness` is never made implicitly from a bare
+/// bitmap: `Nullness::fresh` spells out "a kernel computed this validity",
+/// whose poison the caller applies by rule, and the helpers below (`slice`,
+/// `gather_nullness`, `append_nullness`) carry poison wherever rows move.
 class Nullness : public std::optional<ValidityBitmap> {
    public:
     using Base = std::optional<ValidityBitmap>;
-    using Base::Base;
-    using Base::operator=;
+
+    PoisonPtr poison;
 
     Nullness() = default;
-    // NOLINTBEGIN(google-explicit-constructor,hicpp-explicit-conversions):
-    // a drop-in for the optional it replaces, which converts implicitly.
-    Nullness(const Base& other) : Base(other) {}
-    Nullness(Base&& other) noexcept : Base(std::move(other)) {}
-    // NOLINTEND(google-explicit-constructor,hicpp-explicit-conversions)
+    // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions): "all valid".
+    Nullness(std::nullopt_t) noexcept {}
+    explicit Nullness(Base validity, PoisonPtr poisoned = nullptr) noexcept
+        : Base(std::move(validity)), poison(std::move(poisoned)) {}
+
+    /// Validity a kernel computed, with no poison of its own: the caller adds
+    /// the output's poison from its inputs by the function's rule.
+    [[nodiscard]] static auto fresh(Base validity) -> Nullness {
+        return Nullness(std::move(validity));
+    }
+    [[nodiscard]] static auto fresh(ValidityBitmap validity) -> Nullness {
+        return Nullness(Base(std::move(validity)));
+    }
+    [[nodiscard]] static auto fresh(const std::vector<bool>& validity) -> Nullness {
+        return fresh(ValidityBitmap(validity));
+    }
+
+    /// Validity an operator rebuilt from `source`'s, moving rows, without
+    /// carrying `source`'s poison yet. Fails loudly rather than drop poison:
+    /// every caller is a place the poison work (plans/total-functions-plan.md,
+    /// step 1b.3) still has to teach to carry it.
+    [[nodiscard]] static auto rebuilt_from(const Nullness& source, Base validity) -> Nullness {
+        source.expect_unpoisoned();
+        return Nullness(std::move(validity));
+    }
+    [[nodiscard]] static auto rebuilt_from(const Nullness& source,
+                                           ValidityBitmap validity) -> Nullness {
+        return rebuilt_from(source, Base(std::move(validity)));
+    }
+
+    /// All rows valid and none poisoned.
+    void reset() noexcept {
+        Base::reset();
+        poison.reset();
+    }
+
+    [[nodiscard]] auto validity() const noexcept -> const Base& { return *this; }
+    [[nodiscard]] auto poisoned() const noexcept -> bool { return poison != nullptr; }
+
+    /// Throws if poisoned: for an operator that moves rows and does not carry
+    /// poison yet (step 1b.3), so poison is never silently dropped.
+    void expect_unpoisoned() const {
+        if (poison != nullptr) {
+            throw std::logic_error("poison reached an operator that does not carry it yet");
+        }
+    }
 };
-static_assert(sizeof(Nullness) == sizeof(std::optional<ValidityBitmap>),
-              "Nullness adds no state until the poison set joins it");
+
+/// Collection (plans/total-functions-plan.md, "Collection"): the error a
+/// poisoned column raises where its values are needed, naming the panic of
+/// its first poisoned row; nullopt when it holds no poison.
+[[nodiscard]] inline auto collect_poison(const Nullness& nullness) -> std::optional<std::string> {
+    if (nullness.poison == nullptr || nullness.poison->empty()) {
+        return std::nullopt;
+    }
+    return panic_error(panic_site(nullness.poison->sites.front()).message);
+}
 
 struct ColumnEntry {
     std::string name;
@@ -1391,11 +1444,6 @@ inline constexpr std::string_view kUntypedNullError =
 inline constexpr std::string_view kUntypedPanicError =
     "panic(...) has no type of its own: use it as a `case` value arm or as the last "
     "argument of `coalesce`";
-
-/// The runtime error a reached `panic("message")` raises.
-[[nodiscard]] inline auto panic_error(std::string_view message) -> std::string {
-    return "panic: " + std::string(message);
-}
 
 /// The type `expr` would have as a scalar, as a null of that type: what
 /// `case { c => 1, else => NULL }` is when it takes the NULL arm. An error

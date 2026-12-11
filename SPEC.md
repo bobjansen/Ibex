@@ -423,9 +423,11 @@ type (`[Float64(NULL), Float64(NULL)]` is a Float64 column of nulls).
 
 ### 2.7 `panic`
 
-`panic("message")` fails the query with the runtime error `panic: message`
-when a row reaches it. It is the way to say "this cannot happen" where Ibex
-cannot prove it, and to choose failure over a silent null or infinity:
+`panic("message")` marks a value that must never be used. A row that reaches
+it gets a **poisoned** value instead of a result, and the query fails with the
+runtime error `panic: message` when a poisoned value is **collected**. It is
+the way to say "this cannot happen" where Ibex cannot prove it, and to choose
+failure over a silent null or infinity:
 
 ```
 trades[update { ret = case { prev == 0.0 => panic("zero previous price"),
@@ -438,22 +440,35 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   (`else` included) and as the **last** argument of `coalesce`. Anywhere else
   it is a type error, checked before any row runs. At least one `case` arm must
   give a value that is not `NULL` or `panic`.
-- **When it fires.** Only a row that reaches it fails the query: a row reaches a
-  `case` arm when it takes that arm, and the last argument of `coalesce` when
-  every other argument is null for that row. A query whose rows never reach a
+- **What it yields.** A row reaches a `case` arm when it takes that arm, and the
+  last argument of `coalesce` when every other argument is null for that row.
+  Those rows, and only those, are poisoned. A query whose rows never reach a
   `panic`, including one over no rows, runs as if it were not there, and the
   result is never null on its account (`coalesce(x, panic("..."))` is a
   never-null column).
-- **The message** is a string literal. When several rows reach a `panic`, which
-  one is reported first is unspecified; the query fails either way.
-- **Operators.** Both operands of `&&` and `||` are evaluated on every row, so
-  `filter y != 0 && case { y == 0 => panic("..."), else => true }` fails on the
-  rows where `y == 0`. To guard a `panic` with a predicate, put the guard in an
-  earlier `filter`, or in an earlier `case` arm.
-- **Optimization.** Plan rewrites never change which rows reach a `panic`: a
+- **Propagation.** A value computed from a poisoned value is poisoned, unless
+  the computation does not depend on it: `false && p` is `false` and
+  `true || p` is `true`; an untaken `case` arm and a `coalesce` argument after
+  the first non-null one are not used. A filter keeps a row whose predicate is
+  poisoned, as a poisoned row.
+- **Collection.** The query fails when a poisoned value (or a poisoned row)
+  reaches the result, a sink, an extern call, an export, a place a value must
+  be present (`scalar`, a row count, a window size), or a key (join, `by`,
+  `order`, `distinct`). A poisoned value that is filtered away, projected
+  away, or never read does not fail the query.
+- **The message** is a string literal. When several poisoned values are
+  collected, the one reported is the first in result order.
+- **Current implementation.** Propagation through operators is being built
+  (plans/total-functions-plan.md, steps 1b.3 to 1b.5). Until then every
+  computed column is a collection point, so a `panic` fails the query when a
+  row reaches it, and plan rewrites do not change which rows reach one: a
   filter is not moved below an `update` that holds one, a predicate holding one
   is not merged into the filter below it, pushed below a join, or fused with a
-  `head`/`tail`. A column holding one is computed even when nothing reads it.
+  `head`/`tail`, and a column holding one is computed even when nothing reads
+  it. Both operands of `&&` and `||` are evaluated on every row, so
+  `filter y != 0 && case { y == 0 => panic("..."), else => true }` still fails
+  on the rows where `y == 0`; put such a guard in an earlier `filter` or an
+  earlier `case` arm.
 
 ---
 

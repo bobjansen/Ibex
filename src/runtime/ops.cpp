@@ -816,11 +816,12 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
             },
             dst_col);
 
+        src.columns[ci].validity.expect_unpoisoned();
         const bool null = runtime::is_null(src.columns[ci], row);
         auto& validity = dst.columns[ci].validity;
         if (null) {
             if (!validity.has_value()) {
-                validity = runtime::ValidityBitmap(prev_size, true);
+                validity = runtime::Nullness::fresh(runtime::ValidityBitmap(prev_size, true));
             }
             validity.value().push_back(false);
         } else if (validity.has_value()) {

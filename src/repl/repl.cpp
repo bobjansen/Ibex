@@ -40,6 +40,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/interrupt.hpp>
 #include <ibex/runtime/lazy_table.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/table_format.hpp>
 #include <ibex/runtime/warnings.hpp>
@@ -3854,6 +3855,13 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
             } else {
                 out.add_column(col_def.name, std::move(column));
             }
+            if (std::holds_alternative<parser::ArrayLiteralExpr>(col_def.expr->node)) {
+                // A literal is a source: the testing hook poisons (or
+                // substitutes) its cells when IBEX_POISON_INJECT is set. The
+                // table is bound or returned whole, so its poison is carried
+                // to whichever read collects it.
+                (void)runtime::inject_source_poison(out, col_def.name, true);
+            }
         }
         return out;
     }
@@ -6776,6 +6784,12 @@ void collect_shared_plan_max_id(const ir::Node& node, std::uint64_t& out) {
     for (auto& [name, table] : detail::narrow_demanded_tables(demand, tables)) {
         tables.insert_or_assign(name, std::move(table));
     }
+    // Marked on the plan as it runs, after the passes above rewrote it: the
+    // fields and operators that carry poison, and what each scan of a bound
+    // poisoned table passes on to them (a statement's caller marked the plan
+    // before those passes; marking again is idempotent).
+    const ir::SourcePoison poisoned_sources = source_poison(*rewritten, tables);
+    ir::mark_poison_carrying(*rewritten, &poisoned_sources);
     if (chunk_sink != nullptr) {
         if (auto streamed = runtime::interpret_chunks(*rewritten, tables, &scalars, &externs, exec,
                                                       *chunk_sink);
@@ -7204,9 +7218,11 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
                script->shared_bindings[next_shared].position < position) {
             auto& shared = script->shared_bindings[next_shared++];
             const bool root_order_insensitive = shared_order_insensitive.at(shared.name);
-            auto table =
-                optimize_and_execute_plan(std::move(shared.plan), base_tables, lazy_callees,
-                                          externs, scalars, root_order_insensitive);
+            // A binding holds its table's poison: each later read collects
+            // only the poison it reaches, as on the statement path.
+            auto table = optimize_and_execute_plan(std::move(shared.plan), base_tables,
+                                                   lazy_callees, externs, scalars,
+                                                   root_order_insensitive, {}, nullptr, true);
             if (!table.has_value()) {
                 ibex::formatting::print("error: {}\n", table.error());
                 return false;

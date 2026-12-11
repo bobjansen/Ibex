@@ -6379,6 +6379,22 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
     return out;
 }
 
+auto group_rows_of(const Table& input, const std::vector<ir::ColumnRef>& group_by,
+                   const ExecutionContext& exec)
+    -> std::expected<std::vector<std::vector<std::size_t>>, std::string> {
+    auto plan = make_grouped_row_plan(input, group_by, exec);
+    if (!plan.has_value()) {
+        return std::unexpected(std::move(plan.error()));
+    }
+    std::vector<std::vector<std::size_t>> out(plan->rows.group_count());
+    for (std::size_t g = 0; g < out.size(); ++g) {
+        const auto rows = plan->rows[g];
+        out[g].assign(rows.begin(), rows.end());
+        std::ranges::sort(out[g]);
+    }
+    return out;
+}
+
 auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                           const std::vector<ir::ColumnRef>& group_by, const ScalarRegistry* scalars,
                           const ExternRegistry* externs, const ExecutionContext& exec)

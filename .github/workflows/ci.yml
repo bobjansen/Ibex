@@ -246,10 +246,14 @@ jobs:
       # parquet off — every case is an in-memory Table, so no Arrow link needed).
       # Each case is compiled and its generated output compared row-for-row
       # against the interpreter; a mismatch fails the build.
+      # With three poison-injection seeds (tests/parity/cases/README.md): each
+      # case also runs with its literals poisoned, and a result that survives
+      # must not depend on the poisoned cells.
       - name: Interpreter-codegen parity
         env:
           BUILD_DIR: build
           CXX: clang++-18
+          PARITY_INJECT_SEEDS: 3
         run: ./tests/parity/run_parity.sh
 
   clang-tidy:

@@ -115,6 +115,18 @@ trap cleanup EXIT
 # ibex_compile must still reject it (a marker that has gone stale fails the
 # suite so it gets deleted). An unmarked case that does not transpile fails with
 # instructions.
+# PARITY_INJECT_SEEDS=N also runs every case with its Table literals
+# poisoned (IBEX_POISON_INJECT); the cases are then compiled marking their
+# literals as possible poison sources, as the interpreter marks them.
+INJECT_SPECS=()
+INJECT_COMPILE_FLAGS=()
+if ((${PARITY_INJECT_SEEDS:-0} > 0)); then
+    INJECT_COMPILE_FLAGS=(--poison-literals)
+    for ((seed = 1; seed <= PARITY_INJECT_SEEDS; ++seed)); do
+        INJECT_SPECS+=("$seed,cells" "$seed,columns")
+    done
+fi
+
 fail=0
 for case_file in "$CASES_DIR"/*.ibex; do
     name="$(basename "${case_file%.ibex}")"
@@ -145,7 +157,8 @@ for case_file in "$CASES_DIR"/*.ibex; do
         continue
     fi
 
-    if ! "$IBEX_COMPILE" "$case_file" --table-entry-point -o "$cpp_file" 2>"$compile_err"; then
+    if ! "$IBEX_COMPILE" "$case_file" --table-entry-point ${INJECT_COMPILE_FLAGS[@]+"${INJECT_COMPILE_FLAGS[@]}"} \
+        -o "$cpp_file" 2>"$compile_err"; then
         echo "parity: $name does not transpile —" >&2
         sed 's/^/    /' "$compile_err" >&2
         echo "    fix ibex_compile, or add tests/parity/cases/$name.unsupported" >&2
@@ -166,6 +179,16 @@ for case_file in "$CASES_DIR"/*.ibex; do
         fail=1
     else
         echo "parity ok: $name"
+    fi
+    # Poison injection (PARITY_INJECT_SEEDS=N): the case's literals poisoned
+    # by seeds 1..N, cell by cell and whole columns. See structured_runner.cpp.
+    if ((${#INJECT_SPECS[@]})) && ((${#expected_error[@]} == 0)); then
+        if ! "$bin_file" "$case_file" @inject "${INJECT_SPECS[@]}"; then
+            echo "parity injection mismatch: $name" >&2
+            fail=1
+        else
+            echo "parity injection ok: $name"
+        fi
     fi
     rm -f "$bin_file"
 done

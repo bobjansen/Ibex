@@ -4427,7 +4427,32 @@ TEST_CASE("REPL let bindings hold poison for each read to collect", "[repl][pois
     // A read that is not a plan evaluates the binding, which collects.
     fails("scalar(u[filter x == 2], \"r\");");
     CHECK(session.execute("scalar(u[filter x == 3], \"r\");").ok);
-    // An operator that does not carry poison yet collects it where it scans.
-    fails("u[head 1];");
+    // head keeps each kept row's poison; a filter that reads it collects.
+    CHECK(rows("u[head 1];") == 1);
+    fails("u[head 2];");
     fails("u[filter r > 10];");
+}
+
+TEST_CASE("Whole-script planning keeps a binding's poison for each read to collect",
+          "[repl][lazy][planner][poison]") {
+    std::vector<std::vector<std::string>> decode_calls;
+    ibex::runtime::ExternRegistry registry;
+    register_recording_lazy_source(registry, decode_calls);
+    // read_fake: a = 1, 2, 3 and b = 10, 20, 30. `p` is read twice, so it is
+    // a shared binding: it runs on its own and holds its poison (a == 2).
+    const auto script = [](std::string_view result) {
+        return std::string{R"(
+extern fn read_fake() -> DataFrame from "fake.hpp";
+let rows = read_fake();
+let p = rows[update { r = case { a == 2 => panic("a is 2"), else => b } }];
+)"} + std::string{result} +
+               "\n";
+    };
+    const std::string kept = script("rbind(p[filter a == 1], p[filter a == 3]);");
+    CHECK(capture_planner_line(kept, registry) == "planner: whole-script");
+    CHECK(ibex::repl::execute_script(kept, registry));
+    CHECK(ibex::repl::execute_script(
+        script("rbind(p[filter a == 1][select { a }], p[select { a }]);"), registry));
+    CHECK_FALSE(
+        ibex::repl::execute_script(script("rbind(p[filter a == 1], p[filter a == 2]);"), registry));
 }

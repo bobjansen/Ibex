@@ -193,4 +193,38 @@ auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind ki
     return out;
 }
 
+auto select_rows_carrying_poison(const Table& input, const RowSelectionRunner& select)
+    -> std::expected<Table, std::string> {
+    constexpr const char* kRow = "\x1fpoison_row";
+    std::vector<PoisonPtr> poison;
+    Table clean = set_poison_aside(input, kRow, poison);
+    if (clean.find_entry(kRow) == nullptr) {
+        return select(std::move(clean));
+    }
+    auto selected = select(std::move(clean));
+    if (!selected.has_value()) {
+        return selected;
+    }
+    const auto* ids = selected->find_entry(kRow);
+    if (ids == nullptr) {
+        return std::unexpected("internal: a row selection dropped its row ids");
+    }
+    const std::vector<std::size_t> rows = row_ids(*ids);
+    Table out;
+    out.set_properties(selected->properties());
+    for (const auto& entry : selected->columns) {
+        if (entry.name == kRow) {
+            continue;
+        }
+        Nullness validity = entry.validity;
+        if (const auto it = input.index.find(entry.name); it != input.index.end()) {
+            if (const auto& from = poison[it->second]; from != nullptr) {
+                validity.poison = poison::gather(from, std::span<const std::size_t>(rows));
+            }
+        }
+        out.add_column_shared(entry.name, entry.column, std::move(validity));
+    }
+    return out;
+}
+
 }  // namespace ibex::runtime

@@ -47,6 +47,26 @@ marker's first line (for example `panic: zero divisor`). A case that succeeds,
 or fails with another error, on either side is a mismatch. The `panic_*` cases
 use this; `panic_untaken` is the matching case that must run.
 
+## Poison injection — `PARITY_INJECT_SEEDS=N`
+
+With `PARITY_INJECT_SEEDS=N`, every case that does not have a `.fails`
+marker also runs with its `Table { }` literals poisoned by the testing hook
+(`IBEX_POISON_INJECT`, `include/ibex/runtime/poison_inject.hpp`): for each
+seed 1..N, a fifth of the cells, then half the columns whole. The cases are
+then compiled with `ibex_compile --poison-literals`, which marks the plan as
+the interpreter marks it when the hook is on. For each injection
+`structured_runner` checks that:
+
+- the interpreter and the transpiled program agree: both fail on the same
+  injected panic, or both give the same table;
+- a table they give does not depend on the poisoned cells: the interpreter
+  gives the same table with those cells left as they were, nulled, and given
+  other values (Int64, Float64 and Bool columns). A kernel that drops poison
+  it should have collected usually lets one of those change the result.
+
+CI runs it with three seeds. To run one case: `PARITY_INJECT_SEEDS=3
+PARITY_CASE=<name> BUILD_DIR=build tests/parity/run_parity.sh`.
+
 ## `../effect_cases/` — scripts whose statement order is the point
 
 Scripts with effects (`csv::write(...)` between two reads) cannot be compared by

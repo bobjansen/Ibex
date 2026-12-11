@@ -65,7 +65,11 @@ auto materialize_operator(OperatorPtr op) -> std::expected<Table, std::string> {
     // over this while losing that overlap (q19 +1.9%, q14 +0.8%).
     (void)pipeline_executor_detail::unbatch_pipeline_output(*op);
     MaterializeOperator sink{std::move(op)};
-    return sink.run();
+    auto table = sink.run();
+    if (table.has_value()) {
+        check_poison_invariants(*table, "materialize_operator");
+    }
+    return table;
 }
 
 auto drain_operator_chunks(OperatorPtr op, const TableChunkSink& sink)
@@ -1133,6 +1137,13 @@ auto feeds_poison_breaker(const ir::Node& node) -> bool {
         if (at->kind() == ir::NodeKind::Join) {
             return ir::node_cast<ir::JoinNode>(*at).carry_poison();
         }
+        if (at->kind() == ir::NodeKind::Update &&
+            ir::node_cast<ir::UpdateNode>(*at).carry_poison()) {
+            return true;
+        }
+        if (at->kind() == ir::NodeKind::Window) {
+            return ir::node_cast<ir::WindowNode>(*at).carry_poison();
+        }
         const auto kind = at->kind();
         if ((kind != ir::NodeKind::Filter && kind != ir::NodeKind::Project &&
              kind != ir::NodeKind::Rename && kind != ir::NodeKind::Update) ||
@@ -1200,10 +1211,56 @@ auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
     return make_table_source(std::move(*output));
 }
 
+/// A grouped update whose input or fields may hold poison: its input
+/// materialized, then `grouped_update_carrying_poison`.
+auto build_poison_grouped_update(const ir::UpdateNode& update, const TableRegistry& registry,
+                                 const ScalarRegistry* scalars, const ExternRegistry* externs,
+                                 const ExecutionContext& exec)
+    -> std::expected<OperatorPtr, std::string> {
+    auto input = materialize_plan(*update.children().front(), registry, scalars, externs, exec);
+    if (!input.has_value()) {
+        return std::unexpected(std::move(input.error()));
+    }
+    auto output = grouped_update_carrying_poison(std::move(*input), update, scalars, externs, exec);
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    return make_table_source(std::move(*output));
+}
+
+/// A `window` clause whose update's input or fields may hold poison: its
+/// source materialized, then `window_update_carrying_poison`.
+auto build_poison_window(const ir::WindowNode& window, const TableRegistry& registry,
+                         const ScalarRegistry* scalars, const ExternRegistry* externs,
+                         const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
+    const auto& update = ir::node_cast<ir::UpdateNode>(*window.children().front());
+    auto source = materialize_plan(*update.children().front(), registry, scalars, externs, exec);
+    if (!source.has_value()) {
+        return std::unexpected(std::move(source.error()));
+    }
+    auto output =
+        window_update_carrying_poison(std::move(*source), window, update, scalars, externs, exec);
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    return make_table_source(std::move(*output));
+}
+
 auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
                          const ScalarRegistry* scalars, const ExternRegistry* externs,
                          const ExecutionContext& exec, ModelResult* model_out)
     -> std::expected<OperatorPtr, std::string> {
+    if (node.kind() == ir::NodeKind::Window && ir::node_cast<ir::WindowNode>(node).carry_poison() &&
+        node.children().size() == 1 && node.children().front()->kind() == ir::NodeKind::Update &&
+        node.children().front()->children().size() == 1) {
+        return build_poison_window(ir::node_cast<ir::WindowNode>(node), registry, scalars, externs,
+                                   exec);
+    }
+    if (node.kind() == ir::NodeKind::Update && ir::node_cast<ir::UpdateNode>(node).carry_poison() &&
+        node.children().size() == 1) {
+        return build_poison_grouped_update(ir::node_cast<ir::UpdateNode>(node), registry, scalars,
+                                           externs, exec);
+    }
     if (node.kind() == ir::NodeKind::Join && ir::node_cast<ir::JoinNode>(node).carry_poison() &&
         node.children().size() == 2) {
         return build_poison_join(ir::node_cast<ir::JoinNode>(node), registry, scalars, externs,

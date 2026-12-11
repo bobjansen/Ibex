@@ -5,22 +5,140 @@
 #include <ibex/parser/parser.hpp>
 #include <ibex/parser/scalar_bindings.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/table_compare.hpp>
 
-#include <fstream>
-#include <iostream>
+#include <cstddef>
 #include <exception>
+#include <expected>
+#include <fstream>
+#include <functional>
+#include <iostream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <utility>
 
 ibex::runtime::Table ibex_generated_execute();
 
+namespace {
+
+using Run = std::expected<ibex::runtime::Table, std::string>;
+
+auto run_transpiled() -> Run {
+    try {
+        return ibex_generated_execute();
+    } catch (const std::exception& error) {
+        return std::unexpected(std::string(error.what()));
+    }
+}
+
+/// `table` with each all-valid bitmap dropped: a substitution can change
+/// which kernel built a column, and so whether it carries a bitmap with no
+/// null in it, without changing a value.
+auto without_empty_bitmaps(ibex::runtime::Table table) -> ibex::runtime::Table {
+    for (auto& entry : table.columns) {
+        if (!entry.validity.has_value() || entry.validity.poisoned()) {
+            continue;
+        }
+        const auto& bits = *entry.validity;
+        bool any_null = false;
+        for (std::size_t i = 0; i < bits.size() && !any_null; ++i) {
+            any_null = !bits[i];
+        }
+        if (!any_null) {
+            entry.validity = std::nullopt;
+        }
+    }
+    return table;
+}
+
+/// Poison injection (`@inject <seed,scope>...`, plans/total-functions-plan.md
+/// "Testing"): with the case's literals poisoned, the interpreter and the
+/// transpiled program must agree, failing on the same injected panic or
+/// giving the same table; and a table they give must not depend on the
+/// poisoned cells, so it must equal the case's result with those cells
+/// left as they were, nulled, or given other values.
+auto check_injection(const std::string& spec, const std::function<Run()>& interpret,
+                     int& collected) -> bool {
+    using ibex::runtime::PoisonInjection;
+    auto injection = ibex::runtime::parse_poison_injection(spec);
+    if (!injection.has_value()) {
+        std::cerr << "bad injection '" << spec << "'\n";
+        return false;
+    }
+    const auto with = [&](std::optional<PoisonInjection> active, const auto& run) {
+        ibex::runtime::set_poison_injection(active);
+        return run();
+    };
+    injection->mode = PoisonInjection::Mode::Poison;
+    const Run poisoned = with(injection, interpret);
+    const Run transpiled = with(injection, run_transpiled);
+    const std::string where = "[" + spec + "] ";
+    if (!poisoned) {
+        // The panic itself, without what a caller prefixed it with (a scalar
+        // `let` names itself).
+        const auto at = poisoned.error().find("panic: injected");
+        if (at == std::string::npos) {
+            std::cerr << where
+                      << "interpreter: failed other than on an injected panic: " << poisoned.error()
+                      << '\n';
+            return false;
+        }
+        if (transpiled) {
+            std::cerr << where << "transpiled: succeeded where the interpreter collected "
+                      << poisoned.error() << '\n';
+            return false;
+        }
+        if (!transpiled.error().contains(poisoned.error().substr(at))) {
+            std::cerr << where << "transpiled: collected '" << transpiled.error()
+                      << "', the interpreter '" << poisoned.error() << "'\n";
+            return false;
+        }
+        ++collected;
+        return true;
+    }
+    if (!transpiled) {
+        std::cerr << where << "transpiled: failed (" << transpiled.error()
+                  << ") where the interpreter succeeded\n";
+        return false;
+    }
+    if (auto mismatch = ibex::runtime::compare_tables(*poisoned, *transpiled)) {
+        std::cerr << where << "transpiled differs: " << mismatch->message() << '\n';
+        return false;
+    }
+    const auto substituted = [&](std::optional<PoisonInjection> active, const char* what) {
+        const Run run = with(active, interpret);
+        if (!run) {
+            std::cerr << where << "with the poisoned cells " << what
+                      << ", the interpreter failed: " << run.error() << '\n';
+            return false;
+        }
+        if (auto mismatch = ibex::runtime::compare_tables(without_empty_bitmaps(*poisoned),
+                                                          without_empty_bitmaps(*run))) {
+            std::cerr << where << "the result depends on the poisoned cells (" << what
+                      << "): " << mismatch->message() << '\n';
+            return false;
+        }
+        return true;
+    };
+    auto nulled = *injection;
+    nulled.mode = PoisonInjection::Mode::Null;
+    auto valued = *injection;
+    valued.mode = PoisonInjection::Mode::Value;
+    return substituted(std::nullopt, "left as they were") && substituted(nulled, "nulled") &&
+           substituted(valued, "given other values");
+}
+
+}  // namespace
+
 // With a second argument, the case must fail: the interpreter and the
 // transpiled program must both report an error containing that text (a
-// `<name>.fails` marker, see cases/README.md).
+// `<name>.fails` marker, see cases/README.md). `@inject <seed,scope>...`
+// instead runs the poison-injection checks (`check_injection`).
 auto main(int argc, char* const* argv) -> int {
-    if (argc != 2 && argc != 3)
+    const bool inject = argc >= 4 && std::string(argv[2]) == "@inject";
+    if (argc != 2 && argc != 3 && !inject)
         return 2;
     const std::string expected_error = argc == 3 ? argv[2] : "";
     std::ifstream input(argv[1]);
@@ -48,6 +166,27 @@ auto main(int argc, char* const* argv) -> int {
         !ok) {
         std::cerr << ok.error() << '\n';
         return 1;
+    }
+    if (inject) {
+        // The scalar `let`s read the literals too: evaluated again under
+        // each injection, as the transpiled program evaluates them.
+        const auto interpret = [&]() -> Run {
+            ibex::runtime::ScalarRegistry injected_scalars;
+            if (auto ok = ibex::runtime::materialize_deferred_scalar_bindings(
+                    scalar_bindings->deferred, {}, injected_scalars, nullptr);
+                !ok) {
+                return std::unexpected(ok.error());
+            }
+            return ibex::runtime::interpret(**lowered, {}, &injected_scalars);
+        };
+        bool ok = true;
+        int collected = 0;
+        for (int i = 3; i < argc; ++i) {
+            ok = check_injection(argv[i], interpret, collected) && ok;
+        }
+        // How many runs reached the substitution checks, for the log.
+        std::cout << "injected " << (argc - 3) << " ways, " << collected << " collected\n";
+        return ok ? 0 : 1;
     }
     auto interpreted = ibex::runtime::interpret(**lowered, {}, &scalars);
     if (!expected_error.empty()) {

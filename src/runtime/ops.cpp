@@ -61,6 +61,15 @@ auto step_context() -> runtime::ExecutionContext {
     return exec;
 }
 
+// As for an aggregate, read off the step's input and the program's marks: a
+// grouped or windowed update that may see poison applies rule P5.
+auto step_may_see_poison(const runtime::Table& t,
+                         const std::vector<ir::FieldSpec>& fields) -> bool {
+    return std::ranges::any_of(
+               t.columns, [](const runtime::ColumnEntry& e) { return e.validity.poisoned(); }) ||
+           std::ranges::any_of(fields, [](const ir::FieldSpec& f) { return f.carry_poison; });
+}
+
 auto delegate(ir::NodePtr node, const runtime::Table& src) -> runtime::Table {
     // Route all convenience ops (filter/project/order/...) through the same
     // interpreter entry point so behavior stays aligned with the query engine.
@@ -248,6 +257,11 @@ auto top_k(const runtime::Table& t, const std::vector<ir::OrderKey>& keys, std::
     auto scan_node = b.scan(kSrcKey);
     const auto keep = keep_first ? ir::TopKNode::KeepMode::First : ir::TopKNode::KeepMode::Last;
     auto topk_node = b.top_k(keys, count, to_col_refs(group_by), keep);
+    // The interpreter reads this off the plan's mark.
+    ir::node_cast<ir::TopKNode>(*topk_node)
+        .set_carry_poison(std::ranges::any_of(t.columns, [](const runtime::ColumnEntry& entry) {
+            return entry.validity.poisoned();
+        }));
     topk_node->add_child(std::move(scan_node));
     return delegate(std::move(topk_node), t);
 }
@@ -339,6 +353,9 @@ auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields,
     ir::Builder b;
     runtime::TableRegistry reg;
     auto upd_node = make_update_node(b, t, fields, tuple_sources, group_by, std::nullopt, reg);
+    if (tuple_sources.empty()) {
+        ir::node_cast<ir::UpdateNode>(*upd_node).set_carry_poison(step_may_see_poison(t, fields));
+    }
     return delegate_with_registry(std::move(upd_node), reg);
 }
 
@@ -360,6 +377,7 @@ auto window_update(const runtime::Table& t, ir::Duration duration,
     auto upd_node = b.update(fields, {}, to_col_refs(group_by));
     upd_node->add_child(std::move(scan_node));
     auto win_node = b.window(duration, select_only, aligned);
+    ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(step_may_see_poison(t, fields));
     win_node->add_child(std::move(upd_node));
     return delegate(std::move(win_node), t);
 }
@@ -405,6 +423,7 @@ auto windowed_update(const runtime::Table& t, ir::Duration duration,
     auto upd_node = b.update(fields, {}, to_col_refs(group_by));
     upd_node->add_child(std::move(scan_node));
     auto win_node = b.window(duration);
+    ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(step_may_see_poison(t, fields));
     win_node->add_child(std::move(upd_node));
     return delegate(std::move(win_node), t);
 }

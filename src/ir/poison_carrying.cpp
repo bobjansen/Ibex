@@ -72,9 +72,91 @@ auto peel_poison_wrappers(const Expr& expr) -> const Expr& {
     return *at;
 }
 
+namespace {
+
+auto is_aggregate_callee(const std::string& callee) -> bool {
+    const auto* info = builtin_function_info(callee);
+    return info != nullptr && info->kind == FnKind::Aggregate;
+}
+
+/// `is_poison_transparent`, with aggregate and rolling calls over
+/// transparent arguments allowed as leaves; `saw` is set when one is found.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto is_spread_transparent(const Expr& expr, bool& saw) -> bool {
+    if (const auto* call = std::get_if<CallExpr>(&expr.node);
+        call != nullptr && (is_aggregate_callee(call->callee) || is_rolling_func(call->callee))) {
+        saw = true;
+        const auto transparent = [](const ExprPtr& arg) {
+            return arg != nullptr && is_poison_transparent(*arg);
+        };
+        return std::ranges::all_of(call->args, transparent) &&
+               std::ranges::all_of(call->named_args,
+                                   [&](const NamedArg& named) { return transparent(named.value); });
+    }
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ColumnRef> || std::is_same_v<T, Literal>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return node.left != nullptr && node.right != nullptr &&
+                       is_spread_transparent(*node.left, saw) &&
+                       is_spread_transparent(*node.right, saw);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return node.left != nullptr && is_spread_transparent(*node.left, saw) &&
+                       (node.right == nullptr || is_spread_transparent(*node.right, saw));
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                const auto behavior = scalar_null_behavior(node.callee);
+                if (node.callee == "panic" || !behavior.has_value() ||
+                    *behavior == NullBehavior::Absorbs || !node.named_args.empty()) {
+                    return false;
+                }
+                return std::ranges::all_of(node.args, [&](const ExprPtr& arg) {
+                    return arg != nullptr && is_spread_transparent(*arg, saw);
+                });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto contains_aggregate_call(const Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                return is_aggregate_callee(node.callee) ||
+                       std::ranges::any_of(node.args,
+                                           [](const ExprPtr& arg) {
+                                               return arg != nullptr &&
+                                                      contains_aggregate_call(*arg);
+                                           }) ||
+                       std::ranges::any_of(node.named_args, [](const NamedArg& named) {
+                           return named.value != nullptr && contains_aggregate_call(*named.value);
+                       });
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                return (node.left != nullptr && contains_aggregate_call(*node.left)) ||
+                       (node.right != nullptr && contains_aggregate_call(*node.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return node.operand != nullptr && contains_aggregate_call(*node.operand);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
 auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
     if (is_poison_transparent(top)) {
         return FieldPoisonRule::Transparent;
+    }
+    if (bool saw = false; is_spread_transparent(top, saw) && saw) {
+        return FieldPoisonRule::Spread;
     }
     const Expr& expr = peel_poison_wrappers(top);
     // An argument of an inspecting call: transparent, or a NULL or `panic`
@@ -159,6 +241,92 @@ void forbid_reads(const Expr& expr, Allowed& allowed) {
     }
 }
 
+void mark(Node& node, const Allowed& allowed);
+
+/// The marks of an update's fields, given what its consumers allow; returns
+/// what it allows its input. `windowed`: the fields run over each row's
+/// window (a `window` clause), where only a field passing poison on by rule
+/// P1, P2 or P5 carries it, and a `panic` is collected where it is computed.
+auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowed) -> Allowed {
+    const bool grouped = !update.group_by().empty();
+    // A field read by a field beside it cannot carry: that reader would see
+    // it before the clause's rules apply. A field reading its own name reads
+    // the input column, not itself.
+    Allowed reads = Allowed::everything();
+    for (const auto& field : update.fields()) {
+        Allowed by_field = Allowed::everything();
+        forbid_reads(field.expr, by_field);
+        for (const auto& name : by_field.names) {
+            if (name != field.alias) {
+                reads.forbid(name);
+            }
+        }
+    }
+    Allowed below = allowed;
+    for (const auto& field : update.fields()) {
+        below.permit(field.alias);  // overwritten, so never read
+    }
+    for (auto& field : update.mutable_fields()) {
+        // A field that carries poison may read poisoned columns when its
+        // expression passes their poison on (P1-P5). Whether it actually
+        // reads one is decided bottom-up (`settle`).
+        const auto rule = field_poison_rule(field.expr);
+        const bool row_local =
+            is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
+        bool passes_on = rule != FieldPoisonRule::Collects;
+        bool makes_poison = contains_panic(field.expr);
+        if (windowed) {
+            passes_on = !makes_poison &&
+                        (rule == FieldPoisonRule::Transparent || rule == FieldPoisonRule::Spread ||
+                         rule == FieldPoisonRule::Ordered);
+            makes_poison = false;
+        } else if (!row_local) {
+            // A field that reads its row's group or neighbours: rule P5. An
+            // aggregate needs a group (`grouped_update_carrying_poison`); a
+            // rolling call with its own window and an order-dependent call
+            // need none. A `panic` inside it is collected where it is
+            // computed.
+            passes_on = !makes_poison && (rule == FieldPoisonRule::Ordered ||
+                                          (rule == FieldPoisonRule::Spread &&
+                                           (grouped || !contains_aggregate_call(field.expr))));
+            makes_poison = false;
+        }
+        const bool carries =
+            allowed.allows(field.alias) && reads.allows(field.alias) && (makes_poison || passes_on);
+        field.carry_poison = carries;
+        if (!(carries && passes_on)) {
+            forbid_reads(field.expr, below);
+        }
+    }
+    for (const auto& key : update.group_by()) {
+        below.forbid(key.name);  // decides the groups
+    }
+    return below;
+}
+
+/// Rule P5: a poisoned row poisons its group's result of each aggregation
+/// that reads it. An input may be poisoned when every aggregation reading it
+/// has a result its consumers carry, or when none reads it (it is dropped); a
+/// key is collected (it decides the groups).
+auto mark_aggregations(const std::vector<AggSpec>& aggregations,
+                       const std::vector<ColumnRef>& group_by, const Allowed& allowed) -> Allowed {
+    Allowed below = Allowed::everything();
+    for (const auto& spec : aggregations) {
+        if (allowed.allows(spec.alias)) {
+            continue;
+        }
+        for (const auto* column : {&spec.column, &spec.paired}) {
+            if (!column->name.empty() && !column->lexical) {
+                below.forbid(column->name);
+            }
+        }
+    }
+    for (const auto& key : group_by) {
+        below.forbid(key.name);
+    }
+    return below;
+}
+
 void mark(Node& node, const Allowed& allowed) {
     Allowed below = Allowed::nothing();
     switch (node.kind()) {
@@ -208,68 +376,108 @@ void mark(Node& node, const Allowed& allowed) {
             }
             break;
         }
-        case NodeKind::Update: {
-            auto& update = static_cast<UpdateNode&>(node);
-            if (!update.group_by().empty() || !update.tuple_fields().empty() ||
-                update.guard() != nullptr) {
-                break;  // grouped, tuple and guarded updates do not carry poison yet
-            }
-            // A field read by a field beside it cannot carry: that reader
-            // would see it before the clause's rules apply.
-            // A field reading its own name reads the input column, not
-            // itself.
-            Allowed reads = Allowed::everything();
-            for (const auto& field : update.fields()) {
-                Allowed by_field = Allowed::everything();
-                forbid_reads(field.expr, by_field);
-                for (const auto& name : by_field.names) {
-                    if (name != field.alias) {
-                        reads.forbid(name);
-                    }
+        case NodeKind::Rbind: {
+            // Each output row keeps its source row's poison. A TimeFrame
+            // merge orders rows by the time index, which cannot be updated
+            // and so holds no poison.
+            for (auto& child : node.mutable_children()) {
+                if (child != nullptr) {
+                    mark(*child, allowed);
                 }
             }
+            return;
+        }
+        case NodeKind::Head:
+        case NodeKind::Tail: {
+            // Rows kept by position keep their poison. Group keys decide
+            // which rows are kept, so they are collected.
+            const bool head = node.kind() == NodeKind::Head;
+            const auto& count = head ? static_cast<const HeadNode&>(node).count_expr()
+                                     : static_cast<const TailNode&>(node).count_expr();
+            const auto& group_by = head ? static_cast<const HeadNode&>(node).group_by()
+                                        : static_cast<const TailNode&>(node).group_by();
             below = allowed;
-            for (const auto& field : update.fields()) {
-                below.permit(field.alias);  // overwritten, so never read
-            }
-            for (auto& field : update.mutable_fields()) {
-                // A field that carries poison may read poisoned columns when
-                // its expression passes their poison on (P1-P4). Whether it
-                // actually reads one is decided bottom-up (`settle`).
-                const bool passes_on = field_poison_rule(field.expr) != FieldPoisonRule::Collects;
-                const bool carries = allowed.allows(field.alias) && reads.allows(field.alias) &&
-                                     (contains_panic(field.expr) || passes_on);
-                field.carry_poison = carries;
-                if (!(carries && passes_on)) {
-                    forbid_reads(field.expr, below);
-                }
+            forbid_reads(count, below);
+            for (const auto& key : group_by) {
+                below.forbid(key.name);
             }
             break;
         }
-        case NodeKind::Aggregate: {
-            // Rule P5: a poisoned row poisons its group's result of each
-            // aggregation that reads it. An input may be poisoned when every
-            // aggregation reading it has a result its consumers carry; a key
-            // is collected (it decides the groups).
-            const auto& aggregate = static_cast<const AggregateNode&>(node);
-            std::set<std::string> carried;
-            std::set<std::string> refused;
-            for (const auto& spec : aggregate.aggregations()) {
-                auto& into = allowed.allows(spec.alias) ? carried : refused;
-                for (const auto* column : {&spec.column, &spec.paired}) {
-                    if (!column->name.empty() && !column->lexical) {
-                        into.insert(column->name);
+        case NodeKind::FilterHead:
+        case NodeKind::FilterTail: {
+            below = allowed;
+            forbid_reads(node.kind() == NodeKind::FilterHead
+                             ? static_cast<const FilterHeadNode&>(node).predicate()
+                             : static_cast<const FilterTailNode&>(node).predicate(),
+                         below);
+            break;
+        }
+        case NodeKind::TopK: {
+            // A sort and a head: the order keys and the group keys decide
+            // which rows are kept, so they are collected.
+            const auto& topk = static_cast<const TopKNode&>(node);
+            if (topk.keys().empty()) {
+                break;  // sorts by every column
+            }
+            below = allowed;
+            for (const auto& key : topk.keys()) {
+                below.forbid(key.name);
+            }
+            for (const auto& key : topk.group_by()) {
+                below.forbid(key.name);
+            }
+            break;
+        }
+        case NodeKind::Update: {
+            auto& update = static_cast<UpdateNode&>(node);
+            if (!update.tuple_fields().empty() || update.guard() != nullptr) {
+                break;  // tuple and guarded updates do not carry poison yet
+            }
+            below = mark_update_fields(update, allowed, /*windowed=*/false);
+            break;
+        }
+        case NodeKind::Window: {
+            // A `window` clause over its update: the update's fields are
+            // evaluated over each row's window (`window_update_carrying_poison`).
+            const auto& window = static_cast<const WindowNode&>(node);
+            auto& children = node.mutable_children();
+            if (children.size() != 1 || children.front() == nullptr ||
+                children.front()->kind() != NodeKind::Update) {
+                break;
+            }
+            auto& update = static_cast<UpdateNode&>(*children.front());
+            if (!update.tuple_fields().empty() || update.guard() != nullptr) {
+                break;
+            }
+            // `window` + `select` keeps the time index, the keys and the
+            // fields: every other column is dropped.
+            Allowed fields_allowed = allowed;
+            if (window.select_only()) {
+                fields_allowed = Allowed::everything();
+                for (const auto& field : update.fields()) {
+                    if (!allowed.allows(field.alias)) {
+                        fields_allowed.forbid(field.alias);
                     }
                 }
             }
-            for (const auto& name : carried) {
-                if (!refused.contains(name)) {
-                    below.permit(name);
+            const Allowed update_below = mark_update_fields(update, fields_allowed, true);
+            for (auto& child : update.mutable_children()) {
+                if (child != nullptr) {
+                    mark(*child, update_below);
                 }
             }
-            for (const auto& key : aggregate.group_by()) {
-                below.forbid(key.name);
-            }
+            return;
+        }
+        case NodeKind::Aggregate: {
+            const auto& aggregate = static_cast<const AggregateNode&>(node);
+            below = mark_aggregations(aggregate.aggregations(), aggregate.group_by(), allowed);
+            break;
+        }
+        case NodeKind::Resample: {
+            // An aggregate with the bucket start as one more key. The time
+            // index cannot be updated, so it holds no poison to forbid.
+            const auto& resample = static_cast<const ResampleNode&>(node);
+            below = mark_aggregations(resample.aggregations(), resample.group_by(), allowed);
             break;
         }
         case NodeKind::Join: {
@@ -328,6 +536,13 @@ void mark(Node& node, const Allowed& allowed) {
             static_cast<ScanNode&>(node).set_poison_allowance(std::move(allowance));
             return;
         }
+        case NodeKind::Construct: {
+            // A literal is a source too, under the testing hook.
+            ScanNode::PoisonAllowance allowance{.all_except = allowed.all_except, .names = {}};
+            allowance.names.assign(allowed.names.begin(), allowed.names.end());
+            static_cast<ConstructNode&>(node).set_poison_allowance(std::move(allowance));
+            return;
+        }
         default:
             // Every other operator reads, moves or regroups rows in ways that
             // do not carry poison yet: nothing below it may hold poison.
@@ -365,9 +580,42 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
             }
             return out;
         }
+        case NodeKind::Rbind: {
+            std::set<std::string> out;
+            for (const auto& from : inputs) {
+                out.insert(from.begin(), from.end());
+            }
+            return out;
+        }
+        case NodeKind::Construct: {
+            std::set<std::string> out;
+            const auto& construct = static_cast<const ConstructNode&>(node);
+            if (sources != nullptr && sources->contains(kLiteralSources)) {
+                for (const auto& column : construct.columns()) {
+                    if (column.expr_node == nullptr &&
+                        construct.poison_allowance().allows(column.name)) {
+                        out.insert(column.name);
+                    }
+                }
+            }
+            return out;
+        }
         case NodeKind::Filter:
         case NodeKind::Order:
+        case NodeKind::Head:
+        case NodeKind::Tail:
+        case NodeKind::FilterHead:
+        case NodeKind::FilterTail:
             return input;
+        case NodeKind::TopK:
+            static_cast<TopKNode&>(node).set_carry_poison(!input.empty());
+            return input;
+        case NodeKind::Window: {
+            // The update below settled its fields; what may be poisoned
+            // above is what it passes on.
+            static_cast<WindowNode&>(node).set_carry_poison(!input.empty());
+            return input;
+        }
         case NodeKind::Project: {
             std::set<std::string> out;
             for (const auto& column : static_cast<const ProjectNode&>(node).columns()) {
@@ -403,6 +651,10 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
                     });
                 }
             }
+            const bool carried =
+                !input.empty() || std::ranges::any_of(update.fields(), [](const FieldSpec& f) {
+                    return f.carry_poison;
+                });
             for (const auto& field : update.fields()) {
                 if (field.carry_poison) {
                     out.insert(field.alias);
@@ -410,17 +662,24 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
                     out.erase(field.alias);
                 }
             }
+            update.set_carry_poison(!update.group_by().empty() && carried);
             return out;
         }
-        case NodeKind::Aggregate: {
-            auto& aggregate = static_cast<AggregateNode&>(node);
+        case NodeKind::Aggregate:
+        case NodeKind::Resample: {
+            const bool resample = node.kind() == NodeKind::Resample;
+            const auto& aggregations = resample
+                                           ? static_cast<const ResampleNode&>(node).aggregations()
+                                           : static_cast<const AggregateNode&>(node).aggregations();
             std::set<std::string> out;
-            for (const auto& spec : aggregate.aggregations()) {
+            for (const auto& spec : aggregations) {
                 if (input.contains(spec.column.name) || input.contains(spec.paired.name)) {
                     out.insert(spec.alias);
                 }
             }
-            aggregate.set_carry_poison(!out.empty());
+            if (!resample) {
+                static_cast<AggregateNode&>(node).set_carry_poison(!out.empty());
+            }
             return out;
         }
         case NodeKind::Join: {

@@ -34,6 +34,9 @@ namespace ibex::ir {
 /// poisoned columns (a `let` that bound a poisoned table), so that the
 /// fields reading them keep their marks.
 using SourcePoison = std::map<std::string, std::set<std::string>>;
+/// A `SourcePoison` key: the literal columns of every `Table { }` may hold
+/// poison (the testing hook `runtime::inject_source_poison` is on).
+inline constexpr const char* kLiteralSources = "\x1fliterals";
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
 
 /// True when an expression anywhere in `plan` calls `panic`: its result may
@@ -67,7 +70,16 @@ enum class FieldPoisonRule : std::uint8_t {
     /// first poisoned one on, `fill_forward` / `fill_backward` poison the
     /// poisoned row and the nulls they would fill from it.
     Ordered,
+    /// A transparent expression in which aggregate calls over transparent
+    /// arguments stand as leaves, such as `sum(r)` or `x - mean(x)` (rule
+    /// P5): every row of a group (the whole table, ungrouped) in which an
+    /// aggregate reads a poisoned row is a poisoned null; elsewhere, as
+    /// `Transparent`.
+    Spread,
 };
+
+/// True when `expr` holds an aggregate call (`sum`, `mean`, ...).
+[[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
 
 [[nodiscard]] auto field_poison_rule(const Expr& expr) -> FieldPoisonRule;
 

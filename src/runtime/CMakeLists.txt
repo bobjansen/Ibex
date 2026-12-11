@@ -23,8 +23,10 @@ add_library(ibex_runtime STATIC
     filter.cpp
     interpreter.cpp
     poison.cpp
+    poison_inject.cpp
     poison_aggregate.cpp
     poison_join.cpp
+    poison_update.cpp
     ordered_diff.cpp
     ordered_endpoints.cpp
     materialized_node.cpp

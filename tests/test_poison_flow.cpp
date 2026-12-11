@@ -13,6 +13,8 @@
 #include <ibex/parser/parser.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
+#include <ibex/runtime/poison_inject.hpp>
+#include <ibex/runtime/table_compare.hpp>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -21,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -112,11 +115,11 @@ TEST_CASE("poison is carried through filter, select, rename and update", "[poiso
                            registry);
         REQUIRE(dropped.has_value());
         CHECK(dropped->rows() == n - 2);
-        // A null-propagating call passes it on (P1). The marks track the
-        // poison `panic` fields make, not a source's, so `y` here is not
-        // marked and is collected where it is computed, even projected away.
+        // A null-propagating call passes it on (P1). The runtime marks the
+        // plan again from the poison of the tables it scans, so a source's
+        // poison carries like a `panic` field's.
         auto called = run("t[update { y = abs(p) }][select { x }];", registry);
-        REQUIRE_FALSE(called.has_value());
+        REQUIRE(called.has_value());
         auto called_kept = run("t[update { y = abs(p) }][select { y }];", registry);
         REQUIRE_FALSE(called_kept.has_value());
         CHECK(called_kept.error() == "panic: p at " + std::to_string(a));
@@ -363,6 +366,50 @@ TEST_CASE("a join gives each output row its input rows' poison", "[poison][flow]
     REQUIRE_FALSE(keyed.has_value());
 }
 
+TEST_CASE("a grouped update poisons by group", "[poison][flow][grouped]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    // Group g = x % 2; the panic poisons x == 4, in group 0.
+    const std::string update =
+        "t[update { g = x % 2, r = case { x == 4 => panic(\"x is 4\"), else => x } }]";
+
+    // An aggregate poisons every row of the group that holds x == 4.
+    auto odd =
+        run(update + "[update { s = sum(r), d = r - mean(r) }, by g][filter g == 1];", registry);
+    REQUIRE(odd.has_value());
+    CHECK(odd->rows() == n / 2);
+    auto even =
+        run(update + "[update { s = sum(r) }, by g][filter x != 4][select { s }];", registry);
+    REQUIRE_FALSE(even.has_value());
+    CHECK(even.error() == "panic: x is 4");
+    auto dropped = run(update + "[update { s = sum(r) }, by g][select { x, g }];", registry);
+    REQUIRE(dropped.has_value());
+
+    // A row-local field and an aggregate of an unpoisoned column carry as
+    // in an ungrouped update.
+    auto local = run(update + "[update { s = r * 2, m = max(x) }, by g][filter x != 4];", registry);
+    REQUIRE(local.has_value());
+    CHECK(local->rows() == n - 1);
+
+    // An order-dependent call: within the group, the rows after x == 4.
+    auto lagged = run(update +
+                          "[update { l = lag(r, 1) }, by g][filter x != 4 && x != 6]"
+                          "[select { l }];",
+                      registry);
+    REQUIRE(lagged.has_value());
+    auto lag_kept =
+        run(update + "[update { l = lag(r, 1) }, by g][filter x != 4][select { l }];", registry);
+    REQUIRE_FALSE(lag_kept.has_value());
+    CHECK(lag_kept.error() == "panic: x is 4");
+
+    // A poisoned key decides the groups: collected.
+    auto keyed = run(update + "[update { s = sum(x) }, by r][select { x }];", registry);
+    REQUIRE_FALSE(keyed.has_value());
+    CHECK(keyed.error() == "panic: x is 4");
+}
+
 TEST_CASE("order-dependent functions poison the rows that read a poisoned one",
           "[poison][flow][window]") {
     runtime::TableRegistry registry;
@@ -386,4 +433,183 @@ TEST_CASE("order-dependent functions poison the rows that read a poisoned one",
     // fill_forward fills nothing here (no nulls after row 3), so only row 3.
     CHECK(run_x("fill_forward(r)", "x != 3").has_value());
     CHECK_FALSE(run_x("fill_forward(r)", "x == 3").has_value());
+}
+
+TEST_CASE("rolling and time windows poison the rows whose window holds a poisoned row",
+          "[poison][flow][window]") {
+    // ts = 1s..6s, x = 1..6, g = x % 2; r is poisoned at x == 2 (t = 2s).
+    runtime::Table t;
+    Column<Timestamp> ts;
+    Column<std::int64_t> x;
+    for (std::int64_t i = 1; i <= 6; ++i) {
+        ts.push_back(Timestamp{i * 1'000'000'000});
+        x.push_back(i);
+    }
+    t.add_column("ts", std::move(ts));
+    t.add_column("x", std::move(x));
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    const std::string base =
+        "as_timeframe(t, \"ts\")[update { g = x % 2, "
+        "r = case { x == 2 => panic(\"x is 2\"), else => x * 10 } }]";
+    const auto ok = [&](const std::string& step, const std::string& keep) {
+        auto result = run(base + step + "[filter " + keep + "];", registry);
+        INFO(step << " keeping " << keep << ": "
+                  << (result.has_value() ? std::string("ok") : result.error()));
+        return result.has_value();
+    };
+
+    // A count window: rolling_sum(r, 2) reads rows x and x - 1.
+    CHECK(ok("[update { s = rolling_sum(r, 2) }]", "x != 2 && x != 3"));
+    CHECK_FALSE(ok("[update { s = rolling_sum(r, 2) }]", "x == 3"));
+    // Grouped: x == 2 is in group 0, which holds 2, 4, 6.
+    CHECK(ok("[update { s = rolling_sum(r, 2) }, by g]", "x != 2 && x != 4"));
+    CHECK_FALSE(ok("[update { s = rolling_sum(r, 2) }, by g]", "x == 4"));
+    // A duration in the call: (t - 2s, t] holds 2s at t = 2s and 3s.
+    CHECK(ok("[update { s = rolling_mean(r, 2s) }]", "x >= 4"));
+    CHECK_FALSE(ok("[update { s = rolling_mean(r, 2s) }]", "x == 3"));
+    // A window clause: a rolling call and an aggregate both use the clause.
+    CHECK(ok("[window 2s, update { s = rolling_sum(r), m = sum(r) }]", "x >= 4"));
+    CHECK_FALSE(ok("[window 2s, update { m = sum(r) }]", "x == 3"));
+    CHECK(ok("[window 2s, update { m = max(r) }, by g]", "x != 2 && x != 4 || x == 1"));
+    CHECK_FALSE(ok("[window 3s, update { m = max(r) }, by g]", "x == 4"));
+    // An aligned window covers its bucket: [0s, 10s) holds every row.
+    CHECK_FALSE(ok("[window 10s aligned, update { m = sum(r) }]", "x == 5"));
+    // A field that does not read r carries nothing.
+    CHECK(ok("[window 2s, update { m = sum(x) }]", "x != 2"));
+}
+
+TEST_CASE("resample poisons the buckets that hold a poisoned row", "[poison][flow][window]") {
+    // ts = 1s..6s, x = 1..6, g = x % 2; r is poisoned at x == 2 (t = 2s).
+    runtime::Table t;
+    Column<Timestamp> ts;
+    Column<std::int64_t> x;
+    for (std::int64_t i = 1; i <= 6; ++i) {
+        ts.push_back(Timestamp{i * 1'000'000'000});
+        x.push_back(i);
+    }
+    t.add_column("ts", std::move(ts));
+    t.add_column("x", std::move(x));
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    const std::string base =
+        "as_timeframe(t, \"ts\")[update { g = x % 2, "
+        "r = case { x == 2 => panic(\"x is 2\"), else => x * 10 } }]";
+    const auto run_base = [&](const std::string& rest) { return run(base + rest, registry); };
+
+    // 2s buckets: [0s, 2s) {1}, [2s, 4s) {2, 3}, [4s, 6s) {4, 5}, [6s, 8s) {6}.
+    auto kept = run_base(
+        "[resample 2s, select { s = sum(r), m = min(x) }][filter m != 2]"
+        "[select { s }];");
+    REQUIRE(kept.has_value());
+    CHECK(kept->rows() == 3);
+    auto poisoned = run_base("[resample 2s, select { s = sum(r) }];");
+    REQUIRE_FALSE(poisoned.has_value());
+    CHECK(poisoned.error() == "panic: x is 2");
+    // A result that does not read r carries nothing.
+    CHECK(run_base("[resample 2s, select { s = sum(r), m = max(x) }][select { m }];").has_value());
+    // Grouped: x == 2 is in group 0 of bucket [2s, 4s) only.
+    auto grouped =
+        run_base("[resample 2s, select { s = sum(r), m = max(x) }, by g][filter m == 2];");
+    REQUIRE_FALSE(grouped.has_value());
+    CHECK(grouped.error() == "panic: x is 2");
+    auto other = run_base(
+        "[resample 2s, select { s = sum(r), m = max(x) }, by g][filter m != 2]"
+        "[select { s }];");
+    REQUIRE(other.has_value());
+    CHECK(other->rows() == 5);
+    // A poisoned group key decides the groups: collected.
+    auto keyed = run_base("[resample 2s, select { m = max(x) }, by r][select { m }];");
+    REQUIRE_FALSE(keyed.has_value());
+    CHECK(keyed.error() == "panic: x is 2");
+}
+
+TEST_CASE("head, tail and top-k keep each kept row's poison", "[poison][flow]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {5}));
+    INFO("rows: " << n);
+    const auto fails = [&](const std::string& query) {
+        auto result = run(query, registry);
+        INFO(query);
+        return !result.has_value() && result.error() == "panic: p at 5";
+    };
+    const auto ok = [&](const std::string& query) {
+        auto result = run(query, registry);
+        INFO(query << ": " << (result.has_value() ? std::string("ok") : result.error()));
+        return result.has_value();
+    };
+    CHECK(ok("t[head 5];"));
+    CHECK(fails("t[head 6];"));
+    CHECK(ok("t[head 6][select { x }];"));
+    CHECK(ok("t[tail 3];"));
+    CHECK(fails("t[tail " + std::to_string(n - 5) + "];"));
+    CHECK(ok("t[tail " + std::to_string(n - 6) + "];"));
+    // Per group: x == 5 is the third row of group 1.
+    CHECK(ok("t[update { g = x % 2 }][head 2, by g];"));
+    CHECK(fails("t[update { g = x % 2 }][head 3, by g];"));
+    // A filter fused with a head; a sort fused with a head (top-k).
+    CHECK(ok("t[filter x > 2, head 2];"));
+    CHECK(fails("t[filter x > 2, head 3];"));
+    CHECK(ok("t[order { x desc }, head 3];"));
+    CHECK(ok("t[order { x }, head 5];"));
+    CHECK(fails("t[order { x }, head 6];"));
+    CHECK(ok("t[order { x }, tail 3];"));
+    CHECK(ok("t[update { g = x % 2 }][order { x }, head 2, by g];"));
+    CHECK(fails("t[update { g = x % 2 }][order { x }, head 3, by g];"));
+    // A sort key reads the poisoned column: collected.
+    CHECK(fails("t[order { p }, head 1][select { x }];"));
+    // distinct compares every column it keeps: collected.
+    CHECK(fails("t[distinct { x, p }][select { x }];"));
+    CHECK(ok("t[distinct { x }];"));
+    // rbind: each output row keeps its source row's poison.
+    CHECK(ok("rbind(t[head 2], t[tail 2]);"));
+    CHECK(fails("rbind(t[head 2], t[head 6]);"));
+    CHECK(ok("rbind(t[head 2], t[head 6])[select { x }];"));
+}
+
+TEST_CASE("the injection hook poisons table literals", "[poison][inject]") {
+    CHECK_FALSE(runtime::parse_poison_injection("").has_value());
+    CHECK_FALSE(runtime::parse_poison_injection("x").has_value());
+    CHECK_FALSE(runtime::parse_poison_injection("3,sideways").has_value());
+    const auto parsed = runtime::parse_poison_injection("3,columns,value");
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->seed == 3);
+    CHECK(parsed->scope == runtime::PoisonInjection::Scope::Columns);
+    CHECK(parsed->mode == runtime::PoisonInjection::Mode::Value);
+
+    struct Reset {
+        Reset(const Reset&) = delete;
+        auto operator=(const Reset&) -> Reset& = delete;
+        Reset() = default;
+        ~Reset() { runtime::set_poison_injection(std::nullopt); }
+    } reset;
+    std::string xs;
+    for (int i = 0; i < 64; ++i) {
+        xs += (i == 0 ? "" : ", ") + std::to_string(i);
+    }
+    const std::string t = "Table { x = [" + xs + "], k = [" + xs + "] }";
+    const runtime::TableRegistry none;
+    runtime::set_poison_injection(runtime::PoisonInjection{.seed = 7});
+
+    // Some of the 64 cells are poisoned: a sum reads them all.
+    auto summed = run(t + "[select { s = sum(x) }];", none);
+    REQUIRE_FALSE(summed.has_value());
+    CHECK(summed.error().starts_with("panic: injected x["));
+    // Nothing reads them: carried and dropped.
+    auto counted = run(t + "[update { y = x * 2 }][select { n = count() }];", none);
+    INFO((counted.has_value() ? std::string("ok") : counted.error()));
+    REQUIRE(counted.has_value());
+    // The same cells under substitution give the same answer.
+    runtime::set_poison_injection(
+        runtime::PoisonInjection{.seed = 7, .mode = runtime::PoisonInjection::Mode::Value});
+    auto valued = run(t + "[update { y = x * 2 }][select { n = count() }];", none);
+    REQUIRE(valued.has_value());
+    CHECK_FALSE(runtime::compare_tables(*counted, *valued).has_value());
+    auto changed = run(t + "[select { s = sum(x) }];", none);
+    REQUIRE(changed.has_value());
+    runtime::set_poison_injection(std::nullopt);
+    auto plain = run(t + "[select { s = sum(x) }];", none);
+    REQUIRE(plain.has_value());
+    CHECK(runtime::compare_tables(*plain, *changed).has_value());
 }

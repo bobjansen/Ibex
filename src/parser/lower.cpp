@@ -67,12 +67,12 @@
 #include <ibex/ir/join_pushdown.hpp>
 #include <ibex/ir/join_semi_reduction.hpp>
 #include <ibex/ir/model_accessors.hpp>
+#include <ibex/ir/no_answer.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/pending_order.hpp>
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/replayable.hpp>
-#include <ibex/ir/no_answer.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/parser/ast.hpp>
 #include <ibex/parser/effects.hpp>

@@ -18,6 +18,7 @@
 #include <ibex/ir/join_pushdown.hpp>
 #include <ibex/ir/join_reorder.hpp>
 #include <ibex/ir/join_semi_reduction.hpp>
+#include <ibex/ir/no_answer.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/null_flag_aggregates.hpp>
 #include <ibex/ir/optimizer.hpp>
@@ -44,7 +45,6 @@
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/table_format.hpp>
 #include <ibex/runtime/warnings.hpp>
-#include <ibex/ir/no_answer.hpp>
 
 #include <algorithm>
 #include <array>

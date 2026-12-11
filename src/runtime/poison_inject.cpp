@@ -106,8 +106,8 @@ void set_poison_injection(std::optional<PoisonInjection> injection) {
     injection_slot() = injection;
 }
 
-auto inject_source_poison(Table& table, std::string_view column,
-                          bool may_carry) -> std::optional<std::string> {
+auto inject_source_poison(Table& table, std::string_view column, bool may_carry)
+    -> std::optional<std::string> {
     const auto& injection = poison_injection();
     if (!injection.has_value()) {
         return std::nullopt;

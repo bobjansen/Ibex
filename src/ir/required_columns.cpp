@@ -3,6 +3,7 @@
 
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/required_columns.hpp>
 
 #include <map>
@@ -206,6 +207,11 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             // only as the predicate's marker.
             out.filters[&node].merge(need);
             ColumnDemand below = need;
+            // A filter that carries row poison makes the hidden column
+            // itself; its input need not have it.
+            if (node_cast<FilterNode>(node).carry_row_poison()) {
+                below.names.erase(std::string(kRowPoisonColumn));
+            }
             collect_refs(node_cast<FilterNode>(node).predicate(), below);
             visit_children(node, below, out);
             return;

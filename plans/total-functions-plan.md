@@ -824,10 +824,78 @@ ungrouped, would stop compiling. Staged:
         that every built-in names its poison rule: the rules derive from
         the null behaviour the registry already requires of every scalar
         built-in (`field_poison_rule`), and a call without one collects.
-   4. Row poison for filters; Kleene `&&`/`||`.
-   5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add
-      `Poisonability` for key-moving rewrites. Flip
-      `panic_filter_after_update` to a succeeding case.
+   4. **Done (2026-12-11).** Row poison for filters; Kleene `&&`/`||`.
+      A filter whose predicate may be poisoned (it holds a `panic`, or reads
+      a column that may be) and whose rows' fate a consumer can carry is
+      marked (`FilterNode::carry_row_poison`); it keeps a row whose
+      predicate is poisoned and records the row's site in a hidden Bool
+      column, `ir::kRowPoisonColumn` (null plus poison at the poisoned rows),
+      which it always adds so the schema does not depend on the data
+      (`poison_filter.cpp`). That column is ordinary poison to every other
+      operator: `select`/`project` (the mark appends it to the projection
+      list), `rename`, `order` and a row-local ungrouped `update` carry it, a
+      later carrying `filter` merges into it (the earlier site wins) or drops
+      the row, and every other operator forbids it, so the filter does not
+      carry there and its predicate's poison is collected as before. The
+      result (`interpret`, `interpret_chunks`, the compiled program's
+      `checked_result`) collects and strips it; a compiled program's
+      `ibex::ops` steps keep it between steps (`keep_row_poison`). Kleene
+      logic and the rules P3/P4 now apply at any depth: a field made of
+      arithmetic, comparisons, `&&`/`||`/`!`, null-propagating calls, `is
+      null`, `coalesce`, `case` and `fill_null`, with `panic` as any `case`
+      arm or the last `coalesce` argument, is `FieldPoisonRule::Nested`, and
+      its poison is computed bottom-up (`nested_poison`, expr.cpp) over its
+      value computed with each `panic` read as a NULL. So `y != 0 && case
+      { y == 0 => panic(..), else => x / y > 1 }` decides every row, as a
+      filter or a field. Found on the way: a poisoned operand under a
+      `coalesce` nested in arithmetic was read as a plain null and filled.
+      Joins carry it since 1b.5. Not done: aggregates, windows and plain
+      `head`/`tail` carrying it (they collect it; the fused filter-head of
+      1b.5 applies the positional rule by collecting).
+   5. **Done (2026-12-11).** Phase 1's barriers are gone, each replaced by
+      the reason it is safe:
+      - R12 (a filter past an `update` holding a `panic`): unconditional.
+        The rows the filter drops never reach the `panic`; as written they
+        would be poisoned and dropped with their poison.
+      - R19 (filter merge) and R7/R8 (filter fused with `head`/`tail`):
+        allowed when the merged or fused predicate's `panic`s are ones its
+        rule passes on (`ir::predicate_evaluates_poison`: Nested or
+        Inspecting); a `panic` that would be collected eagerly still keeps
+        them apart. Such a filter now always runs whole-table with its
+        poison (`filter_evaluates_poison`), carrying or not: a filter that
+        does not carry row poison collects only the rows it cannot decide.
+        And a filter decides a row by "could it be true": a conjunct of a
+        top-level `&&` that is null or false without poison drops the row
+        (`evaluate_predicate_carrying`), as the unmerged filters would have
+        (`null && p` is poisoned as a value, but dropped either way). The
+        fused filter-head (`filter_limit_evaluating_poison`, and
+        `ops::filter_head`/`filter_tail` in compiled programs) collects a
+        poisoned row only before the last row taken: one after it cannot
+        change the result.
+      - Join pushdown of a conjunct holding a `panic`: allowed under the
+        same rule, to a single side (not a suffixed join). Joins now carry
+        row poison from a side whose rows decide nothing else: an inner or
+        cross join's either side (`join_carrying_poison` folds the two
+        hidden columns into one, the left site first), and the preserved
+        side of a left, right, semi, anti or asof join; not under a match
+        selection, an assertion or a suffix clause. When the join's
+        consumers do not carry it, it is collected at the join's output
+        (`JoinNode::collect_row_poison`, `ops::collect_row_poison`), so only
+        the rows the join keeps can fail.
+      - `Poisonability` (`ir::may_hold_poison`): join reordering
+        (`choose_inner_join_order`), the one rewrite that reads a key on rows
+        the plan as written would already have dropped, declines when a
+        relation holds a `panic`, scans a binding that holds poison, or
+        reads a literal under the injection hook (`SourceStats::poisoned`,
+        `literals_poisoned`, filled by the REPL). Semi-join reduction and
+        probed-key restriction read only keys the join reads anyway.
+      `contains_panic` remains only where it is not about rows: a `let`
+      bound as a plan rather than a table (repl.cpp). `panic_filter_after_update`
+      already succeeded (1b.3); `panic_optimizer_rewrites` and
+      `panic_join_pushdown(_keeps)` cover the rest, and test_panic's
+      optimizer test now checks results, not barriers. Found on the way:
+      compiled `scalar(<subquery>)` saw the hidden column's rows
+      (`scalar_of_table` now collects first).
 2. `default =` on the aggregates: typing, the "no answer" check in the
    aggregate kernels (they already track whether a group saw a value, since
    they return null today), Nullability::Never for value defaults.

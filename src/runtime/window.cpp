@@ -1870,8 +1870,8 @@ struct BucketGrid {
     }
 };
 
-auto bucket_grid(const Column<Timestamp>& ts_col, const std::string& ts_name,
-                 std::int64_t dur_ns) -> std::expected<BucketGrid, std::string> {
+auto bucket_grid(const Column<Timestamp>& ts_col, const std::string& ts_name, std::int64_t dur_ns)
+    -> std::expected<BucketGrid, std::string> {
     BucketGrid grid;
     grid.dur_ns = dur_ns;
     if (const auto& zone_id = ts_col.meta().zone; zone_id.has_value()) {
@@ -2452,8 +2452,8 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
 /// flag to check: a table with no poison costs one scan of its columns.
 auto poison_resample_buckets(const Table& input, ir::Duration bucket_dur,
                              const std::vector<ir::ColumnRef>& extra_group_by,
-                             const std::vector<ir::AggSpec>& aggregations,
-                             Table& output) -> std::expected<void, std::string> {
+                             const std::vector<ir::AggSpec>& aggregations, Table& output)
+    -> std::expected<void, std::string> {
     const bool poisoned = std::ranges::any_of(
         input.columns, [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
     if (!poisoned || !input.time_index().has_value()) {

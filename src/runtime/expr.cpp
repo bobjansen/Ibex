@@ -3726,8 +3726,8 @@ auto apply_inspecting_poison(const ir::Expr& field_expr, const Table& input, Row
 /// argument: its output rows that read a poisoned row become poisoned nulls.
 /// The argument is evaluated again with its poison, only when it reads some.
 auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
-                          const ColumnEvalCtx& ctx,
-                          ComputedColumn& field) -> std::expected<void, std::string> {
+                          const ColumnEvalCtx& ctx, ComputedColumn& field)
+    -> std::expected<void, std::string> {
     const auto& call = std::get<ir::CallExpr>(expr.node);
     auto arg = inspect_argument(*call.args.front(), input, range, ctx);
     if (!arg) {
@@ -3809,9 +3809,261 @@ auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange ran
     return {};
 }
 
+namespace {
+
+/// The value of `expr` with each `panic` read as a NULL (`ir::without_panics`):
+/// its kernels then run without reaching one.
+auto nested_value(const ir::Expr& expr, const Table& input, RowRange range,
+                  const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
+    return evaluate_field_kernels(ir::without_panics(expr), input, range, ctx);
+}
+
+auto null_at(const ComputedColumn& column, std::size_t row) -> bool {
+    return column.validity.has_value() && !(*column.validity)[row];
+}
+
+auto true_at(const ComputedColumn& column, std::size_t row) -> bool {
+    const auto* bools = std::get_if<Column<bool>>(&column.column);
+    return bools != nullptr && !null_at(column, row) && (*bools)[row];
+}
+
+auto site_at(const PoisonPtr& poison, std::size_t row) -> std::optional<PanicSiteId> {
+    return poison == nullptr ? std::nullopt : poison->site_of(row);
+}
+
+/// The poison of a `FieldPoisonRule::Nested` expression, bottom-up: a column
+/// its own; a `case`, `coalesce`, `fill_null` or `is null` by rules P3 and P4
+/// over its arguments' poison and values; `&&` and `||` by Kleene logic
+/// (P2); any other operator its arguments' poison (P1).
+// NOLINTNEXTLINE(misc-no-recursion)
+auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
+                   const ColumnEvalCtx& ctx) -> std::expected<PoisonPtr, std::string> {
+    using Result = std::expected<PoisonPtr, std::string>;
+    const std::size_t rows = range.count;
+    // Rule P1 over `children`: a null-propagating operator is null, so
+    // poisoned, wherever an operand is poisoned. (Its value cannot decide
+    // that: it reads the poisoned operand as a plain null, which a nested
+    // `coalesce` could fill.)
+    const auto merged_children = [&](std::vector<const ir::Expr*> children) -> Result {
+        std::vector<PoisonPtr> parts;
+        for (const auto* child : children) {
+            if (child == nullptr) {
+                continue;
+            }
+            auto part = nested_poison(*child, input, range, ctx);
+            if (!part) {
+                return part;
+            }
+            if (*part != nullptr) {
+                parts.push_back(std::move(*part));
+            }
+        }
+        return poison::merge(parts);
+    };
+    // Rule P2: `a && b` is false where either side is a false value, and
+    // `a || b` true where either is a true one; elsewhere a poisoned side
+    // poisons it.
+    const auto kleene = [&](const ir::LogicalExpr& node) -> Result {
+        struct Side {
+            ComputedColumn value;
+            PoisonPtr poison;
+        };
+        std::vector<Side> sides;
+        for (const auto* child : {node.left.get(), node.right.get()}) {
+            if (child == nullptr) {
+                continue;
+            }
+            auto value = nested_value(*child, input, range, ctx);
+            if (!value) {
+                return std::unexpected(std::move(value.error()));
+            }
+            auto part = nested_poison(*child, input, range, ctx);
+            if (!part) {
+                return part;
+            }
+            sides.push_back(Side{.value = std::move(*value), .poison = std::move(*part)});
+        }
+        const bool decider = node.op == ir::LogicalOp::Or;
+        PoisonSet out;
+        for (std::size_t row = 0; row < rows; ++row) {
+            std::optional<PanicSiteId> site;
+            bool decided = false;
+            for (const Side& side : sides) {
+                if (const auto at = site_at(side.poison, row)) {
+                    site = site.has_value() ? site : at;
+                    continue;
+                }
+                const auto* bools = std::get_if<Column<bool>>(&side.value.column);
+                if (node.op != ir::LogicalOp::Not && bools != nullptr &&
+                    !null_at(side.value, row) && (*bools)[row] == decider) {
+                    decided = true;
+                }
+            }
+            if (site.has_value() && !decided) {
+                out.rows.push_back(static_cast<std::uint32_t>(row));
+                out.sites.push_back(*site);
+            }
+        }
+        return poison::make(std::move(out));
+    };
+    return std::visit(
+        [&](const auto& node) -> Result {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ir::ColumnRef>) {
+                if (node.lexical) {
+                    return PoisonPtr{};
+                }
+                const auto* entry = input.find_entry(node.name);
+                if (entry == nullptr || !entry->validity.poisoned()) {
+                    return PoisonPtr{};
+                }
+                return poison::slice(entry->validity.poison, range.begin, range.end());
+            } else if constexpr (std::is_same_v<T, ir::Literal>) {
+                return PoisonPtr{};
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                // Whether a poisoned value is null is unknown.
+                return nested_poison(*node.operand, input, range, ctx);
+            } else if constexpr (std::is_same_v<T, ir::BinaryExpr> ||
+                                 std::is_same_v<T, ir::CompareExpr>) {
+                return merged_children({node.left.get(), node.right.get()});
+            } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
+                return kleene(node);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                if (node.callee == "__null") {
+                    return PoisonPtr{};
+                }
+                if (node.callee == "fill_null" && !node.args.empty()) {
+                    return nested_poison(*node.args.front(), input, range, ctx);
+                }
+                if (node.callee != "__case" && node.callee != "coalesce") {
+                    std::vector<const ir::Expr*> children;
+                    for (const auto& arg : node.args) {
+                        children.push_back(arg.get());
+                    }
+                    return merged_children(std::move(children));
+                }
+                // Each argument's value and poison; a panic its site.
+                struct Arg {
+                    std::optional<ComputedColumn> value;
+                    PoisonPtr poison;
+                    std::optional<PanicSiteId> panic;
+                    bool null_literal = false;
+                };
+                std::vector<Arg> args(node.args.size());
+                for (std::size_t i = 0; i < node.args.size(); ++i) {
+                    const ir::Expr& arg = *node.args[i];
+                    if (ir::is_panic_call(arg)) {
+                        args[i].panic = intern_panic_site(ir::panic_message(arg));
+                        continue;
+                    }
+                    if (const auto* call = std::get_if<ir::CallExpr>(&arg.node);
+                        call != nullptr && call->callee == "__null") {
+                        args[i].null_literal = true;
+                        continue;
+                    }
+                    auto value = nested_value(arg, input, range, ctx);
+                    if (!value) {
+                        return std::unexpected(std::move(value.error()));
+                    }
+                    auto poisoned = nested_poison(arg, input, range, ctx);
+                    if (!poisoned) {
+                        return poisoned;
+                    }
+                    args[i].value = std::move(*value);
+                    args[i].poison = std::move(*poisoned);
+                }
+                PoisonSet out;
+                for (std::size_t row = 0; row < rows; ++row) {
+                    std::optional<PanicSiteId> site;
+                    if (node.callee == "__case") {
+                        // A poisoned condition leaves the arm unknown;
+                        // otherwise the taken arm's value decides.
+                        const std::size_t arms = node.args.size() / 2;
+                        std::size_t taken = node.args.size() - 1;
+                        bool decided = false;
+                        for (std::size_t arm = 0; arm < arms && !decided; ++arm) {
+                            const Arg& condition = args[2 * arm];
+                            if (const auto at = site_at(condition.poison, row)) {
+                                site = at;
+                                decided = true;
+                            } else if (condition.value.has_value() &&
+                                       true_at(*condition.value, row)) {
+                                taken = (2 * arm) + 1;
+                                break;
+                            }
+                        }
+                        if (!decided) {
+                            const Arg& value = args[taken];
+                            site =
+                                value.panic.has_value() ? value.panic : site_at(value.poison, row);
+                        }
+                    } else {
+                        // coalesce: left to right, the first argument that is
+                        // poisoned or has a value decides; a panic last
+                        // poisons the rows every other argument left null.
+                        for (const Arg& arg : args) {
+                            if (arg.panic.has_value()) {
+                                site = arg.panic;
+                                break;
+                            }
+                            if (const auto at = site_at(arg.poison, row)) {
+                                site = at;
+                                break;
+                            }
+                            if (arg.value.has_value() && !null_at(*arg.value, row)) {
+                                break;
+                            }
+                        }
+                    }
+                    if (site.has_value()) {
+                        out.rows.push_back(static_cast<std::uint32_t>(row));
+                        out.sites.push_back(*site);
+                    }
+                }
+                return poison::make(std::move(out));
+            } else {
+                return std::unexpected(std::string("poison: an operator that does not carry it"));
+            }
+        },
+        expr.node);
+}
+
+/// A `FieldPoisonRule::Nested` field: its value with each `panic` read as a
+/// NULL, and its poison bottom-up, overwriting those rows with poisoned nulls.
+auto evaluate_nested_carrying(const ir::Expr& expr, const Table& input, RowRange range,
+                              const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string> {
+    auto field = nested_value(expr, input, range, ctx);
+    if (!field) {
+        return field;
+    }
+    auto poisoned = nested_poison(expr, input, range, ctx);
+    if (!poisoned) {
+        return std::unexpected(std::move(poisoned.error()));
+    }
+    auto& validity = field->validity;
+    validity.poison = nullptr;
+    if (*poisoned != nullptr) {
+        if (!validity.has_value()) {
+            validity.emplace(range.count, true);
+        }
+        for (const std::uint32_t row : (*poisoned)->rows) {
+            validity->set(row, false);
+        }
+        validity.poison = std::move(*poisoned);
+    }
+    return field;
+}
+
+}  // namespace
+
 auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                              const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string> {
+    if (ir::field_poison_rule(expr) == ir::FieldPoisonRule::Nested &&
+        (ir::contains_panic(expr) || input_poison(expr, input, range) != nullptr)) {
+        return evaluate_nested_carrying(expr, input, range, ctx);
+    }
     auto field = evaluate_field_kernels(expr, input, range, ctx);
     if (!field) {
         return field;

@@ -1,0 +1,4 @@
+// The predicate panics where y == 0; the later filter keeps x == 4.
+let t = Table { x = [1, 2, 3, 4, 5], y = [1, 0, 2, 0, 3] };
+
+t[filter case { y == 0 => panic("y is 0"), else => x > 1 }][filter x > 2];

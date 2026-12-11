@@ -463,8 +463,17 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   reaches the result through `select`, `rename`, unguarded `update` and
   `filter` when none of them reads it, and through `update` fields that read
   it with arithmetic, comparisons, `&&` / `||` / `!`, null-propagating scalar
-  functions, and (at the top of the field) `is null`, `coalesce`, `case`,
+  functions, `is null`, `coalesce`, `case` and `fill_null` (nested in one
+  another, and holding `panic` at any depth), and (at the top of the field)
   `lag`, `lead`, `cumsum`, `cumprod`, `fill_forward` and `fill_backward`;
+  and through `filter`, whose predicate may read it or hold a `panic`: a row
+  whose predicate is poisoned is kept as a poisoned row, which `select`,
+  `rename`, `order`, an ungrouped row-local `update`, a later `filter` (one
+  that is false or null for it drops it, its poison with it) and a join
+  carry (an inner join's either side, the preserved side of a left, right,
+  semi, anti or asof join; a row without a match is dropped with its
+  poison), and every other operator collects (a join collects it at its
+  output, so only the rows it keeps);
   and through aggregates, where a poisoned row poisons its group's result of
   each aggregation that reads it (`count()` does not read it), in `select`
   and in a grouped `update`, where it poisons every row of the group (an
@@ -485,20 +494,19 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   `scalar(...)` or printing the binding) collects what it reads.
   So a poisoned
   row that such a `filter` drops, a column `select` drops, or a group a later
-  `filter` drops, does not fail the query. Every other use of a poisoned value
-  (a function not listed above, a filter predicate, a grouping, sort or
-  join key, or `distinct`, which compares every column it keeps) is still a
-  collection point, so there a
-  `panic` fails
-  the query when a row reaches it, and plan rewrites do not change which rows
-  reach one: a
-  filter is not moved below an `update` that holds one, a predicate holding one
-  is not merged into the filter below it, pushed below a join, or fused with a
-  `head`/`tail`, and a column holding one is computed even when nothing reads
-  it. Both operands of `&&` and `||` are evaluated on every row, so
-  `filter y != 0 && case { y == 0 => panic("..."), else => true }` still fails
-  on the rows where `y == 0`; put such a guard in an earlier `filter` or an
-  earlier `case` arm.
+  `filter` drops, does not fail the query, and `filter y != 0 && case { y == 0
+  => panic("..."), else => x / y > 1 }` keeps exactly the rows where `y != 0`.
+  Every other use of a poisoned value (a function not listed above, a
+  grouping, sort or join key, `distinct`, which compares every column it
+  keeps, or a poisoned row reaching an operator not listed above) is still a
+  collection point. A `filter` followed by `head n` (`tail n`) collects a
+  row whose predicate is poisoned only when it comes before the last row
+  taken. Plan rewrites (merging filters, moving a filter below an `update`
+  or a join, fusing it with `head`/`tail`) never make a query fail that the
+  rules above let succeed. A `panic` placed where its poison is collected at
+  once (an argument of a function not listed above) fails for every row
+  that reaches it; a rewrite may only spare it rows (a filter moved below
+  the `update` that holds it), never add them.
 
 ---
 

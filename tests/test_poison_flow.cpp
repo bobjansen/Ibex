@@ -32,8 +32,8 @@ using namespace ibex;
 
 namespace {
 
-auto run(const std::string& source,
-         const runtime::TableRegistry& registry) -> std::expected<runtime::Table, std::string> {
+auto run(const std::string& source, const runtime::TableRegistry& registry)
+    -> std::expected<runtime::Table, std::string> {
     auto parsed = parser::parse(source);
     if (!parsed) {
         return std::unexpected(parsed.error().message);
@@ -156,10 +156,14 @@ TEST_CASE("poison is carried through filter, select, rename and update", "[poiso
                          registry);
         REQUIRE_FALSE(taken.has_value());
         CHECK(taken.error() == "panic: p at " + std::to_string(b));
-        // Nested under arithmetic, coalesce would hide poison from the
-        // arithmetic's rule, so it collects instead.
+        // Nested under arithmetic, the same rules apply inside out: the
+        // coalesce never reaches p, so the sum is never poisoned...
         auto nested = run("t[update { y = coalesce(x, p) + 1 }][select { y }];", registry);
-        REQUIRE_FALSE(nested.has_value());
+        REQUIRE(nested.has_value());
+        // ...while a poisoned first argument poisons the sum.
+        auto nested_first = run("t[update { y = coalesce(p, x) + 1 }][select { y }];", registry);
+        REQUIRE_FALSE(nested_first.has_value());
+        CHECK(nested_first.error() == "panic: p at " + std::to_string(a));
     }
     SECTION("an update that does not read it keeps it, and a later filter drops it") {
         auto kept = run("t[update { y = x + 1 }];", registry);
@@ -226,6 +230,77 @@ TEST_CASE("a panic in an update is carried to a later filter", "[poison][flow][p
         run(update + "[update { s = cumsum(r) }][filter x != 4][select { s }];", registry);
     REQUIRE_FALSE(windowed.has_value());
     CHECK(windowed.error() == "panic: x is 4");
+}
+
+TEST_CASE("a filter keeps a row whose predicate is poisoned, as a poisoned row",
+          "[poison][flow][filter]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    // The predicate panics at x == 4 and x == 7 and keeps x > 2 elsewhere.
+    const std::string filtered =
+        "t[filter case { x == 4 => panic(\"x is 4\"), x == 7 => panic(\"x is 7\"), "
+        "else => x > 2 }]";
+
+    auto kept = run(filtered + ";", registry);
+    REQUIRE_FALSE(kept.has_value());
+    CHECK(kept.error() == "panic: x is 4");
+
+    // A later filter that drops the poisoned rows drops their poison.
+    auto dropped = run(filtered + "[filter x != 4 && x != 7];", registry);
+    REQUIRE(dropped.has_value());
+    CHECK(dropped->rows() == n - 5);
+    CHECK(dropped->columns.size() == 2);
+
+    // One that keeps one of them fails with that row's panic.
+    auto one = run(filtered + "[filter x != 4];", registry);
+    REQUIRE_FALSE(one.has_value());
+    CHECK(one.error() == "panic: x is 7");
+
+    // Projections, renames, sorts and row-local updates carry the row's
+    // poison to the filter that drops it.
+    auto through = run(filtered +
+                           "[select { x }][rename { z = x }][order { z desc }]"
+                           "[update { w = z * 2 }][filter w != 8 && w != 14][select { w }];",
+                       registry);
+    REQUIRE(through.has_value());
+    CHECK(through->rows() == n - 5);
+    CHECK(through->columns.size() == 1);
+
+    // Anything else collects it: an aggregate reads every row.
+    auto counted = run(filtered + "[select { c = count() }];", registry);
+    REQUIRE_FALSE(counted.has_value());
+    CHECK(counted.error() == "panic: x is 4");
+}
+
+TEST_CASE("a panic nested in a field poisons only where it is reached", "[poison][flow][panic]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    const std::string arm = "case { x == 4 => panic(\"x is 4\"), else => x }";
+
+    // `false && panic` is false (rule P2), so a guard decides the row.
+    auto guarded = run("t[filter x != 4 && " + arm + " > 0];", registry);
+    REQUIRE(guarded.has_value());
+    CHECK(guarded->rows() == n - 2);
+    auto guarded_update =
+        run("t[update { y = x != 4 && " + arm + " > 0 }][select { y }];", registry);
+    REQUIRE(guarded_update.has_value());
+
+    // Under arithmetic the panic poisons its row (rule P1), which a filter drops.
+    auto summed = run("t[update { y = " + arm + " + 1 }][filter x != 4][select { y }];", registry);
+    REQUIRE(summed.has_value());
+    CHECK(summed->rows() == n - 1);
+    auto summed_kept = run("t[update { y = " + arm + " + 1 }][select { y }];", registry);
+    REQUIRE_FALSE(summed_kept.has_value());
+    CHECK(summed_kept.error() == "panic: x is 4");
+
+    // A coalesce stops at its first value.
+    auto coalesced =
+        run("t[update { y = coalesce(x, panic(\"never\")) + 1 }][select { y }];", registry);
+    REQUIRE(coalesced.has_value());
 }
 
 TEST_CASE("a poisoned row poisons its group's aggregate", "[poison][flow][aggregate]") {
@@ -303,9 +378,14 @@ TEST_CASE("a sort moves each row's poison with it", "[poison][flow][order]") {
     REQUIRE(read.has_value());
     CHECK(read->rows() == n - 2);
 
-    // A poisoned key decides the order: collected.
-    auto keyed = run(update + "[order { r }][filter x != 4 && x != " + late + "];", registry);
+    // A poisoned key decides the order: collected, where its row is kept.
+    auto keyed = run(update + "[order { r }][filter x != 4];", registry);
     REQUIRE_FALSE(keyed.has_value());
+    // Dropping a row does not reorder the others, so a filter that drops
+    // every poisoned row may run before the sort (and the update).
+    auto keyed_dropped =
+        run(update + "[order { r }][filter x != 4 && x != " + late + "];", registry);
+    REQUIRE(keyed_dropped.has_value());
 }
 
 TEST_CASE("a join gives each output row its input rows' poison", "[poison][flow][join]") {

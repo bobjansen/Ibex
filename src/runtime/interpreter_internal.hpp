@@ -136,8 +136,8 @@ class PredicateInput {
 // plus optional validity tracking for null propagation.
 struct ColResult {
     std::variant<const ColumnValue*, ColumnValue> data;
-    const ValidityBitmap* validity = nullptr;      // source column validity (no-copy)
-    Nullness owned_validity;                       // for computed expressions
+    const ValidityBitmap* validity = nullptr;  // source column validity (no-copy)
+    Nullness owned_validity;                   // for computed expressions
     /// Logical row 0 of this result lives at index `offset` of `data` (and of
     /// `validity`). Non-zero only for a column borrowed from the table under a
     /// non-whole `RowRange`; an owned computed column is dense, so 0.
@@ -1751,6 +1751,28 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
                                            const std::vector<ir::ColumnRef>& group_by,
                                            const std::vector<ir::AggSpec>& aggregations,
                                            Table& output) -> std::expected<void, std::string>;
+/// A filter that keeps a row whose predicate is poisoned, as a row-poisoned
+/// row (`ir::kRowPoisonColumn`, always added); true rows are kept, null and
+/// false ones dropped.
+/// `keep` false: the filter does not carry row poison, so the first row
+/// whose predicate stays poisoned is collected instead.
+[[nodiscard]] auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
+                                             const ColumnEvalCtx& ctx, bool keep = true)
+    -> std::expected<Table, std::string>;
+/// A predicate with its poison (`evaluate_field_carrying`), less the rows a
+/// filter drops whatever the poison resolves to: those where a conjunct of
+/// a top-level `&&` is null or false without poison.
+[[nodiscard]] auto evaluate_predicate_carrying(const ir::Expr& predicate, const Table& input,
+                                               const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string>;
+/// A fused filter and `head`/`tail` whose predicate holds a `panic`
+/// (`ir::predicate_evaluates_poison`): the first (last) `count` rows the
+/// predicate keeps, collecting a row whose predicate is poisoned when it
+/// comes before the last row taken (it might be one of them).
+[[nodiscard]] auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicate,
+                                                  std::size_t count, bool from_end,
+                                                  const ColumnEvalCtx& ctx)
+    -> std::expected<Table, std::string>;
 /// Runs a row-selecting step (each output row is one input row, the columns
 /// kept) over an input with no poison.
 using RowSelectionRunner = std::function<std::expected<Table, std::string>(Table input)>;
@@ -1767,10 +1789,11 @@ using JoinRunner =
 /// 1b.3): `join` runs on the inputs with their poison set aside, and each
 /// output column then takes the poison of the input rows it came from. A
 /// poisoned key, or a column `predicate` reads, is collected.
-[[nodiscard]] auto join_carrying_poison(
-    const Table& left, const Table& right, ir::JoinKind kind, const std::vector<ir::JoinKey>& keys,
-    const ir::Expr* predicate, const ir::JoinSuffixPolicy& suffix,
-    const JoinRunner& join) -> std::expected<Table, std::string>;
+[[nodiscard]] auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind kind,
+                                        const std::vector<ir::JoinKey>& keys,
+                                        const ir::Expr* predicate,
+                                        const ir::JoinSuffixPolicy& suffix, const JoinRunner& join)
+    -> std::expected<Table, std::string>;
 /// Global cov/corr after aggregate_table has validated both numeric inputs.
 /// Fixed row blocks and merge order give bit-identical results at every budget.
 [[nodiscard]] auto global_paired_aggregate(const Table& input,
@@ -2041,16 +2064,16 @@ enum class FloatCleanMode : std::uint8_t {
     -> std::expected<ComputedColumn, std::string>;
 /// The poison of the columns `expr` reads over `range`, renumbered from 0,
 /// the leftmost reference's panic first (rule P1); nullptr when none is.
-[[nodiscard]] auto input_poison(const ir::Expr& expr, const Table& input,
-                                RowRange range) -> PoisonPtr;
+[[nodiscard]] auto input_poison(const ir::Expr& expr, const Table& input, RowRange range)
+    -> PoisonPtr;
 [[nodiscard]] auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                                            const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string>;
 /// Rule P5 for `FieldPoisonRule::Ordered` (expr.cpp): poisons the rows of
 /// `field`, computed from `expr` over `range`, that read a poisoned row.
 [[nodiscard]] auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
-                                        const ColumnEvalCtx& ctx,
-                                        ComputedColumn& field) -> std::expected<void, std::string>;
+                                        const ColumnEvalCtx& ctx, ComputedColumn& field)
+    -> std::expected<void, std::string>;
 /// The rows of each group of `input` by `group_by`, ascending (update.cpp).
 [[nodiscard]] auto group_rows_of(const Table& input, const std::vector<ir::ColumnRef>& group_by,
                                  const ExecutionContext& exec)
@@ -2066,27 +2089,32 @@ struct WindowClause {
 /// rolling call (its window: per call, else `clause`, else the group); and,
 /// where `null_at` says the result is null, the rows its other inputs
 /// poison. Added to `out`.
-[[nodiscard]] auto spread_rows(
-    const ir::Expr& expr, const Table& input, const std::vector<std::vector<std::size_t>>& groups,
-    const WindowClause* clause, const std::function<bool(std::size_t)>& null_at,
-    std::map<std::uint32_t, PanicSiteId>& out) -> std::expected<void, std::string>;
+[[nodiscard]] auto spread_rows(const ir::Expr& expr, const Table& input,
+                               const std::vector<std::vector<std::size_t>>& groups,
+                               const WindowClause* clause,
+                               const std::function<bool(std::size_t)>& null_at,
+                               std::map<std::uint32_t, PanicSiteId>& out)
+    -> std::expected<void, std::string>;
 /// A `window` clause's update whose input or fields may hold poison
 /// (poison_update.cpp): run over its source with the poison set aside, then
 /// rule P5 per window, the rows followed through a row-id column (a grouped
 /// window reorders them).
-[[nodiscard]] auto window_update_carrying_poison(
-    Table source, const ir::WindowNode& window, const ir::UpdateNode& update,
-    const ScalarRegistry* scalars, const ExternRegistry* externs,
-    const ExecutionContext& exec) -> std::expected<Table, std::string>;
+[[nodiscard]] auto window_update_carrying_poison(Table source, const ir::WindowNode& window,
+                                                 const ir::UpdateNode& update,
+                                                 const ScalarRegistry* scalars,
+                                                 const ExternRegistry* externs,
+                                                 const ExecutionContext& exec)
+    -> std::expected<Table, std::string>;
 /// A grouped `update` whose input or fields may hold poison
 /// (plans/total-functions-plan.md, 1b.3; poison_update.cpp): its fields run
 /// one at a time, row-local ones as an ungrouped update, which carries
 /// poison, and the rest over the input with its poison set aside, then rule
 /// P5 per group. A poisoned key is collected.
-[[nodiscard]] auto grouped_update_carrying_poison(
-    Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
-    const ExternRegistry* externs,
-    const ExecutionContext& exec) -> std::expected<Table, std::string>;
+[[nodiscard]] auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
+                                                  const ScalarRegistry* scalars,
+                                                  const ExternRegistry* externs,
+                                                  const ExecutionContext& exec)
+    -> std::expected<Table, std::string>;
 [[nodiscard]] auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_lag,
                                         const ScalarRegistry* scalars,
                                         const ExternRegistry* externs)

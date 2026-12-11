@@ -255,7 +255,22 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 // ─── Core table operations ────────────────────────────────────────────────────
 //  These are the functions emitted by ibex_compile into the generated C++ file.
 
-[[nodiscard]] auto filter(const runtime::Table& t, ir::Expr pred) -> runtime::Table;
+/// `carry_row_poison`: keep a row whose predicate is poisoned as a poisoned
+/// row (the plan's `FilterNode::carry_row_poison`).
+[[nodiscard]] auto filter(const runtime::Table& t, ir::Expr pred, bool carry_row_poison = false)
+    -> runtime::Table;
+
+/// A fused filter and `head` (`tail`): the first (last) `count` rows `pred`
+/// keeps. Emitted for a predicate that holds a `panic`
+/// (`ir::predicate_evaluates_poison`), whose rows after the last one taken
+/// are never decided.
+/// The row poison a join's consumers do not carry, collected at its output
+/// (the plan's `JoinNode::collect_row_poison`).
+[[nodiscard]] auto collect_row_poison(runtime::Table t) -> runtime::Table;
+[[nodiscard]] auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count)
+    -> runtime::Table;
+[[nodiscard]] auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count)
+    -> runtime::Table;
 
 // ─── Predicate builders ───────────────────────────────────────────────────────
 //  Convenience factories for constructing boolean predicate expressions
@@ -532,8 +547,8 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
 // ─── Compound builders ────────────────────────────────────────────────────────
 
 /// `carry_poison` is the `FieldSpec` mark `ir::mark_poison_carrying` set.
-[[nodiscard]] auto make_field(std::string alias, ir::Expr expr,
-                              bool carry_poison = false) -> ir::FieldSpec;
+[[nodiscard]] auto make_field(std::string alias, ir::Expr expr, bool carry_poison = false)
+    -> ir::FieldSpec;
 /// `paired` is the second column of `cov` / `corr` (`AggSpec::paired`).
 [[nodiscard]] auto make_agg(ir::AggFunc func, std::string col_name, std::string alias,
                             double param = 0.0, bool is_count = false, std::string paired = {})

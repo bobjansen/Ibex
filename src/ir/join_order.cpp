@@ -4,6 +4,7 @@
 #include <ibex/ir/cardinality.hpp>
 #include <ibex/ir/join_order.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 
 #include <algorithm>
@@ -288,6 +289,15 @@ auto choose_inner_join_order(const Node& root, const SourceStats& stats)
     std::vector<Relation> relations;
     std::vector<JoinEdge> edges;
     if (!collect_left_deep(root, stats, relations, edges) || relations.size() < 2) {
+        return std::nullopt;
+    }
+    // Reordered, a relation's keys are matched against rows the order as
+    // written would already have dropped, and a poisoned key is collected:
+    // the query could fail where it succeeded.
+    if (std::ranges::any_of(relations, [&](const Relation& relation) {
+            return relation.node != nullptr &&
+                   may_hold_poison(*relation.node, stats.poisoned, stats.literals_poisoned);
+        })) {
         return std::nullopt;
     }
     // Chains beyond this many relations are left in their author's order. The

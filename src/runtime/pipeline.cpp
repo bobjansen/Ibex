@@ -4,6 +4,7 @@
 #include <ibex/core/column.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/pipeline.hpp>
 
@@ -27,6 +28,10 @@ auto map_kernel_capability(const ir::Node& node) noexcept -> std::optional<MapKe
         Entry{.kind = ir::NodeKind::Project, .capability = MapKernelCapability::MetadataMap},
         Entry{.kind = ir::NodeKind::Rename, .capability = MapKernelCapability::MetadataMap},
     };
+    if (node.kind() == ir::NodeKind::Filter &&
+        ir::filter_evaluates_poison(ir::node_cast<ir::FilterNode>(node))) {
+        return std::nullopt;  // a breaker: it runs whole-table (`build_poison_filter`)
+    }
     for (const auto& entry : kTable) {
         if (entry.kind == node.kind()) {
             return entry.capability;

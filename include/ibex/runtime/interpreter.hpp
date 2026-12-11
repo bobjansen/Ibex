@@ -470,8 +470,8 @@ class Nullness : public std::optional<ValidityBitmap> {
         source.expect_unpoisoned();
         return Nullness(std::move(validity));
     }
-    [[nodiscard]] static auto rebuilt_from(const Nullness& source,
-                                           ValidityBitmap validity) -> Nullness {
+    [[nodiscard]] static auto rebuilt_from(const Nullness& source, ValidityBitmap validity)
+        -> Nullness {
         return rebuilt_from(source, Base(std::move(validity)));
     }
 
@@ -1080,6 +1080,11 @@ struct ExecutionContext {
     /// (`ir::ScanNode::poison_allowance`). False only where the caller
     /// marked the program as a whole, as compiled programs do.
     bool collect_scanned_poison = true;
+    /// Whether `interpret()` keeps its result's hidden row-poison column
+    /// (`ir::kRowPoisonColumn`) for the next step. True only for each
+    /// `ibex::ops` step of a compiled program, whose plan the compiler marked
+    /// as a whole: `checked_result` collects and strips it at the end.
+    bool keep_row_poison = false;
 
     /// Deferred lazy scans the whole-script driver installed for this query, or
     /// null when the query has none. Not owned: the driver keeps the registry
@@ -1371,6 +1376,9 @@ class ExternArgs;
 /// first poisoned value in result order (lowest row, then leftmost column),
 /// or nullopt when it holds none.
 [[nodiscard]] auto collect_table_poison(const Table& table) -> std::optional<std::string>;
+/// `table` without its row-poison column (`ir::kRowPoisonColumn`), once that
+/// has been collected: the result a caller sees never has it.
+void strip_row_poison_column(Table& table);
 
 using TableChunkSink = std::function<std::expected<void, std::string>(Table)>;
 

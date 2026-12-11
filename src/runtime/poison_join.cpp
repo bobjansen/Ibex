@@ -15,10 +15,12 @@
 #include <ibex/core/column.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -53,8 +55,8 @@ auto has_poison(const Table& table) -> bool {
 
 /// `table` with its poison set aside (returned per column) and, when it held
 /// any, a row-id column named `row_name`.
-auto set_poison_aside(const Table& table, const char* row_name,
-                      std::vector<PoisonPtr>& poison) -> Table {
+auto set_poison_aside(const Table& table, const char* row_name, std::vector<PoisonPtr>& poison)
+    -> Table {
     Table out = table;
     poison.assign(out.columns.size(), nullptr);
     bool any = false;
@@ -93,12 +95,78 @@ auto first_panic(const PoisonPtr& poison) -> std::string {
     return panic_error(panic_site(poison->sites.front()).message);
 }
 
+/// The right side's row poison, while both sides hold it.
+constexpr const char* kRightRowPoison = "\x1frow_poison\x1fright";
+
+/// `table` with its column `from` named `to`.
+auto renamed(const Table& table, const std::string& from, const std::string& to) -> Table {
+    Table out;
+    out.set_properties(table.properties());
+    for (const auto& entry : table.columns) {
+        out.add_column_shared(entry.name == from ? to : entry.name, entry.column, entry.validity);
+    }
+    if (out.columns.empty()) {
+        out.logical_rows = table.rows();
+    }
+    return out;
+}
+
+/// An output row is row-poisoned when either input row is: the right side's
+/// row poison folded into the left's (the left site wins).
+auto fold_right_row_poison(Table joined) -> Table {
+    const auto* right = joined.find_entry(kRightRowPoison);
+    if (right == nullptr) {
+        return joined;
+    }
+    const auto* left = joined.find_entry(ir::kRowPoisonColumn);
+    if (left == nullptr) {
+        return renamed(joined, kRightRowPoison, ir::kRowPoisonColumn);
+    }
+    const std::size_t rows = joined.rows();
+    ValidityBitmap marks(rows, true);
+    for (const auto* side : {left, right}) {
+        if (side->validity.poison != nullptr) {
+            for (const auto row : side->validity.poison->rows) {
+                marks.set(row, false);
+            }
+        }
+    }
+    const std::array<PoisonPtr, 2> both{left->validity.poison, right->validity.poison};
+    Nullness merged(std::move(marks), poison::merge(both));
+    Table out;
+    out.set_properties(joined.properties());
+    for (const auto& entry : joined.columns) {
+        if (entry.name == kRightRowPoison) {
+            continue;
+        }
+        if (entry.name == ir::kRowPoisonColumn) {
+            out.add_column(ir::kRowPoisonColumn, Column<bool>(rows, false));
+            out.columns.back().validity = merged;
+            continue;
+        }
+        out.add_column_shared(entry.name, entry.column, entry.validity);
+    }
+    return out;
+}
+
 }  // namespace
 
 auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind kind,
                           const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
-                          const ir::JoinSuffixPolicy& suffix,
-                          const JoinRunner& join) -> std::expected<Table, std::string> {
+                          const ir::JoinSuffixPolicy& suffix, const JoinRunner& join)
+    -> std::expected<Table, std::string> {
+    // Both sides' row poison (`ir::mark_poison_carrying` allows it on both
+    // only for an inner or cross join) under names that do not collide.
+    if (left.find_entry(ir::kRowPoisonColumn) != nullptr &&
+        right.find_entry(ir::kRowPoisonColumn) != nullptr) {
+        auto joined =
+            join_carrying_poison(left, renamed(right, ir::kRowPoisonColumn, kRightRowPoison), kind,
+                                 keys, predicate, suffix, join);
+        if (!joined.has_value()) {
+            return joined;
+        }
+        return fold_right_row_poison(std::move(*joined));
+    }
     if (!has_poison(left) && !has_poison(right)) {
         return join(left, right);
     }

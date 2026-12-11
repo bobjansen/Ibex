@@ -8,6 +8,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/ops.hpp>
 #include <ibex/runtime/table_format.hpp>
@@ -58,13 +59,14 @@ auto step_context() -> runtime::ExecutionContext {
     runtime::configure_parallel_from_env(exec);
     exec.collect_poison = false;
     exec.collect_scanned_poison = false;
+    exec.keep_row_poison = true;
     return exec;
 }
 
 // As for an aggregate, read off the step's input and the program's marks: a
 // grouped or windowed update that may see poison applies rule P5.
-auto step_may_see_poison(const runtime::Table& t,
-                         const std::vector<ir::FieldSpec>& fields) -> bool {
+auto step_may_see_poison(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields)
+    -> bool {
     return std::ranges::any_of(
                t.columns, [](const runtime::ColumnEntry& e) { return e.validity.poisoned(); }) ||
            std::ranges::any_of(fields, [](const ir::FieldSpec& f) { return f.carry_poison; });
@@ -146,6 +148,10 @@ auto eval_row_count(const ir::Expr& expr) -> std::size_t {
 
 auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null)
     -> runtime::ScalarValue {
+    // As at a result: the subquery's poison, and its row poison, are collected.
+    if (table.find_entry(ir::kRowPoisonColumn) != nullptr) {
+        return scalar_of_table(checked_result(table), column, zero_rows_is_null);
+    }
     std::string col = column;
     if (col.empty()) {
         if (!zero_rows_is_null && table.columns.size() != 1) {
@@ -192,12 +198,37 @@ void forward_cli_args(int argc, char** argv) {  // NOLINT(misc-const-correctness
 #endif
 }
 
-auto filter(const runtime::Table& t, ir::Expr pred) -> runtime::Table {
+auto filter(const runtime::Table& t, ir::Expr pred, bool carry_row_poison) -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto filter_node = b.filter(std::move(pred));
+    ir::node_cast<ir::FilterNode>(*filter_node).set_carry_row_poison(carry_row_poison);
     filter_node->add_child(std::move(scan_node));
     return delegate(std::move(filter_node), t);
+}
+
+auto collect_row_poison(runtime::Table t) -> runtime::Table {
+    if (const auto* rows = t.find_entry(ir::kRowPoisonColumn)) {
+        if (auto error = runtime::collect_poison(rows->validity)) {
+            throw std::runtime_error(*error);
+        }
+    }
+    runtime::strip_row_poison_column(t);
+    return t;
+}
+
+auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count) -> runtime::Table {
+    ir::Builder b;
+    auto node = b.filter_head(std::move(pred), count);
+    node->add_child(b.scan(kSrcKey));
+    return delegate(std::move(node), t);
+}
+
+auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count) -> runtime::Table {
+    ir::Builder b;
+    auto node = b.filter_tail(std::move(pred), count);
+    node->add_child(b.scan(kSrcKey));
+    return delegate(std::move(node), t);
 }
 
 auto project(const runtime::Table& t, const std::vector<std::string>& col_names) -> runtime::Table {
@@ -821,6 +852,7 @@ auto checked_result(runtime::Table t) -> runtime::Table {
     if (auto error = runtime::collect_table_poison(t)) {
         throw std::runtime_error(*error);
     }
+    runtime::strip_row_poison_column(t);
     return t;
 }
 

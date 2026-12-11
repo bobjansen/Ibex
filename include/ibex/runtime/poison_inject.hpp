@@ -42,7 +42,7 @@ void set_poison_injection(std::optional<PoisonInjection> injection);
 /// and the row, so the interpreter and a compiled program pick the same.
 /// Poison that no consumer carries (`may_carry` false: the literal's
 /// `ir::ConstructNode::poison_allowance`) is collected here: the error.
-[[nodiscard]] auto inject_source_poison(Table& table, std::string_view column,
-                                        bool may_carry) -> std::optional<std::string>;
+[[nodiscard]] auto inject_source_poison(Table& table, std::string_view column, bool may_carry)
+    -> std::optional<std::string>;
 
 }  // namespace ibex::runtime

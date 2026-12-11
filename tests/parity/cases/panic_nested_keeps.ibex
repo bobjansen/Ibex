@@ -1,0 +1,4 @@
+// A panic under arithmetic poisons its row; the result keeps it.
+let t = Table { x = [1, 2, 3, 4] };
+
+t[update { z = coalesce(case { x == 3 => panic("x is 3"), else => x }, 0) + 1 }];

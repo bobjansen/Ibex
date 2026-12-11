@@ -2009,6 +2009,10 @@ enum class FloatCleanMode : std::uint8_t {
 [[nodiscard]] auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
                                   const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string>;
+/// The poison of the columns `expr` reads over `range`, renumbered from 0,
+/// the leftmost reference's panic first (rule P1); nullptr when none is.
+[[nodiscard]] auto input_poison(const ir::Expr& expr, const Table& input,
+                                RowRange range) -> PoisonPtr;
 [[nodiscard]] auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                                            const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string>;

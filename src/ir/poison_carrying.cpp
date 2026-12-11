@@ -6,12 +6,34 @@
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 
+#include <algorithm>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ibex::ir {
+
+auto is_poison_transparent(const Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ColumnRef> || std::is_same_v<T, Literal>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return node.left != nullptr && node.right != nullptr &&
+                       is_poison_transparent(*node.left) && is_poison_transparent(*node.right);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return node.left != nullptr && is_poison_transparent(*node.left) &&
+                       (node.right == nullptr || is_poison_transparent(*node.right));
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
 
 namespace {
 
@@ -93,33 +115,31 @@ void mark(Node& node, const Allowed& allowed) {
         }
         case NodeKind::Update: {
             auto& update = static_cast<UpdateNode&>(node);
-            if (!update.group_by().empty() || !update.tuple_fields().empty()) {
-                break;  // grouped and tuple updates do not carry poison yet
+            if (!update.group_by().empty() || !update.tuple_fields().empty() ||
+                update.guard() != nullptr) {
+                break;  // grouped, tuple and guarded updates do not carry poison yet
             }
-            // A field is read by the fields beside it and by the guard; a
-            // guarded field's old values are kept where the guard is false.
+            // A field read by a field beside it cannot carry: that reader
+            // would see it before the clause's rules apply.
             Allowed reads = Allowed::everything();
             for (const auto& field : update.fields()) {
                 forbid_reads(field.expr, reads);
             }
-            if (const auto* guard = update.guard()) {
-                forbid_reads(*guard, reads);
+            below = allowed;
+            for (const auto& field : update.fields()) {
+                below.permit(field.alias);  // overwritten, so never read
             }
             for (auto& field : update.mutable_fields()) {
-                field.carry_poison = allowed.allows(field.alias) && reads.allows(field.alias) &&
-                                     contains_panic(field.expr);
-            }
-            below = allowed;
-            if (update.guard() == nullptr) {
-                for (const auto& field : update.fields()) {
-                    below.permit(field.alias);  // overwritten, so never read
+                // A field that carries poison may read poisoned columns when
+                // its expression passes their poison on (P1, P2). Whether it
+                // actually reads one is decided bottom-up (`settle`).
+                const bool carries =
+                    allowed.allows(field.alias) && reads.allows(field.alias) &&
+                    (contains_panic(field.expr) || is_poison_transparent(field.expr));
+                field.carry_poison = carries;
+                if (!(carries && is_poison_transparent(field.expr))) {
+                    forbid_reads(field.expr, below);
                 }
-            }
-            for (const auto& field : update.fields()) {
-                forbid_reads(field.expr, below);
-            }
-            if (const auto* guard = update.guard()) {
-                forbid_reads(*guard, below);
             }
             break;
         }
@@ -135,10 +155,74 @@ void mark(Node& node, const Allowed& allowed) {
     }
 }
 
+/// Bottom-up: the output columns of `node` that may hold poison, given the
+/// marks. A transparent field keeps its mark only when it reads such a
+/// column; otherwise carrying would only cost it the parallel route.
+auto settle(Node& node) -> std::set<std::string> {
+    std::vector<std::set<std::string>> inputs;
+    for (auto& child : node.mutable_children()) {
+        inputs.push_back(child != nullptr ? settle(*child) : std::set<std::string>{});
+    }
+    std::set<std::string> input = inputs.size() == 1 ? inputs.front() : std::set<std::string>{};
+    switch (node.kind()) {
+        case NodeKind::Filter:
+            return input;
+        case NodeKind::Project: {
+            std::set<std::string> out;
+            for (const auto& column : static_cast<const ProjectNode&>(node).columns()) {
+                if (input.contains(column.name)) {
+                    out.insert(column.name);
+                }
+            }
+            return out;
+        }
+        case NodeKind::Rename: {
+            const auto& rename = static_cast<const RenameNode&>(node);
+            std::set<std::string> out = input;
+            for (const auto& spec : rename.renames()) {
+                out.erase(spec.old_name);
+                out.erase(spec.new_name);
+            }
+            for (const auto& spec : rename.renames()) {
+                if (input.contains(spec.old_name)) {
+                    out.insert(spec.new_name);
+                }
+            }
+            return out;
+        }
+        case NodeKind::Update: {
+            auto& update = static_cast<UpdateNode&>(node);
+            std::set<std::string> out = input;
+            for (auto& field : update.mutable_fields()) {
+                if (field.carry_poison && !contains_panic(field.expr)) {
+                    std::vector<ColumnRef> refs;
+                    collect_expr_columns(field.expr, refs);
+                    field.carry_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
+                        return !ref.lexical && input.contains(ref.name);
+                    });
+                }
+            }
+            for (const auto& field : update.fields()) {
+                if (field.carry_poison) {
+                    out.insert(field.alias);
+                } else {
+                    out.erase(field.alias);
+                }
+            }
+            return out;
+        }
+        default:
+            // Nothing below another operator holds poison (`mark`), and the
+            // operators that create it are updates.
+            return {};
+    }
+}
+
 }  // namespace
 
 void mark_poison_carrying(Node& root) {
     mark(root, Allowed::everything());
+    (void)settle(root);
 }
 
 }  // namespace ibex::ir

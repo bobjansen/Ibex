@@ -4263,6 +4263,11 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         // marked, and that is never a hot path.
         return evaluate_field_carrying(expr, table, RowRange::whole(rows), ctx);
     }
+    if (input_poison(expr, table, RowRange::whole(rows)) != nullptr) {
+        // Unmarked, yet it reads poison: the direct kernels below would drop
+        // it, so the field evaluator collects it instead.
+        return evaluate_field(expr, table, RowRange::whole(rows), ctx);
+    }
     const PredicateInput direct_input(table);
     // `table` is the whole input, so a numeric tree may read a row's
     // neighbours here: `x - lag(x, 1)` reads x[r - 1] in place instead of first

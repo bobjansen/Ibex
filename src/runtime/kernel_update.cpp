@@ -3281,7 +3281,16 @@ auto update_row_local_chunk(Chunk input, const std::vector<ir::FieldSpec>& field
     // noise at 2 and 4 cores (392/390 and 212/208). Below that budget the
     // fall-through to the `update_table` bridge is the faster route, which is
     // where this landed before `63d7f8a1` relaxed the gate from `!exec.parallel`.
-    if (exec.can_fan_out() && fields.size() > 1) {
+    // The direct kernels neither carry poison nor see it: a chunk that holds
+    // some, or a field that carries it, takes the `update_table` bridge.
+    const bool poisoned =
+        std::ranges::any_of(fields,
+                            [](const ir::FieldSpec& field) { return field.carry_poison; }) ||
+        std::ranges::any_of(input.columns,
+                            [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
+    if (poisoned) {
+        // fall through to the bridge below
+    } else if (exec.can_fan_out() && fields.size() > 1) {
         auto folded =
             exec.can_fan_out()
                 ? fold_fields([&](const Chunk& current, const std::vector<ir::FieldSpec>& one) {
@@ -3294,7 +3303,9 @@ auto update_row_local_chunk(Chunk input, const std::vector<ir::FieldSpec>& field
             return direct(std::move(*folded), fields.size());
         }
     }
-    if (!exec.can_fan_out()) {
+    if (poisoned) {
+        // the bridge
+    } else if (!exec.can_fan_out()) {
         if (auto output = try_direct_update_field(input, fields, scalars); output.has_value()) {
             return direct(std::move(*output), 1);
         }

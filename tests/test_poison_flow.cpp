@@ -103,6 +103,21 @@ TEST_CASE("poison is carried through filter, select, rename and update", "[poiso
         REQUIRE_FALSE(out.has_value());
         CHECK(out.error() == "panic: p at " + std::to_string(a));
     }
+    SECTION("arithmetic and comparisons pass it on to the field that reads it") {
+        auto kept = run("t[update { y = p * 2 + x, z = p > 1 }][select { x, y, z }];", registry);
+        REQUIRE_FALSE(kept.has_value());
+        CHECK(kept.error() == "panic: p at " + std::to_string(a));
+        auto dropped = run("t[update { y = p * 2 + x }][filter !(" + x_is(a) + ") && !(" + x_is(b) +
+                               ")][select { y }];",
+                           registry);
+        REQUIRE(dropped.has_value());
+        CHECK(dropped->rows() == n - 2);
+        // A call does not pass poison on yet: it collects it. (The optimizer
+        // may run a filter on `x` before this update, so none is used here.)
+        auto called = run("t[update { y = abs(p) }][select { x }];", registry);
+        REQUIRE_FALSE(called.has_value());
+        CHECK(called.error() == "panic: p at " + std::to_string(a));
+    }
     SECTION("an update that does not read it keeps it, and a later filter drops it") {
         auto kept = run("t[update { y = x + 1 }];", registry);
         REQUIRE_FALSE(kept.has_value());
@@ -132,9 +147,28 @@ TEST_CASE("a panic in an update is carried to a later filter", "[poison][flow][p
     auto projected = run(update + "[select { x }];", registry);
     REQUIRE(projected.has_value());
 
-    // A consumer that reads `r` does not carry poison yet, so the field is
-    // collected where it is computed.
+    // Arithmetic and comparisons pass `r`'s poison on (rule P1), so the
+    // reading field is poisoned at the same row, and the filter drops it.
     auto read = run(update + "[update { s = r + 1 }][filter x != 4][select { s }];", registry);
-    REQUIRE_FALSE(read.has_value());
-    CHECK(read.error() == "panic: x is 4");
+    REQUIRE(read.has_value());
+    CHECK(read->rows() == n - 1);
+    auto read_kept = run(update + "[update { s = r * 2 > 3 }][select { s }];", registry);
+    REQUIRE_FALSE(read_kept.has_value());
+    CHECK(read_kept.error() == "panic: x is 4");
+
+    // `false && p` is false and `true || p` is true: not poisoned (rule P2).
+    auto decided = run(update +
+                           "[update { s = r > 0 && x > 100, u = r > 0 || x >= 0 }]"
+                           "[select { s, u }];",
+                       registry);
+    REQUIRE(decided.has_value());
+    auto undecided = run(update + "[update { s = r > 0 || x > 100 }][select { s }];", registry);
+    REQUIRE_FALSE(undecided.has_value());
+    CHECK(undecided.error() == "panic: x is 4");
+
+    // A call does not pass poison on yet, so `r` is collected where it is
+    // computed, filtered row or not.
+    auto called = run(update + "[update { s = abs(r) }][filter x != 4][select { s }];", registry);
+    REQUIRE_FALSE(called.has_value());
+    CHECK(called.error() == "panic: x is 4");
 }

@@ -15,6 +15,7 @@
 #include <ibex/core/time_zone.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -3564,8 +3565,61 @@ auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
     return field;
 }
 
+auto input_poison(const ir::Expr& expr, const Table& input, RowRange range) -> PoisonPtr {
+    std::vector<ir::ColumnRef> refs;
+    ir::collect_expr_columns(expr, refs);
+    std::vector<PoisonPtr> parts;
+    for (const auto& ref : refs) {
+        if (ref.lexical) {
+            continue;
+        }
+        if (const auto* entry = input.find_entry(ref.name);
+            entry != nullptr && entry->validity.poisoned()) {
+            parts.push_back(poison::slice(entry->validity.poison, range.begin, range.end()));
+        }
+    }
+    return poison::merge(parts);
+}
+
+namespace {
+
+auto evaluate_field_kernels(const ir::Expr& expr, const Table& input, RowRange range,
+                            const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string>;
+
+}  // namespace
+
 auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                              const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string> {
+    auto field = evaluate_field_kernels(expr, input, range, ctx);
+    if (!field) {
+        return field;
+    }
+    auto inputs = input_poison(expr, input, range);
+    if (inputs == nullptr) {
+        return field;
+    }
+    if (!ir::is_poison_transparent(expr)) {
+        // Its kernels would read the poisoned cells as nulls and lose the
+        // poison, so they are collected here instead. The poison-carrying
+        // marks keep poison away from such an expression; this is the net.
+        return std::unexpected(panic_error(panic_site(inputs->sites.front()).message));
+    }
+    // Rules P1 and P2: the inputs' poison where the result is null (a
+    // poisoned row is null in every input, so a propagating kernel leaves it
+    // null; `false && p` is not, and is not poisoned).
+    const auto& validity = field->validity;
+    auto kept = poison::keep_if(
+        inputs, [&](std::size_t row) { return validity.has_value() && !(*validity)[row]; });
+    const std::array<PoisonPtr, 2> both{field->validity.poison, std::move(kept)};
+    field->validity.poison = poison::merge(both);
+    return field;
+}
+
+namespace {
+
+auto evaluate_field_kernels(const ir::Expr& expr, const Table& input, RowRange range,
+                            const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string> {
     const std::size_t table_rows = input.rows();
     const bool whole = range.is_whole(table_rows);
@@ -3668,6 +3722,8 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
     return ComputedColumn{.column = std::move(std::get<ColumnValue>(res->data)),
                           .validity = std::move(validity)};
 }
+
+}  // namespace
 
 // Produce a shifted copy of a column: lag(col, n)[i] = col[i-n], lead(col, n)[i] = col[i+n].
 // Out-of-bounds entries are filled with type-appropriate zero/default values.

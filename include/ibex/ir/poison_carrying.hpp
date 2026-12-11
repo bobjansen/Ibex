@@ -24,4 +24,12 @@ namespace ibex::ir {
 /// marked; the rest cannot be poisoned yet.
 void mark_poison_carrying(Node& root);
 
+/// True when `expr` passes poison on by rules P1 and P2 alone: column
+/// references, literals, arithmetic, comparisons and `&&` / `||` / `!`. Its
+/// value is null wherever an input's poison could matter, so the poison of
+/// its result is that of its inputs at the rows where the result is null
+/// (`false && p` is `false`, unpoisoned). Calls are not, yet: a null-inspecting
+/// one (`is_null`, `coalesce`, `case`) must not lose an input's poison.
+[[nodiscard]] auto is_poison_transparent(const Expr& expr) -> bool;
+
 }  // namespace ibex::ir

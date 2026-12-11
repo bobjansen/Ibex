@@ -655,9 +655,25 @@ ungrouped, would stop compiling. Staged:
         untupled `update` that does not read it. `panic_filter_after_update`
         now succeeds in both paths; `panic_filter_keeps_poison` fails.
         `test_poison_flow.cpp` covers each consumer at 10 and 3M rows.
-      - **Next**, each with its unit tests and its P1-P5 rule: expressions
-        that read a poisoned column (null-absorbing scalars, row-local
-        scalars, `&&`/`||`), so a consumer may read one; aggregates; windows;
+      - **Done:** fields that read a poisoned column through column
+        references, literals, arithmetic, comparisons and `&&`/`||`/`!`
+        (`ir::is_poison_transparent`). They take the inputs' poison where
+        their result is null (P1 and P2 in one post-pass,
+        `evaluate_field_carrying`), and the pass then lets that field's
+        own consumers carry it. A transparent field keeps its mark only when
+        it reads a column that may be poisoned (bottom-up `settle`), so
+        ordinary fields keep their parallel route. Safety nets, each a
+        collection point rather than a silent drop: an expression that is
+        not transparent collects the poison of the columns it reads
+        (`input_poison`); `evaluate_field_maybe_parallel` sends a field that
+        reads poison to the field evaluator instead of its direct kernels;
+        `update_row_local_chunk` takes the `update_table` bridge for a chunk
+        that holds poison or a field that carries it. The last one closed a
+        real silent drop found by `r * 2` over a chunk. Guarded updates no
+        longer pass poison through (their kept rows read the old values).
+      - **Next**, each with its unit tests and its P1-P5 rule: calls
+        (null-propagating builtins by P1; `is_null`, `coalesce`, `case`,
+        `fill_null` by P3/P4); aggregates; windows;
         sort and joins; then `let` bindings (today a `let` collects its
         table when bound). The injection/substitution harness comes with the
         first group that reads poisoned columns.

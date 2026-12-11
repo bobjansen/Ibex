@@ -1138,6 +1138,12 @@ class JoinNode final : public Node {
     /// rewrite that moves its terms into `keys` (`join_predicate_keys.hpp`).
     void set_predicate(std::optional<Expr> predicate) { predicate_ = std::move(predicate); }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when an input
+    /// column may be poisoned and its consumers carry poison: the runtime then
+    /// moves each input row's poison to the output rows built from it.
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     JoinKind kind_;
     std::vector<JoinKey> keys_;
@@ -1148,6 +1154,7 @@ class JoinNode final : public Node {
     MatchSelection take_ = MatchSelection::All;
     AsofOptions asof_;
     std::vector<OrderKey> pending_order_;
+    bool carry_poison_ = false;
 };
 
 /// ResampleNode: time-bucket aggregation on a TimeFrame.

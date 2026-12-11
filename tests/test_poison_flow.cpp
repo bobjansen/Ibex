@@ -187,6 +187,14 @@ TEST_CASE("a panic in an update is carried to a later filter", "[poison][flow][p
     auto projected = run(update + "[select { x }];", registry);
     REQUIRE(projected.has_value());
 
+    // A field that overwrites the column it reads carries too: it reads the
+    // input column, not itself.
+    auto overwrite =
+        run("t[update { p = case { x == 4 => panic(\"x is 4\"), else => p } }][filter x != 4];",
+            registry);
+    REQUIRE(overwrite.has_value());
+    CHECK(overwrite->rows() == n - 1);
+
     // Arithmetic and comparisons pass `r`'s poison on (rule P1), so the
     // reading field is poisoned at the same row, and the filter drops it.
     auto read = run(update + "[update { s = r + 1 }][filter x != 4][select { s }];", registry);
@@ -294,6 +302,64 @@ TEST_CASE("a sort moves each row's poison with it", "[poison][flow][order]") {
 
     // A poisoned key decides the order: collected.
     auto keyed = run(update + "[order { r }][filter x != 4 && x != " + late + "];", registry);
+    REQUIRE_FALSE(keyed.has_value());
+}
+
+TEST_CASE("a join gives each output row its input rows' poison", "[poison][flow][join]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    const std::string left = "t[update { r = case { x == 4 => panic(\"x is 4\"), else => x } }]";
+    const std::string right =
+        "t[update { q = case { x == 2 => panic(\"x is 2\"), else => x } }][select { x, q }]";
+
+    // Left side poison: carried to the matching output row.
+    auto inner_ok =
+        run("(" + left + " join " + right + " on x)[filter x != 4 && x != 2];", registry);
+    REQUIRE(inner_ok.has_value());
+    CHECK(inner_ok->rows() == n - 2);
+    auto inner_left = run("(" + left + " join " + right + " on x)[filter x != 2];", registry);
+    REQUIRE_FALSE(inner_left.has_value());
+    CHECK(inner_left.error() == "panic: x is 4");
+    auto inner_right = run("(" + left + " join " + right + " on x)[filter x != 4];", registry);
+    REQUIRE_FALSE(inner_right.has_value());
+    CHECK(inner_right.error() == "panic: x is 2");
+
+    // Unmatched right rows of a left join hold no right poison; projecting
+    // the poisoned columns away succeeds.
+    auto left_join = run("(" + left + " left join " + right +
+                             "[filter x > 3] on x)[filter x != 4][select { x, q }];",
+                         registry);
+    REQUIRE(left_join.has_value());
+    CHECK(left_join->rows() == n - 1);
+    auto projected = run("(" + left + " join " + right + " on x)[select { x }];", registry);
+    REQUIRE(projected.has_value());
+    CHECK(projected->rows() == n);
+
+    // A semi join keeps the left rows, with their poison.
+    auto semi = run("(" + left + " semi join " + right + " on x)[filter x != 4];", registry);
+    REQUIRE(semi.has_value());
+    CHECK(semi->rows() == n - 1);
+
+    // Under a suffix clause the colliding columns are renamed, and the
+    // poison goes with them.
+    const std::string suffixed =
+        "(" + left +
+        " join t[update { r = case { x == 2 => panic(\"x is 2\"), else => p } }]"
+        " on x suffix { \"_l\", \"_r\" })";
+    auto suffix_ok = run(suffixed + "[filter x != 2 && x != 4];", registry);
+    REQUIRE(suffix_ok.has_value());
+    CHECK(suffix_ok->rows() == n - 2);
+    auto suffix_left = run(suffixed + "[filter x != 2][select { r_r }];", registry);
+    REQUIRE(suffix_left.has_value());
+    auto suffix_right = run(suffixed + "[filter x != 4][select { r_r }];", registry);
+    REQUIRE_FALSE(suffix_right.has_value());
+    CHECK(suffix_right.error() == "panic: x is 2");
+
+    // A poisoned key decides the matches: collected.
+    auto keyed =
+        run("(" + left + " join " + right + "[rename { r = x }] on r)[select { x }];", registry);
     REQUIRE_FALSE(keyed.has_value());
 }
 

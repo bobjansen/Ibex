@@ -1750,6 +1750,17 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
                                            const std::vector<ir::ColumnRef>& group_by,
                                            const std::vector<ir::AggSpec>& aggregations,
                                            Table& output) -> std::expected<void, std::string>;
+/// Runs one join over two inputs (`join_tables` or a kernel), poison-free.
+using JoinRunner =
+    std::function<std::expected<Table, std::string>(const Table& left, const Table& right)>;
+/// A join whose inputs may hold poison (plans/total-functions-plan.md,
+/// 1b.3): `join` runs on the inputs with their poison set aside, and each
+/// output column then takes the poison of the input rows it came from. A
+/// poisoned key, or a column `predicate` reads, is collected.
+[[nodiscard]] auto join_carrying_poison(
+    const Table& left, const Table& right, ir::JoinKind kind, const std::vector<ir::JoinKey>& keys,
+    const ir::Expr* predicate, const ir::JoinSuffixPolicy& suffix,
+    const JoinRunner& join) -> std::expected<Table, std::string>;
 /// Global cov/corr after aggregate_table has validated both numeric inputs.
 /// Fixed row blocks and merge order give bit-identical results at every budget.
 [[nodiscard]] auto global_paired_aggregate(const Table& input,

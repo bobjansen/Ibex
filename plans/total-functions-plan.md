@@ -711,8 +711,21 @@ ungrouped, would stop compiling. Staged:
         `append_validity`, which had silently dropped a later chunk's
         poison); its keys are collected, and a bare `order` (every column a
         key) stops the marks. `head`, `tail` and top-k still stop them.
+      - **Done:** joins. An output row takes the poison of the input rows it
+        is built from, in the columns it takes from them; keys and the
+        columns a predicate reads are collected. One wrapper in
+        `join_table_impl` (`join_carrying_poison`, poison_join.cpp) serves
+        every kind and kernel: it sets the poison aside, adds a row-id
+        column to each poisoned side, runs the join and gathers the poison
+        through the ids. A marked join skips the streaming join and runs
+        whole-table (`build_poison_join`). Under a suffix clause a column is
+        carried only when both its plain and suffixed names are allowed. A
+        semi or anti join drops its right side's unread poison. Also fixed:
+        `Table::add_column_shared` sliced a `Nullness` to its bitmap and
+        silently dropped poison (now an overload), and an update field that
+        overwrites the column it reads no longer counts as reading a sibling.
       - **Next**, each with its unit tests and its P1-P5 rule: rolling and
-        time windows; joins; then `let` bindings (today a `let` collects its
+        time windows; then `let` bindings (today a `let` collects its
         table when bound). The injection/substitution harness comes with the
         first group that reads poisoned columns.
    4. Row poison for filters; Kleene `&&`/`||`.

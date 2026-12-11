@@ -565,8 +565,13 @@ void Table::add_column_from(std::string name, const ColumnEntry& source) {
     // Shares the entry whole, poison included: the column moves no rows.
     // Copy first: `source` may live in this table and be moved by the insert.
     Nullness validity = source.validity;
+    add_column_shared(std::move(name), source.column, std::move(validity));
+}
+
+void Table::add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
+                              Nullness validity) {
     const std::string key = name;
-    add_column_shared(std::move(name), source.column, std::nullopt);
+    add_column_shared(std::move(name), std::move(column), std::optional<ValidityBitmap>{});
     columns[index.at(key)].validity = std::move(validity);
 }
 

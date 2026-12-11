@@ -578,6 +578,10 @@ struct Table {
     /// Used by zero-copy projection/rename to avoid deep-copying key columns.
     void add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
                            std::optional<ValidityBitmap> validity = std::nullopt);
+    /// As above, keeping `validity`'s poison: a `Nullness` would otherwise
+    /// slice to its bitmap and silently drop it.
+    void add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
+                           Nullness validity);
     /// Share `source`'s storage and validity under `name`. Takes the entry
     /// whole rather than its parts, so the two cannot be mismatched at a call
     /// site. Column metadata needs no help here -- it lives on the column

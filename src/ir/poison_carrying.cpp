@@ -216,9 +216,17 @@ void mark(Node& node, const Allowed& allowed) {
             }
             // A field read by a field beside it cannot carry: that reader
             // would see it before the clause's rules apply.
+            // A field reading its own name reads the input column, not
+            // itself.
             Allowed reads = Allowed::everything();
             for (const auto& field : update.fields()) {
-                forbid_reads(field.expr, reads);
+                Allowed by_field = Allowed::everything();
+                forbid_reads(field.expr, by_field);
+                for (const auto& name : by_field.names) {
+                    if (name != field.alias) {
+                        reads.forbid(name);
+                    }
+                }
             }
             below = allowed;
             for (const auto& field : update.fields()) {
@@ -263,6 +271,54 @@ void mark(Node& node, const Allowed& allowed) {
                 below.forbid(key.name);
             }
             break;
+        }
+        case NodeKind::Join: {
+            // An output row takes the poison of the input rows it is built
+            // from. A key or a column the predicate reads decides the
+            // matches, so it is collected. Under a suffix clause an input
+            // column's output name is its own or the suffixed one, depending
+            // on a collision this pass cannot see: both must be allowed.
+            auto& join = static_cast<JoinNode&>(node);
+            const bool right_out = join.kind() != JoinKind::Semi && join.kind() != JoinKind::Anti;
+            const auto& suffix = join.suffix();
+            const auto side = [&](const std::string& tail) {
+                if (!suffix.present || !right_out) {
+                    return allowed;
+                }
+                Allowed out = allowed;
+                if (allowed.all_except) {
+                    for (const auto& name : allowed.names) {
+                        if (name.size() > tail.size() && name.ends_with(tail)) {
+                            out.forbid(name.substr(0, name.size() - tail.size()));
+                        }
+                    }
+                } else {
+                    for (const auto& name : allowed.names) {
+                        if (!allowed.allows(name + tail)) {
+                            out.forbid(name);
+                        }
+                    }
+                }
+                return out;
+            };
+            Allowed left = side(suffix.left);
+            // A semi or anti join emits no right column: only the right
+            // columns it reads (keys, predicate) are collected.
+            Allowed right = right_out ? side(suffix.right) : Allowed::everything();
+            for (const auto& key : join.keys()) {
+                left.forbid(key.left);
+                right.forbid(key.right);
+            }
+            if (join.predicate().has_value()) {
+                forbid_reads(*join.predicate(), left);
+                forbid_reads(*join.predicate(), right);
+            }
+            auto& children = node.mutable_children();
+            if (children.size() == 2 && children[0] != nullptr && children[1] != nullptr) {
+                mark(*children[0], left);
+                mark(*children[1], right);
+            }
+            return;
         }
         default:
             // Every other operator reads, moves or regroups rows in ways that
@@ -342,6 +398,30 @@ auto settle(Node& node) -> std::set<std::string> {
                 }
             }
             aggregate.set_carry_poison(!out.empty());
+            return out;
+        }
+        case NodeKind::Join: {
+            auto& join = static_cast<JoinNode&>(node);
+            const bool right_out = join.kind() != JoinKind::Semi && join.kind() != JoinKind::Anti;
+            const auto& suffix = join.suffix();
+            std::set<std::string> out;
+            const auto add = [&](const std::set<std::string>& from, const std::string& tail) {
+                for (const auto& name : from) {
+                    out.insert(name);
+                    if (suffix.present && right_out) {
+                        out.insert(name + tail);
+                    }
+                }
+            };
+            if (inputs.size() == 2) {
+                add(inputs[0], suffix.left);
+                if (right_out) {
+                    add(inputs[1], suffix.right);
+                }
+            }
+            // Also when only a semi or anti join's right side holds poison,
+            // so that the wrapper sets it aside for the kernel.
+            join.set_carry_poison(!out.empty() || (inputs.size() == 2 && !inputs[1].empty()));
             return out;
         }
         default:

@@ -194,6 +194,20 @@ void mark(Node& node, const Allowed& allowed) {
             forbid_reads(static_cast<const FilterNode&>(node).predicate(), below);
             break;
         }
+        case NodeKind::Order: {
+            // A sort moves each row's poison with it; the keys decide the
+            // order, so they are collected. A bare `order` sorts by every
+            // column.
+            const auto& keys = static_cast<const OrderNode&>(node).keys();
+            if (keys.empty()) {
+                break;
+            }
+            below = allowed;
+            for (const auto& key : keys) {
+                below.forbid(key.name);
+            }
+            break;
+        }
         case NodeKind::Update: {
             auto& update = static_cast<UpdateNode&>(node);
             if (!update.group_by().empty() || !update.tuple_fields().empty() ||
@@ -273,6 +287,7 @@ auto settle(Node& node) -> std::set<std::string> {
     std::set<std::string> input = inputs.size() == 1 ? inputs.front() : std::set<std::string>{};
     switch (node.kind()) {
         case NodeKind::Filter:
+        case NodeKind::Order:
             return input;
         case NodeKind::Project: {
             std::set<std::string> out;

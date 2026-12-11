@@ -259,6 +259,44 @@ TEST_CASE("a poisoned row poisons its group's aggregate", "[poison][flow][aggreg
     CHECK(keyed.error() == "panic: x is 4");
 }
 
+TEST_CASE("a sort moves each row's poison with it", "[poison][flow][order]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{3'000'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    // One panic early and, on the large table, one in a later chunk, so the
+    // sort's concatenation and gather both have poison to move.
+    const std::string late = std::to_string(n == 10 ? 8 : 2'500'001);
+    const std::string update = "t[update { r = case { x == 4 => panic(\"x is 4\"), x == " + late +
+                               " => panic(\"x is late\"), else => x } }]";
+
+    auto dropped =
+        run(update + "[order { x desc }][filter x != 4 && x != " + late + "];", registry);
+    REQUIRE(dropped.has_value());
+    CHECK(dropped->rows() == n - 2);
+
+    // Descending, the late row comes first: its panic is the one raised.
+    auto kept = run(update + "[order { x desc }];", registry);
+    REQUIRE_FALSE(kept.has_value());
+    CHECK(kept.error() == "panic: x is late");
+    auto early = run(update + "[order { x desc }][filter x != " + late + "];", registry);
+    REQUIRE_FALSE(early.has_value());
+    CHECK(early.error() == "panic: x is 4");
+
+    // The poison stays on its row, so a later read finds it there.
+    auto read = run(update +
+                        "[order { x desc }][update { s = r + 1 }]"
+                        "[filter x != 4 && x != " +
+                        late + "][select { s }];",
+                    registry);
+    REQUIRE(read.has_value());
+    CHECK(read->rows() == n - 2);
+
+    // A poisoned key decides the order: collected.
+    auto keyed = run(update + "[order { r }][filter x != 4 && x != " + late + "];", registry);
+    REQUIRE_FALSE(keyed.has_value());
+}
+
 TEST_CASE("order-dependent functions poison the rows that read a poisoned one",
           "[poison][flow][window]") {
     runtime::TableRegistry registry;

@@ -466,11 +466,13 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   functions, and (at the top of the field) `is null`, `coalesce`, `case`,
   `lag`, `lead`, `cumsum`, `cumprod`, `fill_forward` and `fill_backward`;
   and through aggregates, where a poisoned row poisons its group's result of
-  each aggregation that reads it (`count()` does not read it). So a poisoned
+  each aggregation that reads it (`count()` does not read it); and through
+  `order`, which moves each row's poison with it (its keys are collected).
+  So a poisoned
   row that such a `filter` drops, a column `select` drops, or a group a later
   `filter` drops, does not fail the query. Every other use of a poisoned value
-  (a rolling or other function, a filter predicate, a grouping key, a join,
-  `order`, or a `let` binding) is still a collection point, so there a
+  (a rolling or other function, a filter predicate, a grouping or sort key,
+  a join, `head`, `tail`, or a `let` binding) is still a collection point, so there a
   `panic` fails
   the query when a row reaches it, and plan rewrites do not change which rows
   reach one: a

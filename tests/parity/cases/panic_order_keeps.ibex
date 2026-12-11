@@ -1,0 +1,7 @@
+// The sort moves r's poison with its row (x == 2); the filter keeps it, so
+// the result collects it.
+let t = Table { x = [3, 1, 2, 5, 4] };
+
+t[update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }]
+ [order { x desc }]
+ [filter x != 3];

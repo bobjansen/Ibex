@@ -706,9 +706,13 @@ ungrouped, would stop compiling. Staged:
         from the first poisoned one on, `fill_forward`/`fill_backward` the
         poisoned row and the nulls they would fill from it. Rolling and
         time-window functions, grouped and `window` updates still collect.
+      - **Done:** `order` by named keys moves each row's poison with it
+        (the parallel gather in `sort.cpp`; chunk concatenation in
+        `append_validity`, which had silently dropped a later chunk's
+        poison); its keys are collected, and a bare `order` (every column a
+        key) stops the marks. `head`, `tail` and top-k still stop them.
       - **Next**, each with its unit tests and its P1-P5 rule: rolling and
-        time windows;
-        sort and joins; then `let` bindings (today a `let` collects its
+        time windows; joins; then `let` bindings (today a `let` collects its
         table when bound). The injection/substitution harness comes with the
         first group that reads poisoned columns.
    4. Row poison for filters; Kleene `&&`/`||`.

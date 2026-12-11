@@ -39,6 +39,14 @@ Current markers:
 
 W1a (`map { }` on `ibex_compile`) is closed — `map_rows` runs for real.
 
+## `<name>.fails` markers — cases that must fail
+
+A case with a sibling `<name>.fails` must fail on **both** sides: the
+interpreter's error and the transpiled program's must each contain the
+marker's first line (for example `panic: zero divisor`). A case that succeeds,
+or fails with another error, on either side is a mismatch. The `panic_*` cases
+use this; `panic_untaken` is the matching case that must run.
+
 ## `../effect_cases/` — scripts whose statement order is the point
 
 Scripts with effects (`csv::write(...)` between two reads) cannot be compared by

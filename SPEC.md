@@ -178,7 +178,7 @@ filter select update  distinct order head tail by window
 rename resample melt  dcast  cov  corr  transpose
 join   left   right   outer   asof   on
 cross  semi   anti    suffix
-case   else    NULL
+case   else    NULL    panic
 import Stream
 asc    desc    as
 true   false
@@ -420,6 +420,40 @@ Anywhere else, give `NULL` its type with a cast: `Int64(NULL)`, `Float64(NULL)`,
 column value (`update { y = Int64(NULL) }`), an argument, or an element of a
 `Table { }` column literal, where an all-null column takes the typed null's
 type (`[Float64(NULL), Float64(NULL)]` is a Float64 column of nulls).
+
+### 2.7 `panic`
+
+`panic("message")` fails the query with the runtime error `panic: message`
+when a row reaches it. It is the way to say "this cannot happen" where Ibex
+cannot prove it, and to choose failure over a silent null or infinity:
+
+```
+trades[update { ret = case { prev == 0.0 => panic("zero previous price"),
+                             else       => px / prev - 1.0 } }]
+quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
+```
+
+- **Where it may stand.** Like `NULL`, `panic` has no type of its own; it takes
+  the type of the other alternatives. It is accepted as a `case` value arm
+  (`else` included) and as the **last** argument of `coalesce`. Anywhere else
+  it is a type error, checked before any row runs. At least one `case` arm must
+  give a value that is not `NULL` or `panic`.
+- **When it fires.** Only a row that reaches it fails the query: a row reaches a
+  `case` arm when it takes that arm, and the last argument of `coalesce` when
+  every other argument is null for that row. A query whose rows never reach a
+  `panic`, including one over no rows, runs as if it were not there, and the
+  result is never null on its account (`coalesce(x, panic("..."))` is a
+  never-null column).
+- **The message** is a string literal. When several rows reach a `panic`, which
+  one is reported first is unspecified; the query fails either way.
+- **Operators.** Both operands of `&&` and `||` are evaluated on every row, so
+  `filter y != 0 && case { y == 0 => panic("..."), else => true }` fails on the
+  rows where `y == 0`. To guard a `panic` with a predicate, put the guard in an
+  earlier `filter`, or in an earlier `case` arm.
+- **Optimization.** Plan rewrites never change which rows reach a `panic`: a
+  filter is not moved below an `update` that holds one, a predicate holding one
+  is not merged into the filter below it, pushed below a join, or fused with a
+  `head`/`tail`. A column holding one is computed even when nothing reads it.
 
 ---
 
@@ -1175,6 +1209,7 @@ primary         = IDENT [ "(" [ arg_list ] ")" ]
                 | IDENT "::" IDENT                 (* enum member, Section 3.7 *)
                 | "Table" "{" [ table_col_def { "," table_col_def } [ "," ] ] "}"
                 | case_expr
+                | panic_expr                     (* Section 2.7 *)
                 | "^" IDENT                      (* scope escape *)
                 | outer_capture
                 | join_side_ref
@@ -1211,6 +1246,8 @@ array_lit       = "[" [ expr { "," expr } [ "," ] ] "]" ;
 case_expr       = "case" [ expr ] "{" [ case_match { "," case_match } "," ]
                   "else" "=>" expr [ "," ] "}" ;
 case_match      = expr "=>" expr ;
+
+panic_expr      = "panic" "(" STRING ")" ;    (* Section 2.7 *)
 
 arg_list        = arg { "," arg } [ "," ] ;
 

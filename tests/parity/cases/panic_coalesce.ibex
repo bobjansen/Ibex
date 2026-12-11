@@ -1,0 +1,4 @@
+// A row is null in every other argument of coalesce, so it reaches the panic.
+let t = Table { a = [1, NULL, 3], b = [NULL, NULL, 30] };
+
+t[update { c = coalesce(a, b, panic("a and b both missing")) }];

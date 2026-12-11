@@ -2034,6 +2034,11 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
     // null row actually reaches it. Inferred, so no argument is evaluated for it.
     std::optional<ExprType> t0;
     for (const auto& arg : call.args) {
+        // A trailing panic takes the others' type; it runs below only when a
+        // row is still null after every other argument.
+        if (&arg == &call.args.back() && ir::is_panic_call(*arg)) {
+            continue;
+        }
         auto type = infer_expr_type(*arg, input, scalars, nullptr);
         if (!type) {
             return std::unexpected(type.error());
@@ -2109,6 +2114,9 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
         // scale. The type spans every argument, evaluated or not.
         DecimalType unified = decimal_type_of(std::get<Column<Decimal>>(deref_col(cols[0])));
         for (std::size_t k = 1; k < call.args.size(); ++k) {
+            if (ir::is_panic_call(*call.args[k])) {
+                continue;
+            }
             auto type = infer_decimal_type(*call.args[k], input, scalars);
             if (!type) {
                 return std::unexpected(type.error());
@@ -2978,7 +2986,8 @@ auto is_range_native_expr(const ir::Expr& expr) -> bool {
                 // columns range by range -- `case` and `round` included, though
                 // neither is in the value-based registry.
                 const auto* fn = find_builtin(node.callee);
-                if (fn == nullptr && node.callee != "round" && node.callee != "__case") {
+                if (fn == nullptr && node.callee != "round" && node.callee != "__case" &&
+                    node.callee != "panic") {
                     return false;  // an extern, which this evaluator does not run
                 }
                 if (fn != nullptr && is_column_only(*fn)) {

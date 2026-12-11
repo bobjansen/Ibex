@@ -9,15 +9,20 @@
 
 #include <fstream>
 #include <iostream>
+#include <exception>
 #include <iterator>
 #include <string>
 #include <utility>
 
 ibex::runtime::Table ibex_generated_execute();
 
+// With a second argument, the case must fail: the interpreter and the
+// transpiled program must both report an error containing that text (a
+// `<name>.fails` marker, see cases/README.md).
 auto main(int argc, char* const* argv) -> int {
-    if (argc != 2)
+    if (argc != 2 && argc != 3)
         return 2;
+    const std::string expected_error = argc == 3 ? argv[2] : "";
     std::ifstream input(argv[1]);
     const std::string source{std::istreambuf_iterator<char>{input}, {}};
     auto parsed = ibex::parser::parse(source);
@@ -45,6 +50,31 @@ auto main(int argc, char* const* argv) -> int {
         return 1;
     }
     auto interpreted = ibex::runtime::interpret(**lowered, {}, &scalars);
+    if (!expected_error.empty()) {
+        if (interpreted) {
+            std::cerr << "interpreter: expected an error containing '" << expected_error
+                      << "', but the case succeeded\n";
+            return 1;
+        }
+        if (!interpreted.error().contains(expected_error)) {
+            std::cerr << "interpreter: expected an error containing '" << expected_error
+                      << "', got: " << interpreted.error() << '\n';
+            return 1;
+        }
+        try {
+            (void)ibex_generated_execute();
+        } catch (const std::exception& error) {
+            if (std::string(error.what()).contains(expected_error)) {
+                return 0;
+            }
+            std::cerr << "transpiled: expected an error containing '" << expected_error
+                      << "', got: " << error.what() << '\n';
+            return 1;
+        }
+        std::cerr << "transpiled: expected an error containing '" << expected_error
+                  << "', but the case succeeded\n";
+        return 1;
+    }
     if (!interpreted) {
         std::cerr << interpreted.error() << '\n';
         return 1;

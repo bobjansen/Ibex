@@ -155,7 +155,13 @@ for case_file in "$CASES_DIR"/*.ibex; do
     fi
     "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" \
         "${IBEX_INCS[@]}" "$cpp_file" "$STRUCTURED_RUNNER" "${IBEX_LIBS[@]}" ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} -o "$bin_file"
-    if ! "$bin_file" "$case_file"; then
+    # A `<name>.fails` marker: the case must fail on both sides, with an error
+    # containing the marker's first line.
+    expected_error=()
+    if [[ -f "$CASES_DIR/$name.fails" ]]; then
+        expected_error=("$(head -n 1 "$CASES_DIR/$name.fails")")
+    fi
+    if ! "$bin_file" "$case_file" ${expected_error[@]+"${expected_error[@]}"}; then
         echo "parity mismatch: $name" >&2
         fail=1
     else
@@ -248,9 +254,9 @@ if [[ -d "$EFFECT_CASES_DIR" ]]; then
 fi
 
 # Orphan markers (no matching case) are almost always a rename left half-done.
-for marker in "$CASES_DIR"/*.unsupported; do
-    [[ -e "$marker" ]] || break
-    if [[ ! -f "${marker%.unsupported}.ibex" ]]; then
+for marker in "$CASES_DIR"/*.unsupported "$CASES_DIR"/*.fails; do
+    [[ -e "$marker" ]] || continue
+    if [[ ! -f "${marker%.*}.ibex" ]]; then
         echo "parity: $(basename "$marker") has no matching .ibex case" >&2
         fail=1
     fi

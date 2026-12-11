@@ -188,6 +188,10 @@ auto classify(const Expr& conjunct, const SchemaInfo& left, const SchemaInfo& ri
     if (!is_subset_evaluable_expr(conjunct)) {
         return Destination::Above;
     }
+    // Below the join, a `panic` would be evaluated on rows the join drops.
+    if (contains_panic(conjunct)) {
+        return Destination::Above;
+    }
     robin_hood::unordered_set<std::string> refs;
     collect_expr_column_refs(conjunct, refs);
     // No refs: literal-only, or one this pass gains nothing by moving.

@@ -1651,6 +1651,17 @@ auto is_null_literal_expr(const parser::Expr& expr) -> bool {
            call->named_args.empty();
 }
 
+/// The message of `panic("message")`, or nullopt when `expr` is not one.
+auto panic_literal_message(const parser::Expr& expr) -> std::optional<std::string> {
+    const auto* call = std::get_if<parser::CallExpr>(&expr.node);
+    if (call == nullptr || call->callee != "panic" || call->args.size() != 1) {
+        return std::nullopt;
+    }
+    const auto* literal = std::get_if<parser::LiteralExpr>(&call->args.front()->node);
+    const auto* text = literal != nullptr ? std::get_if<std::string>(&literal->value) : nullptr;
+    return text != nullptr ? std::optional<std::string>{*text} : std::nullopt;
+}
+
 auto eval_series_literal(const parser::ArrayLiteralExpr& array,
                          std::optional<parser::ScalarType> expected = std::nullopt)
     -> std::expected<SeriesLiteral, std::string> {
@@ -2821,7 +2832,8 @@ auto is_repl_call(const parser::CallExpr& call, const FunctionRegistry& function
         ir::is_aggregate_func(call.callee)) {
         return true;
     }
-    return !(call.callee == "__null" || call.callee == "__interp" || call.callee == "round" ||
+    return !(call.callee == "__null" || call.callee == "panic" || call.callee == "__interp" ||
+             call.callee == "round" ||
              is_cast_callee(call.callee) || runtime::is_scalar_builtin(call.callee));
 }
 
@@ -3388,6 +3400,9 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                     if (is_null_literal_expr(*arm.value)) {
                         return case_null();
                     }
+                    if (auto message = panic_literal_message(*arm.value)) {
+                        return std::unexpected(runtime::panic_error(*message));
+                    }
                     return eval_scalar_expr(*arm.value, tables, lazy_tables, scalars, columns,
                                             models, functions, compile_time_lists, extern_decls,
                                             externs);
@@ -3395,6 +3410,9 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
             }
             if (is_null_literal_expr(*case_expr->else_value)) {
                 return case_null();
+            }
+            if (auto message = panic_literal_message(*case_expr->else_value)) {
+                return std::unexpected(runtime::panic_error(*message));
             }
             return eval_scalar_expr(*case_expr->else_value, tables, lazy_tables, scalars, columns,
                                     models, functions, compile_time_lists, extern_decls, externs);

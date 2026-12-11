@@ -125,6 +125,7 @@ const KEYWORDS = [
   "as",
   "case",
   "else",
+  "panic",
   "map",
   "in",
 ];

@@ -72,6 +72,7 @@ set(IBEX_TEST_SOURCES
     test_repl_lazy_head.cpp
     test_lower.cpp
     test_null_keys.cpp
+    test_panic.cpp
     test_interpreter.cpp
     test_interrupt.cpp
     test_codegen.cpp

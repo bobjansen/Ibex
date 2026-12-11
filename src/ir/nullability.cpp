@@ -67,6 +67,9 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
         if (call->callee == "__null") {
             return Nullability::Maybe;
         }
+        if (is_panic_call(expr)) {
+            return Nullability::Never;  // it yields no value at all, null or not
+        }
         if (call->callee == "__case") {
             // Any nullable value arm (including explicit NULL) may be selected.
             for (std::size_t i = 1; i < call->args.size(); i += 2) {

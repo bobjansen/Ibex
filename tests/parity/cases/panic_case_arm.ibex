@@ -1,0 +1,4 @@
+// A row takes a `panic` arm: the query fails with its message.
+let t = Table { x = [1, 2, 3], y = [10.0, 0.0, 5.0] };
+
+t[update { r = case { y == 0.0 => panic("zero divisor"), else => Float64(x) / y } }];

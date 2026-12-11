@@ -625,7 +625,28 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
-    return materialize_operator(std::move(op.value()));
+    auto table = materialize_operator(std::move(op.value()));
+    if (table.has_value() && exec.collect_poison) {
+        if (auto error = collect_table_poison(*table)) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    return table;
+}
+
+auto collect_table_poison(const Table& table) -> std::optional<std::string> {
+    const PoisonSet* first = nullptr;
+    for (const auto& entry : table.columns) {
+        const auto& poison = entry.validity.poison;
+        if (poison != nullptr && !poison->empty() &&
+            (first == nullptr || poison->rows.front() < first->rows.front())) {
+            first = poison.get();
+        }
+    }
+    if (first == nullptr) {
+        return std::nullopt;
+    }
+    return panic_error(panic_site(first->sites.front()).message);
 }
 
 auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
@@ -643,7 +664,14 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
-    return drain_operator_chunks(std::move(op.value()), sink);
+    // Chunks arrive in result order, so the first poisoned one is collected.
+    return drain_operator_chunks(std::move(op.value()),
+                                 [&sink](Table chunk) -> std::expected<void, std::string> {
+                                     if (auto error = collect_table_poison(chunk)) {
+                                         return std::unexpected(std::move(*error));
+                                     }
+                                     return sink(std::move(chunk));
+                                 });
 }
 
 auto interpret(const ir::Node& node, const TableRegistry& registry, const ScalarRegistry* scalars,

@@ -149,9 +149,9 @@ void Emitter::emit(std::ostream& out, const Script& script, const Config& config
             out << "    return ibex::runtime::Table{};\n";
         }
     } else if (config.table_entry_point) {
-        out << "    return " << result_var << ";\n";
+        out << "    return ibex::ops::checked_result(" << result_var << ");\n";
     } else if (config.print_result) {
-        out << "    ibex::ops::print(" << result_var << ");\n";
+        out << "    ibex::ops::print(ibex::ops::checked_result(" << result_var << "));\n";
     }
     emit_footer(out, config);
 }
@@ -632,9 +632,9 @@ void Emitter::emit_query(std::ostream& out, const ir::Node& root, const Config& 
     } else {
         const auto result_var = emit_root(root);
         if (config.table_entry_point) {
-            out << "    return " << result_var << ";\n";
+            out << "    return ibex::ops::checked_result(" << result_var << ");\n";
         } else if (config.print_result) {
-            out << "    ibex::ops::print(" << result_var << ");\n";
+            out << "    ibex::ops::print(ibex::ops::checked_result(" << result_var << "));\n";
         }
     }
 }
@@ -903,7 +903,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                     *out_ << ",\n";
                 first = false;
                 *out_ << "        ibex::ops::make_field(\"" << escape_string(f.alias) << "\", "
-                      << emit_expr(f.expr) << ")";
+                      << emit_expr(f.expr) << (f.carry_poison ? ", true" : "") << ")";
             }
             *out_ << "\n    }, {";
 

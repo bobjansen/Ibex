@@ -2880,6 +2880,12 @@ void gather_selection_into(Table& output, const Table& input,
                                        .begin = dst.row,
                                        .count = sel.kept});
         }
+        // Poison travels with the same rows. Disjoint writers add theirs in
+        // any order; a parallel gather is serial when a source is poisoned
+        // (filter_gather_is_thread_safe).
+        poison::add(dst_entry.validity.poison,
+                    poison::select_words(src_entry.validity.poison, sel.keep_words.data(),
+                                         sel.keep_words.size(), rows.begin, dst.row));
     }
 }
 
@@ -2890,6 +2896,12 @@ auto filter_gather_is_thread_safe(const Table& input, const std::vector<std::siz
     // ordered merger — never a silent data race. Every kind below either stores
     // at least one addressable unit per row (disjoint rows are then disjoint
     // memory) or is bit-packed and written through `or_bits_into_word`.
+    // A poisoned column is not: its poison set is one shared value.
+    if (std::ranges::any_of(src_of_dst, [&](std::size_t src_idx) {
+            return input.columns[src_idx].validity.poisoned();
+        })) {
+        return false;
+    }
     return std::ranges::all_of(src_of_dst, [&](std::size_t src_idx) {
         return std::visit(
             [](const auto& col) {

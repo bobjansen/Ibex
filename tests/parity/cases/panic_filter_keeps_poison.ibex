@@ -1,0 +1,4 @@
+// The filter keeps the poisoned row (x == 2), so the result collects it.
+let t = Table { x = [1, 2, 3] };
+
+t[update { r = case { x == 2 => panic("x is 2"), else => x } }][filter x != 3];

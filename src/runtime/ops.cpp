@@ -51,12 +51,22 @@ auto externs_ptr() -> const runtime::ExternRegistry*& {
     return externs;
 }
 
+// Each step's table is passed on to the next, not collected: the program
+// collects its result (`collect`), as the interpreter does for the whole plan.
+auto step_context() -> runtime::ExecutionContext {
+    runtime::ExecutionContext exec;
+    runtime::configure_parallel_from_env(exec);
+    exec.collect_poison = false;
+    return exec;
+}
+
 auto delegate(ir::NodePtr node, const runtime::Table& src) -> runtime::Table {
     // Route all convenience ops (filter/project/order/...) through the same
     // interpreter entry point so behavior stays aligned with the query engine.
     runtime::TableRegistry reg;
     reg.emplace(kSrcKey, src);
-    auto result = runtime::interpret(*node, reg, scalars_ptr(), externs_ptr());
+    auto result =
+        runtime::interpret(*node, reg, scalars_ptr(), externs_ptr(), nullptr, step_context());
     if (!result) {
         throw std::runtime_error(result.error());
     }
@@ -64,7 +74,8 @@ auto delegate(ir::NodePtr node, const runtime::Table& src) -> runtime::Table {
 }
 
 auto delegate_with_registry(ir::NodePtr node, const runtime::TableRegistry& reg) -> runtime::Table {
-    auto result = runtime::interpret(*node, reg, scalars_ptr(), externs_ptr());
+    auto result =
+        runtime::interpret(*node, reg, scalars_ptr(), externs_ptr(), nullptr, step_context());
     if (!result) {
         throw std::runtime_error(result.error());
     }
@@ -772,8 +783,16 @@ auto filter_is_not_null(ir::Expr operand) -> ir::Expr {
 
 // ─── Compound builders ────────────────────────────────────────────────────────
 
-auto make_field(std::string alias, ir::Expr expr) -> ir::FieldSpec {
-    return ir::FieldSpec{.alias = std::move(alias), .expr = std::move(expr)};
+auto make_field(std::string alias, ir::Expr expr, bool carry_poison) -> ir::FieldSpec {
+    return ir::FieldSpec{
+        .alias = std::move(alias), .expr = std::move(expr), .carry_poison = carry_poison};
+}
+
+auto checked_result(runtime::Table t) -> runtime::Table {
+    if (auto error = runtime::collect_table_poison(t)) {
+        throw std::runtime_error(*error);
+    }
+    return t;
 }
 
 auto make_agg(ir::AggFunc func, std::string col_name, std::string alias, double param,

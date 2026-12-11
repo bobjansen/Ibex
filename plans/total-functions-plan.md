@@ -634,10 +634,33 @@ ungrouped, would stop compiling. Staged:
       injection/substitution harness (poison injected at sources would only
       hit the `rebuilt_from` guards today), `ColResult`'s borrowed
       `const ValidityBitmap*`, and the lint.
-   3. Propagation group by group, in the order of the tables above
-      (null-absorbing scalars, aggregates, windows, row-local scalars), each
-      with its unit tests and its P1-P5 rule attached; the injection
-      harness runs on the parity corpus from the first group on.
+   3. Propagation, grown consumer by consumer. **Approach (2026-12-11):** an
+      IR pass, `mark_poison_carrying` (`poison_carrying.hpp`), runs last on
+      each result plan (script, `lower`, and the REPL's statements) and sets
+      `FieldSpec::carry_poison` on the `update` fields that hold a `panic`
+      and whose column reaches only operators that carry poison. A marked
+      field is evaluated with `evaluate_field_carrying` and keeps its poison
+      in the table; an unmarked one is collected where it is computed, as
+      in 1b.2. So poison is never dropped by an operator that has not been
+      taught yet: it never reaches one. Each operator taught to carry
+      poison joins the pass's set. Codegen forwards the mark
+      (`make_field(.., true)`), each `ibex::ops` step runs with
+      `ExecutionContext::collect_poison = false`, and the generated program
+      collects its result (`ibex::ops::checked_result`).
+      - **Done:** the result (`interpret` collects the first poisoned row,
+        lowest row then leftmost column; `interpret_chunks` per chunk),
+        `select`, `rename`, a `filter` whose predicate does not read the
+        column (serial, morsel-parallel and chunked gathers; a parallel
+        gather turns serial when a source is poisoned), and an ungrouped,
+        untupled `update` that does not read it. `panic_filter_after_update`
+        now succeeds in both paths; `panic_filter_keeps_poison` fails.
+        `test_poison_flow.cpp` covers each consumer at 10 and 3M rows.
+      - **Next**, each with its unit tests and its P1-P5 rule: expressions
+        that read a poisoned column (null-absorbing scalars, row-local
+        scalars, `&&`/`||`), so a consumer may read one; aggregates; windows;
+        sort and joins; then `let` bindings (today a `let` collects its
+        table when bound). The injection/substitution harness comes with the
+        first group that reads poisoned columns.
    4. Row poison for filters; Kleene `&&`/`||`.
    5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add
       `Poisonability` for key-moving rewrites. Flip

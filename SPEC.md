@@ -459,9 +459,14 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
 - **The message** is a string literal. When several poisoned values are
   collected, the one reported is the first in result order.
 - **Current implementation.** Propagation through operators is being built
-  (plans/total-functions-plan.md, steps 1b.3 to 1b.5). Until then every
-  computed column is a collection point, so a `panic` fails the query when a
-  row reaches it, and plan rewrites do not change which rows reach one: a
+  (plans/total-functions-plan.md, steps 1b.3 to 1b.5). A poisoned column
+  reaches the result through `select`, `rename`, `update` and `filter` when
+  none of them reads it, so a poisoned row that such a `filter` drops, or a
+  column `select` drops, does not fail the query. Every other use of a
+  poisoned value (an expression that reads it, an aggregate, a join, `order`,
+  or a `let` binding) is still a collection point, so there a `panic` fails
+  the query when a row reaches it, and plan rewrites do not change which rows
+  reach one: a
   filter is not moved below an `update` that holds one, a predicate holding one
   is not merged into the filter below it, pushed below a join, or fused with a
   `head`/`tail`, and a column holding one is computed even when nothing reads

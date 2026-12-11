@@ -1066,6 +1066,12 @@ struct ParallelPipelineStats {
 };
 
 struct ExecutionContext {
+    /// Whether `interpret()` collects its result's poison (fails with the
+    /// panic of a poisoned value in it). False only where the result is an
+    /// intermediate table the caller passes on, such as each `ibex::ops` step
+    /// of a compiled program, which collects at its own result instead.
+    bool collect_poison = true;
+
     /// Deferred lazy scans the whole-script driver installed for this query, or
     /// null when the query has none. Not owned: the driver keeps the registry
     /// alive for the whole `interpret()` call.
@@ -1352,6 +1358,11 @@ class ExternArgs;
     -> std::expected<Table, std::string>;
 
 /// Receives a query's result one chunk at a time; an error stops the query.
+/// Collection of a whole table (the result of a statement): the error of its
+/// first poisoned value in result order (lowest row, then leftmost column),
+/// or nullopt when it holds none.
+[[nodiscard]] auto collect_table_poison(const Table& table) -> std::optional<std::string>;
+
 using TableChunkSink = std::function<std::expected<void, std::string>(Table)>;
 
 /// `interpret()` that hands each result chunk to `sink` as it is produced

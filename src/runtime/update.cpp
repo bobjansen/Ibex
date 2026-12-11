@@ -1354,12 +1354,10 @@ auto try_write_compiled_numeric_update_expr(const ir::Expr& expr, const Table& i
 }
 
 // Append a computed field column, carrying its validity bitmap when present.
+// Its whole null-ness is kept: a field marked `carry_poison` brings poison.
 auto add_computed_column(Table& table, const std::string& alias, ComputedColumn col) -> void {
-    if (col.validity.has_value()) {
-        table.add_column(alias, std::move(col.column), std::move(*col.validity));
-    } else {
-        table.add_column(alias, std::move(col.column));
-    }
+    table.add_column(alias, std::move(col.column));
+    table.columns[table.index.at(alias)].validity = std::move(col.validity);
 }
 
 }  // namespace
@@ -4255,9 +4253,16 @@ auto has_shift_call(const ir::Expr& expr) -> bool {
 }
 
 auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
-                                   const ColumnEvalCtx& ctx, const ExecutionContext& exec)
+                                   const ColumnEvalCtx& ctx, const ExecutionContext& exec,
+                                   bool carry_poison = false)
     -> std::expected<ComputedColumn, std::string> {
     const std::size_t rows = table.rows();
+    if (carry_poison) {
+        // Its poison stays in the table, so it takes the one route that
+        // returns poison uncollected. Only a field holding a `panic` is
+        // marked, and that is never a hot path.
+        return evaluate_field_carrying(expr, table, RowRange::whole(rows), ctx);
+    }
     const PredicateInput direct_input(table);
     // `table` is the whole input, so a numeric tree may read a row's
     // neighbours here: `x - lag(x, 1)` reads x[r - 1] in place instead of first
@@ -4479,7 +4484,7 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
             field.expr, output,
             ColumnEvalCtx{
                 .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec},
-            exec);
+            exec, field.carry_poison);
         if (!col) {
             return std::unexpected(col.error());
         }

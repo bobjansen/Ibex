@@ -70,6 +70,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/pending_order.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/replayable.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/parser/ast.hpp>
@@ -7553,6 +7554,8 @@ auto lower(const Program& program) -> LowerResult {
     ir::OptimizationStats optimization_stats;
     auto optimized =
         ir::optimize_plan(std::move(*lowered), optimization_context, &optimization_stats);
+    // The program's plan is its result, collected whole by the interpreter.
+    ir::mark_poison_carrying(*optimized);
     return optimized;
 }
 
@@ -7645,6 +7648,9 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
 
     lowered->result =
         ir::optimize_plan(std::move(lowered->result), optimization_context, &optimization_stats);
+    // Last, on the plan as it will run: the result is collected whole, so its
+    // fields may keep their poison up to there when nothing between reads it.
+    ir::mark_poison_carrying(*lowered->result);
     return lowered;
 }
 

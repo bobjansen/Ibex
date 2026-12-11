@@ -216,12 +216,13 @@ TEST_CASE("a panic yields no value, so it never makes a result nullable", "[pani
 }
 
 TEST_CASE("the optimizer does not change which rows reach a panic", "[panic][optimizer]") {
-    // A filter after an update must not move below it: x == 2 reaches the panic.
+    // A filter after an update: x == 2 is poisoned, and the filter drops it
+    // before the result collects it (step 1b.3), so the query succeeds.
     auto update_then_filter =
         run(std::string(kTable) +
             "t[update { r = case { x == 2 => panic(\"x is 2\"), else => x } }][filter x != 2];");
-    REQUIRE_FALSE(update_then_filter.has_value());
-    CHECK(update_then_filter.error() == "panic: x is 2");
+    REQUIRE(update_then_filter.has_value());
+    CHECK(int_column(*update_then_filter, "r") == std::vector<std::int64_t>{1, 3});
 
     // Two filters must not merge: the second sees only the first one's rows.
     auto two_filters =

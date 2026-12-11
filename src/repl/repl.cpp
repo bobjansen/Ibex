@@ -21,6 +21,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/null_flag_aggregates.hpp>
 #include <ibex/ir/optimizer.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/probed_key_restriction.hpp>
 #include <ibex/ir/replayable.hpp>
 #include <ibex/ir/required_columns.hpp>
@@ -4034,6 +4035,9 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
         const ir::OptimizationContext optimization_context;
         lowered.value() = ir::optimize_plan(std::move(lowered.value()), optimization_context);
     }
+    // `runtime::interpret` collects the table this returns, so its fields may
+    // keep their poison up to there when nothing between reads it.
+    ir::mark_poison_carrying(*lowered.value());
 
     // A `let` passes `model_out` in case its value fits a model; any other
     // table it binds (the Polars adapter's shared caches) is planned like an

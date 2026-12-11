@@ -17,6 +17,8 @@
 // never handles poison itself; the rules (P1-P5) are applied around it.
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -127,6 +129,42 @@ template <typename Index>
     return make(std::move(out));
 }
 
+/// The rows a filter keeps, given as 64-row keep words (bit `b` of word `w`
+/// keeps source row `row_base + w*64 + b`), renumbered densely from
+/// `out_base`: output row `out_base + k` is the k-th kept row.
+[[nodiscard]] inline auto select_words(const PoisonPtr& src, const std::uint64_t* words,
+                                       std::size_t word_count, std::size_t row_base,
+                                       std::size_t out_base) -> PoisonPtr {
+    if (src == nullptr) {
+        return nullptr;
+    }
+    PoisonSet out;
+    std::size_t word = 0;
+    std::size_t kept_before_word = 0;  // popcount of words [0, word)
+    for (std::size_t i = 0; i < src->rows.size(); ++i) {
+        const std::size_t row = src->rows[i];
+        if (row < row_base) {
+            continue;
+        }
+        const std::size_t rel = row - row_base;
+        const std::size_t w = rel / 64;
+        if (w >= word_count) {
+            break;
+        }
+        for (; word < w; ++word) {
+            kept_before_word += static_cast<std::size_t>(std::popcount(words[word]));
+        }
+        const std::uint64_t bit = std::uint64_t{1} << (rel % 64);
+        if ((words[w] & bit) == 0) {
+            continue;
+        }
+        const auto below = static_cast<std::size_t>(std::popcount(words[w] & (bit - 1)));
+        out.rows.push_back(static_cast<std::uint32_t>(out_base + kept_before_word + below));
+        out.sites.push_back(src->sites[i]);
+    }
+    return make(std::move(out));
+}
+
 /// `src` appended after `prev_rows` rows of `dst`: chunk concatenation.
 inline void append(PoisonPtr& dst, std::size_t prev_rows, const PoisonPtr& src) {
     if (src == nullptr) {
@@ -191,6 +229,15 @@ inline void append(PoisonPtr& dst, std::size_t prev_rows, const PoisonPtr& src) 
         out = std::move(merged);
     }
     return make(std::move(out));
+}
+
+/// `dst` with `src` added: rows from disjoint writers (filter morsels).
+inline void add(PoisonPtr& dst, const PoisonPtr& src) {
+    if (src == nullptr) {
+        return;
+    }
+    const std::array<PoisonPtr, 2> both{dst, src};
+    dst = merge(both);
 }
 
 /// The rows of `src` that `keep(row)` accepts: rule P2 keeps the poisoned rows

@@ -145,3 +145,18 @@ TEST_CASE("poison: Nullness keeps poison and refuses to drop it", "[poison]") {
     CHECK_FALSE(poisoned.has_value());
     CHECK_FALSE(poisoned.poisoned());
 }
+
+TEST_CASE("poison: select_words renumbers the kept rows densely", "[poison]") {
+    // Words relative to row 100: word 0 keeps rows 100, 102; word 1 keeps 164..166.
+    const std::array<std::uint64_t, 2> words{0b101U, 0b111U};
+    const auto p = set_of({50, 100, 101, 102, 165, 300}, {1, 2, 3, 4, 5, 6});
+    const auto kept = poison::select_words(p, words.data(), words.size(), 100, 10);
+    CHECK(rows_of(kept) == std::vector<std::uint32_t>{10, 11, 13});
+    CHECK(sites_of(kept) == std::vector<PanicSiteId>{2, 4, 5});
+
+    PoisonPtr acc;
+    poison::add(acc, set_of({4}, {9}));
+    poison::add(acc, kept);
+    poison::add(acc, nullptr);
+    CHECK(rows_of(acc) == std::vector<std::uint32_t>{4, 10, 11, 13});
+}

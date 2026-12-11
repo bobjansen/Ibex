@@ -905,6 +905,52 @@ auto extract_scalar(const Table& table, const std::string& column, bool zero_row
     return scalar_from_column(*entry->column, 0);
 }
 
+auto extract_scalar_or(const Table& table, const std::string& column, bool zero_rows_is_null,
+                       const ir::Expr* fallback, const ScalarRegistry* scalars,
+                       const ExternRegistry* externs) -> std::expected<ScalarValue, std::string> {
+    if (fallback == nullptr || table.rows() != 0) {
+        return extract_scalar(table, column, zero_rows_is_null);
+    }
+    const auto* entry = table.find_entry(column);
+    if (entry == nullptr || entry->column == nullptr) {
+        return std::unexpected("column not found: " + column);
+    }
+    if (ir::is_panic_call(*fallback)) {
+        return std::unexpected(panic_error(ir::panic_message(*fallback)));
+    }
+    const NullScalar null = null_of_column(*entry->column);
+    if (const auto* call = std::get_if<ir::CallExpr>(&fallback->node);
+        call != nullptr && call->callee == "__null") {
+        return ScalarValue{null};
+    }
+    auto value = evaluate_scalar_expr(*fallback, scalars, externs);
+    if (!value) {
+        return value;
+    }
+    return fit_scalar_default(table, column, std::move(*value));
+}
+
+auto fit_scalar_default(const Table& table, const std::string& column, ScalarValue value)
+    -> std::expected<ScalarValue, std::string> {
+    const auto* entry = table.find_entry(column);
+    if (entry == nullptr || entry->column == nullptr) {
+        return std::unexpected("column not found: " + column);
+    }
+    const NullScalar null = null_of_column(*entry->column);
+    if (is_null_scalar(value)) {
+        return ScalarValue{null};
+    }
+    if (null.kind == ScalarKind::Double) {
+        if (const auto* whole = std::get_if<std::int64_t>(&value)) {
+            return ScalarValue{static_cast<double>(*whole)};
+        }
+    }
+    if (scalar_kind(value) != null.kind) {
+        return std::unexpected("scalar(): the default must have the column's type");
+    }
+    return value;
+}
+
 auto materialize_deferred_scalar_bindings(std::span<const ir::DeferredScalarBinding> bindings,
                                           const TableRegistry& tables, ScalarRegistry& scalars,
                                           const ExternRegistry* externs)
@@ -924,7 +970,9 @@ auto materialize_deferred_scalar_bindings(std::span<const ir::DeferredScalarBind
                 return std::unexpected("scalar(<table>): '" + binding.name +
                                        "' subquery must have exactly one column");
             }
-            auto value = extract_scalar(*table, column, /*zero_rows_is_null=*/!source.column);
+            auto value =
+                extract_scalar_or(*table, column, /*zero_rows_is_null=*/!source.column,
+                                  source.fallback ? &*source.fallback : nullptr, &scalars, externs);
             if (!value) {
                 return std::unexpected("deferred scalar '" + binding.name + "': " + value.error());
             }

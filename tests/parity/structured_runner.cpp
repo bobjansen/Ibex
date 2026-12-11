@@ -161,10 +161,12 @@ auto main(int argc, char* const* argv) -> int {
         return 1;
     }
     ibex::runtime::ScalarRegistry scalars;
-    if (auto ok = ibex::runtime::materialize_deferred_scalar_bindings(scalar_bindings->deferred, {},
-                                                                      scalars, nullptr);
-        !ok) {
-        std::cerr << ok.error() << '\n';
+    // A scalar `let` that fails (`default = panic(..)`) is the run's error,
+    // which a `.fails` case expects.
+    auto materialized = ibex::runtime::materialize_deferred_scalar_bindings(
+        scalar_bindings->deferred, {}, scalars, nullptr);
+    if (!materialized && expected_error.empty()) {
+        std::cerr << materialized.error() << '\n';
         return 1;
     }
     if (inject) {
@@ -188,7 +190,8 @@ auto main(int argc, char* const* argv) -> int {
         std::cout << "injected " << (argc - 3) << " ways, " << collected << " collected\n";
         return ok ? 0 : 1;
     }
-    auto interpreted = ibex::runtime::interpret(**lowered, {}, &scalars);
+    auto interpreted = materialized ? ibex::runtime::interpret(**lowered, {}, &scalars)
+                                    : Run{std::unexpected(materialized.error())};
     if (!expected_error.empty()) {
         if (interpreted) {
             std::cerr << "interpreter: expected an error containing '" << expected_error

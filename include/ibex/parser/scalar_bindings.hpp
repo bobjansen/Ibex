@@ -146,6 +146,48 @@ struct DeferredWrap {
         }
     }
 
+    // `default = d`: a literal (a negated number too), `null` or
+    // `panic("..")`, for a table with no row.
+    std::optional<ir::Expr> fallback;
+    for (const auto& named : scalar_call->named_args) {
+        if (named.name != "default" || named.value == nullptr) {
+            return Ret{std::unexpected("scalar let '" + name + "': scalar() takes no '" +
+                                       named.name + " =' argument")};
+        }
+        const Expr& given = *named.value;
+        if (auto lit = ir_literal_from_ast(given); lit.has_value()) {
+            fallback = ir::Expr{.node = std::move(*lit)};
+        } else if (const auto* negated = std::get_if<UnaryExpr>(&given.node);
+                   negated != nullptr && negated->op == UnaryOp::Negate && negated->expr &&
+                   ir_literal_from_ast(*negated->expr).has_value()) {
+            auto magnitude = *ir_literal_from_ast(*negated->expr);
+            if (auto* i = std::get_if<std::int64_t>(&magnitude.value)) {
+                *i = -*i;
+            } else if (auto* d = std::get_if<double>(&magnitude.value)) {
+                *d = -*d;
+            } else {
+                return Ret{std::unexpected("scalar let '" + name +
+                                           "': only a number can be negated in 'default ='")};
+            }
+            fallback = ir::Expr{.node = std::move(magnitude)};
+        } else if (const auto* call = std::get_if<CallExpr>(&given.node);
+                   call != nullptr && call->named_args.empty() &&
+                   ((call->callee == "__null" && call->args.empty()) ||
+                    (call->callee == "panic" && call->args.size() == 1 &&
+                     ir_literal_from_ast(*call->args.front()).has_value()))) {
+            ir::CallExpr lowered{.callee = call->callee, .args = {}, .named_args = {}};
+            if (!call->args.empty()) {
+                lowered.args.emplace_back(
+                    ir::Expr{.node = *ir_literal_from_ast(*call->args.front())});
+            }
+            fallback = ir::Expr{.node = std::move(lowered)};
+        } else {
+            return Ret{std::unexpected(
+                "scalar let '" + name +
+                "': scalar()'s 'default =' must be a literal, null or panic(\"..\")")};
+        }
+    }
+
     std::string tmp = "__ibex_scalar_src_" + std::to_string(counter++);
     ir::Expr residual{.node = ir::ColumnRef{.name = tmp, .lexical = true}};
     // Rebuild the wrapper layers inside-out.
@@ -161,8 +203,10 @@ struct DeferredWrap {
 
     ir::DeferredScalarBinding binding;
     binding.name = name;
-    binding.sources.push_back(ir::DeferredScalarSource{
-        .tmp_name = std::move(tmp), .plan = std::move(plan.value()), .column = std::move(column)});
+    binding.sources.push_back(ir::DeferredScalarSource{.tmp_name = std::move(tmp),
+                                                       .plan = std::move(plan.value()),
+                                                       .column = std::move(column),
+                                                       .fallback = std::move(fallback)});
     binding.value = std::move(residual);
     return Ret{std::move(binding)};
 }

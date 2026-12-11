@@ -2582,7 +2582,11 @@ auto compute_grouped_ordered_column(const NativeGroupedOrderedCall& ordered,
                     } else {
                         const std::size_t source_local =
                             kind == NativeGroupedOrderedKind::Lag ? local - offset : local + offset;
-                        out[row] = in[indices[source_local]];
+                        const std::size_t source_row = indices[source_local];
+                        out[row] = in[source_row];
+                        if (!row_is_valid(source_row)) {
+                            invalid[row] = 1U;  // a null source row shifts as a null
+                        }
                     }
                 }
                 return;

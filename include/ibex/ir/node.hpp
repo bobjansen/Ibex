@@ -237,6 +237,9 @@ struct DeferredScalarSource {
     std::string tmp_name;               ///< ScalarRegistry key the extracted value lands under
     NodePtr plan;                       ///< a one-column table plan
     std::optional<std::string> column;  ///< nullopt: sole column (one-arg scalar())
+    /// `scalar(.., default = d)`: the value when the plan has no row (a
+    /// constant, or a `panic`); nullopt keeps the form's own rule.
+    std::optional<Expr> fallback;
 };
 
 struct DeferredScalarBinding {

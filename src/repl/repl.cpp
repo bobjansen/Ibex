@@ -3495,6 +3495,33 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                 }
                 column_name = std::move(*named);
             }
+            // `default = d`: the value for a table with no row.
+            const auto defaulted = std::ranges::find_if(
+                call->named_args,
+                [](const parser::NamedArg& named) { return named.name == "default"; });
+            if (defaulted != call->named_args.end() && table->rows() == 0) {
+                const auto* given = std::get_if<parser::CallExpr>(&defaulted->value->node);
+                if (given != nullptr && given->callee == "panic" && given->args.size() == 1) {
+                    const auto* lit = std::get_if<parser::LiteralExpr>(&given->args[0]->node);
+                    const auto* message =
+                        lit != nullptr ? std::get_if<std::string>(&lit->value) : nullptr;
+                    return std::unexpected(
+                        runtime::panic_error(message != nullptr ? *message : ""));
+                }
+                if (given != nullptr && given->callee == "__null" && given->args.empty()) {
+                    // `default = null`: the column's null.
+                    return runtime::fit_scalar_default(
+                        table.value(), column_name,
+                        runtime::ScalarValue{NullScalar{ScalarKind::Int}});
+                }
+                auto value =
+                    eval_scalar_expr(*defaulted->value, tables, lazy_tables, scalars, columns,
+                                     models, functions, compile_time_lists, extern_decls, externs);
+                if (!value) {
+                    return std::unexpected(value.error());
+                }
+                return runtime::fit_scalar_default(table.value(), column_name, std::move(*value));
+            }
             auto scalar = runtime::extract_scalar(table.value(), column_name,
                                                   /*zero_rows_is_null=*/one_arg);
             if (!scalar) {

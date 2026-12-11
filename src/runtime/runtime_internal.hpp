@@ -127,6 +127,10 @@ enum class ExprType : std::uint8_t {
     Decimal,
 };
 
+/// The message for `coalesce` arguments of different types (also an
+/// aggregate's `default =` of the wrong type, which is one).
+[[nodiscard]] auto coalesce_type_error(ExprType first, ExprType other) -> std::string;
+
 struct StringViewHash {
     using is_transparent = void;
     auto operator()(std::string_view sv) const noexcept -> std::size_t {

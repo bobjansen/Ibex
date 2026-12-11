@@ -168,6 +168,26 @@ auto scalar_of_table(const runtime::Table& table, const std::string& column, boo
     return std::move(*value);
 }
 
+auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null,
+                     const ir::Expr& fallback) -> runtime::ScalarValue {
+    if (table.find_entry(ir::kRowPoisonColumn) != nullptr) {
+        return scalar_of_table(checked_result(table), column, zero_rows_is_null, fallback);
+    }
+    if (table.rows() != 0) {
+        return scalar_of_table(table, column, zero_rows_is_null);
+    }
+    std::string col = column;
+    if (col.empty() && !table.columns.empty()) {
+        col = table.columns.front().name;
+    }
+    auto value = runtime::extract_scalar_or(table, col, zero_rows_is_null, &fallback, scalars_ptr(),
+                                            externs_ptr());
+    if (!value) {
+        throw std::runtime_error(value.error());
+    }
+    return std::move(*value);
+}
+
 auto eval_scalar(const ir::Expr& expr) -> runtime::ScalarValue {
     auto value = runtime::evaluate_scalar_expr(expr, scalars_ptr(), externs_ptr());
     if (!value) {

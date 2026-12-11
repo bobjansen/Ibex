@@ -593,10 +593,13 @@ void Emitter::emit_deferred_scalar(const ir::DeferredScalarBinding& binding) {
     for (const auto& source : binding.sources) {
         out << "    {\n";
         const auto src_var = emit_root(*source.plan);
-        emit_scalar_store(source.tmp_name, "ibex::ops::scalar_of_table(" + src_var + ", \"" +
-                                               escape_string(source.column.value_or("")) + "\", " +
-                                               (source.column.has_value() ? "false" : "true") +
-                                               ")");
+        emit_scalar_store(
+            source.tmp_name,
+            "ibex::ops::scalar_of_table(" + src_var + ", \"" +
+                escape_string(source.column.value_or("")) + "\", " +
+                (source.column.has_value() ? "false" : "true") +
+                (source.fallback.has_value() ? ", " + emit_expr(*source.fallback) : std::string{}) +
+                ")");
         out << "    }\n";
     }
     emit_scalar_store(binding.name, "ibex::ops::eval_scalar(" + emit_expr(binding.value) + ")");
@@ -1865,6 +1868,18 @@ auto Emitter::emit_filter_expr(const ir::Expr& expr) -> std::string {
                 std::string s = "([]{ std::vector<ibex::ir::Expr> args;";
                 for (const auto& arg : node.args) {
                     s += " args.push_back(" + emit_filter_expr(*arg) + ");";
+                }
+                if (!node.named_args.empty()) {
+                    // `lag(x, 1, default = d)`: the named arguments too.
+                    s += " std::vector<ibex::ops::NamedArgExpr> named;";
+                    for (const auto& named : node.named_args) {
+                        s += " named.push_back(ibex::ops::NamedArgExpr{\"" +
+                             escape_string(named.name) + "\", " + emit_filter_expr(*named.value) +
+                             "});";
+                    }
+                    s += " return ibex::ops::fn_call(\"" + escape_string(node.callee) +
+                         "\", std::move(args), std::move(named)); })()";
+                    return s;
                 }
                 s += " return ibex::ops::filter_call(\"" + escape_string(node.callee) +
                      "\", std::move(args)); })()";

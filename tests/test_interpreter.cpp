@@ -11755,10 +11755,14 @@ TEST_CASE("grouped ordered kernels match a naive per-group reference over adopte
             if (k >= 2) {
                 CHECK(col("lg")[row] == value(rows[k - 2]));
             }
-            CHECK(runtime::is_null(*out->find_entry("lg"), row) == (k < 2));
+            // A null source row shifts as a null.
+            CHECK(runtime::is_null(*out->find_entry("lg"), row) ==
+                  (k < 2 || !valid_at(rows[k - 2])));
             if (k + 1 < rows.size()) {
                 CHECK(col("ld")[row] == value(rows[k + 1]));
             }
+            CHECK(runtime::is_null(*out->find_entry("ld"), row) ==
+                  (k + 1 >= rows.size() || !valid_at(rows[k + 1])));
         }
         have = false;
         for (std::size_t k = rows.size(); k-- > 0;) {

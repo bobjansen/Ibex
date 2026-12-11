@@ -1,0 +1,6 @@
+// `default = panic(..)` on `lag` poisons only the edge rows (each group's
+// first); filtering them out leaves a result without poison.
+let t = Table { g = [1, 1, 2, 2, 2], x = [1, 2, 3, 4, 5] };
+
+t[update { l = lag(x, 1, default = panic("no previous row")) }, by g][filter x != 1 && x != 3];
+t[update { l = lead(x, 1, default = panic("no next row")) }][filter x != 5];

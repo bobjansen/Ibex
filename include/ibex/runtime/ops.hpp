@@ -77,6 +77,10 @@ class ScalarScope {
 /// `column` empty means "the sole column". Used by deferred scalar `let`s.
 [[nodiscard]] auto scalar_of_table(const runtime::Table& table, const std::string& column,
                                    bool zero_rows_is_null) -> runtime::ScalarValue;
+/// The same with `scalar(.., default = d)`'s `d`, for an empty table.
+[[nodiscard]] auto scalar_of_table(const runtime::Table& table, const std::string& column,
+                                   bool zero_rows_is_null, const ir::Expr& fallback)
+    -> runtime::ScalarValue;
 
 /// Evaluate a scalar expression against the current scalar registry
 /// (set via set_scalars). Used by deferred scalar `let`s for the residual

@@ -128,6 +128,9 @@ auto is_numeric(ColumnType t) -> bool {
 
 /// Target type of a scalar cast call (`Int64(x)`, `Float64(x)`, ...).
 auto cast_target(std::string_view callee) -> std::optional<ColumnType> {
+    if (callee.starts_with("__ibex_try_")) {
+        callee.remove_prefix(std::string_view("__ibex_try_").size());
+    }
     if (callee == "Int" || callee == "Int64") {
         return ColumnType::Int64;
     }

@@ -896,11 +896,57 @@ ungrouped, would stop compiling. Staged:
       optimizer test now checks results, not barriers. Found on the way:
       compiled `scalar(<subquery>)` saw the hidden column's rows
       (`scalar_of_table` now collects first).
-2. `default =` on the aggregates: typing, the "no answer" check in the
-   aggregate kernels (they already track whether a group saw a value, since
-   they return null today), Nullability::Never for value defaults.
-3. `default =` on `lag`/`lead`, the rolling functions, `scalar()` and the
-   string-to-number casts.
+2. **Done (2026-12-11).** `default =` on the aggregates. The null-skipping
+   aggregates are null exactly when they have no answer, so no kernel
+   changes: the parser reads `f(.., default = d)` as `coalesce(f(..), d)`
+   (and `default = null` as `f(..)`), which every route already lowers and
+   runs (grouped and ungrouped `select`, grouped `update`, `resample`, whose
+   select now accepts scalar calls over aggregates), and the compiled
+   program alike. Nullability::Never for a value default and the per-group
+   poison of `default = panic(..)` follow from `coalesce`'s existing rules.
+   `coalesce` now widens an integer literal to a Float64 or Decimal first
+   argument (`sum(d, default = 0)`), and its type error names the types and
+   the default. `default =` is refused, not ignored, on every other
+   built-in (it was silently ignored before): `count`/`count_distinct`
+   (total), `first_null`/`last_null` (a null first element is an answer, so
+   their default would need an empty-input test: not yet), `corr_or_nan`,
+   and the step-3 functions. Tests: test_default.cpp, parity
+   `aggregate_default`, `panic_default(_keeps)`. Open: `corr_or_nan`'s
+   replacement (asked).
+3. **Done (2026-12-11).** `default =` on `lag`/`lead`, the rolling
+   functions, `scalar()` and the number casts.
+   - `lag`/`lead` keep `default` and apply it in the kernel, to the rows past
+     the edge only (each group's under `by`): a value, `null`, or a `panic`
+     that poisons just those rows (`apply_shift_default`; the grouped
+     carrying update poisons each group's first/last k rows; the Ordered
+     rule accepts a plain default). Found on the way: a null source row
+     shifted as its stand-in payload (`lag(x, 1)` after a null gave 0) in the
+     general kernel and the grouped native one; now it shifts as a null. The
+     compiled filter dropped named arguments (`emit_filter_expr`).
+   - The rolling functions desugar as the aggregates do. `rolling_std` with
+     fewer than two values is now null, as `std` is, not 0.0.
+   - `Int64`/`Int32`/`Int`/`Float64`/`Float32` with `default = d` parse as
+     `case { is_null(x) => null, else => coalesce(__ibex_try_<cast>(x), d) }`:
+     `__ibex_try_<cast>` is the cast with failures null, so a null input stays
+     null and `panic` poisons only the failing rows. `x` is parsed twice from
+     its tokens. `Decimal(x, p, s, default = ..)` and `Date(x, default = ..)`
+     followed the same way (`__ibex_try_Decimal`, `__ibex_try_Date`).
+     Found on the way: a `case` with a `null` arm was not row-local (`__null`
+     was an unknown call), so it never carried poison.
+   - `scalar(t[, c], default = d)` in a scalar `let` and at the REPL: `d`
+     for a table with no row (`DeferredScalarSource::fallback`,
+     `extract_scalar_or`); a literal, `null` or `panic`. A null cell stays
+     null; more than one row stays an error. A `filter` subquery always has
+     one row per outer row (an ungrouped aggregate), so `scalar()` there
+     refuses `default`, pointing at the aggregate's. Found on the way: a
+     correlated subquery's missing keys were null even when the aggregate
+     had a default (only a bare count was patched to 0); the left join's
+     missing groups now take the selected column's value over no rows.
+   - Tests: test_default.cpp; parity `lag_default`, `panic_lag_default(_keeps)`,
+     `cast_default`, `panic_cast_default_keeps`, `scalar_default`,
+     `panic_scalar_default_keeps`, `rolling_default`, `decimal_date_default`,
+     `subquery_default`, `panic_subquery_default_keeps`. The parity runner now
+     accepts a `.fails` case whose scalar `let` fails.
 4. Proof rules into SPEC plus the warning (migration step 2), and the row
    lower-bound analysis.
 5. The list plan picks this up: `list_first(xs)` etc. need `default` unless

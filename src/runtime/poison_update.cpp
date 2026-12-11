@@ -523,10 +523,63 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
         }
         ir::FieldSpec plain = field;
         plain.carry_poison = false;
+        // `lag`/`lead`'s `default = panic(..)`: the kernel runs with the edge
+        // left null, and each group's edge rows are poisoned below.
+        std::optional<PanicSiteId> edge_panic;
+        std::size_t edge_offset = 0;
+        bool edge_is_lag = true;
+        if (auto* call = std::get_if<ir::CallExpr>(&plain.expr.node);
+            call != nullptr && (call->callee == "lag" || call->callee == "lead") &&
+            call->args.size() == 2) {
+            const auto defaulted =
+                std::ranges::find_if(call->named_args, [](const ir::NamedArg& named) {
+                    return named.name == "default" && named.value != nullptr &&
+                           ir::is_panic_call(*named.value);
+                });
+            const auto* literal = std::get_if<ir::Literal>(&call->args[1]->node);
+            const auto* offset =
+                literal == nullptr ? nullptr : std::get_if<std::int64_t>(&literal->value);
+            if (defaulted != call->named_args.end() && offset != nullptr && *offset >= 0) {
+                edge_panic = intern_panic_site(ir::panic_message(*defaulted->value));
+                edge_offset = static_cast<std::size_t>(*offset);
+                edge_is_lag = call->callee == "lag";
+                call->named_args.erase(defaulted);
+            }
+        }
         auto updated =
             grouped_update_table(clean, {plain}, update.group_by(), scalars, externs, exec);
         if (!updated.has_value()) {
             return updated;
+        }
+        if (edge_panic.has_value() && edge_offset > 0) {
+            if (!field.carry_poison) {
+                if (updated->rows() > 0) {
+                    return std::unexpected(panic_error(panic_site(*edge_panic).message));
+                }
+            } else {
+                auto found = group_rows_of(table, update.group_by(), exec);
+                if (!found.has_value()) {
+                    return std::unexpected(std::move(found.error()));
+                }
+                std::vector<std::uint32_t> edge;
+                for (const auto& group : *found) {
+                    const std::size_t k = std::min(edge_offset, group.size());
+                    for (std::size_t i = 0; i < k; ++i) {
+                        edge.push_back(static_cast<std::uint32_t>(
+                            edge_is_lag ? group[i] : group[group.size() - 1 - i]));
+                    }
+                }
+                std::ranges::sort(edge);
+                PoisonSet set;
+                for (const auto row : edge) {
+                    set.rows.push_back(row);
+                    set.sites.push_back(*edge_panic);
+                }
+                const auto idx = updated->index.find(field.alias);
+                if (idx != updated->index.end()) {
+                    poison_rows(updated->columns[idx->second], set);
+                }
+            }
         }
         for (auto& entry : updated->columns) {
             if (entry.name == field.alias) {

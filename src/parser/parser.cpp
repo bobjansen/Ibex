@@ -1698,9 +1698,25 @@ class Parser {
             advance();
             std::string type_name(previous().lexeme);
             if (match(TokenKind::LParen)) {
+                const std::size_t arg_at = current_;
                 auto arg = parse_expression();
                 if (!arg) {
                     return nullptr;
+                }
+                if (is_number_cast(type_name) && check(TokenKind::Comma) &&
+                    peek_next().kind == TokenKind::Identifier && peek_next().lexeme == "default") {
+                    advance();  // ','
+                    advance();  // 'default'
+                    if (!consume(TokenKind::Eq, "expected '=' after 'default'")) {
+                        return nullptr;
+                    }
+                    auto default_value = parse_expression();
+                    if (!default_value ||
+                        !consume(TokenKind::RParen, "expected ')' after the cast's default")) {
+                        return nullptr;
+                    }
+                    return cast_with_default(std::move(type_name), std::move(arg),
+                                             std::move(default_value), arg_at);
                 }
                 if (!consume(TokenKind::RParen, "expected ')' after cast argument")) {
                     return nullptr;
@@ -1880,9 +1896,14 @@ class Parser {
         // aggregate is null exactly then, so `f(.., default = d)` is
         // `coalesce(f(..), d)`, wherever the call stands (grouped or not, in
         // `select`, `update` or `resample`); `default = null` is `f(..)`.
-        const auto defaulted = std::ranges::find_if(
+        auto defaulted = std::ranges::find_if(
             named_args, [](const NamedArg& named) { return named.name == "default"; });
         ExprPtr default_value;
+        if (defaulted != named_args.end() && default_is_native(callee)) {
+            // Their "no answer" is not their null (a null element is an
+            // answer): the call keeps it, and the kernel applies it.
+            defaulted = named_args.end();
+        }
         if (defaulted != named_args.end()) {
             if (!default_takes_effect(callee)) {
                 if (!default_is_refused(callee)) {
@@ -1918,18 +1939,106 @@ class Parser {
         return wrapped;
     }
 
-    /// The aggregates whose "no answer" is their null result.
+    static auto is_number_cast(std::string_view callee) -> bool {
+        return callee == "Int64" || callee == "Int32" || callee == "Int" || callee == "Float64" ||
+               callee == "Float32";
+    }
+
+    /// `Int64(x, default = d)` (and the other number casts): `d` where the
+    /// cast has no answer (a string that does not parse, a Float that is not
+    /// whole), while a null `x` stays null. It is
+    ///
+    ///     case { is_null(x) => null, else => coalesce(__ibex_try_Int64(x), d) }
+    ///
+    /// (`default = null` is `__ibex_try_Int64(x)`), so a value default, a
+    /// `panic` default and its poison follow `coalesce`'s rules. `x` is read
+    /// twice: the second copy is parsed again from its tokens, at
+    /// `first_arg_at`.
+    auto cast_with_default(std::string callee, ExprPtr value, ExprPtr default_value,
+                           std::size_t first_arg_at) -> ExprPtr {
+        const auto make_call = [](std::string name, std::vector<ExprPtr> call_args) {
+            auto expr = std::make_unique<Expr>();
+            expr->node =
+                CallExpr{.callee = std::move(name), .args = std::move(call_args), .named_args = {}};
+            return expr;
+        };
+        std::vector<ExprPtr> try_args;
+        try_args.push_back(std::move(value));
+        auto attempt = make_call("__ibex_try_" + callee, std::move(try_args));
+        if (const auto* null_call = std::get_if<CallExpr>(&default_value->node);
+            null_call != nullptr && null_call->callee == "__null") {
+            return attempt;
+        }
+        // The value again, for its null test.
+        const std::size_t resume_at = current_;
+        current_ = first_arg_at;
+        auto value_again = parse_expression();
+        current_ = resume_at;
+        if (!value_again) {
+            return nullptr;
+        }
+        std::vector<ExprPtr> null_test_args;
+        null_test_args.push_back(std::move(value_again));
+        std::vector<ExprPtr> alternatives;
+        alternatives.push_back(std::move(attempt));
+        alternatives.push_back(std::move(default_value));
+        std::vector<CaseArm> arms;
+        arms.push_back(CaseArm{.condition = make_call("is_null", std::move(null_test_args)),
+                               .value = make_call("__null", {})});
+        auto expr = std::make_unique<Expr>();
+        expr->node = CaseExpr{.selector = nullptr,
+                              .arms = std::move(arms),
+                              .else_value = make_call("coalesce", std::move(alternatives))};
+        return expr;
+    }
+
+    /// The aggregates, and the rolling ones, whose "no answer" is their null
+    /// result.
     static auto default_takes_effect(std::string_view callee) -> bool {
-        static constexpr std::array<std::string_view, 15> kAggregates{
-            "sum",    "mean",     "min", "max",  "sql_min",  "sql_max", "first", "last",
-            "median", "quantile", "std", "skew", "kurtosis", "cov",     "corr"};
-        return std::ranges::find(kAggregates, callee) != kAggregates.end() || callee == "ewma";
+        static constexpr std::array<std::string_view, 26> kNullWithoutAnswer{"sum",
+                                                                             "mean",
+                                                                             "min",
+                                                                             "max",
+                                                                             "sql_min",
+                                                                             "sql_max",
+                                                                             "first",
+                                                                             "last",
+                                                                             "median",
+                                                                             "quantile",
+                                                                             "std",
+                                                                             "skew",
+                                                                             "kurtosis",
+                                                                             "cov",
+                                                                             "corr",
+                                                                             "ewma",
+                                                                             "rolling_sum",
+                                                                             "rolling_mean",
+                                                                             "rolling_min",
+                                                                             "rolling_max",
+                                                                             "rolling_median",
+                                                                             "rolling_std",
+                                                                             "rolling_ewma",
+                                                                             "rolling_quantile",
+                                                                             "rolling_skew",
+                                                                             "rolling_kurtosis"};
+        return std::ranges::find(kNullWithoutAnswer, callee) != kNullWithoutAnswer.end();
+    }
+
+    /// The functions that take `default =` themselves: their no-answer rows
+    /// (an offset past the frame's edge) are not the rows where they are null.
+    static auto default_is_native(std::string_view callee) -> bool {
+        return callee == "lag" || callee == "lead" || callee == "scalar";
     }
 
     static auto default_unsupported_message(std::string_view callee) -> std::string {
         const std::string name(callee);
         if (callee == "count" || callee == "count_distinct") {
             return name + " always has an answer (0 for no rows), so it takes no 'default ='";
+        }
+        if (callee == "rolling_count" || callee == "rolling_first" || callee == "rolling_last") {
+            return name +
+                   " always has an answer (its window holds the current row), so it "
+                   "takes no 'default ='";
         }
         if (callee == "first_null" || callee == "last_null") {
             return "'default =' on " + name +

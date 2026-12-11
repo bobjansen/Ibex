@@ -583,6 +583,18 @@ is a fractional value for a `String → Int` cast (`Int64("3.9")`). Null stays
 null. This is the idiom for reading a typed value out of a text column, such as
 the `value` column of `args::parse` (Section 12.1).
 
+**`default =` on a number cast.** `Int64`, `Int32`, `Int`, `Float64` and
+`Float32` take a named argument `default`, the value where the cast has no
+answer: a string that does not parse, or a `Float` or `Decimal` that is not
+whole for an `Int` cast. A null input is not a failure and stays null. The
+default is a value of the cast's type, `null` (the failures become null), or
+`panic("message")`, which poisons only the rows that fail (§2.7):
+
+```
+csv[update { qty = Int64(qty_text, default = 0) }]
+csv[update { px = Float64(px_text, default = panic("bad price")) }]
+```
+
 **Bool → Int casts** map `false` to `0` and `true` to `1`, which is what makes a
 predicate countable: `sum(Int64(price > vwap))` counts the rows above VWAP. (A
 null stays null, as with every scalar function.)
@@ -3505,7 +3517,7 @@ window argument (below); `lag` and `lead` do not.
 | `rolling_max(col)`         | Maximum within window                                               |
 | `rolling_count()`          | Row count within window                                             |
 | `rolling_median(col)`      | Median within window (`Float64`); O(n log w) via sliding two-heap  |
-| `rolling_std(col)`         | Sample standard deviation within window (`Float64`; 0.0 when fewer than 2 rows) |
+| `rolling_std(col)`         | Sample standard deviation within window (`Float64`; null when fewer than 2 non-null values) |
 | `rolling_ewma(col, alpha)` | EWMA within window (`Float64`); skips nulls and returns null if no non-null values remain; `alpha` is a numeric literal |
 | `rolling_quantile(col, p)` | Quantile `p` within window (`Float64`); `p` is a numeric literal    |
 | `rolling_skew(col)`        | Sample skewness within window (`Float64`)                           |
@@ -3525,6 +3537,18 @@ while it remains in the window; the result recovers after it expires.
 For Decimal inputs, `rolling_sum` returns `Decimal(38, s)`; `rolling_min`,
 `rolling_max`, `rolling_first`, and `rolling_last` preserve `Decimal(p, s)`.
 The statistical rolling functions still require an explicit `Float64` cast.
+
+**`default =` on the rolling functions.** `rolling_sum`, `rolling_mean`,
+`rolling_min`, `rolling_max`, `rolling_median`, `rolling_std`,
+`rolling_ewma`, `rolling_quantile`, `rolling_skew` and `rolling_kurtosis` take
+`default =` as the aggregates do (§7.1): the value for a window with no answer
+(no non-null value, or too few for the statistic), so `f(.., default = d)` is
+`coalesce(f(..), d)`. `rolling_count`, `rolling_first` and `rolling_last`
+always have an answer and refuse it.
+
+```
+t[window 5m, update { sd = rolling_std(r, default = 0.0) }]
+```
 
 **Window bounds.** `window_start()` and `window_end()` return the *nominal*
 bounds of the window a row belongs to (as `Timestamp`, or `Date` for a Date time
@@ -3586,10 +3610,22 @@ bucket, so `sum(price * volume) / sum(volume)` produces a bucketed VWAP.
 | `lead(col, n)`     | Value `n` rows after current, by index order  |
 
 `n` may be an integer literal or any scalar expression that evaluates to a
-non-negative `Int64`. In `update`, if the offset exceeds the available range,
-the result is the type's default value (0 for numerics, empty string for
-`String`, epoch for `Date` and `Timestamp`). In `filter`, out-of-range shifted
-values are treated as null, so comparisons involving them do not match.
+non-negative `Int64`. Where the offset row is past the edge (of the table, or
+of the row's group under `by`), the result is null; so is a shifted null. In
+`filter`, a comparison with a null does not match.
+
+`lag` and `lead` take a named argument `default`, the value for the rows past
+the edge only: a null in the offset row is an answer and stays null. It is a
+constant of the column's type, `null` (the plain edge null), or
+`panic("message")`, which poisons only the edge rows (§2.7):
+
+```
+t[update { prev = lag(px, 1, default = 0.0) }, by sym]
+t[update { prev = lag(px, 1, default = panic("no previous price")) }, by sym]
+```
+
+A per-row default such as the current row's own value is spelled with
+`coalesce`: `coalesce(lag(px, 1), px)` (which also fills shifted nulls).
 
 `lag` and `lead` use the current row order. If an explicit ordering is needed,
 apply `order` in a preceding block:
@@ -4534,6 +4570,17 @@ have exactly one column), where a zero-row input yields a null scalar. This is
 the form a correlated/uncorrelated subquery takes in a `filter` predicate
 (Section 5.7); as a plain value expression it is the way to read an optional
 lookup that may match nothing.
+
+In a scalar `let` (and at the REPL), either form takes a named argument
+`default`, the value when the table has **no row**: a literal of the column's
+type (an integer widens to a `Float64` column), `null`, or
+`panic("message")`, which fails the binding. A null cell is an answer and
+stays null, and more than one row stays an error.
+
+```
+let fee = scalar(fees[filter venue == "XNAS"], rate, default = 0.0);
+let n   = scalar(t[filter x > 5], x, default = panic("no match"));
+```
 
 ### 12.3 Join Functions
 

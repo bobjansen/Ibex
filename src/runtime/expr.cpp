@@ -1326,6 +1326,42 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
         m.emplace("Int32", to_int);
         m.emplace("Int", to_int);
 
+        // `__ibex_try_<cast>(x)`: the cast, null where it has no answer (a
+        // string that does not parse, a Float or Decimal that is not whole).
+        // The parser builds it for `<cast>(x, default = d)`, which is
+        // `case { is_null(x) => null, else => coalesce(__ibex_try_<cast>(x), d) }`:
+        // a null `x` stays null, and `d` covers only the failures.
+        const auto try_cast = [](BuiltinFn cast, RowEvalFn eval) {
+            cast.scalar_kernel = ScalarKernel::None;  // the column kernel fails rows
+            cast.null_policy = NullPolicy::Handles;   // it makes nulls of its own
+            cast.exec = ScalarExec{.eval = eval};
+            return cast;
+        };
+        static constexpr std::string_view kTryPrefix = "__ibex_try_";
+        const RowEvalFn try_int = [](std::string_view name,
+                                     const std::vector<ScalarValue>& a) -> IV {
+            const auto cast = name.substr(kTryPrefix.size());
+            if (is_null_scalar(a.front())) {
+                return ScalarValue{NullScalar{ScalarKind::Int}};
+            }
+            auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+            return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Int}}};
+        };
+        const RowEvalFn try_float = [](std::string_view name,
+                                       const std::vector<ScalarValue>& a) -> IV {
+            const auto cast = name.substr(kTryPrefix.size());
+            if (is_null_scalar(a.front())) {
+                return ScalarValue{NullScalar{ScalarKind::Double}};
+            }
+            auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+            return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Double}}};
+        };
+        m.emplace("__ibex_try_Int64", try_cast(to_int, try_int));
+        m.emplace("__ibex_try_Int32", try_cast(to_int, try_int));
+        m.emplace("__ibex_try_Int", try_cast(to_int, try_int));
+        m.emplace("__ibex_try_Float64", try_cast(to_float, try_float));
+        m.emplace("__ibex_try_Float32", try_cast(to_float, try_float));
+
         // Decimal(x, precision, scale): Int (exact), Decimal (rescaled, half
         // away from zero), String (exact parse), or Float64 (its shortest
         // round-trip text) -> Decimal(p, s). The parser guarantees p and s
@@ -1999,9 +2035,10 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                           if (!res) {
                               return std::unexpected(res.error());
                           }
-                          return ComputedColumn{
-                              .column = std::move(res->column),
-                              .validity = Nullness::fresh(std::move(res->validity))};
+                          Nullness validity = Nullness::fresh(std::move(res->validity));
+                          validity.poison = std::move(res->poison);
+                          return ComputedColumn{.column = std::move(res->column),
+                                                .validity = std::move(validity)};
                       }},
                   });
         m.emplace("lead", m.at("lag"));
@@ -4283,6 +4320,102 @@ auto evaluate_field_kernels(const ir::Expr& expr, const Table& input, RowRange r
 
 }  // namespace
 
+namespace {
+
+/// Whether `value` may stand in `column`'s type (an integer widens to a
+/// Float64 or Decimal).
+auto scalar_fits_column(const ColumnValue& column, const ScalarValue& value) -> bool {
+    return std::visit(
+        [&](const auto& col) -> bool {
+            using T = std::decay_t<decltype(col)>::value_type;
+            if constexpr (std::is_same_v<T, std::int64_t>) {
+                return std::holds_alternative<std::int64_t>(value);
+            } else if constexpr (std::is_same_v<T, double>) {
+                return std::holds_alternative<double>(value) ||
+                       std::holds_alternative<std::int64_t>(value);
+            } else if constexpr (std::is_same_v<T, bool>) {
+                return std::holds_alternative<bool>(value);
+            } else if constexpr (std::is_same_v<T, Date>) {
+                return std::holds_alternative<Date>(value);
+            } else if constexpr (std::is_same_v<T, Timestamp>) {
+                return std::holds_alternative<Timestamp>(value);
+            } else if constexpr (std::is_same_v<T, Decimal>) {
+                return std::holds_alternative<DecimalValue>(value) ||
+                       std::holds_alternative<std::int64_t>(value);
+            } else {
+                return std::holds_alternative<std::string>(value);  // String, Categorical
+            }
+        },
+        column);
+}
+
+}  // namespace
+
+auto apply_shift_default(const std::string& fname, const ir::Expr& value_expr, std::size_t edge,
+                         bool is_lag, LagLeadResult& result, const ScalarRegistry* scalars,
+                         const ExternRegistry* externs) -> std::expected<void, std::string> {
+    const std::size_t rows = std::visit([](const auto& col) { return col.size(); }, result.column);
+    const auto is_edge = [&](std::size_t i) { return is_lag ? i < edge : i >= rows - edge; };
+    if (ir::is_panic_call(value_expr)) {
+        // `default = panic(..)`: the edge rows are poisoned (still null).
+        PoisonSet set;
+        const PanicSiteId site = intern_panic_site(ir::panic_message(value_expr));
+        for (std::size_t i = 0; i < rows; ++i) {
+            if (is_edge(i)) {
+                set.rows.push_back(static_cast<std::uint32_t>(i));
+                set.sites.push_back(site);
+            }
+        }
+        result.poison = poison::make(std::move(set));
+        return {};
+    }
+    if (const auto* call = std::get_if<ir::CallExpr>(&value_expr.node);
+        call != nullptr && call->callee == "__null") {
+        return {};  // `default = null`: the edge stays null
+    }
+    auto value = evaluate_scalar_expr(value_expr, scalars, externs);
+    if (!value) {
+        return std::unexpected(fname + ": default: " + value.error());
+    }
+    if (std::holds_alternative<NullScalar>(*value)) {
+        return {};  // `default = null`: the edge stays null
+    }
+    if (!scalar_fits_column(result.column, *value)) {
+        return std::unexpected(fname + ": the default must have the column's type");
+    }
+    ColumnValue filled = std::visit(
+        [&](const auto& col) -> ColumnValue {
+            using ColT = std::decay_t<decltype(col)>;
+            ColT out;
+            out.set_meta(col.meta());
+            out.reserve(rows);
+            return ColumnValue{std::move(out)};
+        },
+        result.column);
+    std::visit(
+        [&](const auto& col) {
+            using ColT = std::decay_t<decltype(col)>;
+            auto& out = std::get<ColT>(filled);
+            for (std::size_t i = 0; i < rows; ++i) {
+                if (is_edge(i)) {
+                    append_scalar(filled, *value);
+                } else {
+                    out.push_back(col[i]);
+                }
+            }
+        },
+        result.column);
+    result.column = std::move(filled);
+    if (result.validity.has_value()) {
+        for (std::size_t i = 0; i < rows; ++i) {
+            if (is_edge(i)) {
+                result.validity->set(i, true);
+            }
+        }
+    }
+    return {};
+}
+
 // Produce a shifted copy of a column: lag(col, n)[i] = col[i-n], lead(col, n)[i] = col[i+n].
 // Out-of-bounds entries are filled with type-appropriate zero/default values.
 // LagLeadResult is declared up top (before eval_value_vec, which also calls this).
@@ -4414,6 +4547,30 @@ auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_
             }
         }
         result.validity = std::move(bm);
+    }
+    // A null source row is null where it lands: `lag(x, 1)` after a null `x`
+    // is null, not the type's zero.
+    if (const auto* entry = input.find_entry(col_ref->name);
+        entry != nullptr && entry->validity.has_value() && rows > 0) {
+        if (!result.validity.has_value()) {
+            result.validity.emplace(rows, true);
+        }
+        const auto& source = *entry->validity;
+        for (std::size_t i = 0; i < rows; ++i) {
+            const bool inside = is_lag ? i >= n : i + n < rows;
+            if (inside && !source[is_lag ? i - n : i + n]) {
+                result.validity->set(i, false);
+            }
+        }
+    }
+    const auto defaulted = std::ranges::find_if(
+        call.named_args, [](const ir::NamedArg& named) { return named.name == "default"; });
+    if (defaulted != call.named_args.end() && n > 0 && rows > 0) {
+        if (auto applied = apply_shift_default(fname, *defaulted->value, std::min(n, rows), is_lag,
+                                               result, scalars, externs);
+            !applied) {
+            return std::unexpected(std::move(applied.error()));
+        }
     }
     return result;
 }

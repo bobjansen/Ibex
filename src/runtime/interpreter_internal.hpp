@@ -174,6 +174,8 @@ auto deref_col(const ColResult&&) -> const ColumnValue& = delete;
 struct LagLeadResult {
     ColumnValue column;
     std::optional<ValidityBitmap> validity;
+    /// The edge rows of a `default = panic(..)` (null in `validity`).
+    PoisonPtr poison;
 };
 
 template <typename T>

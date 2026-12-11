@@ -159,7 +159,8 @@ auto without_panics(const Expr& expr) -> Expr {
                         continue;
                     }
                     if (is_panic_call(*arg)) {
-                        *arg = Expr{.node = CallExpr{.callee = "__null"}};
+                        *arg = Expr{.node =
+                                        CallExpr{.callee = "__null", .args = {}, .named_args = {}}};
                     } else {
                         *arg = without_panics(*arg);
                     }
@@ -302,8 +303,15 @@ auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
         const bool ordered = call->callee == "lag" || call->callee == "lead" ||
                              call->callee == "cumsum" || call->callee == "cumprod" ||
                              call->callee == "fill_forward" || call->callee == "fill_backward";
-        if (ordered && call->named_args.empty() && !call->args.empty() &&
-            call->args.front() != nullptr && is_poison_transparent(*call->args.front()) &&
+        // `lag`/`lead`'s `default =` (a constant, null or a panic) adds only
+        // its own edge rows' poison, which the kernel returns.
+        const bool plain_default = std::ranges::all_of(call->named_args, [](const NamedArg& named) {
+            return named.name == "default" && named.value != nullptr &&
+                   (std::holds_alternative<Literal>(named.value->node) ||
+                    is_panic_call(*named.value) || is_null_literal_call(*named.value));
+        });
+        if (ordered && plain_default && !call->args.empty() && call->args.front() != nullptr &&
+            is_poison_transparent(*call->args.front()) &&
             std::ranges::all_of(call->args.begin() + 1, call->args.end(), [](const ExprPtr& arg) {
                 return arg != nullptr && std::holds_alternative<Literal>(arg->node);
             })) {
@@ -416,11 +424,18 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
             // aggregate needs a group (`grouped_update_carrying_poison`); a
             // rolling call with its own window and an order-dependent call
             // need none. A `panic` inside it is collected where it is
-            // computed.
-            passes_on = !makes_poison && (rule == FieldPoisonRule::Ordered ||
-                                          (rule == FieldPoisonRule::Spread &&
-                                           (grouped || !contains_aggregate_call(field.expr))));
-            makes_poison = false;
+            // computed, except as `lag`/`lead`'s `default`, whose kernel
+            // poisons the edge rows itself.
+            const auto* call = std::get_if<CallExpr>(&field.expr.node);
+            const bool panic_default = rule == FieldPoisonRule::Ordered && call != nullptr &&
+                                       std::ranges::none_of(call->args, [](const ExprPtr& arg) {
+                                           return arg != nullptr && contains_panic(*arg);
+                                       });
+            passes_on = (!makes_poison || panic_default) &&
+                        (rule == FieldPoisonRule::Ordered ||
+                         (rule == FieldPoisonRule::Spread &&
+                          (grouped || !contains_aggregate_call(field.expr))));
+            makes_poison = makes_poison && panic_default;
         }
         const bool carries =
             allowed.allows(field.alias) && reads.allows(field.alias) && (makes_poison || passes_on);

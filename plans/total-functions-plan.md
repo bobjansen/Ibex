@@ -913,8 +913,34 @@ ungrouped, would stop compiling. Staged:
    and the step-3 functions. Tests: test_default.cpp, parity
    `aggregate_default`, `panic_default(_keeps)`. Open: `corr_or_nan`'s
    replacement (asked).
-3. `default =` on `lag`/`lead`, the rolling functions, `scalar()` and the
-   string-to-number casts.
+3. **Done (2026-12-11).** `default =` on `lag`/`lead`, the rolling
+   functions, `scalar()` and the number casts.
+   - `lag`/`lead` keep `default` and apply it in the kernel, to the rows past
+     the edge only (each group's under `by`): a value, `null`, or a `panic`
+     that poisons just those rows (`apply_shift_default`; the grouped
+     carrying update poisons each group's first/last k rows; the Ordered
+     rule accepts a plain default). Found on the way: a null source row
+     shifted as its stand-in payload (`lag(x, 1)` after a null gave 0) in the
+     general kernel and the grouped native one; now it shifts as a null. The
+     compiled filter dropped named arguments (`emit_filter_expr`).
+   - The rolling functions desugar as the aggregates do. `rolling_std` with
+     fewer than two values is now null, as `std` is, not 0.0.
+   - `Int64`/`Int32`/`Int`/`Float64`/`Float32` with `default = d` parse as
+     `case { is_null(x) => null, else => coalesce(__ibex_try_<cast>(x), d) }`:
+     `__ibex_try_<cast>` is the cast with failures null, so a null input stays
+     null and `panic` poisons only the failing rows. `x` is parsed twice from
+     its tokens. Not yet: `Decimal(x, p, s, default = ..)` and `Date`.
+     Found on the way: a `case` with a `null` arm was not row-local (`__null`
+     was an unknown call), so it never carried poison.
+   - `scalar(t[, c], default = d)` in a scalar `let` and at the REPL: `d`
+     for a table with no row (`DeferredScalarSource::fallback`,
+     `extract_scalar_or`); a literal, `null` or `panic`. A null cell stays
+     null; more than one row stays an error. The `filter` subquery form does
+     not take it yet.
+   - Tests: test_default.cpp; parity `lag_default`, `panic_lag_default(_keeps)`,
+     `cast_default`, `panic_cast_default_keeps`, `scalar_default`,
+     `panic_scalar_default_keeps`, `rolling_default`. The parity runner now
+     accepts a `.fails` case whose scalar `let` fails.
 4. Proof rules into SPEC plus the warning (migration step 2), and the row
    lower-bound analysis.
 5. The list plan picks this up: `list_first(xs)` etc. need `default` unless

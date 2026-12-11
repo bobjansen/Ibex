@@ -1441,6 +1441,21 @@ using Selection = ::ibex::detail::NoInitVector<std::size_t>;
                                   bool zero_rows_is_null = false)
     -> std::expected<ScalarValue, std::string>;
 
+/// `extract_scalar` with `scalar(.., default = d)`'s `d`: for an empty table,
+/// `fallback` evaluated (a `panic` fails with its message), which must have
+/// the column's type (an Int widens to a Float64 column). A null `fallback`
+/// is the column's null. Without a fallback, `extract_scalar`.
+[[nodiscard]] auto extract_scalar_or(const Table& table, const std::string& column,
+                                     bool zero_rows_is_null, const ir::Expr* fallback,
+                                     const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<ScalarValue, std::string>;
+
+/// `value` as the default of `scalar(table, column, default = value)`: of
+/// the column's type (an Int widens to a Float64 column; a null is the
+/// column's null), or an error.
+[[nodiscard]] auto fit_scalar_default(const Table& table, const std::string& column,
+                                      ScalarValue value) -> std::expected<ScalarValue, std::string>;
+
 /// Row-wise scalar builtins (abs, sqrt, the transcendentals, ceil/floor/trunc,
 /// date parts, pmin/pmax, is_nan, casts) live in one registry shared by the
 /// table-expression evaluators. These expose that registry so a scalar-only

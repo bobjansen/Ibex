@@ -110,7 +110,8 @@ auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, Ro
     // plans it: row r is valid when its source row r -/+ k is in the table and
     // valid there. Any other shape is left to the generic walk.
     auto merge_shifted = [&](const ir::CallExpr& call) -> bool {
-        if ((call.callee != "lag" && call.callee != "lead") || call.args.size() != 2) {
+        if ((call.callee != "lag" && call.callee != "lead") || call.args.size() != 2 ||
+            !call.named_args.empty()) {
             return false;
         }
         const auto* ref = std::get_if<ir::ColumnRef>(&call.args[0]->node);

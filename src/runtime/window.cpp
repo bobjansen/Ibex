@@ -1175,18 +1175,18 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                             }
                             if (nan_cnt > 0) {
                                 result_values[i] = std::numeric_limits<double>::quiet_NaN();
-                            } else if (cnt == 0) {
-                                result_values[i] = 0.0;  // window of only nulls -> null
+                            } else if (cnt < 2) {
+                                // Fewer than two values: no sample standard
+                                // deviation, so null (as `std`), not 0.0.
+                                result_values[i] = 0.0;
                                 if (!out_valid) {
                                     out_valid.emplace(rows, true);
                                 }
                                 out_valid->set(i, false);
                             } else {
                                 // Clamp away tiny negative m2 from floating-point drift.
-                                result_values[i] = cnt < 2
-                                                       ? 0.0
-                                                       : std::sqrt(std::max(0.0, m2) /
-                                                                   static_cast<double>(cnt - 1));
+                                result_values[i] =
+                                    std::sqrt(std::max(0.0, m2) / static_cast<double>(cnt - 1));
                             }
                         }
                     };

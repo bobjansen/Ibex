@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
-// `default =` on the aggregates (plans/total-functions-plan.md, phase 2): the
-// value an aggregate gives where it has no answer (an empty or all-null
-// group, too few values for a statistic). Not a null filler: an aggregate of
-// the null-skipping kind is null exactly when it has no answer.
+// `default =` (plans/total-functions-plan.md, phase 2): the value a function
+// gives where it has no answer: an aggregate's empty or all-null group (too
+// few values for a statistic), a rolling window likewise, `lag`/`lead` past
+// the edge, a cast that fails, `scalar()` over no rows. Not a null filler: a
+// null input that has an answer (a null source row of `lag`, a null cast
+// input, a null cell) stays null.
 
 #include <ibex/core/column.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
+#include <ibex/parser/scalar_bindings.hpp>
 #include <ibex/runtime/interpreter.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -34,6 +37,29 @@ auto run(const std::string& source) -> std::expected<runtime::Table, std::string
         return std::unexpected(lowered.error().message);
     }
     return runtime::interpret(**lowered, {});
+}
+
+// `run` with the script's scalar `let`s (`scalar(..)` bindings) evaluated.
+auto run_with_scalars(const std::string& source) -> std::expected<runtime::Table, std::string> {
+    auto parsed = parser::parse(source);
+    if (!parsed) {
+        return std::unexpected(parsed.error().message);
+    }
+    auto bindings = parser::collect_scalar_binding_set(*parsed);
+    if (!bindings) {
+        return std::unexpected(bindings.error());
+    }
+    runtime::ScalarRegistry scalars;
+    if (auto ok =
+            runtime::materialize_deferred_scalar_bindings(bindings->deferred, {}, scalars, nullptr);
+        !ok) {
+        return std::unexpected(ok.error());
+    }
+    auto lowered = parser::lower(*parsed);
+    if (!lowered) {
+        return std::unexpected(lowered.error().message);
+    }
+    return runtime::interpret(**lowered, {}, &scalars);
 }
 
 template <typename T>
@@ -113,7 +139,7 @@ TEST_CASE("default = is checked", "[default]") {
     CHECK(mistyped.error().find("default =") != std::string::npos);
     // Built-ins that do not take one refuse it rather than ignore it.
     for (const char* call : {"count(x, default = 0)", "first_null(x, default = 0)",
-                             "lag(x, 1, default = 0)", "abs(x, default = 0)"}) {
+                             "rolling_count(default = 0)", "abs(x, default = 0)"}) {
         INFO(call);
         auto refused = run(std::string(kTable) + "t[update { y = " + call + " }];");
         REQUIRE_FALSE(refused.has_value());
@@ -132,4 +158,128 @@ TEST_CASE("a value default makes an aggregate never null", "[default][ir]") {
     CHECK(schema.find("m")->non_null());
     REQUIRE(schema.find("n") != nullptr);
     CHECK(schema.find("n")->may_be_null());
+}
+
+TEST_CASE("default = on lag and lead covers the rows past the edge", "[default][lag]") {
+    constexpr const char* kShift =
+        "let t = Table { g = [1, 1, 2, 2, 2], x = [1, null, 3, 4, 5], "
+        "s = [\"a\", \"b\", \"c\", \"d\", \"e\"] };\n";
+    auto plain = run(std::string(kShift) +
+                     "t[update { l = lag(x, 1, default = 0), d = lead(x, 2, default = -1), "
+                     "s1 = lag(s, 1, default = \"none\"), n = lag(x, 1, default = null) }];");
+    REQUIRE(plain.has_value());
+    // Row 2's previous row holds a null: an answer, so it stays null.
+    CHECK(values<std::int64_t>(*plain, "l")[0] == 0);
+    CHECK(values<std::int64_t>(*plain, "l")[1] == 1);
+    CHECK(nulls(*plain, "l") == 1);
+    CHECK(values<std::int64_t>(*plain, "d")[3] == -1);
+    CHECK(values<std::int64_t>(*plain, "d")[4] == -1);
+    CHECK(nulls(*plain, "d") == 0);
+    CHECK(nulls(*plain, "n") == 2);  // the edge and the null source row
+
+    // Per group: each group's own edge.
+    auto grouped = run(std::string(kShift) +
+                       "t[update { l = lag(x, 1, default = 0), d = lead(x, 1, default = 9), "
+                       "p = lead(x, 1) }, by g];");
+    REQUIRE(grouped.has_value());
+    CHECK(values<std::int64_t>(*grouped, "l")[0] == 0);
+    CHECK(values<std::int64_t>(*grouped, "l")[2] == 0);
+    CHECK(values<std::int64_t>(*grouped, "d")[1] == 9);
+    CHECK(values<std::int64_t>(*grouped, "d")[4] == 9);
+    // lead of row 0 reads the null in row 1: null, with or without a default.
+    CHECK(nulls(*grouped, "d") == 1);
+    CHECK(nulls(*grouped, "p") == 3);
+
+    auto mistyped = run(std::string(kShift) + "t[update { l = lag(x, 1, default = \"a\") }];");
+    REQUIRE_FALSE(mistyped.has_value());
+    CHECK(mistyped.error().find("default") != std::string::npos);
+}
+
+TEST_CASE("default = panic on lag poisons only the edge rows", "[default][lag][panic]") {
+    constexpr const char* kShift = "let t = Table { g = [1, 1, 2, 2, 2], x = [1, 2, 3, 4, 5] };\n";
+    for (const char* by : {"", ", by g"}) {
+        INFO(by);
+        auto kept = run(std::string(kShift) + "t[update { l = lag(x, 1, default = panic(\"p\")) }" +
+                        by + "][filter x != 1];");
+        if (std::string(by).empty()) {
+            REQUIRE(kept.has_value());  // only row 0 is past the edge
+            CHECK(kept->rows() == 4);
+        } else {
+            REQUIRE_FALSE(kept.has_value());  // group 2's first row is kept
+            CHECK(kept.error() == "panic: p");
+        }
+        auto dropped =
+            run(std::string(kShift) + "t[update { l = lag(x, 1, default = panic(\"p\")) }" + by +
+                "][filter x != 1 && x != 3];");
+        REQUIRE(dropped.has_value());
+        CHECK(dropped->rows() == 3);
+    }
+}
+
+TEST_CASE("default = on the rolling functions", "[default][rolling]") {
+    auto rolled =
+        run("let t = as_timeframe(Table { ts = [1, 2, 3, 4], f = [1.0, 2.0, 4.0, 8.0] }, \"ts\");\n"
+            "t[window 2ns, update { r = rolling_std(f), r0 = rolling_std(f, default = 0) }];");
+    REQUIRE(rolled.has_value());
+    // One value in the first window: no standard deviation.
+    CHECK(nulls(*rolled, "r") == 1);
+    CHECK(nulls(*rolled, "r0") == 0);
+    CHECK(values<double>(*rolled, "r0")[0] == 0.0);
+    CHECK(values<double>(*rolled, "r0")[1] == values<double>(*rolled, "r")[1]);
+}
+
+TEST_CASE("default = on a cast covers the values it cannot cast", "[default][cast]") {
+    constexpr const char* kStrings =
+        "let t = Table { s = [\"1\", \"x\", null, \"4.5\"], f = [1.0, 2.5, null, 4.0] };\n";
+    auto cast = run(std::string(kStrings) +
+                    "t[update { a = Int64(s, default = -1), b = Int64(s, default = null), "
+                    "c = Float64(s, default = 0.0), d = Int(f, default = 0) }];");
+    REQUIRE(cast.has_value());
+    CHECK(values<std::int64_t>(*cast, "a")[0] == 1);
+    CHECK(values<std::int64_t>(*cast, "a")[1] == -1);
+    CHECK(values<std::int64_t>(*cast, "a")[3] == -1);
+    CHECK(nulls(*cast, "a") == 1);  // the null input stays null
+    CHECK(nulls(*cast, "b") == 3);
+    CHECK(values<double>(*cast, "c")[3] == 4.5);
+    CHECK(values<double>(*cast, "c")[1] == 0.0);
+    CHECK(values<std::int64_t>(*cast, "d")[1] == 0);
+    CHECK(values<std::int64_t>(*cast, "d")[3] == 4);
+
+    auto kept =
+        run(std::string(kStrings) + "t[update { a = Int64(s, default = panic(\"bad\")) }];");
+    REQUIRE_FALSE(kept.has_value());
+    CHECK(kept.error() == "panic: bad");
+    auto dropped = run(std::string(kStrings) +
+                       "t[update { a = Int64(s, default = panic(\"bad\")) }][filter s == \"1\"];");
+    REQUIRE(dropped.has_value());
+    CHECK(dropped->rows() == 1);
+}
+
+TEST_CASE("default = on scalar() covers a table with no row", "[default][scalar]") {
+    constexpr const char* kSmall = "let t = Table { x = [1, 2, 3], f = [1.0, 2.0, 3.0] };\n";
+    auto given = run_with_scalars(std::string(kSmall) +
+                                  "let a = scalar(t[filter x > 5], x, default = -1);\n"
+                                  "let b = scalar(t[filter x > 2], x, default = -1);\n"
+                                  "let c = scalar(t[filter x > 5], f, default = 0);\n"
+                                  "let e = scalar(t[filter x > 5], x, default = null);\n"
+                                  "t[filter x == 1, update { a = ^a, b = ^b, c = ^c, e = ^e }];");
+    REQUIRE(given.has_value());
+    CHECK(values<std::int64_t>(*given, "a") == std::vector<std::int64_t>{-1});
+    CHECK(values<std::int64_t>(*given, "b") == std::vector<std::int64_t>{3});
+    CHECK(values<double>(*given, "c") == std::vector<double>{0.0});
+    CHECK(nulls(*given, "e") == 1);
+
+    auto many = run_with_scalars(std::string(kSmall) +
+                                 "let a = scalar(t, x, default = -1);\nt[update { a = ^a }];");
+    REQUIRE_FALSE(many.has_value());  // more than one row stays an error
+    auto panicked = run_with_scalars(
+        std::string(kSmall) +
+        "let a = scalar(t[filter x > 5], x, default = panic(\"no row\"));\nt[update { a = ^a }];");
+    REQUIRE_FALSE(panicked.has_value());
+    CHECK(panicked.error().find("panic: no row") != std::string::npos);
+    auto mistyped = run_with_scalars(
+        std::string(kSmall) +
+        "let a = scalar(t[filter x > 5], x, default = \"s\");\nt[update { a = ^a }];");
+    REQUIRE_FALSE(mistyped.has_value());
+    CHECK(mistyped.error().find("default") != std::string::npos);
 }

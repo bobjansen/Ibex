@@ -166,6 +166,12 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"Float32", {.kind = FnKind::Scalar}},
     {"Float64", {.kind = FnKind::Scalar}},
     {"Decimal", {.kind = FnKind::Scalar}},
+    // The casts, null where they fail (`Int64(s, default = ..)`).
+    {"__ibex_try_Int", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Int32", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Int64", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Float32", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Float64", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
 });
 
 }  // namespace
@@ -258,6 +264,9 @@ auto every_call(const Expr& expr, OkCall ok) -> bool {
 template <typename BadKind>
 auto no_call_of_kind(const Expr& expr, BadKind bad) -> bool {
     return every_call(expr, [&](const CallExpr& call) {
+        if (call.callee == "__null" && call.args.empty()) {
+            return !bad(FnKind::Scalar);  // `null`: a constant
+        }
         const auto kind = fn_kind(call.callee);
         return kind.has_value() && !bad(*kind);
     });
@@ -299,9 +308,8 @@ auto contains_panic(const Expr& expr) -> bool {
                 return n.callee == "panic" ||
                        std::ranges::any_of(n.args,
                                            [](const auto& a) { return contains_panic(*a); }) ||
-                       std::ranges::any_of(n.named_args, [](const auto& na) {
-                           return contains_panic(*na.value);
-                       });
+                       std::ranges::any_of(
+                           n.named_args, [](const auto& na) { return contains_panic(*na.value); });
             } else {
                 return false;
             }

@@ -50,4 +50,10 @@ enum class FieldPoisonRule : std::uint8_t {
 
 [[nodiscard]] auto field_poison_rule(const Expr& expr) -> FieldPoisonRule;
 
+/// `expr` without the one-argument null-propagating calls around it (casts,
+/// `abs`, ...): what `Inspecting` applies its rule to. Such a wrapper is P1,
+/// so a row the inner rule poisons is poisoned in the field too (`count(x)`
+/// lowers to `Int64(x is not null)`).
+[[nodiscard]] auto peel_poison_wrappers(const Expr& expr) -> const Expr&;
+
 }  // namespace ibex::ir

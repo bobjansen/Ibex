@@ -256,6 +256,15 @@ auto aggregate(const runtime::Table& t, const std::vector<std::string>& group_by
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto agg_node = b.aggregate(to_col_refs(group_by), aggs);
+    // The step's input is at hand, so whether rule P5 applies is read off it
+    // (the interpreter reads it off the plan's mark).
+    const bool poisoned = std::ranges::any_of(aggs, [&](const ir::AggSpec& spec) {
+        return std::ranges::any_of(std::array{&spec.column, &spec.paired}, [&](const auto* col) {
+            const auto* entry = col->name.empty() ? nullptr : t.find_entry(col->name);
+            return entry != nullptr && entry->validity.poisoned();
+        });
+    });
+    ir::node_cast<ir::AggregateNode>(*agg_node).set_carry_poison(poisoned);
     agg_node->add_child(std::move(scan_node));
     return delegate(std::move(agg_node), t);
 }

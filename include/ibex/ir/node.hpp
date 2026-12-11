@@ -927,9 +927,17 @@ class AggregateNode final : public Node {
         return aggregations_;
     }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when an input column
+    /// of an aggregation may be poisoned and every consumer of its result
+    /// carries poison: the runtime then poisons the groups a poisoned row
+    /// belongs to (rule P5) instead of reading the row as a null.
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     std::vector<ColumnRef> group_by_;
     std::vector<AggSpec> aggregations_;
+    bool carry_poison_ = false;
 };
 
 /// Update node: adds or replaces columns while retaining all existing ones.

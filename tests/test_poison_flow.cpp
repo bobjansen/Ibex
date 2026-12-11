@@ -216,3 +216,45 @@ TEST_CASE("a panic in an update is carried to a later filter", "[poison][flow][p
     REQUIRE_FALSE(windowed.has_value());
     CHECK(windowed.error() == "panic: x is 4");
 }
+
+TEST_CASE("a poisoned row poisons its group's aggregate", "[poison][flow][aggregate]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{3'000'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    INFO("rows: " << n);
+    // Group g = x % 2; the panic poisons x == 4, in group 0.
+    const std::string grouped =
+        "t[update { g = x % 2, r = case { x == 4 => panic(\"x is 4\"), else => x } }]"
+        "[select { s = sum(r), m = max(x), c = count(r), k = count() }, by g]";
+    const std::string odd_max = std::to_string(n % 2 == 0 ? n - 1 : n - 2);
+    const std::string even_max = std::to_string(n % 2 == 0 ? n - 2 : n - 1);
+
+    // The odd group holds no poisoned row: kept alone, it succeeds.
+    auto odd = run(grouped + "[filter m == " + odd_max + "];", registry);
+    REQUIRE(odd.has_value());
+    CHECK(odd->rows() == 1);
+    // The even group's sum and count(r) are poisoned.
+    auto even = run(grouped + "[filter m == " + even_max + "];", registry);
+    REQUIRE_FALSE(even.has_value());
+    CHECK(even.error() == "panic: x is 4");
+    // count() and max(x) do not read r: projecting the rest away succeeds.
+    auto unread = run(grouped + "[select { g, m, k }];", registry);
+    REQUIRE(unread.has_value());
+    CHECK(unread->rows() == 2);
+
+    // With no `by`, the one group is poisoned.
+    auto global =
+        run("t[update { r = case { x == 4 => panic(\"x is 4\"), else => x } }]"
+            "[select { s = sum(r) }];",
+            registry);
+    REQUIRE_FALSE(global.has_value());
+    CHECK(global.error() == "panic: x is 4");
+
+    // A poisoned key decides the groups: collected.
+    auto keyed =
+        run("t[update { r = case { x == 4 => panic(\"x is 4\"), else => x % 3 } }]"
+            "[select { k = count() }, by r];",
+            registry);
+    REQUIRE_FALSE(keyed.has_value());
+    CHECK(keyed.error() == "panic: x is 4");
+}

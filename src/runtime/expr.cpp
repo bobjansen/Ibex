@@ -3620,9 +3620,11 @@ auto inspect_argument(const ir::Expr& arg, const Table& input, RowRange range,
 /// own poison whether the result depends on it, and overwrites those rows
 /// with a poisoned null. The arguments are evaluated again, with their
 /// poison, which only happens when one reads poison.
-auto apply_inspecting_poison(const ir::Expr& expr, const Table& input, RowRange range,
+auto apply_inspecting_poison(const ir::Expr& field_expr, const Table& input, RowRange range,
                              const ColumnEvalCtx& ctx, ComputedColumn& field,
                              const PoisonSet& inputs) -> std::expected<void, std::string> {
+    // The rule is the inspecting call's; the casts around it pass its poison on.
+    const ir::Expr& expr = ir::peel_poison_wrappers(field_expr);
     PoisonSet overrides;
     const auto poison_row = [&](std::uint32_t row, PanicSiteId site) {
         overrides.rows.push_back(row);

@@ -59,10 +59,24 @@ auto is_null_literal_call(const Expr& expr) -> bool {
 
 }  // namespace
 
-auto field_poison_rule(const Expr& expr) -> FieldPoisonRule {
-    if (is_poison_transparent(expr)) {
+auto peel_poison_wrappers(const Expr& expr) -> const Expr& {
+    const Expr* at = &expr;
+    while (const auto* call = std::get_if<CallExpr>(&at->node)) {
+        if (call->callee == "panic" || call->args.size() != 1 || !call->named_args.empty() ||
+            call->args.front() == nullptr ||
+            scalar_null_behavior(call->callee) != NullBehavior::Propagates) {
+            break;
+        }
+        at = call->args.front().get();
+    }
+    return *at;
+}
+
+auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
+    if (is_poison_transparent(top)) {
         return FieldPoisonRule::Transparent;
     }
+    const Expr& expr = peel_poison_wrappers(top);
     // An argument of an inspecting call: transparent, or a NULL or `panic`
     // alternative (no input of its own).
     const auto argument_ok = [](const ExprPtr& arg) {
@@ -198,6 +212,32 @@ void mark(Node& node, const Allowed& allowed) {
             }
             break;
         }
+        case NodeKind::Aggregate: {
+            // Rule P5: a poisoned row poisons its group's result of each
+            // aggregation that reads it. An input may be poisoned when every
+            // aggregation reading it has a result its consumers carry; a key
+            // is collected (it decides the groups).
+            const auto& aggregate = static_cast<const AggregateNode&>(node);
+            std::set<std::string> carried;
+            std::set<std::string> refused;
+            for (const auto& spec : aggregate.aggregations()) {
+                auto& into = allowed.allows(spec.alias) ? carried : refused;
+                for (const auto* column : {&spec.column, &spec.paired}) {
+                    if (!column->name.empty() && !column->lexical) {
+                        into.insert(column->name);
+                    }
+                }
+            }
+            for (const auto& name : carried) {
+                if (!refused.contains(name)) {
+                    below.permit(name);
+                }
+            }
+            for (const auto& key : aggregate.group_by()) {
+                below.forbid(key.name);
+            }
+            break;
+        }
         default:
             // Every other operator reads, moves or regroups rows in ways that
             // do not carry poison yet: nothing below it may hold poison.
@@ -264,6 +304,17 @@ auto settle(Node& node) -> std::set<std::string> {
                     out.erase(field.alias);
                 }
             }
+            return out;
+        }
+        case NodeKind::Aggregate: {
+            auto& aggregate = static_cast<AggregateNode&>(node);
+            std::set<std::string> out;
+            for (const auto& spec : aggregate.aggregations()) {
+                if (input.contains(spec.column.name) || input.contains(spec.paired.name)) {
+                    out.insert(spec.alias);
+                }
+            }
+            aggregate.set_carry_poison(!out.empty());
             return out;
         }
         default:

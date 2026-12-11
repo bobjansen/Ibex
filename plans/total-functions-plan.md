@@ -683,8 +683,23 @@ ungrouped, would stop compiling. Staged:
         that reads poison applies the same rules and then collects, so
         `coalesce(x, p)` with a valued `x` does not fail. `gather_rows`
         carries poison (it serves `case`'s per-arm row subsets).
-      - **Next**, each with its unit tests and its P1-P5 rule: aggregates;
-        windows;
+      - **Done:** aggregates (P5). The pass lets an aggregate read a
+        poisoned column when every aggregation reading it has a result its
+        consumers carry; keys are never allowed. `AggregateNode::carry_poison`
+        marks such a node, and the runtime builds it apart from the physical
+        planner (`build_poison_aggregate`: materialize the input,
+        `aggregate_table`, then `poison_aggregate_groups`, which finds each
+        poisoned row's group by its key among the output rows and poisons
+        that group's result of each aggregation reading the row). Operators
+        above it skip the planner too (`feeds_poison_aggregate`). A poisoned
+        key is collected. `count(x)` lowers to `Int64(x is not null)`, so
+        `Inspecting` now looks through one-argument null-propagating calls
+        (`peel_poison_wrappers`). Compiled programs set the mark from the
+        step's input in `ibex::ops::aggregate`. Known gap: the marks model
+        the poison `panic` makes, not a source's, and an unmarked aggregate
+        has no safety net; sources are never poisoned today, and the
+        injection harness will need one.
+      - **Next**, each with its unit tests and its P1-P5 rule: windows;
         sort and joins; then `let` bindings (today a `let` collects its
         table when bound). The injection/substitution harness comes with the
         first group that reads poisoned columns.

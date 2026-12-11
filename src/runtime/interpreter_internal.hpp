@@ -1742,6 +1742,14 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
                                    const std::vector<ir::AggSpec>& aggregations,
                                    const ExecutionContext* exec = nullptr)
     -> std::expected<Table, std::string>;
+/// Rule P5 (plans/total-functions-plan.md): poison each group of `output`
+/// that holds a poisoned input row, in the result of every aggregation that
+/// reads that row's column; a poisoned key is collected. `output` is
+/// `aggregate_table(input, group_by, aggregations)`.
+[[nodiscard]] auto poison_aggregate_groups(const Table& input,
+                                           const std::vector<ir::ColumnRef>& group_by,
+                                           const std::vector<ir::AggSpec>& aggregations,
+                                           Table& output) -> std::expected<void, std::string>;
 /// Global cov/corr after aggregate_table has validated both numeric inputs.
 /// Fixed row blocks and merge order give bit-identical results at every budget.
 [[nodiscard]] auto global_paired_aggregate(const Table& input,

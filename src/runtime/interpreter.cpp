@@ -612,6 +612,60 @@ auto Table::find(const std::string& name) const -> const ColumnValue* {
     return nullptr;
 }
 
+namespace {
+
+/// Collection at the scans: a poisoned column of a scanned table that the
+/// scan does not pass on (`ir::ScanNode::poison_allowance`, set by
+/// `ir::mark_poison_carrying`; a scan no pass marked passes none on). The
+/// first such panic, by row, is the error.
+void find_scanned_poison(const ir::Node& node, const TableRegistry& registry,
+                         const PoisonSet*& first) {
+    if (node.kind() == ir::NodeKind::Scan) {
+        const auto& scan = ir::node_cast<ir::ScanNode>(node);
+        if (const auto it = registry.find(scan.source_name()); it != registry.end()) {
+            for (const auto& entry : it->second.columns) {
+                const auto& poison = entry.validity.poison;
+                if (poison != nullptr && !poison->empty() &&
+                    !scan.poison_allowance().allows(entry.name) &&
+                    (first == nullptr || poison->rows.front() < first->rows.front())) {
+                    first = poison.get();
+                }
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Update) {
+        for (const auto& tuple : ir::node_cast<ir::UpdateNode>(node).tuple_fields()) {
+            if (tuple.source != nullptr) {
+                find_scanned_poison(*tuple.source, registry, first);
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Construct) {
+        for (const auto& column : ir::node_cast<ir::ConstructNode>(node).columns()) {
+            if (column.expr_node != nullptr) {
+                find_scanned_poison(*column.expr_node, registry, first);
+            }
+        }
+    }
+    for (const auto& child : node.children()) {
+        if (child != nullptr) {
+            find_scanned_poison(*child, registry, first);
+        }
+    }
+}
+
+auto collect_scanned_poison(const ir::Node& node,
+                            const TableRegistry& registry) -> std::optional<std::string> {
+    const PoisonSet* first = nullptr;
+    find_scanned_poison(node, registry, first);
+    if (first == nullptr) {
+        return std::nullopt;
+    }
+    return panic_error(panic_site(first->sites.front()).message);
+}
+
+}  // namespace
+
 auto interpret(const ir::Node& node, const TableRegistry& registry, const ScalarRegistry* scalars,
                const ExternRegistry* externs, ModelResult* model_out, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
@@ -625,6 +679,11 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
     }
     if (auto tuned = tune_allocator_once(); !tuned) {
         return std::unexpected(tuned.error());
+    }
+    if (exec.collect_scanned_poison) {
+        if (auto error = collect_scanned_poison(node, registry)) {
+            return std::unexpected(std::move(*error));
+        }
     }
     auto op = build_operator(node, registry, scalars, externs, exec, model_out);
     if (!op.has_value()) {
@@ -664,6 +723,11 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
     }
     if (auto tuned = tune_allocator_once(); !tuned) {
         return std::unexpected(tuned.error());
+    }
+    if (exec.collect_scanned_poison) {
+        if (auto error = collect_scanned_poison(node, registry)) {
+            return std::unexpected(std::move(*error));
+        }
     }
     auto op = build_operator(node, registry, scalars, externs, exec, nullptr);
     if (!op.has_value()) {

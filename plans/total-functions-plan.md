@@ -724,10 +724,28 @@ ungrouped, would stop compiling. Staged:
         `Table::add_column_shared` sliced a `Nullness` to its bitmap and
         silently dropped poison (now an overload), and an update field that
         overwrites the column it reads no longer counts as reading a sibling.
+      - **Done:** `let` bindings and function table arguments (REPL and
+        statement path). A plan `let` was already inlined at each read; one
+        that may panic is now bound as a plan even when it is expensive and
+        read twice (`ir::plan_contains_panic`), trading a re-run for not
+        collecting at bind. A `let` evaluated now (typed, reading a bare
+        scalar, a function's local or argument) keeps its poison
+        (`KeepPoisonOf`: only that expression's own plan skips collection)
+        and, when it holds any, is bound as a plan scanning the table under a
+        hidden alias (`bind_table_let`), so every read is either a plan or an
+        evaluation of one, which collects. Scans now carry poison from a
+        source: `mark_poison_carrying` records on each `ScanNode` which
+        columns it may pass on (`poison_allowance`; an unmarked scan passes
+        none) and takes the bound tables' poisoned columns
+        (`SourcePoison`) so the fields reading them keep their marks;
+        `interpret` collects, before running, any other poisoned column a
+        scan reads (`collect_scanned_poison`; off for compiled programs,
+        which mark the whole program). Still collected at bind: the
+        whole-script planner's shared bindings (scripts with lazy file
+        sources), which run unmarked.
       - **Next**, each with its unit tests and its P1-P5 rule: rolling and
-        time windows; then `let` bindings (today a `let` collects its
-        table when bound). The injection/substitution harness comes with the
-        first group that reads poisoned columns.
+        time windows; grouped updates. The injection/substitution harness
+        can now inject through a bound poisoned table.
    4. Row poison for filters; Kleene `&&`/`||`.
    5. Remove phase 1's barriers and `contains_panic`'s optimizer uses; add
       `Poisonability` for key-moving rewrites. Flip

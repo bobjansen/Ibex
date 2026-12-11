@@ -470,12 +470,15 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   `order`, which moves each row's poison with it (its keys are collected);
   and through joins, where an output row takes the poison of the input rows
   it is built from (keys and the columns a join predicate reads are
-  collected).
+  collected). A `let` binding, and a function's table argument, hold their
+  table's poison: each later read collects only the poison it reaches,
+  through the operators above. A read that is not a table expression (such as
+  `scalar(...)` or printing the binding) collects what it reads.
   So a poisoned
   row that such a `filter` drops, a column `select` drops, or a group a later
   `filter` drops, does not fail the query. Every other use of a poisoned value
   (a rolling or other function, a filter predicate, a grouping, sort or join
-  key, `head`, `tail`, or a `let` binding) is still a collection point, so there a
+  key, `head`, or `tail`) is still a collection point, so there a
   `panic` fails
   the query when a row reaches it, and plan rewrites do not change which rows
   reach one: a

@@ -1075,6 +1075,11 @@ struct ExecutionContext {
     /// intermediate table the caller passes on, such as each `ibex::ops` step
     /// of a compiled program, which collects at its own result instead.
     bool collect_poison = true;
+    /// Whether `interpret()` collects, before it runs, the poisoned columns
+    /// of a scanned table that the scan does not pass on
+    /// (`ir::ScanNode::poison_allowance`). False only where the caller
+    /// marked the program as a whole, as compiled programs do.
+    bool collect_scanned_poison = true;
 
     /// Deferred lazy scans the whole-script driver installed for this query, or
     /// null when the query has none. Not owned: the driver keeps the registry

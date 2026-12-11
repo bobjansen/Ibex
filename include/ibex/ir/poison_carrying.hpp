@@ -16,6 +16,9 @@
 #include <ibex/ir/node.hpp>
 
 #include <cstdint>
+#include <map>
+#include <set>
+#include <string>
 
 namespace ibex::ir {
 
@@ -24,7 +27,19 @@ namespace ibex::ir {
 /// plan: its output is collected as a whole, so every column it returns may
 /// carry poison up to that point. Only fields that contain a `panic` are
 /// marked; the rest cannot be poisoned yet.
-void mark_poison_carrying(Node& root);
+///
+/// Each scan records which of its source's columns it may pass on poisoned
+/// (`ScanNode::poison_allowance`); the runtime collects any other poisoned
+/// column where it is scanned. `sources`, when given, names each source's
+/// poisoned columns (a `let` that bound a poisoned table), so that the
+/// fields reading them keep their marks.
+using SourcePoison = std::map<std::string, std::set<std::string>>;
+void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
+
+/// True when an expression anywhere in `plan` calls `panic`: its result may
+/// hold poison. A `let` binds such a plan rather than its table, so that
+/// each read collects only the poison that read reaches.
+[[nodiscard]] auto plan_contains_panic(const Node& plan) -> bool;
 
 /// True when `expr` passes poison on by rules P1 and P2 alone: column
 /// references, literals, arithmetic, comparisons and `&&` / `||` / `!`. Its

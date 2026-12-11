@@ -57,6 +57,7 @@ auto step_context() -> runtime::ExecutionContext {
     runtime::ExecutionContext exec;
     runtime::configure_parallel_from_env(exec);
     exec.collect_poison = false;
+    exec.collect_scanned_poison = false;
     return exec;
 }
 

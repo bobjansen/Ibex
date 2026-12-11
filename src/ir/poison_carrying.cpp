@@ -320,10 +320,18 @@ void mark(Node& node, const Allowed& allowed) {
             }
             return;
         }
+        case NodeKind::Scan: {
+            // A poisoned source column that no consumer carries is
+            // collected where it is scanned.
+            ScanNode::PoisonAllowance allowance{.all_except = allowed.all_except, .names = {}};
+            allowance.names.assign(allowed.names.begin(), allowed.names.end());
+            static_cast<ScanNode&>(node).set_poison_allowance(std::move(allowance));
+            return;
+        }
         default:
             // Every other operator reads, moves or regroups rows in ways that
             // do not carry poison yet: nothing below it may hold poison.
-            return;
+            break;
     }
     for (auto& child : node.mutable_children()) {
         if (child != nullptr) {
@@ -335,13 +343,28 @@ void mark(Node& node, const Allowed& allowed) {
 /// Bottom-up: the output columns of `node` that may hold poison, given the
 /// marks. A transparent field keeps its mark only when it reads such a
 /// column; otherwise carrying would only cost it the parallel route.
-auto settle(Node& node) -> std::set<std::string> {
+auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
     std::vector<std::set<std::string>> inputs;
     for (auto& child : node.mutable_children()) {
-        inputs.push_back(child != nullptr ? settle(*child) : std::set<std::string>{});
+        inputs.push_back(child != nullptr ? settle(*child, sources) : std::set<std::string>{});
     }
     std::set<std::string> input = inputs.size() == 1 ? inputs.front() : std::set<std::string>{};
     switch (node.kind()) {
+        case NodeKind::Scan: {
+            // The source's poisoned columns this scan passes on.
+            const auto& scan = static_cast<const ScanNode&>(node);
+            std::set<std::string> out;
+            if (sources != nullptr) {
+                if (const auto it = sources->find(scan.source_name()); it != sources->end()) {
+                    for (const auto& name : it->second) {
+                        if (scan.poison_allowance().allows(name)) {
+                            out.insert(name);
+                        }
+                    }
+                }
+            }
+            return out;
+        }
         case NodeKind::Filter:
         case NodeKind::Order:
             return input;
@@ -433,9 +456,55 @@ auto settle(Node& node) -> std::set<std::string> {
 
 }  // namespace
 
-void mark_poison_carrying(Node& root) {
+auto plan_contains_panic(const Node& plan) -> bool {
+    const auto any = [](const auto& exprs) {
+        return std::ranges::any_of(exprs, [](const Expr& expr) { return contains_panic(expr); });
+    };
+    bool found = false;
+    switch (plan.kind()) {
+        case NodeKind::Filter:
+            found = contains_panic(static_cast<const FilterNode&>(plan).predicate());
+            break;
+        case NodeKind::FilterHead:
+            found = contains_panic(static_cast<const FilterHeadNode&>(plan).predicate());
+            break;
+        case NodeKind::FilterTail:
+            found = contains_panic(static_cast<const FilterTailNode&>(plan).predicate());
+            break;
+        case NodeKind::Update: {
+            const auto& update = static_cast<const UpdateNode&>(plan);
+            found =
+                std::ranges::any_of(update.fields(),
+                                    [](const FieldSpec& f) { return contains_panic(f.expr); }) ||
+                (update.guard() != nullptr && contains_panic(*update.guard())) ||
+                std::ranges::any_of(update.tuple_fields(), [](const TupleFieldSpec& t) {
+                    return t.source != nullptr && plan_contains_panic(*t.source);
+                });
+            break;
+        }
+        case NodeKind::Join: {
+            const auto& predicate = static_cast<const JoinNode&>(plan).predicate();
+            found = predicate.has_value() && contains_panic(*predicate);
+            break;
+        }
+        case NodeKind::ExternCall:
+            found = any(static_cast<const ExternCallNode&>(plan).args());
+            break;
+        case NodeKind::Map:
+            found = std::ranges::any_of(static_cast<const MapNode&>(plan).fields(),
+                                        [](const FieldSpec& f) { return contains_panic(f.expr); });
+            break;
+        default:
+            break;
+    }
+    return found || std::ranges::any_of(plan.children(), [](const NodePtr& child) {
+               return child != nullptr && plan_contains_panic(*child);
+           });
+}
+
+void mark_poison_carrying(Node& root, const SourcePoison* sources) {
     mark(root, Allowed::everything());
-    (void)settle(root);
+    (void)settle(root, sources);
 }
 
 }  // namespace ibex::ir

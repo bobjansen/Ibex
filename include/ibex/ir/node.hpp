@@ -799,9 +799,29 @@ class ScanNode final : public Node {
         ascribed_schema_ = AscribedSchema{.fields = std::move(fields), .open = open};
     }
 
+    /// The source columns this scan may pass on poisoned: those its
+    /// consumers carry poison through (`mark_poison_carrying`). Either every
+    /// column except `names`, or only `names`. A scan no pass marked allows
+    /// none, so a poisoned source column is collected where it is scanned.
+    struct PoisonAllowance {
+        bool all_except = false;
+        std::vector<std::string> names;
+
+        [[nodiscard]] auto allows(const std::string& name) const -> bool {
+            return all_except != (std::ranges::find(names, name) != names.end());
+        }
+    };
+    [[nodiscard]] auto poison_allowance() const noexcept -> const PoisonAllowance& {
+        return poison_allowance_;
+    }
+    void set_poison_allowance(PoisonAllowance allowance) {
+        poison_allowance_ = std::move(allowance);
+    }
+
    private:
     std::string source_name_;
     std::optional<AscribedSchema> ascribed_schema_;
+    PoisonAllowance poison_allowance_;
 };
 
 /// Filter node: applies a predicate to its child.

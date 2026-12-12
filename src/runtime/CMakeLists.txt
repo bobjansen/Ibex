@@ -90,6 +90,12 @@ target_link_libraries(ibex_runtime
 # tools/ and tests/ apply the same flag (see note there).
 include(CheckCXXCompilerFlag)
 
+# Heavily templated kernels (e.g. aggregate_chunked.cpp) exceed MSVC's default
+# COFF section limit (C1128).
+if(MSVC)
+    target_compile_options(ibex_runtime PRIVATE /bigobj)
+endif()
+
 if(MSVC)
     check_cxx_compiler_flag(/arch:AVX2 IBEX_HAS_AVX2)
 else()

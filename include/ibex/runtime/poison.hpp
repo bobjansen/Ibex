@@ -89,8 +89,8 @@ namespace poison {
 }
 
 /// Rows `[begin, end)`, renumbered from 0: a morsel or a range slice.
-[[nodiscard]] inline auto slice(const PoisonPtr& src, std::size_t begin,
-                                std::size_t end) -> PoisonPtr {
+[[nodiscard]] inline auto slice(const PoisonPtr& src, std::size_t begin, std::size_t end)
+    -> PoisonPtr {
     if (src == nullptr) {
         return nullptr;
     }

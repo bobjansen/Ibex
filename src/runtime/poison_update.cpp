@@ -18,6 +18,7 @@
 // Fields are evaluated in order, each seeing the ones before it, which is
 // the clause's own semantics. A poisoned key decides the groups: collected.
 
+#include <ibex/core/column.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -35,6 +36,7 @@
 #include <robin_hood.h>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>

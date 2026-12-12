@@ -16,6 +16,7 @@
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/interrupt.hpp>
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
@@ -37,8 +38,8 @@
 #include <vector>
 
 #include "aggregate_prefilter.hpp"
-#include "ibex/runtime/interrupt.hpp"
 #include "physical_plan.hpp"
+#include "runtime_internal.hpp"
 #include "scan_worker_sink_internal.hpp"
 
 #if defined(__AVX2__) || defined(__BMI2__)
@@ -1221,7 +1222,8 @@ auto build_poison_filter(const ir::FilterNode& filter, const TableRegistry& regi
     if (!input.has_value()) {
         return std::unexpected(std::move(input.error()));
     }
-    const ColumnEvalCtx ctx{.scalars = scalars, .externs = externs, .exec = &exec};
+    const ColumnEvalCtx ctx{
+        .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
     auto kept =
         filter_keeping_row_poison(*input, filter.predicate(), ctx, filter.carry_row_poison());
     if (!kept.has_value()) {
@@ -1238,7 +1240,8 @@ auto build_poison_filter_limit(const ir::Node& node, const TableRegistry& regist
     if (!input.has_value()) {
         return std::unexpected(std::move(input.error()));
     }
-    const ColumnEvalCtx ctx{.scalars = scalars, .externs = externs, .exec = &exec};
+    const ColumnEvalCtx ctx{
+        .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
     const bool tail = node.kind() == ir::NodeKind::FilterTail;
     const ir::Expr& predicate = tail ? ir::node_cast<ir::FilterTailNode>(node).predicate()
                                      : ir::node_cast<ir::FilterHeadNode>(node).predicate();

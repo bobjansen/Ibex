@@ -91,8 +91,8 @@ struct TableRangeMorsel {
 }
 
 /// Rows `[begin, end)` of a column's null-ness: its validity and its poison.
-[[nodiscard]] inline auto slice_nullness(const Nullness& src, std::size_t begin,
-                                         std::size_t end) -> Nullness {
+[[nodiscard]] inline auto slice_nullness(const Nullness& src, std::size_t begin, std::size_t end)
+    -> Nullness {
     return Nullness(gather_validity(src, begin, end), poison::slice(src.poison, begin, end));
 }
 

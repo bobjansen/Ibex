@@ -15,6 +15,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/morsel.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/worker_pool.hpp>

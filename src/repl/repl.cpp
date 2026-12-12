@@ -66,6 +66,8 @@
 #include <numeric>
 #include <ranges>
 // NOLINTNEXTLINE(modernize-deprecated-headers) // Required for sigaction, sigemptyset, etc
+#include <ibex/runtime/poison.hpp>
+
 #include <signal.h>
 #include <string_view>
 #include <type_traits>
@@ -4345,8 +4347,8 @@ void bind_table_let(const std::string& name, runtime::Table table, runtime::Tabl
         return;
     }
     static std::uint64_t poisoned_counter = 0;
-    auto alias = std::string(kPlanAliasPrefix) + "_poisoned" + std::to_string(poisoned_counter++) +
-                 "_" + name;
+    const auto alias = std::string(kPlanAliasPrefix) + "_poisoned" +
+                       std::to_string(poisoned_counter++) + "_" + name;
     auto schema = materialized_schema_info(table);
     tables.erase(name);
     tables.insert_or_assign(alias, std::move(table));

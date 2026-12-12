@@ -126,10 +126,12 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         if op == "nullable_sum":
             # Polars' `when(x.count() > 0).then(x.sum())`, a sum that is null
             # for empty/all-null input, where Ibex's is 0.
-            value = render(args[0])
+            # count() takes a bare column, so count the unwrapped operand.
+            counted = render(args[0])
+            value = counted
             if current_types.get(id(args[0])) == pa.bool_():
                 value = f"Int64({value})"
-            return f"__ibex_null_if_none(sum({value}), count({value}))"
+            return f"__ibex_null_if_none(sum({value}), count({counted}))"
         if op == "null_if_nan":
             return f"null_if_nan({render(args[0])})"
         if op in ("null_count", "drop_nans_len"):

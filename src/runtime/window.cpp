@@ -618,7 +618,7 @@ bool clean_trailing_total(const double* values, const std::int64_t* times, std::
 
 auto rolling_bounds(const ir::CallExpr& call, const Table& table, WindowSpec spec, bool aligned)
     -> std::expected<RollingBounds, std::string> {
-    std::size_t rows = table.rows();
+    const std::size_t rows = table.rows();
 
     // A count window spans the last `count_n` rows and needs no time index.
     // A duration window spans (t - dur, t] and requires a TimeFrame.

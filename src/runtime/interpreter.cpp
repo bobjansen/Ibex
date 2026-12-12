@@ -8,6 +8,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/column_name_map.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/env.hpp>
@@ -15,6 +16,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/query_lease.hpp>
 #include <ibex/runtime/table_properties.hpp>

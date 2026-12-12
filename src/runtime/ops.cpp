@@ -13,6 +13,8 @@
 #include <ibex/runtime/ops.hpp>
 #include <ibex/runtime/table_format.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>

@@ -665,8 +665,8 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                        const ir::JoinSuffixPolicy& suffix,
                        const std::vector<ir::OrderKey>& pending_order, ir::NullMatch null_match,
                        const ir::JoinExpect& expect, ir::MatchSelection take,
-                       const ExecutionContext* exec,
-                       AsofOptions asof) -> std::expected<Table, std::string>;
+                       const ExecutionContext* exec, AsofOptions asof)
+    -> std::expected<Table, std::string>;
 
 }  // namespace
 
@@ -697,8 +697,8 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                        const ir::JoinSuffixPolicy& suffix,
                        const std::vector<ir::OrderKey>& pending_order, ir::NullMatch null_match,
                        const ir::JoinExpect& expect, ir::MatchSelection take,
-                       const ExecutionContext* exec,
-                       AsofOptions asof) -> std::expected<Table, std::string> {
+                       const ExecutionContext* exec, AsofOptions asof)
+    -> std::expected<Table, std::string> {
     if (predicate == nullptr && kind != ir::JoinKind::Cross && keys.empty()) {
         return std::unexpected("join requires at least one key");
     }

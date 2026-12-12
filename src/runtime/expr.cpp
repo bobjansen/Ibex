@@ -21,6 +21,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/like.hpp>
 #include <ibex/runtime/morsel.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/regex.hpp>
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/safe_arith.hpp>
@@ -40,6 +41,7 @@
 #include <cstring>
 #include <ctime>
 #include <expected>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1342,7 +1344,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             if (is_null_scalar(a.front())) {
                 return ScalarValue{NullScalar{ScalarKind::Int}};
             }
-            auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+            const auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
             return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Int}}};
         };
         const RowEvalFn try_float = [](std::string_view name,
@@ -1351,7 +1353,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             if (is_null_scalar(a.front())) {
                 return ScalarValue{NullScalar{ScalarKind::Double}};
             }
-            auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+            const auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
             return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Double}}};
         };
         m.emplace("__ibex_try_Int64", try_cast(to_int, try_int));
@@ -1413,22 +1415,23 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             });
 
         // `Decimal(x, p, s, default = d)`: as the number casts' try forms.
-        m.emplace(
-            "__ibex_try_Decimal",
-            try_cast(m.at("Decimal"),
-                     [](std::string_view name, const std::vector<ScalarValue>& a) -> IV {
-                         const auto* p = std::get_if<std::int64_t>(&a[1]);
-                         const auto* s = std::get_if<std::int64_t>(&a[2]);
-                         const DecimalType t{
-                             .precision = static_cast<std::uint8_t>(p != nullptr ? *p : 0),
-                             .scale = static_cast<std::uint8_t>(s != nullptr ? *s : 0)};
-                         if (is_null_scalar(a.front())) {
-                             return ScalarValue{NullScalar{ScalarKind::Decimal, t}};
-                         }
-                         const auto cast = name.substr(kTryPrefix.size());
-                         auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
-                         return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Decimal, t}}};
-                     }));
+        m.emplace("__ibex_try_Decimal",
+                  try_cast(m.at("Decimal"),
+                           [](std::string_view name, const std::vector<ScalarValue>& a) -> IV {
+                               const auto* p = std::get_if<std::int64_t>(&a[1]);
+                               const auto* s = std::get_if<std::int64_t>(&a[2]);
+                               const DecimalType t{
+                                   .precision = static_cast<std::uint8_t>(p != nullptr ? *p : 0),
+                                   .scale = static_cast<std::uint8_t>(s != nullptr ? *s : 0)};
+                               if (is_null_scalar(a.front())) {
+                                   return ScalarValue{NullScalar{ScalarKind::Decimal, t}};
+                               }
+                               const auto cast = name.substr(kTryPrefix.size());
+                               const auto value =
+                                   std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+                               return value ? value
+                                            : IV{ScalarValue{NullScalar{ScalarKind::Decimal, t}}};
+                           }));
 
         // year / month / day / hour / minute / second: Date|Timestamp -> Int.
         const BuiltinFn date_part{
@@ -1498,7 +1501,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                    return ScalarValue{NullScalar{ScalarKind::Date}};
                                }
                                const auto cast = name.substr(kTryPrefix.size());
-                               auto value =
+                               const auto value =
                                    std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
                                return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Date}}};
                            }));
@@ -3309,7 +3312,7 @@ auto eval_over_rows(const ir::Expr& expr, const Table& input, RowRange range,
         }
         return RowsValue{.column = std::move(*all), .by_row = true};
     }
-    Table subset = gather_expr_rows(expr, input, range, rows);
+    const Table subset = gather_expr_rows(expr, input, range, rows);
     auto some = eval_value_vec(expr, subset, ctx.scalars, RowRange::whole(rows.size()), ctx.window,
                                ctx.window_aligned, ctx.externs);
     if (!some) {
@@ -4329,7 +4332,7 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
     if (!field) {
         return field;
     }
-    auto inputs = input_poison(expr, input, range);
+    const auto inputs = input_poison(expr, input, range);
     if (inputs == nullptr) {
         return field;
     }

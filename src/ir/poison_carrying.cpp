@@ -7,6 +7,7 @@
 #include <ibex/ir/schema.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <set>
 #include <string>
 #include <type_traits>

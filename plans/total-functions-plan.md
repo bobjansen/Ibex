@@ -977,9 +977,20 @@ ungrouped, would stop compiling. Staged:
      `lag`/`lead` 3. 19 scripts have statements that do not lower without
      their data, so this is a lower bound. Every source column is Maybe-null
      (a CSV can grow an empty field), which is what most of these are.
-   - Not yet: migrating those scripts (examples, benchmarks, docs) to state
-     their defaults; the Python and R frontends should emit
-     `default = null` where their SQL/dplyr semantics are the contract.
+   - Migrated (2026-12-12): every `.ibex` script under examples/,
+     benchmarking/, demo/ and python/ compiles without a warning
+     (`ibex_compile`, which lowers whole scripts, so also the 19 the
+     statement-by-statement count missed). Each call states
+     `default = null`, the result it already gave, so outputs are unchanged
+     (checked on the scripts that run without external data). The README,
+     docs pages (functions, getting started, cheatsheet, comparison, the
+     quant demo, the notebook tour) and the playground and REPL demo
+     examples likewise, with a sentence on `default =` where aggregates are
+     introduced. Left as they are: the benchmark pages and harnesses
+     (window_ohlc, ibex_bench, bench_ibex_compiled.sh), which show and run
+     the timed queries; and the Polars engine page's generated Ibex.
+   - Not yet: the Python and R frontends should emit `default = null`
+     where their SQL/dplyr semantics are the contract.
 4b. **Done (2026-12-12).** `sum` is total: `0` (of its result type, so
    `0.0` and a Decimal 0 too) for an empty or all-null group, in every route,
    and `rolling_sum` for a window with no value. Chosen over keeping SQL's

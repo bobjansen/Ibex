@@ -158,10 +158,10 @@
       stream kind that emits one row per closed minute.
     </p>
 <pre><code><span class="kw">let</span> bars = tick_stream[<span class="kw">resample</span> <span class="num">1m</span>, <span class="kw">by</span> symbol, <span class="kw">select</span> {
-    open     = <span class="fn-name">first</span>(price),
-    high     = <span class="fn-name">max</span>(price),
-    low      = <span class="fn-name">min</span>(price),
-    close    = <span class="fn-name">last</span>(price),
+    open     = <span class="fn-name">first</span>(price, default = null),
+    high     = <span class="fn-name">max</span>(price, default = null),
+    low      = <span class="fn-name">min</span>(price, default = null),
+    close    = <span class="fn-name">last</span>(price, default = null),
     bar_size = <span class="fn-name">sum</span>(size)
 }];
 bars;</code></pre>
@@ -237,7 +237,7 @@ enriched;</code></pre>
 <span class="cm">// partitions the rolling buffer per group, so AAPL's mean never includes</span>
 <span class="cm">// NVDA bars.</span>
 <span class="kw">let</span> with_rolling = enriched[<span class="kw">window</span> <span class="num">5m</span>, <span class="kw">by</span> symbol, <span class="kw">update</span> {
-    rmean5 = <span class="fn-name">rolling_mean</span>(close)
+    rmean5 = <span class="fn-name">rolling_mean</span>(close, default = null)
 }];
 
 <span class="cm">// Bar-level features built on top of the rolling state.</span>
@@ -250,7 +250,7 @@ enriched;</code></pre>
 
 <span class="cm">// The label: next bar's close. `by symbol` is load-bearing &mdash; see below.</span>
 <span class="kw">let</span> features = features[<span class="kw">by</span> symbol, <span class="kw">update</span> {
-    next_close = <span class="fn-name">lead</span>(close, <span class="num">1</span>)
+    next_close = <span class="fn-name">lead</span>(close, <span class="num">1</span>, default = null)
 }];</code></pre>
     <p>
       Neither statement is printed, so there is no stdout here. The resulting
@@ -412,10 +412,10 @@ vol_regime,4.463433023176217</code></pre>
 
 <span class="cm">// ── 1. Resample ticks to 1-minute OHLC + traded size ────────────────────</span>
 <span class="kw">let</span> bars = tick_stream[<span class="kw">resample</span> <span class="num">1m</span>, <span class="kw">by</span> symbol, <span class="kw">select</span> {
-    open  = <span class="fn-name">first</span>(price),
-    high  = <span class="fn-name">max</span>(price),
-    low   = <span class="fn-name">min</span>(price),
-    close = <span class="fn-name">last</span>(price),
+    open  = <span class="fn-name">first</span>(price, default = null),
+    high  = <span class="fn-name">max</span>(price, default = null),
+    low   = <span class="fn-name">min</span>(price, default = null),
+    close = <span class="fn-name">last</span>(price, default = null),
     bar_size = <span class="fn-name">sum</span>(size)
 }];
 bars;
@@ -426,7 +426,7 @@ enriched;
 
 <span class="cm">// ── 3a. Per-symbol rolling features (5-bar window) ──────────────────────</span>
 <span class="kw">let</span> with_rolling = enriched[<span class="kw">window</span> <span class="num">5m</span>, <span class="kw">by</span> symbol, <span class="kw">update</span> {
-    rmean5 = <span class="fn-name">rolling_mean</span>(close)
+    rmean5 = <span class="fn-name">rolling_mean</span>(close, default = null)
 }];
 
 <span class="cm">// ── 3b. Bar-level features built on top of the rolling state ────────────</span>
@@ -442,7 +442,7 @@ enriched;
 <span class="cm">//   of the whole table, and at each symbol boundary that row belongs to</span>
 <span class="cm">//   the *next* symbol.</span>
 <span class="kw">let</span> features = features[<span class="kw">by</span> symbol, <span class="kw">update</span> {
-    next_close = <span class="fn-name">lead</span>(close, <span class="num">1</span>)
+    next_close = <span class="fn-name">lead</span>(close, <span class="num">1</span>, default = null)
 }];
 
 <span class="cm">// ── 4. Train: fit a ridge regression of close on the bar features ───────</span>

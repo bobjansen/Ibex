@@ -43,7 +43,7 @@ let in_scope = customer_raw[update { cntrycode = substring(c_phone, 0, 2) }][
 ][select { c_custkey, cntrycode, c_acctbal }];
 
 let q2 = in_scope[filter c_acctbal > 0.0][
-    select { avg_acctbal = mean(c_acctbal) }
+    select { avg_acctbal = mean(c_acctbal, default = null) }
 ];
 let result = ((in_scope anti join orders_raw on { c_custkey = o_custkey })
 cross join q2)[

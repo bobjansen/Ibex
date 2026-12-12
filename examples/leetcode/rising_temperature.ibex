@@ -22,7 +22,7 @@ let weather = Table {
 weather[
     order recordDate
 ][
-    filter (recordDate - lag(recordDate, 1)) == 1 &&
+    filter (recordDate - lag(recordDate, 1, default = null)) == 1 &&
            temperature > lag(temperature, 1),
     select { Id = id }
 ];

@@ -14,10 +14,10 @@ let ohlc = Stream {
     ),
 
     transform = [resample 5s, by { symbol }, select {
-        open = first(price),
-        high = max(price),
-        low = min(price),
-        close = last(price)
+        open = first(price, default = null),
+        high = max(price, default = null),
+        low = min(price, default = null),
+        close = last(price, default = null)
     }],
 
     sink = ws::send(8776)

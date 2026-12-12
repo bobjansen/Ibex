@@ -40,8 +40,8 @@ vs_dt[select {
     queries = count(),
     wins = sum(Int64(speedup > 1.0)),
     losses = sum(Int64(speedup < 1.0)),
-    best = max(speedup),
-    worst = min(speedup)
+    best = max(speedup, default = null),
+    worst = min(speedup, default = null)
 }];
 
 // Where Ibex wins, biggest margin first.

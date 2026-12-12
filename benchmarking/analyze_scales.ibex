@@ -29,18 +29,18 @@ let data_table_cmp = ibex_vs_data_table[update { speedup = data_table_ms / ibex_
 
 // Polars comparison: summary by query.
 polars_cmp[select {
-    avg_speedup = mean(speedup),
-    worst_speedup = min(speedup),
-    best_speedup = max(speedup),
+    avg_speedup = mean(speedup, default = null),
+    worst_speedup = min(speedup, default = null),
+    best_speedup = max(speedup, default = null),
     n_sizes = count()
 }, by query]
 [order { avg_speedup desc }];
 
 // Polars comparison: summary by dataset size.
 polars_cmp[select {
-    avg_speedup = mean(speedup),
-    worst_speedup = min(speedup),
-    best_speedup = max(speedup),
+    avg_speedup = mean(speedup, default = null),
+    worst_speedup = min(speedup, default = null),
+    best_speedup = max(speedup, default = null),
     n_queries = count()
 }, by dataset_rows]
 [order { dataset_rows asc }];
@@ -55,18 +55,18 @@ polars_cmp[filter speedup > 1.0]
 
 // data.table comparison: summary by query.
 data_table_cmp[select {
-    avg_speedup = mean(speedup),
-    worst_speedup = min(speedup),
-    best_speedup = max(speedup),
+    avg_speedup = mean(speedup, default = null),
+    worst_speedup = min(speedup, default = null),
+    best_speedup = max(speedup, default = null),
     n_sizes = count()
 }, by query]
 [order { avg_speedup desc }];
 
 // data.table comparison: summary by dataset size.
 data_table_cmp[select {
-    avg_speedup = mean(speedup),
-    worst_speedup = min(speedup),
-    best_speedup = max(speedup),
+    avg_speedup = mean(speedup, default = null),
+    worst_speedup = min(speedup, default = null),
+    best_speedup = max(speedup, default = null),
     n_queries = count()
 }, by dataset_rows]
 [order { dataset_rows asc }];

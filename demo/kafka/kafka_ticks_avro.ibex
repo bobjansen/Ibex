@@ -15,7 +15,7 @@ let ticks = Stream {
 
     transform = [by { symbol, venue }, select {
         trades = count(),
-        last_px = last(price),
+        last_px = last(price, default = null),
         total_size = sum(size)
     }],
 

@@ -428,16 +428,19 @@ rows: 2
             When <code>select</code> appears with <code>by</code>, aggregate
             functions such as <code>mean</code>, <code>min</code>,
             <code>max</code>, and <code>count</code> run once per group.
+            A group whose values are all null has no mean, minimum or maximum,
+            so each call says what it gives there: <code>default = null</code>,
+            a value, or <code>panic("...")</code>.
           </p>
         </div>
         <div class="tour-code">
 <pre><code><span class="kw">let</span> summary = enriched[
     <span class="kw">select</span> {
         cars = <span class="fn-name">count</span>(),
-        avg_mpg = <span class="fn-name">mean</span>(mpg),
-        min_mpg = <span class="fn-name">min</span>(mpg),
-        max_mpg = <span class="fn-name">max</span>(mpg),
-        avg_hp_per_klb = <span class="fn-name">mean</span>(hp_per_klb)
+        avg_mpg = <span class="fn-name">mean</span>(mpg, default = null),
+        min_mpg = <span class="fn-name">min</span>(mpg, default = null),
+        max_mpg = <span class="fn-name">max</span>(mpg, default = null),
+        avg_hp_per_klb = <span class="fn-name">mean</span>(hp_per_klb, default = null)
     },
     <span class="kw">by</span> cyl,
     <span class="kw">order</span> { avg_mpg <span class="kw">desc</span> }
@@ -575,10 +578,10 @@ rows: 5
 <span class="kw">let</span> summary = enriched[
     <span class="kw">select</span> {
         cars = <span class="fn-name">count</span>(),
-        avg_mpg = <span class="fn-name">mean</span>(mpg),
-        min_mpg = <span class="fn-name">min</span>(mpg),
-        max_mpg = <span class="fn-name">max</span>(mpg),
-        avg_hp_per_klb = <span class="fn-name">mean</span>(hp_per_klb)
+        avg_mpg = <span class="fn-name">mean</span>(mpg, default = null),
+        min_mpg = <span class="fn-name">min</span>(mpg, default = null),
+        max_mpg = <span class="fn-name">max</span>(mpg, default = null),
+        avg_hp_per_klb = <span class="fn-name">mean</span>(hp_per_klb, default = null)
     },
     <span class="kw">by</span> cyl,
     <span class="kw">order</span> { avg_mpg <span class="kw">desc</span> }

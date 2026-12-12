@@ -16,6 +16,7 @@
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/interrupt.hpp>
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
@@ -37,8 +38,8 @@
 #include <vector>
 
 #include "aggregate_prefilter.hpp"
-#include "ibex/runtime/interrupt.hpp"
 #include "physical_plan.hpp"
+#include "runtime_internal.hpp"
 #include "scan_worker_sink_internal.hpp"
 
 #if defined(__AVX2__) || defined(__BMI2__)

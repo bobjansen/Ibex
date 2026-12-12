@@ -132,7 +132,7 @@ auto fold_right_row_poison(Table joined) -> Table {
         }
     }
     const std::array<PoisonPtr, 2> both{left->validity.poison, right->validity.poison};
-    Nullness merged(std::move(marks), poison::merge(both));
+    const Nullness merged(std::move(marks), poison::merge(both));
     Table out;
     out.set_properties(joined.properties());
     for (const auto& entry : joined.columns) {

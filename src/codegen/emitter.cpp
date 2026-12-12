@@ -1166,7 +1166,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             }
             const auto left = emit_node(*join.children()[0]);
             const auto right = emit_node(*join.children()[1]);
-            auto var = fresh_var();
+            const auto var = fresh_var();
             // Row poison the consumers do not carry is collected here.
             const auto finish = [&](std::string joined) -> std::string {
                 if (!join.collect_row_poison()) {

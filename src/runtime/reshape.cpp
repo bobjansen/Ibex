@@ -5,6 +5,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>

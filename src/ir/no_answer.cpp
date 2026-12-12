@@ -3,11 +3,20 @@
 
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/no_answer.hpp>
+#include <ibex/ir/node.hpp>
 #include <ibex/ir/nullability.hpp>
+#include <ibex/ir/schema.hpp>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace ibex::ir {
 

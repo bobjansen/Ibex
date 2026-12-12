@@ -2,6 +2,11 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/ir/builder.hpp>
+#include <ibex/ir/node.hpp>
+
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace ibex::ir {
 

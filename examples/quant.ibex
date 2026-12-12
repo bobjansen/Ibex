@@ -46,7 +46,7 @@ daily[select {
 // ── 4. Momentum screen: up-day frequency and average return on green days ─────
 let up_stats = daily[filter ret > 0.0,
                      select { up_days    = count(),
-                              avg_up_ret = mean(ret, default = null) },
+                              avg_up_ret = mean(ret) },
                      by symbol];
 
 up_stats[order { up_days desc }];
@@ -61,7 +61,7 @@ daily[select {
 
 // ── 6. High-stress sessions: range > 2.5%, aggregated by sector ──────────────
 daily[filter range > 0.025,
-      select { sessions = count(), avg_vol = mean(volume, default = null), avg_range = mean(range, default = null) },
+      select { sessions = count(), avg_vol = mean(volume, default = null), avg_range = mean(range) },
       by sector]
 [order { sessions desc }];
 

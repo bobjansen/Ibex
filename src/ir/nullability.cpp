@@ -79,6 +79,16 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
             }
             return Nullability::Never;
         }
+        if (fn_kind(call->callee) == FnKind::Generator) {
+            // `rand_*`, `seq` and `rep` draw or tile values and never make a
+            // null of their own, so they are present when their arguments are
+            // (`rep` over a column with nulls repeats them).
+            Nullability result = Nullability::Never;
+            for (const auto& arg : call->args) {
+                result = weaker(result, expr_nullability(*arg, input));
+            }
+            return result;
+        }
         // The registry is the authority on what a built-in does to nulls; this
         // pass only turns its answer into a lattice value. `nullopt` is an
         // unknown callee or a non-row-local one -- no claim either way.

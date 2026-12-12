@@ -34,6 +34,12 @@ auto one_warning_about(const std::string& source, const std::string& call) -> bo
     return found.size() == 1 && found.front().starts_with(call + " may have no answer");
 }
 
+// As `one_warning_about`, for a script that makes its own table.
+auto lone_warning(const std::string& source, const std::string& call) -> bool {
+    const auto found = warnings(source);
+    return found.size() == 1 && found.front().starts_with(call + " may have no answer");
+}
+
 }  // namespace
 
 TEST_CASE("an aggregate needs a default unless its column and group are proved", "[no_answer]") {
@@ -48,7 +54,7 @@ TEST_CASE("an aggregate needs a default unless its column and group are proved",
         INFO(stated);
         CHECK(warnings(std::string(kTable) + "t[select { m = " + stated + " }, by g];").empty());
     }
-    // Statistics that need several values are never proved.
+    // Statistics that need several values are not proved per group.
     CHECK(one_warning_about("t[select { s = std(y) }, by g];", "std(y)"));
     // Totals need nothing: a count, and a sum (0 over no values).
     CHECK(warnings(std::string(kTable) + "t[select { n = count(), c = count(x) }, by g];").empty());
@@ -105,4 +111,38 @@ TEST_CASE("min_row_count is a sound lower bound", "[no_answer]") {
     CHECK(ir::min_row_count(
               *plan_of("Table { x = [1, 2, 3] }[filter x > 9, select { n = count() }];")) == 1);
     CHECK(ir::min_row_count(*plan_of("Table { x = [1, 2, 3] }[head 2];")) == 2);
+}
+
+TEST_CASE("a generator's column is never null", "[no_answer]") {
+    const std::string gen =
+        "let t = Table(1000)[update { a = rand_int(0, 9), v = rand_normal(0.0, 1.0), "
+        "i = seq(0, 1000), r = rep(3, 1000) }];\n";
+    CHECK(warnings(gen + "t[select { m = median(v), x = max(i), y = min(r) }, by a];").empty());
+    CHECK(warnings(gen + "t[select { m = mean(v) }];").empty());
+    CHECK(warnings(gen + "t[update { w = v * 2.0 }][select { m = max(w) }, by a];").empty());
+    // A rolling window holds its own row, so the column alone decides.
+    CHECK(warnings(gen + "t[update { p = rolling_mean(v, 5) }];").empty());
+    // Present values do not give a filtered input a row.
+    const auto filtered = warnings(gen + "t[filter v > 5.0][select { m = max(v) }];");
+    REQUIRE(filtered.size() == 1);
+    CHECK(filtered.front().find("its input may have no rows") != std::string::npos);
+}
+
+TEST_CASE("an ungrouped statistic over enough present rows has its values", "[no_answer]") {
+    const std::string gen =
+        "let t = Table(1000)[update { a = rand_int(0, 9), v = rand_normal(0.0, 1.0), "
+        "w = rand_normal(0.0, 1.0) }];\n";
+    CHECK(warnings(gen + "t[select { s = std(v), c = cov(v, w), k = skew(v), z = kurtosis(v) }];")
+              .empty());
+    // Per group the size is unknown; corr may meet a constant side; a filter
+    // gives no row bound; a short table gives too few.
+    CHECK(lone_warning(gen + "t[select { s = std(v) }, by a];", "std(v)"));
+    CHECK(lone_warning(gen + "t[select { r = corr(v, w) }];", "corr(v, w)"));
+    CHECK(lone_warning(gen + "t[filter v > 0.0][select { s = std(v) }];", "std(v)"));
+    CHECK(
+        lone_warning("let s = Table(3)[update { v = rand_normal(0.0, 1.0) }];\n"
+                     "s[select { z = kurtosis(v) }];",
+                     "kurtosis(v)"));
+    // A column that may be null can lose rows.
+    CHECK(one_warning_about("t[select { s = std(x) }];", "std(x)"));
 }

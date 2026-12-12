@@ -3163,9 +3163,10 @@ the result is null there, as before. The proofs are:
 
 | The call | Has an answer when |
 |---|---|
-| `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, ...) **and** its group is never empty |
+| `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, a generator such as `rand_normal`, `seq` or `rep` over present arguments, ...) **and** its group is never empty |
 | the same, as `rolling_*` | its column is never null (a window holds its own row) |
-| `std`, `skew`, `kurtosis`, `cov`, `corr`, and their rolling forms | never proved: they need 2 (3, 4) values per group |
+| `std`, `skew`, `kurtosis`, `cov` | ungrouped, every column it reads is never null, and the input provably has at least 2 (3, 4, 2) rows (a `Table(n)` or literal table, through operators that keep every row) |
+| `corr`, the same per group, and the rolling forms | never proved: a group's size is unknown, and `corr` has no answer for a constant side |
 | `lag`, `lead` | never proved: the edge rows have no row at the offset |
 
 A group is never empty under `by` and `resample` (each group or bucket is

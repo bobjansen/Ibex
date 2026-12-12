@@ -119,6 +119,31 @@ auto filtered_present(const Node& node, const std::string& name) -> bool {
     return false;
 }
 
+/// How many rows an aggregate that needs several values asks for, or 0 when
+/// no row count can prove it: `corr` also has no answer for a constant column,
+/// which no fact here rules out.
+auto values_needed(std::string_view name) -> std::size_t {
+    if (name == "std" || name == "cov") {
+        return 2;
+    }
+    if (name == "skew") {
+        return 3;
+    }
+    return name == "kurtosis" ? 4 : 0;
+}
+
+/// Whether an ungrouped aggregate over `rows` input rows (at least) has its
+/// several values: every column it reads is never null, so each row counts.
+auto several_proved(const AggSpec& agg, const SchemaInfo& input, std::size_t rows) -> bool {
+    const std::size_t needed = values_needed(aggregate_name(agg.func));
+    const auto present = [&](const std::string& column) {
+        const auto* field = input.find(column);
+        return field != nullptr && field->non_null();
+    };
+    return needed != 0 && rows >= needed && present(agg.column.name) &&
+           (agg.paired.name.empty() || present(agg.paired.name));
+}
+
 class Checker {
    public:
     explicit Checker(const SourceSchemas& sources) : sources_(sources) {}
@@ -245,6 +270,9 @@ class Checker {
             }
             what += ")";
             if (needs == Needs::SeveralValues) {
+                if (!grouped && several_proved(agg, input, min_row_count(child))) {
+                    continue;
+                }
                 found_.push_back(message(what, several_reason(aggregate_name(agg.func)), ""));
                 continue;
             }

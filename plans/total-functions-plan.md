@@ -1013,6 +1013,24 @@ ungrouped, would stop compiling. Staged:
      plain `sum` no longer needs `coalesce(.., 0)`. The R backend already
      required `na.rm = TRUE`, whose R result over no values is 0, which
      Ibex now matches.
+4c. **Done (2026-12-12).** More proofs, so `default =` is stated less where
+   the data is built in the script (`composite-hash/dense-pair.ibex` had
+   `median(v, default = null)` over `rand_normal`).
+   - `expr_nullability`: a `Generator` call (`rand_*`, `seq`, `rep`) is never
+     null when its arguments are; it fell to Maybe, so a generated column
+     never proved anything.
+   - `std`, `skew`, `kurtosis`, `cov` are proved ungrouped when every column
+     is never null and `min_row_count` reaches 2/3/4/2 (a constant column
+     still answers 0). `corr` is not (a constant side has none); per group is
+     not (no size bound).
+   - Checked but left: scripts reading CSV/UDP/Kafka (source columns stay
+     Maybe-null by design), and `lag`/`lead` (unprovable). `ibex_compile`
+     reports warnings only for shared bindings and the final statement, so a
+     script sweep says nothing about its earlier statements; strip a default
+     only where the REPL or a clean `ibex_compile` of the last statement
+     agrees.
+   - Tests: `test_no_answer.cpp` "a generator's column is never null" and
+     "an ungrouped statistic over enough present rows has its values".
 5. The list plan picks this up: `list_first(xs)` etc. need `default` unless
    the list facts prove non-emptiness.
 6. Migration step 3.

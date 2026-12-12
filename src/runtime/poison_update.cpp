@@ -82,11 +82,6 @@ void spread_leaves(const ir::Expr& expr, std::vector<const ir::CallExpr*>& out) 
         expr.node);
 }
 
-auto floor_div(std::int64_t value, std::int64_t by) -> std::int64_t {
-    const std::int64_t q = value / by;
-    return (value % by != 0 && ((value < 0) != (by < 0))) ? q - 1 : q;
-}
-
 }  // namespace
 
 auto spread_rows(const ir::Expr& expr, const Table& input,
@@ -110,76 +105,36 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
         if (read == nullptr) {
             continue;
         }
-        // Which rows' windows hold a row: the whole group (an aggregate, or
-        // a rolling call with no window to bound it), the next `count` rows,
-        // or the rows within `nanos` after it (`aligned`: in its bucket).
-        std::int64_t count = 0;
-        std::int64_t nanos = 0;
-        bool aligned = false;
+        std::optional<RollingBounds> bounds;
         if (ir::is_rolling_func(call->callee)) {
-            for (const auto& named : call->named_args) {
-                const auto* lit =
-                    named.value == nullptr ? nullptr : std::get_if<ir::Literal>(&named.value->node);
-                const auto* value =
-                    lit == nullptr ? nullptr : std::get_if<std::int64_t>(&lit->value);
-                if (value != nullptr && named.name == "__window_n") {
-                    count = *value;
-                } else if (value != nullptr && named.name == "__window_ns") {
-                    nanos = *value;
-                }
+            std::optional<ir::Duration> duration;
+            if (clause != nullptr) {
+                duration = ir::Duration{clause->nanos};
             }
-            if (count <= 0 && nanos <= 0 && clause != nullptr && clause->nanos > 0) {
-                nanos = clause->nanos;
-                aligned = clause->aligned;
+            auto spec = rolling_window_spec(*call, duration);
+            if (!spec) {
+                return std::unexpected(std::move(spec.error()));
             }
-        }
-        const Column<Timestamp>* times = nullptr;
-        if (nanos > 0) {
-            const auto* entry =
-                input.time_index().has_value() ? input.find(*input.time_index()) : nullptr;
-            times = entry == nullptr ? nullptr : std::get_if<Column<Timestamp>>(entry);
-            if (times == nullptr) {
-                return std::unexpected(panic_error(panic_site(read->sites.front()).message));
+            auto resolved =
+                rolling_bounds(*call, input, *spec, clause != nullptr && clause->aligned);
+            if (!resolved) {
+                return std::unexpected(std::move(resolved.error()));
             }
+            bounds.emplace(std::move(*resolved));
         }
         for (const auto& group : groups) {
-            for (std::size_t q = 0; q < group.size(); ++q) {
-                const auto site = read->site_of(group[q]);
-                if (!site.has_value()) {
-                    continue;
+            // Track the earliest poisoned position still in the window. Both
+            // edges move forward, so even overlapping windows take one pass.
+            std::size_t first = 0;
+            for (std::size_t i = 0; i < group.size(); ++i) {
+                const auto end = bounds ? i + 1 : group.size();
+                while (first < end &&
+                       ((bounds && bounds->expired(group[first], group[i], i - first)) ||
+                        !read->site_of(group[first]))) {
+                    ++first;
                 }
-                if (count <= 0 && nanos <= 0) {
-                    for (const auto row : group) {
-                        out.emplace(static_cast<std::uint32_t>(row), *site);
-                    }
-                    break;  // the whole group is poisoned already
-                }
-                if (count > 0) {
-                    const std::size_t last =
-                        std::min(group.size(), q + static_cast<std::size_t>(count));
-                    for (std::size_t i = q; i < last; ++i) {
-                        out.emplace(static_cast<std::uint32_t>(group[i]), *site);
-                    }
-                    continue;
-                }
-                // A duration window. Rows of equal time before `q` are taken
-                // too: a window that ends at a time sees all of it.
-                const std::int64_t tq = (*times)[group[q]].nanos;
-                std::size_t i = q;
-                while (i > 0 && (*times)[group[i - 1]].nanos == tq) {
-                    --i;
-                }
-                for (; i < group.size(); ++i) {
-                    const std::int64_t ti = (*times)[group[i]].nanos;
-                    const bool inside =
-                        aligned ? floor_div(ti, nanos) == floor_div(tq, nanos) : ti - nanos < tq;
-                    if (ti < tq) {
-                        continue;  // out of time order: not after it
-                    }
-                    if (!inside) {
-                        break;
-                    }
-                    out.emplace(static_cast<std::uint32_t>(group[i]), *site);
+                if (first < end) {
+                    out.emplace(static_cast<std::uint32_t>(group[i]), *read->site_of(group[first]));
                 }
             }
         }
@@ -344,12 +299,13 @@ auto window_update_carrying_poison(Table source, const ir::WindowNode& window,
     for (auto& field : plain) {
         field.carry_poison = false;
     }
+    GroupMembership groups;
     auto windowed = update.group_by().empty()
                         ? windowed_update_table(std::move(clean), plain, window.duration(), scalars,
                                                 externs, exec, window.aligned())
                         : grouped_windowed_update_table(std::move(clean), plain, window.duration(),
                                                         update.group_by(), scalars, externs, exec,
-                                                        window.aligned());
+                                                        window.aligned(), &groups);
     if (!windowed.has_value()) {
         return windowed;
     }
@@ -376,9 +332,9 @@ auto window_update_carrying_poison(Table source, const ir::WindowNode& window,
         }
     }
 
-    std::optional<std::vector<std::vector<std::size_t>>> groups;
     const WindowClause clause{.nanos = window.duration().count(), .aligned = window.aligned()};
-    const ColumnEvalCtx ctx{.scalars = scalars, .externs = externs, .exec = &exec};
+    const ColumnEvalCtx ctx{
+        .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
     for (const auto& field : update.fields()) {
         const auto inputs = input_poison(field.expr, source, RowRange::whole(rows));
         if (inputs == nullptr) {
@@ -390,19 +346,10 @@ auto window_update_carrying_poison(Table source, const ir::WindowNode& window,
              rule != ir::FieldPoisonRule::Ordered)) {
             return std::unexpected(first_panic(inputs));
         }
-        if (!groups.has_value()) {
-            if (update.group_by().empty()) {
-                std::vector<std::size_t> all(rows);
-                for (std::size_t r = 0; r < rows; ++r) {
-                    all[r] = r;
-                }
-                groups = std::vector<std::vector<std::size_t>>{std::move(all)};
-            } else {
-                auto found = group_rows_of(source, update.group_by(), exec);
-                if (!found.has_value()) {
-                    return std::unexpected(std::move(found.error()));
-                }
-                groups = std::move(*found);
+        if (groups.empty() && update.group_by().empty()) {
+            auto& all = groups.emplace_back(rows);
+            for (std::size_t r = 0; r < rows; ++r) {
+                all[r] = r;
             }
         }
         const auto idx = windowed->index.find(field.alias);
@@ -412,7 +359,7 @@ auto window_update_carrying_poison(Table source, const ir::WindowNode& window,
         ColumnEntry& out = windowed->columns[idx->second];
         std::map<std::uint32_t, PanicSiteId> poisoned;
         if (rule == ir::FieldPoisonRule::Ordered) {
-            for (const auto& group : *groups) {
+            for (const auto& group : groups) {
                 if (std::ranges::none_of(
                         group, [&](std::size_t row) { return inputs->site_of(row).has_value(); })) {
                     continue;
@@ -442,7 +389,7 @@ auto window_update_carrying_poison(Table source, const ir::WindowNode& window,
                 }
             }
         } else if (auto spread = spread_rows(
-                       field.expr, source, *groups, &clause,
+                       field.expr, source, groups, &clause,
                        [&](std::size_t row) { return is_null(out, out_row[row]); }, poisoned);
                    !spread) {
             return std::unexpected(std::move(spread.error()));
@@ -489,19 +436,10 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
             return std::unexpected(first_panic(entry->validity.poison));
         }
     }
-    const ColumnEvalCtx ctx{.scalars = scalars, .externs = externs, .exec = &exec};
+    const ColumnEvalCtx ctx{
+        .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
     Table table = std::move(input);
-    std::optional<std::vector<std::vector<std::size_t>>> groups;
-    const auto is_key = [&](const std::string& name) {
-        return std::ranges::any_of(update.group_by(),
-                                   [&](const ir::ColumnRef& key) { return key.name == name; });
-    };
-    bool key_written = false;
     for (const auto& field : update.fields()) {
-        if (key_written) {
-            groups.reset();  // an earlier field rewrote a key: new groups
-        }
-        key_written = is_key(field.alias);
         const bool row_local =
             ir::is_row_local_update_expr(field.expr) && !ir::contains_aggregate_call(field.expr);
         if (row_local) {
@@ -546,8 +484,12 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
                 call->named_args.erase(defaulted);
             }
         }
+        const bool reads_poison =
+            input_poison(field.expr, table, RowRange::whole(table.rows())) != nullptr;
+        GroupMembership groups;
         auto updated =
-            grouped_update_table(clean, {plain}, update.group_by(), scalars, externs, exec);
+            grouped_update_table(std::move(clean), {plain}, update.group_by(), scalars, externs,
+                                 exec, reads_poison || edge_panic ? &groups : nullptr);
         if (!updated.has_value()) {
             return updated;
         }
@@ -557,16 +499,11 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
                     return std::unexpected(panic_error(panic_site(*edge_panic).message));
                 }
             } else {
-                auto found = group_rows_of(table, update.group_by(), exec);
-                if (!found.has_value()) {
-                    return std::unexpected(std::move(found.error()));
-                }
                 std::vector<std::uint32_t> edge;
-                for (const auto& group : *found) {
-                    const std::size_t k = std::min(edge_offset, group.size());
-                    for (std::size_t i = 0; i < k; ++i) {
-                        edge.push_back(static_cast<std::uint32_t>(
-                            edge_is_lag ? group[i] : group[group.size() - 1 - i]));
+                for (const auto& group : groups) {
+                    const ShiftMapping shift(group.size(), edge_offset, edge_is_lag);
+                    for (std::size_t i = shift.edge_begin; i < shift.edge_end; ++i) {
+                        edge.push_back(static_cast<std::uint32_t>(group[i]));
                     }
                 }
                 std::ranges::sort(edge);
@@ -589,15 +526,8 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
                 entry.validity.poison = it->second;
             }
         }
-        if (input_poison(field.expr, table, RowRange::whole(table.rows())) != nullptr) {
-            if (!groups.has_value()) {
-                auto found = group_rows_of(table, update.group_by(), exec);
-                if (!found.has_value()) {
-                    return std::unexpected(std::move(found.error()));
-                }
-                groups = std::move(*found);
-            }
-            if (auto applied = apply_group_poison(field, table, *updated, *groups, ctx); !applied) {
+        if (reads_poison) {
+            if (auto applied = apply_group_poison(field, table, *updated, groups, ctx); !applied) {
                 return std::unexpected(std::move(applied.error()));
             }
         }

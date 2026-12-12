@@ -1328,9 +1328,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
 
         // `__ibex_try_<cast>(x)`: the cast, null where it has no answer (a
         // string that does not parse, a Float or Decimal that is not whole).
-        // The parser builds it for `<cast>(x, default = d)`, which is
-        // `case { is_null(x) => null, else => coalesce(__ibex_try_<cast>(x), d) }`:
-        // a null `x` stays null, and `d` covers only the failures.
+        // A named fallback is applied by eval_call_columns only on failure.
         const auto try_cast = [](BuiltinFn cast, RowEvalFn eval) {
             cast.scalar_kernel = ScalarKernel::None;  // the column kernel fails rows
             cast.null_policy = NullPolicy::Handles;   // it makes nulls of its own
@@ -2836,7 +2834,20 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
                                         ? *t
                                         : ExprType::String);
             }
-            return fn.infer(call->callee, arg_types);
+            auto result = fn.infer(call->callee, arg_types);
+            if (const auto* fallback = ir::cast_default(*call);
+                result && fallback && !ir::is_panic_call(*fallback)) {
+                auto other = infer_expr_type(*fallback, input, scalars, externs);
+                if (!other) {
+                    return other;
+                }
+                const bool widens = *other == ExprType::Int &&
+                                    (*result == ExprType::Double || *result == ExprType::Decimal);
+                if (*other != *result && !widens) {
+                    return std::unexpected(coalesce_type_error(*result, *other));
+                }
+            }
+            return result;
         }
         // round(x, mode): mode is a RoundMode literal, so it is dispatched apart
         // from the value-based registry. Always yields Int64.
@@ -3603,6 +3614,21 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     const auto arg_at = [&](std::size_t a, std::size_t row) -> ScalarValue {
         return args[a].has_value() ? cell_value(*args[a], row) : call_null;
     };
+    const auto* fallback = ir::cast_default(call);
+    std::optional<PanicSiteId> failure;
+    std::optional<ScalarValue> replacement;
+    PoisonSet failed;
+    if (fallback != nullptr) {
+        if (ir::is_panic_call(*fallback)) {
+            failure = intern_panic_site(ir::panic_message(*fallback));
+        } else {
+            auto constant = evaluate_scalar_expr(*fallback, ctx.scalars, ctx.externs);
+            if (!constant) {
+                return std::unexpected(std::move(constant.error()));
+            }
+            replacement = std::move(*constant);
+        }
+    }
     ValidityBitmap validity(n, true);
     bool any_null = false;
     std::vector<ScalarValue> row_args;
@@ -3645,6 +3671,14 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         if (!value) {
             return std::unexpected(value.error());
         }
+        if (fallback != nullptr && is_null_scalar(*value) && !is_null_scalar(row_args.front())) {
+            if (failure) {
+                failed.rows.push_back(static_cast<std::uint32_t>(row));
+                failed.sites.push_back(*failure);
+            } else {
+                value = *replacement;
+            }
+        }
         if (std::holds_alternative<NullScalar>(*value)) {
             append_null(*column);
             validity.set(row, false);
@@ -3655,8 +3689,9 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     }
     return ComputedColumn{
         .column = std::move(*column),
-        .validity = Nullness::fresh(any_null ? std::optional<ValidityBitmap>{std::move(validity)}
-                                             : std::nullopt)};
+        .validity =
+            Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt,
+                     poison::make(std::move(failed)))};
 }
 
 }  // namespace
@@ -3891,7 +3926,8 @@ auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange ran
         out.rows.push_back(static_cast<std::uint32_t>(row));
         out.sites.push_back(site);
     };
-    if (call.callee == "lag" || call.callee == "lead") {
+    const auto rule = ir::builtin_function_info(call.callee)->ordered_poison;
+    if (rule == ir::OrderedPoison::Shift) {
         std::size_t k = 1;
         if (call.args.size() > 1) {
             const auto* lit = std::get_if<ir::Literal>(&call.args[1]->node);
@@ -3901,15 +3937,14 @@ auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange ran
             }
             k = static_cast<std::size_t>(*offset);
         }
+        const ShiftMapping shift(n, k, call.callee == "lag");
         for (std::size_t i = 0; i < poison->rows.size(); ++i) {
             const std::size_t row = poison->rows[i];
-            if (call.callee == "lag" && row + k < n) {
-                add(row + k, poison->sites[i]);
-            } else if (call.callee == "lead" && row >= k) {
-                add(row - k, poison->sites[i]);
+            if (row >= shift.source && row - shift.source < shift.length) {
+                add(shift.destination + (row - shift.source), poison->sites[i]);
             }
         }
-    } else if (call.callee == "cumsum" || call.callee == "cumprod") {
+    } else if (rule == ir::OrderedPoison::Cumulative) {
         // Every running total from the first poisoned row on depends on it.
         const PanicSiteId site = poison->sites.front();
         for (std::size_t row = poison->rows.front(); row < n; ++row) {
@@ -4079,6 +4114,23 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
             } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
                 if (node.callee == "__null") {
                     return PoisonPtr{};
+                }
+                if (const auto* fallback = ir::cast_default(node);
+                    fallback && ir::is_panic_call(*fallback)) {
+                    // Evaluate just this conversion's failures. Poison from the
+                    // argument takes precedence over a failure at the same row.
+                    auto source = nested_poison(*node.args.front(), input, range, ctx);
+                    if (!source) {
+                        return source;
+                    }
+                    auto attempt = ir::without_panics(expr);
+                    std::get<ir::CallExpr>(attempt.node).named_args = node.named_args;
+                    auto converted = evaluate_field_kernels(attempt, input, range, ctx);
+                    if (!converted) {
+                        return std::unexpected(std::move(converted.error()));
+                    }
+                    poison::add(*source, converted->validity.poison);
+                    return source;
                 }
                 if (node.callee == "fill_null" && !node.args.empty()) {
                     return nested_poison(*node.args.front(), input, range, ctx);
@@ -4426,11 +4478,12 @@ auto scalar_fits_column(const ColumnValue& column, const ScalarValue& value) -> 
 
 }  // namespace
 
-auto apply_shift_default(const std::string& fname, const ir::Expr& value_expr, std::size_t edge,
-                         bool is_lag, LagLeadResult& result, const ScalarRegistry* scalars,
-                         const ExternRegistry* externs) -> std::expected<void, std::string> {
+auto apply_shift_default(const std::string& fname, const ir::Expr& value_expr,
+                         const ShiftMapping& shift, LagLeadResult& result,
+                         const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<void, std::string> {
     const std::size_t rows = std::visit([](const auto& col) { return col.size(); }, result.column);
-    const auto is_edge = [&](std::size_t i) { return is_lag ? i < edge : i >= rows - edge; };
+    const auto is_edge = [&](std::size_t i) { return i >= shift.edge_begin && i < shift.edge_end; };
     if (ir::is_panic_call(value_expr)) {
         // `default = panic(..)`: the edge rows are poisoned (still null).
         PoisonSet set;
@@ -4609,17 +4662,11 @@ auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_
     // that `lag(x, k)` returns 0/empty for the boundary rather than null —
     // and `(close - lag(close, 1)) / lag(close, 1)` would silently produce a
     // meaningful-looking number for the first row of each group.
-    if (n > 0 && rows > 0) {
+    const ShiftMapping shift(rows, n, is_lag);
+    if (shift.edge_begin != shift.edge_end) {
         ValidityBitmap bm(rows, true);
-        const std::size_t bad = std::min(n, rows);
-        if (is_lag) {
-            for (std::size_t i = 0; i < bad; ++i) {
-                bm.set(i, false);
-            }
-        } else {
-            for (std::size_t i = rows - bad; i < rows; ++i) {
-                bm.set(i, false);
-            }
+        for (std::size_t i = shift.edge_begin; i < shift.edge_end; ++i) {
+            bm.set(i, false);
         }
         result.validity = std::move(bm);
     }
@@ -4631,18 +4678,17 @@ auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_
             result.validity.emplace(rows, true);
         }
         const auto& source = *entry->validity;
-        for (std::size_t i = 0; i < rows; ++i) {
-            const bool inside = is_lag ? i >= n : i + n < rows;
-            if (inside && !source[is_lag ? i - n : i + n]) {
-                result.validity->set(i, false);
+        for (std::size_t i = 0; i < shift.length; ++i) {
+            if (!source[shift.source + i]) {
+                result.validity->set(shift.destination + i, false);
             }
         }
     }
     const auto defaulted = std::ranges::find_if(
         call.named_args, [](const ir::NamedArg& named) { return named.name == "default"; });
     if (defaulted != call.named_args.end() && n > 0 && rows > 0) {
-        if (auto applied = apply_shift_default(fname, *defaulted->value, std::min(n, rows), is_lag,
-                                               result, scalars, externs);
+        if (auto applied =
+                apply_shift_default(fname, *defaulted->value, shift, result, scalars, externs);
             !applied) {
             return std::unexpected(std::move(applied.error()));
         }

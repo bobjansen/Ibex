@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/no_answer.hpp>
 #include <ibex/ir/nullability.hpp>
 
 #include <algorithm>
-#include <array>
 #include <optional>
 #include <string_view>
 
@@ -16,48 +16,11 @@ namespace {
 constexpr std::string_view kFix =
     "add `default = <value>`, `default = null` or `default = panic(\"...\")`";
 
-/// What a partial function needs to have an answer.
-enum class Needs : std::uint8_t {
-    Nothing,        ///< total
-    OneValue,       ///< one present value: proved by Never-null and a non-empty group
-    SeveralValues,  ///< two or more values (std, cov, ...): never proved
-    RowAtOffset,    ///< lag/lead: never proved
-};
+using Needs = AnswerRequirement;
 
-auto agg_needs(const AggSpec& agg) -> Needs {
-    if (agg.is_count) {
-        return Needs::Nothing;
-    }
-    switch (agg.func) {
-        case AggFunc::Min:
-        case AggFunc::Max:
-        case AggFunc::SqlMax:
-        case AggFunc::First:
-        case AggFunc::Last:
-        case AggFunc::Mean:
-        case AggFunc::Median:
-        case AggFunc::Quantile:
-        case AggFunc::Ewma:
-            return Needs::OneValue;
-        case AggFunc::Stddev:
-        case AggFunc::Skew:
-        case AggFunc::Kurtosis:
-        case AggFunc::Cov:
-        case AggFunc::Corr:
-            return Needs::SeveralValues;
-        case AggFunc::Sum:
-            // 0 over no values (SPEC §3): always an answer.
-            return Needs::Nothing;
-        case AggFunc::FirstNull:
-        case AggFunc::LastNull:
-            // A null first element is an answer, so only an empty input has
-            // none, and these take no `default` yet: nothing to suggest.
-        case AggFunc::CorrOrNan:
-        case AggFunc::Count:
-        case AggFunc::CountDistinct:
-            return Needs::Nothing;
-    }
-    return Needs::Nothing;
+auto requirement(std::string_view name) -> Needs {
+    const auto* info = builtin_function_info(name);
+    return info == nullptr ? Needs::None : info->answer;
 }
 
 auto agg_name(const AggSpec& agg) -> std::string_view {
@@ -99,26 +62,13 @@ auto agg_name(const AggSpec& agg) -> std::string_view {
 
 /// A call in an expression that may have no answer, by name.
 auto call_needs(const CallExpr& call) -> Needs {
-    static constexpr std::array<std::string_view, 16> kOneValue{
-        "mean",         "min",         "max",         "sql_min",        "sql_max",
-        "first",        "last",        "median",      "quantile",       "ewma",
-        "rolling_mean", "rolling_min", "rolling_max", "rolling_median", "rolling_quantile",
-        "rolling_ewma"};
-    static constexpr std::array<std::string_view, 8> kSeveral{
-        "std",  "skew",        "kurtosis",     "cov",
-        "corr", "rolling_std", "rolling_skew", "rolling_kurtosis"};
-    if (call.callee == "lag" || call.callee == "lead") {
-        const bool defaulted = std::ranges::any_of(
-            call.named_args, [](const NamedArg& named) { return named.name == "default"; });
-        return defaulted ? Needs::Nothing : Needs::RowAtOffset;
+    const auto needs = requirement(call.callee);
+    if (needs == Needs::RowAtOffset &&
+        std::ranges::any_of(call.named_args,
+                            [](const NamedArg& named) { return named.name == "default"; })) {
+        return Needs::None;
     }
-    if (std::ranges::find(kOneValue, call.callee) != kOneValue.end()) {
-        return Needs::OneValue;
-    }
-    if (std::ranges::find(kSeveral, call.callee) != kSeveral.end()) {
-        return Needs::SeveralValues;
-    }
-    return Needs::Nothing;
+    return needs;
 }
 
 /// `name` as the user wrote it, where a generated column stands in for an
@@ -307,8 +257,8 @@ class Checker {
         const auto input = infer_schema(child, sources_);
         const bool non_empty = grouped || min_row_count(child) >= 1;
         for (const auto& agg : aggregations) {
-            const Needs needs = agg_needs(agg);
-            if (needs == Needs::Nothing || covered_above(parent, agg.alias)) {
+            const Needs needs = agg.is_count ? Needs::None : requirement(agg_name(agg));
+            if (needs == Needs::None || covered_above(parent, agg.alias)) {
                 continue;
             }
             const std::string column = shown(agg.column.name);
@@ -368,7 +318,7 @@ class Checker {
 
     void check_call(const CallExpr& call, const SchemaInfo& input, bool covered) {
         const Needs needs = call_needs(call);
-        if (needs == Needs::Nothing || covered) {
+        if (needs == Needs::None || covered) {
             return;
         }
         const std::string column = argument_text(call);
@@ -419,15 +369,9 @@ class Checker {
                 if (side == nullptr) {
                     continue;
                 }
-                if (const auto* call = std::get_if<CallExpr>(&side->node)) {
-                    for (const auto& arg : call->args) {
-                        if (arg) {
-                            check_expr(*arg, input, false);
-                        }
-                    }
-                    continue;
-                }
-                check_expr(*side, input, false);
+                // Only the direct operand is exempt. Let check_expr handle
+                // coverage of nested arguments, including coalesce fallbacks.
+                check_expr(*side, input, true);
             }
             return;
         }

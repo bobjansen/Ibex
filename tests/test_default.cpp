@@ -231,6 +231,16 @@ TEST_CASE("default = on the rolling functions", "[default][rolling]") {
 TEST_CASE("default = on a cast covers the values it cannot cast", "[default][cast]") {
     constexpr const char* kStrings =
         "let t = Table { s = [\"1\", \"x\", null, \"4.5\"], f = [1.0, 2.5, null, 4.0] };\n";
+    auto nested = run(std::string(kStrings) +
+                      "t[update { a = Float64(Int64(s, default = -1), default = 0) }];");
+    REQUIRE(nested.has_value());
+    CHECK(values<double>(*nested, "a")[1] == -1.0);
+    CHECK(nulls(*nested, "a") == 1);
+    auto guarded = run(std::string(kStrings) +
+                       "t[update { a = Int64(s, default = panic(\"bad\")) + 1 }]"
+                       "[filter is_null(s)];");
+    REQUIRE(guarded.has_value());
+    CHECK(nulls(*guarded, "a") == 1);
     auto cast = run(std::string(kStrings) +
                     "t[update { a = Int64(s, default = -1), b = Int64(s, default = null), "
                     "c = Float64(s, default = 0.0), d = Int(f, default = 0) }];");

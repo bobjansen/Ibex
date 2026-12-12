@@ -171,6 +171,23 @@ inline auto deref_col(const ColResult& r) -> const ColumnValue& {
 auto deref_col(ColResult&&) -> const ColumnValue& = delete;
 auto deref_col(const ColResult&&) -> const ColumnValue& = delete;
 
+/// The copied intervals of lag/lead and the complementary output edge.
+/// Clamping first also handles offsets larger than the group.
+struct ShiftMapping {
+    std::size_t source;
+    std::size_t destination;
+    std::size_t length;
+    std::size_t edge_begin;
+    std::size_t edge_end;
+
+    ShiftMapping(std::size_t rows, std::size_t offset, bool lag)
+        : source(lag ? 0 : std::min(rows, offset)),
+          destination(lag ? std::min(rows, offset) : 0),
+          length(rows - std::min(rows, offset)),
+          edge_begin(lag ? 0 : length),
+          edge_end(lag ? destination : rows) {}
+};
+
 struct LagLeadResult {
     ColumnValue column;
     std::optional<ValidityBitmap> validity;
@@ -1876,6 +1893,44 @@ using WindowSpec = std::variant<ir::Duration, CountWindow>;
     }
     return q;
 }
+/// A rolling window ends at the current row, even among tied timestamps.
+/// Count offsets are group-local. Time indices refer to the original table.
+struct RollingBounds {
+    std::size_t count = 0;
+    bool aligned = false;
+    std::int64_t duration = 0;
+    const std::int64_t* timestamps = nullptr;
+    std::vector<std::int64_t> days;
+
+    [[nodiscard]] auto times() const -> const std::int64_t* {
+        return timestamps != nullptr ? timestamps : days.data();
+    }
+
+    /// The left edge of (last - width, last] is excluded. On sorted
+    /// timestamps unsigned subtraction also handles spans beyond INT64_MAX.
+    [[nodiscard]] static constexpr auto trailing_expired(std::int64_t first, std::int64_t last,
+                                                         std::int64_t width) noexcept -> bool {
+        return static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first) >=
+               static_cast<std::uint64_t>(width);
+    }
+
+    [[nodiscard]] auto expired(std::size_t first, std::size_t last, std::size_t distance) const
+        -> bool {
+        if (count != 0) {
+            return distance >= count;
+        }
+        const auto* time = times();
+        if (aligned) {
+            return window_bucket_index(time[first], duration) !=
+                   window_bucket_index(time[last], duration);
+        }
+        return trailing_expired(time[first], time[last], duration);
+    }
+};
+
+[[nodiscard]] auto rolling_bounds(const ir::CallExpr& call, const Table& table, WindowSpec spec,
+                                  bool aligned) -> std::expected<RollingBounds, std::string>;
+
 /// Column of nominal window bounds for the enclosing `window` clause: for each
 /// row, the start (`want_end=false`) or end (`want_end=true`) of the window
 /// containing its timestamp. `aligned` selects grid boundaries vs a trailing
@@ -1894,10 +1949,15 @@ using WindowSpec = std::variant<ir::Duration, CountWindow>;
 [[nodiscard]] auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                                 const ScalarRegistry* scalars, const ExternRegistry* externs,
                                 const ExecutionContext& exec) -> std::expected<Table, std::string>;
+/// Optional snapshot of the value kernel's grouping, in source row order.
+/// Only consumers that propagate poison request it.
+using GroupMembership = std::vector<std::vector<std::size_t>>;
+
 [[nodiscard]] auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                                         const std::vector<ir::ColumnRef>& group_by,
                                         const ScalarRegistry* scalars,
-                                        const ExternRegistry* externs, const ExecutionContext& exec)
+                                        const ExternRegistry* externs, const ExecutionContext& exec,
+                                        GroupMembership* membership = nullptr)
     -> std::expected<Table, std::string>;
 [[nodiscard]] auto windowed_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                                          ir::Duration duration, const ScalarRegistry* scalars,
@@ -1907,8 +1967,8 @@ using WindowSpec = std::variant<ir::Duration, CountWindow>;
 [[nodiscard]] auto grouped_windowed_update_table(
     Table input, const std::vector<ir::FieldSpec>& fields, ir::Duration duration,
     const std::vector<ir::ColumnRef>& group_by, const ScalarRegistry* scalars,
-    const ExternRegistry* externs, const ExecutionContext& exec, bool aligned = false)
-    -> std::expected<Table, std::string>;
+    const ExternRegistry* externs, const ExecutionContext& exec, bool aligned = false,
+    GroupMembership* membership = nullptr) -> std::expected<Table, std::string>;
 [[nodiscard]] auto apply_guarded_update(Table input, const ir::UpdateNode& update,
                                         const ScalarRegistry* scalars,
                                         const ExternRegistry* externs, const ExecutionContext& exec)
@@ -2081,10 +2141,6 @@ enum class FloatCleanMode : std::uint8_t {
 [[nodiscard]] auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
                                         const ColumnEvalCtx& ctx, ComputedColumn& field)
     -> std::expected<void, std::string>;
-/// The rows of each group of `input` by `group_by`, ascending (update.cpp).
-[[nodiscard]] auto group_rows_of(const Table& input, const std::vector<ir::ColumnRef>& group_by,
-                                 const ExecutionContext& exec)
-    -> std::expected<std::vector<std::vector<std::size_t>>, std::string>;
 /// The enclosing `window` clause of a field, for `spread_rows`.
 struct WindowClause {
     std::int64_t nanos = 0;

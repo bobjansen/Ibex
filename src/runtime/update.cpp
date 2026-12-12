@@ -1647,6 +1647,14 @@ struct GroupedRows {
     }
 };
 
+void save_membership(const GroupedRows& groups, GroupMembership& out) {
+    out.resize(groups.group_count());
+    for (std::size_t g = 0; g < out.size(); ++g) {
+        const auto rows = groups[g];
+        out[g].assign(rows.begin(), rows.end());
+    }
+}
+
 /// Assign every row a dense group id, writing them into `row_gid`, and return
 /// the group count. Ids are in order of first appearance, at any thread count.
 ///
@@ -3610,7 +3618,8 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
                                    ir::Duration duration,
                                    const std::vector<ir::ColumnRef>& group_by,
                                    const ScalarRegistry* scalars, const ExternRegistry* externs,
-                                   const ExecutionContext& exec, bool aligned)
+                                   const ExecutionContext& exec, bool aligned,
+                                   GroupMembership* membership)
     -> std::expected<Table, std::string> {
     if (!exec.operator_grain_policy.valid()) {
         return std::unexpected(
@@ -3658,6 +3667,10 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     const std::size_t group_count =
         assign_group_ids(group_columns, group_validity, rows, exec, row_gid);
     const GroupedRows group_rows = build_grouped_rows(row_gid, group_count, exec);
+
+    if (membership != nullptr) {
+        save_membership(group_rows, *membership);
+    }
 
     // Every window kernel below — and the halo boundaries `build_window_tasks`
     // computes by binary search — reads each group's rows as a time-ascending
@@ -6386,26 +6399,10 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
     return out;
 }
 
-auto group_rows_of(const Table& input, const std::vector<ir::ColumnRef>& group_by,
-                   const ExecutionContext& exec)
-    -> std::expected<std::vector<std::vector<std::size_t>>, std::string> {
-    auto plan = make_grouped_row_plan(input, group_by, exec);
-    if (!plan.has_value()) {
-        return std::unexpected(std::move(plan.error()));
-    }
-    std::vector<std::vector<std::size_t>> out(plan->rows.group_count());
-    for (std::size_t g = 0; g < out.size(); ++g) {
-        const auto rows = plan->rows[g];
-        out[g].assign(rows.begin(), rows.end());
-        std::ranges::sort(out[g]);
-    }
-    return out;
-}
-
 auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                           const std::vector<ir::ColumnRef>& group_by, const ScalarRegistry* scalars,
-                          const ExternRegistry* externs, const ExecutionContext& exec)
-    -> std::expected<Table, std::string> {
+                          const ExternRegistry* externs, const ExecutionContext& exec,
+                          GroupMembership* membership) -> std::expected<Table, std::string> {
     if (!exec.operator_grain_policy.valid()) {
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
@@ -6424,12 +6421,15 @@ auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
     // Asked before the grouping is discovered, so a row-local clause never pays
     // for a group plan it would not read. `grouped_update_table_with_plan` asks
     // the same question again per staged field, where the plan already exists.
-    if (is_group_inert_update(fields)) {
+    if (membership == nullptr && is_group_inert_update(fields)) {
         return update_table(std::move(input), fields, scalars, externs, exec);
     }
     auto grouped = make_grouped_row_plan(input, group_by, exec);
     if (!grouped.has_value()) {
         return std::unexpected(std::move(grouped.error()));
+    }
+    if (membership != nullptr) {
+        save_membership(grouped->rows, *membership);
     }
     return grouped_update_table_with_plan(std::move(input), fields, group_by, *grouped, scalars,
                                           externs, exec);

@@ -1638,7 +1638,6 @@ class Parser {
             if (!consume(TokenKind::LParen, "expected '(' after Decimal in cast expression")) {
                 return nullptr;
             }
-            const std::size_t arg_at = current_;
             auto arg = parse_expression();
             if (!arg) {
                 return nullptr;
@@ -1689,7 +1688,7 @@ class Parser {
                 type_args.push_back(make_literal(*precision));
                 type_args.push_back(make_literal(*scale));
                 return cast_with_default("Decimal", std::move(arg), std::move(type_args),
-                                         std::move(default_value), arg_at);
+                                         std::move(default_value));
             }
             if (is_null_literal(*arg)) {
                 return make_typed_null(
@@ -1714,7 +1713,6 @@ class Parser {
             advance();
             std::string type_name(previous().lexeme);
             if (match(TokenKind::LParen)) {
-                const std::size_t arg_at = current_;
                 auto arg = parse_expression();
                 if (!arg) {
                     return nullptr;
@@ -1728,7 +1726,7 @@ class Parser {
                         return nullptr;
                     }
                     return cast_with_default(std::move(type_name), std::move(arg), {},
-                                             std::move(*default_value), arg_at);
+                                             std::move(*default_value));
                 }
                 if (!consume(TokenKind::RParen, "expected ')' after cast argument")) {
                     return nullptr;
@@ -1971,91 +1969,39 @@ class Parser {
         return value;
     }
 
-    /// `Int64(x, default = d)` (and every other cast but `String`): `d` where
-    /// the cast has no answer (a string that does not parse, a Float that is
-    /// not whole, a day count out of range), while a null `x` stays null. It is
-    ///
-    ///     case { is_null(x) => null, else => coalesce(__ibex_try_Int64(x), d) }
-    ///
-    /// (`default = null` is `__ibex_try_Int64(x)`), so a value default, a
-    /// `panic` default and its poison follow `coalesce`'s rules. `x` is read
-    /// twice: the second copy is parsed again from its tokens, at
-    /// `first_arg_at`.
-    auto cast_with_default(std::string callee, ExprPtr value, std::vector<ExprPtr> type_args,
-                           ExprPtr default_value, std::size_t first_arg_at) -> ExprPtr {
-        const auto make_call = [](std::string name, std::vector<ExprPtr> call_args) {
-            auto expr = std::make_unique<Expr>();
-            expr->node =
-                CallExpr{.callee = std::move(name), .args = std::move(call_args), .named_args = {}};
-            return expr;
-        };
-        std::vector<ExprPtr> try_args;
-        try_args.push_back(std::move(value));
-        for (auto& type_arg : type_args) {
-            try_args.push_back(std::move(type_arg));  // Decimal's precision and scale
+    /// Keep a single input subtree. The cast evaluator sees both the input
+    /// and conversion result and can distinguish nulls from failed casts.
+    static auto cast_with_default(std::string callee, ExprPtr value, std::vector<ExprPtr> type_args,
+                                  ExprPtr default_value) -> ExprPtr {
+        CallExpr call{.callee = "__ibex_try_" + callee, .args = {}, .named_args = {}};
+        call.args.push_back(std::move(value));
+        for (auto& arg : type_args) {
+            call.args.push_back(std::move(arg));
         }
-        auto attempt = make_call("__ibex_try_" + callee, std::move(try_args));
-        if (const auto* null_call = std::get_if<CallExpr>(&default_value->node);
-            null_call != nullptr && null_call->callee == "__null") {
-            return attempt;
+        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
+            literal == nullptr || literal->callee != "__null") {
+            call.named_args.push_back(
+                NamedArg{.name = "default", .value = std::move(default_value)});
         }
-        // The value again, for its null test.
-        const std::size_t resume_at = current_;
-        current_ = first_arg_at;
-        auto value_again = parse_expression();
-        current_ = resume_at;
-        if (!value_again) {
-            return nullptr;
-        }
-        std::vector<ExprPtr> null_test_args;
-        null_test_args.push_back(std::move(value_again));
-        std::vector<ExprPtr> alternatives;
-        alternatives.push_back(std::move(attempt));
-        alternatives.push_back(std::move(default_value));
-        std::vector<CaseArm> arms;
-        arms.push_back(CaseArm{.condition = make_call("is_null", std::move(null_test_args)),
-                               .value = make_call("__null", {})});
         auto expr = std::make_unique<Expr>();
-        expr->node = CaseExpr{.selector = nullptr,
-                              .arms = std::move(arms),
-                              .else_value = make_call("coalesce", std::move(alternatives))};
+        expr->node = std::move(call);
         return expr;
     }
 
     /// The aggregates, and the rolling ones, whose "no answer" is their null
     /// result.
     static auto default_takes_effect(std::string_view callee) -> bool {
-        static constexpr std::array<std::string_view, 24> kNullWithoutAnswer{"mean",
-                                                                             "min",
-                                                                             "max",
-                                                                             "sql_min",
-                                                                             "sql_max",
-                                                                             "first",
-                                                                             "last",
-                                                                             "median",
-                                                                             "quantile",
-                                                                             "std",
-                                                                             "skew",
-                                                                             "kurtosis",
-                                                                             "cov",
-                                                                             "corr",
-                                                                             "ewma",
-                                                                             "rolling_mean",
-                                                                             "rolling_min",
-                                                                             "rolling_max",
-                                                                             "rolling_median",
-                                                                             "rolling_std",
-                                                                             "rolling_ewma",
-                                                                             "rolling_quantile",
-                                                                             "rolling_skew",
-                                                                             "rolling_kurtosis"};
-        return std::ranges::find(kNullWithoutAnswer, callee) != kNullWithoutAnswer.end();
+        const auto* info = ir::builtin_function_info(callee);
+        return info != nullptr && (info->answer == ir::AnswerRequirement::OneValue ||
+                                   info->answer == ir::AnswerRequirement::SeveralValues);
     }
 
     /// The functions that take `default =` themselves: their no-answer rows
     /// (an offset past the frame's edge) are not the rows where they are null.
     static auto default_is_native(std::string_view callee) -> bool {
-        return callee == "lag" || callee == "lead" || callee == "scalar";
+        const auto* info = ir::builtin_function_info(callee);
+        return callee == "scalar" ||
+               (info != nullptr && info->answer == ir::AnswerRequirement::RowAtOffset);
     }
 
     static auto default_unsupported_message(std::string_view callee) -> std::string {

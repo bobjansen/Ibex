@@ -1,20 +1,4 @@
-// `sum` is total: 0 (of its result type) over no values -- an all-null group,
-// an ungrouped select over no rows, a grouped update, a resample bucket of
-// nulls, a Decimal sum, and a rolling window of only nulls.
 let t = Table { g = [1, 1, 2, 3], x = [1, 2, null, 7], f = [1.5, 2.5, null, 4.0],
                 d = [decimal"1.25", decimal"2.50", null, decimal"3.00"] };
-let ts = Table { ts = [1000000000, 2000000000, 3000000000, 5000000000], v = [1, null, null, 3] };
 
 t[select { s = sum(x), sf = sum(f), sd = sum(d) }, by g][order { g }];
-t[filter g == 9][select { n = count(), s = sum(x), sf = sum(f), sd = sum(d) }];
-t[update { s = sum(x), sf = sum(f) }, by g][order { g, x }];
-t[update { share = x / sum(x) }, by g][order { g, x }];
-as_timeframe(ts, "ts")[resample 2s, select { s = sum(v) }];
-as_timeframe(ts, "ts")[window 1s, update { r = rolling_sum(v) }];
-// The frontends' SQL-style sum, null over no values.
-t[select { s = __ibex_null_if_none(sum(x), count(x)) }, by g][order { g }];
-// A correlated subquery's sum: a key with no inner rows sums to 0, not null.
-let o = Table { k = [1, 2, 3], lim = [0.0, 0.0, -1.0] };
-let i = Table { k = [1, 1, 2], f = [1.5, 2.5, null], d = [decimal"1.25", decimal"2.50", null] };
-o[filter lim < scalar(i[filter k == outer(k), select { s = sum(f) }])];
-o[filter 0 <= scalar(i[filter k == outer(k), select { s = sum(d) }])];

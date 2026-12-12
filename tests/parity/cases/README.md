@@ -39,6 +39,10 @@ Current markers:
 
 W1a (`map { }` on `ibex_compile`) is closed — `map_rows` runs for real.
 
+Each file should have one result expression. The runner compares the final
+table only. Put independent queries in separate files so each result reaches
+the comparison and substitution checks.
+
 ## `<name>.fails` markers — cases that must fail
 
 A case with a sibling `<name>.fails` must fail on **both** sides: the

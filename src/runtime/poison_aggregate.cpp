@@ -41,8 +41,8 @@ auto first_panic(const PoisonPtr& poison) -> std::string {
 }  // namespace
 
 auto poison_aggregate_groups(const Table& input, const std::vector<ir::ColumnRef>& group_by,
-                             const std::vector<ir::AggSpec>& aggregations,
-                             Table& output) -> std::expected<void, std::string> {
+                             const std::vector<ir::AggSpec>& aggregations, Table& output)
+    -> std::expected<void, std::string> {
     // A poisoned key would decide which group a row is in: collected.
     std::vector<const ColumnEntry*> in_keys;
     std::vector<const ColumnEntry*> out_keys;

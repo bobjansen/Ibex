@@ -2821,7 +2821,15 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
                 const bool widens = *other == ExprType::Int &&
                                     (*result == ExprType::Double || *result == ExprType::Decimal);
                 if (*other != *result && !widens) {
-                    return std::unexpected(coalesce_type_error(*result, *other));
+                    std::string_view cast = call->callee;
+                    cast.remove_prefix(
+                        std::min(cast.size(), std::string_view{"__ibex_try_"}.size()));
+                    const bool int_widens =
+                        *result == ExprType::Double || *result == ExprType::Decimal;
+                    return std::unexpected(std::string(cast) + "(): `default =` must have type " +
+                                           user_type_name(*result) +
+                                           (int_widens ? " (or Int, which widens)" : "") +
+                                           ", got " + user_type_name(*other));
                 }
             }
             return result;

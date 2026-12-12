@@ -263,6 +263,14 @@ TEST_CASE("default = on a cast covers the values it cannot cast", "[default][cas
                        "t[update { a = Int64(s, default = panic(\"bad\")) }][filter s == \"1\"];");
     REQUIRE(dropped.has_value());
     CHECK(dropped->rows() == 1);
+    // A default of another type is refused, naming the cast.
+    auto mistyped = run(std::string(kStrings) + "t[update { a = Int64(s, default = f) }];");
+    REQUIRE_FALSE(mistyped.has_value());
+    CHECK(mistyped.error() == "Int64(): `default =` must have type Int64, got Float64");
+    auto decimal = run(std::string(kStrings) + "t[update { a = Decimal(s, 10, 2, default = f) }];");
+    REQUIRE_FALSE(decimal.has_value());
+    CHECK(decimal.error() ==
+          "Decimal(): `default =` must have type Decimal (or Int, which widens), got Float64");
 }
 
 TEST_CASE("a cast evaluates a row-local default only on failed conversions", "[default][cast]") {

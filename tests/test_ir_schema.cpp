@@ -816,13 +816,14 @@ TEST_CASE("schema: assigning over a column replaces its proof", "[ir][schema]") 
     CHECK(nulls_of(s, "a") == Nullability::Maybe);
 }
 
-TEST_CASE("schema: a grouped count is null-free and a grouped sum inherits", "[ir][schema]") {
+TEST_CASE("schema: a grouped count and a grouped sum are null-free", "[ir][schema]") {
     auto s = schema_of("t[select { c, n = count(), sa = sum(a), sb = sum(b) }, by c];",
                        nullable_sources());
     REQUIRE(s.is_known());
     CHECK(nulls_of(s, "n") == Nullability::Never);
     CHECK(nulls_of(s, "sa") == Nullability::Never);
-    CHECK(nulls_of(s, "sb") == Nullability::Maybe);
+    // A sum over no values is 0, so a nullable input does not make it null.
+    CHECK(nulls_of(s, "sb") == Nullability::Never);
     // The key column holds one of the values it grouped, so it carries that
     // column's own proof -- here, none.
     CHECK(nulls_of(s, "c") == Nullability::Maybe);

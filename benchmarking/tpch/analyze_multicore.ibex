@@ -49,9 +49,9 @@ let raw = raw0[filter { commit_sel == "" || commit == commit_sel }];
 
 // Collapse every run / re-measure for this scale factor to one number per query.
 let ibex = raw[filter framework == ibex_fw && scale_factor == sf]
-              [select { ibex_ms = min(min_ms) }, by query];
+              [select { ibex_ms = min(min_ms, default = null) }, by query];
 let polars = raw[filter framework == pl_fw && scale_factor == sf]
-                [select { polars_ms = min(min_ms) }, by query];
+                [select { polars_ms = min(min_ms, default = null) }, by query];
 
 let cmp = (ibex join polars on {query})
             [update {
@@ -86,9 +86,9 @@ let summary = logs[select {
     losses          = sum(Int64(speedup < 1.0)),
     ibex_total_ms   = sum(ibex_ms),
     polars_total_ms = sum(polars_ms),
-    mean_log        = mean(log_speedup),
-    best            = max(speedup),
-    worst           = min(speedup)
+    mean_log        = mean(log_speedup, default = null),
+    best            = max(speedup, default = null),
+    worst           = min(speedup, default = null)
 }];
 
 print("== Headline ==");

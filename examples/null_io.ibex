@@ -11,8 +11,8 @@ metrics;
 // Aggregates ignore null values (phase 3 semantics).
 metrics[
   {
-    avg_ret = mean(ret),
-    avg_beta = mean(beta),
+    avg_ret = mean(ret, default = null),
+    avg_beta = mean(beta, default = null),
     sum_notl = sum(notl),
     n_rows = count()
   }

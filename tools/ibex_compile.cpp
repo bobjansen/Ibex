@@ -405,8 +405,14 @@ auto run(int argc, char** argv) -> int {
     // cannot be one query plus constants: it is lowered as a whole script and
     // emitted in statement order. Everything else keeps the single-plan path.
     std::optional<ibex::parser::ScriptPlan> script_plan;
-    if (auto scripted = ibex::parser::lower_script(*program);
-        scripted.has_value() &&
+    auto scripted = ibex::parser::lower_script(*program);
+    if (scripted.has_value()) {
+        // Partial calls with no stated fallback (SPEC.md §7.1).
+        for (const auto& warning : scripted->warnings) {
+            std::cerr << "warning: " << warning << "\n";
+        }
+    }
+    if (scripted.has_value() &&
         (!scripted->sinks.empty() ||
          std::ranges::any_of(scripted->preamble_binds,
                              [](const auto& bind) { return bind.has_value(); }) ||
@@ -447,9 +453,9 @@ auto run(int argc, char** argv) -> int {
         if (poison_literals) {
             const ibex::ir::SourcePoison literals{{ibex::ir::kLiteralSources, {}}};
             for (auto& binding : scalar_bindings->deferred) {
-                for (auto& source : binding.sources) {
-                    if (source.plan != nullptr) {
-                        ibex::ir::mark_poison_carrying(*source.plan, &literals);
+                for (auto& deferred_source : binding.sources) {
+                    if (deferred_source.plan != nullptr) {
+                        ibex::ir::mark_poison_carrying(*deferred_source.plan, &literals);
                     }
                 }
             }

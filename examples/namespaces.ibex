@@ -25,4 +25,4 @@ stats::wide_count(iris);
 // `using` makes the names of a namespace callable without the prefix, from
 // here to the end of the script.
 using stats;
-wide(iris)[select { mean_petal = mean(`Petal.Length`) }];
+wide(iris)[select { mean_petal = mean(`Petal.Length`, default = null) }];

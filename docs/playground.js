@@ -37,10 +37,10 @@
     `${tradesScript(rows, 42)}\nlet reference = gen::reference("${SYMBOLS}");\nlet prices = gen::walk(2000, 100.0, 1.0);`;
 
   const EXAMPLES = [
-    ["Aggregate by group", 'trades[select { avg_price = mean(price), total_volume = sum(volume) }, by symbol];'],
+    ["Aggregate by group", 'trades[select { avg_price = mean(price, default = null), total_volume = sum(volume) }, by symbol];'],
     ["Filter and sort", "trades[filter price > 100, order price desc, head 20];"],
     ["Join reference data", "trades[select { trades = count() }, by symbol]\n  join reference on symbol;"],
-    ["High / low by symbol", "trades[by symbol, select { hi = max(price), lo = min(price), spread = max(price) - min(price) }];"],
+    ["High / low by symbol", "trades[by symbol, select { hi = max(price, default = null), lo = min(price, default = null), spread = max(price, default = null) - min(price, default = null) }];"],
     ["Distinct symbols", "trades[distinct symbol];"],
   ];
 

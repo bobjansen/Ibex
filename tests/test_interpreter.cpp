@@ -3841,7 +3841,7 @@ TEST_CASE("aggregates over an all-null column reduce to null, not garbage",
     }
     SECTION("grouped update: bare, compound, and mixed broadcast") {
         auto ir =
-            require_ir("t[update { w = mean(x), v = sum(x) / count(), d = x - mean(x) }, by g];");
+            require_ir("t[update { w = mean(x), v = max(x) / count(), d = x - mean(x) }, by g];");
         auto result = runtime::interpret(*ir, registry);
         REQUIRE(result.has_value());
         const auto* g = std::get_if<Column<std::int64_t>>(result->find("g"));
@@ -3859,7 +3859,7 @@ TEST_CASE("aggregates over an all-null column reduce to null, not garbage",
         for (std::size_t r = 0; r < g->size(); ++r) {
             if ((*g)[r] == 1) {
                 CHECK(w[r] == Catch::Approx(1.5));  // mean{1, 2}
-                CHECK(v[r] == Catch::Approx(1.5));  // sum 3 / count 2
+                CHECK(v[r] == Catch::Approx(1.0));  // max 2 / count 2
             }
         }
     }
@@ -6334,7 +6334,9 @@ TEST_CASE("null agg: grouped sum/mean/min/max ignore nulls", "[null][agg]") {
     CHECK_FALSE(runtime::is_null(mn_entry, 0));
     CHECK_FALSE(runtime::is_null(xx_entry, 0));
 
-    CHECK(runtime::is_null(sx_entry, 1));
+    // A sum over no values is 0; the others have no answer.
+    CHECK_FALSE(runtime::is_null(sx_entry, 1));
+    CHECK(sx[1] == 0.0);
     CHECK(runtime::is_null(mx_entry, 1));
     CHECK(runtime::is_null(mn_entry, 1));
     CHECK(runtime::is_null(xx_entry, 1));
@@ -6343,7 +6345,7 @@ TEST_CASE("null agg: grouped sum/mean/min/max ignore nulls", "[null][agg]") {
     CHECK(n[1] == 2);
 }
 
-TEST_CASE("null agg: global all-null aggregate returns null", "[null][agg]") {
+TEST_CASE("null agg: global all-null aggregate returns null, and its sum 0", "[null][agg]") {
     runtime::Table table;
     table.add_column("x", Column<std::int64_t>{0, 0, 0}, std::vector<bool>{false, false, false});
 
@@ -6363,7 +6365,8 @@ TEST_CASE("null agg: global all-null aggregate returns null", "[null][agg]") {
     const auto& n_entry = result->columns[result->index.at("n")];
     const auto& n = std::get<Column<std::int64_t>>(*n_entry.column);
 
-    CHECK(runtime::is_null(sx_entry, 0));
+    CHECK_FALSE(runtime::is_null(sx_entry, 0));
+    CHECK(std::get<Column<std::int64_t>>(*sx_entry.column)[0] == 0);
     CHECK(runtime::is_null(mx_entry, 0));
     CHECK(runtime::is_null(mn_entry, 0));
     CHECK(runtime::is_null(xx_entry, 0));
@@ -10272,14 +10275,11 @@ TEST_CASE("grouped update natively broadcasts fixed-width sum and count",
     REQUIRE(sd_entry != nullptr);
     REQUIRE(mi_entry != nullptr);
     REQUIRE(lo_entry != nullptr);
-    REQUIRE(si_entry->validity.has_value());
-    REQUIRE(sd_entry->validity.has_value());
+    // A sum over no values is 0, never null.
+    CHECK_FALSE(si_entry->validity.has_value());
+    CHECK_FALSE(sd_entry->validity.has_value());
     REQUIRE(mi_entry->validity.has_value());
     REQUIRE(lo_entry->validity.has_value());
-    CHECK((*si_entry->validity)[0]);
-    CHECK_FALSE((*si_entry->validity)[4]);
-    CHECK((*sd_entry->validity)[0]);
-    CHECK_FALSE((*sd_entry->validity)[4]);
     CHECK_FALSE((*mi_entry->validity)[4]);
     CHECK_FALSE((*lo_entry->validity)[4]);
 }
@@ -13461,7 +13461,8 @@ TEST_CASE("aggregates ignore values nulled by null_if_nan", "[nan][clean][agg]")
     CHECK_FALSE(runtime::is_null(*mx_entry, 0));
 
     CHECK(g[1] == 2);
-    CHECK(runtime::is_null(*sx_entry, 1));
+    CHECK_FALSE(runtime::is_null(*sx_entry, 1));
+    CHECK(sx[1] == 0.0);
     CHECK(runtime::is_null(*mx_entry, 1));
 }
 
@@ -13496,7 +13497,8 @@ TEST_CASE("aggregates accept direct null_if_nan wrapper", "[nan][clean][agg]") {
     CHECK_FALSE(runtime::is_null(*mx_entry, 0));
 
     CHECK(g[1] == 2);
-    CHECK(runtime::is_null(*sx_entry, 1));
+    CHECK_FALSE(runtime::is_null(*sx_entry, 1));
+    CHECK(sx[1] == 0.0);
     CHECK(runtime::is_null(*mx_entry, 1));
 }
 
@@ -16745,7 +16747,7 @@ TEST_CASE("Sorted aggregate supports multi-key group prefixes") {
     REQUIRE((*s)[2] == 90);  // (2,1): 40 + 50
 }
 
-TEST_CASE("Sorted aggregate skips nulls and emits null for an all-null group") {
+TEST_CASE("Sorted aggregate skips nulls and sums an all-null group to 0") {
     runtime::Table t;
     t.add_column("k", Column<std::int64_t>{1, 1, 2, 2});
     Column<std::int64_t> v{0, 5, 0, 0};
@@ -16768,11 +16770,14 @@ TEST_CASE("Sorted aggregate skips nulls and emits null for an all-null group") {
     REQUIRE(s != nullptr);
     REQUIRE((*s)[0] == 5);  // k=1: only the non-null 5 contributes
 
-    // k=2 is all-null → result is null.
+    // k=2 is all-null: its sum is 0 and its min null.
     const auto* s_entry = result->find_entry("s");
     REQUIRE(s_entry != nullptr);
-    REQUIRE(s_entry->validity.has_value());
-    REQUIRE_FALSE((*s_entry->validity)[1]);
+    CHECK_FALSE(runtime::is_null(*s_entry, 1));
+    CHECK((*s)[1] == 0);
+    const auto* mn_entry = result->find_entry("mn");
+    REQUIRE(mn_entry != nullptr);
+    CHECK(runtime::is_null(*mn_entry, 1));
 }
 
 TEST_CASE("Aggregate over unsorted input falls back to the hash path") {
@@ -17025,7 +17030,7 @@ TEST_CASE("Streaming stddev accumulates moments across chunk boundaries") {
     REQUIRE((*sd)[0] == Catch::Approx(1.5811388301));  // std([1,2,3,4,5]) = sqrt(2.5)
 }
 
-TEST_CASE("Async hot Int64 sum preserves first-seen order and nulls across chunks",
+TEST_CASE("Async hot Int64 sum preserves first-seen order and all-null groups across chunks",
           "[runtime][aggregate][parallel]") {
     runtime::TableRegistry registry;
     runtime::ExternRegistry externs;
@@ -17074,7 +17079,8 @@ TEST_CASE("Async hot Int64 sum preserves first-seen order and nulls across chunk
     const auto* totals_entry = result->find_entry("total");
     REQUIRE(keys != nullptr);
     REQUIRE(totals_entry != nullptr);
-    REQUIRE(totals_entry->validity.has_value());
+    // A sum over no values is 0: the all-null group is not null.
+    CHECK_FALSE(totals_entry->validity.has_value());
     const auto* totals = std::get_if<Column<double>>(&*totals_entry->column);
     REQUIRE(totals != nullptr);
 
@@ -17087,10 +17093,7 @@ TEST_CASE("Async hot Int64 sum preserves first-seen order and nulls across chunk
                 expected += static_cast<double>((global % 7) + 1) * 0.25;
             }
         }
-        CHECK((*totals_entry->validity)[group] == (group != 123));
-        if (group != 123) {
-            CHECK((*totals)[group] == expected);
-        }
+        CHECK((*totals)[group] == expected);
     }
 }
 
@@ -22899,7 +22902,8 @@ TEST_CASE("zero head retains typed columns", "[schema][head]") {
         REQUIRE(out.has_value());
         REQUIRE(out->rows() == 1);
         CHECK(std::get<Column<std::int64_t>>(*out->find("n"))[0] == 0);
-        CHECK(runtime::is_null(*out->find_entry("s"), 0));
+        CHECK(std::get<Column<double>>(*out->find("s"))[0] == 0.0);  // sum of none
+        CHECK_FALSE(runtime::is_null(*out->find_entry("s"), 0));
     }
 }
 

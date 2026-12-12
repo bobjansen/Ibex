@@ -29,7 +29,7 @@ fn second_highest_salary(df: DataFrame<{salary: Int64}>)
         top_two[
         select {
             dummy = 1,
-            second_highest_salary = min(salary),
+            second_highest_salary = min(salary, default = null),
             n = count()
         }
     ][

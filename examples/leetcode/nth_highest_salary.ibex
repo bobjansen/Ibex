@@ -29,7 +29,7 @@ fn nth_highest_salary(df: DataFrame<{salary: Int64}>, n: Int64)
         top_n[
             select {
                 dummy = 1,
-                nth_highest_salary = min(salary),
+                nth_highest_salary = min(salary, default = null),
                 rows = count()
             }
         ][

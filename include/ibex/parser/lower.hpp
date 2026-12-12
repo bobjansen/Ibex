@@ -120,6 +120,10 @@ struct ScriptPlan {
     /// statements, so they cannot be inlined into a plan. Each is lowered as a
     /// small script of its own, emitted as a function of the program.
     std::vector<std::unique_ptr<FunctionPlan>> functions;
+    /// The partial calls of the shared bindings, sinks and result that state
+    /// no fallback and are not proved to have an answer
+    /// (`ir::calls_without_answer`), for the caller to report as warnings.
+    std::vector<std::string> warnings;
 };
 
 /// A resource `fn`, lowered. `body` holds its statements and its value.

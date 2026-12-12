@@ -1907,7 +1907,7 @@ class Parser {
         // 2): its value where the aggregate has no answer. A null-skipping
         // aggregate is null exactly then, so `f(.., default = d)` is
         // `coalesce(f(..), d)`, wherever the call stands (grouped or not, in
-        // `select`, `update` or `resample`); `default = null` is `f(..)`.
+        // `select`, `update` or `resample`); `default = null` is `coalesce(f(..))`.
         auto defaulted = std::ranges::find_if(
             named_args, [](const NamedArg& named) { return named.name == "default"; });
         ExprPtr default_value;
@@ -1938,13 +1938,14 @@ class Parser {
         if (default_value == nullptr) {
             return expr;
         }
-        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
-            literal != nullptr && literal->callee == "__null") {
-            return expr;  // `default = null`: the aggregate's own null
-        }
         std::vector<ExprPtr> alternatives;
         alternatives.push_back(std::move(expr));
-        alternatives.push_back(std::move(default_value));
+        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
+            literal == nullptr || literal->callee != "__null") {
+            alternatives.push_back(std::move(default_value));
+        }
+        // `default = null` is `coalesce(f(..))`: the aggregate's own null,
+        // stated (the no-answer warning looks for the coalesce).
         auto wrapped = std::make_unique<Expr>();
         wrapped->node =
             CallExpr{.callee = "coalesce", .args = std::move(alternatives), .named_args = {}};
@@ -2024,8 +2025,7 @@ class Parser {
     /// The aggregates, and the rolling ones, whose "no answer" is their null
     /// result.
     static auto default_takes_effect(std::string_view callee) -> bool {
-        static constexpr std::array<std::string_view, 26> kNullWithoutAnswer{"sum",
-                                                                             "mean",
+        static constexpr std::array<std::string_view, 24> kNullWithoutAnswer{"mean",
                                                                              "min",
                                                                              "max",
                                                                              "sql_min",
@@ -2040,7 +2040,6 @@ class Parser {
                                                                              "cov",
                                                                              "corr",
                                                                              "ewma",
-                                                                             "rolling_sum",
                                                                              "rolling_mean",
                                                                              "rolling_min",
                                                                              "rolling_max",
@@ -2064,6 +2063,9 @@ class Parser {
         if (callee == "count" || callee == "count_distinct") {
             return name + " always has an answer (0 for no rows), so it takes no 'default ='";
         }
+        if (callee == "sum" || callee == "rolling_sum") {
+            return name + " always has an answer (0 over no values), so it takes no 'default ='";
+        }
         if (callee == "rolling_count" || callee == "rolling_first" || callee == "rolling_last") {
             return name +
                    " always has an answer (its window holds the current row), so it "
@@ -2082,7 +2084,8 @@ class Parser {
     static auto default_is_refused(std::string_view callee) -> bool {
         return ir::builtin_function_info(callee) != nullptr || callee == "lag" ||
                callee == "lead" || callee == "count" || callee == "count_distinct" ||
-               callee == "first_null" || callee == "last_null" || callee == "corr_or_nan";
+               callee == "sum" || callee == "rolling_sum" || callee == "first_null" ||
+               callee == "last_null" || callee == "corr_or_nan";
     }
 
     /// Parse `[expr, expr, ...]` — an array literal (column vector).

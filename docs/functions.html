@@ -47,7 +47,7 @@
       <table class="function-table">
         <tbody>
           <tr><td><code>df[select { x = sum(col) }, by key]</code></td><td>Standard aggregate usage.</td></tr>
-          <tr><td><code>tf[window 5m, update { x = rolling_mean(price) }]</code></td><td>Typical rolling-window usage.</td></tr>
+          <tr><td><code>tf[window 5m, update { x = rolling_mean(price, default = null) }]</code></td><td>Typical rolling-window usage.</td></tr>
           <tr><td><code>df[update { x = fill_forward(x) }]</code></td><td>Typical null-fill usage.</td></tr>
           <tr><td><code>df[map { y = effect(x) }]</code></td><td>Ordered row-wise scalar evaluation, including effectful extern calls.</td></tr>
           <tr><td><code>df as { price: Float64 }</code></td><td>Keep the price column and check its type. See <a href="./language.html#schema-ascription">schema ascription</a>.</td></tr>

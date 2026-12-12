@@ -56,7 +56,8 @@ Each class needs a different treatment.
 | list plan: `list_first`, `list_last`, `list_min`, `list_max`, `get(xs, i)` | empty list, index out of range | null (as proposed) |
 
 `count`, `count_distinct` and `count()` are total and stay as they are.
-(`sum` is not: SPEC §3 gives null for a group with no valid observations.)
+(`sum` was not: SPEC §3 gave null for a group with no valid observations.
+Since 2026-12-12 it is total: 0 over no values; see step 4b.)
 
 ### B. IEEE special values
 
@@ -942,13 +943,77 @@ ungrouped, would stop compiling. Staged:
      correlated subquery's missing keys were null even when the aggregate
      had a default (only a bare count was patched to 0); the left join's
      missing groups now take the selected column's value over no rows.
+     Since 2026-12-12 that value is computed from the whole selected
+     expression (`max(w, default = 0) + 1` is 1, `count() + 1` is 1), each
+     aggregate replaced by its value over no rows; an expression whose value
+     cannot be decided that way (`&&` over a null) is refused.
    - Tests: test_default.cpp; parity `lag_default`, `panic_lag_default(_keeps)`,
      `cast_default`, `panic_cast_default_keeps`, `scalar_default`,
      `panic_scalar_default_keeps`, `rolling_default`, `decimal_date_default`,
      `subquery_default`, `panic_subquery_default_keeps`. The parity runner now
      accepts a `.fails` case whose scalar `let` fails.
-4. Proof rules into SPEC plus the warning (migration step 2), and the row
-   lower-bound analysis.
+4. **Done (2026-12-12).** Proof rules into SPEC plus the warning (migration
+   step 2), and the row lower-bound analysis.
+   - SPEC §7.1 "When a default is needed": the proof table, when a group is
+     never empty, how a fallback is stated, and the filter rule (a direct
+     operand of a top-level conjunct's comparison needs none), with examples.
+   - `ir::calls_without_answer` (`src/ir/no_answer.cpp`) walks a plan as
+     lowered (before the optimizer's fusions hide the `coalesce` a default
+     became): an aggregate's result is covered when the node above reads it
+     only inside a `coalesce` that is not its last argument; an update's,
+     filter's and window's calls likewise. Nullability is `infer_schema`'s,
+     plus the filters below an unknown-schema source
+     (`filtered_present`). `ir::min_row_count` is the row lower bound: a
+     literal table, an ungrouped aggregate, `Table(n)`, `rbind`, through
+     row-keeping operators and a left/asof join's left side; a filter or a
+     scan gives 0.
+   - `default = null` is now `coalesce(f(..))` (coalesce takes one argument,
+     as SPEC's `T{1+}` already said), so the stated null is visible to the
+     check; `lag`/`lead` keep their named argument.
+   - Reported as warnings by the REPL (so ibex_eval and the R session) and by
+     ibex_compile (`ScriptPlan::warnings` from `lower_script`). The Python
+     bridge lowers with `lower()`/`lower_expr` and does not report them.
+   - Measured on examples/, benchmarking/, demo/ and python/ (99 scripts,
+     lowered without their data, statement by statement): 89 distinct
+     warnings in 36 scripts. By kind: `sum` of a maybe-null column 24,
+     `mean` 14, ungrouped `sum` over a maybe-empty input 11, `first` 9,
+     `min`/`max` 11 (+7 ungrouped), `last` 3, `median` 2, rolling 3,
+     `lag`/`lead` 3. 19 scripts have statements that do not lower without
+     their data, so this is a lower bound. Every source column is Maybe-null
+     (a CSV can grow an empty field), which is what most of these are.
+   - Migrated (2026-12-12): every `.ibex` script under examples/,
+     benchmarking/, demo/ and python/ compiles without a warning
+     (`ibex_compile`, which lowers whole scripts, so also the 19 the
+     statement-by-statement count missed). Each call states
+     `default = null`, the result it already gave, so outputs are unchanged
+     (checked on the scripts that run without external data). The README,
+     docs pages (functions, getting started, cheatsheet, comparison, the
+     quant demo, the notebook tour) and the playground and REPL demo
+     examples likewise, with a sentence on `default =` where aggregates are
+     introduced. Left as they are: the benchmark pages and harnesses
+     (window_ohlc, ibex_bench, bench_ibex_compiled.sh), which show and run
+     the timed queries; and the Polars engine page's generated Ibex.
+   - Not yet: the Python and R frontends should emit `default = null`
+     where their SQL/dplyr semantics are the contract.
+4b. **Done (2026-12-12).** `sum` is total: `0` (of its result type, so
+   `0.0` and a Decimal 0 too) for an empty or all-null group, in every route,
+   and `rolling_sum` for a window with no value. Chosen over keeping SQL's
+   null; 35 of the 89 measured warnings were sums. Measured again the same
+   way: 53 warnings in 20 scripts (was 89 in 36).
+   - Where: `zero_fill_sums` on `aggregate_table`'s result (the materializing
+     kernels, grouped update's broadcast, resample, scalar sums) and on the
+     streaming/fused aggregate operators (`ZeroFillSumsOperator`), the
+     global-of-empty row, the native grouped update reduction, and the
+     rolling kernel. A poisoned group stays poisoned: 0 is for no values,
+     not for a value that failed.
+   - `agg_nullability`: a sum is Never null; the no-answer check no longer
+     warns on `sum`/`rolling_sum`; `default =` on them is refused, as on
+     `count` ("always has an answer (0 over no values)").
+   - The Python bridge's `nullable_sum` (Polars' null-when-empty sum) is
+     `__ibex_null_if_none(sum(x), count(x))`, a new internal builtin; its
+     plain `sum` no longer needs `coalesce(.., 0)`. The R backend already
+     required `na.rm = TRUE`, whose R result over no values is 0, which
+     Ibex now matches.
 5. The list plan picks this up: `list_first(xs)` etc. need `default` unless
    the list facts prove non-emptiness.
 6. Migration step 3.

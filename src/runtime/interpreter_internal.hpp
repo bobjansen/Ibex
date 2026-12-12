@@ -1802,14 +1802,19 @@ using JoinRunner =
                                            const std::vector<ir::AggSpec>& aggregations,
                                            const ExecutionContext* exec) -> Table;
 /// The one row an aggregate with no `by` yields over an empty input (SQL's
-/// rule: the whole input is one group, even when it is empty). `count` and
-/// `count_distinct` are 0; every other aggregate is null. `empty_columns` is
+/// rule: the whole input is one group, even when it is empty). `count`,
+/// `count_distinct` and `sum` are 0; every other aggregate is null. `empty_columns` is
 /// the aggregate's zero-row result, which supplies each column's type. The
 /// kernels only ever produce that zero-row result; the node-level executors
 /// (interpreter.cpp, runtime_entry.cpp) replace it with this row.
 [[nodiscard]] auto global_aggregate_of_empty(const std::vector<ColumnEntry>& empty_columns,
                                              const std::vector<ir::AggSpec>& aggregations)
     -> std::vector<ColumnEntry>;
+/// A sum over no values is 0 (SPEC §3): the null results of each `sum` in
+/// `aggregations` become valid zeros, poisoned rows kept. `aggregate_table`
+/// applies it; executors whose kernels bypass it call it on their output.
+void zero_fill_sums(std::vector<ColumnEntry>& columns,
+                    const std::vector<ir::AggSpec>& aggregations);
 [[nodiscard]] auto parse_aggregate_func(std::string_view name) -> std::optional<ir::AggFunc>;
 [[nodiscard]] auto aggregate_call_to_spec(const ir::CallExpr& call, std::string alias)
     -> std::expected<std::optional<ir::AggSpec>, std::string>;

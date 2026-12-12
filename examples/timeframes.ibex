@@ -23,7 +23,7 @@ let tf = as_timeframe(ticks, "timestamp");
 
 // ── 2. Lag: previous tick's price ────────────────────────────────────────────
 //   lag(col, n) shifts a column n rows forward (fills first n rows with null).
-tf[update { prev_price = lag(price, 1) }];
+tf[update { prev_price = lag(price, 1, default = null) }];
 
 // ── 3. Rolling count over a 1-minute window ───────────────────────────────────
 //   Each row gets the number of ticks in the 60-second window ending at that row.
@@ -32,30 +32,30 @@ tf[window 1m, update { ticks_1m = rolling_count() }];
 
 // ── 4. Rolling sum and mean over a 5-minute window ───────────────────────────
 tf[window 5m, update { price_sum_5m = rolling_sum(price) }];
-tf[window 5m, update { price_mean_5m = rolling_mean(price) }];
+tf[window 5m, update { price_mean_5m = rolling_mean(price, default = null) }];
 
 // ── 5. Combine: multiple rolling ops in one pass ──────────────────────────────
 tf[window 5m, update {
     price_sum_5m  = rolling_sum(price),
-    price_mean_5m = rolling_mean(price)
+    price_mean_5m = rolling_mean(price, default = null)
 }];
 
 // ── 6. OHLC bars: resample 1-second ticks into 1-minute bars ─────────────────
 tf[resample 1m, select {
-    open  = first(price),
-    high  = max(price),
-    low   = min(price),
-    close = last(price)
+    open  = first(price, default = null),
+    high  = max(price, default = null),
+    low   = min(price, default = null),
+    close = last(price, default = null)
 }];
 
 // ── 7. OHLC bars: resample 1-second ticks into 60-minute bars ─────────────────
 tf[resample 60m, select {
-    open  = first(price),
-    high  = max(price),
-    low   = min(price),
-    close = last(price)
+    open  = first(price, default = null),
+    high  = max(price, default = null),
+    low   = min(price, default = null),
+    close = last(price, default = null)
 }];
 
 // ── 8. As-of join: enrich ticks with latest 1-minute close ───────────────────
-let bars_1m = tf[resample 1m, select { close_1m = last(price) }];
+let bars_1m = tf[resample 1m, select { close_1m = last(price, default = null) }];
 tf asof join bars_1m on ts;

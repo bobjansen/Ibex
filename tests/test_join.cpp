@@ -2905,7 +2905,7 @@ let b = Table { k = [7, 8] };
                                   tables);
         REQUIRE(out.rows() == 1);
         CHECK(col_i64(out, "n") == std::vector<std::int64_t>{0});
-        CHECK(runtime::is_null(out.columns[out.index.at("s")], 0));
+        CHECK(col_i64(out, "s") == std::vector<std::int64_t>{0});  // sum of none
     }
 
     SECTION("the left side is already empty") {

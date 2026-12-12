@@ -25,4 +25,4 @@ print("large trades, from the same held table (no second read):");
 held[filter qty >= 100];
 
 print("price is not held; this query streams the file for it:");
-source[select { avg_price = mean(price) }, by symbol];
+source[select { avg_price = mean(price, default = null) }, by symbol];

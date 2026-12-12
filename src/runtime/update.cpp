@@ -2205,7 +2205,10 @@ auto compute_grouped_reduction_broadcast(const NativeGroupedReductionField& item
             if (item.reduction == NativeGroupedReduction::Mean && count != 0) {
                 accumulator /= static_cast<Result>(count);
             }
-            all_null[group] = count == 0 ? 1U : 0U;
+            // A sum over no values is 0 (SPEC §3), so only the others go null.
+            const bool is_sum = item.reduction == NativeGroupedReduction::SumInt ||
+                                item.reduction == NativeGroupedReduction::SumDouble;
+            all_null[group] = count == 0 && !is_sum ? 1U : 0U;
             for (const auto row : group_rows[group]) {
                 result[row] = accumulator;
             }

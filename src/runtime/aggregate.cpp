@@ -76,9 +76,11 @@ auto global_aggregate_of_empty(const std::vector<ColumnEntry>& empty_columns,
     row.reserve(empty_columns.size());
     for (const ColumnEntry& entry : empty_columns) {
         const auto spec = std::ranges::find(aggregations, entry.name, &ir::AggSpec::alias);
-        const bool counts = spec != aggregations.end() &&
-                            (spec->func == ir::AggFunc::Count ||
-                             spec->func == ir::AggFunc::CountDistinct || spec->is_count);
+        // A sum over no values is 0 (SPEC §3): like a count, it has an answer.
+        const bool counts =
+            spec != aggregations.end() &&
+            (spec->func == ir::AggFunc::Count || spec->func == ir::AggFunc::CountDistinct ||
+             spec->func == ir::AggFunc::Sum || spec->is_count);
         // Copying the empty column keeps its type and metadata (a Decimal's
         // precision/scale, a Categorical's dictionary) for the one row added.
         ColumnValue column = *entry.column;
@@ -107,10 +109,84 @@ auto global_aggregate_of_empty(const std::vector<ColumnEntry>& empty_columns,
     return row;
 }
 
-// NOLINTNEXTLINE(readability-function-size)
+void zero_fill_sums(std::vector<ColumnEntry>& columns,
+                    const std::vector<ir::AggSpec>& aggregations) {
+    for (const ir::AggSpec& spec : aggregations) {
+        if (spec.func != ir::AggFunc::Sum) {
+            continue;
+        }
+        const auto entry = std::ranges::find(columns, spec.alias, &ColumnEntry::name);
+        if (entry == columns.end() || !entry->validity.has_value()) {
+            continue;
+        }
+        const ValidityBitmap& validity = *entry->validity;
+        const PoisonPtr& poison = entry->validity.poison;
+        const std::size_t rows = validity.size();
+        bool any_null = false;
+        bool any_poison = false;
+        for (std::size_t r = 0; r < rows; ++r) {
+            if (!validity[r]) {
+                if (poison != nullptr && poison->site_of(r).has_value()) {
+                    any_poison = true;
+                } else {
+                    any_null = true;
+                }
+            }
+        }
+        if (!any_null) {
+            continue;
+        }
+        ColumnValue column = *entry->column;
+        ValidityBitmap kept(rows, true);
+        std::visit(
+            [&](auto& col) {
+                using Col = std::decay_t<decltype(col)>;
+                using T = typename Col::value_type;
+                if constexpr (std::is_same_v<T, std::int64_t> || std::is_same_v<T, double> ||
+                              std::is_same_v<T, Decimal>) {
+                    for (std::size_t r = 0; r < rows; ++r) {
+                        if (validity[r]) {
+                            continue;
+                        }
+                        if (poison != nullptr && poison->site_of(r).has_value()) {
+                            kept.set(r, false);
+                        } else {
+                            col[r] = T{};
+                        }
+                    }
+                }
+            },
+            column);
+        entry->column = std::make_shared<ColumnValue>(std::move(column));
+        if (any_poison) {
+            entry->validity = Nullness(Nullness::Base(std::move(kept)), poison);
+        } else {
+            entry->validity.reset();
+        }
+    }
+}
+
+namespace {
+auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef>& group_by,
+                             const std::vector<ir::AggSpec>& aggregations,
+                             const ExecutionContext* exec) -> std::expected<Table, std::string>;
+}  // namespace
+
 auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group_by,
                      const std::vector<ir::AggSpec>& aggregations, const ExecutionContext* exec)
     -> std::expected<Table, std::string> {
+    auto result = aggregate_table_kernels(input, group_by, aggregations, exec);
+    if (result.has_value()) {
+        zero_fill_sums(result->columns, aggregations);
+    }
+    return result;
+}
+
+namespace {
+// NOLINTNEXTLINE(readability-function-size)
+auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef>& group_by,
+                             const std::vector<ir::AggSpec>& aggregations,
+                             const ExecutionContext* exec) -> std::expected<Table, std::string> {
     // sql_max differs from max only in how it ranks NaN, so over anything but
     // Float64 it is max, and the paths below meet it only on Float64.
     if (std::ranges::any_of(aggregations, [&](const ir::AggSpec& agg) {
@@ -2728,6 +2804,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
 
     return output;
 }
+}  // namespace
 
 auto parse_aggregate_func(std::string_view name) -> std::optional<ir::AggFunc> {
     // The registry (builtins() in expr.cpp) is the single name-to-AggFunc

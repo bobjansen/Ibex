@@ -1649,7 +1649,7 @@ TEST_CASE("zero fused tail retains typed columns", "[schema][tail]") {
             auto total = run("t[select { n = count(), s = sum(v) }];", {{"t", out}});
             REQUIRE(total.rows() == 1);
             CHECK(std::get<Column<std::int64_t>>(*total.find("n"))[0] == 0);
-            CHECK(runtime::is_null(*total.find_entry("s"), 0));
+            CHECK(std::get<Column<std::int64_t>>(*total.find("s"))[0] == 0);  // sum of none
         }
     }
 }
@@ -1670,7 +1670,7 @@ TEST_CASE("empty order retains typed columns", "[schema][order]") {
         auto total = run("t[select { n = count(), s = sum(v) }];", {{"t", out}});
         REQUIRE(total.rows() == 1);
         CHECK(std::get<Column<std::int64_t>>(*total.find("n"))[0] == 0);
-        CHECK(runtime::is_null(*total.find_entry("s"), 0));
+        CHECK(std::get<Column<std::int64_t>>(*total.find("s"))[0] == 0);  // sum of none
     }
 }
 
@@ -1688,7 +1688,7 @@ TEST_CASE("empty distinct retains typed columns", "[schema][distinct]") {
         auto total = run("t[select { n = count(), s = sum(k) }];", {{"t", out}});
         REQUIRE(total.rows() == 1);
         CHECK(std::get<Column<std::int64_t>>(*total.find("n"))[0] == 0);
-        CHECK(runtime::is_null(*total.find_entry("s"), 0));
+        CHECK(std::get<Column<std::int64_t>>(*total.find("s"))[0] == 0);  // sum of none
     }
 }
 
@@ -1712,7 +1712,7 @@ TEST_CASE("empty swapped inner join retains typed columns", "[schema][join]") {
         auto total = run("t[select { n = count(), s = sum(v) }];", {{"t", out}});
         REQUIRE(total.rows() == 1);
         CHECK(std::get<Column<std::int64_t>>(*total.find("n"))[0] == 0);
-        CHECK(runtime::is_null(*total.find_entry("s"), 0));
+        CHECK(std::get<Column<double>>(*total.find("s"))[0] == 0.0);  // sum of none
     }
 }
 

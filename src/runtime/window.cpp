@@ -904,15 +904,8 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                             sum = next;
                             ++valid_count;
                         }
-                        if (valid_count == 0) {
-                            output[i] = Decimal{};
-                            if (!out_valid) {
-                                out_valid.emplace(rows, true);
-                            }
-                            out_valid->set(i, false);
-                        } else {
-                            output[i] = Decimal{sum};
-                        }
+                        // A window of only nulls sums to 0 (SPEC §3).
+                        output[i] = valid_count == 0 ? Decimal{} : Decimal{sum};
                     }
                     return ComputedColumn{.column = std::move(result),
                                           .validity = Nullness::fresh(std::move(out_valid))};
@@ -991,15 +984,10 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                                 // row i: there is no empty-window case here.
                                 result_values[i] = sum;
                             } else {
-                                if (val_cnt > 0) {
-                                    result_values[i] = sum;
-                                } else {
-                                    result_values[i] = T{};  // window of only nulls -> null
-                                    if (!out_valid) {
-                                        out_valid.emplace(rows, true);
-                                    }
-                                    out_valid->set(i, false);
-                                }
+                                // A window of only nulls sums to 0 (SPEC §3);
+                                // `T{}`, not `sum`, so float residue from
+                                // values that left the window is dropped.
+                                result_values[i] = val_cnt > 0 ? sum : T{};
                             }
                         }
                     };

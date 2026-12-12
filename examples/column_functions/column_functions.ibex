@@ -17,5 +17,5 @@ let capped = returns[update { ret_capped = stats::clamp(ret, lo = -cap, hi = cap
 
 // Inside an aggregate and a filter too.
 capped[filter stats::clamp(ret, -cap, cap) > -cap,
-       select { n = count(), mean_capped = mean(ret_capped) },
+       select { n = count(), mean_capped = mean(ret_capped, default = null) },
        by symbol, order symbol];

@@ -150,8 +150,13 @@ let tf = as_timeframe(
 
 ```
 // Mean price per symbol
-prices[select { mean_price = mean(price) }, by symbol];
+prices[select { mean_price = mean(price, default = null) }, by symbol];
 ```
+
+A group whose `price` values are all null has no mean, so the call says what
+to give there: a value (`default = 0.0`), `null`, or `panic("...")` to fail.
+Ibex warns where such a call states nothing. `count` and `sum` always have an
+answer (0 for no values) and need no default.
 
 ### Update (add / replace columns)
 
@@ -286,7 +291,7 @@ back to every row in the group** — analogous to a SQL window function with
 
 ```
 // Attach group mean to every row (no row reduction)
-prices[update { group_mean = mean(price) }, by symbol]
+prices[update { group_mean = mean(price, default = null) }, by symbol]
 ```
 
 ### Tuple assignment
@@ -357,17 +362,17 @@ let prices = csv::read("prices.csv");
 let tf = as_timeframe(prices, timestamp);
 
 // 5-minute rolling mean
-tf[window 5m, update { ma5 = rolling_mean(price) }]
+tf[window 5m, update { ma5 = rolling_mean(price, default = null) }]
 
 // Lag / lead (positional shifts, no window clause needed)
-tf[update { prev_price = lag(price, 1) }]
+tf[update { prev_price = lag(price, 1, default = null) }]
 
 // Resample to 1-minute OHLC bars
 tf[resample 1m, select {
-    open  = first(price),
-    high  = max(price),
-    low   = min(price),
-    close = last(price),
+    open  = first(price, default = null),
+    high  = max(price, default = null),
+    low   = min(price, default = null),
+    close = last(price, default = null),
 }]
 
 // As-of join two TimeFrames on time index
@@ -468,7 +473,7 @@ Built-in methods: `ols` (default), `ridge` (requires `lambda`), `wls` (requires
 
 ```
 // Math
-df[update { log_ret = log(price / lag(price, 1)) }]
+df[update { log_ret = log(price / lag(price, 1, default = null)) }]
 df[update { vol = sqrt(variance) }]
 df[update { notional = abs(pnl) }]
 
@@ -652,7 +657,7 @@ offset = 10
 ```python
 %%ibex --bind trades=trades --bind offset=offset --as pandas --out grouped
 trades[
-    select { total_qty = sum(qty + offset), avg_px = mean(px) },
+    select { total_qty = sum(qty + offset), avg_px = mean(px, default = null) },
     by symbol,
     order symbol
 ];

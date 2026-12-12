@@ -886,15 +886,15 @@ Nulls arise from:
 - **`dcast`** — missing pivot combinations are filled with null
 - **`melt`** — a null measure value in the input produces a null `value` cell
 - **Aggregate functions** — every value-bearing aggregate returns null for a
-  group with no valid observations (`sum`, `mean`, `first`, `last`, …, plus
-  `std` on fewer than 2 non-null values); `count` never does
+  group with no valid observations (`mean`, `min`, `first`, `last`, …, plus
+  `std` on fewer than 2 non-null values); `count` and `sum` never do
 
 #### Aggregate Functions and Null
 
 Aggregate functions skip null rows by default:
 
 ```
-sum(col)    // sums only non-null values; returns null for an all-null group
+sum(col)    // sums only non-null values; 0 (not null) for a group with none
 count()     // counts all rows regardless of null
 count(col)  // counts only the non-null values of col; 0 (not null) if there are none
 count_distinct(col)  // counts the distinct non-null values of col; 0 (not null) if there are none
@@ -925,7 +925,7 @@ explicitly with `Float64(x)`, which states the rounding rather than hiding it.
 
 A null aggregate result behaves like any other null downstream: it broadcasts
 as null in an `update ... by` field (including compound expressions such as
-`sum(x) / count()`), and extracting it with `scalar()` yields a **null scalar**
+`max(x) / count()`), and extracting it with `scalar()` yields a **null scalar**
 (Section 6.7, Section 12.2).
 
 IEEE floating-point `NaN`, `+Inf`, and `-Inf` values are **not** null. They are
@@ -2790,22 +2790,29 @@ single row. That is also why a source used by both the outer query and the
 subquery should be bound once (`let partsupp = parquet::read(...)`) and named
 twice — one binding is one read.
 
-**Empty inputs.** A subquery over no rows has the value its aggregate has over
-no rows (Section 7.1): `0` for `count()`, `count(col)` and `count_distinct(col)`,
-null for every other aggregate. That holds both for an uncorrelated subquery
-whose input is empty and for an outer row whose captured key matches no inner
-row. A comparison against null is never true, so such a row is dropped. A
-comparison against a count of `0` is an ordinary comparison:
+**Empty inputs.** A subquery over no rows has the value its selected
+expression has over no rows (Section 7.1), each aggregate in it taking its
+own: `0` for `count()`, `count(col)`, `count_distinct(col)` and `sum(col)`,
+its `default =` where it has one, and null otherwise. So
+`select { m = max(w, default = 0) + 1 }` is `1` and
+`select { m = max(w) + 1 }` is null. That holds both for an uncorrelated
+subquery whose input is empty and for an outer row whose captured key matches
+no inner row. A comparison against null is never true, so such a row is
+dropped. A comparison against a count of `0` is an ordinary comparison:
 
 ```ibex
 // Parts nobody supplies: kept, because their count is 0, not null.
 part[filter 0 == scalar(supply[filter ps_partkey == outer(p_partkey), select { n = count() }])]
 ```
 
-This is SQL's scalar-subquery behaviour. A count must be the whole selected
-column: `select { n = count() + 1 }` is rejected, because a key with no inner
-rows reaches the decorrelated plan as a missing group, and only a bare count's
-value over no rows is known there.
+This is SQL's scalar-subquery behaviour, except that a sum over no rows is `0`
+(SQL's is null). A key with no inner rows reaches the decorrelated plan as a
+missing group, so its value is computed from the expression: arithmetic,
+comparisons and null-propagating functions over a null are null, `coalesce`
+takes its first argument that is not, and `is_null` answers. An expression
+whose value over no rows this cannot decide (an `&&` or `||` over a null, a
+function that handles null itself, a column read outside an aggregate) is
+rejected; give each aggregate a `default =` instead.
 
 **Result schema.** The subquery's value is not a column of the result. A filter
 yields the rows it kept, never a wider table. Naming the columns that stay is
@@ -3084,7 +3091,7 @@ The following built-in functions are **aggregate functions**. They consume a
 
 | Function              | Input              | Output     | Notes |
 |-----------------------|--------------------|------------|-------|
-| `sum(col)`            | `Series<Numeric>`  | Same numeric type | Returns null for an all-null group. |
+| `sum(col)`            | `Series<Numeric>`  | Same numeric type | Sums the **non-null** values; `0` of the result type (not null) for a group with none, as an empty sum is. |
 | `mean(col)`           | `Series<Numeric>`  | `Float64`  | |
 | `min(col)`            | `Series<T>`        | `T`        | `T` is numeric, `Date`, `Timestamp` or `String` (including categorical). Strings compare byte-wise, i.e. by UTF-8 code point, so `"Z" < "a"`; dates and timestamps chronologically. |
 | `max(col)`            | `Series<T>`        | `T`        | As `min`. Over Float64 both skip NaN unless every value is NaN. |
@@ -3107,19 +3114,21 @@ The following built-in functions are **aggregate functions**. They consume a
 
 **Empty input.** Without `by`, the whole input is one group, even when it has
 no rows: the result is always exactly one row. Over no rows `count()`,
-`count(col)` and `count_distinct(col)` are `0` and every other aggregate is
-null, and expressions over them follow from that (`mean(x) / 7.0` is null).
-With `by`, groups come from the rows that exist, so an empty input has no
-groups and the result has no rows. This is SQL's rule.
+`count(col)`, `count_distinct(col)` and `sum(col)` are `0` and every other
+aggregate is null, and expressions over them follow from that (`mean(x) / 7.0`
+is null). With `by`, groups come from the rows that exist, so an empty input
+has no groups and the result has no rows. This is SQL's rule, except that
+SQL's `SUM` of no rows is null: Ibex's is 0, the sum of nothing, so that a
+total never needs a fallback.
 
 ```
-t[filter false, select { n = count(), m = mean(v) }]   // 1 row: n = 0, m = null
+t[filter false, select { n = count(), s = sum(v), m = mean(v) }]   // 1 row: n = 0, s = 0, m = null
 t[filter false, select { n = count() }, by g]           // 0 rows
 ```
 
 **`default =`.** An aggregate that can have no answer (an empty or all-null
 group, too few values for a statistic, a constant side of `corr`) takes a
-named argument `default`, the value it gives there instead of null: `sum`,
+named argument `default`, the value it gives there instead of null:
 `mean`, `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `median`,
 `quantile`, `std`, `skew`, `kurtosis`, `cov`, `corr` and `ewma`. It is not a
 null filler: these aggregates skip nulls, so they are null exactly when they
@@ -3138,10 +3147,46 @@ t[select { first_fill = first(px, default = panic("no price")) }, by sym]
 ```
 
 It applies wherever the aggregate stands: grouped or not, in `select`,
-`update` and `resample`. `count`, `count()` and `count_distinct` always have an
-answer and refuse one; `first_null`, `last_null`, `corr_or_nan`, `lag`/`lead`,
-the rolling functions and the other built-ins refuse it too (not yet
-supported), rather than ignore it.
+`update` and `resample`. `count`, `count()`, `count_distinct` and `sum` always
+have an answer and refuse one; `first_null`, `last_null`, `corr_or_nan` and the other
+built-ins refuse it too (not yet supported), rather than ignore it. `lag`/`lead`
+(§9.4), the rolling functions (§9.3), the casts (§3) and `scalar()` (§12.2)
+take their own.
+
+**When a default is needed.** A call to a function that can have no answer
+needs `default =` unless the compiler proves it always has one. For now a
+call that needs one and has none is a **warning** (it will become an error);
+the result is null there, as before. The proofs are:
+
+| The call | Has an answer when |
+|---|---|
+| `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, ...) **and** its group is never empty |
+| the same, as `rolling_*` | its column is never null (a window holds its own row) |
+| `std`, `skew`, `kurtosis`, `cov`, `corr`, and their rolling forms | never proved: they need 2 (3, 4) values per group |
+| `lag`, `lead` | never proved: the edge rows have no row at the offset |
+
+A group is never empty under `by` and `resample` (each group or bucket is
+made by its rows), in an `update` (the row's own group holds it), and
+ungrouped when the input provably has at least one row: a literal table with
+rows, an ungrouped aggregate, or either of those through operators that keep
+every row (`update`, `order`, `select` of columns, `rename`, a left join's
+left side). A `filter` or a scanned source proves no row, so an ungrouped
+aggregate of a table read from a file needs a default, as `SELECT min(x) FROM t`
+is null over an empty `t`.
+
+A call states its fallback with `default =` (a value, `null` or `panic`), or
+by standing inside a `coalesce` with a later argument. And a call that is a
+direct operand of a comparison which is a top-level conjunct of a `filter`
+(joined to the rest only by `&&`, with no `!`, `||` or `case` above it) needs
+none: no answer is null there, and the row does not match.
+
+```
+t[select { m = min(px) }, by sym]                            // warns: px may be null
+t[filter !is_null(px)][select { m = min(px) }, by sym]       // proved
+t[select { m = min(px, default = null) }, by sym]            // stated
+t[filter px > lag(px, 1)]                                    // a top-level comparison
+t[update { up = px > lag(px, 1) }]                           // warns
+```
 
 All other functions (user-defined externs, built-in scalars) are **scalar
 functions**.
@@ -3551,13 +3596,14 @@ For Decimal inputs, `rolling_sum` returns `Decimal(38, s)`; `rolling_min`,
 `rolling_max`, `rolling_first`, and `rolling_last` preserve `Decimal(p, s)`.
 The statistical rolling functions still require an explicit `Float64` cast.
 
-**`default =` on the rolling functions.** `rolling_sum`, `rolling_mean`,
+**`default =` on the rolling functions.** `rolling_mean`,
 `rolling_min`, `rolling_max`, `rolling_median`, `rolling_std`,
 `rolling_ewma`, `rolling_quantile`, `rolling_skew` and `rolling_kurtosis` take
 `default =` as the aggregates do (§7.1): the value for a window with no answer
 (no non-null value, or too few for the statistic), so `f(.., default = d)` is
 `coalesce(f(..), d)`. `rolling_count`, `rolling_first` and `rolling_last`
-always have an answer and refuse it.
+always have an answer and refuse it, as does `rolling_sum`, which is `0` for a
+window with no non-null value.
 
 ```
 t[window 5m, update { sd = rolling_std(r, default = 0.0) }]

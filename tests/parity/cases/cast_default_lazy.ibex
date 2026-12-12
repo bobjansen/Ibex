@@ -1,0 +1,4 @@
+let t = Table { s = ["1", null, "x"], alt = ["bad", "bad", "3"], x = [1, 2, 3] };
+
+t[update { a = case { x == 2 => panic("unused"), else => x } }]
+ [select { v = Int64(s, default = Int64(alt)), w = Int64(s, default = a) }];

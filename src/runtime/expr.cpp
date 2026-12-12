@@ -3088,7 +3088,10 @@ auto is_row_local(const ir::Expr& expr) -> bool {
                     return false;
                 }
                 return std::ranges::all_of(node.args,
-                                           [](const auto& arg) { return is_row_local(*arg); });
+                                           [](const auto& arg) { return is_row_local(*arg); }) &&
+                       std::ranges::all_of(node.named_args, [](const auto& named) {
+                           return is_row_local(*named.value);
+                       });
             } else {
                 return false;
             }
@@ -3260,21 +3263,8 @@ struct RowsValue {
     bool by_row;
 };
 
-// `expr` over the `rows` (relative to `range`) of the field. All of them: the
-// field's own range. Some: a gather of just those rows of the columns `expr`
-// reads, so an arm is evaluated only where it is taken -- unless it is not
-// row-local, which evaluates over every row and is read back by row.
-auto eval_over_rows(const ir::Expr& expr, const Table& input, RowRange range,
-                    const std::vector<std::size_t>& rows, const ColumnEvalCtx& ctx)
-    -> std::expected<RowsValue, std::string> {
-    if (rows.size() == range.count || !is_row_local(expr)) {
-        auto all = eval_value_vec(expr, input, ctx.scalars, range, ctx.window, ctx.window_aligned,
-                                  ctx.externs);
-        if (!all) {
-            return std::unexpected(all.error());
-        }
-        return RowsValue{.column = std::move(*all), .by_row = true};
-    }
+auto gather_expr_rows(const ir::Expr& expr, const Table& input, RowRange range,
+                      const std::vector<std::size_t>& rows) -> Table {
     std::vector<ir::ColumnRef> refs;
     ir::collect_expr_columns(expr, refs);
     Table narrow;
@@ -3293,6 +3283,25 @@ auto eval_over_rows(const ir::Expr& expr, const Table& input, RowRange range,
     }
     Table subset = gather_rows(narrow, absolute);
     subset.logical_rows = rows.size();
+    return subset;
+}
+
+// `expr` over the `rows` (relative to `range`) of the field. All of them: the
+// field's own range. Some: a gather of just those rows of the columns `expr`
+// reads, so an arm is evaluated only where it is taken -- unless it is not
+// row-local, which evaluates over every row and is read back by row.
+auto eval_over_rows(const ir::Expr& expr, const Table& input, RowRange range,
+                    const std::vector<std::size_t>& rows, const ColumnEvalCtx& ctx)
+    -> std::expected<RowsValue, std::string> {
+    if (rows.size() == range.count || !is_row_local(expr)) {
+        auto all = eval_value_vec(expr, input, ctx.scalars, range, ctx.window, ctx.window_aligned,
+                                  ctx.externs);
+        if (!all) {
+            return std::unexpected(all.error());
+        }
+        return RowsValue{.column = std::move(*all), .by_row = true};
+    }
+    Table subset = gather_expr_rows(expr, input, range, rows);
     auto some = eval_value_vec(expr, subset, ctx.scalars, RowRange::whole(rows.size()), ctx.window,
                                ctx.window_aligned, ctx.externs);
     if (!some) {
@@ -3474,6 +3483,65 @@ auto unary_math_over_column(UnaryMath fn, const ColResult& arg, std::size_t n, E
     return std::nullopt;
 }
 
+// Only failed conversions reach the default. Like a case arm, a row-local
+// default sees just those rows, while a window function needs the original frame.
+auto fill_cast_failures(const ir::Expr& fallback, const Table& input, RowRange range,
+                        const ColumnEvalCtx& ctx, const std::vector<std::size_t>& rows,
+                        ColumnValue& column, ValidityBitmap& validity, std::size_t& nulls)
+    -> std::expected<PoisonPtr, std::string> {
+    PoisonSet failed;
+    if (ir::is_panic_call(fallback)) {
+        const auto site = intern_panic_site(ir::panic_message(fallback));
+        for (auto row : rows) {
+            failed.rows.push_back(static_cast<std::uint32_t>(row));
+            failed.sites.push_back(site);
+        }
+        return poison::make(std::move(failed));
+    }
+    const bool subset = rows.size() != range.count && is_row_local(fallback);
+    auto alternative =
+        subset ? evaluate_field_carrying(fallback, gather_expr_rows(fallback, input, range, rows),
+                                         RowRange::whole(rows.size()), ctx)
+               : evaluate_field_carrying(fallback, input, range, ctx);
+    if (!alternative) {
+        return std::unexpected(std::move(alternative.error()));
+    }
+    ColResult replacement{std::move(alternative->column)};
+    replacement.owned_validity = std::move(alternative->validity);
+    const auto& poisoned = replacement.owned_validity.poison;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto row = rows[i];
+        const auto index = subset ? i : row;
+        if (const auto site = poisoned ? poisoned->site_of(index) : std::nullopt) {
+            failed.rows.push_back(static_cast<std::uint32_t>(row));
+            failed.sites.push_back(*site);
+            continue;
+        }
+        const auto value = cell_value(replacement, index);
+        if (is_null_scalar(value)) {
+            continue;
+        }
+        if (auto* decimal = std::get_if<Column<Decimal>>(&column)) {
+            auto units = fit_decimal(value, decimal_type_of(*decimal));
+            if (!units) {
+                return std::unexpected(units.error());
+            }
+            (*decimal)[row] = Decimal{*units};
+        } else if (auto* floats = std::get_if<Column<double>>(&column)) {
+            (*floats)[row] = std::holds_alternative<std::int64_t>(value)
+                                 ? static_cast<double>(std::get<std::int64_t>(value))
+                                 : std::get<double>(value);
+        } else if (auto* dates = std::get_if<Column<Date>>(&column)) {
+            (*dates)[row] = std::get<Date>(value);
+        } else {
+            std::get<Column<std::int64_t>>(column)[row] = std::get<std::int64_t>(value);
+        }
+        validity.set(row, true);
+        --nulls;
+    }
+    return poison::make(std::move(failed));
+}
+
 // Any other call over columns: a scalar builtin, `round`, or an extern.
 auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Table& input,
                        RowRange range, const ColumnEvalCtx& ctx, ExprType type)
@@ -3557,12 +3625,27 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     const std::size_t n = range.count;
     // The arguments, as columns over the field's rows. A bare NULL argument is
     // null in every row; round's mode is not a value.
+    const auto* fallback = ir::cast_default(call);
+    PoisonPtr poisoned;
     std::vector<std::optional<ColResult>> args;
     args.reserve(call.args.size());
     for (std::size_t a = 0; a < call.args.size(); ++a) {
         if ((mode.has_value() && a == 1) || is_null_call(*call.args[a]) ||
             extern_values.has_value()) {
             args.emplace_back();
+            continue;
+        }
+        if (a == 0 && fallback != nullptr &&
+            std::holds_alternative<ir::ColumnRef>(call.args[a]->node)) {
+            // Keep the ordinary borrowed column path for a bare source.
+            poisoned = input_poison(*call.args[a], input, range);
+        } else if (a == 0 && fallback != nullptr) {
+            auto source = evaluate_field_carrying(*call.args[a], input, range, ctx);
+            if (!source) {
+                return std::unexpected(std::move(source.error()));
+            }
+            poisoned = std::move(source->validity.poison);
+            args.emplace_back(ColResult{std::move(source->column), std::move(source->validity)});
             continue;
         }
         auto column = eval_value_vec(*call.args[a], input, ctx.scalars, range, ctx.window,
@@ -3591,27 +3674,9 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     const auto arg_at = [&](std::size_t a, std::size_t row) -> ScalarValue {
         return args[a].has_value() ? cell_value(*args[a], row) : call_null;
     };
-    const auto* fallback = ir::cast_default(call);
-    std::optional<PanicSiteId> failure;
-    // The fallback is a column over the same rows: a constant, a let, or
-    // another column of the row. Its poison counts only in the rows that
-    // take it.
-    std::optional<ColResult> replacement;
-    PoisonSet failed;
-    if (fallback != nullptr) {
-        if (ir::is_panic_call(*fallback)) {
-            failure = intern_panic_site(ir::panic_message(*fallback));
-        } else {
-            auto alternative = evaluate_field_carrying(*fallback, input, range, ctx);
-            if (!alternative) {
-                return std::unexpected(std::move(alternative.error()));
-            }
-            replacement.emplace(std::move(alternative->column));
-            replacement->owned_validity = std::move(alternative->validity);
-        }
-    }
+    std::vector<std::size_t> failures;
     ValidityBitmap validity(n, true);
-    bool any_null = false;
+    std::size_t nulls = 0;
     std::vector<ScalarValue> row_args;
     row_args.reserve(call.args.size());
     for (std::size_t row = 0; row < n; ++row) {
@@ -3653,31 +3718,29 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
             return std::unexpected(value.error());
         }
         if (fallback != nullptr && is_null_scalar(*value) && !is_null_scalar(row_args.front())) {
-            const auto& poisoned =
-                replacement.has_value() ? replacement->owned_validity.poison : PoisonPtr{};
-            const auto site =
-                failure ? failure : (poisoned ? poisoned->site_of(row) : std::nullopt);
-            if (site) {
-                failed.rows.push_back(static_cast<std::uint32_t>(row));
-                failed.sites.push_back(*site);
-                value = call_null;
-            } else {
-                value = cell_value(*replacement, row);
-            }
+            failures.push_back(row);
         }
         if (std::holds_alternative<NullScalar>(*value)) {
             append_null(*column);
             validity.set(row, false);
-            any_null = true;
+            ++nulls;
         } else if (auto appended = append_value(*column, *value); !appended) {
             return std::unexpected(appended.error());
         }
     }
+    if (!failures.empty()) {
+        auto extra =
+            fill_cast_failures(*fallback, input, range, ctx, failures, *column, validity, nulls);
+        if (!extra) {
+            return std::unexpected(std::move(extra.error()));
+        }
+        poison::add(poisoned, *extra);
+    }
     return ComputedColumn{
         .column = std::move(*column),
         .validity =
-            Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt,
-                     poison::make(std::move(failed)))};
+            Nullness(nulls != 0 ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt,
+                     std::move(poisoned))};
 }
 
 }  // namespace
@@ -3984,6 +4047,15 @@ namespace {
 /// its kernels then run without reaching one.
 auto nested_value(const ir::Expr& expr, const Table& input, RowRange range,
                   const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
+    // Nested calls may collect poison themselves. Read poisoned cells as
+    // plain nulls here and let nested_poison decide which sites survive.
+    if (input_poison(expr, input, range)) {
+        Table clean = input;
+        for (auto& entry : clean.columns) {
+            entry.validity.poison.reset();
+        }
+        return evaluate_field_kernels(ir::without_panics(expr), clean, range, ctx);
+    }
     return evaluate_field_kernels(ir::without_panics(expr), input, range, ctx);
 }
 
@@ -4101,22 +4173,12 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
                 if (node.callee == "__null") {
                     return PoisonPtr{};
                 }
-                if (const auto* fallback = ir::cast_default(node);
-                    fallback && ir::is_panic_call(*fallback)) {
-                    // Evaluate just this conversion's failures. Poison from the
-                    // argument takes precedence over a failure at the same row.
-                    auto source = nested_poison(*node.args.front(), input, range, ctx);
-                    if (!source) {
-                        return source;
-                    }
-                    auto attempt = ir::without_panics(expr);
-                    std::get<ir::CallExpr>(attempt.node).named_args = node.named_args;
-                    auto converted = evaluate_field_kernels(attempt, input, range, ctx);
+                if (ir::cast_default(node) != nullptr) {
+                    auto converted = evaluate_field_kernels(expr, input, range, ctx);
                     if (!converted) {
                         return std::unexpected(std::move(converted.error()));
                     }
-                    poison::add(*source, converted->validity.poison);
-                    return source;
+                    return std::move(converted->validity.poison);
                 }
                 if (node.callee == "fill_null" && !node.args.empty()) {
                     return nested_poison(*node.args.front(), input, range, ctx);
@@ -4246,6 +4308,11 @@ auto evaluate_nested_carrying(const ir::Expr& expr, const Table& input, RowRange
 auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                              const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string> {
+    // The cast kernel already combines source poison with the selected
+    // default rows. Merging all referenced columns would include unused defaults.
+    if (const auto* call = std::get_if<ir::CallExpr>(&expr.node); call && ir::cast_default(*call)) {
+        return evaluate_field_kernels(expr, input, range, ctx);
+    }
     if (ir::field_poison_rule(expr) == ir::FieldPoisonRule::Nested &&
         (ir::contains_panic(expr) || input_poison(expr, input, range) != nullptr)) {
         return evaluate_nested_carrying(expr, input, range, ctx);

@@ -2460,6 +2460,9 @@ class Lowerer {
                                       .position = position});
                     continue;
                 }
+                if (last_expr) {
+                    discarded_exprs_.push_back(std::move(last_expr));
+                }
                 last_expr = std::move(value.value());
             }
         }
@@ -2502,6 +2505,7 @@ class Lowerer {
             .return_call = std::move(return_call_),
             .return_expr = std::move(return_expr_),
             .functions = {},
+            .discarded = std::move(discarded_exprs_),
             .warnings = {}};
     }
 
@@ -7341,6 +7345,8 @@ class Lowerer {
     std::vector<ir::NodePtr> preamble_calls_;
     std::vector<std::size_t> preamble_positions_;
     std::vector<std::optional<CallBind>> preamble_binds_;
+    /// Table expressions a later statement replaced as the script's value.
+    std::vector<ir::NodePtr> discarded_exprs_;
     std::size_t synthetic_counter_ = 0;
     std::optional<ResourceFunctions> resource_functions_;
     /// Names bound to a fitted model (`let m = df[model { ... }]`), as of the
@@ -7501,6 +7507,14 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
         source_schemas.insert_or_assign(shared.name,
                                         ir::infer_schema(*shared.plan, source_schemas));
     }
+    // The statements a compiled program does not give, now that every shared
+    // binding's schema is known. They are checked, not run.
+    for (const auto& plan : lowered->discarded) {
+        if (plan != nullptr) {
+            warn_about(*plan);
+        }
+    }
+    lowered->discarded.clear();
     // A sink's input is a plan the executor runs, too -- and for a script
     // ending `csv::write(result, ...); result;`, the one that runs the query:
     // the batch driver serves the final `result` from the table the sink's

@@ -146,3 +146,16 @@ TEST_CASE("an ungrouped statistic over enough present rows has its values", "[no
     // A column that may be null can lose rows.
     CHECK(one_warning_about("t[select { s = std(x) }];", "std(x)"));
 }
+
+TEST_CASE("a statement that is not the script's last is checked too", "[no_answer]") {
+    // A compiled program gives only the last table expression, but a call in
+    // an earlier one is the user's code all the same.
+    const auto found = warnings(std::string(kTable) +
+                                "t[select { m = min(x) }, by g];\n"
+                                "t[select { n = count() }, by g];");
+    REQUIRE(found.size() == 1);
+    CHECK(found.front().starts_with("min(x) may have no answer"));
+    CHECK(warnings(std::string(kTable) + "t[select { m = min(x, default = null) }, by g];\n"
+                                         "t[select { n = count() }, by g];")
+              .empty());
+}

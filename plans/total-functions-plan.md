@@ -1024,11 +1024,14 @@ ungrouped, would stop compiling. Staged:
      still answers 0). `corr` is not (a constant side has none); per group is
      not (no size bound).
    - Checked but left: scripts reading CSV/UDP/Kafka (source columns stay
-     Maybe-null by design), and `lag`/`lead` (unprovable). `ibex_compile`
-     reports warnings only for shared bindings and the final statement, so a
-     script sweep says nothing about its earlier statements; strip a default
-     only where the REPL or a clean `ibex_compile` of the last statement
-     agrees.
+     Maybe-null by design), and `lag`/`lead` (unprovable).
+   - `lower_script` now also checks the table expressions that are not the
+     script's last statement (`ScriptPlan::discarded`, dropped by a compiled
+     program but still the user's code); it used to check only shared
+     bindings, sinks and the result, so a call in an earlier statement never
+     warned in `ibex_compile` (the REPL always did). A script that fails
+     lowering never reaches the check, so a sweep must only trust scripts
+     that compile or fail in codegen.
    - Tests: `test_no_answer.cpp` "a generator's column is never null" and
      "an ungrouped statistic over enough present rows has its values".
 5. The list plan picks this up: `list_first(xs)` etc. need `default` unless

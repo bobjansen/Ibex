@@ -404,7 +404,7 @@ auto eval_with_timezone(const ir::CallExpr& call, const Table& input)
 
     Column<Timestamp> out;
     out.reserve(stamps->size());
-    std::optional<ValidityBitmap> validity = entry->validity;
+    std::optional<ValidityBitmap> validity = entry->validity.validity();
 
     // `to_sys` with a `choose` resolves a nonexistent local time instead of
     // reporting it, so the classification comes from `get_info` directly. It
@@ -1085,6 +1085,7 @@ auto string_length_kernel(const ir::CallExpr& call, const Table& input, std::siz
 
 }  // namespace
 
+// NOLINTNEXTLINE(readability-function-size): the built-in scalar registry, one entry each
 const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
     using IT = std::expected<ExprType, std::string>;
     using IV = std::expected<ScalarValue, std::string>;
@@ -2267,7 +2268,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                           if (std::holds_alternative<double>(a[0])) {
                               return ScalarValue{NullScalar{ScalarKind::Double}};
                           }
-                          if (const auto* dec = std::get_if<DecimalValue>(&a[0])) {
+                          if (const auto* dec = std::get_if<DecimalValue>(a.data())) {
                               return ScalarValue{NullScalar{ScalarKind::Decimal, dec->type}};
                           }
                           return std::unexpected(std::string(name) + ": value must be numeric");
@@ -3923,8 +3924,8 @@ auto apply_inspecting_poison(const ir::Expr& field_expr, const Table& input, Row
                     continue;
                 }
                 const std::size_t value = taken.value_or(call.args.size() - 1);
-                if (args[value].has_value()) {
-                    if (const auto site = args[value]->poisoned(row)) {
+                if (const auto& chosen = args[value]; chosen.has_value()) {
+                    if (const auto site = chosen->poisoned(row)) {
                         poison_row(row, *site);
                     }
                 }
@@ -4025,7 +4026,11 @@ auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange ran
                     rows.emplace_back(row, site);
                 }
             } else {
-                for (std::size_t row = start; row-- > 0 && arg->null(row) && !arg->poisoned(row);) {
+                for (std::size_t row = start; row > 0;) {
+                    --row;
+                    if (!arg->null(row) || arg->poisoned(row)) {
+                        break;
+                    }
                     rows.emplace_back(row, site);
                 }
             }
@@ -4096,7 +4101,7 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
     // poisoned, wherever an operand is poisoned. (Its value cannot decide
     // that: it reads the poisoned operand as a plain null, which a nested
     // `coalesce` could fill.)
-    const auto merged_children = [&](std::vector<const ir::Expr*> children) -> Result {
+    const auto merged_children = [&](const std::vector<const ir::Expr*>& children) -> Result {
         std::vector<PoisonPtr> parts;
         for (const auto* child : children) {
             if (child == nullptr) {
@@ -4196,10 +4201,11 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
                 }
                 if (node.callee != "__case" && node.callee != "coalesce") {
                     std::vector<const ir::Expr*> children;
+                    children.reserve(node.args.size());
                     for (const auto& arg : node.args) {
                         children.push_back(arg.get());
                     }
-                    return merged_children(std::move(children));
+                    return merged_children(children);
                 }
                 // Each argument's value and poison; a panic its site.
                 struct Arg {
@@ -4371,8 +4377,7 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
         }
         if (!poisoned.empty()) {
             if (!validity.has_value()) {
-                validity = Nullness(Nullness::Base(ValidityBitmap(range.count, true)),
-                                    std::move(validity.poison));
+                validity.emplace(range.count, true);  // keeps the poison it carries
             }
             PoisonSet set;
             for (const auto& [row, site] : poisoned) {

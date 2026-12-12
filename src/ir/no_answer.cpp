@@ -46,7 +46,7 @@ auto call_needs(const CallExpr& call) -> Needs {
 /// `name` as the user wrote it, where a generated column stands in for an
 /// expression argument.
 auto shown(const std::string& name) -> std::string {
-    return name.starts_with("_") ? std::string("..") : name;
+    return name.starts_with('_') ? std::string("..") : name;
 }
 
 auto argument_text(const CallExpr& call) -> std::string {
@@ -62,7 +62,7 @@ auto argument_text(const CallExpr& call) -> std::string {
 auto message(std::string_view what, std::string_view why, std::string_view column) -> std::string {
     std::string out =
         std::string(what) + " may have no answer: " + std::string(why) + "; " + std::string(kFix);
-    if (!column.empty() && column != ".." && !column.starts_with("^")) {
+    if (!column.empty() && column != ".." && !column.starts_with('^')) {
         out += ", or filter first: `filter !is_null(" + std::string(column) + ")`";
     }
     return out;
@@ -89,13 +89,12 @@ auto filtered_present(const Node& node, const std::string& name) -> bool {
     while (at != nullptr) {
         switch (at->kind()) {
             case NodeKind::Filter:
-                if (filter_proved_non_null(static_cast<const FilterNode*>(at)->predicate())
-                        .contains(name)) {
+                if (filter_proved_non_null(node_cast<FilterNode>(at)->predicate()).contains(name)) {
                     return true;
                 }
                 break;
             case NodeKind::Update: {
-                const auto& fields = static_cast<const UpdateNode*>(at)->fields();
+                const auto& fields = node_cast<UpdateNode>(at)->fields();
                 if (std::ranges::any_of(fields,
                                         [&](const FieldSpec& f) { return f.alias == name; })) {
                     return false;  // made here
@@ -146,7 +145,7 @@ auto several_proved(const AggSpec& agg, const SchemaInfo& input, std::size_t row
 
 class Checker {
    public:
-    explicit Checker(const SourceSchemas& sources) : sources_(sources) {}
+    explicit Checker(const SourceSchemas& sources) : sources_(&sources) {}
 
     void visit(const Node& node, const Node* parent) {
         for (const auto& child : node.children()) {
@@ -156,22 +155,22 @@ class Checker {
         }
         switch (node.kind()) {
             case NodeKind::Aggregate: {
-                const auto& agg = static_cast<const AggregateNode&>(node);
+                const auto& agg = node_cast<AggregateNode>(node);
                 check_aggregations(agg.aggregations(), !agg.group_by().empty(), node, parent);
                 break;
             }
             case NodeKind::Resample: {
-                const auto& resample = static_cast<const ResampleNode&>(node);
+                const auto& resample = node_cast<ResampleNode>(node);
                 // A bucket exists only for the rows in it.
                 check_aggregations(resample.aggregations(), true, node, parent);
                 break;
             }
             case NodeKind::Update: {
-                const auto& update = static_cast<const UpdateNode&>(node);
+                const auto& update = node_cast<UpdateNode>(node);
                 if (node.children().empty() || node.children().front() == nullptr) {
                     break;
                 }
-                const auto input = infer_schema(*node.children().front(), sources_);
+                const auto input = infer_schema(*node.children().front(), *sources_);
                 input_node_ = node.children().front().get();
                 for (const auto& field : update.fields()) {
                     check_expr(field.expr, input, false);
@@ -179,11 +178,11 @@ class Checker {
                 break;
             }
             case NodeKind::Filter: {
-                const auto& filter = static_cast<const FilterNode&>(node);
+                const auto& filter = node_cast<FilterNode>(node);
                 if (node.children().empty() || node.children().front() == nullptr) {
                     break;
                 }
-                const auto input = infer_schema(*node.children().front(), sources_);
+                const auto input = infer_schema(*node.children().front(), *sources_);
                 input_node_ = node.children().front().get();
                 check_predicate(filter.predicate(), input);
                 break;
@@ -202,7 +201,7 @@ class Checker {
         if (parent == nullptr || parent->kind() != NodeKind::Update) {
             return false;
         }
-        const auto& update = static_cast<const UpdateNode&>(*parent);
+        const auto& update = node_cast<UpdateNode>(*parent);
         bool covered = false;
         const auto scan = [&](const auto& self, const Expr& expr) -> void {
             std::visit(
@@ -256,7 +255,7 @@ class Checker {
             return;
         }
         const Node& child = *node.children().front();
-        const auto input = infer_schema(child, sources_);
+        const auto input = infer_schema(child, *sources_);
         const bool non_empty = grouped || min_row_count(child) >= 1;
         for (const auto& agg : aggregations) {
             const Needs needs = requirement(aggregate_name(agg.func));
@@ -268,7 +267,7 @@ class Checker {
             if (!agg.paired.name.empty()) {
                 what += ", " + shown(agg.paired.name);
             }
-            what += ")";
+            what += ')';
             if (needs == Needs::SeveralValues) {
                 if (!grouped && several_proved(agg, input, min_row_count(child))) {
                     continue;
@@ -388,7 +387,7 @@ class Checker {
         check_expr(predicate, input, false);
     }
 
-    const SourceSchemas& sources_;
+    const SourceSchemas* sources_;
     const Node* input_node_ = nullptr;  // the input of the fields being checked
     std::vector<std::string> found_;
 };
@@ -403,7 +402,7 @@ auto min_row_count(const Node& node) -> std::size_t {
     };
     switch (node.kind()) {
         case NodeKind::Construct: {
-            const auto& construct = static_cast<const ConstructNode&>(node);
+            const auto& construct = node_cast<ConstructNode>(node);
             if (construct.row_count().has_value()) {
                 const auto* literal = std::get_if<Literal>(&construct.row_count()->node);
                 const auto* count =
@@ -418,7 +417,7 @@ auto min_row_count(const Node& node) -> std::size_t {
         }
         case NodeKind::Aggregate:
             // One row ungrouped (over no rows too); one per group otherwise.
-            return static_cast<const AggregateNode&>(node).group_by().empty()
+            return node_cast<AggregateNode>(node).group_by().empty()
                        ? 1
                        : std::min<std::size_t>(1, child(0));
         case NodeKind::Resample:
@@ -436,8 +435,8 @@ auto min_row_count(const Node& node) -> std::size_t {
                            ? std::min(*count, child(0))
                            : std::min<std::size_t>(*count == 0 ? 0 : 1, child(0));
             };
-            return node.kind() == NodeKind::Head ? bound(static_cast<const HeadNode&>(node))
-                                                 : bound(static_cast<const TailNode&>(node));
+            return node.kind() == NodeKind::Head ? bound(node_cast<HeadNode>(node))
+                                                 : bound(node_cast<TailNode>(node));
         }
         case NodeKind::Project:
         case NodeKind::Order:
@@ -449,7 +448,7 @@ auto min_row_count(const Node& node) -> std::size_t {
         case NodeKind::Map:
             return child(0);  // a row in, a row out
         case NodeKind::Join: {
-            const auto& join = static_cast<const JoinNode&>(node);
+            const auto& join = node_cast<JoinNode>(node);
             switch (join.kind()) {
                 case JoinKind::Left:
                 case JoinKind::Asof:

@@ -41,6 +41,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/interrupt.hpp>
 #include <ibex/runtime/lazy_table.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/table_format.hpp>
@@ -65,9 +66,8 @@
 #include <mutex>
 #include <numeric>
 #include <ranges>
-// NOLINTNEXTLINE(modernize-deprecated-headers) // Required for sigaction, sigemptyset, etc
-#include <ibex/runtime/poison.hpp>
 
+// NOLINTNEXTLINE(modernize-deprecated-headers) // Required for sigaction, sigemptyset, etc
 #include <signal.h>
 #include <string_view>
 #include <type_traits>
@@ -3877,7 +3877,7 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                                                "' produced a table with no matching column");
                     }
                     column = *entry->column;
-                    validity = entry->validity;
+                    validity = entry->validity.validity();
                 } else {
                     return std::unexpected("Table constructor: expression for column '" +
                                            col_def.name +

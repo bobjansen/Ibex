@@ -638,7 +638,8 @@ auto try_metadata_alias_update(const Chunk& input, const std::vector<ir::FieldSp
     }
 
     const auto& source = view.entry(*source_position);
-    return write_direct_update(input, fields.front().alias, source.column, source.validity);
+    return write_direct_update(input, fields.front().alias, source.column,
+                               source.validity.validity());
 }
 
 auto try_literal_update(const Chunk& input, const std::vector<ir::FieldSpec>& fields)

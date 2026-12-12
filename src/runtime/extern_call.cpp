@@ -291,7 +291,7 @@ auto eval_extern_column(const ir::CallExpr& call, const Table& input, RowRange r
                     !std::holds_alternative<Column<Categorical>>(*entry->column) &&
                     *kind != ScalarKind::Decimal && column_is_kind(*entry->column, *kind)) {
                     args.push_column(std::shared_ptr<const ColumnValue>(entry->column),
-                                     entry->validity);
+                                     entry->validity.validity());
                     continue;
                 }
             }

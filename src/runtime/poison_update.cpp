@@ -136,7 +136,9 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
                     ++first;
                 }
                 if (first < end) {
-                    out.emplace(static_cast<std::uint32_t>(group[i]), *read->site_of(group[first]));
+                    if (const auto site = read->site_of(group[first])) {
+                        out.emplace(static_cast<std::uint32_t>(group[i]), *site);
+                    }
                 }
             }
         }
@@ -162,8 +164,7 @@ void poison_rows(ColumnEntry& entry, const PoisonSet& set) {
     }
     Nullness validity = entry.validity;
     if (!validity.has_value()) {
-        validity = Nullness(Nullness::Base(ValidityBitmap(column_size(*entry.column), true)),
-                            std::move(validity.poison));
+        validity.emplace(column_size(*entry.column), true);  // keeps the poison it carries
     }
     for (const auto row : set.rows) {
         validity->set(row, false);
@@ -264,7 +265,7 @@ void poison_source_rows(ColumnEntry& entry, const std::map<std::uint32_t, PanicS
 
 }  // namespace
 
-auto window_update_carrying_poison(Table source, const ir::WindowNode& window,
+auto window_update_carrying_poison(const Table& source, const ir::WindowNode& window,
                                    const ir::UpdateNode& update, const ScalarRegistry* scalars,
                                    const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {

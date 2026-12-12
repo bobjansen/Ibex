@@ -120,7 +120,7 @@ enum class FieldPoisonRule : std::uint8_t {
 /// True when `expr` holds an aggregate call (`sum`, `mean`, ...).
 [[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
 
-[[nodiscard]] auto field_poison_rule(const Expr& expr) -> FieldPoisonRule;
+[[nodiscard]] auto field_poison_rule(const Expr& top) -> FieldPoisonRule;
 
 /// `expr` without the one-argument null-propagating calls around it (casts,
 /// `abs`, ...): what `Inspecting` applies its rule to. Such a wrapper is P1,

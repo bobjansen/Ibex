@@ -75,7 +75,6 @@
 #include <ibex/parser/parser.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -1667,12 +1666,11 @@ class Parser {
             if (!scale.has_value()) {
                 return nullptr;
             }
-            ExprPtr default_value;
-            if (auto parsed = parse_cast_default(); !parsed.has_value()) {
+            auto parsed = parse_cast_default();
+            if (!parsed.has_value()) {
                 return nullptr;
-            } else {
-                default_value = std::move(*parsed);
             }
+            ExprPtr default_value = std::move(*parsed);
             if (!consume(TokenKind::RParen, "expected ')' after Decimal cast")) {
                 return nullptr;
             }
@@ -1725,7 +1723,7 @@ class Parser {
                     if (!consume(TokenKind::RParen, "expected ')' after the cast's default")) {
                         return nullptr;
                     }
-                    return cast_with_default(std::move(type_name), std::move(arg), {},
+                    return cast_with_default(type_name, std::move(arg), {},
                                              std::move(*default_value));
                 }
                 if (!consume(TokenKind::RParen, "expected ')' after cast argument")) {
@@ -1971,8 +1969,9 @@ class Parser {
 
     /// Keep a single input subtree. The cast evaluator sees both the input
     /// and conversion result and can distinguish nulls from failed casts.
-    static auto cast_with_default(std::string callee, ExprPtr value, std::vector<ExprPtr> type_args,
-                                  ExprPtr default_value) -> ExprPtr {
+    static auto cast_with_default(const std::string& callee, ExprPtr value,
+                                  std::vector<ExprPtr> type_args, ExprPtr default_value)
+        -> ExprPtr {
         CallExpr call{.callee = "__ibex_try_" + callee, .args = {}, .named_args = {}};
         call.args.push_back(std::move(value));
         for (auto& arg : type_args) {

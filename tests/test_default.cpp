@@ -364,8 +364,7 @@ TEST_CASE("sum is total: 0 over no values, and it takes no default", "[default][
     REQUIRE_FALSE(poisoned.has_value());
     CHECK(poisoned.error() == "panic: bad");
     // A correlated subquery's key with no inner rows sums to 0, as the
-    // ungrouped sum over no rows does; a sum inside a larger expression
-    // would need that value evaluated, so it is refused, as a count is.
+    // ungrouped sum over no rows does, inside a larger expression too.
     const std::string outer =
         "let o = Table { k = [1, 2, 3], lim = [0.0, 0.0, -1.0] };\n"
         "let i = Table { k = [1, 1, 2], f = [1.5, 2.5, null] };\n";
@@ -376,8 +375,22 @@ TEST_CASE("sum is total: 0 over no values, and it takes no default", "[default][
     auto compound = run(outer +
                         "o[filter lim < scalar(i[filter k == outer(k), "
                         "select { s = coalesce(sum(f), 5.0) }])];");
-    REQUIRE_FALSE(compound.has_value());
-    CHECK(compound.error().find("a sum must be the whole selected column") != std::string::npos);
+    REQUIRE(compound.has_value());
+    CHECK(values<std::int64_t>(*compound, "k") == std::vector<std::int64_t>{1, 3});
+    // The selected expression's value over no rows, for a missing key.
+    const std::string sub =
+        "let t = Table { k = [1, 2, 3], v = [5, 0, 7] };\n"
+        "let u = Table { k = [1, 1, 3], w = [4, 6, null] };\n";
+    const auto kept = [&](const std::string& select, const char* op) {
+        auto out = run(sub + "t[filter v " + op + " scalar(u[filter k == outer(k), select { " +
+                       select + " }])];");
+        REQUIRE(out.has_value());
+        return values<std::int64_t>(*out, "k");
+    };
+    CHECK(kept("m = max(w, default = 0) + 1", ">=") == std::vector<std::int64_t>{3});
+    CHECK(kept("n = count() + 1", ">=") == std::vector<std::int64_t>{1, 3});
+    CHECK(kept("m = max(w) + 1", "<") == std::vector<std::int64_t>{1});
+    CHECK(kept("m = Float64(max(w, default = -1)) * 2.0", "<") == std::vector<std::int64_t>{1});
     // `default =` has nothing to do, so it is refused like count's.
     for (const char* call : {"sum(x, default = 0)", "rolling_sum(x, default = 0)"}) {
         INFO(call);

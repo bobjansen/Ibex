@@ -5228,6 +5228,118 @@ class Lowerer {
     /// columns and the returned keys name them, for the caller's left join.
     /// Without one the subquery is a single value: the aggregate is ungrouped
     /// and the returned keys are empty, for the caller's cross join.
+    /// The value of an aggregate expression over no rows: each aggregate
+    /// replaced by its own (0 for a count or a sum, null for the others),
+    /// `nullptr` where the whole is null. An error names what cannot be
+    /// evaluated that way (an `&&`/`||` or a function over a null, which
+    /// need not stay null; a column read outside an aggregate).
+    // NOLINTNEXTLINE(misc-no-recursion)
+    [[nodiscard]] auto value_over_no_rows(const Expr& expr) const
+        -> std::expected<ExprPtr, std::string> {
+        const auto literal = [](decltype(LiteralExpr::value) value) {
+            auto out = std::make_unique<Expr>();
+            out->node = LiteralExpr{.value = std::move(value)};
+            return out;
+        };
+        if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
+            return value_over_no_rows(*group->expr);
+        }
+        if (std::holds_alternative<LiteralExpr>(expr.node)) {
+            return clone_expr(expr);
+        }
+        if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
+            if (ident->lexical) {
+                return clone_expr(expr);
+            }
+            return std::unexpected("it reads `" + ident->name + "` outside an aggregate");
+        }
+        if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
+            if (call->callee == "count" || call->callee == "count_distinct" ||
+                call->callee == "sum") {
+                return literal(std::int64_t{0});
+            }
+            if (parse_agg_func(call->callee).has_value()) {
+                return ExprPtr{};  // null over no rows
+            }
+            if (aggregate_udf_body(call->callee) != nullptr) {
+                return std::unexpected("it calls the aggregate function `" + call->callee + "`");
+            }
+            if (!expr_contains_builtin_aggregate(expr)) {
+                return clone_expr(expr);  // a constant (a default, `panic(..)`)
+            }
+            auto out = std::make_unique<Expr>();
+            CallExpr evaluated{.callee = call->callee, .args = {}, .named_args = {}};
+            for (const auto& arg : call->args) {
+                auto value = value_over_no_rows(*arg);
+                if (!value.has_value()) {
+                    return value;
+                }
+                if (call->callee == "coalesce") {
+                    // The first argument that is not null over no rows.
+                    if (*value != nullptr) {
+                        return value;
+                    }
+                    continue;
+                }
+                if (*value == nullptr) {
+                    if (ir::scalar_null_behavior(call->callee) == ir::NullBehavior::Propagates) {
+                        return ExprPtr{};  // a null argument makes the call null
+                    }
+                    return std::unexpected("`" + call->callee +
+                                           "` would be applied to an aggregate that is null over "
+                                           "no rows");
+                }
+                evaluated.args.push_back(std::move(*value));
+            }
+            if (call->callee == "coalesce") {
+                return ExprPtr{};
+            }
+            for (const auto& named : call->named_args) {
+                evaluated.named_args.push_back(
+                    NamedArg{.name = named.name, .value = clone_expr(*named.value)});
+            }
+            out->node = std::move(evaluated);
+            return out;
+        }
+        if (const auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
+            auto value = value_over_no_rows(*unary->expr);
+            if (!value.has_value()) {
+                return value;
+            }
+            if (*value == nullptr) {
+                if (unary->op == UnaryOp::IsNull || unary->op == UnaryOp::IsNotNull) {
+                    return literal(unary->op == UnaryOp::IsNull);
+                }
+                return ExprPtr{};
+            }
+            auto out = std::make_unique<Expr>();
+            out->node = UnaryExpr{.op = unary->op, .expr = std::move(*value)};
+            return out;
+        }
+        if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
+            auto left = value_over_no_rows(*binary->left);
+            if (!left.has_value()) {
+                return left;
+            }
+            auto right = value_over_no_rows(*binary->right);
+            if (!right.has_value()) {
+                return right;
+            }
+            if (*left == nullptr || *right == nullptr) {
+                if (binary->op == BinaryOp::And || binary->op == BinaryOp::Or) {
+                    return std::unexpected(
+                        "an `&&`/`||` reads an aggregate that is null over no rows");
+                }
+                return ExprPtr{};  // arithmetic and comparison keep a null
+            }
+            auto out = std::make_unique<Expr>();
+            out->node =
+                BinaryExpr{.op = binary->op, .left = std::move(*left), .right = std::move(*right)};
+            return out;
+        }
+        return std::unexpected("it is not an arithmetic, call or comparison expression");
+    }
+
     auto lower_scalar_subquery(const CallExpr& call, const ir::Node& outer_input,
                                const std::string& alias)
         -> std::expected<ScalarSubqueryPlan, LowerError> {
@@ -5277,37 +5389,23 @@ class Lowerer {
             return std::unexpected(LowerError{
                 .message = "outer(): a capture may appear only in the subquery's filter clause"});
         }
-        // Over no rows a count and a sum are 0 and every other aggregate is
-        // null. A key with no inner rows reaches the caller's left join as a
-        // missing group, i.e. null, so a count or a sum must be patched back
-        // to 0 there. Only a bare one is: inside a larger expression
-        // (`count() + 1`, `coalesce(sum(x), 5)`) the value over no rows would
-        // have to be evaluated, not assumed.
-        const Expr& selected = unwrap_group(*aggregate.expr);
-        const bool counts = as_call(selected, "count") != nullptr ||
-                            as_call(selected, "count_distinct") != nullptr ||
-                            as_call(selected, "sum") != nullptr;
-        if (!counts &&
-            (contains_call(selected, "count") || contains_call(selected, "count_distinct"))) {
-            return std::unexpected(
-                LowerError{.message = "scalar(): a count must be the whole selected column, e.g. "
-                                      "`select { n = count() }`, not part of a larger expression"});
-        }
-        if (!counts && contains_call(selected, "sum")) {
-            return std::unexpected(
-                LowerError{.message = "scalar(): a sum must be the whole selected column, e.g. "
-                                      "`select { s = sum(x) }`, not part of a larger expression"});
+        // A key with no inner rows reaches the caller's left join as a
+        // missing group, i.e. null, so the selected column's value over no
+        // rows is patched in there: `select { n = count() + 1 }` is 1,
+        // `select { m = max(w, default = 0) }` is 0. It is the selected
+        // expression with each aggregate replaced by its own value over no
+        // rows (0 for a count or a sum, null for the rest); null needs no
+        // patch.
+        auto over_no_rows = value_over_no_rows(*aggregate.expr);
+        if (!over_no_rows.has_value()) {
+            return std::unexpected(LowerError{
+                .message = "scalar(): " + over_no_rows.error() +
+                           ", so the subquery's value where no inner row matches is not known; "
+                           "give each aggregate a `default =` instead"});
         }
         std::optional<ir::Expr> empty_value;
-        if (counts) {
-            empty_value = ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}};
-        } else if (const auto* defaulted = as_call(selected, "coalesce");
-                   defaulted != nullptr && defaulted->args.size() == 2 &&
-                   !expr_contains_builtin_aggregate(*defaulted->args[1])) {
-            // `agg(x, default = d)`, i.e. `coalesce(agg(x), d)`: over no rows
-            // the aggregate is null, so the value is `d` (a constant: it
-            // reads no column).
-            auto fallback = lower_expr_to_ir(*defaulted->args[1]);
+        if (*over_no_rows != nullptr) {
+            auto fallback = lower_expr_to_ir(**over_no_rows);
             if (!fallback.has_value()) {
                 return std::unexpected(fallback.error());
             }
@@ -5315,8 +5413,9 @@ class Lowerer {
             ir::collect_expr_columns(*fallback, read);
             if (std::ranges::any_of(read, [](const ir::ColumnRef& ref) { return !ref.lexical; })) {
                 return std::unexpected(LowerError{
-                    .message = "scalar(): the subquery's default must be a constant; it is the "
-                               "value where no inner row matches"});
+                    .message = "scalar(): the subquery's value over no rows must be a constant "
+                               "(a default reads no column); it is the value where no inner row "
+                               "matches"});
             }
             empty_value = std::move(*fallback);
         }

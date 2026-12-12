@@ -943,6 +943,10 @@ ungrouped, would stop compiling. Staged:
      correlated subquery's missing keys were null even when the aggregate
      had a default (only a bare count was patched to 0); the left join's
      missing groups now take the selected column's value over no rows.
+     Since 2026-12-12 that value is computed from the whole selected
+     expression (`max(w, default = 0) + 1` is 1, `count() + 1` is 1), each
+     aggregate replaced by its value over no rows; an expression whose value
+     cannot be decided that way (`&&` over a null) is refused.
    - Tests: test_default.cpp; parity `lag_default`, `panic_lag_default(_keeps)`,
      `cast_default`, `panic_cast_default_keeps`, `scalar_default`,
      `panic_scalar_default_keeps`, `rolling_default`, `decimal_date_default`,

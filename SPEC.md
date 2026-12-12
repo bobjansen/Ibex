@@ -2790,12 +2790,15 @@ single row. That is also why a source used by both the outer query and the
 subquery should be bound once (`let partsupp = parquet::read(...)`) and named
 twice — one binding is one read.
 
-**Empty inputs.** A subquery over no rows has the value its aggregate has over
-no rows (Section 7.1): `0` for `count()`, `count(col)`, `count_distinct(col)`
-and `sum(col)`, null for every other aggregate (or its `default =`). That holds both for an uncorrelated subquery
-whose input is empty and for an outer row whose captured key matches no inner
-row. A comparison against null is never true, so such a row is dropped. A
-comparison against a count of `0` is an ordinary comparison:
+**Empty inputs.** A subquery over no rows has the value its selected
+expression has over no rows (Section 7.1), each aggregate in it taking its
+own: `0` for `count()`, `count(col)`, `count_distinct(col)` and `sum(col)`,
+its `default =` where it has one, and null otherwise. So
+`select { m = max(w, default = 0) + 1 }` is `1` and
+`select { m = max(w) + 1 }` is null. That holds both for an uncorrelated
+subquery whose input is empty and for an outer row whose captured key matches
+no inner row. A comparison against null is never true, so such a row is
+dropped. A comparison against a count of `0` is an ordinary comparison:
 
 ```ibex
 // Parts nobody supplies: kept, because their count is 0, not null.
@@ -2803,11 +2806,13 @@ part[filter 0 == scalar(supply[filter ps_partkey == outer(p_partkey), select { n
 ```
 
 This is SQL's scalar-subquery behaviour, except that a sum over no rows is `0`
-(SQL's is null). A count or a sum must be the whole selected column:
-`select { n = count() + 1 }` and `select { s = coalesce(sum(x), 5) }` are
-rejected, because a key with no inner rows reaches the decorrelated plan as a
-missing group, and only a bare count's or sum's value over no rows is known
-there.
+(SQL's is null). A key with no inner rows reaches the decorrelated plan as a
+missing group, so its value is computed from the expression: arithmetic,
+comparisons and null-propagating functions over a null are null, `coalesce`
+takes its first argument that is not, and `is_null` answers. An expression
+whose value over no rows this cannot decide (an `&&` or `||` over a null, a
+function that handles null itself, a column read outside an aggregate) is
+rejected; give each aggregate a `default =` instead.
 
 **Result schema.** The subquery's value is not a column of the result. A filter
 yields the rows it kept, never a wider table. Naming the columns that stay is

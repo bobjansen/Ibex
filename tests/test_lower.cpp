@@ -1108,6 +1108,40 @@ write(Table { x = [1] }, "out");
     REQUIRE_FALSE(parser::lower_script(empty).has_value());
 }
 
+TEST_CASE("lower_script checks a resource fn body for calls without an answer",
+          "[parser][lower][resource]") {
+    // Both the earlier statement and the value of the body.
+    auto lowered = lower_resource_script(R"IBEX(
+fn digest(mutable db: Conn) -> DataFrame {
+    let d = load(db, "select 1");
+    d[select { lo = min(x) }, by g];
+    d[select { hi = max(x) }, by g];
+}
+let db = open("file:x");
+let s = digest(db);
+s;
+)IBEX");
+    const std::string why = lowered.has_value() ? std::string() : lowered.error().message;
+    INFO(why);
+    REQUIRE(lowered.has_value());
+    REQUIRE(lowered->warnings.size() == 2);
+    CHECK(lowered->warnings[0].starts_with("min(x) may have no answer"));
+    CHECK(lowered->warnings[1].starts_with("max(x) may have no answer"));
+
+    auto stated = lower_resource_script(R"IBEX(
+fn digest(mutable db: Conn) -> DataFrame {
+    let d = load(db, "select 1");
+    d[select { lo = min(x, default = null) }, by g];
+    d[select { hi = max(x, default = null) }, by g];
+}
+let db = open("file:x");
+let s = digest(db);
+s;
+)IBEX");
+    REQUIRE(stated.has_value());
+    CHECK(stated->warnings.empty());
+}
+
 TEST_CASE("lower_script lowers a resource fn as a function of the program",
           "[parser][lower][resource]") {
     auto lowered = lower_resource_script(R"IBEX(

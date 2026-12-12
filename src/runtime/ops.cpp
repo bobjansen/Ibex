@@ -922,11 +922,11 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
         auto& validity = dst.columns[ci].validity;
         if (null) {
             if (!validity.has_value()) {
-                validity = runtime::Nullness::fresh(runtime::ValidityBitmap(prev_size, true));
+                validity.emplace(prev_size, true);
             }
-            validity.value().push_back(false);
+            validity->push_back(false);
         } else if (validity.has_value()) {
-            validity.value().push_back(true);
+            validity->push_back(true);
         }
     }
 }

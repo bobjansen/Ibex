@@ -117,10 +117,14 @@ void zero_fill_sums(std::vector<ColumnEntry>& columns,
             continue;
         }
         const auto entry = std::ranges::find(columns, spec.alias, &ColumnEntry::name);
-        if (entry == columns.end() || !entry->validity.has_value()) {
+        if (entry == columns.end()) {
             continue;
         }
-        const ValidityBitmap& validity = *entry->validity;
+        const std::optional<ValidityBitmap>& present = entry->validity.validity();
+        if (!present.has_value()) {
+            continue;
+        }
+        const ValidityBitmap& validity = *present;
         const PoisonPtr& poison = entry->validity.poison;
         const std::size_t rows = validity.size();
         bool any_null = false;
@@ -142,7 +146,7 @@ void zero_fill_sums(std::vector<ColumnEntry>& columns,
         std::visit(
             [&](auto& col) {
                 using Col = std::decay_t<decltype(col)>;
-                using T = typename Col::value_type;
+                using T = Col::value_type;
                 if constexpr (std::is_same_v<T, std::int64_t> || std::is_same_v<T, double> ||
                               std::is_same_v<T, Decimal>) {
                     for (std::size_t r = 0; r < rows; ++r) {

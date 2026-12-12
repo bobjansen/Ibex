@@ -12,7 +12,6 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>

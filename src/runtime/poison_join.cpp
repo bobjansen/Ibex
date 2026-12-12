@@ -20,6 +20,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -45,12 +46,8 @@ constexpr const char* kLeftRow = "\x1fpoison_left_row";
 constexpr const char* kRightRow = "\x1fpoison_right_row";
 
 auto has_poison(const Table& table) -> bool {
-    for (const auto& entry : table.columns) {
-        if (entry.validity.poisoned()) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(table.columns,
+                               [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
 }
 
 /// `table` with its poison set aside (returned per column) and, when it held

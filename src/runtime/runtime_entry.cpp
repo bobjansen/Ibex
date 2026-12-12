@@ -1345,8 +1345,7 @@ auto build_poison_window(const ir::WindowNode& window, const TableRegistry& regi
     if (!source.has_value()) {
         return std::unexpected(std::move(source.error()));
     }
-    auto output =
-        window_update_carrying_poison(std::move(*source), window, update, scalars, externs, exec);
+    auto output = window_update_carrying_poison(*source, window, update, scalars, externs, exec);
     if (!output.has_value()) {
         return std::unexpected(std::move(output.error()));
     }

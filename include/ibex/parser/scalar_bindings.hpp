@@ -70,6 +70,25 @@ struct ScalarBindingSet {
         lit->value);
 }
 
+/// The literal under a unary minus (`-3`), unsigned: `default = -3`'s magnitude.
+[[nodiscard]] inline auto negated_literal_from_ast(const Expr& expr) -> std::optional<ir::Literal> {
+    const auto* negated = std::get_if<UnaryExpr>(&expr.node);
+    if (negated == nullptr || negated->op != UnaryOp::Negate || !negated->expr) {
+        return std::nullopt;
+    }
+    return ir_literal_from_ast(*negated->expr);
+}
+
+/// The message of `panic("..")` as a literal, when `expr` has that shape.
+[[nodiscard]] inline auto panic_message_from_ast(const Expr& expr) -> std::optional<ir::Literal> {
+    const auto* call = std::get_if<CallExpr>(&expr.node);
+    if (call == nullptr || !call->named_args.empty() || call->callee != "panic" ||
+        call->args.size() != 1) {
+        return std::nullopt;
+    }
+    return ir_literal_from_ast(*call->args.front());
+}
+
 [[nodiscard]] inline auto ast_column_name(const Expr& expr) -> std::optional<std::string> {
     if (const auto* id = std::get_if<IdentifierExpr>(&expr.node)) {
         return id->name;
@@ -157,10 +176,9 @@ struct DeferredWrap {
         const Expr& given = *named.value;
         if (auto lit = ir_literal_from_ast(given); lit.has_value()) {
             fallback = ir::Expr{.node = std::move(*lit)};
-        } else if (const auto* negated = std::get_if<UnaryExpr>(&given.node);
-                   negated != nullptr && negated->op == UnaryOp::Negate && negated->expr &&
-                   ir_literal_from_ast(*negated->expr).has_value()) {
-            auto magnitude = *ir_literal_from_ast(*negated->expr);
+        } else if (auto magnitude_opt = negated_literal_from_ast(given);
+                   magnitude_opt.has_value()) {
+            auto magnitude = std::move(*magnitude_opt);
             if (auto* i = std::get_if<std::int64_t>(&magnitude.value)) {
                 *i = -*i;
             } else if (auto* d = std::get_if<double>(&magnitude.value)) {
@@ -171,15 +189,13 @@ struct DeferredWrap {
             }
             fallback = ir::Expr{.node = std::move(magnitude)};
         } else if (const auto* call = std::get_if<CallExpr>(&given.node);
-                   call != nullptr && call->named_args.empty() &&
-                   ((call->callee == "__null" && call->args.empty()) ||
-                    (call->callee == "panic" && call->args.size() == 1 &&
-                     ir_literal_from_ast(*call->args.front()).has_value()))) {
-            ir::CallExpr lowered{.callee = call->callee, .args = {}, .named_args = {}};
-            if (!call->args.empty()) {
-                lowered.args.emplace_back(
-                    ir::Expr{.node = *ir_literal_from_ast(*call->args.front())});
-            }
+                   call != nullptr && call->named_args.empty() && call->callee == "__null" &&
+                   call->args.empty()) {
+            fallback = ir::Expr{
+                .node = ir::CallExpr{.callee = call->callee, .args = {}, .named_args = {}}};
+        } else if (auto message = panic_message_from_ast(given); message.has_value()) {
+            ir::CallExpr lowered{.callee = "panic", .args = {}, .named_args = {}};
+            lowered.args.emplace_back(ir::Expr{.node = std::move(*message)});
             fallback = ir::Expr{.node = std::move(lowered)};
         } else {
             return Ret{std::unexpected(

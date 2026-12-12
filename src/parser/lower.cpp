@@ -2460,6 +2460,9 @@ class Lowerer {
                                       .position = position});
                     continue;
                 }
+                if (last_expr) {
+                    discarded_exprs_.push_back(std::move(last_expr));
+                }
                 last_expr = std::move(value.value());
             }
         }
@@ -2502,6 +2505,7 @@ class Lowerer {
             .return_call = std::move(return_call_),
             .return_expr = std::move(return_expr_),
             .functions = {},
+            .discarded = std::move(discarded_exprs_),
             .warnings = {}};
     }
 
@@ -7341,6 +7345,8 @@ class Lowerer {
     std::vector<ir::NodePtr> preamble_calls_;
     std::vector<std::size_t> preamble_positions_;
     std::vector<std::optional<CallBind>> preamble_binds_;
+    /// Table expressions a later statement replaced as the script's value.
+    std::vector<ir::NodePtr> discarded_exprs_;
     std::size_t synthetic_counter_ = 0;
     std::optional<ResourceFunctions> resource_functions_;
     /// Names bound to a fitted model (`let m = df[model { ... }]`), as of the
@@ -7468,23 +7474,45 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     ir::OptimizationStats optimization_stats;
     // Partial calls without a fallback, on the plans as lowered (the
     // optimizer's fusions hide the `coalesce` a default became).
-    const auto warn_about = [&](const ir::Node& plan) {
-        for (auto& warning : ir::calls_without_answer(plan, source_schemas)) {
-            lowered->warnings.push_back(std::move(warning));
+    // One script's plans in the order it runs them: each shared binding sees
+    // the schemas of those before it, then the sinks, the statements a
+    // compiled program does not give (checked, not run), and the value.
+    const auto lint_script = [&](const ScriptPlan& script, ir::SourceSchemas schemas) {
+        const auto warn_with = [&](const ir::Node& plan) {
+            for (auto& warning : ir::calls_without_answer(plan, schemas)) {
+                lowered->warnings.push_back(std::move(warning));
+            }
+        };
+        for (const auto& shared : script.shared_bindings) {
+            if (shared.plan != nullptr) {
+                warn_with(*shared.plan);
+                schemas.insert_or_assign(shared.name, ir::infer_schema(*shared.plan, schemas));
+            }
+        }
+        for (const auto& sink : script.sinks) {
+            if (sink.input != nullptr) {
+                warn_with(*sink.input);
+            }
+        }
+        for (const auto& plan : script.discarded) {
+            if (plan != nullptr) {
+                warn_with(*plan);
+            }
+        }
+        for (const auto* plan : {script.result.get(), script.return_call.get()}) {
+            if (plan != nullptr) {
+                warn_with(*plan);
+            }
         }
     };
-    for (const auto& shared : lowered->shared_bindings) {
-        if (shared.plan != nullptr) {
-            warn_about(*shared.plan);
+    lint_script(*lowered, source_schemas);
+    lowered->discarded.clear();
+    // A resource `fn` body is a script of its own: it sees the program's
+    // sources, and its parameters are unknown (so maybe null).
+    for (const auto& function : lowered->functions) {
+        if (function != nullptr) {
+            lint_script(function->body, source_schemas);
         }
-    }
-    for (const auto& sink : lowered->sinks) {
-        if (sink.input != nullptr) {
-            warn_about(*sink.input);
-        }
-    }
-    if (lowered->result != nullptr) {
-        warn_about(*lowered->result);
     }
     for (auto& shared : lowered->shared_bindings) {
         if (auto err = ir::check_column_refs(*shared.plan, source_schemas)) {

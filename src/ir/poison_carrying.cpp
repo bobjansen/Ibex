@@ -184,7 +184,7 @@ auto without_panics(const Expr& expr) -> Expr {
     if (const auto* call = std::get_if<CallExpr>(&out.node);
         call != nullptr && call->callee == "coalesce" && call->args.size() == 1 &&
         call->args.front() != nullptr) {
-        return Expr(*call->args.front());  // coalesce(x) is x
+        return {*call->args.front()};  // coalesce(x) is x
     }
     return out;
 }
@@ -495,9 +495,9 @@ auto carries_row_poison(const Node& node) -> bool {
         case NodeKind::Rename:
             return true;
         case NodeKind::Order:
-            return !static_cast<const OrderNode&>(node).keys().empty();
+            return !node_cast<OrderNode>(node).keys().empty();
         case NodeKind::Update: {
-            const auto& update = static_cast<const UpdateNode&>(node);
+            const auto& update = node_cast<UpdateNode>(node);
             return update.group_by().empty() && update.guard() == nullptr &&
                    update.tuple_fields().empty() &&
                    std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
@@ -516,7 +516,7 @@ void mark(Node& node, const Allowed& allowed) {
         case NodeKind::Project: {
             // A dropped column is never read; a kept one is allowed if the
             // consumers above allow it.
-            const auto& project = static_cast<const ProjectNode&>(node);
+            const auto& project = node_cast<ProjectNode>(node);
             below = Allowed::everything();
             for (const auto& column : project.columns()) {
                 if (!allowed.allows(column.name)) {
@@ -526,7 +526,7 @@ void mark(Node& node, const Allowed& allowed) {
             break;
         }
         case NodeKind::Rename: {
-            const auto& rename = static_cast<const RenameNode&>(node);
+            const auto& rename = node_cast<RenameNode>(node);
             below = allowed;
             for (const auto& spec : rename.renames()) {
                 below.permit(spec.new_name);  // overwritten by the rename
@@ -544,7 +544,7 @@ void mark(Node& node, const Allowed& allowed) {
             // A row whose predicate is poisoned is kept as a poisoned row
             // when the consumers carry row poison; otherwise the predicate's
             // poison is collected.
-            auto& filter = static_cast<FilterNode&>(node);
+            auto& filter = node_cast<FilterNode>(node);
             below = allowed;
             const auto rule = field_poison_rule(filter.predicate());
             const bool passes_on = rule == FieldPoisonRule::Transparent ||
@@ -562,7 +562,7 @@ void mark(Node& node, const Allowed& allowed) {
             // A sort moves each row's poison with it; the keys decide the
             // order, so they are collected. A bare `order` sorts by every
             // column.
-            const auto& keys = static_cast<const OrderNode&>(node).keys();
+            const auto& keys = node_cast<OrderNode>(node).keys();
             if (keys.empty()) {
                 break;
             }
@@ -590,10 +590,10 @@ void mark(Node& node, const Allowed& allowed) {
             // Rows kept by position keep their poison. Group keys decide
             // which rows are kept, so they are collected.
             const bool head = node.kind() == NodeKind::Head;
-            const auto& count = head ? static_cast<const HeadNode&>(node).count_expr()
-                                     : static_cast<const TailNode&>(node).count_expr();
-            const auto& group_by = head ? static_cast<const HeadNode&>(node).group_by()
-                                        : static_cast<const TailNode&>(node).group_by();
+            const auto& count = head ? node_cast<HeadNode>(node).count_expr()
+                                     : node_cast<TailNode>(node).count_expr();
+            const auto& group_by =
+                head ? node_cast<HeadNode>(node).group_by() : node_cast<TailNode>(node).group_by();
             below = allowed;
             forbid_reads(count, below);
             for (const auto& key : group_by) {
@@ -605,15 +605,15 @@ void mark(Node& node, const Allowed& allowed) {
         case NodeKind::FilterTail: {
             below = allowed;
             forbid_reads(node.kind() == NodeKind::FilterHead
-                             ? static_cast<const FilterHeadNode&>(node).predicate()
-                             : static_cast<const FilterTailNode&>(node).predicate(),
+                             ? node_cast<FilterHeadNode>(node).predicate()
+                             : node_cast<FilterTailNode>(node).predicate(),
                          below);
             break;
         }
         case NodeKind::TopK: {
             // A sort and a head: the order keys and the group keys decide
             // which rows are kept, so they are collected.
-            const auto& topk = static_cast<const TopKNode&>(node);
+            const auto& topk = node_cast<TopKNode>(node);
             if (topk.keys().empty()) {
                 break;  // sorts by every column
             }
@@ -627,7 +627,7 @@ void mark(Node& node, const Allowed& allowed) {
             break;
         }
         case NodeKind::Update: {
-            auto& update = static_cast<UpdateNode&>(node);
+            auto& update = node_cast<UpdateNode>(node);
             if (!update.tuple_fields().empty() || update.guard() != nullptr) {
                 break;  // tuple and guarded updates do not carry poison yet
             }
@@ -637,13 +637,13 @@ void mark(Node& node, const Allowed& allowed) {
         case NodeKind::Window: {
             // A `window` clause over its update: the update's fields are
             // evaluated over each row's window (`window_update_carrying_poison`).
-            const auto& window = static_cast<const WindowNode&>(node);
+            const auto& window = node_cast<WindowNode>(node);
             auto& children = node.mutable_children();
             if (children.size() != 1 || children.front() == nullptr ||
                 children.front()->kind() != NodeKind::Update) {
                 break;
             }
-            auto& update = static_cast<UpdateNode&>(*children.front());
+            auto& update = node_cast<UpdateNode>(*children.front());
             if (!update.tuple_fields().empty() || update.guard() != nullptr) {
                 break;
             }
@@ -668,14 +668,14 @@ void mark(Node& node, const Allowed& allowed) {
             return;
         }
         case NodeKind::Aggregate: {
-            const auto& aggregate = static_cast<const AggregateNode&>(node);
+            const auto& aggregate = node_cast<AggregateNode>(node);
             below = mark_aggregations(aggregate.aggregations(), aggregate.group_by(), allowed);
             break;
         }
         case NodeKind::Resample: {
             // An aggregate with the bucket start as one more key. The time
             // index cannot be updated, so it holds no poison to forbid.
-            const auto& resample = static_cast<const ResampleNode&>(node);
+            const auto& resample = node_cast<ResampleNode>(node);
             below = mark_aggregations(resample.aggregations(), resample.group_by(), allowed);
             break;
         }
@@ -685,7 +685,7 @@ void mark(Node& node, const Allowed& allowed) {
             // matches, so it is collected. Under a suffix clause an input
             // column's output name is its own or the suffixed one, depending
             // on a collision this pass cannot see: both must be allowed.
-            auto& join = static_cast<JoinNode&>(node);
+            auto& join = node_cast<JoinNode>(node);
             const bool right_out = join.kind() != JoinKind::Semi && join.kind() != JoinKind::Anti;
             const auto& suffix = join.suffix();
             const auto side = [&](const std::string& tail) {
@@ -757,14 +757,14 @@ void mark(Node& node, const Allowed& allowed) {
             // collected where it is scanned.
             ScanNode::PoisonAllowance allowance{.all_except = allowed.all_except, .names = {}};
             allowance.names.assign(allowed.names.begin(), allowed.names.end());
-            static_cast<ScanNode&>(node).set_poison_allowance(std::move(allowance));
+            node_cast<ScanNode>(node).set_poison_allowance(std::move(allowance));
             return;
         }
         case NodeKind::Construct: {
             // A literal is a source too, under the testing hook.
             ScanNode::PoisonAllowance allowance{.all_except = allowed.all_except, .names = {}};
             allowance.names.assign(allowed.names.begin(), allowed.names.end());
-            static_cast<ConstructNode&>(node).set_poison_allowance(std::move(allowance));
+            node_cast<ConstructNode>(node).set_poison_allowance(std::move(allowance));
             return;
         }
         default:
@@ -797,7 +797,7 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
     switch (node.kind()) {
         case NodeKind::Scan: {
             // The source's poisoned columns this scan passes on.
-            const auto& scan = static_cast<const ScanNode&>(node);
+            const auto& scan = node_cast<ScanNode>(node);
             std::set<std::string> out;
             if (sources != nullptr) {
                 if (const auto it = sources->find(scan.source_name()); it != sources->end()) {
@@ -819,7 +819,7 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
         }
         case NodeKind::Construct: {
             std::set<std::string> out;
-            const auto& construct = static_cast<const ConstructNode&>(node);
+            const auto& construct = node_cast<ConstructNode>(node);
             if (sources != nullptr && sources->contains(kLiteralSources)) {
                 for (const auto& column : construct.columns()) {
                     if (column.expr_node == nullptr &&
@@ -831,7 +831,7 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
             return out;
         }
         case NodeKind::Filter: {
-            auto& filter = static_cast<FilterNode&>(node);
+            auto& filter = node_cast<FilterNode>(node);
             if (filter.carry_row_poison()) {
                 std::vector<ColumnRef> refs;
                 collect_expr_columns(filter.predicate(), refs);
@@ -853,17 +853,17 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
         case NodeKind::FilterTail:
             return input;
         case NodeKind::TopK:
-            static_cast<TopKNode&>(node).set_carry_poison(!input.empty());
+            node_cast<TopKNode>(node).set_carry_poison(!input.empty());
             return input;
         case NodeKind::Window: {
             // The update below settled its fields; what may be poisoned
             // above is what it passes on.
-            static_cast<WindowNode&>(node).set_carry_poison(!input.empty());
+            node_cast<WindowNode>(node).set_carry_poison(!input.empty());
             return input;
         }
         case NodeKind::Project: {
             std::set<std::string> out;
-            auto& project = static_cast<ProjectNode&>(node);
+            auto& project = node_cast<ProjectNode>(node);
             if (input.contains(kRowPoisonColumn) &&
                 std::ranges::none_of(project.columns(), [](const ColumnRef& column) {
                     return column.name == kRowPoisonColumn;
@@ -879,7 +879,7 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
             return out;
         }
         case NodeKind::Rename: {
-            const auto& rename = static_cast<const RenameNode&>(node);
+            const auto& rename = node_cast<RenameNode>(node);
             std::set<std::string> out = input;
             for (const auto& spec : rename.renames()) {
                 out.erase(spec.old_name);
@@ -893,7 +893,7 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
             return out;
         }
         case NodeKind::Update: {
-            auto& update = static_cast<UpdateNode&>(node);
+            auto& update = node_cast<UpdateNode>(node);
             std::set<std::string> out = input;
             for (auto& field : update.mutable_fields()) {
                 if (field.carry_poison && !contains_panic(field.expr)) {
@@ -921,9 +921,8 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
         case NodeKind::Aggregate:
         case NodeKind::Resample: {
             const bool resample = node.kind() == NodeKind::Resample;
-            const auto& aggregations = resample
-                                           ? static_cast<const ResampleNode&>(node).aggregations()
-                                           : static_cast<const AggregateNode&>(node).aggregations();
+            const auto& aggregations = resample ? node_cast<ResampleNode>(node).aggregations()
+                                                : node_cast<AggregateNode>(node).aggregations();
             std::set<std::string> out;
             for (const auto& spec : aggregations) {
                 if (input.contains(spec.column.name) || input.contains(spec.paired.name)) {
@@ -931,12 +930,12 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
                 }
             }
             if (!resample) {
-                static_cast<AggregateNode&>(node).set_carry_poison(!out.empty());
+                node_cast<AggregateNode>(node).set_carry_poison(!out.empty());
             }
             return out;
         }
         case NodeKind::Join: {
-            auto& join = static_cast<JoinNode&>(node);
+            auto& join = node_cast<JoinNode>(node);
             const bool right_out = join.kind() != JoinKind::Semi && join.kind() != JoinKind::Anti;
             const auto& suffix = join.suffix();
             std::set<std::string> out;
@@ -977,7 +976,7 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
 auto may_hold_poison(const Node& plan, const std::set<std::string>& poisoned, bool literals)
     -> bool {
     if (plan.kind() == NodeKind::Scan &&
-        poisoned.contains(static_cast<const ScanNode&>(plan).source_name())) {
+        poisoned.contains(node_cast<ScanNode>(plan).source_name())) {
         return true;
     }
     if (literals && plan.kind() == NodeKind::Construct) {
@@ -998,16 +997,16 @@ auto plan_contains_panic(const Node& plan) -> bool {
     bool found = false;
     switch (plan.kind()) {
         case NodeKind::Filter:
-            found = contains_panic(static_cast<const FilterNode&>(plan).predicate());
+            found = contains_panic(node_cast<FilterNode>(plan).predicate());
             break;
         case NodeKind::FilterHead:
-            found = contains_panic(static_cast<const FilterHeadNode&>(plan).predicate());
+            found = contains_panic(node_cast<FilterHeadNode>(plan).predicate());
             break;
         case NodeKind::FilterTail:
-            found = contains_panic(static_cast<const FilterTailNode&>(plan).predicate());
+            found = contains_panic(node_cast<FilterTailNode>(plan).predicate());
             break;
         case NodeKind::Update: {
-            const auto& update = static_cast<const UpdateNode&>(plan);
+            const auto& update = node_cast<UpdateNode>(plan);
             found =
                 std::ranges::any_of(update.fields(),
                                     [](const FieldSpec& f) { return contains_panic(f.expr); }) ||
@@ -1018,15 +1017,15 @@ auto plan_contains_panic(const Node& plan) -> bool {
             break;
         }
         case NodeKind::Join: {
-            const auto& predicate = static_cast<const JoinNode&>(plan).predicate();
+            const auto& predicate = node_cast<JoinNode>(plan).predicate();
             found = predicate.has_value() && contains_panic(*predicate);
             break;
         }
         case NodeKind::ExternCall:
-            found = any(static_cast<const ExternCallNode&>(plan).args());
+            found = any(node_cast<ExternCallNode>(plan).args());
             break;
         case NodeKind::Map:
-            found = std::ranges::any_of(static_cast<const MapNode&>(plan).fields(),
+            found = std::ranges::any_of(node_cast<MapNode>(plan).fields(),
                                         [](const FieldSpec& f) { return contains_panic(f.expr); });
             break;
         default:

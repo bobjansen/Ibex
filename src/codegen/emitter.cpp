@@ -33,17 +33,17 @@ auto escape_string(const std::string& s) -> std::string {
     std::string out;
     out.reserve(s.size());
     for (const char c : s) {
-        if (c == '"')
+        if (c == '"') {
             out += "\\\"";
-        else if (c == '\\')
+        } else if (c == '\\') {
             out += "\\\\";
-        else if (c == '\n')
+        } else if (c == '\n') {
             out += "\\n";
-        else if (c == '\r')
+        } else if (c == '\r') {
             out += "\\r";
-        else if (c == '\t')
+        } else if (c == '\t') {
             out += "\\t";
-        else if (static_cast<unsigned char>(c) < 0x20) {
+        } else if (static_cast<unsigned char>(c) < 0x20) {
             // Octal, which cannot run into the next character as hex would
             // (the hidden row-poison column's name starts with \x1f).
             const auto u = static_cast<unsigned char>(c);
@@ -51,8 +51,9 @@ auto escape_string(const std::string& s) -> std::string {
             out += static_cast<char>('0' + ((u >> 6U) & 7U));
             out += static_cast<char>('0' + ((u >> 3U) & 7U));
             out += static_cast<char>('0' + (u & 7U));
-        } else
+        } else {
             out += c;
+        }
     }
     return out;
 }

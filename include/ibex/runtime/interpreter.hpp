@@ -445,8 +445,9 @@ class Nullness : public std::optional<ValidityBitmap> {
     PoisonPtr poison;
 
     Nullness() = default;
-    // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions): "all valid".
-    Nullness(std::nullopt_t) noexcept {}
+    // Implicit on purpose: `std::nullopt` spells "all valid".
+    // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions,misc-explicit-constructor,cppcoreguidelines-explicit-constructor)
+    Nullness(std::nullopt_t /*all_valid*/) noexcept {}
     explicit Nullness(Base validity, PoisonPtr poisoned = nullptr) noexcept
         : Base(std::move(validity)), poison(std::move(poisoned)) {}
 

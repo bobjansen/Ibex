@@ -1908,7 +1908,7 @@ class HashAggregateState final {
                 for (const auto& part : parts) {
                     part.columns[c].validity.expect_unpoisoned();
                 }
-                std::optional<ValidityBitmap> validity = parts[0].columns[c].validity;
+                std::optional<ValidityBitmap> validity = parts[0].columns[c].validity.validity();
                 for (std::size_t p = 1; p < parts.size(); ++p) {
                     materialize_append_validity(validity, offsets[p], parts[p].columns[c].validity,
                                                 offsets[p + 1] - offsets[p]);

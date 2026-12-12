@@ -2162,7 +2162,7 @@ struct WindowClause {
 /// (poison_update.cpp): run over its source with the poison set aside, then
 /// rule P5 per window, the rows followed through a row-id column (a grouped
 /// window reorders them).
-[[nodiscard]] auto window_update_carrying_poison(Table source, const ir::WindowNode& window,
+[[nodiscard]] auto window_update_carrying_poison(const Table& source, const ir::WindowNode& window,
                                                  const ir::UpdateNode& update,
                                                  const ScalarRegistry* scalars,
                                                  const ExternRegistry* externs,

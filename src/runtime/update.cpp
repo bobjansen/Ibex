@@ -5449,7 +5449,8 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
             }
             const ColumnEntry* e = upd->find_entry(field.alias);
             new_vals = e->column;
-            new_valid = e->validity;
+            e->validity.expect_unpoisoned();
+            new_valid = e->validity.validity();
         }
 
         new_vals = preserve_categorical_target(old_entry, std::move(new_vals));

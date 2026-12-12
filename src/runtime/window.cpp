@@ -2454,14 +2454,16 @@ auto poison_resample_buckets(const Table& input, ir::Duration bucket_dur,
     // output's time index holds those, so it matches like a key.
     Column<Timestamp> starts;
     starts.reserve(ts_col->size());
-    for (std::size_t i = 0; i < ts_col->size(); ++i) {
-        starts.push_back(Timestamp{grid->start((*ts_col)[i].nanos)});
+    for (const Timestamp stamp : *ts_col) {
+        starts.push_back(Timestamp{grid->start(stamp.nanos)});
     }
     starts.set_meta(ts_col->meta());
+    std::optional<Column<Timestamp>> pending{std::move(starts)};
     Table keyed;
     for (const auto& entry : input.columns) {
-        if (entry.name == ts_name) {
-            keyed.add_column(ts_name, std::move(starts));
+        if (entry.name == ts_name && pending.has_value()) {
+            keyed.add_column(ts_name, std::move(*pending));
+            pending.reset();
         } else {
             keyed.add_column_shared(entry.name, entry.column, entry.validity);
         }

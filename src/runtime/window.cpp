@@ -606,7 +606,7 @@ bool clean_trailing_total(const double* values, const std::int64_t* times, std::
     std::size_t first = 0;
     for (std::size_t i = 0; i < rows; ++i) {
         total += values[i];
-        while (first < i && times[first] <= times[i] - duration)
+        while (first < i && RollingBounds::trailing_expired(times[first], times[i], duration))
             total -= values[first++];
         if constexpr (Mean)
             output[i] = total / static_cast<double>(i - first + 1);
@@ -614,6 +614,55 @@ bool clean_trailing_total(const double* values, const std::int64_t* times, std::
             output[i] = total;
     }
     return true;
+}
+
+auto rolling_bounds(const ir::CallExpr& call, const Table& table, WindowSpec spec, bool aligned)
+    -> std::expected<RollingBounds, std::string> {
+    std::size_t rows = table.rows();
+
+    // A count window spans the last `count_n` rows and needs no time index.
+    // A duration window spans (t - dur, t] and requires a TimeFrame.
+    const bool is_count = std::holds_alternative<CountWindow>(spec);
+    RollingBounds bounds;
+    bounds.count = is_count ? static_cast<std::size_t>(std::get<CountWindow>(spec).n) : 0;
+
+    // Duration-window setup — skipped entirely for count windows. Maps the time
+    // column to a contiguous int64 array and expresses the duration in the same
+    // unit. Timestamp: nanoseconds (layout-compatible with int64, no copy).
+    // Date: days (int32, widened into a temporary buffer).
+    const ColumnValue* time_col_ptr = nullptr;
+    ir::Duration duration{0};
+    if (!is_count) {
+        if (!table.time_index().has_value()) {
+            return std::unexpected(call.callee +
+                                   ": duration window requires a TimeFrame — use a count window "
+                                   "(e.g. " +
+                                   call.callee + "(col, 20)) or as_timeframe()");
+        }
+        duration = std::get<ir::Duration>(spec);
+        time_col_ptr = &*table.find(*table.time_index());
+        if (const auto* ts_col = std::get_if<Column<Timestamp>>(time_col_ptr)) {
+            // Timestamp is {int64_t nanos} — pointer-cast avoids an 8 MB copy.
+            static_assert(sizeof(Timestamp) == sizeof(std::int64_t) &&
+                          alignof(Timestamp) == alignof(std::int64_t));
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            bounds.timestamps = reinterpret_cast<const std::int64_t*>(ts_col->data());
+            bounds.duration = duration.count();
+        } else {
+            const auto& date_col = std::get<Column<Date>>(*time_col_ptr);
+            bounds.days.resize(rows);
+            for (std::size_t i = 0; i < rows; ++i)
+                bounds.days[i] = date_col[i].days;
+            static constexpr std::int64_t kNsPerDay = 86'400'000'000'000LL;
+            bounds.duration = duration.count() / kNsPerDay;
+        }
+    }
+
+    if (!is_count && bounds.duration <= 0) {
+        return std::unexpected(call.callee + ": duration must span at least one time index unit");
+    }
+    bounds.aligned = aligned && !is_count;
+    return bounds;
 }
 
 // RESOLVED for `rolling_sum`, OPEN for `rolling_std` (2026-08-02).
@@ -639,78 +688,18 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
     -> std::expected<ComputedColumn, std::string> {
     std::size_t rows = table.rows();
 
-    // A count window spans the last `count_n` rows and needs no time index.
-    // A duration window spans (t - dur, t] and requires a TimeFrame.
-    const bool is_count = std::holds_alternative<CountWindow>(spec);
-    const std::size_t count_n =
-        is_count ? static_cast<std::size_t>(std::get<CountWindow>(spec).n) : 0;
-
-    // Duration-window setup — skipped entirely for count windows. Maps the time
-    // column to a contiguous int64 array and expresses the duration in the same
-    // unit. Timestamp: nanoseconds (layout-compatible with int64, no copy).
-    // Date: days (int32, widened into a temporary buffer).
-    const ColumnValue* time_col_ptr = nullptr;
-    const std::int64_t* time_vals = nullptr;
-    std::vector<std::int64_t> time_vals_buf;  // only allocated for the Date path
-    std::int64_t dur_val = 0;
-    ir::Duration duration{0};
-    if (!is_count) {
-        if (!table.time_index().has_value()) {
-            return std::unexpected(call.callee +
-                                   ": duration window requires a TimeFrame — use a count window "
-                                   "(e.g. " +
-                                   call.callee + "(col, 20)) or as_timeframe()");
-        }
-        duration = std::get<ir::Duration>(spec);
-        time_col_ptr = &*table.find(*table.time_index());
-        if (const auto* ts_col = std::get_if<Column<Timestamp>>(time_col_ptr)) {
-            // Timestamp is {int64_t nanos} — pointer-cast avoids an 8 MB copy.
-            static_assert(sizeof(Timestamp) == sizeof(std::int64_t) &&
-                          alignof(Timestamp) == alignof(std::int64_t));
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            time_vals = reinterpret_cast<const std::int64_t*>(ts_col->data());
-            dur_val = duration.count();
-        } else {
-            const auto& date_col = std::get<Column<Date>>(*time_col_ptr);
-            time_vals_buf.resize(rows);
-            for (std::size_t i = 0; i < rows; ++i)
-                time_vals_buf[i] = date_col[i].days;
-            time_vals = time_vals_buf.data();
-            static constexpr std::int64_t kNsPerDay = 86'400'000'000'000LL;
-            dur_val = duration.count() / kNsPerDay;
-        }
+    auto bounds = rolling_bounds(call, table, spec, aligned);
+    if (!bounds) {
+        return std::unexpected(std::move(bounds.error()));
     }
-
-    // `aligned` duration window: reset on the epoch grid. bucket_start(i) is the
-    // start of the fixed-grid bucket containing row i (floor toward -inf, so
-    // negative timestamps bucket correctly), and the window is [bucket_start, t].
-    const bool aligned_dur = aligned && !is_count;
-    auto bucket_start = [&](std::size_t i) -> std::int64_t {
-        return window_bucket_index(time_vals[i], dur_val) * dur_val;
+    const auto count_n = bounds->count;
+    const bool is_count = count_n != 0;
+    const bool aligned_dur = bounds->aligned;
+    const auto* time_vals = bounds->times();
+    const auto dur_val = bounds->duration;
+    const auto should_drop = [&](std::size_t lo, std::size_t i) {
+        return bounds->expired(lo, i, i - lo);
     };
-
-    // Spec-aware window bounds, shared by both rolling mechanisms.
-    //
-    // should_drop(lo, i): is row `lo` outside the window ending at row `i`?
-    //   Both bounds are monotonic (the TimeFrame is sorted ascending), so the
-    //   two-pointer `lo` only ever advances. For an aligned window `lo` is out
-    //   once it predates the current bucket's start.
-    auto should_drop = [&](std::size_t lo, std::size_t i) -> bool {
-        if (is_count)
-            return (i - lo) >= count_n;
-        if (aligned_dur)
-            return time_vals[lo] < bucket_start(i);
-        // Trailing window is half-open on the left, (t - dur, t], so that a
-        // duration means the same thing here as it does to `resample`: on a
-        // regular grid of spacing s, a k*s window holds k rows, not k+1. The
-        // aligned variant above is closed on the left instead, because a row
-        // sitting exactly on a bucket boundary belongs to that bucket.
-        return time_vals[lo] <= time_vals[i] - dur_val;
-    };
-    // Every kernel here now walks the trailing edge with should_drop's two
-    // pointer rather than locating it per row: for a count window that is the
-    // same arithmetic, and for a duration window advancing to the first row
-    // should_drop keeps is by definition the row a search would have found.
 
     if (call.callee == "rolling_count") {
         Column<std::int64_t> result;
@@ -999,7 +988,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         const std::int64_t dur = dur_val;
                         const std::int64_t* times = time_vals;
                         const auto pred = [times, dur](std::size_t l, std::size_t r) {
-                            return times[l] <= times[r] - dur;
+                            return RollingBounds::trailing_expired(times[l], times[r], dur);
                         };
                         if constexpr (std::is_same_v<T, double>) {
                             if (!has_nulls && clean_trailing_total<false>(col_values, times, rows,
@@ -1183,7 +1172,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         const std::int64_t dur = dur_val;
                         const std::int64_t* times = time_vals;
                         const auto pred = [times, dur](std::size_t l, std::size_t r) {
-                            return times[l] <= times[r] - dur;
+                            return RollingBounds::trailing_expired(times[l], times[r], dur);
                         };
                         if (has_nulls) {
                             run_rows(pred, std::true_type{});

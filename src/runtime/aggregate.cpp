@@ -80,7 +80,7 @@ auto global_aggregate_of_empty(const std::vector<ColumnEntry>& empty_columns,
         const bool counts =
             spec != aggregations.end() &&
             (spec->func == ir::AggFunc::Count || spec->func == ir::AggFunc::CountDistinct ||
-             spec->func == ir::AggFunc::Sum || spec->is_count);
+             spec->func == ir::AggFunc::Sum);
         // Copying the empty column keeps its type and metadata (a Decimal's
         // precision/scale, a Categorical's dictionary) for the one row added.
         ColumnValue column = *entry.column;

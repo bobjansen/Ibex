@@ -749,7 +749,9 @@ ungrouped, would stop compiling. Staged:
         it runs whole-table, field by field (`grouped_update_carrying_poison`,
         poison_update.cpp): a row-local field as an ungrouped update; a
         group-reading one over the input with its poison set aside, then
-        rule P5 per group. `FieldPoisonRule::Spread` (aggregate calls over
+        rule P5 per group. The grouped kernels expose their source row
+        assignments to the poison pass through `GroupMembership`.
+        `FieldPoisonRule::Spread` (aggregate calls over
         transparent arguments inside a transparent expression: `sum(r)`,
         `x - mean(x)`) poisons every row of a group whose aggregates read a
         poisoned row; `Ordered` applies the ungrouped rule within each group.
@@ -761,8 +763,9 @@ ungrouped, would stop compiling. Staged:
         holds a poisoned row (`spread_rows`, poison_update.cpp): a count
         window (`rolling_sum(r, 3)`) the row and the ones before it; a
         duration (`rolling_mean(r, 5s)`, or a `window 5s` clause) the rows
-        in `(t - 5s, t]`; an aligned clause its bucket; an aggregate in a
-        `window` clause its window. A marked `WindowNode` (the flag set by
+        in `(t - 5s, t]`. The kernel and poison pass use `RollingBounds`.
+        Both stop at the current row even for equal timestamps. Alignment
+        applies to explicit durations too. A marked `WindowNode` (the flag set by
         settle, or by `ibex::ops::window_update` / `windowed_update` from
         the step's input) runs `window_update_carrying_poison`: the input's
         poison set aside, a row-id column added, the windowed update run,
@@ -781,8 +784,8 @@ ungrouped, would stop compiling. Staged:
         the way: the generic resample path bucketed a zoned index on UTC
         days (the fast paths on local ones).
       - **Done:** the runtime safety net for source poison. `interpret` and
-        `interpret_chunks`, when their scans pass poison on, mark the plan
-        again knowing the tables actually scanned
+        `interpret_chunks`, when their scans pass poison on, mark a private
+        copy of the plan using the tables actually scanned
         (`prepare_scanned_poison`), so a plan lowered without knowing its
         sources (`parser::lower` then `interpret` over a poisoned registry,
         as the injection harness will do) flags its aggregates, joins,
@@ -926,14 +929,10 @@ ungrouped, would stop compiling. Staged:
      compiled filter dropped named arguments (`emit_filter_expr`).
    - The rolling functions desugar as the aggregates do. `rolling_std` with
      fewer than two values is now null, as `std` is, not 0.0.
-   - `Int64`/`Int32`/`Int`/`Float64`/`Float32` with `default = d` parse as
-     `case { is_null(x) => null, else => coalesce(__ibex_try_<cast>(x), d) }`:
-     `__ibex_try_<cast>` is the cast with failures null, so a null input stays
-     null and `panic` poisons only the failing rows. `x` is parsed twice from
-     its tokens. `Decimal(x, p, s, default = ..)` and `Date(x, default = ..)`
-     followed the same way (`__ibex_try_Decimal`, `__ibex_try_Date`).
-     Found on the way: a `case` with a `null` arm was not row-local (`__null`
-     was an unknown call), so it never carried poison.
+   - Numeric, Decimal and Date casts keep one input expression and a
+     named fallback on `__ibex_try_<cast>`. The evaluator applies the
+     fallback when a present input fails conversion. A null input stays
+     null. A panic marks only failed conversions.
    - `scalar(t[, c], default = d)` in a scalar `let` and at the REPL: `d`
      for a table with no row (`DeferredScalarSource::fallback`,
      `extract_scalar_or`); a literal, `null` or `panic`. A null cell stays

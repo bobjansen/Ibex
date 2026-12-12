@@ -3369,7 +3369,7 @@ class Lowerer {
     auto lower_identifier(const IdentifierExpr& ident) -> LowerResult {
         if (bindings_ != nullptr) {
             if (const auto it = bindings_->find(ident.name); it != bindings_->end()) {
-                return clone_node(*it->second);
+                return builder_.clone_node(*it->second);
             }
         }
         return builder_.scan(ident.name);
@@ -5258,7 +5258,7 @@ class Lowerer {
                 call->callee == "sum") {
                 return literal(std::int64_t{0});
             }
-            if (parse_agg_func(call->callee).has_value()) {
+            if (ir::aggregate_func(call->callee).has_value()) {
                 return ExprPtr{};  // null over no rows
             }
             if (aggregate_udf_body(call->callee) != nullptr) {
@@ -6202,7 +6202,7 @@ class Lowerer {
                 return std::unexpected(LowerError{.message = "unsupported literal in expression"});
             }
             if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
-                auto func = parse_agg_func(call->callee);
+                auto func = ir::aggregate_func(call->callee);
                 if (!func.has_value()) {
                     // Aggregate UDF: inline the body with parameters substituted
                     // by the argument expressions, then re-lower in this same
@@ -6282,7 +6282,6 @@ class Lowerer {
                         .func = ir::AggFunc::Sum,
                         .column = ir::ColumnRef{.name = flag},
                         .alias = alias,
-                        .is_count = true,
                     });
                     temp_columns[alias] = true;
                     return ir::Expr{.node = ir::ColumnRef{.name = alias}};
@@ -6379,7 +6378,7 @@ class Lowerer {
                 if (!temp_columns.contains(*column_name)) {
                     const auto same = std::ranges::find_if(aggs, [&](const ir::AggSpec& spec) {
                         return spec.func == func.value() && spec.column.name == *column_name &&
-                               !spec.column.lexical && spec.paired.name.empty() && !spec.is_count &&
+                               !spec.column.lexical && spec.paired.name.empty() &&
                                spec.param == 0.0 && temp_columns.contains(spec.alias);
                     });
                     if (same != aggs.end()) {
@@ -6433,7 +6432,7 @@ class Lowerer {
             }
 
             if (const auto* call = std::get_if<CallExpr>(&field.expr->node)) {
-                auto func = parse_agg_func(call->callee);
+                auto func = ir::aggregate_func(call->callee);
                 if (func.has_value()) {
                     if (call->callee == "count") {
                         if (call->args.size() > 1) {
@@ -6465,7 +6464,6 @@ class Lowerer {
                             .func = ir::AggFunc::Sum,
                             .column = ir::ColumnRef{.name = flag},
                             .alias = field.name,
-                            .is_count = true,
                         });
                         final_columns.push_back(field.name);
                         continue;
@@ -6676,7 +6674,7 @@ class Lowerer {
 
     [[nodiscard]] auto expr_contains_builtin_aggregate(const Expr& expr) const -> bool {
         if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
-            if (parse_agg_func(call->callee).has_value()) {
+            if (ir::aggregate_func(call->callee).has_value()) {
                 return true;
             }
             // A call to a UDF recognised as an aggregate UDF should propagate
@@ -6750,7 +6748,7 @@ class Lowerer {
     // so it is safe even if the same AST is lowered more than once.
     void rewrite_aggregates_to_rolling(Expr& expr) const {
         if (auto* call = std::get_if<CallExpr>(&expr.node)) {
-            if (parse_agg_func(call->callee).has_value()) {
+            if (ir::aggregate_func(call->callee).has_value()) {
                 call->callee = "rolling_" + call->callee;
             }
             for (auto& arg : call->args) {
@@ -6845,7 +6843,7 @@ class Lowerer {
                                                    .right = ir::make_expr_ptr(std::move(*right))}};
             }
             const auto* call = std::get_if<CallExpr>(&expr.node);
-            if (call != nullptr && !parse_agg_func(call->callee).has_value() &&
+            if (call != nullptr && !ir::aggregate_func(call->callee).has_value() &&
                 call->named_args.empty()) {
                 // A scalar call over aggregate results (`coalesce(min(x), 0)`,
                 // which `default =` is): its arguments lowered here too.
@@ -6859,13 +6857,13 @@ class Lowerer {
                 }
                 return ir::Expr{.node = std::move(lowered_call)};
             }
-            if (call == nullptr || !parse_agg_func(call->callee).has_value()) {
+            if (call == nullptr || !ir::aggregate_func(call->callee).has_value()) {
                 return std::unexpected(
                     LowerError{.message = "resample select: aggregate expressions may contain only "
                                           "aggregate calls, scalar calls, arithmetic, and "
                                           "literals"});
             }
-            const auto func = *parse_agg_func(call->callee);
+            const auto func = *ir::aggregate_func(call->callee);
             const std::string alias = make_temp();
             if (call->callee == "count" && call->args.empty()) {
                 lowered.aggs.push_back(
@@ -6902,7 +6900,7 @@ class Lowerer {
             }
             lowered.final_columns.push_back(field.name);
             const auto* call = std::get_if<CallExpr>(&field.expr->node);
-            if (call == nullptr || !parse_agg_func(call->callee).has_value()) {
+            if (call == nullptr || !ir::aggregate_func(call->callee).has_value()) {
                 auto expr = lower_agg_expr(*field.expr);
                 if (!expr)
                     return std::unexpected(expr.error());
@@ -6910,7 +6908,7 @@ class Lowerer {
                     ir::FieldSpec{.alias = field.name, .expr = std::move(*expr)});
                 continue;
             }
-            auto func = parse_agg_func(call->callee);
+            auto func = ir::aggregate_func(call->callee);
             if (!func.has_value()) {
                 return std::unexpected(LowerError{
                     .message = "resample select: unknown aggregate function: " + call->callee});
@@ -6934,10 +6932,8 @@ class Lowerer {
                 }
                 const std::string flag = make_temp();
                 lowered.preagg_updates.push_back(make_count_flag_field(ident->name, flag));
-                lowered.aggs.push_back(ir::AggSpec{.func = ir::AggFunc::Sum,
-                                                   .column = {.name = flag},
-                                                   .alias = field.name,
-                                                   .is_count = true});
+                lowered.aggs.push_back(ir::AggSpec{
+                    .func = ir::AggFunc::Sum, .column = {.name = flag}, .alias = field.name});
                 continue;
             }
             if (call->callee == "ewma") {
@@ -7207,296 +7203,6 @@ class Lowerer {
                            .column = ir::ColumnRef{.name = std::move(*x)},
                            .alias = std::move(alias),
                            .paired = ir::ColumnRef{.name = std::move(*y)}};
-    }
-
-    static auto parse_agg_func(std::string_view name) -> std::optional<ir::AggFunc> {
-        if (name == "sum") {
-            return ir::AggFunc::Sum;
-        }
-        if (name == "mean") {
-            return ir::AggFunc::Mean;
-        }
-        if (name == "min") {
-            return ir::AggFunc::Min;
-        }
-        if (name == "max") {
-            return ir::AggFunc::Max;
-        }
-        if (name == "sql_min") {
-            return ir::AggFunc::Min;  // NaN ranks highest, so SQL's min is min
-        }
-        if (name == "sql_max") {
-            return ir::AggFunc::SqlMax;
-        }
-        if (name == "count") {
-            return ir::AggFunc::Count;
-        }
-        if (name == "count_distinct") {
-            return ir::AggFunc::CountDistinct;
-        }
-        if (name == "first") {
-            return ir::AggFunc::First;
-        }
-        if (name == "last") {
-            return ir::AggFunc::Last;
-        }
-        if (name == "first_null") {
-            return ir::AggFunc::FirstNull;
-        }
-        if (name == "last_null") {
-            return ir::AggFunc::LastNull;
-        }
-        if (name == "median") {
-            return ir::AggFunc::Median;
-        }
-        if (name == "std") {
-            return ir::AggFunc::Stddev;
-        }
-        if (name == "ewma") {
-            return ir::AggFunc::Ewma;
-        }
-        if (name == "quantile") {
-            return ir::AggFunc::Quantile;
-        }
-        if (name == "skew") {
-            return ir::AggFunc::Skew;
-        }
-        if (name == "kurtosis") {
-            return ir::AggFunc::Kurtosis;
-        }
-        if (name == "cov") {
-            return ir::AggFunc::Cov;
-        }
-        if (name == "corr") {
-            return ir::AggFunc::Corr;
-        }
-        if (name == "corr_or_nan") {
-            return ir::AggFunc::CorrOrNan;
-        }
-        return std::nullopt;
-    }
-
-    auto clone_node(const ir::Node& node) -> ir::NodePtr {
-        const auto clone_tuple_fields = [&](const std::vector<ir::TupleFieldSpec>& tuple_fields) {
-            std::vector<ir::TupleFieldSpec> cloned;
-            cloned.reserve(tuple_fields.size());
-            for (const auto& tf : tuple_fields) {
-                cloned.push_back(ir::TupleFieldSpec{
-                    .aliases = tf.aliases,
-                    .source = tf.source ? clone_node(*tf.source) : nullptr,
-                });
-            }
-            return cloned;
-        };
-        const auto clone_construct_columns = [&](const std::vector<ir::ConstructColumn>& columns) {
-            std::vector<ir::ConstructColumn> cloned;
-            cloned.reserve(columns.size());
-            for (const auto& col : columns) {
-                ir::ConstructColumn cc;
-                cc.name = col.name;
-                cc.elements = col.elements;
-                cc.valid = col.valid;
-                if (col.expr_node) {
-                    cc.expr_node = clone_node(*col.expr_node);
-                }
-                cloned.push_back(std::move(cc));
-            }
-            return cloned;
-        };
-
-        ir::NodePtr clone;
-        switch (node.kind()) {
-            case ir::NodeKind::Scan: {
-                const auto& scan = ir::node_cast<ir::ScanNode>(node);
-                clone = builder_.scan(scan.source_name());
-                if (const auto& asc = scan.ascribed_schema(); asc.has_value()) {
-                    // Fusion (fuse_checked_ascriptions) folds a proven
-                    // ascription into the Scan itself; a clone that dropped it
-                    // would silently regress to the unfused, unproven schema.
-                    ir::node_cast<ir::ScanNode>(*clone).set_ascribed_schema(asc->fields, asc->open);
-                }
-                break;
-            }
-            case ir::NodeKind::Filter: {
-                const auto& filter = ir::node_cast<ir::FilterNode>(node);
-                clone = builder_.filter(filter.predicate());
-                break;
-            }
-            case ir::NodeKind::Project: {
-                const auto& project = ir::node_cast<ir::ProjectNode>(node);
-                clone = builder_.project(project.columns());
-                break;
-            }
-            case ir::NodeKind::Distinct: {
-                clone = builder_.distinct();
-                break;
-            }
-            case ir::NodeKind::Order: {
-                const auto& order = ir::node_cast<ir::OrderNode>(node);
-                clone = builder_.order(order.keys());
-                break;
-            }
-            case ir::NodeKind::Head: {
-                const auto& head = ir::node_cast<ir::HeadNode>(node);
-                clone = builder_.head(head.count_expr(), head.group_by());
-                break;
-            }
-            case ir::NodeKind::Tail: {
-                const auto& tail = ir::node_cast<ir::TailNode>(node);
-                clone = builder_.tail(tail.count_expr(), tail.group_by());
-                break;
-            }
-            case ir::NodeKind::Aggregate: {
-                const auto& agg = ir::node_cast<ir::AggregateNode>(node);
-                clone = builder_.aggregate(agg.group_by(), agg.aggregations());
-                break;
-            }
-            case ir::NodeKind::Update: {
-                const auto& update = ir::node_cast<ir::UpdateNode>(node);
-                clone = builder_.update(update.fields(), clone_tuple_fields(update.tuple_fields()),
-                                        update.group_by());
-                break;
-            }
-            case ir::NodeKind::Rename: {
-                const auto& rename = ir::node_cast<ir::RenameNode>(node);
-                clone = builder_.rename(rename.renames());
-                break;
-            }
-            case ir::NodeKind::Map: {
-                const auto& map_node = ir::node_cast<ir::MapNode>(node);
-                clone = builder_.map(map_node.fields());
-                break;
-            }
-            case ir::NodeKind::Window: {
-                const auto& window = ir::node_cast<ir::WindowNode>(node);
-                clone = builder_.window(window.duration(), window.select_only(), window.aligned());
-                break;
-            }
-            case ir::NodeKind::Resample: {
-                const auto& rs = ir::node_cast<ir::ResampleNode>(node);
-                clone = builder_.resample(rs.duration(), rs.group_by(), rs.aggregations());
-                break;
-            }
-            case ir::NodeKind::AsTimeframe: {
-                const auto& atf = ir::node_cast<ir::AsTimeframeNode>(node);
-                clone = builder_.as_timeframe(atf.column());
-                break;
-            }
-            case ir::NodeKind::Ascribe: {
-                const auto& asc = ir::node_cast<ir::AscribeNode>(node);
-                clone = builder_.ascribe(asc.schema(), asc.open(), asc.narrows());
-                break;
-            }
-            case ir::NodeKind::Columns: {
-                clone = builder_.columns();
-                break;
-            }
-            case ir::NodeKind::ExternCall: {
-                const auto& ec = ir::node_cast<ir::ExternCallNode>(node);
-                clone = builder_.extern_call(ec.callee(), ec.args());
-                break;
-            }
-            case ir::NodeKind::Join: {
-                const auto& join = ir::node_cast<ir::JoinNode>(node);
-                std::optional<ir::Expr> pred_clone = join.predicate();
-                clone =
-                    builder_.join(join.kind(), join.keys(), std::move(pred_clone), join.suffix(),
-                                  join.null_match(), join.expect(), join.take(), join.asof());
-                break;
-            }
-            case ir::NodeKind::Melt: {
-                const auto& mn = ir::node_cast<ir::MeltNode>(node);
-                clone = builder_.melt(mn.id_columns(), mn.measure_columns());
-                break;
-            }
-            case ir::NodeKind::Dcast: {
-                const auto& dn = ir::node_cast<ir::DcastNode>(node);
-                clone = builder_.dcast(dn.pivot_column(), dn.value_column(), dn.row_keys());
-                break;
-            }
-            case ir::NodeKind::Cov: {
-                clone = builder_.cov();
-                break;
-            }
-            case ir::NodeKind::Corr: {
-                clone = builder_.corr();
-                break;
-            }
-            case ir::NodeKind::Transpose: {
-                clone = builder_.transpose();
-                break;
-            }
-            case ir::NodeKind::Matmul: {
-                clone = builder_.matmul();
-                break;
-            }
-            case ir::NodeKind::Rbind: {
-                clone = builder_.rbind();
-                break;
-            }
-            case ir::NodeKind::Model: {
-                const auto& mn = ir::node_cast<ir::ModelNode>(node);
-                clone = builder_.model(mn.formula(), mn.method(),
-                                       std::vector<ir::ModelParamSpec>(mn.params()));
-                break;
-            }
-            case ir::NodeKind::Construct: {
-                // `Table(n)` keeps its count in `row_count` with NO columns, so
-                // rebuilding one from its columns alone produces an empty frame
-                // rather than an n-row one. A `let` is inlined by cloning, so
-                // `let t = Table(3)[update { k = 7 }]` lost its three rows.
-                const auto& cn = ir::node_cast<ir::ConstructNode>(node);
-                clone = cn.row_count().has_value()
-                            ? builder_.construct_rows(*cn.row_count())
-                            : builder_.construct(clone_construct_columns(cn.columns()));
-                break;
-            }
-            case ir::NodeKind::Stream: {
-                const auto& stream = ir::node_cast<ir::StreamNode>(node);
-                clone = builder_.stream(stream.source_callee(), stream.source_args(),
-                                        stream.sink_callee(), stream.sink_args(),
-                                        stream.stream_kind(), stream.bucket_duration());
-                break;
-            }
-            case ir::NodeKind::Program: {
-                const auto& prog = ir::node_cast<ir::ProgramNode>(node);
-                std::vector<ir::NodePtr> preamble;
-                preamble.reserve(prog.preamble().size());
-                for (const auto& preamble_node : prog.preamble()) {
-                    preamble.push_back(preamble_node ? clone_node(*preamble_node) : nullptr);
-                }
-                clone = builder_.program(std::move(preamble), clone_node(prog.main_node()));
-                break;
-            }
-            case ir::NodeKind::FilterHead: {
-                const auto& fh = ir::node_cast<ir::FilterHeadNode>(node);
-                clone = builder_.filter_head(fh.predicate(), fh.count());
-                break;
-            }
-            case ir::NodeKind::FilterTail: {
-                const auto& ft = ir::node_cast<ir::FilterTailNode>(node);
-                clone = builder_.filter_tail(ft.predicate(), ft.count());
-                break;
-            }
-            case ir::NodeKind::TopK: {
-                const auto& topk = ir::node_cast<ir::TopKNode>(node);
-                clone =
-                    builder_.top_k(topk.keys(), topk.count(), topk.group_by(), topk.keep_mode());
-                break;
-            }
-        }
-
-        if (!clone) {
-            return nullptr;
-        }
-        for (const auto& child : node.children()) {
-            if (!child) {
-                clone->add_child(nullptr);
-                continue;
-            }
-            clone->add_child(clone_node(*child));
-        }
-        return clone;
     }
 
     /// Recursively walk an IR tree and return true if any node has the given kind.

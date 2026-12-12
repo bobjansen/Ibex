@@ -41,52 +41,6 @@ namespace {
 
 constexpr const char* kGidColumn = "__ibex_decimal_gid";
 
-auto agg_name(ir::AggFunc func) -> std::string_view {
-    switch (func) {
-        case ir::AggFunc::Sum:
-            return "sum";
-        case ir::AggFunc::Mean:
-            return "mean";
-        case ir::AggFunc::Min:
-            return "min";
-        case ir::AggFunc::Max:
-            return "max";
-        case ir::AggFunc::Count:
-            return "count";
-        case ir::AggFunc::CountDistinct:
-            return "count_distinct";
-        case ir::AggFunc::First:
-            return "first";
-        case ir::AggFunc::Last:
-            return "last";
-        case ir::AggFunc::FirstNull:
-            return "first_null";
-        case ir::AggFunc::LastNull:
-            return "last_null";
-        case ir::AggFunc::SqlMax:
-            return "sql_max";
-        case ir::AggFunc::Median:
-            return "median";
-        case ir::AggFunc::Stddev:
-            return "std";
-        case ir::AggFunc::Ewma:
-            return "ewma";
-        case ir::AggFunc::Quantile:
-            return "quantile";
-        case ir::AggFunc::Skew:
-            return "skew";
-        case ir::AggFunc::Kurtosis:
-            return "kurtosis";
-        case ir::AggFunc::Cov:
-            return "cov";
-        case ir::AggFunc::Corr:
-            return "corr";
-        case ir::AggFunc::CorrOrNan:
-            return "corr_or_nan";
-    }
-    return "aggregate";
-}
-
 /// Group id per row and the first row of each group, in first-occurrence
 /// order. With no group keys every row is group 0 and there is exactly one
 /// group, even over an empty input (an ungrouped aggregate always has a row).
@@ -261,7 +215,7 @@ auto aggregate_decimal_column(const ir::AggSpec& agg, const ColumnEntry& entry,
                 for (std::size_t worker = 0; worker < workers; ++worker) {
                     if (overflow[worker] != 0) {
                         return std::unexpected(
-                            std::string(agg_name(agg.func)) + "(" + agg.column.name +
+                            std::string(ir::aggregate_name(agg.func)) + "(" + agg.column.name +
                             "): " + decimal_overflow(decimal::sum_result_type(in_type)));
                     }
                 }
@@ -269,7 +223,7 @@ auto aggregate_decimal_column(const ir::AggSpec& agg, const ColumnEntry& entry,
                     for (std::size_t g = 0; g < groups; ++g) {
                         if (!decimal::checked_add(sums[g], partial_sums[worker][g], sums[g])) {
                             return std::unexpected(
-                                std::string(agg_name(agg.func)) + "(" + agg.column.name +
+                                std::string(ir::aggregate_name(agg.func)) + "(" + agg.column.name +
                                 "): " + decimal_overflow(decimal::sum_result_type(in_type)));
                         }
                         counts[g] += partial_counts[worker][g];
@@ -283,7 +237,7 @@ auto aggregate_decimal_column(const ir::AggSpec& agg, const ColumnEntry& entry,
                     const std::uint32_t g = gids[row];
                     if (!decimal::checked_add(sums[g], data[row].units, sums[g])) {
                         return std::unexpected(
-                            std::string(agg_name(agg.func)) + "(" + agg.column.name +
+                            std::string(ir::aggregate_name(agg.func)) + "(" + agg.column.name +
                             "): " + decimal_overflow(decimal::sum_result_type(in_type)));
                     }
                     ++counts[g];
@@ -387,7 +341,7 @@ auto aggregate_decimal_column(const ir::AggSpec& agg, const ColumnEntry& entry,
             return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::nullopt};
         }
         default:
-            return std::unexpected(std::string(agg_name(agg.func)) +
+            return std::unexpected(std::string(ir::aggregate_name(agg.func)) +
                                    "() is not supported for Decimal column '" + agg.column.name +
                                    "'; convert with Float64(x) first");
     }

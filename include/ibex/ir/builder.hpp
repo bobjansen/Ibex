@@ -24,6 +24,10 @@ class Builder {
    public:
     Builder() = default;
 
+    /// Duplicate a plan with fresh ids. Recompute execution-specific poison
+    /// marks on the copy once its sources are known.
+    [[nodiscard]] auto clone_node(const Node& node) -> NodePtr;
+
     [[nodiscard]] auto scan(std::string source_name) -> NodePtr {
         return std::make_unique<ScanNode>(next_id(), std::move(source_name));
     }

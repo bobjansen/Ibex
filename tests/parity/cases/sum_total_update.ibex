@@ -1,0 +1,4 @@
+let t = Table { g = [1, 1, 2, 3], x = [1, 2, null, 7], f = [1.5, 2.5, null, 4.0],
+                d = [decimal"1.25", decimal"2.50", null, decimal"3.00"] };
+
+t[update { s = sum(x), sf = sum(f) }, by g][order { g, x }];

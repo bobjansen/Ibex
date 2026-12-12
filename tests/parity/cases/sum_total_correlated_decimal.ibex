@@ -1,0 +1,4 @@
+let o = Table { k = [1, 2, 3], lim = [0.0, 0.0, -1.0] };
+let i = Table { k = [1, 1, 2], f = [1.5, 2.5, null], d = [decimal"1.25", decimal"2.50", null] };
+
+o[filter 0 <= scalar(i[filter k == outer(k), select { s = sum(d) }])];

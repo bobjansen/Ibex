@@ -73,6 +73,8 @@ TEST_CASE("lag and lead need a default outside a top-level filter comparison", "
     CHECK(one_warning_about("t[update { l = lag(y, 1) }];", "lag(y, ..)"));
     CHECK(warnings(std::string(kTable) + "t[update { l = lag(y, 1, default = 0) }];").empty());
     CHECK(warnings(std::string(kTable) + "t[filter y > lag(y, 1) && g == 1];").empty());
+    CHECK(warnings(std::string(kTable) + "t[filter y > coalesce(lag(y, 1), 0)];").empty());
+    CHECK(one_warning_about("t[filter y > abs(lag(y, 1))];", "lag(y, ..)"));
     CHECK(one_warning_about("t[filter !(y > lead(y, 1))];", "lead(y, ..)"));
     CHECK(one_warning_about("t[filter y > lag(y, 1) || g == 1];", "lag(y, ..)"));
 }

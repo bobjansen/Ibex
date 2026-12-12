@@ -6,6 +6,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/ir/builder.hpp>
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -719,14 +720,10 @@ auto collect_scanned_poison(const ir::Node& node, const TableRegistry& registry)
     return panic_error(panic_site(first->sites.front()).message);
 }
 
-/// Collection at the scans; then, when they pass poison on, the plan marked
-/// again knowing the tables actually scanned (a plan lowered without knowing
-/// its sources' poison would otherwise run poison-blind kernels for the
-/// operators that apply a rule to it, and collect in the fields that read it). One query runs at a
-/// time (the lease), and the flags are a function of the plan and these tables, so setting them on
-/// the plan is safe.
-auto prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry)
-    -> std::optional<std::string> {
+/// Keep query-specific marks and hidden projection columns off the caller's
+/// plan. The common clean-source path uses the original plan directly.
+auto prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry,
+                            ir::NodePtr& execution_plan) -> std::optional<std::string> {
     if (auto error = collect_scanned_poison(node, registry)) {
         return error;
     }
@@ -736,8 +733,9 @@ auto prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry)
         passed[ir::kLiteralSources];  // the testing hook poisons literals
     }
     if (!passed.empty()) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): see above.
-        ir::mark_poison_carrying(const_cast<ir::Node&>(node), &passed);
+        ir::Builder builder;
+        execution_plan = builder.clone_node(node);
+        ir::mark_poison_carrying(*execution_plan, &passed);
     }
     return std::nullopt;
 }
@@ -758,12 +756,14 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
     if (auto tuned = tune_allocator_once(); !tuned) {
         return std::unexpected(tuned.error());
     }
+    ir::NodePtr execution_plan;
     if (exec.collect_scanned_poison) {
-        if (auto error = prepare_scanned_poison(node, registry)) {
+        if (auto error = prepare_scanned_poison(node, registry, execution_plan)) {
             return std::unexpected(std::move(*error));
         }
     }
-    auto op = build_operator(node, registry, scalars, externs, exec, model_out);
+    auto op = build_operator(execution_plan ? *execution_plan : node, registry, scalars, externs,
+                             exec, model_out);
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
@@ -813,12 +813,14 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
     if (auto tuned = tune_allocator_once(); !tuned) {
         return std::unexpected(tuned.error());
     }
+    ir::NodePtr execution_plan;
     if (exec.collect_scanned_poison) {
-        if (auto error = prepare_scanned_poison(node, registry)) {
+        if (auto error = prepare_scanned_poison(node, registry, execution_plan)) {
             return std::unexpected(std::move(*error));
         }
     }
-    auto op = build_operator(node, registry, scalars, externs, exec, nullptr);
+    auto op = build_operator(execution_plan ? *execution_plan : node, registry, scalars, externs,
+                             exec, nullptr);
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }

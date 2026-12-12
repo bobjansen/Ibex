@@ -72,6 +72,24 @@ auto poisoned_table(std::size_t n, const std::vector<std::uint32_t>& rows) -> ru
 
 }  // namespace
 
+TEST_CASE("a source's poison marks are local to one execution", "[poison][flow]") {
+    auto parsed = parser::parse("t[filter p > 0][select { x }];");
+    REQUIRE(parsed.has_value());
+    auto plan = parser::lower(*parsed);
+    REQUIRE(plan.has_value());
+    const runtime::TableRegistry poisoned{{"t", poisoned_table(4, {2})}};
+    const runtime::TableRegistry clean{{"t", poisoned_table(4, {})}};
+    for (int pass = 0; pass < 2; ++pass) {
+        auto failed = runtime::interpret(**plan, poisoned);
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error() == "panic: p at 2");
+        auto result = runtime::interpret(**plan, clean);
+        REQUIRE(result.has_value());
+        CHECK(result->rows() == 3);
+        CHECK(result->columns.size() == 1);
+    }
+}
+
 TEST_CASE("poison is carried through filter, select, rename and update", "[poison][flow]") {
     const std::size_t n = GENERATE(std::size_t{10}, std::size_t{3'000'000});
     const std::uint32_t a = 3;
@@ -539,6 +557,16 @@ TEST_CASE("rolling and time windows poison the rows whose window holds a poisone
         return result.has_value();
     };
 
+    // Explicit durations inherit alignment. The 3s boundary excludes 2s.
+    CHECK(ok("[window 6s aligned, update { s = rolling_sum(r, 3s) }]", "x == 3"));
+    CHECK_FALSE(ok("[window 6s aligned, update { s = rolling_sum(r, 4s) }]", "x == 3"));
+    // A later peer at the same timestamp cannot affect an earlier running sum.
+    const std::string tied =
+        "as_timeframe(Table { ts = [1, 1, 2], x = [1, 2, 3] }, \"ts\")"
+        "[update { r = case { x == 2 => panic(\"late peer\"), else => x } }]"
+        "[window 2ns, update { s = rolling_sum(r) }]";
+    CHECK(run(tied + "[filter x == 1][select { s }];", registry).has_value());
+    CHECK_FALSE(run(tied + "[filter x == 3][select { s }];", registry).has_value());
     // A count window: rolling_sum(r, 2) reads rows x and x - 1.
     CHECK(ok("[update { s = rolling_sum(r, 2) }]", "x != 2 && x != 3"));
     CHECK_FALSE(ok("[update { s = rolling_sum(r, 2) }]", "x == 3"));

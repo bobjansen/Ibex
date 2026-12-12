@@ -1,0 +1,3 @@
+let t = Table { g = [1, 1, 2, 2, 2], x = [1, 2, 3, 4, 5] };
+
+t[update { l = lead(x, 1, default = panic("no next row")) }][filter x != 5];

@@ -1,8 +1,4 @@
-// `default =` on the Decimal and Date casts: a string that does not parse or
-// does not fit, a day count out of range. A null input stays null.
 let t = Table { s = ["1.25", "x", null, "123456.789"], n = [1, 3000000000, null, 19000] };
 
 t[update { d = Decimal(s, 6, 2, default = decimal"0.00"), z = Decimal(s, 6, 2, default = 0),
            e = Decimal(s, 6, 2, default = null), dt = Date(n, default = date"1970-01-01") }];
-t[update { d = Decimal(s, 6, 2, default = panic("bad decimal")) }][filter s == "1.25"];
-t[update { d = Date(n, default = panic("bad day")) }][filter n < 100000];

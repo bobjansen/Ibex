@@ -881,10 +881,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                       << ", \"" << escape_string(a.column.name) << "\", \""
                       << escape_string(a.alias) << "\", " << format_double(a.param);
                 if (!a.paired.name.empty()) {
-                    *out_ << (a.is_count ? ", true" : ", false") << ", \""
-                          << escape_string(a.paired.name) << "\"";
-                } else if (a.is_count) {
-                    *out_ << ", true";
+                    *out_ << ", \"" << escape_string(a.paired.name) << "\"";
                 }
                 *out_ << ")";
             }
@@ -1065,10 +1062,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                       << ", \"" << escape_string(a.column.name) << "\", \""
                       << escape_string(a.alias) << "\", " << format_double(a.param);
                 if (!a.paired.name.empty()) {
-                    *out_ << (a.is_count ? ", true" : ", false") << ", \""
-                          << escape_string(a.paired.name) << "\"";
-                } else if (a.is_count) {
-                    *out_ << ", true";
+                    *out_ << ", \"" << escape_string(a.paired.name) << "\"";
                 }
                 *out_ << ")";
             }

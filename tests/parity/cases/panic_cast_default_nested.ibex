@@ -1,0 +1,4 @@
+let t = Table { s = ["1", "x"], x = [1, 2] };
+
+t[update { alt = case { x == 2 => panic("selected"), else => x } }]
+ [select { v = coalesce(Int64(s, default = alt), 0) + 1 }];

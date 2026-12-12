@@ -70,6 +70,7 @@ TEST_CASE("an ungrouped aggregate needs an input with a row", "[no_answer]") {
 }
 
 TEST_CASE("lag and lead need a default outside a top-level filter comparison", "[no_answer]") {
+    CHECK(one_warning_about("t[update { v = Int64(x, default = lag(y, 1)) }];", "lag(y, ..)"));
     CHECK(one_warning_about("t[update { l = lag(y, 1) }];", "lag(y, ..)"));
     CHECK(warnings(std::string(kTable) + "t[update { l = lag(y, 1, default = 0) }];").empty());
     CHECK(warnings(std::string(kTable) + "t[filter y > lag(y, 1) && g == 1];").empty());

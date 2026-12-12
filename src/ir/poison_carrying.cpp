@@ -32,8 +32,8 @@ auto is_poison_transparent(const Expr& expr) -> bool {
                 // A scalar built-in that is null when an argument is null
                 // (Propagates), or also at other rows (Introduces): rule P1.
                 const auto behavior = scalar_null_behavior(node.callee);
-                if (node.callee == "panic" || !behavior.has_value() ||
-                    *behavior == NullBehavior::Absorbs) {
+                if (cast_default(node) != nullptr || node.callee == "panic" ||
+                    !behavior.has_value() || *behavior == NullBehavior::Absorbs) {
                     return false;
                 }
                 const auto transparent = [](const ExprPtr& arg) {
@@ -87,7 +87,7 @@ auto is_nested_transparent(const Expr& expr) -> bool {
                 return node.operand != nullptr && is_nested_transparent(*node.operand);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 if (const auto* fallback = cast_default(node)) {
-                    return (is_panic_call(*fallback) || is_poison_transparent(*fallback)) &&
+                    return (is_panic_call(*fallback) || is_nested_transparent(*fallback)) &&
                            std::ranges::all_of(node.args, [](const ExprPtr& arg) {
                                return arg != nullptr && is_nested_transparent(*arg);
                            });
@@ -159,6 +159,8 @@ auto without_panics(const Expr& expr) -> Expr {
                 if (const auto* fallback = cast_default(node);
                     fallback && is_panic_call(*fallback)) {
                     node.named_args.clear();
+                } else if (fallback) {
+                    *node.named_args.front().value = without_panics(*fallback);
                 }
                 if (node.callee == "coalesce" && node.args.size() >= 2 &&
                     node.args.back() != nullptr && is_panic_call(*node.args.back())) {
@@ -305,18 +307,12 @@ auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
                (is_poison_transparent(*arg) || is_panic_call(*arg) || is_null_literal_call(*arg));
     };
     if (const auto* is_null = std::get_if<IsNullExpr>(&expr.node)) {
-        return is_null->operand != nullptr && is_poison_transparent(*is_null->operand)
-                   ? FieldPoisonRule::Inspecting
-                   : FieldPoisonRule::Collects;
+        if (is_null->operand != nullptr && is_poison_transparent(*is_null->operand)) {
+            return FieldPoisonRule::Inspecting;
+        }
+        return is_nested_transparent(top) ? FieldPoisonRule::Nested : FieldPoisonRule::Collects;
     }
     if (const auto* call = std::get_if<CallExpr>(&top.node)) {
-        // A bare conversion can attach its own panic in the value pass.
-        // Nested conversions still use the enclosing expression's rules.
-        if (const auto* fallback = cast_default(*call);
-            fallback && is_panic_call(*fallback) && !call->args.empty() &&
-            is_poison_transparent(*call->args.front())) {
-            return FieldPoisonRule::Transparent;
-        }
         const auto* info = builtin_function_info(call->callee);
         const bool ordered = info != nullptr && info->ordered_poison != OrderedPoison::Collect;
         // `lag`/`lead`'s `default =` (a constant, null or a panic) adds only

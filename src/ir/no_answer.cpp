@@ -190,6 +190,11 @@ class Checker {
                                 self(self, *arg);
                             }
                         }
+                        for (const auto& named : n.named_args) {
+                            if (named.value) {
+                                self(self, *named.value);
+                            }
+                        }
                     } else if constexpr (std::is_same_v<T, BinaryExpr> ||
                                          std::is_same_v<T, CompareExpr>) {
                         self(self, *n.left);
@@ -261,6 +266,11 @@ class Checker {
                     for (std::size_t i = 0; i < n.args.size(); ++i) {
                         if (n.args[i]) {
                             check_expr(*n.args[i], input, i < covers);
+                        }
+                    }
+                    for (const auto& named : n.named_args) {
+                        if (named.value) {
+                            check_expr(*named.value, input, false);
                         }
                     }
                 } else if constexpr (std::is_same_v<T, BinaryExpr> ||

@@ -3038,8 +3038,12 @@ auto is_range_native_expr(const ir::Expr& expr) -> bool {
                 if (fn != nullptr && is_column_only(*fn)) {
                     return false;  // whole-column builtin — a range changes its answer
                 }
-                // Named args are literals or bare identifiers (window spans,
-                // round modes), never evaluated per row.
+                // A cast default can itself require the entire frame.
+                if (const auto* fallback = ir::cast_default(node)) {
+                    if (!is_range_native_expr(*fallback)) {
+                        return false;
+                    }
+                }
                 return std::ranges::all_of(node.args,
                                            [](const auto& a) { return is_range_native_expr(*a); });
             } else {

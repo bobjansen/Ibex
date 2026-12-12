@@ -263,6 +263,44 @@ TEST_CASE("default = on a cast covers the values it cannot cast", "[default][cas
                        "t[update { a = Int64(s, default = panic(\"bad\")) }][filter s == \"1\"];");
     REQUIRE(dropped.has_value());
     CHECK(dropped->rows() == 1);
+    // A default of another type is refused, naming the cast.
+    auto mistyped = run(std::string(kStrings) + "t[update { a = Int64(s, default = f) }];");
+    REQUIRE_FALSE(mistyped.has_value());
+    CHECK(mistyped.error() == "Int64(): `default =` must have type Int64, got Float64");
+    auto decimal = run(std::string(kStrings) + "t[update { a = Decimal(s, 10, 2, default = f) }];");
+    REQUIRE_FALSE(decimal.has_value());
+    CHECK(decimal.error() ==
+          "Decimal(): `default =` must have type Decimal (or Int, which widens), got Float64");
+}
+
+TEST_CASE("a cast evaluates a row-local default only on failed conversions", "[default][cast]") {
+    const std::string table = R"(let t = Table { s = ["1", "x", null, "y"],
+        alt = ["bad", "2", "bad", "4"], x = [10, 20, 30, 40] };)";
+    auto out = run(table + "t[update { v = Int64(s, default = Int64(alt)) }];");
+    REQUIRE(out.has_value());
+    CHECK(values<std::int64_t>(*out, "v")[0] == 1);
+    CHECK(values<std::int64_t>(*out, "v")[1] == 2);
+    CHECK(values<std::int64_t>(*out, "v")[3] == 4);
+    CHECK(nulls(*out, "v") == 1);
+    auto lagged = run(table + "t[update { v = Int64(s, default = lag(x, 1, default = 0)) }];");
+    REQUIRE(lagged.has_value());
+    CHECK(values<std::int64_t>(*lagged, "v")[1] == 10);
+    CHECK(values<std::int64_t>(*lagged, "v")[3] == 30);
+}
+
+TEST_CASE("cast defaults carry poison only from selected rows", "[default][cast]") {
+    const std::string table = R"(let t = Table { s = ["1", null, "x"], x = [1, 2, 3] };
+        t[update { alt = case { x == 2 => panic("unused"), else => x } }])";
+    auto out = run(table + "[select { v = Int64(s, default = alt) }];");
+    REQUIRE(out.has_value());
+    CHECK(nulls(*out, "v") == 1);
+    CHECK(values<std::int64_t>(*out, "v")[2] == 3);
+
+    auto nested = run(R"(let t = Table { s = ["1", "x"], x = [1, 2] };
+        t[update { alt = case { x == 2 => panic("selected"), else => x } }]
+         [select { v = coalesce(Int64(s, default = alt), 0) + 1 }];)");
+    REQUIRE_FALSE(nested.has_value());
+    CHECK(nested.error() == "panic: selected");
 }
 
 TEST_CASE("default = on scalar() covers a table with no row", "[default][scalar]") {

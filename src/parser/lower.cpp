@@ -7474,24 +7474,45 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     ir::OptimizationStats optimization_stats;
     // Partial calls without a fallback, on the plans as lowered (the
     // optimizer's fusions hide the `coalesce` a default became).
-    const auto warn_with = [&](const ir::Node& plan, const ir::SourceSchemas& schemas) {
-        for (auto& warning : ir::calls_without_answer(plan, schemas)) {
-            lowered->warnings.push_back(std::move(warning));
+    // One script's plans in the order it runs them: each shared binding sees
+    // the schemas of those before it, then the sinks, the statements a
+    // compiled program does not give (checked, not run), and the value.
+    const auto lint_script = [&](const ScriptPlan& script, ir::SourceSchemas schemas) {
+        const auto warn_with = [&](const ir::Node& plan) {
+            for (auto& warning : ir::calls_without_answer(plan, schemas)) {
+                lowered->warnings.push_back(std::move(warning));
+            }
+        };
+        for (const auto& shared : script.shared_bindings) {
+            if (shared.plan != nullptr) {
+                warn_with(*shared.plan);
+                schemas.insert_or_assign(shared.name, ir::infer_schema(*shared.plan, schemas));
+            }
+        }
+        for (const auto& sink : script.sinks) {
+            if (sink.input != nullptr) {
+                warn_with(*sink.input);
+            }
+        }
+        for (const auto& plan : script.discarded) {
+            if (plan != nullptr) {
+                warn_with(*plan);
+            }
+        }
+        for (const auto* plan : {script.result.get(), script.return_call.get()}) {
+            if (plan != nullptr) {
+                warn_with(*plan);
+            }
         }
     };
-    const auto warn_about = [&](const ir::Node& plan) { warn_with(plan, source_schemas); };
-    for (const auto& shared : lowered->shared_bindings) {
-        if (shared.plan != nullptr) {
-            warn_about(*shared.plan);
+    lint_script(*lowered, source_schemas);
+    lowered->discarded.clear();
+    // A resource `fn` body is a script of its own: it sees the program's
+    // sources, and its parameters are unknown (so maybe null).
+    for (const auto& function : lowered->functions) {
+        if (function != nullptr) {
+            lint_script(function->body, source_schemas);
         }
-    }
-    for (const auto& sink : lowered->sinks) {
-        if (sink.input != nullptr) {
-            warn_about(*sink.input);
-        }
-    }
-    if (lowered->result != nullptr) {
-        warn_about(*lowered->result);
     }
     for (auto& shared : lowered->shared_bindings) {
         if (auto err = ir::check_column_refs(*shared.plan, source_schemas)) {
@@ -7507,45 +7528,6 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
             ir::optimize_plan(std::move(shared.plan), optimization_context, &optimization_stats);
         source_schemas.insert_or_assign(shared.name,
                                         ir::infer_schema(*shared.plan, source_schemas));
-    }
-    // The statements a compiled program does not give, now that every shared
-    // binding's schema is known. They are checked, not run.
-    for (const auto& plan : lowered->discarded) {
-        if (plan != nullptr) {
-            warn_about(*plan);
-        }
-    }
-    lowered->discarded.clear();
-    // A resource `fn` body is a script of its own. It sees the program's
-    // sources, its parameters are unknown (so maybe null), and each shared
-    // binding it makes is known to the plans after it.
-    for (const auto& function : lowered->functions) {
-        if (function == nullptr) {
-            continue;
-        }
-        const ScriptPlan& body = function->body;
-        ir::SourceSchemas schemas = source_schemas;
-        for (const auto& shared : body.shared_bindings) {
-            if (shared.plan != nullptr) {
-                warn_with(*shared.plan, schemas);
-                schemas.insert_or_assign(shared.name, ir::infer_schema(*shared.plan, schemas));
-            }
-        }
-        for (const auto& sink : body.sinks) {
-            if (sink.input != nullptr) {
-                warn_with(*sink.input, schemas);
-            }
-        }
-        for (const auto& plan : body.discarded) {
-            if (plan != nullptr) {
-                warn_with(*plan, schemas);
-            }
-        }
-        for (const auto* plan : {body.result.get(), body.return_call.get()}) {
-            if (plan != nullptr) {
-                warn_with(*plan, schemas);
-            }
-        }
     }
     // A sink's input is a plan the executor runs, too -- and for a script
     // ending `csv::write(result, ...); result;`, the one that runs the query:

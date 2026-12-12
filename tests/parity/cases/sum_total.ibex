@@ -13,3 +13,8 @@ as_timeframe(ts, "ts")[resample 2s, select { s = sum(v) }];
 as_timeframe(ts, "ts")[window 1s, update { r = rolling_sum(v) }];
 // The frontends' SQL-style sum, null over no values.
 t[select { s = __ibex_null_if_none(sum(x), count(x)) }, by g][order { g }];
+// A correlated subquery's sum: a key with no inner rows sums to 0, not null.
+let o = Table { k = [1, 2, 3], lim = [0.0, 0.0, -1.0] };
+let i = Table { k = [1, 1, 2], f = [1.5, 2.5, null], d = [decimal"1.25", decimal"2.50", null] };
+o[filter lim < scalar(i[filter k == outer(k), select { s = sum(f) }])];
+o[filter 0 <= scalar(i[filter k == outer(k), select { s = sum(d) }])];

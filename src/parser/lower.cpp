@@ -5277,19 +5277,26 @@ class Lowerer {
             return std::unexpected(LowerError{
                 .message = "outer(): a capture may appear only in the subquery's filter clause"});
         }
-        // Over no rows a count is 0 and every other aggregate is null. A key
-        // with no inner rows reaches the caller's left join as a missing group,
-        // i.e. null, so a count must be patched back to 0 there. Only a bare
-        // count is: inside a larger expression (`count() + 1`) the value over
-        // no rows would have to be evaluated, not assumed.
+        // Over no rows a count and a sum are 0 and every other aggregate is
+        // null. A key with no inner rows reaches the caller's left join as a
+        // missing group, i.e. null, so a count or a sum must be patched back
+        // to 0 there. Only a bare one is: inside a larger expression
+        // (`count() + 1`, `coalesce(sum(x), 5)`) the value over no rows would
+        // have to be evaluated, not assumed.
         const Expr& selected = unwrap_group(*aggregate.expr);
-        const bool counts =
-            as_call(selected, "count") != nullptr || as_call(selected, "count_distinct") != nullptr;
+        const bool counts = as_call(selected, "count") != nullptr ||
+                            as_call(selected, "count_distinct") != nullptr ||
+                            as_call(selected, "sum") != nullptr;
         if (!counts &&
             (contains_call(selected, "count") || contains_call(selected, "count_distinct"))) {
             return std::unexpected(
                 LowerError{.message = "scalar(): a count must be the whole selected column, e.g. "
                                       "`select { n = count() }`, not part of a larger expression"});
+        }
+        if (!counts && contains_call(selected, "sum")) {
+            return std::unexpected(
+                LowerError{.message = "scalar(): a sum must be the whole selected column, e.g. "
+                                      "`select { s = sum(x) }`, not part of a larger expression"});
         }
         std::optional<ir::Expr> empty_value;
         if (counts) {

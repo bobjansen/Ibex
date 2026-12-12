@@ -2791,8 +2791,8 @@ subquery should be bound once (`let partsupp = parquet::read(...)`) and named
 twice — one binding is one read.
 
 **Empty inputs.** A subquery over no rows has the value its aggregate has over
-no rows (Section 7.1): `0` for `count()`, `count(col)` and `count_distinct(col)`,
-null for every other aggregate. That holds both for an uncorrelated subquery
+no rows (Section 7.1): `0` for `count()`, `count(col)`, `count_distinct(col)`
+and `sum(col)`, null for every other aggregate (or its `default =`). That holds both for an uncorrelated subquery
 whose input is empty and for an outer row whose captured key matches no inner
 row. A comparison against null is never true, so such a row is dropped. A
 comparison against a count of `0` is an ordinary comparison:
@@ -2802,10 +2802,12 @@ comparison against a count of `0` is an ordinary comparison:
 part[filter 0 == scalar(supply[filter ps_partkey == outer(p_partkey), select { n = count() }])]
 ```
 
-This is SQL's scalar-subquery behaviour. A count must be the whole selected
-column: `select { n = count() + 1 }` is rejected, because a key with no inner
-rows reaches the decorrelated plan as a missing group, and only a bare count's
-value over no rows is known there.
+This is SQL's scalar-subquery behaviour, except that a sum over no rows is `0`
+(SQL's is null). A count or a sum must be the whole selected column:
+`select { n = count() + 1 }` and `select { s = coalesce(sum(x), 5) }` are
+rejected, because a key with no inner rows reaches the decorrelated plan as a
+missing group, and only a bare count's or sum's value over no rows is known
+there.
 
 **Result schema.** The subquery's value is not a column of the result. A filter
 yields the rows it kept, never a wider table. Naming the columns that stay is

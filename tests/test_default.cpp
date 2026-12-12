@@ -363,6 +363,21 @@ TEST_CASE("sum is total: 0 over no values, and it takes no default", "[default][
                         "[select { s = sum(y) }, by g];");
     REQUIRE_FALSE(poisoned.has_value());
     CHECK(poisoned.error() == "panic: bad");
+    // A correlated subquery's key with no inner rows sums to 0, as the
+    // ungrouped sum over no rows does; a sum inside a larger expression
+    // would need that value evaluated, so it is refused, as a count is.
+    const std::string outer =
+        "let o = Table { k = [1, 2, 3], lim = [0.0, 0.0, -1.0] };\n"
+        "let i = Table { k = [1, 1, 2], f = [1.5, 2.5, null] };\n";
+    auto correlated =
+        run(outer + "o[filter lim < scalar(i[filter k == outer(k), select { s = sum(f) }])];");
+    REQUIRE(correlated.has_value());
+    CHECK(values<std::int64_t>(*correlated, "k") == std::vector<std::int64_t>{1, 3});
+    auto compound = run(outer +
+                        "o[filter lim < scalar(i[filter k == outer(k), "
+                        "select { s = coalesce(sum(f), 5.0) }])];");
+    REQUIRE_FALSE(compound.has_value());
+    CHECK(compound.error().find("a sum must be the whole selected column") != std::string::npos);
     // `default =` has nothing to do, so it is refused like count's.
     for (const char* call : {"sum(x, default = 0)", "rolling_sum(x, default = 0)"}) {
         INFO(call);

@@ -3877,6 +3877,7 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                                                "' produced a table with no matching column");
                     }
                     column = *entry->column;
+                    entry->validity.expect_unpoisoned();
                     validity = entry->validity.validity();
                 } else {
                     return std::unexpected("Table constructor: expression for column '" +

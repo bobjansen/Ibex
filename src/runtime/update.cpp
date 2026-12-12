@@ -5449,6 +5449,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
             }
             const ColumnEntry* e = upd->find_entry(field.alias);
             new_vals = e->column;
+            e->validity.expect_unpoisoned();
             new_valid = e->validity.validity();
         }
 

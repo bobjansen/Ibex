@@ -404,6 +404,7 @@ auto eval_with_timezone(const ir::CallExpr& call, const Table& input)
 
     Column<Timestamp> out;
     out.reserve(stamps->size());
+    entry->validity.expect_unpoisoned();
     std::optional<ValidityBitmap> validity = entry->validity.validity();
 
     // `to_sys` with a `choose` resolves a nonexistent local time instead of

@@ -7474,11 +7474,12 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     ir::OptimizationStats optimization_stats;
     // Partial calls without a fallback, on the plans as lowered (the
     // optimizer's fusions hide the `coalesce` a default became).
-    const auto warn_about = [&](const ir::Node& plan) {
-        for (auto& warning : ir::calls_without_answer(plan, source_schemas)) {
+    const auto warn_with = [&](const ir::Node& plan, const ir::SourceSchemas& schemas) {
+        for (auto& warning : ir::calls_without_answer(plan, schemas)) {
             lowered->warnings.push_back(std::move(warning));
         }
     };
+    const auto warn_about = [&](const ir::Node& plan) { warn_with(plan, source_schemas); };
     for (const auto& shared : lowered->shared_bindings) {
         if (shared.plan != nullptr) {
             warn_about(*shared.plan);
@@ -7515,6 +7516,37 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
         }
     }
     lowered->discarded.clear();
+    // A resource `fn` body is a script of its own. It sees the program's
+    // sources, its parameters are unknown (so maybe null), and each shared
+    // binding it makes is known to the plans after it.
+    for (const auto& function : lowered->functions) {
+        if (function == nullptr) {
+            continue;
+        }
+        const ScriptPlan& body = function->body;
+        ir::SourceSchemas schemas = source_schemas;
+        for (const auto& shared : body.shared_bindings) {
+            if (shared.plan != nullptr) {
+                warn_with(*shared.plan, schemas);
+                schemas.insert_or_assign(shared.name, ir::infer_schema(*shared.plan, schemas));
+            }
+        }
+        for (const auto& sink : body.sinks) {
+            if (sink.input != nullptr) {
+                warn_with(*sink.input, schemas);
+            }
+        }
+        for (const auto& plan : body.discarded) {
+            if (plan != nullptr) {
+                warn_with(*plan, schemas);
+            }
+        }
+        for (const auto* plan : {body.result.get(), body.return_call.get()}) {
+            if (plan != nullptr) {
+                warn_with(*plan, schemas);
+            }
+        }
+    }
     // A sink's input is a plan the executor runs, too -- and for a script
     // ending `csv::write(result, ...); result;`, the one that runs the query:
     // the batch driver serves the final `result` from the table the sink's

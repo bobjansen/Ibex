@@ -589,14 +589,17 @@ and scale for `Decimal`), the value where the cast has no answer: a string
 that does not parse, a `Float` or `Decimal` that is not whole for an `Int`
 cast, a value that does not fit a `Decimal(p, s)`, an `Int` day count out of
 `Date`'s range. A null input is not a failure and stays null. The default is
-a value of the cast's type (an integer literal widens to `Float64` or
-`Decimal`), `null` (the failures become null), or `panic("message")`, which
-poisons only the rows that fail (§2.7):
+an expression of the cast's type, evaluated per row, so it may read other
+columns (an integer widens to `Float64` or `Decimal`); `null` (the failures
+become null); or `panic("message")`, which poisons only the rows that fail
+(§2.7). A row that parses never reads the default, so a panic or poison in
+the default reaches only the rows that fail:
 
 ```
 csv[update { qty = Int64(qty_text, default = 0) }]
 csv[update { px = Float64(px_text, default = panic("bad price")) }]
 csv[update { fee = Decimal(fee_text, 10, 2, default = 0) }]
+csv[update { qty = Int64(qty_text, default = Int64(alt_qty_text, default = panic("no qty"))) }]
 ```
 
 **Bool → Int casts** map `false` to `0` and `true` to `1`, which is what makes a

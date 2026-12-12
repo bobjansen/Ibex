@@ -3593,17 +3593,21 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     };
     const auto* fallback = ir::cast_default(call);
     std::optional<PanicSiteId> failure;
-    std::optional<ScalarValue> replacement;
+    // The fallback is a column over the same rows: a constant, a let, or
+    // another column of the row. Its poison counts only in the rows that
+    // take it.
+    std::optional<ColResult> replacement;
     PoisonSet failed;
     if (fallback != nullptr) {
         if (ir::is_panic_call(*fallback)) {
             failure = intern_panic_site(ir::panic_message(*fallback));
         } else {
-            auto constant = evaluate_scalar_expr(*fallback, ctx.scalars, ctx.externs);
-            if (!constant) {
-                return std::unexpected(std::move(constant.error()));
+            auto alternative = evaluate_field_carrying(*fallback, input, range, ctx);
+            if (!alternative) {
+                return std::unexpected(std::move(alternative.error()));
             }
-            replacement = std::move(*constant);
+            replacement.emplace(std::move(alternative->column));
+            replacement->owned_validity = std::move(alternative->validity);
         }
     }
     ValidityBitmap validity(n, true);
@@ -3649,11 +3653,16 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
             return std::unexpected(value.error());
         }
         if (fallback != nullptr && is_null_scalar(*value) && !is_null_scalar(row_args.front())) {
-            if (failure) {
+            const auto& poisoned =
+                replacement.has_value() ? replacement->owned_validity.poison : PoisonPtr{};
+            const auto site =
+                failure ? failure : (poisoned ? poisoned->site_of(row) : std::nullopt);
+            if (site) {
                 failed.rows.push_back(static_cast<std::uint32_t>(row));
-                failed.sites.push_back(*failure);
+                failed.sites.push_back(*site);
+                value = call_null;
             } else {
-                value = *replacement;
+                value = cell_value(*replacement, row);
             }
         }
         if (std::holds_alternative<NullScalar>(*value)) {

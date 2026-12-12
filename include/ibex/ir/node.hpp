@@ -9,6 +9,7 @@
 #include <ibex/core/time.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -409,6 +410,53 @@ enum class AggFunc : std::uint8_t {
                 ///< one complete pair; null only without any (Polars, NumPy).
 };
 
+/// The DSL name of each aggregate function. `sql_min` follows `min`, which
+/// it is (NaN already ranks highest), so `aggregate_name(Min)` gives "min".
+inline constexpr std::array<std::pair<std::string_view, AggFunc>, 21> kAggregateNames{{
+    {"sum", AggFunc::Sum},
+    {"mean", AggFunc::Mean},
+    {"min", AggFunc::Min},
+    {"max", AggFunc::Max},
+    {"sql_min", AggFunc::Min},
+    {"sql_max", AggFunc::SqlMax},
+    {"count", AggFunc::Count},
+    {"count_distinct", AggFunc::CountDistinct},
+    {"first", AggFunc::First},
+    {"last", AggFunc::Last},
+    {"first_null", AggFunc::FirstNull},
+    {"last_null", AggFunc::LastNull},
+    {"median", AggFunc::Median},
+    {"std", AggFunc::Stddev},
+    {"ewma", AggFunc::Ewma},
+    {"quantile", AggFunc::Quantile},
+    {"skew", AggFunc::Skew},
+    {"kurtosis", AggFunc::Kurtosis},
+    {"cov", AggFunc::Cov},
+    {"corr", AggFunc::Corr},
+    {"corr_or_nan", AggFunc::CorrOrNan},
+}};
+
+/// The aggregate function a DSL name calls, if it names one.
+[[nodiscard]] constexpr auto aggregate_func(std::string_view name) noexcept
+    -> std::optional<AggFunc> {
+    for (const auto& [n, func] : kAggregateNames) {
+        if (n == name) {
+            return func;
+        }
+    }
+    return std::nullopt;
+}
+
+/// The DSL name of `func`.
+[[nodiscard]] constexpr auto aggregate_name(AggFunc func) noexcept -> std::string_view {
+    for (const auto& [name, f] : kAggregateNames) {
+        if (f == func) {
+            return name;
+        }
+    }
+    return "aggregate";
+}
+
 /// Whether `func` reads two columns (`AggSpec::column` and `AggSpec::paired`).
 [[nodiscard]] constexpr auto agg_is_paired(AggFunc func) noexcept -> bool {
     return func == AggFunc::Cov || func == AggFunc::Corr || func == AggFunc::CorrOrNan;
@@ -620,9 +668,6 @@ struct AggSpec {
     /// pass that reads, renames or demands an aggregate's input column must
     /// treat this one the same way.
     ColumnRef paired{};
-    /// `count(col)`, lowered as a Sum over a 0/1 not-null flag. Only the value
-    /// over no rows differs from a plain Sum: a count of nothing is 0, not null.
-    bool is_count = false;
 };
 
 /// Rename specification: maps an old column name to a new column name.

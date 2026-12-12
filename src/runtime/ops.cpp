@@ -877,13 +877,12 @@ auto checked_result(runtime::Table t) -> runtime::Table {
 }
 
 auto make_agg(ir::AggFunc func, std::string col_name, std::string alias, double param,
-              bool is_count, std::string paired) -> ir::AggSpec {
+              std::string paired) -> ir::AggSpec {
     return ir::AggSpec{.func = func,
                        .column = ir::ColumnRef{.name = std::move(col_name)},
                        .alias = std::move(alias),
                        .param = param,
-                       .paired = ir::ColumnRef{.name = std::move(paired)},
-                       .is_count = is_count};
+                       .paired = ir::ColumnRef{.name = std::move(paired)}};
 }
 
 // ─── Stream helpers ───────────────────────────────────────────────────────────

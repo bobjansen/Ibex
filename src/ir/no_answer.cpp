@@ -23,43 +23,6 @@ auto requirement(std::string_view name) -> Needs {
     return info == nullptr ? Needs::None : info->answer;
 }
 
-auto agg_name(const AggSpec& agg) -> std::string_view {
-    switch (agg.func) {
-        case AggFunc::Sum:
-            return "sum";
-        case AggFunc::Min:
-            return "min";
-        case AggFunc::Max:
-            return "max";
-        case AggFunc::SqlMax:
-            return "sql_max";
-        case AggFunc::First:
-            return "first";
-        case AggFunc::Last:
-            return "last";
-        case AggFunc::Mean:
-            return "mean";
-        case AggFunc::Median:
-            return "median";
-        case AggFunc::Quantile:
-            return "quantile";
-        case AggFunc::Ewma:
-            return "ewma";
-        case AggFunc::Stddev:
-            return "std";
-        case AggFunc::Skew:
-            return "skew";
-        case AggFunc::Kurtosis:
-            return "kurtosis";
-        case AggFunc::Cov:
-            return "cov";
-        case AggFunc::Corr:
-            return "corr";
-        default:
-            return "aggregate";
-    }
-}
-
 /// A call in an expression that may have no answer, by name.
 auto call_needs(const CallExpr& call) -> Needs {
     const auto needs = requirement(call.callee);
@@ -257,18 +220,18 @@ class Checker {
         const auto input = infer_schema(child, sources_);
         const bool non_empty = grouped || min_row_count(child) >= 1;
         for (const auto& agg : aggregations) {
-            const Needs needs = agg.is_count ? Needs::None : requirement(agg_name(agg));
+            const Needs needs = requirement(aggregate_name(agg.func));
             if (needs == Needs::None || covered_above(parent, agg.alias)) {
                 continue;
             }
             const std::string column = shown(agg.column.name);
-            std::string what = std::string(agg_name(agg)) + "(" + column;
+            std::string what = std::string(aggregate_name(agg.func)) + "(" + column;
             if (!agg.paired.name.empty()) {
                 what += ", " + shown(agg.paired.name);
             }
             what += ")";
             if (needs == Needs::SeveralValues) {
-                found_.push_back(message(what, several_reason(agg_name(agg)), ""));
+                found_.push_back(message(what, several_reason(aggregate_name(agg.func)), ""));
                 continue;
             }
             const auto* field = input.find(agg.column.name);

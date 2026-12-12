@@ -153,8 +153,8 @@ void fold(NodePtr& post_slot, const SourceSchemas& sources) {
     std::set<std::string> folded;
     std::vector<AggSpec> kept;
     for (const auto& spec : aggregate.aggregations()) {
-        if ((spec.func == AggFunc::Max || spec.func == AggFunc::Min) && !spec.is_count &&
-            !spec.column.lexical && zero_flags.contains(spec.column.name)) {
+        if ((spec.func == AggFunc::Max || spec.func == AggFunc::Min) && !spec.column.lexical &&
+            zero_flags.contains(spec.column.name)) {
             folded.insert(spec.alias);
         } else {
             kept.push_back(spec);

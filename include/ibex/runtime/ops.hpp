@@ -555,7 +555,6 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
     -> ir::FieldSpec;
 /// `paired` is the second column of `cov` / `corr` (`AggSpec::paired`).
 [[nodiscard]] auto make_agg(ir::AggFunc func, std::string col_name, std::string alias,
-                            double param = 0.0, bool is_count = false, std::string paired = {})
-    -> ir::AggSpec;
+                            double param = 0.0, std::string paired = {}) -> ir::AggSpec;
 
 }  // namespace ibex::ops

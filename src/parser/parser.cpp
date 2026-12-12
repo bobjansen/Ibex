@@ -2028,10 +2028,7 @@ class Parser {
     /// A built-in that does not take `default =` (yet): refused rather than
     /// ignored.
     static auto default_is_refused(std::string_view callee) -> bool {
-        return ir::builtin_function_info(callee) != nullptr || callee == "lag" ||
-               callee == "lead" || callee == "count" || callee == "count_distinct" ||
-               callee == "sum" || callee == "rolling_sum" || callee == "first_null" ||
-               callee == "last_null" || callee == "corr_or_nan";
+        return ir::builtin_function_info(callee) != nullptr;
     }
 
     /// Parse `[expr, expr, ...]` — an array literal (column vector).

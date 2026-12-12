@@ -2483,30 +2483,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             return ExprType::
                 Double;  // mean/median/std/ewma/quantile/skew/kurtosis/cov/corr/corr_or_nan
         };
-        constexpr std::array<std::pair<std::string_view, ir::AggFunc>, 21> agg_funcs{{
-            {"sum", ir::AggFunc::Sum},
-            {"mean", ir::AggFunc::Mean},
-            {"min", ir::AggFunc::Min},
-            {"max", ir::AggFunc::Max},
-            {"sql_min", ir::AggFunc::Min},
-            {"sql_max", ir::AggFunc::SqlMax},
-            {"count", ir::AggFunc::Count},
-            {"count_distinct", ir::AggFunc::CountDistinct},
-            {"first", ir::AggFunc::First},
-            {"last", ir::AggFunc::Last},
-            {"first_null", ir::AggFunc::FirstNull},
-            {"last_null", ir::AggFunc::LastNull},
-            {"median", ir::AggFunc::Median},
-            {"std", ir::AggFunc::Stddev},
-            {"ewma", ir::AggFunc::Ewma},
-            {"quantile", ir::AggFunc::Quantile},
-            {"skew", ir::AggFunc::Skew},
-            {"kurtosis", ir::AggFunc::Kurtosis},
-            {"cov", ir::AggFunc::Cov},
-            {"corr", ir::AggFunc::Corr},
-            {"corr_or_nan", ir::AggFunc::CorrOrNan},
-        }};
-        for (const auto& [name, func] : agg_funcs) {
+        for (const auto& [name, func] : ir::kAggregateNames) {
             m.emplace(name, BuiltinFn{
                                 .min_args = 0,
                                 .max_args = -1,

@@ -777,9 +777,8 @@ class ZeroFillSumsOperator final : public Operator {
 
 auto zero_filling_sums(OperatorPtr op, const std::vector<ir::AggSpec>& aggregations)
     -> OperatorPtr {
-    if (std::ranges::none_of(aggregations, [](const ir::AggSpec& spec) {
-            return spec.func == ir::AggFunc::Sum && !spec.is_count;
-        })) {
+    if (std::ranges::none_of(
+            aggregations, [](const ir::AggSpec& spec) { return spec.func == ir::AggFunc::Sum; })) {
         return op;
     }
     return std::make_unique<ZeroFillSumsOperator>(std::move(op), &aggregations);

@@ -488,10 +488,8 @@ TEST_CASE("emitter: a paired aggregate carries its second column", "[codegen]") 
     agg->add_child(make_source(b, "trades.csv"));
 
     auto out = emit_to_string(*agg);
-    CHECK(contains(
-        out, "ibex::ops::make_agg(ibex::ir::AggFunc::Corr, \"x\", \"r\", 0.0, false, \"y\")"));
-    CHECK(contains(out,
-                   "ibex::ops::make_agg(ibex::ir::AggFunc::Cov, \"x\", \"c\", 0.0, false, \"y\")"));
+    CHECK(contains(out, "ibex::ops::make_agg(ibex::ir::AggFunc::Corr, \"x\", \"r\", 0.0, \"y\")"));
+    CHECK(contains(out, "ibex::ops::make_agg(ibex::ir::AggFunc::Cov, \"x\", \"c\", 0.0, \"y\")"));
 }
 
 // --- Resample ----------------------------------------------------------------

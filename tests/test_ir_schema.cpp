@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/parser/lower.hpp>
@@ -985,6 +986,22 @@ TEST_CASE("schema: an ascription with `?` asserts nothing and erases nothing", "
     REQUIRE(s.is_known());
     CHECK(nulls_of(s, "a") == Nullability::Never);
     CHECK(nulls_of(s, "b") == Nullability::Maybe);
+}
+
+TEST_CASE("schema: a parameter check preserves the time index and unique keys", "[ir][schema]") {
+    auto input = SchemaInfo::known(
+        {{.name = "ts", .type = ColumnType::Timestamp}, {.name = "x", .type = ColumnType::Int64}},
+        false, "ts");
+    input.add_unique_key({"ts"});
+    ibex::ir::Builder builder;
+    auto check =
+        builder.ascribe({{.name = "x", .type = ColumnType::Int64, .nulls = Nullability::Never}},
+                        /*open=*/false, /*narrows=*/false);
+    check->add_child(builder.scan("t"));
+    const auto result = ibex::ir::infer_schema(*check, {{"t", input}});
+    CHECK(result.time_index() == input.time_index());
+    CHECK(result.is_unique_within({"ts"}));
+    CHECK(nulls_of(result, "x") == Nullability::Never);
 }
 
 TEST_CASE("schema: an unmarked ascribed column is asserted non-null", "[ir][schema]") {

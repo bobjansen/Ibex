@@ -1132,6 +1132,9 @@ auto type_to_string(const parser::Type& type) -> std::string {
             out += schema.fields[i].name;
             out += ": ";
             out += scalar_type_name(schema.fields[i].type);
+            if (schema.fields[i].nullable) {
+                out += '?';
+            }
         }
         out += " }>";
         return out;

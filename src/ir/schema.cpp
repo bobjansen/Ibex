@@ -1266,7 +1266,10 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                         }
                     }
                 }
-                return SchemaInfo::known(std::move(kept), input.is_open());
+                auto result =
+                    SchemaInfo::known(std::move(kept), input.is_open(), input.time_index());
+                inherit_unique_keys(input, result);
+                return result;
             }
             std::vector<SchemaField> out = asc.schema();
             for (auto& field : out) {

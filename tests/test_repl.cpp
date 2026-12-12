@@ -3874,6 +3874,18 @@ TEST_CASE("Namespaces: files merge into one namespace; a clash is an error", "[r
     CHECK(clash.error.contains("'geo::dist' is already declared with a different signature"));
 }
 
+TEST_CASE("REPL signatures distinguish nullable schema fields", "[repl][namespaces]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session({}, registry);
+    REQUIRE(
+        session.execute(R"(extern fn demo::rows() -> DataFrame<{ x: Int64? }> from "fake.hpp";)")
+            .ok);
+    const auto clash =
+        session.execute(R"(extern fn demo::rows() -> DataFrame<{ x: Int64 }> from "fake.hpp";)");
+    CHECK_FALSE(clash.ok);
+    CHECK(clash.error.contains("different signature"));
+}
+
 TEST_CASE("Namespaces: a script declares and uses its own namespace", "[repl][namespaces]") {
     ibex::runtime::ExternRegistry registry;
     auto session = namespace_session(registry);

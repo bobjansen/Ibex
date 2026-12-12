@@ -26,19 +26,19 @@ let daily = ohlcv[update {
 
 // ── 2. Annual OHLC summary + total notional per symbol ───────────────────────
 daily[select {
-    open_price     = first(open),
-    year_high      = max(high),
-    year_low       = min(low),
-    close_price    = last(close),
-    avg_daily_vol  = mean(volume),
+    open_price     = first(open, default = null),
+    year_high      = max(high, default = null),
+    year_low       = min(low, default = null),
+    close_price    = last(close, default = null),
+    avg_daily_vol  = mean(volume, default = null),
     total_notional = sum(notional)
 }, by symbol];
 
 // ── 3. Sector performance league table — ranked best to worst ────────────────
 daily[select {
-    avg_daily_ret  = mean(ret),
+    avg_daily_ret  = mean(ret, default = null),
     total_notional = sum(notional),
-    avg_range      = mean(range),
+    avg_range      = mean(range, default = null),
     n_sessions     = count()
 }, by sector]
 [order { avg_daily_ret desc }];
@@ -53,21 +53,21 @@ up_stats[order { up_days desc }];
 
 // ── 5. Volatility ranking: widest average intraday range ─────────────────────
 daily[select {
-    avg_range     = mean(range),
-    max_range_day = max(range),
+    avg_range     = mean(range, default = null),
+    max_range_day = max(range, default = null),
     n_sessions    = count()
 }, by symbol]
 [order { avg_range desc }];
 
 // ── 6. High-stress sessions: range > 2.5%, aggregated by sector ──────────────
 daily[filter range > 0.025,
-      select { sessions = count(), avg_vol = mean(volume), avg_range = mean(range) },
+      select { sessions = count(), avg_vol = mean(volume, default = null), avg_range = mean(range) },
       by sector]
 [order { sessions desc }];
 
 // ── 7. Volume spike detection — classic self-join pattern ────────────────────
 //   Step a: one-pass to compute each symbol's baseline average volume
-let avg_vol_base = ohlcv[select { avg_volume = mean(volume) }, by symbol];
+let avg_vol_base = ohlcv[select { avg_volume = mean(volume, default = null) }, by symbol];
 
 //   Step b: join baseline back onto every daily row, compute ratio, then flag 2.5× spikes
 let enriched_vol = ohlcv join avg_vol_base on symbol;
@@ -91,14 +91,14 @@ let enriched = daily join fund on symbol;
 
 // ── 10. Per-symbol annual stats with fundamentals attached ────────────────────
 let sym_stats = enriched[select {
-    avg_ret        = mean(ret),
-    avg_range      = mean(range),
-    avg_volume     = mean(volume),
-    pe_ratio       = first(pe_ratio),
-    beta           = first(beta),
-    market_cap     = first(market_cap_bn),
-    div_yield      = first(div_yield),
-    analyst_rating = first(analyst_rating)
+    avg_ret        = mean(ret, default = null),
+    avg_range      = mean(range, default = null),
+    avg_volume     = mean(volume, default = null),
+    pe_ratio       = first(pe_ratio, default = null),
+    beta           = first(beta, default = null),
+    market_cap     = first(market_cap_bn, default = null),
+    div_yield      = first(div_yield, default = null),
+    analyst_rating = first(analyst_rating, default = null)
 }, by symbol];
 
 // ── 11. Value × momentum: low P/E + positive drift ───────────────────────────
@@ -122,9 +122,9 @@ sym_stats[filter analyst_rating > 4.0]
 
 // ── 16. Sector macro view: risk (beta, range), valuation (P/E), flow ─────────
 enriched[select {
-    avg_ret    = mean(ret),
-    avg_beta   = mean(beta),
-    avg_pe     = mean(pe_ratio),
+    avg_ret    = mean(ret, default = null),
+    avg_beta   = mean(beta, default = null),
+    avg_pe     = mean(pe_ratio, default = null),
     total_notl = sum(notional),
     n_sessions = count()
 }, by sector]

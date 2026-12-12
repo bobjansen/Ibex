@@ -8,6 +8,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/model_accessors.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/required_columns.hpp>
 
 #include <cmath>
@@ -32,18 +33,27 @@ auto escape_string(const std::string& s) -> std::string {
     std::string out;
     out.reserve(s.size());
     for (const char c : s) {
-        if (c == '"')
+        if (c == '"') {
             out += "\\\"";
-        else if (c == '\\')
+        } else if (c == '\\') {
             out += "\\\\";
-        else if (c == '\n')
+        } else if (c == '\n') {
             out += "\\n";
-        else if (c == '\r')
+        } else if (c == '\r') {
             out += "\\r";
-        else if (c == '\t')
+        } else if (c == '\t') {
             out += "\\t";
-        else
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            // Octal, which cannot run into the next character as hex would
+            // (the hidden row-poison column's name starts with \x1f).
+            const auto u = static_cast<unsigned char>(c);
+            out += '\\';
+            out += static_cast<char>('0' + ((u >> 6U) & 7U));
+            out += static_cast<char>('0' + ((u >> 3U) & 7U));
+            out += static_cast<char>('0' + (u & 7U));
+        } else {
             out += c;
+        }
     }
     return out;
 }
@@ -149,9 +159,9 @@ void Emitter::emit(std::ostream& out, const Script& script, const Config& config
             out << "    return ibex::runtime::Table{};\n";
         }
     } else if (config.table_entry_point) {
-        out << "    return " << result_var << ";\n";
+        out << "    return ibex::ops::checked_result(" << result_var << ");\n";
     } else if (config.print_result) {
-        out << "    ibex::ops::print(" << result_var << ");\n";
+        out << "    ibex::ops::print(ibex::ops::checked_result(" << result_var << "));\n";
     }
     emit_footer(out, config);
 }
@@ -584,10 +594,13 @@ void Emitter::emit_deferred_scalar(const ir::DeferredScalarBinding& binding) {
     for (const auto& source : binding.sources) {
         out << "    {\n";
         const auto src_var = emit_root(*source.plan);
-        emit_scalar_store(source.tmp_name, "ibex::ops::scalar_of_table(" + src_var + ", \"" +
-                                               escape_string(source.column.value_or("")) + "\", " +
-                                               (source.column.has_value() ? "false" : "true") +
-                                               ")");
+        emit_scalar_store(
+            source.tmp_name,
+            "ibex::ops::scalar_of_table(" + src_var + ", \"" +
+                escape_string(source.column.value_or("")) + "\", " +
+                (source.column.has_value() ? "false" : "true") +
+                (source.fallback.has_value() ? ", " + emit_expr(*source.fallback) : std::string{}) +
+                ")");
         out << "    }\n";
     }
     emit_scalar_store(binding.name, "ibex::ops::eval_scalar(" + emit_expr(binding.value) + ")");
@@ -632,9 +645,9 @@ void Emitter::emit_query(std::ostream& out, const ir::Node& root, const Config& 
     } else {
         const auto result_var = emit_root(root);
         if (config.table_entry_point) {
-            out << "    return " << result_var << ";\n";
+            out << "    return ibex::ops::checked_result(" << result_var << ");\n";
         } else if (config.print_result) {
-            out << "    ibex::ops::print(" << result_var << ");\n";
+            out << "    ibex::ops::print(ibex::ops::checked_result(" << result_var << "));\n";
         }
     }
 }
@@ -736,7 +749,8 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             const auto child = emit_node(require_single_child(filter, "FilterNode"));
             auto var = fresh_var();
             *out_ << "    auto " << var << " = ibex::ops::filter(" << child << ", "
-                  << emit_filter_expr(filter.predicate()) << ");\n";
+                  << emit_filter_expr(filter.predicate())
+                  << (filter.carry_row_poison() ? ", true" : "") << ");\n";
             return var;
         }
 
@@ -864,15 +878,11 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 if (!first)
                     *out_ << ", ";
                 first = false;
-                *out_ << "ibex::ops::make_agg("
-                      << "ibex::ir::AggFunc::" << emit_agg_func(a.func) << ", \""
-                      << escape_string(a.column.name) << "\", \"" << escape_string(a.alias)
-                      << "\", " << format_double(a.param);
+                *out_ << "ibex::ops::make_agg(" << "ibex::ir::AggFunc::" << emit_agg_func(a.func)
+                      << ", \"" << escape_string(a.column.name) << "\", \""
+                      << escape_string(a.alias) << "\", " << format_double(a.param);
                 if (!a.paired.name.empty()) {
-                    *out_ << (a.is_count ? ", true" : ", false") << ", \""
-                          << escape_string(a.paired.name) << "\"";
-                } else if (a.is_count) {
-                    *out_ << ", true";
+                    *out_ << ", \"" << escape_string(a.paired.name) << "\"";
                 }
                 *out_ << ")";
             }
@@ -903,7 +913,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                     *out_ << ",\n";
                 first = false;
                 *out_ << "        ibex::ops::make_field(\"" << escape_string(f.alias) << "\", "
-                      << emit_expr(f.expr) << ")";
+                      << emit_expr(f.expr) << (f.carry_poison ? ", true" : "") << ")";
             }
             *out_ << "\n    }, {";
 
@@ -1003,7 +1013,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                     *out_ << ",\n         ";
                 first = false;
                 *out_ << "ibex::ops::make_field(\"" << escape_string(f.alias) << "\", "
-                      << emit_expr(f.expr) << ")";
+                      << emit_expr(f.expr) << (f.carry_poison ? ", true" : "") << ")";
             }
             *out_ << "},\n        {";
             bool first_group = true;
@@ -1049,15 +1059,11 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 if (!first)
                     *out_ << ", ";
                 first = false;
-                *out_ << "ibex::ops::make_agg("
-                      << "ibex::ir::AggFunc::" << emit_agg_func(a.func) << ", \""
-                      << escape_string(a.column.name) << "\", \"" << escape_string(a.alias)
-                      << "\", " << format_double(a.param);
+                *out_ << "ibex::ops::make_agg(" << "ibex::ir::AggFunc::" << emit_agg_func(a.func)
+                      << ", \"" << escape_string(a.column.name) << "\", \""
+                      << escape_string(a.alias) << "\", " << format_double(a.param);
                 if (!a.paired.name.empty()) {
-                    *out_ << (a.is_count ? ", true" : ", false") << ", \""
-                          << escape_string(a.paired.name) << "\"";
-                } else if (a.is_count) {
-                    *out_ << ", true";
+                    *out_ << ", \"" << escape_string(a.paired.name) << "\"";
                 }
                 *out_ << ")";
             }
@@ -1119,6 +1125,9 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 } else {
                     *out_ << "std::nullopt";
                 }
+                if (field.nulls == ir::Nullability::Never) {
+                    *out_ << ", ibex::ir::Nullability::Never";
+                }
                 *out_ << "}";
             }
             *out_ << "}, " << (asc.open() ? "true" : "false") << ", "
@@ -1161,7 +1170,17 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             }
             const auto left = emit_node(*join.children()[0]);
             const auto right = emit_node(*join.children()[1]);
-            auto var = fresh_var();
+            const auto var = fresh_var();
+            // Row poison the consumers do not carry is collected here.
+            const auto finish = [&](std::string joined) -> std::string {
+                if (!join.collect_row_poison()) {
+                    return joined;
+                }
+                auto collected = fresh_var();
+                *out_ << "    auto " << collected << " = ibex::ops::collect_row_poison(" << joined
+                      << ");\n";
+                return collected;
+            };
             const char* fn = nullptr;
             const char* kind = nullptr;
             switch (join.kind()) {
@@ -1220,7 +1239,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                       << emit_join_suffix(join.suffix(), join.null_match(), join.expect(),
                                           join.take())
                       << ");\n";
-                return var;
+                return finish(var);
             }
             *out_ << "    auto " << var << " = ibex::ops::" << fn << "(" << left << ", " << right;
             if (join.kind() != ir::JoinKind::Cross) {
@@ -1245,7 +1264,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             *out_ << emit_join_suffix(join.suffix(), join.null_match(), join.expect(), join.take(),
                                       join.asof())
                   << ");\n";
-            return var;
+            return finish(var);
         }
 
         case ir::NodeKind::Melt: {
@@ -1545,6 +1564,16 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                     },
                     col.elements[0].value);
             }
+            // A literal is a source: the testing hook poisons (or substitutes)
+            // its cells when IBEX_POISON_INJECT is set, as the interpreter's.
+            for (const auto& col : cn.columns()) {
+                if (!col.expr_node && !col.elements.empty()) {
+                    *out_ << "    if (auto __panic = ibex::runtime::inject_source_poison(" << var
+                          << ", \"" << escape_string(col.name) << "\", "
+                          << (cn.poison_allowance().allows(col.name) ? "true" : "false")
+                          << ")) {\n        throw std::runtime_error(*__panic);\n    }\n";
+                }
+            }
             return narrow_source(node, std::move(var));
         }
 
@@ -1692,6 +1721,13 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             // the ops layer has no fused primitive.
             const auto& fh = ir::node_cast<ir::FilterHeadNode>(node);
             const auto child = emit_node(require_single_child(fh, "FilterHeadNode"));
+            if (ir::predicate_evaluates_poison(fh.predicate())) {
+                // Fused, so the rows after the last one taken never decide.
+                auto var = fresh_var();
+                *out_ << "    auto " << var << " = ibex::ops::filter_head(" << child << ", "
+                      << emit_filter_expr(fh.predicate()) << ", " << fh.count() << ");\n";
+                return var;
+            }
             const auto fvar = fresh_var();
             *out_ << "    auto " << fvar << " = ibex::ops::filter(" << child << ", "
                   << emit_filter_expr(fh.predicate()) << ");\n";
@@ -1704,6 +1740,13 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             // Fused shape produced by canonicalize R8. Emit as filter + tail.
             const auto& ft = ir::node_cast<ir::FilterTailNode>(node);
             const auto child = emit_node(require_single_child(ft, "FilterTailNode"));
+            if (ir::predicate_evaluates_poison(ft.predicate())) {
+                // Fused, so the rows after the last one taken never decide.
+                auto var = fresh_var();
+                *out_ << "    auto " << var << " = ibex::ops::filter_tail(" << child << ", "
+                      << emit_filter_expr(ft.predicate()) << ", " << ft.count() << ");\n";
+                return var;
+            }
             const auto fvar = fresh_var();
             *out_ << "    auto " << fvar << " = ibex::ops::filter(" << child << ", "
                   << emit_filter_expr(ft.predicate()) << ");\n";
@@ -1823,6 +1866,18 @@ auto Emitter::emit_filter_expr(const ir::Expr& expr) -> std::string {
                 std::string s = "([]{ std::vector<ibex::ir::Expr> args;";
                 for (const auto& arg : node.args) {
                     s += " args.push_back(" + emit_filter_expr(*arg) + ");";
+                }
+                if (!node.named_args.empty()) {
+                    // `lag(x, 1, default = d)`: the named arguments too.
+                    s += " std::vector<ibex::ops::NamedArgExpr> named;";
+                    for (const auto& named : node.named_args) {
+                        s += " named.push_back(ibex::ops::NamedArgExpr{\"" +
+                             escape_string(named.name) + "\", " + emit_filter_expr(*named.value) +
+                             "});";
+                    }
+                    s += " return ibex::ops::fn_call(\"" + escape_string(node.callee) +
+                         "\", std::move(args), std::move(named)); })()";
+                    return s;
                 }
                 s += " return ibex::ops::filter_call(\"" + escape_string(node.callee) +
                      "\", std::move(args)); })()";

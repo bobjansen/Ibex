@@ -58,7 +58,7 @@
           <tr><td><code>a semi join b on key</code></td><td>Semi join (equivalent to <code>semi_join(a, b, key)</code>).</td></tr>
           <tr><td><code>a anti join b on key</code></td><td>Anti join (equivalent to <code>anti_join(a, b, key)</code>).</td></tr>
           <tr><td><code>df[select { x = sum(col) }, by key]</code></td><td>Standard aggregate usage.</td></tr>
-          <tr><td><code>tf[window 5m, update { x = rolling_mean(price) }]</code></td><td>Typical rolling-window usage.</td></tr>
+          <tr><td><code>tf[window 5m, update { x = rolling_mean(price, default = null) }]</code></td><td>Typical rolling-window usage.</td></tr>
           <tr><td><code>df[update { x = fill_forward(x) }]</code></td><td>Typical null-fill usage.</td></tr>
           <tr><td><code>df[map { y = effect(x) }]</code></td><td>Ordered row-wise scalar evaluation, including effectful extern calls.</td></tr>
           <tr><td><code>df[order key]</code></td><td>Standard ordering syntax (instead of <code>order(df, key)</code>).</td></tr>
@@ -113,10 +113,10 @@
     <div class="grid-2">
       <article class="card">
         <h3>Aggregate functions</h3>
-        <p>Use these inside <code>select { ... }</code> (often with <code>by</code>), e.g. <code>df[select { x = sum(col) }, by key]</code>. Nulls are skipped; every value-bearing aggregate returns null for a group with no valid observations (<code>count</code> never does).</p>
+        <p>Use these inside <code>select { ... }</code> (often with <code>by</code>), e.g. <code>df[select { x = sum(col) }, by key]</code>. Nulls are skipped. <code>count</code> and <code>sum</code> always have an answer (<code>0</code> for a group with no values). The others have none for a group with no values (or, for the statistics, too few), so they take <code>default =</code>: a value (<code>min(px, default = 0.0)</code>), <code>null</code>, or <code>panic("...")</code>. Ibex warns where a call that can have no answer states none.</p>
         <table class="repl-table">
           <tbody>
-            <tr><td><code>sum(col)</code></td><td>Sum of non-null values.</td></tr>
+            <tr><td><code>sum(col)</code></td><td>Sum of non-null values; <code>0</code> for a group with none.</td></tr>
             <tr><td><code>mean(col)</code></td><td>Arithmetic mean of non-null values.</td></tr>
             <tr><td><code>min(col)</code></td><td>Minimum non-null value (numbers, text, dates and timestamps).</td></tr>
             <tr><td><code>max(col)</code></td><td>Maximum non-null value.</td></tr>
@@ -137,11 +137,11 @@
       </article>
       <article class="card">
         <h3>Window and cumulative functions</h3>
-        <p>Rolling functions are usually used with <code>window</code> on a time-indexed table; cumulative functions also work in plain <code>update</code>/<code>select</code>.</p>
+        <p>Rolling functions are usually used with <code>window</code> on a time-indexed table; cumulative functions also work in plain <code>update</code>/<code>select</code>. The rolling functions take <code>default =</code> as the aggregates do, for a window with no answer; <code>lag</code> and <code>lead</code> take it for the rows past the edge (<code>lag(px, 1, default = null)</code>).</p>
         <table class="repl-table">
           <tbody>
             <tr><td><code>rolling_count()</code></td><td>Row count in the active window.</td></tr>
-            <tr><td><code>rolling_sum(col)</code></td><td>Rolling sum over the active window; <code>Decimal(p, s)</code> input sums to <code>Decimal(38, s)</code>.</td></tr>
+            <tr><td><code>rolling_sum(col)</code></td><td>Rolling sum over the active window (<code>0</code> for a window with no values); <code>Decimal(p, s)</code> input sums to <code>Decimal(38, s)</code>.</td></tr>
             <tr><td><code>rolling_mean(col)</code></td><td>Rolling mean over the active window.</td></tr>
             <tr><td><code>rolling_min(col)</code></td><td>Rolling minimum over the active window (keeps a Decimal input&rsquo;s type).</td></tr>
             <tr><td><code>rolling_max(col)</code></td><td>Rolling maximum over the active window (keeps a Decimal input&rsquo;s type).</td></tr>
@@ -175,6 +175,7 @@
             <tr><td><code>fill_forward(col)</code></td><td>Fill missing values using the last earlier non-missing value.</td></tr>
             <tr><td><code>fill_backward(col)</code></td><td>Fill missing values using the next later non-missing value.</td></tr>
             <tr><td><code>coalesce(a, b, ...)</code></td><td>First non-null argument per row; arguments share one type.</td></tr>
+            <tr><td><code>panic("message")</code></td><td>Fail the query with <code>message</code> when a row reaches it. Allowed as a <code>case</code> value arm or the last argument of <code>coalesce</code>, where it takes the other arguments' type.</td></tr>
             <tr><td><code>null_if_nan(x)</code></td><td>Turn <code>NaN</code> cells into null; existing nulls stay null.</td></tr>
             <tr><td><code>null_if_not_finite(x)</code></td><td>Turn <code>NaN</code>/<code>&plusmn;Inf</code> cells into null.</td></tr>
             <tr><td><code>is_nan(x)</code></td><td><code>Bool</code>: true for a valid <code>NaN</code> cell; null cells stay null.</td></tr>

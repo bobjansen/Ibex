@@ -139,7 +139,8 @@ auto make_int_chunk_valid(const std::string& name, std::vector<std::int64_t> val
                           std::optional<std::vector<bool>> validity) -> runtime::Chunk {
     auto chunk = make_int_chunk(name, std::move(values));
     if (validity.has_value()) {
-        chunk.columns[0].validity = runtime::ValidityBitmap{*validity};
+        chunk.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{*validity});
     }
     return chunk;
 }

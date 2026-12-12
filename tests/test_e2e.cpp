@@ -2422,7 +2422,7 @@ auto make_wide_pipeline_table(std::size_t rows) -> runtime::TableRegistry {
     t.add_column("price", std::move(price));
     t.add_column("qty", std::move(qty));
     t.add_column("symbol", std::move(symbol));
-    t.columns[1].validity = std::move(qty_valid);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(qty_valid));
 
     runtime::TableRegistry reg;
     reg.emplace("t", std::move(t));
@@ -3240,7 +3240,7 @@ auto make_bit_packed_table(std::size_t rows) -> runtime::TableRegistry {
     t.add_column("price", std::move(price));
     t.add_column("qty", std::move(qty));
     t.add_column("flag", std::move(flag));
-    t.columns[1].validity = std::move(qty_valid);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(qty_valid));
 
     runtime::TableRegistry reg;
     reg.emplace("t", std::move(t));
@@ -3353,7 +3353,7 @@ TEST_CASE("E2E: a grouped windowed update spreads its groups across threads", "[
         t.add_column("ts", std::move(ts));
         t.add_column("symbol", std::move(symbol));
         t.add_column("price", std::move(price));
-        t.columns[1].validity = std::move(symbol_valid);
+        t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(symbol_valid));
         t.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
         runtime::TableRegistry tables;
         tables.emplace("t", std::move(t));
@@ -3992,4 +3992,35 @@ TEST_CASE("E2E: a window update rejects tuple fields and a where guard instead o
     } else {
         CHECK(guarded.error().find("where") != std::string::npos);
     }
+}
+
+// Every resample path buckets a zoned time index on its local days: the
+// generic one (a median, or nullable input) used to fall back to UTC days.
+TEST_CASE("E2E: resample buckets a zoned index on local days on every path",
+          "[e2e][timezone][resample]") {
+    runtime::Table t;
+    t.add_column("ts0", Column<Timestamp>{
+                            Timestamp{1'700'000'000'000'000'000},  // 2023-11-14 22:13 UTC
+                            Timestamp{1'700'003'600'000'000'000},
+                            Timestamp{1'700'050'000'000'000'000},
+                            Timestamp{1'700'090'000'000'000'000},
+                        });
+    t.add_column("x", Column<std::int64_t>{1, 2, 3, 4});
+    const runtime::TableRegistry tables{{"t", t}};
+    const std::string zoned =
+        "as_timeframe(as_timeframe(t, \"ts0\")"
+        "[select { ts = in_timezone(ts0, \"America/New_York\"), x }], \"ts\")";
+    auto fast = run(zoned + "[resample 1d, select { s = sum(x) }];", tables);
+    auto generic = run(zoned + "[resample 1d, select { s = median(x) }];", tables);
+    const auto* fast_ts = std::get_if<Column<Timestamp>>(fast.find("ts"));
+    const auto* generic_ts = std::get_if<Column<Timestamp>>(generic.find("ts"));
+    REQUIRE(fast_ts != nullptr);
+    REQUIRE(generic_ts != nullptr);
+    REQUIRE(fast_ts->size() == 2);
+    REQUIRE(generic_ts->size() == 2);
+    for (std::size_t i = 0; i < 2; ++i) {
+        CHECK((*generic_ts)[i].nanos == (*fast_ts)[i].nanos);
+    }
+    // New York midnight is 05:00 UTC in November.
+    CHECK((*fast_ts)[0].nanos % (24LL * 3600 * 1'000'000'000) == 5LL * 3600 * 1'000'000'000);
 }

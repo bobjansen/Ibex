@@ -120,6 +120,16 @@ struct ScriptPlan {
     /// statements, so they cannot be inlined into a plan. Each is lowered as a
     /// small script of its own, emitted as a function of the program.
     std::vector<std::unique_ptr<FunctionPlan>> functions;
+    /// The plans of the table expressions that are not the script's last
+    /// statement: a compiled program gives only the last one, so these are
+    /// dropped, but `lower_script` still checks them for `warnings` (and then
+    /// empties this) so a call cannot hide in an earlier statement.
+    std::vector<ir::NodePtr> discarded;
+    /// The partial calls of the shared bindings, sinks and result that state
+    /// no fallback and are not proved to have an answer
+    /// (`ir::calls_without_answer`), for the caller to report as warnings;
+    /// the discarded statements' too.
+    std::vector<std::string> warnings;
 };
 
 /// A resource `fn`, lowered. `body` holds its statements and its value.

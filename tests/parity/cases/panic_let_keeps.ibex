@@ -1,0 +1,6 @@
+// A `let` holds r's poison (x == 2); the read below keeps that row, so the
+// result collects it.
+let t = Table { x = [1, 2, 3, 4] };
+let u: DataFrame = t[update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }];
+
+u[filter x != 3];

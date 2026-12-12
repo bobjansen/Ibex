@@ -290,8 +290,9 @@ auto eval_extern_column(const ir::CallExpr& call, const Table& input, RowRange r
                     column_size(*entry->column) == rows &&
                     !std::holds_alternative<Column<Categorical>>(*entry->column) &&
                     *kind != ScalarKind::Decimal && column_is_kind(*entry->column, *kind)) {
+                    entry->validity.expect_unpoisoned();
                     args.push_column(std::shared_ptr<const ColumnValue>(entry->column),
-                                     entry->validity);
+                                     entry->validity.validity());
                     continue;
                 }
             }
@@ -347,7 +348,7 @@ auto eval_extern_column(const ir::CallExpr& call, const Table& input, RowRange r
                                std::string(kind_name(*fn->scalar_kind)));
     }
     return ComputedColumn{.column = std::move(result->column),
-                          .validity = std::move(result->validity)};
+                          .validity = Nullness::fresh(std::move(result->validity))};
 }
 
 auto eval_extern_values(const ir::CallExpr& call, const Table& input, RowRange range,

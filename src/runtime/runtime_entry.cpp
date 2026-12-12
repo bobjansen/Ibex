@@ -12,9 +12,11 @@
 
 #include <ibex/format.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/interrupt.hpp>
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
@@ -36,8 +38,8 @@
 #include <vector>
 
 #include "aggregate_prefilter.hpp"
-#include "ibex/runtime/interrupt.hpp"
 #include "physical_plan.hpp"
+#include "runtime_internal.hpp"
 #include "scan_worker_sink_internal.hpp"
 
 #if defined(__AVX2__) || defined(__BMI2__)
@@ -65,7 +67,11 @@ auto materialize_operator(OperatorPtr op) -> std::expected<Table, std::string> {
     // over this while losing that overlap (q19 +1.9%, q14 +0.8%).
     (void)pipeline_executor_detail::unbatch_pipeline_output(*op);
     MaterializeOperator sink{std::move(op)};
-    return sink.run();
+    auto table = sink.run();
+    if (table.has_value()) {
+        check_poison_invariants(*table, "materialize_operator");
+    }
+    return table;
 }
 
 auto drain_operator_chunks(OperatorPtr op, const TableChunkSink& sink)
@@ -750,6 +756,35 @@ auto build_physical_join(const physical::Plan& plan, const ir::Node& node,
 /// An aggregate with no `by` yields one row even over an empty input (see
 /// `global_aggregate_of_empty`). The streaming kernels end such a stream with
 /// only zero-row schema chunks; this appends the row, typed from that schema.
+/// A sum over no values is 0 (SPEC §3): the streaming and fused aggregate
+/// kernels leave such a group null, and this turns it into 0 on the way out.
+class ZeroFillSumsOperator final : public Operator {
+   public:
+    ZeroFillSumsOperator(OperatorPtr child, const std::vector<ir::AggSpec>* aggregations)
+        : child_(std::move(child)), aggregations_(aggregations) {}
+
+    auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+        auto chunk = child_->next();
+        if (chunk.has_value() && chunk->has_value()) {
+            zero_fill_sums((*chunk)->columns, *aggregations_);
+        }
+        return chunk;
+    }
+
+   private:
+    OperatorPtr child_;
+    const std::vector<ir::AggSpec>* aggregations_;
+};
+
+auto zero_filling_sums(OperatorPtr op, const std::vector<ir::AggSpec>& aggregations)
+    -> OperatorPtr {
+    if (std::ranges::none_of(
+            aggregations, [](const ir::AggSpec& spec) { return spec.func == ir::AggFunc::Sum; })) {
+        return op;
+    }
+    return std::make_unique<ZeroFillSumsOperator>(std::move(op), &aggregations);
+}
+
 class OneGroupIfUngroupedOperator final : public Operator {
    public:
     OneGroupIfUngroupedOperator(OperatorPtr child, const std::vector<ir::AggSpec>* aggregations)
@@ -1103,10 +1138,15 @@ auto build_operator_from_physical_plan(const physical::Plan& plan, const ir::Nod
         physical::note_map_pipeline_executed();
         auto op = build_physical_aggregate(plan, node, registry, scalars, externs, exec, model_out);
         const auto& agg = ir::node_cast<ir::AggregateNode>(node);
-        if (!op.has_value() || !agg.group_by().empty()) {
+        if (!op.has_value()) {
             return op;
         }
-        return std::make_unique<OneGroupIfUngroupedOperator>(std::move(*op), &agg.aggregations());
+        auto filled = zero_filling_sums(std::move(*op), agg.aggregations());
+        if (!agg.group_by().empty()) {
+            return filled;
+        }
+        return std::make_unique<OneGroupIfUngroupedOperator>(std::move(filled),
+                                                             &agg.aggregations());
     }
     if (plan.join.describes) {
         physical::note_map_pipeline_executed();
@@ -1120,10 +1160,236 @@ auto build_operator_from_physical_plan(const physical::Plan& plan, const ir::Nod
 
 namespace {
 
+/// A fused filter and `head`/`tail` whose predicate holds a `panic` its rule
+/// passes on (`filter_limit_evaluating_poison`).
+auto poison_filter_limit(const ir::Node& node) -> bool {
+    if (node.children().size() != 1) {
+        return false;
+    }
+    if (node.kind() == ir::NodeKind::FilterHead) {
+        return ir::predicate_evaluates_poison(ir::node_cast<ir::FilterHeadNode>(node).predicate());
+    }
+    if (node.kind() == ir::NodeKind::FilterTail) {
+        return ir::predicate_evaluates_poison(ir::node_cast<ir::FilterTailNode>(node).predicate());
+    }
+    return false;
+}
+
+/// True when `node` is an aggregate or join marked to carry poison, or a chain of
+/// row-local operators over one. Such a plan skips the physical planner,
+/// whose fused aggregates do not apply rule P5: the aggregate is built by
+/// `build_operator` itself (below), and the operators above it over that.
+auto feeds_poison_breaker(const ir::Node& node) -> bool {
+    const ir::Node* at = &node;
+    while (at != nullptr) {
+        if (at->kind() == ir::NodeKind::Aggregate) {
+            return ir::node_cast<ir::AggregateNode>(*at).carry_poison();
+        }
+        if (at->kind() == ir::NodeKind::Join) {
+            return ir::node_cast<ir::JoinNode>(*at).carry_poison();
+        }
+        if (at->kind() == ir::NodeKind::Update &&
+            ir::node_cast<ir::UpdateNode>(*at).carry_poison()) {
+            return true;
+        }
+        if (at->kind() == ir::NodeKind::Window) {
+            return ir::node_cast<ir::WindowNode>(*at).carry_poison();
+        }
+        if (at->kind() == ir::NodeKind::Filter &&
+            ir::filter_evaluates_poison(ir::node_cast<ir::FilterNode>(*at))) {
+            return true;
+        }
+        if (poison_filter_limit(*at)) {
+            return true;
+        }
+        const auto kind = at->kind();
+        if ((kind != ir::NodeKind::Filter && kind != ir::NodeKind::Project &&
+             kind != ir::NodeKind::Rename && kind != ir::NodeKind::Update) ||
+            at->children().size() != 1) {
+            return false;
+        }
+        at = at->children().front().get();
+    }
+    return false;
+}
+
+/// A filter that keeps the rows whose predicate is poisoned as row-poisoned
+/// rows: its input materialized, then `filter_keeping_row_poison`.
+auto build_poison_filter(const ir::FilterNode& filter, const TableRegistry& registry,
+                         const ScalarRegistry* scalars, const ExternRegistry* externs,
+                         const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
+    auto input = materialize_plan(*filter.children().front(), registry, scalars, externs, exec);
+    if (!input.has_value()) {
+        return std::unexpected(std::move(input.error()));
+    }
+    const ColumnEvalCtx ctx{
+        .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
+    auto kept =
+        filter_keeping_row_poison(*input, filter.predicate(), ctx, filter.carry_row_poison());
+    if (!kept.has_value()) {
+        return std::unexpected(std::move(kept.error()));
+    }
+    return make_table_source(std::move(*kept));
+}
+
+auto build_poison_filter_limit(const ir::Node& node, const TableRegistry& registry,
+                               const ScalarRegistry* scalars, const ExternRegistry* externs,
+                               const ExecutionContext& exec)
+    -> std::expected<OperatorPtr, std::string> {
+    auto input = materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+    if (!input.has_value()) {
+        return std::unexpected(std::move(input.error()));
+    }
+    const ColumnEvalCtx ctx{
+        .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
+    const bool tail = node.kind() == ir::NodeKind::FilterTail;
+    const ir::Expr& predicate = tail ? ir::node_cast<ir::FilterTailNode>(node).predicate()
+                                     : ir::node_cast<ir::FilterHeadNode>(node).predicate();
+    const std::size_t count = tail ? ir::node_cast<ir::FilterTailNode>(node).count()
+                                   : ir::node_cast<ir::FilterHeadNode>(node).count();
+    auto kept = filter_limit_evaluating_poison(*input, predicate, count, tail, ctx);
+    if (!kept.has_value()) {
+        return std::unexpected(std::move(kept.error()));
+    }
+    return make_table_source(std::move(*kept));
+}
+
+/// An aggregate whose inputs may be poisoned: the whole-table kernel, then
+/// rule P5 over the poisoned rows. Rare (a `panic` feeds it), so the
+/// streaming and fused aggregate routes are not worth teaching.
+auto build_poison_aggregate(const ir::AggregateNode& agg, const TableRegistry& registry,
+                            const ScalarRegistry* scalars, const ExternRegistry* externs,
+                            const ExecutionContext& exec)
+    -> std::expected<OperatorPtr, std::string> {
+    auto input = materialize_plan(*agg.children().front(), registry, scalars, externs, exec);
+    if (!input.has_value()) {
+        return std::unexpected(std::move(input.error()));
+    }
+    auto output = aggregate_table(*input, agg.group_by(), agg.aggregations(), &exec);
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    if (agg.group_by().empty() && output->rows() == 0 && !output->columns.empty()) {
+        Table row;
+        for (auto& entry : global_aggregate_of_empty(output->columns, agg.aggregations())) {
+            row.add_column_shared(std::move(entry.name), std::move(entry.column),
+                                  std::move(entry.validity));
+        }
+        output = std::move(row);
+    }
+    if (auto poisoned =
+            poison_aggregate_groups(*input, agg.group_by(), agg.aggregations(), *output);
+        !poisoned.has_value()) {
+        return std::unexpected(std::move(poisoned.error()));
+    }
+    return make_table_source(std::move(*output));
+}
+
+/// A join whose inputs may be poisoned: both inputs materialized, then
+/// `join_tables`, which moves each input row's poison to the output rows
+/// built from it. Rare (a `panic` feeds it), so the streaming join routes are
+/// not worth teaching.
+auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
+                       const ScalarRegistry* scalars, const ExternRegistry* externs,
+                       const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
+    auto left = materialize_plan(*join.children()[0], registry, scalars, externs, exec);
+    if (!left.has_value()) {
+        return std::unexpected(std::move(left.error()));
+    }
+    auto right = materialize_plan(*join.children()[1], registry, scalars, externs, exec);
+    if (!right.has_value()) {
+        return std::unexpected(std::move(right.error()));
+    }
+    const ir::Expr* predicate = join.predicate().has_value() ? &*join.predicate() : nullptr;
+    auto output =
+        join_tables(*left, *right, join.kind(), join.keys(), predicate, scalars, join.suffix(),
+                    join.null_match(), join.expect(), join.take(), join.asof());
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    if (join.collect_row_poison()) {
+        if (const auto* rows = output->find_entry(ir::kRowPoisonColumn)) {
+            if (auto error = collect_poison(rows->validity)) {
+                return std::unexpected(std::move(*error));
+            }
+        }
+        strip_row_poison_column(*output);
+    }
+    return make_table_source(std::move(*output));
+}
+
+/// A grouped update whose input or fields may hold poison: its input
+/// materialized, then `grouped_update_carrying_poison`.
+auto build_poison_grouped_update(const ir::UpdateNode& update, const TableRegistry& registry,
+                                 const ScalarRegistry* scalars, const ExternRegistry* externs,
+                                 const ExecutionContext& exec)
+    -> std::expected<OperatorPtr, std::string> {
+    auto input = materialize_plan(*update.children().front(), registry, scalars, externs, exec);
+    if (!input.has_value()) {
+        return std::unexpected(std::move(input.error()));
+    }
+    auto output = grouped_update_carrying_poison(std::move(*input), update, scalars, externs, exec);
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    return make_table_source(std::move(*output));
+}
+
+/// A `window` clause whose update's input or fields may hold poison: its
+/// source materialized, then `window_update_carrying_poison`.
+auto build_poison_window(const ir::WindowNode& window, const TableRegistry& registry,
+                         const ScalarRegistry* scalars, const ExternRegistry* externs,
+                         const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
+    const auto& update = ir::node_cast<ir::UpdateNode>(*window.children().front());
+    auto source = materialize_plan(*update.children().front(), registry, scalars, externs, exec);
+    if (!source.has_value()) {
+        return std::unexpected(std::move(source.error()));
+    }
+    auto output = window_update_carrying_poison(*source, window, update, scalars, externs, exec);
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    return make_table_source(std::move(*output));
+}
+
 auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
                          const ScalarRegistry* scalars, const ExternRegistry* externs,
                          const ExecutionContext& exec, ModelResult* model_out)
     -> std::expected<OperatorPtr, std::string> {
+    if (node.kind() == ir::NodeKind::Window && ir::node_cast<ir::WindowNode>(node).carry_poison() &&
+        node.children().size() == 1 && node.children().front()->kind() == ir::NodeKind::Update &&
+        node.children().front()->children().size() == 1) {
+        return build_poison_window(ir::node_cast<ir::WindowNode>(node), registry, scalars, externs,
+                                   exec);
+    }
+    if (node.kind() == ir::NodeKind::Update && ir::node_cast<ir::UpdateNode>(node).carry_poison() &&
+        node.children().size() == 1) {
+        return build_poison_grouped_update(ir::node_cast<ir::UpdateNode>(node), registry, scalars,
+                                           externs, exec);
+    }
+    if (node.kind() == ir::NodeKind::Join && ir::node_cast<ir::JoinNode>(node).carry_poison() &&
+        node.children().size() == 2) {
+        return build_poison_join(ir::node_cast<ir::JoinNode>(node), registry, scalars, externs,
+                                 exec);
+    }
+    if (node.kind() == ir::NodeKind::Filter &&
+        ir::filter_evaluates_poison(ir::node_cast<ir::FilterNode>(node)) &&
+        !node.children().empty()) {
+        return build_poison_filter(ir::node_cast<ir::FilterNode>(node), registry, scalars, externs,
+                                   exec);
+    }
+    if (poison_filter_limit(node)) {
+        return build_poison_filter_limit(node, registry, scalars, externs, exec);
+    }
+    if (node.kind() == ir::NodeKind::Aggregate &&
+        ir::node_cast<ir::AggregateNode>(node).carry_poison()) {
+        return build_poison_aggregate(ir::node_cast<ir::AggregateNode>(node), registry, scalars,
+                                      externs, exec);
+    }
+    // Not through the physical planner over an aggregate that carries
+    // poison: each operator is built over its child's operator, so that
+    // aggregate is built by the branch above.
+    const bool unplanned = feeds_poison_breaker(node);
     // Physical-plan seam (src/runtime/CONTRACTS.md section 0). One plan
     // per node, and it describes the whole map chain or migrated breaker. The
     // executor below is also callable with an already-built plan, which makes
@@ -1131,7 +1397,7 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
     const physical::Plan plan = physical::plan_physical(
         node, registry, externs, physical::deferred_source_schemas(exec.deferred_scans),
         exec.deferred_scans);
-    if (plan.migrated) {
+    if (plan.migrated && !unplanned) {
         return build_operator_from_physical_plan(plan, node, registry, scalars, externs, exec,
                                                  model_out);
     }
@@ -1303,8 +1569,13 @@ auto build_pipeline_source(const physical::Plan& pipeline, const TableRegistry& 
     }
     const auto build = [&] {
         physical::note_map_pipeline_executed();
-        return physical_executor_detail::build_physical_aggregate(
+        auto op = physical_executor_detail::build_physical_aggregate(
             plan, node, registry, scalars, externs, exec, model_out, prefilter);
+        if (!op.has_value()) {
+            return op;
+        }
+        return std::expected<OperatorPtr, std::string>(physical_executor_detail::zero_filling_sums(
+            std::move(*op), ir::node_cast<ir::AggregateNode>(node).aggregations()));
     };
     std::expected<OperatorPtr, std::string> result;
     if (exec.execution_profile == nullptr) {

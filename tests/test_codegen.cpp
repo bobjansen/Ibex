@@ -488,10 +488,8 @@ TEST_CASE("emitter: a paired aggregate carries its second column", "[codegen]") 
     agg->add_child(make_source(b, "trades.csv"));
 
     auto out = emit_to_string(*agg);
-    CHECK(contains(
-        out, "ibex::ops::make_agg(ibex::ir::AggFunc::Corr, \"x\", \"r\", 0.0, false, \"y\")"));
-    CHECK(contains(out,
-                   "ibex::ops::make_agg(ibex::ir::AggFunc::Cov, \"x\", \"c\", 0.0, false, \"y\")"));
+    CHECK(contains(out, "ibex::ops::make_agg(ibex::ir::AggFunc::Corr, \"x\", \"r\", 0.0, \"y\")"));
+    CHECK(contains(out, "ibex::ops::make_agg(ibex::ir::AggFunc::Cov, \"x\", \"c\", 0.0, \"y\")"));
 }
 
 // --- Resample ----------------------------------------------------------------
@@ -1094,6 +1092,22 @@ TEST_CASE("emitter: ascription emits a validating ops::ascribe call", "[codegen]
     CHECK(contains(out, ", false, true)"));  // exact, narrowing
 }
 
+TEST_CASE("emitter: an asserted non-null field is emitted so the program checks it", "[codegen]") {
+    ir::Builder b;
+    auto asc =
+        b.ascribe({ir::SchemaField{
+                       .name = "a", .type = ir::ColumnType::Int64, .nulls = ir::Nullability::Never},
+                   ir::SchemaField{.name = "b", .type = ir::ColumnType::Float64}},
+                  /*open=*/false, /*narrows=*/true);
+    asc->add_child(make_source(b, "iris.csv"));
+    auto out = emit_to_string(*asc);
+    CHECK(contains(
+        out,
+        R"(ibex::ir::SchemaField{"a", ibex::ir::ColumnType::Int64, ibex::ir::Nullability::Never})"));
+    // The field that asserts nothing keeps the plain form.
+    CHECK(contains(out, R"(ibex::ir::SchemaField{"b", ibex::ir::ColumnType::Float64})"));
+}
+
 TEST_CASE("emitter: wildcard ascription emits open=true", "[codegen]") {
     ir::Builder b;
     auto asc = b.ascribe({ir::SchemaField{.name = "a", .type = ir::ColumnType::Int64}},
@@ -1253,7 +1267,7 @@ TEST_CASE("emitter: a script's result reuses the table its sink consumed", "[cod
     const auto first = out.find("csv::read(\"in.csv\")");
     REQUIRE(first != std::string::npos);
     CHECK(out.find("csv::read(\"in.csv\")", first + 1) == std::string::npos);
-    CHECK(contains(out, "ibex::ops::print(t0)"));
+    CHECK(contains(out, "ibex::ops::print(ibex::ops::checked_result(t0))"));
 }
 
 TEST_CASE("emitter: a scan of a shared binding resolves to the step that built it", "[codegen]") {
@@ -1271,7 +1285,7 @@ TEST_CASE("emitter: a scan of a shared binding resolves to the step that built i
 
     const auto out = emit_script_to_string(script);
     CHECK(contains(out, "auto t0 = ibex::ext::csv::read(\"in.csv\")"));
-    CHECK(contains(out, "ibex::ops::print(t0)"));
+    CHECK(contains(out, "ibex::ops::print(ibex::ops::checked_result(t0))"));
 }
 
 TEST_CASE("emitter: a bound sink and a bound call store their results as scalars", "[codegen]") {
@@ -1327,8 +1341,10 @@ TEST_CASE("emitter: a deferred scalar step runs where it is, not before the othe
 
     ir::DeferredScalarBinding binding;
     binding.name = "k";
-    binding.sources.push_back(ir::DeferredScalarSource{
-        .tmp_name = "__ibex_scalar_src_0", .plan = std::move(deferred_plan), .column = "v"});
+    binding.sources.push_back(ir::DeferredScalarSource{.tmp_name = "__ibex_scalar_src_0",
+                                                       .plan = std::move(deferred_plan),
+                                                       .column = "v",
+                                                       .fallback = std::nullopt});
     binding.value = ir::Expr{.node = ir::ColumnRef{.name = "__ibex_scalar_src_0", .lexical = true}};
 
     codegen::Emitter::Script script;

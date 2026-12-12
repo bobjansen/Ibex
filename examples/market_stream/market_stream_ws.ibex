@@ -48,10 +48,10 @@ let ohlc_stream = Stream {
     // Transform: compute OHLC bars for each 1-minute time bucket.
     // Identical to batch usage — no stream-specific syntax needed.
     transform = [resample 1m, select {
-        open  = first(price),
-        high  = max(price),
-        low   = min(price),
-        close = last(price)
+        open  = first(price, default = null),
+        high  = max(price, default = null),
+        low   = min(price, default = null),
+        close = last(price, default = null)
     }],
 
     // Sink: broadcast completed bars to all WebSocket clients on port 8765.

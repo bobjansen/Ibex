@@ -15,6 +15,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/morsel.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/worker_pool.hpp>
@@ -110,7 +111,8 @@ auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, Ro
     // plans it: row r is valid when its source row r -/+ k is in the table and
     // valid there. Any other shape is left to the generic walk.
     auto merge_shifted = [&](const ir::CallExpr& call) -> bool {
-        if ((call.callee != "lag" && call.callee != "lead") || call.args.size() != 2) {
+        if ((call.callee != "lag" && call.callee != "lead") || call.args.size() != 2 ||
+            !call.named_args.empty()) {
             return false;
         }
         const auto* ref = std::get_if<ir::ColumnRef>(&call.args[0]->node);
@@ -1790,7 +1792,7 @@ inline auto mask_to_bool_result(Mask m, std::size_t n) -> ColResult {
     if (m.valid.has_value()) {
         ValidityBitmap vb(n, false);
         pack_nonzero_bytes_into(m.valid->data(), n, vb.words_data());
-        r.owned_validity = std::move(vb);
+        r.owned_validity = Nullness::fresh(std::move(vb));
     }
     return r;
 }
@@ -1830,7 +1832,7 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                         if (const auto* null = std::get_if<NullScalar>(&it->second)) {
                             auto [column, validity] = null_column(*null, n);
                             ColResult r{std::move(column)};
-                            r.owned_validity = std::move(validity);
+                            r.owned_validity = Nullness::fresh(std::move(validity));
                             return r;
                         }
                         // Broadcast scalar into a full column (a decimal keeps
@@ -1890,8 +1892,8 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                     if (!dec)
                         return std::unexpected(dec.error());
                     ColResult res{std::move(*dec)};
-                    res.owned_validity = merge_validity(lhs->get_validity(), lhs->offset,
-                                                        rhs->get_validity(), rhs->offset, n);
+                    res.owned_validity = Nullness::fresh(merge_validity(
+                        lhs->get_validity(), lhs->offset, rhs->get_validity(), rhs->offset, n));
                     return res;
                 }
                 auto result = arith_vec(node.op, deref_col(*lhs), lhs->offset, deref_col(*rhs),
@@ -1899,8 +1901,8 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                 if (!result)
                     return std::unexpected(result.error());
                 ColResult res{std::move(*result)};
-                res.owned_validity = merge_validity(lhs->get_validity(), lhs->offset,
-                                                    rhs->get_validity(), rhs->offset, n);
+                res.owned_validity = Nullness::fresh(merge_validity(
+                    lhs->get_validity(), lhs->offset, rhs->get_validity(), rhs->offset, n));
                 return res;
             } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
                 // A row-local builtin's kernel only for the whole table; over a
@@ -2026,20 +2028,57 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
                           const ScalarRegistry* scalars, RowRange rows)
     -> std::expected<ComputedColumn, std::string> {
     const std::size_t n = rows.count;
-    if (call.args.size() < 2) {
-        return std::unexpected("coalesce: expected at least 2 arguments");
+    if (call.args.empty()) {
+        return std::unexpected("coalesce: expected an argument");
+    }
+    // An integer literal after a Float64 or Decimal first argument takes its
+    // type (`coalesce(mean(x), 0)`, `sum(d, default = 0)`): exact for a
+    // decimal, as Int64 meets decimals everywhere.
+    if (const auto first = infer_expr_type(*call.args[0], input, scalars, nullptr);
+        first.has_value() && (*first == ExprType::Double || *first == ExprType::Decimal) &&
+        std::ranges::any_of(call.args.begin() + 1, call.args.end(), [](const ir::ExprPtr& arg) {
+            const auto* literal = std::get_if<ir::Literal>(&arg->node);
+            return literal != nullptr && std::holds_alternative<std::int64_t>(literal->value);
+        })) {
+        ir::CallExpr widened{.callee = call.callee, .args = {}, .named_args = {}};
+        for (const auto& arg : call.args) {
+            const auto* literal = std::get_if<ir::Literal>(&arg->node);
+            const auto* integer =
+                literal == nullptr ? nullptr : std::get_if<std::int64_t>(&literal->value);
+            if (integer == nullptr || &arg == &call.args.front()) {
+                widened.args.push_back(ir::make_expr_ptr(*arg));
+                continue;
+            }
+            ir::Literal out;
+            if (*first == ExprType::Double) {
+                out.value = static_cast<double>(*integer);
+            } else {
+                const std::string digits = std::to_string(*integer < 0 ? -*integer : *integer);
+                out.value = DecimalValue{
+                    .units = static_cast<Int128>(*integer),
+                    .type = DecimalType{.precision = static_cast<std::uint8_t>(digits.size()),
+                                        .scale = 0}};
+            }
+            widened.args.push_back(ir::make_expr_ptr(ir::Expr{.node = std::move(out)}));
+        }
+        return eval_coalesce_column(widened, input, scalars, rows);
     }
     // Eager type check, mirroring registry inference (which the update ladders
     // bypass): without it a mismatched later argument would only error when a
     // null row actually reaches it. Inferred, so no argument is evaluated for it.
     std::optional<ExprType> t0;
     for (const auto& arg : call.args) {
+        // A trailing panic takes the others' type; it runs below only when a
+        // row is still null after every other argument.
+        if (&arg == &call.args.back() && ir::is_panic_call(*arg)) {
+            continue;
+        }
         auto type = infer_expr_type(*arg, input, scalars, nullptr);
         if (!type) {
             return std::unexpected(type.error());
         }
         if (t0.has_value() && *type != *t0) {
-            return std::unexpected("coalesce: arguments must share one type");
+            return std::unexpected(coalesce_type_error(*t0, *type));
         }
         t0 = *type;
     }
@@ -2109,6 +2148,9 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
         // scale. The type spans every argument, evaluated or not.
         DecimalType unified = decimal_type_of(std::get<Column<Decimal>>(deref_col(cols[0])));
         for (std::size_t k = 1; k < call.args.size(); ++k) {
+            if (ir::is_panic_call(*call.args[k])) {
+                continue;
+            }
             auto type = infer_decimal_type(*call.args[k], input, scalars);
             if (!type) {
                 return std::unexpected(type.error());
@@ -2137,7 +2179,7 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
             out.push_back(Decimal{units});
         }
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(validity)};
+                              .validity = Nullness::fresh(std::move(validity))};
     }
     return std::visit(
         [&](const auto& c0) -> std::expected<ComputedColumn, std::string> {
@@ -2170,7 +2212,7 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
                 }
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(validity)};
+                                  .validity = Nullness::fresh(std::move(validity))};
         },
         deref_col(cols[0]));
 }
@@ -2872,6 +2914,12 @@ void gather_selection_into(Table& output, const Table& input,
                                        .begin = dst.row,
                                        .count = sel.kept});
         }
+        // Poison travels with the same rows. Disjoint writers add theirs in
+        // any order; a parallel gather is serial when a source is poisoned
+        // (filter_gather_is_thread_safe).
+        poison::add(dst_entry.validity.poison,
+                    poison::select_words(src_entry.validity.poison, sel.keep_words.data(),
+                                         sel.keep_words.size(), rows.begin, dst.row));
     }
 }
 
@@ -2882,6 +2930,12 @@ auto filter_gather_is_thread_safe(const Table& input, const std::vector<std::siz
     // ordered merger — never a silent data race. Every kind below either stores
     // at least one addressable unit per row (disjoint rows are then disjoint
     // memory) or is bit-packed and written through `or_bits_into_word`.
+    // A poisoned column is not: its poison set is one shared value.
+    if (std::ranges::any_of(src_of_dst, [&](std::size_t src_idx) {
+            return input.columns[src_idx].validity.poisoned();
+        })) {
+        return false;
+    }
     return std::ranges::all_of(src_of_dst, [&](std::size_t src_idx) {
         return std::visit(
             [](const auto& col) {
@@ -2978,14 +3032,19 @@ auto is_range_native_expr(const ir::Expr& expr) -> bool {
                 // columns range by range -- `case` and `round` included, though
                 // neither is in the value-based registry.
                 const auto* fn = find_builtin(node.callee);
-                if (fn == nullptr && node.callee != "round" && node.callee != "__case") {
+                if (fn == nullptr && node.callee != "round" && node.callee != "__case" &&
+                    node.callee != "panic") {
                     return false;  // an extern, which this evaluator does not run
                 }
                 if (fn != nullptr && is_column_only(*fn)) {
                     return false;  // whole-column builtin — a range changes its answer
                 }
-                // Named args are literals or bare identifiers (window spans,
-                // round modes), never evaluated per row.
+                // A cast default can itself require the entire frame.
+                if (const auto* fallback = ir::cast_default(node)) {
+                    if (!is_range_native_expr(*fallback)) {
+                        return false;
+                    }
+                }
                 return std::ranges::all_of(node.args,
                                            [](const auto& a) { return is_range_native_expr(*a); });
             } else {

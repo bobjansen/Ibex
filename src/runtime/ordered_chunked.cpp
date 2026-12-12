@@ -2319,10 +2319,9 @@ class ChunkedOrderedLimitOperator final : public Operator {
                 auto& out_entry = out.columns[col];
                 if (entry.row.valid[col] == 0U) {
                     if (!out_entry.validity.has_value()) {
-                        out_entry.validity = ValidityBitmap(column_size(out_col) - 1, true);
+                        out_entry.validity.emplace(column_size(out_col) - 1, true);
                     }
-                    ValidityBitmap* const validity = &*out_entry.validity;
-                    validity->push_back(false);
+                    out_entry.validity->push_back(false);
                 } else if (out_entry.validity.has_value()) {
                     ValidityBitmap* const validity = &*out_entry.validity;
                     validity->push_back(true);
@@ -2684,6 +2683,27 @@ auto build_physical_topk(const ir::Node& node, const TableRegistry& registry,
     if (topk.children().empty()) {
         return std::unexpected("topk node missing child");
     }
+    const auto keep = (topk.keep_mode() == ir::TopKNode::KeepMode::First)
+                          ? ChunkedOrderedLimitOperator::KeepMode::First
+                          : ChunkedOrderedLimitOperator::KeepMode::Last;
+    if (topk.carry_poison()) {
+        // The heap copies cells one by one: run it over the input with its
+        // poison set aside, then give each kept row its poison back.
+        auto input = materialize_plan(*topk.children().front(), registry, scalars, externs, exec);
+        if (!input.has_value()) {
+            return std::unexpected(std::move(input.error()));
+        }
+        auto kept = select_rows_carrying_poison(
+            *input, [&](Table clean) -> std::expected<Table, std::string> {
+                return materialize_operator(std::make_unique<ChunkedOrderedLimitOperator>(
+                    make_table_source(std::move(clean)), &topk.keys(), topk.count(),
+                    &topk.group_by(), keep, exec));
+            });
+        if (!kept.has_value()) {
+            return std::unexpected(std::move(kept.error()));
+        }
+        return make_table_source(std::move(*kept));
+    }
     if (auto late = try_late_topk(topk, registry, scalars, externs, exec, model_out)) {
         return std::move(*late);
     }
@@ -2692,9 +2712,6 @@ auto build_physical_topk(const ir::Node& node, const TableRegistry& registry,
     if (!child_op.has_value()) {
         return std::unexpected(std::move(child_op.error()));
     }
-    const auto keep = (topk.keep_mode() == ir::TopKNode::KeepMode::First)
-                          ? ChunkedOrderedLimitOperator::KeepMode::First
-                          : ChunkedOrderedLimitOperator::KeepMode::Last;
     return std::make_unique<ChunkedOrderedLimitOperator>(
         std::move(child_op.value()), &topk.keys(), topk.count(), &topk.group_by(), keep, exec);
 }

@@ -33,10 +33,10 @@ let reference  = as_timeframe(reference_raw, "ts");
 //   The same expression runs in the streaming variant; resample triggers the
 //   TimeBucket stream kind that emits one row per closed minute.
 let bars = tick_stream[resample 1m, by symbol, select {
-    open  = first(price),
-    high  = max(price),
-    low   = min(price),
-    close = last(price),
+    open  = first(price, default = null),
+    high  = max(price, default = null),
+    low   = min(price, default = null),
+    close = last(price, default = null),
     bar_size = sum(size)
 }];
 bars;
@@ -51,7 +51,7 @@ enriched;
 //   AAPL's mean never includes NVDA bars. (Implemented 2026-04-28; before
 //   that the rolling pooled across groups.)
 let with_rolling = enriched[window 5m, by symbol, update {
-    rmean5 = rolling_mean(close)
+    rmean5 = rolling_mean(close, default = null)
 }];
 
 // ── 3b. Bar-level features built on top of the rolling state ────────────────
@@ -69,7 +69,7 @@ let features = with_rolling[update {
 //   another instrument's price. `by symbol` makes lead stop at the group edge
 //   and emit null there instead. (Row order is preserved by the grouped update.)
 let features = features[by symbol, update {
-    next_close = lead(close, 1)
+    next_close = lead(close, 1, default = null)
 }];
 
 // ── 4. Train: fit a ridge regression of close on the bar features ───────────

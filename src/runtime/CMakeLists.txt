@@ -22,6 +22,12 @@ add_library(ibex_runtime STATIC
     extern_registry.cpp
     filter.cpp
     interpreter.cpp
+    poison.cpp
+    poison_filter.cpp
+    poison_inject.cpp
+    poison_aggregate.cpp
+    poison_join.cpp
+    poison_update.cpp
     ordered_diff.cpp
     ordered_endpoints.cpp
     materialized_node.cpp
@@ -83,6 +89,12 @@ target_link_libraries(ibex_runtime
 # IBEX_TARGETS_X86 is detected once at the top-level CMakeLists.txt so that
 # tools/ and tests/ apply the same flag (see note there).
 include(CheckCXXCompilerFlag)
+
+# Heavily templated kernels (e.g. aggregate_chunked.cpp) exceed MSVC's default
+# COFF section limit (C1128).
+if(MSVC)
+    target_compile_options(ibex_runtime PRIVATE /bigobj)
+endif()
 
 if(MSVC)
     check_cxx_compiler_flag(/arch:AVX2 IBEX_HAS_AVX2)

@@ -1053,18 +1053,21 @@ namespace {
 /// plan actually reads. Column `a` is {1,2,3}, column `b` is {10,20,30}.
 auto register_recording_lazy_source(
     ibex::runtime::ExternRegistry& registry, std::vector<std::vector<std::string>>& decode_calls,
-    std::vector<std::optional<ibex::runtime::Selection>>* decode_selections = nullptr) -> void {
+    std::vector<std::optional<ibex::runtime::Selection>>* decode_selections = nullptr,
+    bool report_no_nulls = false, bool null_in_a = false) -> void {
     registry.register_lazy_table(
         "read_fake",
-        [&decode_calls, decode_selections](const ibex::runtime::ExternArgs&)
+        [&decode_calls, decode_selections, report_no_nulls,
+         null_in_a](const ibex::runtime::ExternArgs&)
             -> std::expected<ibex::runtime::LazyTablePtr, std::string> {
             ibex::runtime::Table schema;
             schema.add_column("a", ibex::Column<std::int64_t>{});
             schema.add_column("b", ibex::Column<std::int64_t>{});
             return std::make_shared<ibex::runtime::LazyTable>(
                 std::move(schema), 3,
-                [&decode_calls, decode_selections](const std::vector<std::string>& names,
-                                                   const ibex::runtime::Selection* selection)
+                [&decode_calls, decode_selections, null_in_a](
+                    const std::vector<std::string>& names,
+                    const ibex::runtime::Selection* selection)
                     -> std::expected<ibex::runtime::Table, std::string> {
                     decode_calls.push_back(names);
                     if (decode_selections != nullptr) {
@@ -1082,10 +1085,23 @@ auto register_recording_lazy_source(
                                 static_cast<std::int64_t>(name == "a" ? row + 1 : (row + 1) * 10));
                         }
                         table.add_column(name, ibex::Column<std::int64_t>{std::move(values)});
+                        if (null_in_a && name == "a") {
+                            auto& validity =
+                                table.columns.back().validity.emplace(rows.size(), true);
+                            for (std::size_t i = 0; i < rows.size(); ++i) {
+                                validity.set(i, rows[i] != 1);
+                            }
+                        }
                     }
                     table.logical_rows = rows.size();
                     return table;
-                });
+                },
+                report_no_nulls
+                    ? ibex::runtime::SourceColumnStats{{"a",
+                                                        {.min = {}, .max = {}, .null_count = 0}},
+                                                       {"b",
+                                                        {.min = {}, .max = {}, .null_count = 0}}}
+                    : ibex::runtime::SourceColumnStats{});
         });
 }
 
@@ -1443,7 +1459,7 @@ extern fn read_fake() -> DataFrame from "fake.hpp";
 extern fn capture(df: DataFrame) -> Int from "fake.hpp";
 
 let force_statement_path: Int64 = 1;
-let input = read_fake() as DataFrame<{ a: Int64, b: Int64 }>;
+let input = read_fake() as DataFrame<{ a: Int64?, b: Int64? }>;
 let result = collect(input[filter a > 1, select { n = count() }]);
 capture(result);
 result;
@@ -1467,6 +1483,123 @@ let input = read_fake() as DataFrame<{ a: String }>;
 )";
     CHECK_FALSE(ibex::repl::execute_script(mistyped, registry));
     CHECK(decode_calls.empty());
+}
+
+TEST_CASE("REPL ascription without ? stays lazy when the source counts no nulls",
+          "[repl][lazy][ascribe]") {
+    // Declared non-null is a checked proof. A source whose metadata counts no
+    // nulls settles it without decoding, so the columns the query does not
+    // read are still not read.
+    ibex::runtime::ExternRegistry registry;
+    std::vector<std::vector<std::string>> decode_calls;
+    std::vector<std::int64_t> captured;
+    register_recording_lazy_source(registry, decode_calls, nullptr, /*report_no_nulls=*/true);
+    register_int_capture(registry, "n", captured);
+
+    const char* src = R"(
+extern fn read_fake() -> DataFrame from "fake.hpp";
+extern fn capture(df: DataFrame) -> Int from "fake.hpp";
+
+let force_statement_path: Int64 = 1;
+let input = read_fake() as DataFrame<{ a: Int64, b: Int64 }>;
+let result = collect(input[filter a > 1, select { n = count() }]);
+capture(result);
+result;
+)";
+    REQUIRE(ibex::repl::execute_script(src, registry));
+    REQUIRE(captured == std::vector<std::int64_t>{2});
+    REQUIRE(decode_calls == std::vector<std::vector<std::string>>{{"a"}});
+}
+
+TEST_CASE("an ascribed column without ? must hold no null", "[repl][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    const char* nullable = R"(
+let t = Table { x = [1, null, 3], y = [1, 2, 3] };
+let u = t as DataFrame<{ x: Int64?, y: Int64 }>;
+u[select { n = count() }];
+)";
+    CHECK(ibex::repl::execute_script(nullable, registry));
+    // The same data declared non-null is refused, naming the column and row.
+    const char* declared = R"(
+let t = Table { x = [1, null, 3], y = [1, 2, 3] };
+let u = t as DataFrame<{ x: Int64, y: Int64 }>;
+u[select { n = count() }];
+)";
+    CHECK_FALSE(ibex::repl::execute_script(declared, registry));
+    const auto result =
+        ibex::repl::ReplSession(ibex::repl::ReplConfig{}, registry).execute(declared);
+    CHECK_FALSE(result.ok);
+    CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
+          std::string::npos);
+}
+
+TEST_CASE("non-null assertions check every alternative", "[repl][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    for (const auto* update :
+         {"[update { x = case { g == 1 => 1, else => x } }]", "[where g == 1 update { x = 1 }]"}) {
+        CAPTURE(update);
+        const std::string source = "let t = Table { g = [1, 2], x = [1, null] }; t" +
+                                   std::string(update) + " as DataFrame<{ x: Int64 }>;";
+        const auto result = ibex::repl::ReplSession({}, registry).execute(source);
+        CHECK_FALSE(result.ok);
+        CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("statement table declarations check nulls", "[repl][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    for (const auto* body :
+         {"let u: DataFrame<{ x: Int64 }> = t; u;",
+          "fn take_rows(d: DataFrame<{ x: Int64 }>) -> DataFrame { d; } take_rows(t);",
+          "fn give_rows(d: DataFrame) -> DataFrame<{ x: Int64 }> { d; } give_rows(t);"}) {
+        CAPTURE(body);
+        std::string source =
+            "let force_statement_path: Int64 = 1; let t = Table { x = [1, null] }; ";
+        source += body;
+        const auto result = ibex::repl::ReplSession({}, registry).execute(source);
+        CHECK_FALSE(result.ok);
+        CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
+              std::string::npos);
+        source.insert(source.find("x: Int64") + std::string_view("x: Int64").size(), "?");
+        CHECK(ibex::repl::execute_script(source, registry));
+    }
+}
+
+TEST_CASE("an eager reader checks declared non-null columns", "[repl][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    registry.register_table("read_eager",
+                            [](const ibex::runtime::ExternArgs&)
+                                -> std::expected<ibex::runtime::ExternValue, std::string> {
+                                ibex::runtime::Table data;
+                                data.add_column("x", ibex::Column<std::int64_t>{1, 0});
+                                data.columns.back().validity.emplace(2, true).set(1, false);
+                                return ibex::runtime::ExternValue{std::move(data)};
+                            });
+    const auto source = R"(extern fn read_eager() -> DataFrame<{ x: Int64 }> from "fake.hpp";
+        let force_statement_path: Int64 = 1;
+        let d = read_eager(); d;)";
+    const auto result = ibex::repl::ReplSession({}, registry).execute(source);
+    CHECK_FALSE(result.ok);
+    CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
+          std::string::npos);
+}
+
+TEST_CASE("lazy declarations check only unproved non-null columns", "[repl][lazy][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    std::vector<std::vector<std::string>> calls;
+    register_recording_lazy_source(registry, calls, nullptr, false, true);
+    for (const auto* source : {
+             R"(extern fn read_fake() -> DataFrame from "fake.hpp";
+           let force_statement_path: Int64 = 1;
+           let d: DataFrame<{ a: Int64, b: Int64? }> = read_fake();)",
+             R"(extern fn read_fake() -> DataFrame<{ a: Int64, b: Int64? }> from "fake.hpp";
+           let force_statement_path: Int64 = 1;
+           let d = read_fake();)"}) {
+        calls.clear();
+        CHECK_FALSE(ibex::repl::execute_script(source, registry));
+        CHECK(calls == std::vector<std::vector<std::string>>{{"a"}});
+    }
 }
 
 TEST_CASE("REPL typed let of a lazy source stays lazy and checks the schema", "[repl][lazy]") {
@@ -1507,6 +1640,24 @@ let input: DataFrame<{ c: Int64 }> = read_fake();
 )";
     CHECK_FALSE(ibex::repl::execute_script(missing, registry));
     CHECK(decode_calls.empty());
+}
+
+TEST_CASE("REPL reuses a reader's validation cache for one statement", "[repl][lazy]") {
+    ibex::runtime::ExternRegistry registry;
+    std::vector<std::vector<std::string>> calls;
+    register_recording_lazy_source(registry, calls);
+    ibex::repl::ReplSession session({}, registry);
+    const auto result = session.execute(R"(
+extern fn read_fake() -> DataFrame<{ a: Int64, b: Int64? }> from "fake.hpp";
+let force_statement_path: Int64 = 1;
+let input = read_fake();
+let first_read = collect(input[select { s = sum(a) }]);
+let second_read = collect(input[select { s = sum(a) }]);
+second_read;
+)");
+    CHECK(session_int(result, "s") == 6);
+    // Validation feeds the first read. The second read needs a fresh decode.
+    CHECK(calls == std::vector<std::vector<std::string>>{{"a"}, {"a"}});
 }
 
 TEST_CASE("REPL typed let accepts a dictionary-encoded column as String", "[repl]") {
@@ -3281,7 +3432,7 @@ TEST_CASE("REPL wildcard ascription survives the IR clone", "[repl][lazy][planne
 
     const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
-let rows = read_fake() as DataFrame<{ a: Int, * }>;
+let rows = read_fake() as DataFrame<{ a: Int?, * }>;
 rows[select { n = count() }];
 )";
     CHECK(capture_planner_line(source, registry) == "planner: whole-script");
@@ -3301,7 +3452,7 @@ TEST_CASE("REPL wildcard ascription does not materialize what it only asserts",
     SECTION("only the asserted column is decoded, not the whole source") {
         const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
-let rows = read_fake() as DataFrame<{ a: Int, * }>;
+let rows = read_fake() as DataFrame<{ a: Int?, * }>;
 rows[select { n = count() }];
 )";
         REQUIRE(ibex::repl::execute_script(source, registry));
@@ -3316,7 +3467,7 @@ rows[select { n = count() }];
         // actually reads: here, count(), which reads nothing.
         const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
-let rows = read_fake() as DataFrame<{ a: Int, b: Int }>;
+let rows = read_fake() as DataFrame<{ a: Int?, b: Int? }>;
 rows[select { n = count() }];
 )";
         REQUIRE(ibex::repl::execute_script(source, registry));
@@ -3328,7 +3479,7 @@ rows[select { n = count() }];
     SECTION("an ascription permits an unlisted physical column") {
         const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
-let rows = read_fake() as DataFrame<{ a: Int }>;
+let rows = read_fake() as DataFrame<{ a: Int? }>;
 rows[select { n = count() }];
 )";
         REQUIRE(ibex::repl::execute_script(source, registry));
@@ -3739,6 +3890,18 @@ TEST_CASE("Namespaces: files merge into one namespace; a clash is an error", "[r
     const auto clash = session.execute("import \"geo_clash\";");
     CHECK_FALSE(clash.ok);
     CHECK(clash.error.contains("'geo::dist' is already declared with a different signature"));
+}
+
+TEST_CASE("REPL signatures distinguish nullable schema fields", "[repl][namespaces]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session({}, registry);
+    REQUIRE(
+        session.execute(R"(extern fn demo::rows() -> DataFrame<{ x: Int64? }> from "fake.hpp";)")
+            .ok);
+    const auto clash =
+        session.execute(R"(extern fn demo::rows() -> DataFrame<{ x: Int64 }> from "fake.hpp";)");
+    CHECK_FALSE(clash.ok);
+    CHECK(clash.error.contains("different signature"));
 }
 
 TEST_CASE("Namespaces: a script declares and uses its own namespace", "[repl][namespaces]") {
@@ -4384,4 +4547,75 @@ TEST_CASE("ReplSession::execute captures output without redirecting fd 1", "[rep
     REQUIRE(last != std::string::npos);
     CHECK(first < table);
     CHECK(table < last);
+}
+
+TEST_CASE("REPL let bindings hold poison for each read to collect", "[repl][poison]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    const auto bound = session.execute(
+        "let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };\n"
+        // Typed, so evaluated now rather than bound as a plan.
+        "let u: DataFrame = t[update { r = case { x == 2 => panic(\"x is 2\"), else => x * 10 } "
+        "}];\n"
+        // Expensive and read more than once: also evaluated now, unless it
+        // may panic.
+        "let a = u[select { s = sum(r), m = max(x) }, by g];");
+    INFO("error: " << bound.error);
+    REQUIRE(bound.ok);
+
+    const auto fails = [&](const std::string& source) {
+        const auto result = session.execute(source);
+        INFO(source);
+        CHECK_FALSE(result.ok);
+        CHECK(result.error.find("panic: x is 2") != std::string::npos);
+    };
+    const auto rows = [&](const std::string& source) -> std::size_t {
+        const auto result = session.execute(source);
+        INFO(source << ": " << result.error);
+        REQUIRE(result.ok);
+        REQUIRE(result.table.has_value());
+        return result.table->rows();
+    };
+
+    // A read collects only the poison it reaches.
+    CHECK(rows("u[filter x != 2];") == 3);
+    CHECK(rows("u[select { x }];") == 4);
+    CHECK(rows("u[update { s = r * 2 }][filter x != 2];") == 3);
+    CHECK(rows("a[filter g == 2];") == 1);
+    CHECK(rows("a[select { m }];") == 2);
+    CHECK(rows("a[filter g == 2];") == 1);
+    fails("u;");
+    fails("u[filter x != 3];");
+    fails("a[filter g == 1];");
+    // A read that is not a plan evaluates the binding, which collects.
+    fails("scalar(u[filter x == 2], \"r\");");
+    CHECK(session.execute("scalar(u[filter x == 3], \"r\");").ok);
+    // head keeps each kept row's poison; a filter that reads it collects.
+    CHECK(rows("u[head 1];") == 1);
+    fails("u[head 2];");
+    fails("u[filter r > 10];");
+}
+
+TEST_CASE("Whole-script planning keeps a binding's poison for each read to collect",
+          "[repl][lazy][planner][poison]") {
+    std::vector<std::vector<std::string>> decode_calls;
+    ibex::runtime::ExternRegistry registry;
+    register_recording_lazy_source(registry, decode_calls);
+    // read_fake: a = 1, 2, 3 and b = 10, 20, 30. `p` is read twice, so it is
+    // a shared binding: it runs on its own and holds its poison (a == 2).
+    const auto script = [](std::string_view result) {
+        return std::string{R"(
+extern fn read_fake() -> DataFrame from "fake.hpp";
+let rows = read_fake();
+let p = rows[update { r = case { a == 2 => panic("a is 2"), else => b } }];
+)"} + std::string{result} +
+               "\n";
+    };
+    const std::string kept = script("rbind(p[filter a == 1], p[filter a == 3]);");
+    CHECK(capture_planner_line(kept, registry) == "planner: whole-script");
+    CHECK(ibex::repl::execute_script(kept, registry));
+    CHECK(ibex::repl::execute_script(
+        script("rbind(p[filter a == 1][select { a }], p[select { a }]);"), registry));
+    CHECK_FALSE(
+        ibex::repl::execute_script(script("rbind(p[filter a == 1], p[filter a == 2]);"), registry));
 }

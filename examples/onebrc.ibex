@@ -5,7 +5,7 @@ let measurements = csv::read("examples/measurements.txt", delimiter = ";", has_h
     [{ station = col1, temp = col2 }];
 
 measurements[select {
-    min_temp = min(temp),
-    avg_temp = mean(temp),
-    max_temp = max(temp)
+    min_temp = min(temp, default = null),
+    avg_temp = mean(temp, default = null),
+    max_temp = max(temp, default = null)
 }, by station, order station];

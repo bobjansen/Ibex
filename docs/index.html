@@ -219,6 +219,17 @@ df = query.<span class="fn-name">collect</span>(engine=<span class="fn-name">Ibe
       recovered explicitly with <code>coalesce</code>.
     </p>
     <p class="section-sub">
+      When a value must be there, say so: <code>coalesce(mid, panic("quote without a mid"))</code>
+      or a <code>case</code> arm <code>y == 0 =&gt; panic("zero divisor")</code> fails the query
+      with that message, but only if a row reaches it.
+    </p>
+    <p class="section-sub">
+      Where a function has no answer, name the fallback with <code>default =</code>:
+      <code>min(px, default = 0.0)</code> for an empty group,
+      <code>lag(px, 1, default = panic("no previous price"))</code> past the edge,
+      <code>Int64(qty_text, default = 0)</code> for text that does not parse.
+    </p>
+    <p class="section-sub">
       Align two TimeFrames with <code>trades nearest join quotes on { time, symbol }</code>.
       Use <code>asof join</code> for the last quote at or before a trade and
       <code>forward asof join</code> for the first quote at or after it.

@@ -6,13 +6,18 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/ir/builder.hpp>
 #include <ibex/ir/column_name_map.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/env.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/poison.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/query_lease.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
@@ -166,6 +171,25 @@ auto format_tables(const TableRegistry& registry) -> std::string {
     (void)std::fwrite(detail.data(), sizeof(char), detail.size(), stderr);
     (void)std::fputc('\n', stderr);
     std::abort();
+}
+
+void check_poison_invariants(const Table& table, std::string_view where) {
+    const std::size_t rows = table.rows();
+    for (const auto& entry : table.columns) {
+        const auto& poison = entry.validity.poison;
+        if (poison == nullptr) {
+            continue;
+        }
+        const bool in_range = poison->empty() || poison->rows.back() < rows;
+        const bool null = entry.validity.has_value() &&
+                          std::ranges::none_of(poison->rows, [&](std::uint32_t row) {
+                              return row < entry.validity->size() && (*entry.validity)[row];
+                          });
+        if (!poison->well_formed() || !in_range || !null) {
+            invariant_violation(std::string(where) + ": malformed poison set in column '" +
+                                entry.name + "'");
+        }
+    }
 }
 
 auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns)
@@ -520,14 +544,14 @@ void Table::add_column(std::string name, ColumnValue column) {
 void Table::add_column(std::string name, ColumnValue column, ValidityBitmap validity) {
     if (const auto it = index.find(name); it != index.end()) {
         columns[it->second].column = std::make_shared<ColumnValue>(std::move(column));
-        columns[it->second].validity = std::move(validity);
+        columns[it->second].validity = Nullness::fresh(std::move(validity));
         return;
     }
     const std::size_t pos = columns.size();
     columns.push_back(ColumnEntry{
         .name = std::move(name),
         .column = std::make_shared<ColumnValue>(std::move(column)),
-        .validity = std::move(validity),
+        .validity = Nullness::fresh(std::move(validity)),
     });
     index[columns.back().name] = pos;
 }
@@ -541,7 +565,7 @@ void Table::replace_column(std::size_t pos, ColumnValue column,
                            std::optional<ValidityBitmap> validity) {
     auto& entry = columns.at(pos);
     entry.column = std::make_shared<ColumnValue>(std::move(column));
-    entry.validity = std::move(validity);
+    entry.validity = Nullness::fresh(std::move(validity));
 }
 
 void Table::rename_column(std::size_t pos, std::string name) {
@@ -562,21 +586,31 @@ auto Table::mutable_column(std::size_t pos) -> ColumnValue& {
 }
 
 void Table::add_column_from(std::string name, const ColumnEntry& source) {
-    add_column_shared(std::move(name), source.column, source.validity);
+    // Shares the entry whole, poison included: the column moves no rows.
+    // Copy first: `source` may live in this table and be moved by the insert.
+    Nullness validity = source.validity;
+    add_column_shared(std::move(name), source.column, std::move(validity));
+}
+
+void Table::add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
+                              Nullness validity) {
+    const std::string key = name;
+    add_column_shared(std::move(name), std::move(column), std::optional<ValidityBitmap>{});
+    columns[index.at(key)].validity = std::move(validity);
 }
 
 void Table::add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
                               std::optional<ValidityBitmap> validity) {
     if (const auto it = index.find(name); it != index.end()) {
         columns[it->second].column = std::move(column);
-        columns[it->second].validity = std::move(validity);
+        columns[it->second].validity = Nullness::fresh(std::move(validity));
         return;
     }
     const std::size_t pos = columns.size();
     columns.push_back(ColumnEntry{
         .name = std::move(name),
         .column = std::move(column),
-        .validity = std::move(validity),
+        .validity = Nullness::fresh(std::move(validity)),
     });
     index[columns.back().name] = pos;
 }
@@ -602,6 +636,114 @@ auto Table::find(const std::string& name) const -> const ColumnValue* {
     return nullptr;
 }
 
+namespace {
+
+/// Collection at the scans: a poisoned column of a scanned table that the
+/// scan does not pass on (`ir::ScanNode::poison_allowance`, set by
+/// `ir::mark_poison_carrying`; a scan no pass marked passes none on). The
+/// first such panic, by row, is the error.
+void find_scanned_poison(const ir::Node& node, const TableRegistry& registry,
+                         const PoisonSet*& first) {
+    if (node.kind() == ir::NodeKind::Scan) {
+        const auto& scan = ir::node_cast<ir::ScanNode>(node);
+        if (const auto it = registry.find(scan.source_name()); it != registry.end()) {
+            for (const auto& entry : it->second.columns) {
+                const auto& poison = entry.validity.poison;
+                if (poison != nullptr && !poison->empty() &&
+                    !scan.poison_allowance().allows(entry.name) &&
+                    (first == nullptr || poison->rows.front() < first->rows.front())) {
+                    first = poison.get();
+                }
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Update) {
+        for (const auto& tuple : ir::node_cast<ir::UpdateNode>(node).tuple_fields()) {
+            if (tuple.source != nullptr) {
+                find_scanned_poison(*tuple.source, registry, first);
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Construct) {
+        for (const auto& column : ir::node_cast<ir::ConstructNode>(node).columns()) {
+            if (column.expr_node != nullptr) {
+                find_scanned_poison(*column.expr_node, registry, first);
+            }
+        }
+    }
+    for (const auto& child : node.children()) {
+        if (child != nullptr) {
+            find_scanned_poison(*child, registry, first);
+        }
+    }
+}
+
+/// The poisoned columns of each registered table `node` scans and passes on.
+void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
+                        ir::SourcePoison& found) {
+    if (node.kind() == ir::NodeKind::Scan) {
+        const auto& scan = ir::node_cast<ir::ScanNode>(node);
+        if (const auto it = registry.find(scan.source_name()); it != registry.end()) {
+            for (const auto& entry : it->second.columns) {
+                if (entry.validity.poisoned() && scan.poison_allowance().allows(entry.name)) {
+                    found[scan.source_name()].insert(entry.name);
+                }
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Update) {
+        for (const auto& tuple : ir::node_cast<ir::UpdateNode>(node).tuple_fields()) {
+            if (tuple.source != nullptr) {
+                find_passed_poison(*tuple.source, registry, found);
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Construct) {
+        for (const auto& column : ir::node_cast<ir::ConstructNode>(node).columns()) {
+            if (column.expr_node != nullptr) {
+                find_passed_poison(*column.expr_node, registry, found);
+            }
+        }
+    }
+    for (const auto& child : node.children()) {
+        if (child != nullptr) {
+            find_passed_poison(*child, registry, found);
+        }
+    }
+}
+
+auto collect_scanned_poison(const ir::Node& node, const TableRegistry& registry)
+    -> std::optional<std::string> {
+    const PoisonSet* first = nullptr;
+    find_scanned_poison(node, registry, first);
+    if (first == nullptr) {
+        return std::nullopt;
+    }
+    return panic_error(panic_site(first->sites.front()).message);
+}
+
+/// Keep query-specific marks and hidden projection columns off the caller's
+/// plan. The common clean-source path uses the original plan directly.
+auto prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry,
+                            ir::NodePtr& execution_plan) -> std::optional<std::string> {
+    if (auto error = collect_scanned_poison(node, registry)) {
+        return error;
+    }
+    ir::SourcePoison passed;
+    find_passed_poison(node, registry, passed);
+    if (poison_injection().has_value()) {
+        passed[ir::kLiteralSources];  // the testing hook poisons literals
+    }
+    if (!passed.empty()) {
+        ir::Builder builder;
+        execution_plan = builder.clone_node(node);
+        ir::mark_poison_carrying(*execution_plan, &passed);
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
 auto interpret(const ir::Node& node, const TableRegistry& registry, const ScalarRegistry* scalars,
                const ExternRegistry* externs, ModelResult* model_out, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
@@ -616,11 +758,50 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
     if (auto tuned = tune_allocator_once(); !tuned) {
         return std::unexpected(tuned.error());
     }
-    auto op = build_operator(node, registry, scalars, externs, exec, model_out);
+    ir::NodePtr execution_plan;
+    if (exec.collect_scanned_poison) {
+        if (auto error = prepare_scanned_poison(node, registry, execution_plan)) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    auto op = build_operator(execution_plan ? *execution_plan : node, registry, scalars, externs,
+                             exec, model_out);
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
-    return materialize_operator(std::move(op.value()));
+    auto table = materialize_operator(std::move(op.value()));
+    if (table.has_value()) {
+        if (exec.collect_poison) {
+            if (auto error = collect_table_poison(*table)) {
+                return std::unexpected(std::move(*error));
+            }
+        } else if (exec.keep_row_poison) {
+            return table;
+        } else if (const auto* rows = table->find_entry(ir::kRowPoisonColumn)) {
+            // A table kept with its poison (a `let`) holds no row poison:
+            // whether such a row exists is decided here.
+            if (auto error = collect_poison(rows->validity)) {
+                return std::unexpected(std::move(*error));
+            }
+        }
+        strip_row_poison_column(*table);
+    }
+    return table;
+}
+
+auto collect_table_poison(const Table& table) -> std::optional<std::string> {
+    const PoisonSet* first = nullptr;
+    for (const auto& entry : table.columns) {
+        const auto& poison = entry.validity.poison;
+        if (poison != nullptr && !poison->empty() &&
+            (first == nullptr || poison->rows.front() < first->rows.front())) {
+            first = poison.get();
+        }
+    }
+    if (first == nullptr) {
+        return std::nullopt;
+    }
+    return panic_error(panic_site(first->sites.front()).message);
 }
 
 auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
@@ -634,11 +815,26 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
     if (auto tuned = tune_allocator_once(); !tuned) {
         return std::unexpected(tuned.error());
     }
-    auto op = build_operator(node, registry, scalars, externs, exec, nullptr);
+    ir::NodePtr execution_plan;
+    if (exec.collect_scanned_poison) {
+        if (auto error = prepare_scanned_poison(node, registry, execution_plan)) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    auto op = build_operator(execution_plan ? *execution_plan : node, registry, scalars, externs,
+                             exec, nullptr);
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
-    return drain_operator_chunks(std::move(op.value()), sink);
+    // Chunks arrive in result order, so the first poisoned one is collected.
+    return drain_operator_chunks(std::move(op.value()),
+                                 [&sink](Table chunk) -> std::expected<void, std::string> {
+                                     if (auto error = collect_table_poison(chunk)) {
+                                         return std::unexpected(std::move(*error));
+                                     }
+                                     strip_row_poison_column(chunk);
+                                     return sink(std::move(chunk));
+                                 });
 }
 
 auto interpret(const ir::Node& node, const TableRegistry& registry, const ScalarRegistry* scalars,
@@ -713,6 +909,52 @@ auto extract_scalar(const Table& table, const std::string& column, bool zero_row
     return scalar_from_column(*entry->column, 0);
 }
 
+auto extract_scalar_or(const Table& table, const std::string& column, bool zero_rows_is_null,
+                       const ir::Expr* fallback, const ScalarRegistry* scalars,
+                       const ExternRegistry* externs) -> std::expected<ScalarValue, std::string> {
+    if (fallback == nullptr || table.rows() != 0) {
+        return extract_scalar(table, column, zero_rows_is_null);
+    }
+    const auto* entry = table.find_entry(column);
+    if (entry == nullptr || entry->column == nullptr) {
+        return std::unexpected("column not found: " + column);
+    }
+    if (ir::is_panic_call(*fallback)) {
+        return std::unexpected(panic_error(ir::panic_message(*fallback)));
+    }
+    const NullScalar null = null_of_column(*entry->column);
+    if (const auto* call = std::get_if<ir::CallExpr>(&fallback->node);
+        call != nullptr && call->callee == "__null") {
+        return ScalarValue{null};
+    }
+    auto value = evaluate_scalar_expr(*fallback, scalars, externs);
+    if (!value) {
+        return value;
+    }
+    return fit_scalar_default(table, column, std::move(*value));
+}
+
+auto fit_scalar_default(const Table& table, const std::string& column, ScalarValue value)
+    -> std::expected<ScalarValue, std::string> {
+    const auto* entry = table.find_entry(column);
+    if (entry == nullptr || entry->column == nullptr) {
+        return std::unexpected("column not found: " + column);
+    }
+    const NullScalar null = null_of_column(*entry->column);
+    if (is_null_scalar(value)) {
+        return ScalarValue{null};
+    }
+    if (null.kind == ScalarKind::Double) {
+        if (const auto* whole = std::get_if<std::int64_t>(&value)) {
+            return ScalarValue{static_cast<double>(*whole)};
+        }
+    }
+    if (scalar_kind(value) != null.kind) {
+        return std::unexpected("scalar(): the default must have the column's type");
+    }
+    return value;
+}
+
 auto materialize_deferred_scalar_bindings(std::span<const ir::DeferredScalarBinding> bindings,
                                           const TableRegistry& tables, ScalarRegistry& scalars,
                                           const ExternRegistry* externs)
@@ -732,7 +974,9 @@ auto materialize_deferred_scalar_bindings(std::span<const ir::DeferredScalarBind
                 return std::unexpected("scalar(<table>): '" + binding.name +
                                        "' subquery must have exactly one column");
             }
-            auto value = extract_scalar(*table, column, /*zero_rows_is_null=*/!source.column);
+            auto value =
+                extract_scalar_or(*table, column, /*zero_rows_is_null=*/!source.column,
+                                  source.fallback ? &*source.fallback : nullptr, &scalars, externs);
             if (!value) {
                 return std::unexpected("deferred scalar '" + binding.name + "': " + value.error());
             }

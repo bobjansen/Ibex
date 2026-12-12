@@ -157,7 +157,7 @@ let trips = parquet::read(
 
 trips[head 5];
 
-trips[select { trips = count(), avg_fare = mean(fare_amount) },
+trips[select { trips = count(), avg_fare = mean(fare_amount, default = null) },
       by { hour = hour(tpep_pickup_datetime) },
       order { hour asc }];</code></pre>
 <pre><code>rows: 24
@@ -404,7 +404,7 @@ trips |&gt;
 let jfk_ts  = as_timeframe(jfk, "tpep_pickup_datetime");
 
 let smoothed = jfk_ts[window 1h,
-                      update { rolling_avg_fare = rolling_mean(fare_amount),
+                      update { rolling_avg_fare = rolling_mean(fare_amount, default = null),
                                rolling_trips    = rolling_count() }];
 
 smoothed[select { tpep_pickup_datetime, fare_amount,
@@ -499,7 +499,7 @@ trips |&gt;
                       &amp;&amp; tip_amount  &lt;  fare_amount];
 
 clean[select { n = count(),
-               avg_tip_rate = mean(tip_amount / fare_amount) },
+               avg_tip_rate = mean(tip_amount / fare_amount, default = null) },
       by { hour = hour(tpep_pickup_datetime) },
       order { hour asc }];</code></pre>
 <pre><code>rows: 24

@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,12 @@ struct SourceStats {
     SourceRowCounts rows;
     SourceSchemas schemas;
     SourceColumnDistinct distinct;
+    /// The sources whose tables hold poison (a `let` binding keeps its
+    /// table's), and whether `Table { }` literals may (the injection hook):
+    /// a rewrite that reads their keys on more rows declines
+    /// (`ir::may_hold_poison`).
+    std::set<std::string> poisoned;
+    bool literals_poisoned = false;
 };
 
 struct CardinalityEstimate {

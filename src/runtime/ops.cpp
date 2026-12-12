@@ -8,10 +8,13 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/ops.hpp>
 #include <ibex/runtime/table_format.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -51,12 +54,33 @@ auto externs_ptr() -> const runtime::ExternRegistry*& {
     return externs;
 }
 
+// Each step's table is passed on to the next, not collected: the program
+// collects its result (`collect`), as the interpreter does for the whole plan.
+auto step_context() -> runtime::ExecutionContext {
+    runtime::ExecutionContext exec;
+    runtime::configure_parallel_from_env(exec);
+    exec.collect_poison = false;
+    exec.collect_scanned_poison = false;
+    exec.keep_row_poison = true;
+    return exec;
+}
+
+// As for an aggregate, read off the step's input and the program's marks: a
+// grouped or windowed update that may see poison applies rule P5.
+auto step_may_see_poison(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields)
+    -> bool {
+    return std::ranges::any_of(
+               t.columns, [](const runtime::ColumnEntry& e) { return e.validity.poisoned(); }) ||
+           std::ranges::any_of(fields, [](const ir::FieldSpec& f) { return f.carry_poison; });
+}
+
 auto delegate(ir::NodePtr node, const runtime::Table& src) -> runtime::Table {
     // Route all convenience ops (filter/project/order/...) through the same
     // interpreter entry point so behavior stays aligned with the query engine.
     runtime::TableRegistry reg;
     reg.emplace(kSrcKey, src);
-    auto result = runtime::interpret(*node, reg, scalars_ptr(), externs_ptr());
+    auto result =
+        runtime::interpret(*node, reg, scalars_ptr(), externs_ptr(), nullptr, step_context());
     if (!result) {
         throw std::runtime_error(result.error());
     }
@@ -64,7 +88,8 @@ auto delegate(ir::NodePtr node, const runtime::Table& src) -> runtime::Table {
 }
 
 auto delegate_with_registry(ir::NodePtr node, const runtime::TableRegistry& reg) -> runtime::Table {
-    auto result = runtime::interpret(*node, reg, scalars_ptr(), externs_ptr());
+    auto result =
+        runtime::interpret(*node, reg, scalars_ptr(), externs_ptr(), nullptr, step_context());
     if (!result) {
         throw std::runtime_error(result.error());
     }
@@ -125,6 +150,10 @@ auto eval_row_count(const ir::Expr& expr) -> std::size_t {
 
 auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null)
     -> runtime::ScalarValue {
+    // As at a result: the subquery's poison, and its row poison, are collected.
+    if (table.find_entry(ir::kRowPoisonColumn) != nullptr) {
+        return scalar_of_table(checked_result(table), column, zero_rows_is_null);
+    }
     std::string col = column;
     if (col.empty()) {
         if (!zero_rows_is_null && table.columns.size() != 1) {
@@ -135,6 +164,26 @@ auto scalar_of_table(const runtime::Table& table, const std::string& column, boo
         }
     }
     auto value = runtime::extract_scalar(table, col, zero_rows_is_null);
+    if (!value) {
+        throw std::runtime_error(value.error());
+    }
+    return std::move(*value);
+}
+
+auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null,
+                     const ir::Expr& fallback) -> runtime::ScalarValue {
+    if (table.find_entry(ir::kRowPoisonColumn) != nullptr) {
+        return scalar_of_table(checked_result(table), column, zero_rows_is_null, fallback);
+    }
+    if (table.rows() != 0) {
+        return scalar_of_table(table, column, zero_rows_is_null);
+    }
+    std::string col = column;
+    if (col.empty() && !table.columns.empty()) {
+        col = table.columns.front().name;
+    }
+    auto value = runtime::extract_scalar_or(table, col, zero_rows_is_null, &fallback, scalars_ptr(),
+                                            externs_ptr());
     if (!value) {
         throw std::runtime_error(value.error());
     }
@@ -171,12 +220,37 @@ void forward_cli_args(int argc, char** argv) {  // NOLINT(misc-const-correctness
 #endif
 }
 
-auto filter(const runtime::Table& t, ir::Expr pred) -> runtime::Table {
+auto filter(const runtime::Table& t, ir::Expr pred, bool carry_row_poison) -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto filter_node = b.filter(std::move(pred));
+    ir::node_cast<ir::FilterNode>(*filter_node).set_carry_row_poison(carry_row_poison);
     filter_node->add_child(std::move(scan_node));
     return delegate(std::move(filter_node), t);
+}
+
+auto collect_row_poison(runtime::Table t) -> runtime::Table {
+    if (const auto* rows = t.find_entry(ir::kRowPoisonColumn)) {
+        if (auto error = runtime::collect_poison(rows->validity)) {
+            throw std::runtime_error(*error);
+        }
+    }
+    runtime::strip_row_poison_column(t);
+    return t;
+}
+
+auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count) -> runtime::Table {
+    ir::Builder b;
+    auto node = b.filter_head(std::move(pred), count);
+    node->add_child(b.scan(kSrcKey));
+    return delegate(std::move(node), t);
+}
+
+auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count) -> runtime::Table {
+    ir::Builder b;
+    auto node = b.filter_tail(std::move(pred), count);
+    node->add_child(b.scan(kSrcKey));
+    return delegate(std::move(node), t);
 }
 
 auto project(const runtime::Table& t, const std::vector<std::string>& col_names) -> runtime::Table {
@@ -236,6 +310,11 @@ auto top_k(const runtime::Table& t, const std::vector<ir::OrderKey>& keys, std::
     auto scan_node = b.scan(kSrcKey);
     const auto keep = keep_first ? ir::TopKNode::KeepMode::First : ir::TopKNode::KeepMode::Last;
     auto topk_node = b.top_k(keys, count, to_col_refs(group_by), keep);
+    // The interpreter reads this off the plan's mark.
+    ir::node_cast<ir::TopKNode>(*topk_node)
+        .set_carry_poison(std::ranges::any_of(t.columns, [](const runtime::ColumnEntry& entry) {
+            return entry.validity.poisoned();
+        }));
     topk_node->add_child(std::move(scan_node));
     return delegate(std::move(topk_node), t);
 }
@@ -245,6 +324,15 @@ auto aggregate(const runtime::Table& t, const std::vector<std::string>& group_by
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto agg_node = b.aggregate(to_col_refs(group_by), aggs);
+    // The step's input is at hand, so whether rule P5 applies is read off it
+    // (the interpreter reads it off the plan's mark).
+    const bool poisoned = std::ranges::any_of(aggs, [&](const ir::AggSpec& spec) {
+        return std::ranges::any_of(std::array{&spec.column, &spec.paired}, [&](const auto* col) {
+            const auto* entry = col->name.empty() ? nullptr : t.find_entry(col->name);
+            return entry != nullptr && entry->validity.poisoned();
+        });
+    });
+    ir::node_cast<ir::AggregateNode>(*agg_node).set_carry_poison(poisoned);
     agg_node->add_child(std::move(scan_node));
     return delegate(std::move(agg_node), t);
 }
@@ -318,6 +406,9 @@ auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields,
     ir::Builder b;
     runtime::TableRegistry reg;
     auto upd_node = make_update_node(b, t, fields, tuple_sources, group_by, std::nullopt, reg);
+    if (tuple_sources.empty()) {
+        ir::node_cast<ir::UpdateNode>(*upd_node).set_carry_poison(step_may_see_poison(t, fields));
+    }
     return delegate_with_registry(std::move(upd_node), reg);
 }
 
@@ -339,6 +430,7 @@ auto window_update(const runtime::Table& t, ir::Duration duration,
     auto upd_node = b.update(fields, {}, to_col_refs(group_by));
     upd_node->add_child(std::move(scan_node));
     auto win_node = b.window(duration, select_only, aligned);
+    ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(step_may_see_poison(t, fields));
     win_node->add_child(std::move(upd_node));
     return delegate(std::move(win_node), t);
 }
@@ -384,6 +476,7 @@ auto windowed_update(const runtime::Table& t, ir::Duration duration,
     auto upd_node = b.update(fields, {}, to_col_refs(group_by));
     upd_node->add_child(std::move(scan_node));
     auto win_node = b.window(duration);
+    ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(step_may_see_poison(t, fields));
     win_node->add_child(std::move(upd_node));
     return delegate(std::move(win_node), t);
 }
@@ -772,18 +865,26 @@ auto filter_is_not_null(ir::Expr operand) -> ir::Expr {
 
 // ─── Compound builders ────────────────────────────────────────────────────────
 
-auto make_field(std::string alias, ir::Expr expr) -> ir::FieldSpec {
-    return ir::FieldSpec{.alias = std::move(alias), .expr = std::move(expr)};
+auto make_field(std::string alias, ir::Expr expr, bool carry_poison) -> ir::FieldSpec {
+    return ir::FieldSpec{
+        .alias = std::move(alias), .expr = std::move(expr), .carry_poison = carry_poison};
+}
+
+auto checked_result(runtime::Table t) -> runtime::Table {
+    if (auto error = runtime::collect_table_poison(t)) {
+        throw std::runtime_error(*error);
+    }
+    runtime::strip_row_poison_column(t);
+    return t;
 }
 
 auto make_agg(ir::AggFunc func, std::string col_name, std::string alias, double param,
-              bool is_count, std::string paired) -> ir::AggSpec {
+              std::string paired) -> ir::AggSpec {
     return ir::AggSpec{.func = func,
                        .column = ir::ColumnRef{.name = std::move(col_name)},
                        .alias = std::move(alias),
                        .param = param,
-                       .paired = ir::ColumnRef{.name = std::move(paired)},
-                       .is_count = is_count};
+                       .paired = ir::ColumnRef{.name = std::move(paired)}};
 }
 
 // ─── Stream helpers ───────────────────────────────────────────────────────────
@@ -816,15 +917,16 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
             },
             dst_col);
 
+        src.columns[ci].validity.expect_unpoisoned();
         const bool null = runtime::is_null(src.columns[ci], row);
         auto& validity = dst.columns[ci].validity;
         if (null) {
             if (!validity.has_value()) {
-                validity = runtime::ValidityBitmap(prev_size, true);
+                validity.emplace(prev_size, true);
             }
-            validity.value().push_back(false);
+            validity->push_back(false);
         } else if (validity.has_value()) {
-            validity.value().push_back(true);
+            validity->push_back(true);
         }
     }
 }

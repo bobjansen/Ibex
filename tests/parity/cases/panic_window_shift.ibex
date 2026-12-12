@@ -1,0 +1,7 @@
+// lag moves r's poison from x == 3 to x == 4; cumsum poisons x >= 3. The
+// filter keeps only rows that read no poisoned row.
+let t = Table { x = [1, 2, 3, 4, 5] };
+
+t[update { r = case { x == 3 => panic("x is 3"), else => x } }]
+ [update { l = lag(r, 1), c = cumsum(r) }]
+ [filter x < 3];

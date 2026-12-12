@@ -171,7 +171,7 @@ summary &lt;- session_eval(
   sess,
   <span class="str">'
   iris[
-      select { mean_sl = mean(Sepal_Length), n = count() },
+      select { mean_sl = mean(Sepal_Length, default = null), n = count() },
       by Species,
       order Species
   ];

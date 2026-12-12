@@ -1050,7 +1050,7 @@ auto LazyTable::project_where(const std::set<std::string>& names,
                 for (std::size_t row = 0; row < selected->size(); ++row) {
                     validity.set(row, source_validity[(*selected)[row]]);
                 }
-                gathered.validity = std::move(validity);
+                gathered.validity = Nullness::fresh(std::move(validity));
             }
         }
         selected_columns.insert_or_assign(gathered.name, std::move(gathered));
@@ -1161,7 +1161,8 @@ auto LazyTable::project_unit(const std::set<std::string>& names, const SourceUni
         sliced.column = std::make_shared<ColumnValue>(
             copy_row_range(*entry.column, unit.start, unit.rows, &exec));
         if (entry.validity.has_value()) {
-            sliced.validity = slice_validity_bits(*entry.validity, unit.start, unit.rows);
+            sliced.validity =
+                Nullness::fresh(slice_validity_bits(*entry.validity, unit.start, unit.rows));
         }
         return sliced;
     };
@@ -1433,7 +1434,7 @@ auto LazyTable::project_where_unit(const std::set<std::string>& names,
                 for (std::size_t row = 0; row < selected->size(); ++row) {
                     validity.set(row, source_validity[(*selected)[row]]);
                 }
-                gathered.validity = std::move(validity);
+                gathered.validity = Nullness::fresh(std::move(validity));
             }
         }
         selected_columns.insert_or_assign(gathered.name, std::move(gathered));
@@ -1564,7 +1565,7 @@ auto LazyTable::unit_key_selection_fallback(const std::vector<ir::Expr>& conjunc
             gather_validity_range(validity, *entry->validity,
                                   std::span<const std::size_t>{local.data(), local.size()}, 0,
                                   local.size());
-            out.keys.validity = std::move(validity);
+            out.keys.validity = Nullness::fresh(std::move(validity));
         }
     }
     out.selected.resize(local.size());
@@ -1856,7 +1857,7 @@ auto LazyTable::decode_answered(const std::vector<std::string>& wanted, const Se
             for (std::size_t row = 0; row < staged.passed.size(); ++row) {
                 validity.set(row, source[staged.passed[row]]);
             }
-            gathered.validity = std::move(validity);
+            gathered.validity = Nullness::fresh(std::move(validity));
         }
         out.add_column_from(gathered.name, gathered);
     }
@@ -2084,7 +2085,7 @@ auto LazyTable::join_key_selection(const std::vector<ir::Expr>& conjuncts,
             for (std::size_t row = 0; row < out.selected.size(); ++row) {
                 validity.set(row, (*entry->validity)[out.selected[row]]);
             }
-            out.keys.validity = std::move(validity);
+            out.keys.validity = Nullness::fresh(std::move(validity));
         }
     }
     return std::optional{std::move(out)};

@@ -618,9 +618,11 @@ TEST_CASE("join pushdown: projected aliases expose disjunctions without changing
     runtime::Table left;
     left.add_column("k", Column<std::int64_t>{1, 2, 3, 4});
     left.add_column("ax", Column<std::int64_t>{1, 3, 5, 1});
-    left.columns.back().validity = runtime::ValidityBitmap{true, true, true, false};
+    left.columns.back().validity =
+        ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, true, true, false});
     left.add_column("shared", Column<std::int64_t>{11, 22, 33, 44});
-    left.columns.back().validity = runtime::ValidityBitmap{true, false, true, true};
+    left.columns.back().validity =
+        ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true, true});
     runtime::Table right;
     right.add_column("k", Column<std::int64_t>{1, 2, 3, 5});
     right.add_column("bx", Column<std::int64_t>{2, 4, 6, 2});

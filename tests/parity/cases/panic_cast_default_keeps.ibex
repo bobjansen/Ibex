@@ -1,0 +1,5 @@
+// `Int64(s, default = panic(..))` poisons the rows that do not parse; one is
+// kept, so the result fails.
+let t = Table { s = ["1", "x", "7"] };
+
+t[update { a = Int64(s, default = panic("not a number")) }];

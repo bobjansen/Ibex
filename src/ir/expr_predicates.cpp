@@ -41,24 +41,76 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"__ibex_rolling_sum", {.kind = FnKind::Transform, .order_dependent = true}},
     {"__ibex_rolling_mean", {.kind = FnKind::Transform, .order_dependent = true}},
     {"rolling_sum", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_mean", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_min", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_max", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
+    {"rolling_mean",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_min",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_max",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
     {"rolling_count", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_median", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_std", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_ewma", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_quantile", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_skew", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_kurtosis", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
+    {"rolling_median",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_std",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
+    {"rolling_ewma",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_quantile",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_skew",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
+    {"rolling_kurtosis",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
     {"rolling_first", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
     {"rolling_last", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"cumsum", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"cumprod", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"lag", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"lead", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"fill_forward", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"fill_backward", {.kind = FnKind::Transform, .order_dependent = true}},
+    {"cumsum",
+     {.kind = FnKind::Transform,
+      .order_dependent = true,
+      .ordered_poison = OrderedPoison::Cumulative}},
+    {"cumprod",
+     {.kind = FnKind::Transform,
+      .order_dependent = true,
+      .ordered_poison = OrderedPoison::Cumulative}},
+    {"lag",
+     {.kind = FnKind::Transform,
+      .order_dependent = true,
+      .answer = AnswerRequirement::RowAtOffset,
+      .ordered_poison = OrderedPoison::Shift}},
+    {"lead",
+     {.kind = FnKind::Transform,
+      .order_dependent = true,
+      .answer = AnswerRequirement::RowAtOffset,
+      .ordered_poison = OrderedPoison::Shift}},
+    {"fill_forward",
+     {.kind = FnKind::Transform, .order_dependent = true, .ordered_poison = OrderedPoison::Fill}},
+    {"fill_backward",
+     {.kind = FnKind::Transform, .order_dependent = true, .ordered_poison = OrderedPoison::Fill}},
     {"window_start", {.kind = FnKind::Transform}},
     {"window_end", {.kind = FnKind::Transform}},
     {"rand_uniform", {.kind = FnKind::Generator}},
@@ -72,25 +124,25 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"rep", {.kind = FnKind::Generator}},
     {"seq", {.kind = FnKind::Generator}},
     {"sum", {.kind = FnKind::Aggregate}},
-    {"mean", {.kind = FnKind::Aggregate}},
-    {"min", {.kind = FnKind::Aggregate}},
-    {"max", {.kind = FnKind::Aggregate}},
-    {"sql_min", {.kind = FnKind::Aggregate}},
-    {"sql_max", {.kind = FnKind::Aggregate}},
+    {"mean", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"min", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"max", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"sql_min", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"sql_max", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
     {"count", {.kind = FnKind::Aggregate}},
     {"count_distinct", {.kind = FnKind::Aggregate}},
-    {"first", {.kind = FnKind::Aggregate}},
-    {"last", {.kind = FnKind::Aggregate}},
+    {"first", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"last", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
     {"first_null", {.kind = FnKind::Aggregate}},
     {"last_null", {.kind = FnKind::Aggregate}},
-    {"median", {.kind = FnKind::Aggregate}},
-    {"std", {.kind = FnKind::Aggregate}},
-    {"ewma", {.kind = FnKind::Aggregate}},
-    {"quantile", {.kind = FnKind::Aggregate}},
-    {"skew", {.kind = FnKind::Aggregate}},
-    {"kurtosis", {.kind = FnKind::Aggregate}},
-    {"cov", {.kind = FnKind::Aggregate}},
-    {"corr", {.kind = FnKind::Aggregate}},
+    {"median", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"std", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
+    {"ewma", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"quantile", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"skew", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
+    {"kurtosis", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
+    {"cov", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
+    {"corr", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
     {"corr_or_nan", {.kind = FnKind::Aggregate}},
     {"abs", {.kind = FnKind::Scalar}},
     {"__interp", {.kind = FnKind::Scalar}},
@@ -99,6 +151,9 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     // a `case` ran serially outside every map kernel. A null condition falls
     // through to the next arm, so nulls are absorbed, as for `coalesce`.
     {"__case", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Absorbs}},
+    // `panic("message")` fails the query on the rows that reach it; it never
+    // yields a value, so it is row-local and may run on any subset of rows.
+    {"panic", {.kind = FnKind::Scalar}},
     {"acos", {.kind = FnKind::Scalar}},
     {"asin", {.kind = FnKind::Scalar}},
     {"atan", {.kind = FnKind::Scalar}},
@@ -163,6 +218,15 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"Float32", {.kind = FnKind::Scalar}},
     {"Float64", {.kind = FnKind::Scalar}},
     {"Decimal", {.kind = FnKind::Scalar}},
+    // The casts, null where they fail (`Int64(s, default = ..)`).
+    {"__ibex_try_Int", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Int32", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Int64", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Float32", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Float64", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Decimal", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Date", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_null_if_none", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
 });
 
 }  // namespace
@@ -255,12 +319,58 @@ auto every_call(const Expr& expr, OkCall ok) -> bool {
 template <typename BadKind>
 auto no_call_of_kind(const Expr& expr, BadKind bad) -> bool {
     return every_call(expr, [&](const CallExpr& call) {
+        if (call.callee == "__null" && call.args.empty()) {
+            return !bad(FnKind::Scalar);  // `null`: a constant
+        }
         const auto kind = fn_kind(call.callee);
         return kind.has_value() && !bad(*kind);
     });
 }
 
 }  // namespace
+
+auto is_panic_call(const Expr& expr) -> bool {
+    const auto* call = std::get_if<CallExpr>(&expr.node);
+    if (call == nullptr || call->callee != "panic" || call->args.size() != 1 ||
+        !call->named_args.empty()) {
+        return false;
+    }
+    const auto* literal = std::get_if<Literal>(&call->args.front()->node);
+    return literal != nullptr && std::holds_alternative<std::string>(literal->value);
+}
+
+auto panic_message(const Expr& expr) -> std::string {
+    if (!is_panic_call(expr)) {
+        return {};
+    }
+    const auto& call = std::get<CallExpr>(expr.node);
+    return std::get<std::string>(std::get<Literal>(call.args.front()->node).value);
+}
+
+auto contains_panic(const Expr& expr) -> bool {
+    // Not `every_call`: that walk treats a RankExpr as disqualifying, and a
+    // rank holds no expression a panic could hide in.
+    return std::visit(
+        [](const auto& n) -> bool {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return contains_panic(*n.left) || contains_panic(*n.right);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return contains_panic(*n.left) || (n.right != nullptr && contains_panic(*n.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return contains_panic(*n.operand);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                return n.callee == "panic" ||
+                       std::ranges::any_of(n.args,
+                                           [](const auto& a) { return contains_panic(*a); }) ||
+                       std::ranges::any_of(
+                           n.named_args, [](const auto& na) { return contains_panic(*na.value); });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
 
 auto is_row_local_update_expr(const Expr& expr) -> bool {
     return no_call_of_kind(

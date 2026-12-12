@@ -8,6 +8,7 @@
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 
 #include <algorithm>
 #include <array>
@@ -656,6 +657,10 @@ auto try_filter_past_update(NodePtr node) -> TryResult {
     }
     auto& filter = node_cast<FilterNode>(*node);
     const auto& upd = node_cast<UpdateNode>(*node->children().front());
+    // An update that holds a `panic` may stay above too: the rows the
+    // filter drops never reach it, as they would have been poisoned and then
+    // dropped with their poison (plans/total-functions-plan.md, "Poison
+    // values").
     const bool update_eligible =
         !upd.children().empty() && upd.group_by().empty() && upd.tuple_fields().empty() &&
         std::all_of(upd.fields().begin(), upd.fields().end(),
@@ -795,11 +800,20 @@ auto try_filter_merge(NodePtr node) -> TryResult {
     }
     auto& outer = node_cast<FilterNode>(*node);
     auto& inner = node_cast<FilterNode>(*node->children().front());
-    Expr p1 = outer.take_predicate();
-    Expr p2 = inner.take_predicate();
+    // The outer predicate sees only the rows the inner one kept; merged, it
+    // is evaluated on every row. A `panic` in it is then reached by rows the
+    // inner filter drops, which is harmless only where the merged filter
+    // decides them by Kleene logic (`ir::predicate_evaluates_poison`): the
+    // inner conjunct is false or null there, so the row is dropped whatever
+    // the panic. A `panic` the filter would collect eagerly keeps them apart.
     Expr combined{.node = LogicalExpr{.op = LogicalOp::And,
-                                      .left = make_expr_ptr(std::move(p1)),
-                                      .right = make_expr_ptr(std::move(p2))}};
+                                      .left = make_expr_ptr(outer.predicate()),
+                                      .right = make_expr_ptr(inner.predicate())}};
+    if (contains_panic(combined) && !predicate_evaluates_poison(combined)) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    (void)outer.take_predicate();
+    (void)inner.take_predicate();
     const auto outer_id = node->id();
     NodePtr outer_owned = std::move(node);
     NodePtr inner_owned = take_unique_child(*outer_owned);
@@ -870,6 +884,16 @@ auto try_fuse_filter_limit(NodePtr node) -> TryResult {
     const auto count = (kind == NodeKind::Head) ? node_cast<HeadNode>(*node).count_literal()
                                                 : node_cast<TailNode>(*node).count_literal();
     if (!count.has_value()) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    // A fused filter stops once it has `count` rows, so a `panic` in its
+    // predicate does not reach the rows after them: right, since those rows'
+    // fate does not change the result, where the fused operator decides the
+    // rows before them with the predicate's poison
+    // (`ir::predicate_evaluates_poison`). A `panic` collected eagerly keeps
+    // them apart.
+    if (const auto& predicate = node_cast<FilterNode>(*node->children().front()).predicate();
+        contains_panic(predicate) && !predicate_evaluates_poison(predicate)) {
         return {.changed = false, .node = std::move(node)};
     }
     const auto fused_id = node->id();

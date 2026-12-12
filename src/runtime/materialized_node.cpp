@@ -21,6 +21,7 @@
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/interrupt.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -77,10 +78,10 @@ auto map_column_from_scalars(const std::vector<ScalarValue>& values)
             }
             validity.push_back(true);
         }
-        return ComputedColumn{.column = ColumnValue{std::move(column)},
-                              .validity = any_null
-                                              ? std::optional<ValidityBitmap>{std::move(validity)}
-                                              : std::nullopt};
+        return ComputedColumn{
+            .column = ColumnValue{std::move(column)},
+            .validity = Nullness::fresh(
+                any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt)};
     };
 
     for (const auto& value : values) {
@@ -548,14 +549,19 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 return narrowed(t);
             }
             for (const auto& field : asc.schema()) {
-                const auto* col = t.find(field.name);
-                if (col == nullptr) {
+                const auto* entry = t.find_entry(field.name);
+                if (entry == nullptr) {
                     return std::unexpected("schema ascription: missing column '" + field.name +
                                            "'");
                 }
-                if (field.type.has_value() && !type_matches(*col, *field.type)) {
+                if (field.type.has_value() && !type_matches(*entry->column, *field.type)) {
                     return std::unexpected("schema ascription: column '" + field.name +
                                            "' has the wrong type");
+                }
+                if (field.nulls == ir::Nullability::Never) {
+                    if (auto error = non_null_error(*entry)) {
+                        return std::unexpected(std::move(*error));
+                    }
                 }
             }
             return narrowed(t);
@@ -784,11 +790,12 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                         }
                         auto& dst_col = dst.mutable_column(col);
                         append_value(dst_col, *src.columns[col].column, row);
+                        src.columns[col].validity.expect_unpoisoned();
                         const bool null = is_null(src.columns[col], row);
                         if (null) {
                             if (!dst.columns[col].validity.has_value()) {
                                 dst.columns[col].validity =
-                                    ValidityBitmap(column_size(dst_col) - 1, true);
+                                    Nullness::fresh(ValidityBitmap(column_size(dst_col) - 1, true));
                             }
                             dst.columns[col].validity->push_back(false);
                         } else if (dst.columns[col].validity.has_value()) {
@@ -807,7 +814,8 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     const std::size_t out_pos = out.columns.size() - 1;
                     append_value(out.mutable_column(out_pos), *entry.column, r);
                     if (is_null(entry, r)) {
-                        out.columns.back().validity = ValidityBitmap{false};
+                        out.columns.back().validity =
+                            Nullness::rebuilt_from(entry.validity, ValidityBitmap{false});
                     }
                 }
                 // A one-row slice inherits the time index only: a single row
@@ -1046,6 +1054,16 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                             "Table constructor: all columns must have the same length ('" +
                             result.columns[i].name + "' has " + std::to_string(len) +
                             " elements, expected " + std::to_string(n_rows) + ")");
+                    }
+                }
+            }
+            // A literal is a source: the testing hook poisons (or substitutes)
+            // its cells when IBEX_POISON_INJECT is set.
+            for (const auto& col : cn.columns()) {
+                if (!col.expr_node) {
+                    if (auto panic = inject_source_poison(result, col.name,
+                                                          cn.poison_allowance().allows(col.name))) {
+                        return std::unexpected(std::move(*panic));
                     }
                 }
             }

@@ -3,6 +3,7 @@
 
 #include <ibex/codegen/emitter.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/parser/ast.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/names.hpp>
@@ -315,6 +316,7 @@ auto run(int argc, char** argv) -> int {
     std::string output_path;
     bool no_print = false;
     bool table_entry_point = false;
+    bool poison_literals = false;
     bool bench = false;
     int bench_warmup = 3;
     int bench_iters = 10;
@@ -323,6 +325,9 @@ auto run(int argc, char** argv) -> int {
     app.add_option("input", input_path, "Input .ibex source file")->required();
     app.add_option("-o,--output", output_path, "Output .cpp file (default: stdout)");
     app.add_flag("--no-print", no_print, "Disable ibex::ops::print() in generated code");
+    app.add_flag("--poison-literals", poison_literals,
+                 "Mark the plan as if every Table literal may hold poison (the "
+                 "IBEX_POISON_INJECT testing hook)");
     app.add_flag("--table-entry-point", table_entry_point,
                  "Emit ibex_generated_execute() returning Table instead of main()");
     app.add_flag("--bench", bench,
@@ -400,8 +405,14 @@ auto run(int argc, char** argv) -> int {
     // cannot be one query plus constants: it is lowered as a whole script and
     // emitted in statement order. Everything else keeps the single-plan path.
     std::optional<ibex::parser::ScriptPlan> script_plan;
-    if (auto scripted = ibex::parser::lower_script(*program);
-        scripted.has_value() &&
+    auto scripted = ibex::parser::lower_script(*program);
+    if (scripted.has_value()) {
+        // Partial calls with no stated fallback (SPEC.md §7.1).
+        for (const auto& warning : scripted->warnings) {
+            std::cerr << "warning: " << warning << "\n";
+        }
+    }
+    if (scripted.has_value() &&
         (!scripted->sinks.empty() ||
          std::ranges::any_of(scripted->preamble_binds,
                              [](const auto& bind) { return bind.has_value(); }) ||
@@ -416,6 +427,12 @@ auto run(int argc, char** argv) -> int {
         if (!ir) {
             std::cerr << "ibex_compile: " << ir.error().message << "\n";
             return 1;
+        }
+        if (poison_literals) {
+            // As the interpreter marks a plan when the hook is on: the
+            // fields and operators over a literal's columns carry its poison.
+            const ibex::ir::SourcePoison literals{{ibex::ir::kLiteralSources, {}}};
+            ibex::ir::mark_poison_carrying(**ir, &literals);
         }
     }
 
@@ -433,6 +450,16 @@ auto run(int argc, char** argv) -> int {
             config.runtime_scalar_names.push_back(binding.name);
         }
     } else {
+        if (poison_literals) {
+            const ibex::ir::SourcePoison literals{{ibex::ir::kLiteralSources, {}}};
+            for (auto& binding : scalar_bindings->deferred) {
+                for (auto& deferred_source : binding.sources) {
+                    if (deferred_source.plan != nullptr) {
+                        ibex::ir::mark_poison_carrying(*deferred_source.plan, &literals);
+                    }
+                }
+            }
+        }
         config.deferred_scalar_bindings = std::move(scalar_bindings->deferred);
     }
     for (const auto& name : scalar_bindings->extern_calls) {

@@ -1,0 +1,10 @@
+// `scalar(t, c, default = d)`: `d` when `t` has no row (one row is its cell,
+// null included; more rows stay an error).
+let t = Table { x = [1, 2, 3], f = [1.0, 2.0, 3.0] };
+let a = scalar(t[filter x > 5], x, default = -1);
+let b = scalar(t[filter x > 2], x, default = -1);
+let c = scalar(t[filter x > 5], f, default = 0);
+let d = scalar(t[filter x > 5, select { x }], default = 7);
+let e = scalar(t[filter x > 5], x, default = null);
+
+t[update { a = ^a, b = ^b, c = ^c, d = ^d, e = ^e }];

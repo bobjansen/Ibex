@@ -74,8 +74,9 @@ auto write_direct_update(const Chunk& input, std::string alias, std::shared_ptr<
     }
 
     Chunk output = input;
-    const ColumnEntry entry{
-        .name = std::move(alias), .column = std::move(column), .validity = std::move(validity)};
+    const ColumnEntry entry{.name = std::move(alias),
+                            .column = std::move(column),
+                            .validity = Nullness::fresh(std::move(validity))};
     if (const auto existing = view.find_column(entry.name); existing.has_value()) {
         output.columns[*existing] = entry;
     } else {
@@ -637,7 +638,9 @@ auto try_metadata_alias_update(const Chunk& input, const std::vector<ir::FieldSp
     }
 
     const auto& source = view.entry(*source_position);
-    return write_direct_update(input, fields.front().alias, source.column, source.validity);
+    source.validity.expect_unpoisoned();
+    return write_direct_update(input, fields.front().alias, source.column,
+                               source.validity.validity());
 }
 
 auto try_literal_update(const Chunk& input, const std::vector<ir::FieldSpec>& fields)
@@ -2981,7 +2984,7 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
         }
         return std::optional<ComputedColumn>{
             ComputedColumn{.column = ColumnValue{std::move(strings)},
-                           .validity = merge_range_validity(pieces, rows, grain)}};
+                           .validity = Nullness::fresh(merge_range_validity(pieces, rows, grain))}};
     }
 
     if (route.categorical.has_value()) {
@@ -3017,7 +3020,7 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                                         std::move(codes));
         return std::optional<ComputedColumn>{
             ComputedColumn{.column = ColumnValue{std::move(categorical)},
-                           .validity = merge_range_validity(pieces, rows, grain)}};
+                           .validity = Nullness::fresh(merge_range_validity(pieces, rows, grain))}};
     }
 
     // The output representation: the update's inferred type when the caller has
@@ -3172,8 +3175,9 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
             return std::unexpected(piece.error());
         }
     }
-    return std::optional<ComputedColumn>{ComputedColumn{
-        .column = std::move(out), .validity = merge_range_validity(pieces, rows, grain)}};
+    return std::optional<ComputedColumn>{
+        ComputedColumn{.column = std::move(out),
+                       .validity = Nullness::fresh(merge_range_validity(pieces, rows, grain))}};
 }
 
 namespace {
@@ -3279,7 +3283,16 @@ auto update_row_local_chunk(Chunk input, const std::vector<ir::FieldSpec>& field
     // noise at 2 and 4 cores (392/390 and 212/208). Below that budget the
     // fall-through to the `update_table` bridge is the faster route, which is
     // where this landed before `63d7f8a1` relaxed the gate from `!exec.parallel`.
-    if (exec.can_fan_out() && fields.size() > 1) {
+    // The direct kernels neither carry poison nor see it: a chunk that holds
+    // some, or a field that carries it, takes the `update_table` bridge.
+    const bool poisoned =
+        std::ranges::any_of(fields,
+                            [](const ir::FieldSpec& field) { return field.carry_poison; }) ||
+        std::ranges::any_of(input.columns,
+                            [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
+    if (poisoned) {
+        // fall through to the bridge below
+    } else if (exec.can_fan_out() && fields.size() > 1) {
         auto folded =
             exec.can_fan_out()
                 ? fold_fields([&](const Chunk& current, const std::vector<ir::FieldSpec>& one) {
@@ -3292,7 +3305,9 @@ auto update_row_local_chunk(Chunk input, const std::vector<ir::FieldSpec>& field
             return direct(std::move(*folded), fields.size());
         }
     }
-    if (!exec.can_fan_out()) {
+    if (poisoned) {
+        // the bridge
+    } else if (!exec.can_fan_out()) {
         if (auto output = try_direct_update_field(input, fields, scalars); output.has_value()) {
             return direct(std::move(*output), 1);
         }

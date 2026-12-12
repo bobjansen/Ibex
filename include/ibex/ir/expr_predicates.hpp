@@ -54,6 +54,11 @@ enum class NullBehavior : std::uint8_t {
     Introduces,
 };
 
+enum class AnswerRequirement : std::uint8_t { None, OneValue, SeveralValues, RowAtOffset };
+
+/// How an ordered transform reads poison within one group.
+enum class OrderedPoison : std::uint8_t { Collect, Shift, Cumulative, Fill };
+
 /// Metadata required by IR lowering and planning. Keep classification here,
 /// rather than scattering function-name lists through those passes. Runtime
 /// entries still carry their executable implementation in `BuiltinFn`.
@@ -80,7 +85,20 @@ struct BuiltinFunctionInfo {
     /// Such a function is only meaningful when the rows are in a meaningful
     /// order, which is what `check_row_order` (runtime/update.cpp) enforces.
     bool order_dependent = false;
+    /// OneValue and SeveralValues accept a fallback on a null result.
+    /// RowAtOffset distinguishes missing rows from null source cells.
+    AnswerRequirement answer = AnswerRequirement::None;
+    OrderedPoison ordered_poison = OrderedPoison::Collect;
 };
+
+/// A conversion fallback applies only to failed conversions of present values.
+[[nodiscard]] inline auto cast_default(const CallExpr& call) -> const Expr* {
+    if (call.callee.starts_with("__ibex_try_") && call.named_args.size() == 1 &&
+        call.named_args.front().name == "default") {
+        return call.named_args.front().value.get();
+    }
+    return nullptr;
+}
 
 /// Returns metadata for a built-in function, or nullptr for an unknown name.
 [[nodiscard]] auto builtin_function_info(std::string_view name) -> const BuiltinFunctionInfo*;
@@ -106,6 +124,16 @@ struct BuiltinFunctionInfo {
 /// function whose kind rules the question out. `nullopt` means "no claim",
 /// which every caller must treat as the conservative answer.
 [[nodiscard]] auto scalar_null_behavior(std::string_view name) -> std::optional<NullBehavior>;
+
+/// True for `panic("message")` as the parser builds it: a call of `panic`
+/// with one String literal argument.
+[[nodiscard]] auto is_panic_call(const Expr& expr) -> bool;
+
+/// The message of a `panic` call; empty when `expr` is not one.
+[[nodiscard]] auto panic_message(const Expr& expr) -> std::string;
+
+/// True if a `panic` appears anywhere in `expr`.
+[[nodiscard]] auto contains_panic(const Expr& expr) -> bool;
 
 /// Classify a known built-in by name. Unknown names have no classification.
 /// The runtime builtin registry (builtins() in src/runtime/expr.cpp) checks at

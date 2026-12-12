@@ -67,12 +67,14 @@
 #include <ibex/core/enums.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/format.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/parser/ast.hpp>
 #include <ibex/parser/effects.hpp>
 #include <ibex/parser/lexer.hpp>
 #include <ibex/parser/names.hpp>
 #include <ibex/parser/parser.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -1448,6 +1450,26 @@ class Parser {
             expr->node = CallExpr{.callee = "__null", .args = {}, .named_args = {}};
             return expr;
         }
+        // `panic("message")`: fails the query when a row reaches it. Like
+        // `NULL` it has no type of its own, so it is only accepted where the
+        // context gives one (a `case` value arm, `coalesce`'s last argument);
+        // the type checker enforces that.
+        if (match(TokenKind::KeywordPanic)) {
+            if (!consume(TokenKind::LParen, "expected '(' after 'panic'")) {
+                return nullptr;
+            }
+            if (!consume(TokenKind::StringLiteral, "panic: the message must be a string literal")) {
+                return nullptr;
+            }
+            std::vector<ExprPtr> args;
+            args.push_back(make_literal(unescape_string(previous().lexeme)));
+            if (!consume(TokenKind::RParen, "expected ')' after the panic message")) {
+                return nullptr;
+            }
+            auto expr = std::make_unique<Expr>();
+            expr->node = CallExpr{.callee = "panic", .args = std::move(args), .named_args = {}};
+            return expr;
+        }
         // `^name` — the scope-escape primary (SPEC.md Section 6.2). It is a
         // prefix on a bare identifier, not a unary operator: `^42`, `^(expr)`
         // and `^f(x)` are parse errors.
@@ -1641,8 +1663,15 @@ class Parser {
                 return nullptr;
             }
             auto scale = read_int("scale");
-            if (!scale.has_value() ||
-                !consume(TokenKind::RParen, "expected ')' after Decimal cast")) {
+            if (!scale.has_value()) {
+                return nullptr;
+            }
+            auto parsed = parse_cast_default();
+            if (!parsed.has_value()) {
+                return nullptr;
+            }
+            ExprPtr default_value = std::move(*parsed);
+            if (!consume(TokenKind::RParen, "expected ')' after Decimal cast")) {
                 return nullptr;
             }
             if (*precision < 1 || *precision > decimal::kMaxPrecision || *scale < 0 ||
@@ -1651,6 +1680,13 @@ class Parser {
                                                  ", " + std::to_string(*scale) +
                                                  "): precision must be 1..38 and scale "
                                                  "0..precision");
+            }
+            if (default_value != nullptr) {
+                std::vector<ExprPtr> type_args;
+                type_args.push_back(make_literal(*precision));
+                type_args.push_back(make_literal(*scale));
+                return cast_with_default("Decimal", std::move(arg), std::move(type_args),
+                                         std::move(default_value));
             }
             if (is_null_literal(*arg)) {
                 return make_typed_null(
@@ -1678,6 +1714,17 @@ class Parser {
                 auto arg = parse_expression();
                 if (!arg) {
                     return nullptr;
+                }
+                auto default_value = parse_cast_default();
+                if (!default_value.has_value()) {
+                    return nullptr;
+                }
+                if (*default_value != nullptr) {
+                    if (!consume(TokenKind::RParen, "expected ')' after the cast's default")) {
+                        return nullptr;
+                    }
+                    return cast_with_default(type_name, std::move(arg), {},
+                                             std::move(*default_value));
                 }
                 if (!consume(TokenKind::RParen, "expected ')' after cast argument")) {
                     return nullptr;
@@ -1852,11 +1899,135 @@ class Parser {
         if (!consume(TokenKind::RParen, "expected ')' after argument list")) {
             return nullptr;
         }
+        // `default =` on an aggregate (plans/total-functions-plan.md, phase
+        // 2): its value where the aggregate has no answer. A null-skipping
+        // aggregate is null exactly then, so `f(.., default = d)` is
+        // `coalesce(f(..), d)`, wherever the call stands (grouped or not, in
+        // `select`, `update` or `resample`); `default = null` is `coalesce(f(..))`.
+        auto defaulted = std::ranges::find_if(
+            named_args, [](const NamedArg& named) { return named.name == "default"; });
+        ExprPtr default_value;
+        if (defaulted != named_args.end() && default_is_native(callee)) {
+            // Their "no answer" is not their null (a null element is an
+            // answer): the call keeps it, and the kernel applies it.
+            defaulted = named_args.end();
+        }
+        if (defaulted != named_args.end()) {
+            if (!default_takes_effect(callee)) {
+                if (!default_is_refused(callee)) {
+                    // A user function may name a parameter `default`.
+                    auto expr = std::make_unique<Expr>();
+                    expr->node = CallExpr{.callee = std::move(callee),
+                                          .args = std::move(args),
+                                          .named_args = std::move(named_args)};
+                    return expr;
+                }
+                return fail_expr(previous(), default_unsupported_message(callee));
+            }
+            default_value = std::move(defaulted->value);
+            named_args.erase(defaulted);
+        }
         auto expr = std::make_unique<Expr>();
         expr->node = CallExpr{.callee = std::move(callee),
                               .args = std::move(args),
                               .named_args = std::move(named_args)};
+        if (default_value == nullptr) {
+            return expr;
+        }
+        std::vector<ExprPtr> alternatives;
+        alternatives.push_back(std::move(expr));
+        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
+            literal == nullptr || literal->callee != "__null") {
+            alternatives.push_back(std::move(default_value));
+        }
+        // `default = null` is `coalesce(f(..))`: the aggregate's own null,
+        // stated (the no-answer warning looks for the coalesce).
+        auto wrapped = std::make_unique<Expr>();
+        wrapped->node =
+            CallExpr{.callee = "coalesce", .args = std::move(alternatives), .named_args = {}};
+        return wrapped;
+    }
+
+    /// A cast's `, default = d` before its ')': `d`, nullptr when there is
+    /// none, nullopt on a parse error.
+    auto parse_cast_default() -> std::optional<ExprPtr> {
+        if (!check(TokenKind::Comma) || peek_next().kind != TokenKind::Identifier ||
+            peek_next().lexeme != "default") {
+            return ExprPtr{};
+        }
+        advance();  // ','
+        advance();  // 'default'
+        if (!consume(TokenKind::Eq, "expected '=' after 'default'")) {
+            return std::nullopt;
+        }
+        auto value = parse_expression();
+        if (!value) {
+            return std::nullopt;
+        }
+        return value;
+    }
+
+    /// Keep a single input subtree. The cast evaluator sees both the input
+    /// and conversion result and can distinguish nulls from failed casts.
+    static auto cast_with_default(const std::string& callee, ExprPtr value,
+                                  std::vector<ExprPtr> type_args, ExprPtr default_value)
+        -> ExprPtr {
+        CallExpr call{.callee = "__ibex_try_" + callee, .args = {}, .named_args = {}};
+        call.args.push_back(std::move(value));
+        for (auto& arg : type_args) {
+            call.args.push_back(std::move(arg));
+        }
+        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
+            literal == nullptr || literal->callee != "__null") {
+            call.named_args.push_back(
+                NamedArg{.name = "default", .value = std::move(default_value)});
+        }
+        auto expr = std::make_unique<Expr>();
+        expr->node = std::move(call);
         return expr;
+    }
+
+    /// The aggregates, and the rolling ones, whose "no answer" is their null
+    /// result.
+    static auto default_takes_effect(std::string_view callee) -> bool {
+        const auto* info = ir::builtin_function_info(callee);
+        return info != nullptr && (info->answer == ir::AnswerRequirement::OneValue ||
+                                   info->answer == ir::AnswerRequirement::SeveralValues);
+    }
+
+    /// The functions that take `default =` themselves: their no-answer rows
+    /// (an offset past the frame's edge) are not the rows where they are null.
+    static auto default_is_native(std::string_view callee) -> bool {
+        const auto* info = ir::builtin_function_info(callee);
+        return callee == "scalar" ||
+               (info != nullptr && info->answer == ir::AnswerRequirement::RowAtOffset);
+    }
+
+    static auto default_unsupported_message(std::string_view callee) -> std::string {
+        const std::string name(callee);
+        if (callee == "count" || callee == "count_distinct") {
+            return name + " always has an answer (0 for no rows), so it takes no 'default ='";
+        }
+        if (callee == "sum" || callee == "rolling_sum") {
+            return name + " always has an answer (0 over no values), so it takes no 'default ='";
+        }
+        if (callee == "rolling_count" || callee == "rolling_first" || callee == "rolling_last") {
+            return name +
+                   " always has an answer (its window holds the current row), so it "
+                   "takes no 'default ='";
+        }
+        if (callee == "first_null" || callee == "last_null") {
+            return "'default =' on " + name +
+                   " is not supported yet: a null first element is its answer, so the default "
+                   "would apply only to an empty input";
+        }
+        return "'default =' is not supported by " + name + " yet";
+    }
+
+    /// A built-in that does not take `default =` (yet): refused rather than
+    /// ignored.
+    static auto default_is_refused(std::string_view callee) -> bool {
+        return ir::builtin_function_info(callee) != nullptr;
     }
 
     /// Parse `[expr, expr, ...]` — an array literal (column vector).
@@ -2899,8 +3070,11 @@ class Parser {
                     }
                     return std::nullopt;
                 }
-                fields.push_back(SchemaField{
-                    .name = std::move(*name), .type = scalar->type, .decimal = scalar->decimal});
+                const bool nullable = match(TokenKind::Question);
+                fields.push_back(SchemaField{.name = std::move(*name),
+                                             .type = scalar->type,
+                                             .decimal = scalar->decimal,
+                                             .nullable = nullable});
             } while (match(TokenKind::Comma) && !check(TokenKind::RBrace));
         }
         if (!consume(TokenKind::RBrace, "expected '}' after schema type")) {

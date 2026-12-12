@@ -13,7 +13,7 @@
       elapsed: 261,
     },
     {
-      command: "ticks[select { avg_price = mean(price), traded = sum(volume) }, by symbol, order { avg_price desc }];",
+      command: "ticks[select { avg_price = mean(price, default = null), traded = sum(volume) }, by symbol, order { avg_price desc }];",
       output: `rows: 3
 +--------+-----------+-------------+
 | symbol | avg_price | traded      |

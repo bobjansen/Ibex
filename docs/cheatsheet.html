@@ -81,11 +81,11 @@ df[<span class="kw">distinct</span>];</code></pre>
       <article class="card">
         <h3>Grouped aggregate / update</h3>
 <pre><code><span class="cm">// one row per group</span>
-df[<span class="kw">select</span> { m = <span class="fn-name">mean</span>(x), n = <span class="fn-name">count</span>() },
+df[<span class="kw">select</span> { m = <span class="fn-name">mean</span>(x, default = null), n = <span class="fn-name">count</span>() },
    <span class="kw">by</span> symbol];
 
 <span class="cm">// broadcast group metric to rows</span>
-df[<span class="kw">update</span> { gmean = <span class="fn-name">mean</span>(x) }, <span class="kw">by</span> symbol];</code></pre>
+df[<span class="kw">update</span> { gmean = <span class="fn-name">mean</span>(x, default = null) }, <span class="kw">by</span> symbol];</code></pre>
       </article>
     </div>
   </section>
@@ -116,17 +116,17 @@ df1 <span class="kw">join</span> df2 <span class="kw">on</span> { k1, k2 };</cod
 
 tf[<span class="kw">window</span> <span class="num">1m</span>, <span class="kw">update</span> {
     rsum = <span class="fn-name">rolling_sum</span>(price),
-    rmean = <span class="fn-name">rolling_mean</span>(price),
-    prev = <span class="fn-name">lag</span>(price, <span class="num">1</span>)
+    rmean = <span class="fn-name">rolling_mean</span>(price, default = null),
+    prev = <span class="fn-name">lag</span>(price, <span class="num">1</span>, default = null)
 }];</code></pre>
       </article>
       <article class="card">
 <pre><code><span class="cm">// bucketed aggregates</span>
 tf[<span class="kw">resample</span> <span class="num">1m</span>, <span class="kw">select</span> {
-    open  = <span class="fn-name">first</span>(price),
-    high  = <span class="fn-name">max</span>(price),
-    low   = <span class="fn-name">min</span>(price),
-    close = <span class="fn-name">last</span>(price)
+    open  = <span class="fn-name">first</span>(price, default = null),
+    high  = <span class="fn-name">max</span>(price, default = null),
+    low   = <span class="fn-name">min</span>(price, default = null),
+    close = <span class="fn-name">last</span>(price, default = null)
 }, <span class="kw">by</span> symbol];</code></pre>
       </article>
     </div>

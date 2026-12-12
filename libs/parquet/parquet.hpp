@@ -2814,7 +2814,7 @@ inline auto direct_column(parquet::arrow::FileReader& reader, const arrow::Field
             reader, leaf_index, selection, groups, out.compact_int32_output(), output_rows,
             validity, [](std::int32_t value) { return value; }));
         entry.column = std::make_shared<ibex::runtime::ColumnValue>(std::move(out));
-        entry.validity = std::move(validity).finish();
+        entry.validity = ibex::runtime::Nullness::fresh(std::move(validity).finish());
         return entry;
     }
 
@@ -3049,7 +3049,7 @@ inline auto direct_column(parquet::arrow::FileReader& reader, const arrow::Field
             throw std::runtime_error("parquet::read: unsupported column type for " + field.name());
     }
 
-    entry.validity = std::move(validity).finish();
+    entry.validity = ibex::runtime::Nullness::fresh(std::move(validity).finish());
     return entry;
 }
 

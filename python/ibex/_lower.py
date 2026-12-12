@@ -118,20 +118,25 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             # The unreachable placeholder supplies the null's physical type.
             return f"case {{ true => NULL, else => {render(args[0])} }}"
         if op == "sum":
-            # Polars sum returns zero for empty/all-null inputs; Ibex's
-            # native nullable sum returns null. Preserve the frontend contract.
-            zero = 0.0 if current_types.get(id(expr)) == pa.float64() else 0
-            value = render(args[0])
-            if current_types.get(id(args[0])) == pa.bool_():
-                value = f"Int64({value})"
-            return f"coalesce(sum({value}), {bind(zero)})"
-        if op == "nullable_sum":
-            # Polars' `when(x.count() > 0).then(x.sum())`, a sum that is null
-            # for empty/all-null input: exactly Ibex's native sum.
+            # Polars sum returns zero for empty/all-null inputs, as Ibex's does.
             value = render(args[0])
             if current_types.get(id(args[0])) == pa.bool_():
                 value = f"Int64({value})"
             return f"sum({value})"
+        if op == "nullable_sum":
+            # Polars' `when(x.count() > 0).then(x.sum())`, a sum that is null
+            # for empty/all-null input, where Ibex's is 0.
+            # count() takes a bare column; a computed operand counts through
+            # the non-null indicator reduction, as the count op below does.
+            operand = render(args[0])
+            value = operand
+            if current_types.get(id(args[0])) == pa.bool_():
+                value = f"Int64({value})"
+            if args[0]._op == "col":
+                counted = f"count({operand})"
+            else:
+                counted = f"coalesce(sum(Int64(!is_null({operand}))), {bind(0)})"
+            return f"__ibex_null_if_none(sum({value}), {counted})"
         if op == "null_if_nan":
             return f"null_if_nan({render(args[0])})"
         if op in ("null_count", "drop_nans_len"):

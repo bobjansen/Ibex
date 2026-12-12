@@ -1,0 +1,10 @@
+// r is poisoned at x == 2 (t = 2s). A 2s window reaches back over (t - 2s, t]:
+// the rows at 2s and 3s read it, the rows at 4s and 5s do not; the filter
+// keeps only rows that read no poisoned row.
+let t = Table { ts = [1000000000, 2000000000, 3000000000, 4000000000, 5000000000],
+                x = [1, 2, 3, 4, 5] };
+let tf = as_timeframe(t, "ts");
+
+tf[update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }]
+  [window 2s, update { m = rolling_sum(r), l = lag(r, 1) }]
+  [filter x >= 4];

@@ -541,7 +541,8 @@ TEST_CASE("Interpret multi-column distinct keeps a null key distinct from a real
     table.add_column("price", runtime::ColumnValue{Column<std::int64_t>{10, 0, 10, 0, 10}},
                      runtime::ValidityBitmap{true, false, true, false, true});
     // Also mark the last symbol ("z") null, to exercise a null in the first key column.
-    table.columns.front().validity = runtime::ValidityBitmap{true, true, true, true, false};
+    table.columns.front().validity =
+        ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, true, true, true, false});
 
     runtime::TableRegistry registry;
     registry.emplace("trades", std::move(table));
@@ -1378,7 +1379,8 @@ TEST_CASE("Interpret grouped aggregate migrates a null key introduced by a later
         std::vector<runtime::Chunk> chunks;
         chunks.push_back(make_int_chunk("k", {0, 1}));
         auto later = make_int_chunk("k", {0, 1});
-        later.columns[0].validity = runtime::ValidityBitmap{false, true};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{false, true});
         chunks.push_back(std::move(later));
         return std::expected<runtime::OperatorPtr, std::string>{
             std::make_unique<VectorSource>(std::move(chunks))};
@@ -1420,7 +1422,8 @@ TEST_CASE(
         std::vector<runtime::Chunk> chunks;
         chunks.push_back(make_cat_chunk("k", dict, {0, 1}));
         auto later = make_cat_chunk("k", dict, {0, 1});
-        later.columns[0].validity = runtime::ValidityBitmap{false, true};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{false, true});
         chunks.push_back(std::move(later));
         return std::expected<runtime::OperatorPtr, std::string>{
             std::make_unique<VectorSource>(std::move(chunks))};
@@ -1461,7 +1464,8 @@ TEST_CASE(
         chunks.push_back(std::move(first));
         auto later = make_cat_chunk("a", dict, {0, 1});
         add_cat_column(later, "b", dict, {0, 1});
-        later.columns[0].validity = runtime::ValidityBitmap{false, true};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{false, true});
         chunks.push_back(std::move(later));
         return std::expected<runtime::OperatorPtr, std::string>{
             std::make_unique<VectorSource>(std::move(chunks))};
@@ -1510,7 +1514,8 @@ TEST_CASE("Interpret paired-int aggregate migrates a null key introduced by a la
         chunks.push_back(std::move(first));
         auto later = make_int_chunk("a", {10, 20});
         add_int_column(later, "b", {1, 2});
-        later.columns[0].validity = runtime::ValidityBitmap{false, true};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{false, true});
         chunks.push_back(std::move(later));
         return std::expected<runtime::OperatorPtr, std::string>{
             std::make_unique<VectorSource>(std::move(chunks))};
@@ -1556,7 +1561,8 @@ TEST_CASE("Interpret packed-key aggregate migrates a null key introduced by a la
         auto later = make_int_chunk("a", {1, 2});
         add_int_column(later, "b", {10, 20});
         add_int_column(later, "c", {100, 200});
-        later.columns[0].validity = runtime::ValidityBitmap{false, true};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{false, true});
         chunks.push_back(std::move(later));
         return std::expected<runtime::OperatorPtr, std::string>{
             std::make_unique<VectorSource>(std::move(chunks))};
@@ -1769,7 +1775,8 @@ TEST_CASE("Interpret packed-key aggregate emits Categorical keys by code with nu
         auto later = make_cat_chunk("a", dict, {0, 2});
         add_cat_column(later, "b", dict, {1, 1});
         add_int_column(later, "c", {2, 0});
-        later.columns[0].validity = runtime::ValidityBitmap{true, false};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false});
         chunks.push_back(std::move(later));
         return std::expected<runtime::OperatorPtr, std::string>{
             std::make_unique<VectorSource>(std::move(chunks))};
@@ -1823,7 +1830,8 @@ TEST_CASE("Interpret three-Categorical-key aggregate migrates a null key from a 
         auto later = make_cat_chunk("a", dict, {0, 2});
         add_cat_column(later, "b", dict, {1, 1});
         add_cat_column(later, "c", dict, {2, 0});
-        later.columns[0].validity = runtime::ValidityBitmap{true, false};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false});
         chunks.push_back(std::move(later));
         return std::expected<runtime::OperatorPtr, std::string>{
             std::make_unique<VectorSource>(std::move(chunks))};
@@ -2122,7 +2130,8 @@ TEST_CASE("Interpret single-key distinct migrates a null key introduced by a lat
         std::vector<runtime::Chunk> chunks;
         chunks.push_back(make_int_chunk("a", {0, 1}));
         auto later = make_int_chunk("a", {0, 1});
-        later.columns[0].validity = runtime::ValidityBitmap{false, true};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{false, true});
         chunks.push_back(std::move(later));
         return std::expected<runtime::OperatorPtr, std::string>{
             std::make_unique<VectorSource>(std::move(chunks))};
@@ -2161,7 +2170,8 @@ TEST_CASE("Interpret multi-key distinct rejects a null key introduced by a later
         std::vector<runtime::Chunk> chunks;
         auto first = make_int_chunk("a", {0, 1});
         auto later = make_int_chunk("a", {0, 1});
-        later.columns[0].validity = runtime::ValidityBitmap{false, true};
+        later.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{false, true});
         add_second_key(first);
         add_second_key(later);
         chunks.push_back(std::move(first));
@@ -3520,7 +3530,8 @@ TEST_CASE("coalesce takes later arguments only where earlier ones are null",
         for (const std::int64_t units : {15, 0, 25, 35}) {
             d.push_back(Decimal{units});
         }
-        table.columns.back().validity = runtime::ValidityBitmap({true, false, true, true});
+        table.columns.back().validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap({true, false, true, true}));
     }
     registry.emplace("t", table);
     auto result =
@@ -3771,7 +3782,8 @@ TEST_CASE("text aggregates preserve missing payloads and long strings",
     table.add_column("x", Column<double>{1.0, 2.0, 3.0, 4.0});
     SECTION("mixed valid and missing text payloads") {}
     SECTION("no group has a valid text payload") {
-        table.columns[0].validity = runtime::ValidityBitmap(4, false);
+        table.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(4, false));
     }
     const bool all_null = !(*table.find_entry("s")->validity)[1];
     runtime::TableRegistry registry;
@@ -3829,7 +3841,7 @@ TEST_CASE("aggregates over an all-null column reduce to null, not garbage",
     }
     SECTION("grouped update: bare, compound, and mixed broadcast") {
         auto ir =
-            require_ir("t[update { w = mean(x), v = sum(x) / count(), d = x - mean(x) }, by g];");
+            require_ir("t[update { w = mean(x), v = max(x) / count(), d = x - mean(x) }, by g];");
         auto result = runtime::interpret(*ir, registry);
         REQUIRE(result.has_value());
         const auto* g = std::get_if<Column<std::int64_t>>(result->find("g"));
@@ -3847,7 +3859,7 @@ TEST_CASE("aggregates over an all-null column reduce to null, not garbage",
         for (std::size_t r = 0; r < g->size(); ++r) {
             if ((*g)[r] == 1) {
                 CHECK(w[r] == Catch::Approx(1.5));  // mean{1, 2}
-                CHECK(v[r] == Catch::Approx(1.5));  // sum 3 / count 2
+                CHECK(v[r] == Catch::Approx(1.0));  // max 2 / count 2
             }
         }
     }
@@ -6322,7 +6334,9 @@ TEST_CASE("null agg: grouped sum/mean/min/max ignore nulls", "[null][agg]") {
     CHECK_FALSE(runtime::is_null(mn_entry, 0));
     CHECK_FALSE(runtime::is_null(xx_entry, 0));
 
-    CHECK(runtime::is_null(sx_entry, 1));
+    // A sum over no values is 0; the others have no answer.
+    CHECK_FALSE(runtime::is_null(sx_entry, 1));
+    CHECK(sx[1] == 0.0);
     CHECK(runtime::is_null(mx_entry, 1));
     CHECK(runtime::is_null(mn_entry, 1));
     CHECK(runtime::is_null(xx_entry, 1));
@@ -6331,7 +6345,7 @@ TEST_CASE("null agg: grouped sum/mean/min/max ignore nulls", "[null][agg]") {
     CHECK(n[1] == 2);
 }
 
-TEST_CASE("null agg: global all-null aggregate returns null", "[null][agg]") {
+TEST_CASE("null agg: global all-null aggregate returns null, and its sum 0", "[null][agg]") {
     runtime::Table table;
     table.add_column("x", Column<std::int64_t>{0, 0, 0}, std::vector<bool>{false, false, false});
 
@@ -6351,7 +6365,8 @@ TEST_CASE("null agg: global all-null aggregate returns null", "[null][agg]") {
     const auto& n_entry = result->columns[result->index.at("n")];
     const auto& n = std::get<Column<std::int64_t>>(*n_entry.column);
 
-    CHECK(runtime::is_null(sx_entry, 0));
+    CHECK_FALSE(runtime::is_null(sx_entry, 0));
+    CHECK(std::get<Column<std::int64_t>>(*sx_entry.column)[0] == 0);
     CHECK(runtime::is_null(mx_entry, 0));
     CHECK(runtime::is_null(mn_entry, 0));
     CHECK(runtime::is_null(xx_entry, 0));
@@ -6520,7 +6535,8 @@ TEST_CASE("null 3vl: arithmetic propagates null", "[null][3vl]") {
     runtime::Table table;
     Column<std::int64_t> price_col{10, 0, 30};
     table.add_column("price", std::move(price_col));
-    table.columns[table.index.at("price")].validity = std::vector<bool>{true, false, true};
+    table.columns[table.index.at("price")].validity = ibex::runtime::Nullness::fresh(
+        ibex::runtime::ValidityBitmap(std::vector<bool>{true, false, true}));
 
     runtime::TableRegistry registry;
     registry.emplace("t", table);
@@ -6546,7 +6562,8 @@ TEST_CASE("null 3vl: update arithmetic propagates null", "[null][3vl][update]") 
     runtime::Table table;
     Column<std::int64_t> price_col{10, 0, 30};
     table.add_column("price", std::move(price_col));
-    table.columns[table.index.at("price")].validity = std::vector<bool>{true, false, true};
+    table.columns[table.index.at("price")].validity = ibex::runtime::Nullness::fresh(
+        ibex::runtime::ValidityBitmap(std::vector<bool>{true, false, true}));
 
     runtime::TableRegistry registry;
     registry.emplace("t", table);
@@ -10037,8 +10054,8 @@ TEST_CASE("fill_null and coalesce match a naive reference over adopted validity 
     input.add_column("a", std::move(a));
     input.add_column("b", std::move(b));
     input.add_column("c", std::move(c));
-    input.columns[0].validity = adopt(a_valid);
-    input.columns[1].validity = adopt(b_valid);
+    input.columns[0].validity = ibex::runtime::Nullness::fresh(adopt(a_valid));
+    input.columns[1].validity = ibex::runtime::Nullness::fresh(adopt(b_valid));
     REQUIRE(input.columns[0].validity->is_external());
 
     const auto col = [](std::string name) {
@@ -10258,14 +10275,11 @@ TEST_CASE("grouped update natively broadcasts fixed-width sum and count",
     REQUIRE(sd_entry != nullptr);
     REQUIRE(mi_entry != nullptr);
     REQUIRE(lo_entry != nullptr);
-    REQUIRE(si_entry->validity.has_value());
-    REQUIRE(sd_entry->validity.has_value());
+    // A sum over no values is 0, never null.
+    CHECK_FALSE(si_entry->validity.has_value());
+    CHECK_FALSE(sd_entry->validity.has_value());
     REQUIRE(mi_entry->validity.has_value());
     REQUIRE(lo_entry->validity.has_value());
-    CHECK((*si_entry->validity)[0]);
-    CHECK_FALSE((*si_entry->validity)[4]);
-    CHECK((*sd_entry->validity)[0]);
-    CHECK_FALSE((*sd_entry->validity)[4]);
     CHECK_FALSE((*mi_entry->validity)[4]);
     CHECK_FALSE((*lo_entry->validity)[4]);
 }
@@ -11700,8 +11714,8 @@ TEST_CASE("grouped ordered kernels match a naive per-group reference over adopte
     runtime::Table t;
     t.add_column("g", std::move(g));
     t.add_column("v", std::move(v));
-    t.columns[1].validity =
-        runtime::ValidityBitmap::from_external(bytes, bytes->data(), kOffset, kRows);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(
+        runtime::ValidityBitmap::from_external(bytes, bytes->data(), kOffset, kRows));
     REQUIRE(t.columns[1].validity->is_external());
     runtime::TableRegistry registry;
     registry.emplace("t", t);
@@ -11741,10 +11755,14 @@ TEST_CASE("grouped ordered kernels match a naive per-group reference over adopte
             if (k >= 2) {
                 CHECK(col("lg")[row] == value(rows[k - 2]));
             }
-            CHECK(runtime::is_null(*out->find_entry("lg"), row) == (k < 2));
+            // A null source row shifts as a null.
+            CHECK(runtime::is_null(*out->find_entry("lg"), row) ==
+                  (k < 2 || !valid_at(rows[k - 2])));
             if (k + 1 < rows.size()) {
                 CHECK(col("ld")[row] == value(rows[k + 1]));
             }
+            CHECK(runtime::is_null(*out->find_entry("ld"), row) ==
+                  (k + 1 >= rows.size() || !valid_at(rows[k + 1])));
         }
         have = false;
         for (std::size_t k = rows.size(); k-- > 0;) {
@@ -12956,7 +12974,8 @@ TEST_CASE("rep unknown named argument returns error") {
 TEST_CASE("fill_null replaces null cells with constant (Int)", "[null][fill]") {
     runtime::Table t;
     t.add_column("val", Column<std::int64_t>{10, 0, 30, 0, 50});
-    t.columns[t.index.at("val")].validity = std::vector<bool>{true, false, true, false, true};
+    t.columns[t.index.at("val")].validity = ibex::runtime::Nullness::fresh(
+        ibex::runtime::ValidityBitmap(std::vector<bool>{true, false, true, false, true}));
 
     runtime::TableRegistry registry;
     registry.emplace("t", t);
@@ -12980,7 +12999,8 @@ TEST_CASE("fill_null replaces null cells with constant (Int)", "[null][fill]") {
 TEST_CASE("fill_null replaces null cells with constant (Float)", "[null][fill]") {
     runtime::Table t;
     t.add_column("val", Column<double>{1.0, 0.0, 3.0});
-    t.columns[t.index.at("val")].validity = std::vector<bool>{true, false, true};
+    t.columns[t.index.at("val")].validity = ibex::runtime::Nullness::fresh(
+        ibex::runtime::ValidityBitmap(std::vector<bool>{true, false, true}));
 
     runtime::TableRegistry registry;
     registry.emplace("t", t);
@@ -13024,7 +13044,7 @@ TEST_CASE("fill_forward carries last valid value forward (LOCF)", "[null][fill]"
     //                      valid null  valid null  null  valid
     t.add_column("val", Column<std::int64_t>{10, 0, 20, 0, 0, 30});
     t.columns[t.index.at("val")].validity =
-        std::vector<bool>{true, false, true, false, false, true};
+        ibex::runtime::Nullness::fresh(std::vector<bool>{true, false, true, false, false, true});
 
     runtime::TableRegistry registry;
     registry.emplace("t", t);
@@ -13050,7 +13070,8 @@ TEST_CASE("fill_forward leaves leading nulls as null", "[null][fill]") {
     runtime::Table t;
     //                      null  null  valid null
     t.add_column("val", Column<std::int64_t>{0, 0, 5, 0});
-    t.columns[t.index.at("val")].validity = std::vector<bool>{false, false, true, false};
+    t.columns[t.index.at("val")].validity = ibex::runtime::Nullness::fresh(
+        ibex::runtime::ValidityBitmap(std::vector<bool>{false, false, true, false}));
 
     runtime::TableRegistry registry;
     registry.emplace("t", t);
@@ -13155,7 +13176,7 @@ TEST_CASE("fill_forward and fill_backward match a naive fill across word boundar
             col.push_back(v);
         }
         t.add_column("val", std::move(col));
-        t.columns[t.index.at("val")].validity = valid;
+        t.columns[t.index.at("val")].validity = ibex::runtime::Nullness::fresh(valid);
         check_fill_matches_reference(t, values, valid);
     }
 }
@@ -13179,8 +13200,8 @@ TEST_CASE("fill_forward and fill_backward read an adopted validity bitmap at its
         col.push_back(v);
     }
     t.add_column("val", std::move(col));
-    t.columns[t.index.at("val")].validity =
-        runtime::ValidityBitmap::from_external(bytes, bytes->data(), kOffset, valid.size());
+    t.columns[t.index.at("val")].validity = ibex::runtime::Nullness::fresh(
+        runtime::ValidityBitmap::from_external(bytes, bytes->data(), kOffset, valid.size()));
     REQUIRE(t.columns[t.index.at("val")].validity->is_external());
     check_fill_matches_reference(t, values, valid);
 }
@@ -13188,14 +13209,16 @@ TEST_CASE("fill_forward and fill_backward read an adopted validity bitmap at its
 TEST_CASE("fill_forward and fill_backward leave an all-null column null", "[null][fill]") {
     runtime::Table t;
     t.add_column("val", Column<std::int64_t>{1, 2, 3, 4});
-    t.columns[t.index.at("val")].validity = std::vector<bool>{false, false, false, false};
+    t.columns[t.index.at("val")].validity = ibex::runtime::Nullness::fresh(
+        ibex::runtime::ValidityBitmap(std::vector<bool>{false, false, false, false}));
     check_fill_matches_reference(t, {1, 2, 3, 4}, {false, false, false, false});
 }
 
 TEST_CASE("fill_forward and fill_backward fill a Float64 column", "[null][fill]") {
     runtime::Table t;
     t.add_column("val", Column<double>{1.5, 0.0, 0.0, 4.5, 0.0});
-    t.columns[t.index.at("val")].validity = std::vector<bool>{true, false, false, true, false};
+    t.columns[t.index.at("val")].validity = ibex::runtime::Nullness::fresh(
+        ibex::runtime::ValidityBitmap(std::vector<bool>{true, false, false, true, false}));
     runtime::TableRegistry registry;
     registry.emplace("t", t);
 
@@ -13240,7 +13263,7 @@ TEST_CASE("fill_backward carries next valid value backward (NOCB)", "[null][fill
     //                      valid null  null  valid null  valid
     t.add_column("val", Column<std::int64_t>{10, 0, 0, 20, 0, 30});
     t.columns[t.index.at("val")].validity =
-        std::vector<bool>{true, false, false, true, false, true};
+        ibex::runtime::Nullness::fresh(std::vector<bool>{true, false, false, true, false, true});
 
     runtime::TableRegistry registry;
     registry.emplace("t", t);
@@ -13266,7 +13289,8 @@ TEST_CASE("fill_backward leaves trailing nulls as null", "[null][fill]") {
     runtime::Table t;
     //                      null  valid null  null
     t.add_column("val", Column<std::int64_t>{0, 5, 0, 0});
-    t.columns[t.index.at("val")].validity = std::vector<bool>{false, true, false, false};
+    t.columns[t.index.at("val")].validity = ibex::runtime::Nullness::fresh(
+        ibex::runtime::ValidityBitmap(std::vector<bool>{false, true, false, false}));
 
     runtime::TableRegistry registry;
     registry.emplace("t", t);
@@ -13437,7 +13461,8 @@ TEST_CASE("aggregates ignore values nulled by null_if_nan", "[nan][clean][agg]")
     CHECK_FALSE(runtime::is_null(*mx_entry, 0));
 
     CHECK(g[1] == 2);
-    CHECK(runtime::is_null(*sx_entry, 1));
+    CHECK_FALSE(runtime::is_null(*sx_entry, 1));
+    CHECK(sx[1] == 0.0);
     CHECK(runtime::is_null(*mx_entry, 1));
 }
 
@@ -13472,7 +13497,8 @@ TEST_CASE("aggregates accept direct null_if_nan wrapper", "[nan][clean][agg]") {
     CHECK_FALSE(runtime::is_null(*mx_entry, 0));
 
     CHECK(g[1] == 2);
-    CHECK(runtime::is_null(*sx_entry, 1));
+    CHECK_FALSE(runtime::is_null(*sx_entry, 1));
+    CHECK(sx[1] == 0.0);
     CHECK(runtime::is_null(*mx_entry, 1));
 }
 
@@ -16721,7 +16747,7 @@ TEST_CASE("Sorted aggregate supports multi-key group prefixes") {
     REQUIRE((*s)[2] == 90);  // (2,1): 40 + 50
 }
 
-TEST_CASE("Sorted aggregate skips nulls and emits null for an all-null group") {
+TEST_CASE("Sorted aggregate skips nulls and sums an all-null group to 0") {
     runtime::Table t;
     t.add_column("k", Column<std::int64_t>{1, 1, 2, 2});
     Column<std::int64_t> v{0, 5, 0, 0};
@@ -16744,11 +16770,14 @@ TEST_CASE("Sorted aggregate skips nulls and emits null for an all-null group") {
     REQUIRE(s != nullptr);
     REQUIRE((*s)[0] == 5);  // k=1: only the non-null 5 contributes
 
-    // k=2 is all-null → result is null.
+    // k=2 is all-null: its sum is 0 and its min null.
     const auto* s_entry = result->find_entry("s");
     REQUIRE(s_entry != nullptr);
-    REQUIRE(s_entry->validity.has_value());
-    REQUIRE_FALSE((*s_entry->validity)[1]);
+    CHECK_FALSE(runtime::is_null(*s_entry, 1));
+    CHECK((*s)[1] == 0);
+    const auto* mn_entry = result->find_entry("mn");
+    REQUIRE(mn_entry != nullptr);
+    CHECK(runtime::is_null(*mn_entry, 1));
 }
 
 TEST_CASE("Aggregate over unsorted input falls back to the hash path") {
@@ -17001,7 +17030,7 @@ TEST_CASE("Streaming stddev accumulates moments across chunk boundaries") {
     REQUIRE((*sd)[0] == Catch::Approx(1.5811388301));  // std([1,2,3,4,5]) = sqrt(2.5)
 }
 
-TEST_CASE("Async hot Int64 sum preserves first-seen order and nulls across chunks",
+TEST_CASE("Async hot Int64 sum preserves first-seen order and all-null groups across chunks",
           "[runtime][aggregate][parallel]") {
     runtime::TableRegistry registry;
     runtime::ExternRegistry externs;
@@ -17024,7 +17053,8 @@ TEST_CASE("Async hot Int64 sum preserves first-seen order and nulls across chunk
             validity.push_back(group != 123 && global % 19 != 0);
         }
         chunk.add_column("k", std::move(keys));
-        chunk.add_column("v", std::move(values), std::move(validity));
+        chunk.add_column("v", std::move(values),
+                         ibex::runtime::Nullness::fresh(std::move(validity)));
         return chunk;
     };
 
@@ -17049,7 +17079,8 @@ TEST_CASE("Async hot Int64 sum preserves first-seen order and nulls across chunk
     const auto* totals_entry = result->find_entry("total");
     REQUIRE(keys != nullptr);
     REQUIRE(totals_entry != nullptr);
-    REQUIRE(totals_entry->validity.has_value());
+    // A sum over no values is 0: the all-null group is not null.
+    CHECK_FALSE(totals_entry->validity.has_value());
     const auto* totals = std::get_if<Column<double>>(&*totals_entry->column);
     REQUIRE(totals != nullptr);
 
@@ -17062,10 +17093,7 @@ TEST_CASE("Async hot Int64 sum preserves first-seen order and nulls across chunk
                 expected += static_cast<double>((global % 7) + 1) * 0.25;
             }
         }
-        CHECK((*totals_entry->validity)[group] == (group != 123));
-        if (group != 123) {
-            CHECK((*totals)[group] == expected);
-        }
+        CHECK((*totals)[group] == expected);
     }
 }
 
@@ -17454,7 +17482,7 @@ TEST_CASE("Hash first keeps scanning after a nullable chunk") {
         for (const auto& item : values) {
             strings.push_back(item);
         }
-        value.validity = std::move(validity);
+        value.validity = ibex::runtime::Nullness::fresh(std::move(validity));
         chunk.columns.push_back(std::move(value));
         return chunk;
     };
@@ -20325,7 +20353,7 @@ TEST_CASE("A Float64 cast operand takes the direct numeric update", "[runtime][u
     t.add_column("q", Column<std::int64_t>::from_compact_int32(std::move(narrow)));
     t.add_column("p", Column<double>{prices});
     runtime::Table nullable = t;
-    nullable.columns[0].validity = valid;
+    nullable.columns[0].validity = ibex::runtime::Nullness::fresh(valid);
     for (const bool with_nulls : {false, true}) {
         CAPTURE(with_nulls);
         runtime::TableRegistry tables;
@@ -20417,7 +20445,7 @@ TEST_CASE("A dense distinct over many chunks keeps first occurrences across them
                 .column = std::make_shared<runtime::ColumnValue>(Column<std::int64_t>{ns}),
                 .validity = {}};
             if (c == null_chunk) {
-                n_entry.validity = std::move(valid);
+                n_entry.validity = ibex::runtime::Nullness::fresh(std::move(valid));
             }
             chunk.columns.push_back(std::move(n_entry));
             chunks.push_back(std::move(chunk));
@@ -20596,7 +20624,7 @@ TEST_CASE("A dense distinct keeps first occurrences in row order",
     runtime::Table nullable = t;
     runtime::ValidityBitmap valid(kRows, true);
     valid.set(5, false);
-    nullable.columns[1].validity = valid;
+    nullable.columns[1].validity = ibex::runtime::Nullness::fresh(valid);
     runtime::TableRegistry nullable_tables;
     nullable_tables.emplace("t", nullable);
     auto two = require_ir("t[distinct { c, w }];");
@@ -22370,7 +22398,8 @@ TEST_CASE("Interpret order by a categorical column sorts by dictionary value",
                                    Column<Categorical>::codes_storage{0, 1, 0}};
         runtime::Table table;
         table.add_column("symbol", std::move(symbol));
-        table.columns[0].validity = runtime::ValidityBitmap{true, false, true};
+        table.columns[0].validity =
+            ibex::runtime::Nullness::fresh(runtime::ValidityBitmap{true, false, true});
         table.add_column("seq", Column<std::int64_t>{10, 20, 30});
 
         runtime::TableRegistry registry;
@@ -22499,7 +22528,7 @@ TEST_CASE("Interpret order gathers every column kind identically in parallel",
     table.add_column("flag", std::move(flag));
     table.add_column("name", std::move(name));
     table.add_column("tag", std::move(tag));
-    table.columns[1].validity = std::move(value_valid);
+    table.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(value_valid));
 
     runtime::TableRegistry registry;
     registry.emplace("t", table);
@@ -22641,7 +22670,7 @@ TEST_CASE("aligned grouped window splits a group at bucket boundaries",
     table.add_column("ts", std::move(ts));
     table.add_column("sym", std::move(sym));
     table.add_column("val", std::move(val));
-    table.columns[2].validity = std::move(val_valid);
+    table.columns[2].validity = ibex::runtime::Nullness::fresh(std::move(val_valid));
     table.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
 
     runtime::TableRegistry registry;
@@ -22873,7 +22902,8 @@ TEST_CASE("zero head retains typed columns", "[schema][head]") {
         REQUIRE(out.has_value());
         REQUIRE(out->rows() == 1);
         CHECK(std::get<Column<std::int64_t>>(*out->find("n"))[0] == 0);
-        CHECK(runtime::is_null(*out->find_entry("s"), 0));
+        CHECK(std::get<Column<double>>(*out->find("s"))[0] == 0.0);  // sum of none
+        CHECK_FALSE(runtime::is_null(*out->find_entry("s"), 0));
     }
 }
 
@@ -23040,7 +23070,7 @@ TEST_CASE("Date and Timestamp first/last/min/max grouped and global", "[runtime]
         runtime::Table t;
         t.add_column("k", std::move(k));
         t.add_column("d", std::move(d));
-        t.columns.back().validity = std::move(valid);
+        t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(valid));
         runtime::TableRegistry registry;
         registry.emplace("t", std::move(t));
 
@@ -23226,7 +23256,7 @@ TEST_CASE("bound filters preserve NaN ordering and null validity", "[runtime][bo
     table.add_column("v", Column<double>{-1.0, 1.0, std::numeric_limits<double>::quiet_NaN(), 2.0});
     runtime::ValidityBitmap valid(4, true);
     valid.set(3, false);
-    table.columns[0].validity = valid;
+    table.columns[0].validity = ibex::runtime::Nullness::fresh(valid);
     runtime::TableRegistry tables;
     tables.emplace("t", table);
     runtime::ScalarRegistry scalars;

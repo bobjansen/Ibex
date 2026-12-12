@@ -98,6 +98,7 @@ constexpr auto kCompletionBuiltins = std::to_array<std::string_view>({
     "from_code_point",
     "pad_start",
     "pad_end",
+    "panic",
     "zfill",
     "regex_escape",
     "regex_extract",

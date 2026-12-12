@@ -580,7 +580,7 @@ TEST_CASE("A fused filter, update and project step runs over morsels",
     table.add_column("qty", std::move(qty));
     table.add_column("symbol", std::move(symbol));
     table.add_column("flag", std::move(flag));
-    table.columns.back().validity = std::move(flag_valid);
+    table.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(flag_valid));
     runtime::TableRegistry registry;
     registry.emplace("trades", table);
 
@@ -3330,7 +3330,8 @@ TEST_CASE("Decimal partials respect query budget and grain",
     registry.at("input").add_column("d", std::move(d));
     runtime::ValidityBitmap validity(20000, true);
     validity.set(123, false);
-    registry.at("input").columns.back().validity = std::move(validity);
+    registry.at("input").columns.back().validity =
+        ibex::runtime::Nullness::fresh(std::move(validity));
     const auto tree = require_ir("input[select { s = sum(d), m = mean(d) }, by a];");
     for (const auto budget : {1U, 2U, 4U}) {
         for (const auto grain : {1000U, 1'000'000U}) {

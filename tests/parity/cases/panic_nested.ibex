@@ -1,0 +1,9 @@
+// Panics nested inside fields: a guard decides the row (false && panic is
+// false), and under arithmetic a panic poisons only its own row, which the
+// filter drops.
+let t = Table { x = [1, 2, 3, 4], y = [1, 0, 2, 0] };
+
+t[filter y != 0 && case { y == 0 => panic("y is 0"), else => x / y > 0 }]
+ [update { z = case { x == 3 => panic("x is 3"), else => x } + 1,
+           c = coalesce(x, panic("never")) * 2 }]
+ [filter x != 3];

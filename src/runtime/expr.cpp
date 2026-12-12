@@ -15,11 +15,13 @@
 #include <ibex/core/time_zone.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/like.hpp>
 #include <ibex/runtime/morsel.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/regex.hpp>
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/safe_arith.hpp>
@@ -39,7 +41,9 @@
 #include <cstring>
 #include <ctime>
 #include <expected>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -67,6 +71,38 @@
 #include "runtime_internal.hpp"
 
 namespace ibex::runtime {
+
+namespace {
+
+/// An `ExprType` as the language spells it, for messages.
+auto user_type_name(ExprType type) -> std::string {
+    switch (type) {
+        case ExprType::Int:
+            return "Int64";
+        case ExprType::Double:
+            return "Float64";
+        case ExprType::Bool:
+            return "Bool";
+        case ExprType::String:
+            return "String";
+        case ExprType::Categorical:
+            return "Categorical";
+        case ExprType::Date:
+            return "Date";
+        case ExprType::Timestamp:
+            return "Timestamp";
+        case ExprType::Decimal:
+            return "Decimal";
+    }
+    return "?";
+}
+
+}  // namespace
+
+auto coalesce_type_error(ExprType first, ExprType other) -> std::string {
+    return "coalesce: arguments must share one type, got " + user_type_name(first) + " and " +
+           user_type_name(other) + " (an aggregate's `default =` must have its result type)";
+}
 
 namespace {
 
@@ -235,7 +271,8 @@ auto fill_null_kernel(const ir::CallExpr& call, const Table& input, std::size_t 
     if (!res) {
         return std::unexpected(res.error());
     }
-    return ComputedColumn{.column = std::move(res->column), .validity = std::move(res->validity)};
+    return ComputedColumn{.column = std::move(res->column),
+                          .validity = Nullness::fresh(std::move(res->validity))};
 }
 
 auto float_clean_kernel(const ir::CallExpr& call, const Table& input, std::size_t /*rows*/,
@@ -247,7 +284,8 @@ auto float_clean_kernel(const ir::CallExpr& call, const Table& input, std::size_
     if (!res) {
         return std::unexpected(res.error());
     }
-    return ComputedColumn{.column = std::move(res->column), .validity = std::move(res->validity)};
+    return ComputedColumn{.column = std::move(res->column),
+                          .validity = Nullness::fresh(std::move(res->validity))};
 }
 
 auto coalesce_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
@@ -366,7 +404,8 @@ auto eval_with_timezone(const ir::CallExpr& call, const Table& input)
 
     Column<Timestamp> out;
     out.reserve(stamps->size());
-    std::optional<ValidityBitmap> validity = entry->validity;
+    entry->validity.expect_unpoisoned();
+    std::optional<ValidityBitmap> validity = entry->validity.validity();
 
     // `to_sys` with a `choose` resolves a nonexistent local time instead of
     // reporting it, so the classification comes from `get_info` directly. It
@@ -442,7 +481,8 @@ auto eval_with_timezone(const ir::CallExpr& call, const Table& input)
     }
     out.set_meta(ColumnMeta{.zone = intern_zone(*zone_text), .decimal = std::nullopt});
 
-    return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
+    return ComputedColumn{.column = ColumnValue{std::move(out)},
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 auto resolve_like_arg(const ir::Expr& expr, const Table& input, const ScalarRegistry* scalars)
@@ -571,9 +611,9 @@ auto like_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
             }
         }
 
-        return ComputedColumn{
-            .column = ColumnValue{std::move(out)},
-            .validity = merge_validity(value->validity, 0, pattern->validity, 0, rows)};
+        return ComputedColumn{.column = ColumnValue{std::move(out)},
+                              .validity = Nullness::fresh(
+                                  merge_validity(value->validity, 0, pattern->validity, 0, rows))};
     };
     if (call.callee == "regex_contains" &&
         (pattern->dense || pattern->categorical || !is_fragment_regex(pattern->scalar))) {
@@ -604,11 +644,12 @@ auto broadcast_cast_result(const ScalarValue& value, bool to_int, std::size_t ro
             Column<std::int64_t> col;
             col.resize(rows, 0);
             return ComputedColumn{.column = ColumnValue{std::move(col)},
-                                  .validity = std::move(none)};
+                                  .validity = Nullness::fresh(std::move(none))};
         }
         Column<double> col;
         col.resize(rows, 0.0);
-        return ComputedColumn{.column = ColumnValue{std::move(col)}, .validity = std::move(none)};
+        return ComputedColumn{.column = ColumnValue{std::move(col)},
+                              .validity = Nullness::fresh(std::move(none))};
     }
     return ComputedColumn{.column = broadcast_scalar_column(value, rows), .validity = std::nullopt};
 }
@@ -673,7 +714,8 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
 
     if (to_int) {
         if (const auto* ints = std::get_if<Column<std::int64_t>>(&col)) {
-            return ComputedColumn{.column = *ints, .validity = std::move(out_validity)};
+            return ComputedColumn{.column = *ints,
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         if (const auto* bools = std::get_if<Column<bool>>(&col)) {
             Column<std::int64_t> out;
@@ -690,7 +732,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
                 }
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(out_validity)};
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         if (const auto* dbls = std::get_if<Column<double>>(&col)) {
             Column<std::int64_t> out;
@@ -710,7 +752,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
                 op[i] = static_cast<std::int64_t>(dp[i]);
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(out_validity)};
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         if (const auto* strs = std::get_if<Column<std::string>>(&col)) {
             Column<std::int64_t> out;
@@ -729,7 +771,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
                 op[i] = *parsed;
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(out_validity)};
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         if (const auto* decs = std::get_if<Column<Decimal>>(&col)) {
             const int scale = decimal_type_of(*decs).scale;
@@ -749,7 +791,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
                 op[i] = *whole;
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(out_validity)};
+                                  .validity = Nullness::fresh(std::move(out_validity))};
         }
         return std::unexpected(call.callee + "(): cannot cast non-numeric to Int");
     }
@@ -763,10 +805,11 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
             op[i] = decimal::to_double((*decs)[i].units, scale);
         }
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(out_validity)};
+                              .validity = Nullness::fresh(std::move(out_validity))};
     }
     if (const auto* dbls = std::get_if<Column<double>>(&col)) {
-        return ComputedColumn{.column = *dbls, .validity = std::move(out_validity)};
+        return ComputedColumn{.column = *dbls,
+                              .validity = Nullness::fresh(std::move(out_validity))};
     }
     if (const auto* ints = std::get_if<Column<std::int64_t>>(&col)) {
         Column<double> out;
@@ -779,7 +822,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
             }
         });
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(out_validity)};
+                              .validity = Nullness::fresh(std::move(out_validity))};
     }
     if (const auto* strs = std::get_if<Column<std::string>>(&col)) {
         Column<double> out;
@@ -798,7 +841,7 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
             op[i] = *parsed;
         }
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(out_validity)};
+                              .validity = Nullness::fresh(std::move(out_validity))};
     }
     return std::unexpected(call.callee + "(): cannot cast non-numeric to Float");
 }
@@ -863,7 +906,8 @@ auto floor_divmod_kernel(const ir::CallExpr& call, const Table& input, std::size
             }
         }
     }
-    return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
+    return ComputedColumn{.column = ColumnValue{std::move(out)},
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 }  // namespace
@@ -1036,11 +1080,13 @@ auto string_length_kernel(const ir::CallExpr& call, const Table& input, std::siz
     if (value->validity != nullptr) {
         validity = *value->validity;
     }
-    return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
+    return ComputedColumn{.column = ColumnValue{std::move(out)},
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 }  // namespace
 
+// NOLINTNEXTLINE(readability-function-size): the built-in scalar registry, one entry each
 const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
     using IT = std::expected<ExprType, std::string>;
     using IV = std::expected<ScalarValue, std::string>;
@@ -1284,6 +1330,40 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
         m.emplace("Int32", to_int);
         m.emplace("Int", to_int);
 
+        // `__ibex_try_<cast>(x)`: the cast, null where it has no answer (a
+        // string that does not parse, a Float or Decimal that is not whole).
+        // A named fallback is applied by eval_call_columns only on failure.
+        const auto try_cast = [](BuiltinFn cast, RowEvalFn eval) {
+            cast.scalar_kernel = ScalarKernel::None;  // the column kernel fails rows
+            cast.null_policy = NullPolicy::Handles;   // it makes nulls of its own
+            cast.exec = ScalarExec{.eval = eval};
+            return cast;
+        };
+        static constexpr std::string_view kTryPrefix = "__ibex_try_";
+        const RowEvalFn try_int = [](std::string_view name,
+                                     const std::vector<ScalarValue>& a) -> IV {
+            const auto cast = name.substr(kTryPrefix.size());
+            if (is_null_scalar(a.front())) {
+                return ScalarValue{NullScalar{ScalarKind::Int}};
+            }
+            const auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+            return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Int}}};
+        };
+        const RowEvalFn try_float = [](std::string_view name,
+                                       const std::vector<ScalarValue>& a) -> IV {
+            const auto cast = name.substr(kTryPrefix.size());
+            if (is_null_scalar(a.front())) {
+                return ScalarValue{NullScalar{ScalarKind::Double}};
+            }
+            const auto value = std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+            return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Double}}};
+        };
+        m.emplace("__ibex_try_Int64", try_cast(to_int, try_int));
+        m.emplace("__ibex_try_Int32", try_cast(to_int, try_int));
+        m.emplace("__ibex_try_Int", try_cast(to_int, try_int));
+        m.emplace("__ibex_try_Float64", try_cast(to_float, try_float));
+        m.emplace("__ibex_try_Float32", try_cast(to_float, try_float));
+
         // Decimal(x, precision, scale): Int (exact), Decimal (rescaled, half
         // away from zero), String (exact parse), or Float64 (its shortest
         // round-trip text) -> Decimal(p, s). The parser guarantees p and s
@@ -1335,6 +1415,25 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                     return ScalarValue{DecimalValue{.units = *units, .type = t}};
                 }},
             });
+
+        // `Decimal(x, p, s, default = d)`: as the number casts' try forms.
+        m.emplace("__ibex_try_Decimal",
+                  try_cast(m.at("Decimal"),
+                           [](std::string_view name, const std::vector<ScalarValue>& a) -> IV {
+                               const auto* p = std::get_if<std::int64_t>(&a[1]);
+                               const auto* s = std::get_if<std::int64_t>(&a[2]);
+                               const DecimalType t{
+                                   .precision = static_cast<std::uint8_t>(p != nullptr ? *p : 0),
+                                   .scale = static_cast<std::uint8_t>(s != nullptr ? *s : 0)};
+                               if (is_null_scalar(a.front())) {
+                                   return ScalarValue{NullScalar{ScalarKind::Decimal, t}};
+                               }
+                               const auto cast = name.substr(kTryPrefix.size());
+                               const auto value =
+                                   std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+                               return value ? value
+                                            : IV{ScalarValue{NullScalar{ScalarKind::Decimal, t}}};
+                           }));
 
         // year / month / day / hour / minute / second: Date|Timestamp -> Int.
         const BuiltinFn date_part{
@@ -1395,6 +1494,19 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                     return std::unexpected(std::string(name) + "(): cannot cast to Date");
                 }},
             });
+
+        // `Date(x, default = d)`: the out-of-range Int day counts take `d`.
+        m.emplace("__ibex_try_Date",
+                  try_cast(m.at("Date"),
+                           [](std::string_view name, const std::vector<ScalarValue>& a) -> IV {
+                               if (is_null_scalar(a.front())) {
+                                   return ScalarValue{NullScalar{ScalarKind::Date}};
+                               }
+                               const auto cast = name.substr(kTryPrefix.size());
+                               const auto value =
+                                   std::get<ScalarExec>(find_builtin(cast)->exec).eval(cast, a);
+                               return value ? value : IV{ScalarValue{NullScalar{ScalarKind::Date}}};
+                           }));
 
         // is_nan: Float64 -> Bool.
         m.emplace("is_nan",
@@ -1957,8 +2069,10 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                           if (!res) {
                               return std::unexpected(res.error());
                           }
+                          Nullness validity = Nullness::fresh(std::move(res->validity));
+                          validity.poison = std::move(res->poison);
                           return ComputedColumn{.column = std::move(res->column),
-                                                .validity = std::move(res->validity)};
+                                                .validity = std::move(validity)};
                       }},
                   });
         m.emplace("lead", m.at("lag"));
@@ -2048,8 +2162,9 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                           if (!res) {
                               return std::unexpected(res.error());
                           }
-                          return ComputedColumn{.column = std::move(res->column),
-                                                .validity = std::move(res->validity)};
+                          return ComputedColumn{
+                              .column = std::move(res->column),
+                              .validity = Nullness::fresh(std::move(res->validity))};
                       }},
                   });
         m.emplace("fill_backward", m.at("fill_forward"));
@@ -2120,6 +2235,47 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             });
         m.emplace("null_if_not_finite", m.at("null_if_nan"));
 
+        // `__ibex_null_if_none(value, count)`: `value`, or null where `count`
+        // is 0. The Python and R frontends write `sum(x)` as
+        // `__ibex_null_if_none(sum(x), count(x))` where their contract is
+        // SQL's null sum of no values; Ibex's own sum of no values is 0.
+        m.emplace("__ibex_null_if_none",
+                  BuiltinFn{
+                      .min_args = 2,
+                      .max_args = 2,
+                      .null_policy = NullPolicy::Handles,
+                      .infer = [](std::string_view name, const std::vector<ExprType>& a) -> IT {
+                          if (a.size() != 2 || a[1] != ExprType::Int) {
+                              return std::unexpected(std::string(name) +
+                                                     ": expected (value, Int64 count)");
+                          }
+                          return a[0];
+                      },
+                      .exec = ScalarExec{.eval = [](std::string_view name,
+                                                    const std::vector<ScalarValue>& a) -> IV {
+                          const auto* count = std::get_if<std::int64_t>(&a[1]);
+                          if (count == nullptr && !std::holds_alternative<NullScalar>(a[1])) {
+                              return std::unexpected(std::string(name) + ": count must be Int64");
+                          }
+                          if (count != nullptr && *count != 0) {
+                              return a[0];
+                          }
+                          if (std::holds_alternative<NullScalar>(a[0])) {
+                              return a[0];
+                          }
+                          if (std::holds_alternative<std::int64_t>(a[0])) {
+                              return ScalarValue{NullScalar{ScalarKind::Int}};
+                          }
+                          if (std::holds_alternative<double>(a[0])) {
+                              return ScalarValue{NullScalar{ScalarKind::Double}};
+                          }
+                          if (const auto* dec = std::get_if<DecimalValue>(a.data())) {
+                              return ScalarValue{NullScalar{ScalarKind::Decimal, dec->type}};
+                          }
+                          return std::unexpected(std::string(name) + ": value must be numeric");
+                      }},
+                  });
+
         // coalesce(a, b, ...): first non-null argument, per row. The column
         // kernel lives in filter.cpp because its arguments are arbitrary
         // expressions evaluated through eval_value_vec.
@@ -2130,15 +2286,21 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                       .null_policy = NullPolicy::Handles,
                       .scalar_kernel = ScalarKernel::Coalesce,
                       .infer = [](std::string_view, const std::vector<ExprType>& a) -> IT {
-                          if (a.size() < 2) {
-                              return std::unexpected("coalesce: expected at least 2 arguments");
+                          // One argument is that argument: `f(.., default = null)`
+                          // is `coalesce(f(..))`, which states the null.
+                          if (a.empty()) {
+                              return std::unexpected("coalesce: expected an argument");
                           }
                           const bool categorical = std::ranges::any_of(
                               a, [](ExprType type) { return type == ExprType::Categorical; });
                           for (const auto& t : a) {
-                              if (t != a[0] && (t != ExprType::String || !categorical) &&
+                              // An Int64 after a Float64 or Decimal: an integer
+                              // literal widens (`eval_coalesce_column`).
+                              const bool widens = t == ExprType::Int && (a[0] == ExprType::Double ||
+                                                                         a[0] == ExprType::Decimal);
+                              if (t != a[0] && !widens && (t != ExprType::String || !categorical) &&
                                   (t != ExprType::Categorical || a[0] != ExprType::String)) {
-                                  return std::unexpected("coalesce: arguments must share one type");
+                                  return std::unexpected(coalesce_type_error(a[0], t));
                               }
                           }
                           return categorical ? ExprType::Categorical : a[0];
@@ -2326,30 +2488,7 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             return ExprType::
                 Double;  // mean/median/std/ewma/quantile/skew/kurtosis/cov/corr/corr_or_nan
         };
-        constexpr std::array<std::pair<std::string_view, ir::AggFunc>, 21> agg_funcs{{
-            {"sum", ir::AggFunc::Sum},
-            {"mean", ir::AggFunc::Mean},
-            {"min", ir::AggFunc::Min},
-            {"max", ir::AggFunc::Max},
-            {"sql_min", ir::AggFunc::Min},
-            {"sql_max", ir::AggFunc::SqlMax},
-            {"count", ir::AggFunc::Count},
-            {"count_distinct", ir::AggFunc::CountDistinct},
-            {"first", ir::AggFunc::First},
-            {"last", ir::AggFunc::Last},
-            {"first_null", ir::AggFunc::FirstNull},
-            {"last_null", ir::AggFunc::LastNull},
-            {"median", ir::AggFunc::Median},
-            {"std", ir::AggFunc::Stddev},
-            {"ewma", ir::AggFunc::Ewma},
-            {"quantile", ir::AggFunc::Quantile},
-            {"skew", ir::AggFunc::Skew},
-            {"kurtosis", ir::AggFunc::Kurtosis},
-            {"cov", ir::AggFunc::Cov},
-            {"corr", ir::AggFunc::Corr},
-            {"corr_or_nan", ir::AggFunc::CorrOrNan},
-        }};
-        for (const auto& [name, func] : agg_funcs) {
+        for (const auto& [name, func] : ir::kAggregateNames) {
             m.emplace(name, BuiltinFn{
                                 .min_args = 0,
                                 .max_args = -1,
@@ -2593,6 +2732,9 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
             }
             return std::unexpected(std::string(kUntypedNullError));
         }
+        if (call->callee == "panic") {
+            return std::unexpected(std::string(kUntypedPanicError));
+        }
         if (call->callee == "__case") {
             if (call->args.empty() || call->args.size() % 2 == 0) {
                 return std::unexpected("case: expected condition/value arm pairs followed by else");
@@ -2617,8 +2759,9 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
             values.push_back(call->args.size() - 1);
             for (const std::size_t i : values) {
                 const auto* null_arm = std::get_if<ir::CallExpr>(&call->args[i]->node);
-                if (null_arm != nullptr && null_arm->callee == "__null") {
-                    continue;
+                if ((null_arm != nullptr && null_arm->callee == "__null") ||
+                    ir::is_panic_call(*call->args[i])) {
+                    continue;  // NULL and panic take the type of the other arms
                 }
                 auto type = infer_expr_type(*call->args[i], input, scalars, externs);
                 if (!type) {
@@ -2638,7 +2781,8 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
                 }
             }
             if (!result.has_value()) {
-                return std::unexpected("case: at least one arm must provide a non-NULL value");
+                return std::unexpected(
+                    "case: at least one arm must provide a value (not NULL or panic)");
             }
             return categorical_result ? ExprType::Categorical : *result;
         }
@@ -2652,7 +2796,15 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
             }
             std::vector<ExprType> arg_types;
             arg_types.reserve(call->args.size());
-            for (const auto& arg : call->args) {
+            for (std::size_t a = 0; a < call->args.size(); ++a) {
+                const auto& arg = call->args[a];
+                // `coalesce(x, ..., panic("..."))`: a panic last takes the type
+                // of the other arguments. Anywhere else it is an error below.
+                if (call->callee == "coalesce" && a + 1 == call->args.size() && a > 0 &&
+                    ir::is_panic_call(*arg)) {
+                    arg_types.push_back(arg_types.front());
+                    continue;
+                }
                 auto t = infer_expr_type(*arg, input, scalars, externs);
                 if (!t) {
                     return t;
@@ -2664,7 +2816,28 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
                                         ? *t
                                         : ExprType::String);
             }
-            return fn.infer(call->callee, arg_types);
+            auto result = fn.infer(call->callee, arg_types);
+            if (const auto* fallback = ir::cast_default(*call);
+                result && fallback && !ir::is_panic_call(*fallback)) {
+                auto other = infer_expr_type(*fallback, input, scalars, externs);
+                if (!other) {
+                    return other;
+                }
+                const bool widens = *other == ExprType::Int &&
+                                    (*result == ExprType::Double || *result == ExprType::Decimal);
+                if (*other != *result && !widens) {
+                    std::string_view cast = call->callee;
+                    cast.remove_prefix(
+                        std::min(cast.size(), std::string_view{"__ibex_try_"}.size()));
+                    const bool int_widens =
+                        *result == ExprType::Double || *result == ExprType::Decimal;
+                    return std::unexpected(std::string(cast) + "(): `default =` must have type " +
+                                           user_type_name(*result) +
+                                           (int_widens ? " (or Int, which widens)" : "") +
+                                           ", got " + user_type_name(*other));
+                }
+            }
+            return result;
         }
         // round(x, mode): mode is a RoundMode literal, so it is dispatched apart
         // from the value-based registry. Always yields Int64.
@@ -2817,7 +2990,8 @@ auto infer_decimal_type(const ir::Expr& expr, const Table& input, const ScalarRe
                               std::max<int>(1, input_type->precision - input_type->scale + 1)));
             return DecimalType{.precision = precision, .scale = 0};
         }
-        if (call->callee == "Decimal" && call->args.size() == 3) {
+        if ((call->callee == "Decimal" || call->callee == "__ibex_try_Decimal") &&
+            call->args.size() == 3) {
             const auto* p = std::get_if<ir::Literal>(&call->args[1]->node);
             const auto* s = std::get_if<ir::Literal>(&call->args[2]->node);
             const auto* pi = p != nullptr ? std::get_if<std::int64_t>(&p->value) : nullptr;
@@ -2843,7 +3017,8 @@ auto infer_decimal_type(const ir::Expr& expr, const Table& input, const ScalarRe
                     continue;  // a condition, not a value arm
                 }
                 const auto* null_arm = std::get_if<ir::CallExpr>(&call->args[i]->node);
-                if (null_arm != nullptr && null_arm->callee == "__null") {
+                if ((null_arm != nullptr && null_arm->callee == "__null") ||
+                    ir::is_panic_call(*call->args[i])) {
                     continue;
                 }
                 auto t = infer_decimal_type(*call->args[i], input, scalars);
@@ -2926,7 +3101,10 @@ auto is_row_local(const ir::Expr& expr) -> bool {
                     return false;
                 }
                 return std::ranges::all_of(node.args,
-                                           [](const auto& arg) { return is_row_local(*arg); });
+                                           [](const auto& arg) { return is_row_local(*arg); }) &&
+                       std::ranges::all_of(node.named_args, [](const auto& named) {
+                           return is_row_local(*named.value);
+                       });
             } else {
                 return false;
             }
@@ -3098,21 +3276,8 @@ struct RowsValue {
     bool by_row;
 };
 
-// `expr` over the `rows` (relative to `range`) of the field. All of them: the
-// field's own range. Some: a gather of just those rows of the columns `expr`
-// reads, so an arm is evaluated only where it is taken -- unless it is not
-// row-local, which evaluates over every row and is read back by row.
-auto eval_over_rows(const ir::Expr& expr, const Table& input, RowRange range,
-                    const std::vector<std::size_t>& rows, const ColumnEvalCtx& ctx)
-    -> std::expected<RowsValue, std::string> {
-    if (rows.size() == range.count || !is_row_local(expr)) {
-        auto all = eval_value_vec(expr, input, ctx.scalars, range, ctx.window, ctx.window_aligned,
-                                  ctx.externs);
-        if (!all) {
-            return std::unexpected(all.error());
-        }
-        return RowsValue{.column = std::move(*all), .by_row = true};
-    }
+auto gather_expr_rows(const ir::Expr& expr, const Table& input, RowRange range,
+                      const std::vector<std::size_t>& rows) -> Table {
     std::vector<ir::ColumnRef> refs;
     ir::collect_expr_columns(expr, refs);
     Table narrow;
@@ -3131,6 +3296,25 @@ auto eval_over_rows(const ir::Expr& expr, const Table& input, RowRange range,
     }
     Table subset = gather_rows(narrow, absolute);
     subset.logical_rows = rows.size();
+    return subset;
+}
+
+// `expr` over the `rows` (relative to `range`) of the field. All of them: the
+// field's own range. Some: a gather of just those rows of the columns `expr`
+// reads, so an arm is evaluated only where it is taken -- unless it is not
+// row-local, which evaluates over every row and is read back by row.
+auto eval_over_rows(const ir::Expr& expr, const Table& input, RowRange range,
+                    const std::vector<std::size_t>& rows, const ColumnEvalCtx& ctx)
+    -> std::expected<RowsValue, std::string> {
+    if (rows.size() == range.count || !is_row_local(expr)) {
+        auto all = eval_value_vec(expr, input, ctx.scalars, range, ctx.window, ctx.window_aligned,
+                                  ctx.externs);
+        if (!all) {
+            return std::unexpected(all.error());
+        }
+        return RowsValue{.column = std::move(*all), .by_row = true};
+    }
+    const Table subset = gather_expr_rows(expr, input, range, rows);
     auto some = eval_value_vec(expr, subset, ctx.scalars, RowRange::whole(rows.size()), ctx.window,
                                ctx.window_aligned, ctx.externs);
     if (!some) {
@@ -3193,10 +3377,17 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         rows_of[arm_of[row]].push_back(row);
     }
     std::vector<std::optional<RowsValue>> values(arms + 1);
+    std::vector<std::optional<PanicSiteId>> panic_arms(arms + 1);
     for (std::size_t arm = 0; arm <= arms; ++arm) {
         const ir::Expr& value = arm < arms ? *call.args[(2 * arm) + 1] : *call.args.back();
         if (rows_of[arm].empty() || is_null_call(value)) {
             continue;  // untaken, or a NULL arm: null of the case's type
+        }
+        if (ir::is_panic_call(value)) {
+            // A panic arm poisons the rows that take it, and only those
+            // (rule P4): they are nulls of the case's type plus poison.
+            panic_arms[arm] = intern_panic_site(ir::panic_message(value));
+            continue;
         }
         auto evaluated = eval_over_rows(value, input, range, rows_of[arm], ctx);
         if (!evaluated) {
@@ -3212,9 +3403,14 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     std::visit([&](auto& col) { col.reserve(n); }, *column);
     ValidityBitmap validity(n, true);
     bool any_null = false;
+    PoisonSet poisoned;
     // A NULL arm, or an arm no row took: a null of the case's type.
     const ScalarValue case_null{null_of_column(*column)};
     for (std::size_t row = 0; row < n; ++row) {
+        if (const auto site = panic_arms[arm_of[row]]) {
+            poisoned.rows.push_back(static_cast<std::uint32_t>(row));
+            poisoned.sites.push_back(*site);
+        }
         const auto& taken = values[arm_of[row]];
         const ScalarValue value =
             taken.has_value() ? cell_value(taken->column, taken->by_row ? row : position[row])
@@ -3229,7 +3425,9 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     }
     return ComputedColumn{
         .column = std::move(*column),
-        .validity = any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt};
+        .validity =
+            Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt,
+                     poison::make(std::move(poisoned)))};
 }
 
 // Pass all loop state by value: stores through dst must not force reloads of
@@ -3271,7 +3469,8 @@ auto unary_math_over_column(UnaryMath fn, const ColResult& arg, std::size_t n, E
             } else {
                 std::copy_n(ints->integer_view() + arg.offset, n, out.data());
             }
-            return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+            return ComputedColumn{.column = std::move(out),
+                                  .validity = Nullness::fresh(std::move(validity))};
         }
         if (type != ExprType::Double) {
             return std::nullopt;
@@ -3283,16 +3482,77 @@ auto unary_math_over_column(UnaryMath fn, const ColResult& arg, std::size_t n, E
             out.data()[i] = static_cast<double>(src[i]);
         }
         apply_unary_math(fn, out.data(), out.data(), n);
-        return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+        return ComputedColumn{.column = std::move(out),
+                              .validity = Nullness::fresh(std::move(validity))};
     }
     if (const auto* doubles = std::get_if<Column<double>>(&source);
         doubles != nullptr && type == ExprType::Double) {
         Column<double> out;
         out.resize_for_overwrite(n);
         apply_unary_math(fn, doubles->data() + arg.offset, out.data(), n);
-        return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+        return ComputedColumn{.column = std::move(out),
+                              .validity = Nullness::fresh(std::move(validity))};
     }
     return std::nullopt;
+}
+
+// Only failed conversions reach the default. Like a case arm, a row-local
+// default sees just those rows, while a window function needs the original frame.
+auto fill_cast_failures(const ir::Expr& fallback, const Table& input, RowRange range,
+                        const ColumnEvalCtx& ctx, const std::vector<std::size_t>& rows,
+                        ColumnValue& column, ValidityBitmap& validity, std::size_t& nulls)
+    -> std::expected<PoisonPtr, std::string> {
+    PoisonSet failed;
+    if (ir::is_panic_call(fallback)) {
+        const auto site = intern_panic_site(ir::panic_message(fallback));
+        for (auto row : rows) {
+            failed.rows.push_back(static_cast<std::uint32_t>(row));
+            failed.sites.push_back(site);
+        }
+        return poison::make(std::move(failed));
+    }
+    const bool subset = rows.size() != range.count && is_row_local(fallback);
+    auto alternative =
+        subset ? evaluate_field_carrying(fallback, gather_expr_rows(fallback, input, range, rows),
+                                         RowRange::whole(rows.size()), ctx)
+               : evaluate_field_carrying(fallback, input, range, ctx);
+    if (!alternative) {
+        return std::unexpected(std::move(alternative.error()));
+    }
+    ColResult replacement{std::move(alternative->column)};
+    replacement.owned_validity = std::move(alternative->validity);
+    const auto& poisoned = replacement.owned_validity.poison;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto row = rows[i];
+        const auto index = subset ? i : row;
+        if (const auto site = poisoned ? poisoned->site_of(index) : std::nullopt) {
+            failed.rows.push_back(static_cast<std::uint32_t>(row));
+            failed.sites.push_back(*site);
+            continue;
+        }
+        const auto value = cell_value(replacement, index);
+        if (is_null_scalar(value)) {
+            continue;
+        }
+        if (auto* decimal = std::get_if<Column<Decimal>>(&column)) {
+            auto units = fit_decimal(value, decimal_type_of(*decimal));
+            if (!units) {
+                return std::unexpected(units.error());
+            }
+            (*decimal)[row] = Decimal{*units};
+        } else if (auto* floats = std::get_if<Column<double>>(&column)) {
+            (*floats)[row] = std::holds_alternative<std::int64_t>(value)
+                                 ? static_cast<double>(std::get<std::int64_t>(value))
+                                 : std::get<double>(value);
+        } else if (auto* dates = std::get_if<Column<Date>>(&column)) {
+            (*dates)[row] = std::get<Date>(value);
+        } else {
+            std::get<Column<std::int64_t>>(column)[row] = std::get<std::int64_t>(value);
+        }
+        validity.set(row, true);
+        --nulls;
+    }
+    return poison::make(std::move(failed));
 }
 
 // Any other call over columns: a scalar builtin, `round`, or an extern.
@@ -3304,6 +3564,37 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     }
     if (call.callee == "__null") {
         return std::unexpected(std::string(kUntypedNullError));
+    }
+    if (call.callee == "coalesce" && call.args.size() >= 2 &&
+        ir::is_panic_call(*call.args.back())) {
+        // `coalesce(a, ..., panic("m"))`: the other arguments' coalesce, and
+        // the panic for the rows it leaves null. Evaluated without the panic,
+        // so a row that has a value never reaches it.
+        // The rows it leaves null are poisoned by the panic; a row the rest
+        // already poisoned keeps its own, leftmost, panic (rule P1).
+        std::expected<ComputedColumn, std::string> rest;
+        if (call.args.size() == 2) {
+            rest = evaluate_field_carrying(*call.args.front(), input, range, ctx);
+        } else {
+            ir::CallExpr others{.callee = "coalesce", .args = {}, .named_args = {}};
+            others.args.assign(call.args.begin(), std::prev(call.args.end()));
+            rest = evaluate_field_carrying(ir::Expr{.node = std::move(others)}, input, range, ctx);
+        }
+        if (!rest || !rest->validity.has_value()) {
+            return rest;
+        }
+        const PanicSiteId site = intern_panic_site(ir::panic_message(*call.args.back()));
+        PoisonSet missing;
+        for (std::size_t row = 0; row < range.count; ++row) {
+            if (!(*rest->validity)[row]) {
+                missing.rows.push_back(static_cast<std::uint32_t>(row));
+                missing.sites.push_back(site);
+            }
+        }
+        const std::array<PoisonPtr, 2> sources{rest->validity.poison,
+                                               poison::make(std::move(missing))};
+        rest->validity.poison = poison::merge(sources);
+        return rest;
     }
     const auto* entry = find_builtin(call.callee);
     const auto* scalar_exec = entry != nullptr ? std::get_if<ScalarExec>(&entry->exec) : nullptr;
@@ -3347,12 +3638,27 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     const std::size_t n = range.count;
     // The arguments, as columns over the field's rows. A bare NULL argument is
     // null in every row; round's mode is not a value.
+    const auto* fallback = ir::cast_default(call);
+    PoisonPtr poisoned;
     std::vector<std::optional<ColResult>> args;
     args.reserve(call.args.size());
     for (std::size_t a = 0; a < call.args.size(); ++a) {
         if ((mode.has_value() && a == 1) || is_null_call(*call.args[a]) ||
             extern_values.has_value()) {
             args.emplace_back();
+            continue;
+        }
+        if (a == 0 && fallback != nullptr &&
+            std::holds_alternative<ir::ColumnRef>(call.args[a]->node)) {
+            // Keep the ordinary borrowed column path for a bare source.
+            poisoned = input_poison(*call.args[a], input, range);
+        } else if (a == 0 && fallback != nullptr) {
+            auto source = evaluate_field_carrying(*call.args[a], input, range, ctx);
+            if (!source) {
+                return std::unexpected(std::move(source.error()));
+            }
+            poisoned = std::move(source->validity.poison);
+            args.emplace_back(ColResult{std::move(source->column), std::move(source->validity)});
             continue;
         }
         auto column = eval_value_vec(*call.args[a], input, ctx.scalars, range, ctx.window,
@@ -3381,8 +3687,9 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     const auto arg_at = [&](std::size_t a, std::size_t row) -> ScalarValue {
         return args[a].has_value() ? cell_value(*args[a], row) : call_null;
     };
+    std::vector<std::size_t> failures;
     ValidityBitmap validity(n, true);
-    bool any_null = false;
+    std::size_t nulls = 0;
     std::vector<ScalarValue> row_args;
     row_args.reserve(call.args.size());
     for (std::size_t row = 0; row < n; ++row) {
@@ -3423,17 +3730,30 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         if (!value) {
             return std::unexpected(value.error());
         }
+        if (fallback != nullptr && is_null_scalar(*value) && !is_null_scalar(row_args.front())) {
+            failures.push_back(row);
+        }
         if (std::holds_alternative<NullScalar>(*value)) {
             append_null(*column);
             validity.set(row, false);
-            any_null = true;
+            ++nulls;
         } else if (auto appended = append_value(*column, *value); !appended) {
             return std::unexpected(appended.error());
         }
     }
+    if (!failures.empty()) {
+        auto extra =
+            fill_cast_failures(*fallback, input, range, ctx, failures, *column, validity, nulls);
+        if (!extra) {
+            return std::unexpected(std::move(extra.error()));
+        }
+        poison::add(poisoned, *extra);
+    }
     return ComputedColumn{
         .column = std::move(*column),
-        .validity = any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt};
+        .validity =
+            Nullness(nulls != 0 ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt,
+                     std::move(poisoned))};
 }
 
 }  // namespace
@@ -3470,6 +3790,629 @@ auto borrow_or_gather_range(const ColumnEntry& entry, RowRange range) -> ColumnV
 
 auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
                     const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
+    auto field = evaluate_field_carrying(expr, input, range, ctx);
+    if (field) {
+        if (const auto& poisoned = field->validity.poison) {
+            // Cheap, so always on: it touches only the poisoned rows. A
+            // poisoned row must be null, in range, and listed once in order.
+            const bool in_range = poisoned->empty() || poisoned->rows.back() < range.count;
+            const bool null = field->validity.has_value() &&
+                              std::ranges::none_of(poisoned->rows, [&](std::uint32_t row) {
+                                  return (*field->validity)[row];
+                              });
+            if (!poisoned->well_formed() || !in_range || !null) {
+                invariant_violation("evaluate_field: malformed poison set");
+            }
+        }
+        if (auto error = collect_poison(field->validity)) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    return field;
+}
+
+auto input_poison(const ir::Expr& expr, const Table& input, RowRange range) -> PoisonPtr {
+    std::vector<ir::ColumnRef> refs;
+    ir::collect_expr_columns(expr, refs);
+    std::vector<PoisonPtr> parts;
+    for (const auto& ref : refs) {
+        if (ref.lexical) {
+            continue;
+        }
+        if (const auto* entry = input.find_entry(ref.name);
+            entry != nullptr && entry->validity.poisoned()) {
+            parts.push_back(poison::slice(entry->validity.poison, range.begin, range.end()));
+        }
+    }
+    return poison::merge(parts);
+}
+
+namespace {
+
+auto evaluate_field_kernels(const ir::Expr& expr, const Table& input, RowRange range,
+                            const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string>;
+
+/// One argument of a null-inspecting call, evaluated over the whole range
+/// with its poison: whether row `r` is poisoned, null, or (for a condition)
+/// true.
+struct InspectedArgument {
+    ComputedColumn column;
+    [[nodiscard]] auto poisoned(std::size_t row) const -> std::optional<PanicSiteId> {
+        return column.validity.poison == nullptr ? std::nullopt
+                                                 : column.validity.poison->site_of(row);
+    }
+    [[nodiscard]] auto null(std::size_t row) const -> bool {
+        return column.validity.has_value() && !(*column.validity)[row];
+    }
+    [[nodiscard]] auto truthy(std::size_t row) const -> bool {
+        const auto* bools = std::get_if<Column<bool>>(&column.column);
+        return bools != nullptr && !null(row) && (*bools)[row];
+    }
+};
+
+auto inspect_argument(const ir::Expr& arg, const Table& input, RowRange range,
+                      const ColumnEvalCtx& ctx) -> std::expected<InspectedArgument, std::string> {
+    auto column = evaluate_field_carrying(arg, input, range, ctx);
+    if (!column) {
+        return std::unexpected(std::move(column.error()));
+    }
+    return InspectedArgument{.column = std::move(*column)};
+}
+
+/// Rules P3 and P4 for a null-inspecting call at the top of a field
+/// (`x is null`, `coalesce`, `fill_null`, `case`) whose transparent arguments
+/// read `inputs`. Its kernel treated each poisoned cell as a null; this walks
+/// only the rows some argument is poisoned at, decides from the arguments'
+/// own poison whether the result depends on it, and overwrites those rows
+/// with a poisoned null. The arguments are evaluated again, with their
+/// poison, which only happens when one reads poison.
+auto apply_inspecting_poison(const ir::Expr& field_expr, const Table& input, RowRange range,
+                             const ColumnEvalCtx& ctx, ComputedColumn& field,
+                             const PoisonSet& inputs) -> std::expected<void, std::string> {
+    // The rule is the inspecting call's; the casts around it pass its poison on.
+    const ir::Expr& expr = ir::peel_poison_wrappers(field_expr);
+    PoisonSet overrides;
+    const auto poison_row = [&](std::uint32_t row, PanicSiteId site) {
+        overrides.rows.push_back(row);
+        overrides.sites.push_back(site);
+    };
+    if (const auto* is_null = std::get_if<ir::IsNullExpr>(&expr.node)) {
+        // Whether a poisoned value is null is unknown: the test is poisoned.
+        auto operand = inspect_argument(*is_null->operand, input, range, ctx);
+        if (!operand) {
+            return std::unexpected(std::move(operand.error()));
+        }
+        if (operand->column.validity.poison != nullptr) {
+            overrides = *operand->column.validity.poison;
+        }
+    } else {
+        const auto& call = std::get<ir::CallExpr>(expr.node);
+        std::vector<std::optional<InspectedArgument>> args(call.args.size());
+        for (std::size_t i = 0; i < call.args.size(); ++i) {
+            const ir::Expr& arg = *call.args[i];
+            if (ir::is_panic_call(arg) || is_null_call(arg)) {
+                continue;  // no input of its own; a panic's poison is already in `field`
+            }
+            auto inspected = inspect_argument(arg, input, range, ctx);
+            if (!inspected) {
+                return std::unexpected(std::move(inspected.error()));
+            }
+            args[i] = std::move(*inspected);
+        }
+        for (const std::uint32_t row : inputs.rows) {
+            if (call.callee == "__case") {
+                // A poisoned condition leaves the arm unknown; otherwise the
+                // taken arm's value decides, poison included.
+                const std::size_t arms = call.args.size() / 2;
+                std::optional<std::size_t> taken;
+                bool decided = false;
+                for (std::size_t arm = 0; arm < arms; ++arm) {
+                    const auto& condition = args[2 * arm];
+                    if (!condition.has_value()) {
+                        continue;
+                    }
+                    if (const auto site = condition->poisoned(row)) {
+                        poison_row(row, *site);
+                        decided = true;
+                        break;
+                    }
+                    if (condition->truthy(row)) {
+                        taken = (2 * arm) + 1;
+                        break;
+                    }
+                }
+                if (decided) {
+                    continue;
+                }
+                const std::size_t value = taken.value_or(call.args.size() - 1);
+                if (const auto& chosen = args[value]; chosen.has_value()) {
+                    if (const auto site = chosen->poisoned(row)) {
+                        poison_row(row, *site);
+                    }
+                }
+            } else {
+                // coalesce / fill_null: left to right, the first argument
+                // that is poisoned or has a value decides.
+                for (const auto& arg : args) {
+                    if (!arg.has_value()) {
+                        continue;
+                    }
+                    if (const auto site = arg->poisoned(row)) {
+                        poison_row(row, *site);
+                        break;
+                    }
+                    if (!arg->null(row)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (overrides.empty()) {
+        return {};
+    }
+    auto& validity = field.validity;
+    if (!validity.has_value()) {
+        validity.emplace(range.count, true);
+    }
+    for (const std::uint32_t row : overrides.rows) {
+        validity->set(row, false);
+    }
+    // The rule's poison wins over a panic arm the kernel took at that row.
+    const std::array<PoisonPtr, 2> both{poison::make(std::move(overrides)), validity.poison};
+    validity.poison = poison::merge(both);
+    return {};
+}
+
+}  // namespace
+
+/// Rule P5 for an order-dependent call at the top of a field (`lag`, `lead`,
+/// `cumsum`, `cumprod`, `fill_forward`, `fill_backward`) over a transparent
+/// argument: its output rows that read a poisoned row become poisoned nulls.
+/// The argument is evaluated again with its poison, only when it reads some.
+auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
+                          const ColumnEvalCtx& ctx, ComputedColumn& field)
+    -> std::expected<void, std::string> {
+    const auto& call = std::get<ir::CallExpr>(expr.node);
+    auto arg = inspect_argument(*call.args.front(), input, range, ctx);
+    if (!arg) {
+        return std::unexpected(std::move(arg.error()));
+    }
+    const auto& poison = arg->column.validity.poison;
+    if (poison == nullptr) {
+        return {};
+    }
+    const std::size_t n = range.count;
+    PoisonSet out;
+    const auto add = [&](std::size_t row, PanicSiteId site) {
+        out.rows.push_back(static_cast<std::uint32_t>(row));
+        out.sites.push_back(site);
+    };
+    const auto rule = ir::builtin_function_info(call.callee)->ordered_poison;
+    if (rule == ir::OrderedPoison::Shift) {
+        std::size_t k = 1;
+        if (call.args.size() > 1) {
+            const auto* lit = std::get_if<ir::Literal>(&call.args[1]->node);
+            const auto* offset = lit != nullptr ? std::get_if<std::int64_t>(&lit->value) : nullptr;
+            if (offset == nullptr || *offset < 0) {
+                return std::unexpected(panic_error(panic_site(poison->sites.front()).message));
+            }
+            k = static_cast<std::size_t>(*offset);
+        }
+        const ShiftMapping shift(n, k, call.callee == "lag");
+        for (std::size_t i = 0; i < poison->rows.size(); ++i) {
+            const std::size_t row = poison->rows[i];
+            if (row >= shift.source && row - shift.source < shift.length) {
+                add(shift.destination + (row - shift.source), poison->sites[i]);
+            }
+        }
+    } else if (rule == ir::OrderedPoison::Cumulative) {
+        // Every running total from the first poisoned row on depends on it.
+        const PanicSiteId site = poison->sites.front();
+        for (std::size_t row = poison->rows.front(); row < n; ++row) {
+            add(row, site);
+        }
+    } else {
+        // fill_forward / fill_backward: the poisoned row is unknown, and so
+        // is every null it would fill, up to the next row with a value.
+        const bool forward = call.callee == "fill_forward";
+        std::vector<std::pair<std::size_t, PanicSiteId>> rows;
+        for (std::size_t i = 0; i < poison->rows.size(); ++i) {
+            const std::size_t start = poison->rows[i];
+            const PanicSiteId site = poison->sites[i];
+            rows.emplace_back(start, site);
+            if (forward) {
+                for (std::size_t row = start + 1; row < n && arg->null(row) && !arg->poisoned(row);
+                     ++row) {
+                    rows.emplace_back(row, site);
+                }
+            } else {
+                for (std::size_t row = start; row > 0;) {
+                    --row;
+                    if (!arg->null(row) || arg->poisoned(row)) {
+                        break;
+                    }
+                    rows.emplace_back(row, site);
+                }
+            }
+        }
+        std::ranges::sort(rows);
+        for (const auto& [row, site] : rows) {
+            if (out.rows.empty() || out.rows.back() != row) {
+                add(row, site);
+            }
+        }
+    }
+    if (out.empty()) {
+        return {};
+    }
+    auto& validity = field.validity;
+    if (!validity.has_value()) {
+        validity.emplace(n, true);
+    }
+    for (const std::uint32_t row : out.rows) {
+        validity->set(row, false);
+    }
+    const std::array<PoisonPtr, 2> both{poison::make(std::move(out)), validity.poison};
+    validity.poison = poison::merge(both);
+    return {};
+}
+
+namespace {
+
+/// The value of `expr` with each `panic` read as a NULL (`ir::without_panics`):
+/// its kernels then run without reaching one.
+auto nested_value(const ir::Expr& expr, const Table& input, RowRange range,
+                  const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
+    // Nested calls may collect poison themselves. Read poisoned cells as
+    // plain nulls here and let nested_poison decide which sites survive.
+    if (input_poison(expr, input, range)) {
+        Table clean = input;
+        for (auto& entry : clean.columns) {
+            entry.validity.poison.reset();
+        }
+        return evaluate_field_kernels(ir::without_panics(expr), clean, range, ctx);
+    }
+    return evaluate_field_kernels(ir::without_panics(expr), input, range, ctx);
+}
+
+auto null_at(const ComputedColumn& column, std::size_t row) -> bool {
+    return column.validity.has_value() && !(*column.validity)[row];
+}
+
+auto true_at(const ComputedColumn& column, std::size_t row) -> bool {
+    const auto* bools = std::get_if<Column<bool>>(&column.column);
+    return bools != nullptr && !null_at(column, row) && (*bools)[row];
+}
+
+auto site_at(const PoisonPtr& poison, std::size_t row) -> std::optional<PanicSiteId> {
+    return poison == nullptr ? std::nullopt : poison->site_of(row);
+}
+
+/// The poison of a `FieldPoisonRule::Nested` expression, bottom-up: a column
+/// its own; a `case`, `coalesce`, `fill_null` or `is null` by rules P3 and P4
+/// over its arguments' poison and values; `&&` and `||` by Kleene logic
+/// (P2); any other operator its arguments' poison (P1).
+// NOLINTNEXTLINE(misc-no-recursion)
+auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
+                   const ColumnEvalCtx& ctx) -> std::expected<PoisonPtr, std::string> {
+    using Result = std::expected<PoisonPtr, std::string>;
+    const std::size_t rows = range.count;
+    // Rule P1 over `children`: a null-propagating operator is null, so
+    // poisoned, wherever an operand is poisoned. (Its value cannot decide
+    // that: it reads the poisoned operand as a plain null, which a nested
+    // `coalesce` could fill.)
+    const auto merged_children = [&](const std::vector<const ir::Expr*>& children) -> Result {
+        std::vector<PoisonPtr> parts;
+        for (const auto* child : children) {
+            if (child == nullptr) {
+                continue;
+            }
+            auto part = nested_poison(*child, input, range, ctx);
+            if (!part) {
+                return part;
+            }
+            if (*part != nullptr) {
+                parts.push_back(std::move(*part));
+            }
+        }
+        return poison::merge(parts);
+    };
+    // Rule P2: `a && b` is false where either side is a false value, and
+    // `a || b` true where either is a true one; elsewhere a poisoned side
+    // poisons it.
+    const auto kleene = [&](const ir::LogicalExpr& node) -> Result {
+        struct Side {
+            ComputedColumn value;
+            PoisonPtr poison;
+        };
+        std::vector<Side> sides;
+        for (const auto* child : {node.left.get(), node.right.get()}) {
+            if (child == nullptr) {
+                continue;
+            }
+            auto value = nested_value(*child, input, range, ctx);
+            if (!value) {
+                return std::unexpected(std::move(value.error()));
+            }
+            auto part = nested_poison(*child, input, range, ctx);
+            if (!part) {
+                return part;
+            }
+            sides.push_back(Side{.value = std::move(*value), .poison = std::move(*part)});
+        }
+        const bool decider = node.op == ir::LogicalOp::Or;
+        PoisonSet out;
+        for (std::size_t row = 0; row < rows; ++row) {
+            std::optional<PanicSiteId> site;
+            bool decided = false;
+            for (const Side& side : sides) {
+                if (const auto at = site_at(side.poison, row)) {
+                    site = site.has_value() ? site : at;
+                    continue;
+                }
+                const auto* bools = std::get_if<Column<bool>>(&side.value.column);
+                if (node.op != ir::LogicalOp::Not && bools != nullptr &&
+                    !null_at(side.value, row) && (*bools)[row] == decider) {
+                    decided = true;
+                }
+            }
+            if (site.has_value() && !decided) {
+                out.rows.push_back(static_cast<std::uint32_t>(row));
+                out.sites.push_back(*site);
+            }
+        }
+        return poison::make(std::move(out));
+    };
+    return std::visit(
+        [&](const auto& node) -> Result {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ir::ColumnRef>) {
+                if (node.lexical) {
+                    return PoisonPtr{};
+                }
+                const auto* entry = input.find_entry(node.name);
+                if (entry == nullptr || !entry->validity.poisoned()) {
+                    return PoisonPtr{};
+                }
+                return poison::slice(entry->validity.poison, range.begin, range.end());
+            } else if constexpr (std::is_same_v<T, ir::Literal>) {
+                return PoisonPtr{};
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                // Whether a poisoned value is null is unknown.
+                return nested_poison(*node.operand, input, range, ctx);
+            } else if constexpr (std::is_same_v<T, ir::BinaryExpr> ||
+                                 std::is_same_v<T, ir::CompareExpr>) {
+                return merged_children({node.left.get(), node.right.get()});
+            } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
+                return kleene(node);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                if (node.callee == "__null") {
+                    return PoisonPtr{};
+                }
+                if (ir::cast_default(node) != nullptr) {
+                    auto converted = evaluate_field_kernels(expr, input, range, ctx);
+                    if (!converted) {
+                        return std::unexpected(std::move(converted.error()));
+                    }
+                    return std::move(converted->validity.poison);
+                }
+                if (node.callee == "fill_null" && !node.args.empty()) {
+                    return nested_poison(*node.args.front(), input, range, ctx);
+                }
+                if (node.callee != "__case" && node.callee != "coalesce") {
+                    std::vector<const ir::Expr*> children;
+                    children.reserve(node.args.size());
+                    for (const auto& arg : node.args) {
+                        children.push_back(arg.get());
+                    }
+                    return merged_children(children);
+                }
+                // Each argument's value and poison; a panic its site.
+                struct Arg {
+                    std::optional<ComputedColumn> value;
+                    PoisonPtr poison;
+                    std::optional<PanicSiteId> panic;
+                    bool null_literal = false;
+                };
+                std::vector<Arg> args(node.args.size());
+                for (std::size_t i = 0; i < node.args.size(); ++i) {
+                    const ir::Expr& arg = *node.args[i];
+                    if (ir::is_panic_call(arg)) {
+                        args[i].panic = intern_panic_site(ir::panic_message(arg));
+                        continue;
+                    }
+                    if (const auto* call = std::get_if<ir::CallExpr>(&arg.node);
+                        call != nullptr && call->callee == "__null") {
+                        args[i].null_literal = true;
+                        continue;
+                    }
+                    auto value = nested_value(arg, input, range, ctx);
+                    if (!value) {
+                        return std::unexpected(std::move(value.error()));
+                    }
+                    auto poisoned = nested_poison(arg, input, range, ctx);
+                    if (!poisoned) {
+                        return poisoned;
+                    }
+                    args[i].value = std::move(*value);
+                    args[i].poison = std::move(*poisoned);
+                }
+                PoisonSet out;
+                for (std::size_t row = 0; row < rows; ++row) {
+                    std::optional<PanicSiteId> site;
+                    if (node.callee == "__case") {
+                        // A poisoned condition leaves the arm unknown;
+                        // otherwise the taken arm's value decides.
+                        const std::size_t arms = node.args.size() / 2;
+                        std::size_t taken = node.args.size() - 1;
+                        bool decided = false;
+                        for (std::size_t arm = 0; arm < arms && !decided; ++arm) {
+                            const Arg& condition = args[2 * arm];
+                            if (const auto at = site_at(condition.poison, row)) {
+                                site = at;
+                                decided = true;
+                            } else if (condition.value.has_value() &&
+                                       true_at(*condition.value, row)) {
+                                taken = (2 * arm) + 1;
+                                break;
+                            }
+                        }
+                        if (!decided) {
+                            const Arg& value = args[taken];
+                            site =
+                                value.panic.has_value() ? value.panic : site_at(value.poison, row);
+                        }
+                    } else {
+                        // coalesce: left to right, the first argument that is
+                        // poisoned or has a value decides; a panic last
+                        // poisons the rows every other argument left null.
+                        for (const Arg& arg : args) {
+                            if (arg.panic.has_value()) {
+                                site = arg.panic;
+                                break;
+                            }
+                            if (const auto at = site_at(arg.poison, row)) {
+                                site = at;
+                                break;
+                            }
+                            if (arg.value.has_value() && !null_at(*arg.value, row)) {
+                                break;
+                            }
+                        }
+                    }
+                    if (site.has_value()) {
+                        out.rows.push_back(static_cast<std::uint32_t>(row));
+                        out.sites.push_back(*site);
+                    }
+                }
+                return poison::make(std::move(out));
+            } else {
+                return std::unexpected(std::string("poison: an operator that does not carry it"));
+            }
+        },
+        expr.node);
+}
+
+/// A `FieldPoisonRule::Nested` field: its value with each `panic` read as a
+/// NULL, and its poison bottom-up, overwriting those rows with poisoned nulls.
+auto evaluate_nested_carrying(const ir::Expr& expr, const Table& input, RowRange range,
+                              const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string> {
+    auto field = nested_value(expr, input, range, ctx);
+    if (!field) {
+        return field;
+    }
+    auto poisoned = nested_poison(expr, input, range, ctx);
+    if (!poisoned) {
+        return std::unexpected(std::move(poisoned.error()));
+    }
+    auto& validity = field->validity;
+    validity.poison = nullptr;
+    if (*poisoned != nullptr) {
+        if (!validity.has_value()) {
+            validity.emplace(range.count, true);
+        }
+        for (const std::uint32_t row : (*poisoned)->rows) {
+            validity->set(row, false);
+        }
+        validity.poison = std::move(*poisoned);
+    }
+    return field;
+}
+
+}  // namespace
+
+auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
+                             const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string> {
+    // The cast kernel already combines source poison with the selected
+    // default rows. Merging all referenced columns would include unused defaults.
+    if (const auto* call = std::get_if<ir::CallExpr>(&expr.node); call && ir::cast_default(*call)) {
+        return evaluate_field_kernels(expr, input, range, ctx);
+    }
+    if (ir::field_poison_rule(expr) == ir::FieldPoisonRule::Nested &&
+        (ir::contains_panic(expr) || input_poison(expr, input, range) != nullptr)) {
+        return evaluate_nested_carrying(expr, input, range, ctx);
+    }
+    auto field = evaluate_field_kernels(expr, input, range, ctx);
+    if (!field) {
+        return field;
+    }
+    const auto inputs = input_poison(expr, input, range);
+    if (inputs == nullptr) {
+        return field;
+    }
+    const auto rule = ir::field_poison_rule(expr);
+    if (rule == ir::FieldPoisonRule::Collects) {
+        // Its kernels would read the poisoned cells as nulls and lose the
+        // poison, so they are collected here instead. The poison-carrying
+        // marks keep poison away from such an expression; this is the net.
+        return std::unexpected(panic_error(panic_site(inputs->sites.front()).message));
+    }
+    if (rule == ir::FieldPoisonRule::Ordered) {
+        if (auto applied = apply_ordered_poison(expr, input, range, ctx, *field); !applied) {
+            return std::unexpected(std::move(applied.error()));
+        }
+        return field;
+    }
+    if (rule == ir::FieldPoisonRule::Spread) {
+        // Rolling calls with their own windows (an aggregate needs a group,
+        // which an ungrouped update has not: it is the whole range).
+        if (range.begin != 0 || range.count != input.rows()) {
+            return std::unexpected(panic_error(panic_site(inputs->sites.front()).message));
+        }
+        std::vector<std::size_t> all(range.count);
+        for (std::size_t r = 0; r < all.size(); ++r) {
+            all[r] = r;
+        }
+        const std::vector<std::vector<std::size_t>> groups{std::move(all)};
+        auto& validity = field->validity;
+        std::map<std::uint32_t, PanicSiteId> poisoned;
+        if (auto spread = spread_rows(
+                expr, input, groups, nullptr,
+                [&](std::size_t row) { return validity.has_value() && !(*validity)[row]; },
+                poisoned);
+            !spread) {
+            return std::unexpected(std::move(spread.error()));
+        }
+        if (!poisoned.empty()) {
+            if (!validity.has_value()) {
+                validity.emplace(range.count, true);  // keeps the poison it carries
+            }
+            PoisonSet set;
+            for (const auto& [row, site] : poisoned) {
+                validity->set(row, false);
+                set.rows.push_back(row);
+                set.sites.push_back(site);
+            }
+            poison::add(validity.poison, poison::make(std::move(set)));
+        }
+        return field;
+    }
+    if (rule == ir::FieldPoisonRule::Inspecting) {
+        if (auto applied = apply_inspecting_poison(expr, input, range, ctx, *field, *inputs);
+            !applied) {
+            return std::unexpected(std::move(applied.error()));
+        }
+        return field;
+    }
+    // Rules P1 and P2: the inputs' poison where the result is null (a
+    // poisoned row is null in every input, so a propagating kernel leaves it
+    // null; `false && p` is not, and is not poisoned).
+    const auto& validity = field->validity;
+    auto kept = poison::keep_if(
+        inputs, [&](std::size_t row) { return validity.has_value() && !(*validity)[row]; });
+    const std::array<PoisonPtr, 2> both{field->validity.poison, std::move(kept)};
+    field->validity.poison = poison::merge(both);
+    return field;
+}
+
+namespace {
+
+auto evaluate_field_kernels(const ir::Expr& expr, const Table& input, RowRange range,
+                            const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string> {
     const std::size_t table_rows = input.rows();
     const bool whole = range.is_whole(table_rows);
     // Row count of the *result*. The paths that honour a partial range produce
@@ -3536,8 +4479,9 @@ auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
     // pointers by `range.begin`. It declines anything it cannot compile.
     if (auto fast = try_fast_update_numeric_expr(expr, input, range, inferred.value(), ctx.scalars);
         fast.has_value()) {
-        return ComputedColumn{.column = std::move(fast.value()),
-                              .validity = collect_expr_validity(expr, input, range)};
+        return ComputedColumn{
+            .column = std::move(fast.value()),
+            .validity = Nullness::fresh(collect_expr_validity(expr, input, range))};
     }
     if (const auto* call = std::get_if<ir::CallExpr>(&expr.node)) {
         return eval_call_columns(*call, expr, input, range, ctx, inferred.value());
@@ -3556,15 +4500,118 @@ auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
             validity =
                 gather_validity(std::optional<ValidityBitmap>{*v}, res->offset, res->offset + rows);
         }
+        // A borrowed table column carries no poison yet: poison stops at the
+        // field boundary until propagation lands (plan step 1b.3).
         return ComputedColumn{.column = gather_range(**borrowed, res->offset, res->offset + rows),
-                              .validity = std::move(validity)};
+                              .validity = Nullness::fresh(std::move(validity))};
     }
-    std::optional<ValidityBitmap> validity;
-    if (const auto* v = res->get_validity()) {
-        validity = *v;
+    Nullness validity;
+    if (res->owned_validity.has_value() || res->owned_validity.poisoned()) {
+        validity = std::move(res->owned_validity);
+    } else if (const auto* v = res->get_validity()) {
+        validity = Nullness::fresh(*v);
     }
     return ComputedColumn{.column = std::move(std::get<ColumnValue>(res->data)),
                           .validity = std::move(validity)};
+}
+
+}  // namespace
+
+namespace {
+
+/// Whether `value` may stand in `column`'s type (an integer widens to a
+/// Float64 or Decimal).
+auto scalar_fits_column(const ColumnValue& column, const ScalarValue& value) -> bool {
+    return std::visit(
+        [&](const auto& col) -> bool {
+            using T = std::decay_t<decltype(col)>::value_type;
+            if constexpr (std::is_same_v<T, std::int64_t>) {
+                return std::holds_alternative<std::int64_t>(value);
+            } else if constexpr (std::is_same_v<T, double>) {
+                return std::holds_alternative<double>(value) ||
+                       std::holds_alternative<std::int64_t>(value);
+            } else if constexpr (std::is_same_v<T, bool>) {
+                return std::holds_alternative<bool>(value);
+            } else if constexpr (std::is_same_v<T, Date>) {
+                return std::holds_alternative<Date>(value);
+            } else if constexpr (std::is_same_v<T, Timestamp>) {
+                return std::holds_alternative<Timestamp>(value);
+            } else if constexpr (std::is_same_v<T, Decimal>) {
+                return std::holds_alternative<DecimalValue>(value) ||
+                       std::holds_alternative<std::int64_t>(value);
+            } else {
+                return std::holds_alternative<std::string>(value);  // String, Categorical
+            }
+        },
+        column);
+}
+
+}  // namespace
+
+auto apply_shift_default(const std::string& fname, const ir::Expr& value_expr,
+                         const ShiftMapping& shift, LagLeadResult& result,
+                         const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<void, std::string> {
+    const std::size_t rows = std::visit([](const auto& col) { return col.size(); }, result.column);
+    const auto is_edge = [&](std::size_t i) { return i >= shift.edge_begin && i < shift.edge_end; };
+    if (ir::is_panic_call(value_expr)) {
+        // `default = panic(..)`: the edge rows are poisoned (still null).
+        PoisonSet set;
+        const PanicSiteId site = intern_panic_site(ir::panic_message(value_expr));
+        for (std::size_t i = 0; i < rows; ++i) {
+            if (is_edge(i)) {
+                set.rows.push_back(static_cast<std::uint32_t>(i));
+                set.sites.push_back(site);
+            }
+        }
+        result.poison = poison::make(std::move(set));
+        return {};
+    }
+    if (const auto* call = std::get_if<ir::CallExpr>(&value_expr.node);
+        call != nullptr && call->callee == "__null") {
+        return {};  // `default = null`: the edge stays null
+    }
+    auto value = evaluate_scalar_expr(value_expr, scalars, externs);
+    if (!value) {
+        return std::unexpected(fname + ": default: " + value.error());
+    }
+    if (std::holds_alternative<NullScalar>(*value)) {
+        return {};  // `default = null`: the edge stays null
+    }
+    if (!scalar_fits_column(result.column, *value)) {
+        return std::unexpected(fname + ": the default must have the column's type");
+    }
+    ColumnValue filled = std::visit(
+        [&](const auto& col) -> ColumnValue {
+            using ColT = std::decay_t<decltype(col)>;
+            ColT out;
+            out.set_meta(col.meta());
+            out.reserve(rows);
+            return ColumnValue{std::move(out)};
+        },
+        result.column);
+    std::visit(
+        [&](const auto& col) {
+            using ColT = std::decay_t<decltype(col)>;
+            auto& out = std::get<ColT>(filled);
+            for (std::size_t i = 0; i < rows; ++i) {
+                if (is_edge(i)) {
+                    append_scalar(filled, *value);
+                } else {
+                    out.push_back(col[i]);
+                }
+            }
+        },
+        result.column);
+    result.column = std::move(filled);
+    if (result.validity.has_value()) {
+        for (std::size_t i = 0; i < rows; ++i) {
+            if (is_edge(i)) {
+                result.validity->set(i, true);
+            }
+        }
+    }
+    return {};
 }
 
 // Produce a shifted copy of a column: lag(col, n)[i] = col[i-n], lead(col, n)[i] = col[i+n].
@@ -3685,19 +4732,36 @@ auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_
     // that `lag(x, k)` returns 0/empty for the boundary rather than null —
     // and `(close - lag(close, 1)) / lag(close, 1)` would silently produce a
     // meaningful-looking number for the first row of each group.
-    if (n > 0 && rows > 0) {
+    const ShiftMapping shift(rows, n, is_lag);
+    if (shift.edge_begin != shift.edge_end) {
         ValidityBitmap bm(rows, true);
-        const std::size_t bad = std::min(n, rows);
-        if (is_lag) {
-            for (std::size_t i = 0; i < bad; ++i) {
-                bm.set(i, false);
-            }
-        } else {
-            for (std::size_t i = rows - bad; i < rows; ++i) {
-                bm.set(i, false);
-            }
+        for (std::size_t i = shift.edge_begin; i < shift.edge_end; ++i) {
+            bm.set(i, false);
         }
         result.validity = std::move(bm);
+    }
+    // A null source row is null where it lands: `lag(x, 1)` after a null `x`
+    // is null, not the type's zero.
+    if (const auto* entry = input.find_entry(col_ref->name);
+        entry != nullptr && entry->validity.has_value() && rows > 0) {
+        if (!result.validity.has_value()) {
+            result.validity.emplace(rows, true);
+        }
+        const auto& source = *entry->validity;
+        for (std::size_t i = 0; i < shift.length; ++i) {
+            if (!source[shift.source + i]) {
+                result.validity->set(shift.destination + i, false);
+            }
+        }
+    }
+    const auto defaulted = std::ranges::find_if(
+        call.named_args, [](const ir::NamedArg& named) { return named.name == "default"; });
+    if (defaulted != call.named_args.end() && n > 0 && rows > 0) {
+        if (auto applied =
+                apply_shift_default(fname, *defaulted->value, shift, result, scalars, externs);
+            !applied) {
+            return std::unexpected(std::move(applied.error()));
+        }
     }
     return result;
 }
@@ -3759,7 +4823,7 @@ auto eval_cumsum_cumprod_column(const ir::CallExpr& call, const Table& input, bo
             output[i] = Decimal{sum};
         }
         return ComputedColumn{.column = ColumnValue{std::move(result)},
-                              .validity = std::move(result_validity)};
+                              .validity = Nullness::fresh(std::move(result_validity))};
     }
     return std::visit(
         [&](const auto& col) -> std::expected<ComputedColumn, std::string> {

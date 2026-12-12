@@ -1,0 +1,1044 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Bob Jansen
+
+#include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
+#include <ibex/ir/schema.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <set>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace ibex::ir {
+
+auto is_poison_transparent(const Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ColumnRef> || std::is_same_v<T, Literal>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return node.left != nullptr && node.right != nullptr &&
+                       is_poison_transparent(*node.left) && is_poison_transparent(*node.right);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return node.left != nullptr && is_poison_transparent(*node.left) &&
+                       (node.right == nullptr || is_poison_transparent(*node.right));
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                // A scalar built-in that is null when an argument is null
+                // (Propagates), or also at other rows (Introduces): rule P1.
+                const auto behavior = scalar_null_behavior(node.callee);
+                if (cast_default(node) != nullptr || node.callee == "panic" ||
+                    !behavior.has_value() || *behavior == NullBehavior::Absorbs) {
+                    return false;
+                }
+                const auto transparent = [](const ExprPtr& arg) {
+                    return arg != nullptr && is_poison_transparent(*arg);
+                };
+                return std::ranges::all_of(node.args, transparent) &&
+                       std::ranges::all_of(node.named_args, [&](const NamedArg& named) {
+                           return transparent(named.value);
+                       });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+namespace {
+
+auto is_null_literal_call(const Expr& expr) -> bool {
+    const auto* call = std::get_if<CallExpr>(&expr.node);
+    return call != nullptr && call->callee == "__null" && call->args.empty();
+}
+
+}  // namespace
+
+namespace {
+
+auto is_inspecting_callee(const CallExpr& call) -> bool {
+    const bool fill_literal = call.callee == "fill_null" && call.args.size() == 2 &&
+                              call.args[1] != nullptr &&
+                              std::holds_alternative<Literal>(call.args[1]->node);
+    return call.callee == "coalesce" || call.callee == "__case" || fill_literal;
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto is_nested_transparent(const Expr& expr) -> bool {
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ColumnRef> || std::is_same_v<T, Literal>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return node.left != nullptr && node.right != nullptr &&
+                       is_nested_transparent(*node.left) && is_nested_transparent(*node.right);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return node.left != nullptr && is_nested_transparent(*node.left) &&
+                       (node.right == nullptr || is_nested_transparent(*node.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return node.operand != nullptr && is_nested_transparent(*node.operand);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (const auto* fallback = cast_default(node)) {
+                    return (is_panic_call(*fallback) || is_nested_transparent(*fallback)) &&
+                           std::ranges::all_of(node.args, [](const ExprPtr& arg) {
+                               return arg != nullptr && is_nested_transparent(*arg);
+                           });
+                }
+                if (!node.named_args.empty()) {
+                    return false;
+                }
+                if (is_inspecting_callee(node)) {
+                    // A `panic` or NULL alternative stands where a value would:
+                    // a case arm, or coalesce's last argument.
+                    for (std::size_t i = 0; i < node.args.size(); ++i) {
+                        const auto& arg = node.args[i];
+                        if (arg == nullptr) {
+                            return false;
+                        }
+                        const bool value_position =
+                            node.callee == "__case"
+                                ? (i % 2 == 1 || i + 1 == node.args.size())
+                                : (node.callee == "coalesce" && i + 1 == node.args.size() && i > 0);
+                        if (value_position && (is_panic_call(*arg) || is_null_literal_call(*arg))) {
+                            continue;
+                        }
+                        if (!is_nested_transparent(*arg)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                const auto behavior = scalar_null_behavior(node.callee);
+                if (node.callee == "panic" || !behavior.has_value() ||
+                    *behavior == NullBehavior::Absorbs) {
+                    return false;
+                }
+                return std::ranges::all_of(node.args, [](const ExprPtr& arg) {
+                    return arg != nullptr && is_nested_transparent(*arg);
+                });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto without_panics(const Expr& expr) -> Expr {
+    Expr out = expr;
+    std::visit(
+        [&](auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                if (node.left != nullptr) {
+                    *node.left = without_panics(*node.left);
+                }
+                if (node.right != nullptr) {
+                    *node.right = without_panics(*node.right);
+                }
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                if (node.left != nullptr) {
+                    *node.left = without_panics(*node.left);
+                }
+                if (node.right != nullptr) {
+                    *node.right = without_panics(*node.right);
+                }
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                if (node.operand != nullptr) {
+                    *node.operand = without_panics(*node.operand);
+                }
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (const auto* fallback = cast_default(node);
+                    fallback && is_panic_call(*fallback)) {
+                    node.named_args.clear();
+                } else if (fallback) {
+                    *node.named_args.front().value = without_panics(*fallback);
+                }
+                if (node.callee == "coalesce" && node.args.size() >= 2 &&
+                    node.args.back() != nullptr && is_panic_call(*node.args.back())) {
+                    node.args.pop_back();
+                }
+                for (auto& arg : node.args) {
+                    if (arg == nullptr) {
+                        continue;
+                    }
+                    if (is_panic_call(*arg)) {
+                        *arg = Expr{.node =
+                                        CallExpr{.callee = "__null", .args = {}, .named_args = {}}};
+                    } else {
+                        *arg = without_panics(*arg);
+                    }
+                }
+            }
+        },
+        out.node);
+    if (const auto* call = std::get_if<CallExpr>(&out.node);
+        call != nullptr && call->callee == "coalesce" && call->args.size() == 1 &&
+        call->args.front() != nullptr) {
+        return {*call->args.front()};  // coalesce(x) is x
+    }
+    return out;
+}
+
+auto peel_poison_wrappers(const Expr& expr) -> const Expr& {
+    const Expr* at = &expr;
+    while (const auto* call = std::get_if<CallExpr>(&at->node)) {
+        if (call->callee == "panic" || call->args.size() != 1 || !call->named_args.empty() ||
+            call->args.front() == nullptr ||
+            scalar_null_behavior(call->callee) != NullBehavior::Propagates) {
+            break;
+        }
+        at = call->args.front().get();
+    }
+    return *at;
+}
+
+namespace {
+
+auto is_aggregate_callee(const std::string& callee) -> bool {
+    const auto* info = builtin_function_info(callee);
+    return info != nullptr && info->kind == FnKind::Aggregate;
+}
+
+/// `is_poison_transparent`, with aggregate and rolling calls over
+/// transparent arguments allowed as leaves; `saw` is set when one is found.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto is_spread_transparent(const Expr& expr, bool& saw) -> bool {
+    if (const auto* call = std::get_if<CallExpr>(&expr.node);
+        call != nullptr && (is_aggregate_callee(call->callee) || is_rolling_func(call->callee))) {
+        saw = true;
+        const auto transparent = [](const ExprPtr& arg) {
+            return arg != nullptr && is_poison_transparent(*arg);
+        };
+        return std::ranges::all_of(call->args, transparent) &&
+               std::ranges::all_of(call->named_args,
+                                   [&](const NamedArg& named) { return transparent(named.value); });
+    }
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ColumnRef> || std::is_same_v<T, Literal>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return node.left != nullptr && node.right != nullptr &&
+                       is_spread_transparent(*node.left, saw) &&
+                       is_spread_transparent(*node.right, saw);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return node.left != nullptr && is_spread_transparent(*node.left, saw) &&
+                       (node.right == nullptr || is_spread_transparent(*node.right, saw));
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                const auto behavior = scalar_null_behavior(node.callee);
+                if (node.callee == "panic" || !behavior.has_value() ||
+                    *behavior == NullBehavior::Absorbs || !node.named_args.empty()) {
+                    return false;
+                }
+                return std::ranges::all_of(node.args, [&](const ExprPtr& arg) {
+                    return arg != nullptr && is_spread_transparent(*arg, saw);
+                });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto contains_aggregate_call(const Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                return is_aggregate_callee(node.callee) ||
+                       std::ranges::any_of(node.args,
+                                           [](const ExprPtr& arg) {
+                                               return arg != nullptr &&
+                                                      contains_aggregate_call(*arg);
+                                           }) ||
+                       std::ranges::any_of(node.named_args, [](const NamedArg& named) {
+                           return named.value != nullptr && contains_aggregate_call(*named.value);
+                       });
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                return (node.left != nullptr && contains_aggregate_call(*node.left)) ||
+                       (node.right != nullptr && contains_aggregate_call(*node.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return node.operand != nullptr && contains_aggregate_call(*node.operand);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+auto predicate_evaluates_poison(const Expr& predicate) -> bool {
+    if (!contains_panic(predicate)) {
+        return false;
+    }
+    const auto rule = field_poison_rule(predicate);
+    return rule == FieldPoisonRule::Nested || rule == FieldPoisonRule::Inspecting;
+}
+
+auto filter_evaluates_poison(const FilterNode& filter) -> bool {
+    return filter.carry_row_poison() || predicate_evaluates_poison(filter.predicate());
+}
+
+auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
+    if (is_poison_transparent(top)) {
+        return FieldPoisonRule::Transparent;
+    }
+    if (bool saw = false; is_spread_transparent(top, saw) && saw) {
+        return FieldPoisonRule::Spread;
+    }
+    const Expr& expr = peel_poison_wrappers(top);
+    // An argument of an inspecting call: transparent, or a NULL or `panic`
+    // alternative (no input of its own).
+    const auto argument_ok = [](const ExprPtr& arg) {
+        return arg != nullptr &&
+               (is_poison_transparent(*arg) || is_panic_call(*arg) || is_null_literal_call(*arg));
+    };
+    if (const auto* is_null = std::get_if<IsNullExpr>(&expr.node)) {
+        if (is_null->operand != nullptr && is_poison_transparent(*is_null->operand)) {
+            return FieldPoisonRule::Inspecting;
+        }
+        return is_nested_transparent(top) ? FieldPoisonRule::Nested : FieldPoisonRule::Collects;
+    }
+    if (const auto* call = std::get_if<CallExpr>(&top.node)) {
+        const auto* info = builtin_function_info(call->callee);
+        const bool ordered = info != nullptr && info->ordered_poison != OrderedPoison::Collect;
+        // `lag`/`lead`'s `default =` (a constant, null or a panic) adds only
+        // its own edge rows' poison, which the kernel returns.
+        const bool plain_default = std::ranges::all_of(call->named_args, [](const NamedArg& named) {
+            return named.name == "default" && named.value != nullptr &&
+                   (std::holds_alternative<Literal>(named.value->node) ||
+                    is_panic_call(*named.value) || is_null_literal_call(*named.value));
+        });
+        if (ordered && plain_default && !call->args.empty() && call->args.front() != nullptr &&
+            is_poison_transparent(*call->args.front()) &&
+            std::ranges::all_of(call->args.begin() + 1, call->args.end(), [](const ExprPtr& arg) {
+                return arg != nullptr && std::holds_alternative<Literal>(arg->node);
+            })) {
+            return FieldPoisonRule::Ordered;
+        }
+    }
+    if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
+        // `fill_null`'s value must be a literal on the general evaluator's
+        // route, which a field that carries poison takes.
+        const bool fill_literal = call->callee == "fill_null" && call->args.size() == 2 &&
+                                  call->args[1] != nullptr &&
+                                  std::holds_alternative<Literal>(call->args[1]->node);
+        const bool inspecting =
+            call->callee == "coalesce" || call->callee == "__case" || fill_literal;
+        if (inspecting && call->named_args.empty() && !call->args.empty() &&
+            std::ranges::all_of(call->args, argument_ok)) {
+            return FieldPoisonRule::Inspecting;
+        }
+    }
+    if (is_nested_transparent(top)) {
+        return FieldPoisonRule::Nested;
+    }
+    return FieldPoisonRule::Collects;
+}
+
+namespace {
+
+/// The columns of a node's output that may hold poison: those its consumers
+/// carry it through without reading. Either every column except `names`, or
+/// only `names`, since a node does not know its own column list here.
+struct Allowed {
+    bool all_except = false;
+    std::set<std::string> names;
+
+    [[nodiscard]] static auto everything() -> Allowed { return {.all_except = true, .names = {}}; }
+    [[nodiscard]] static auto nothing() -> Allowed { return {.all_except = false, .names = {}}; }
+
+    [[nodiscard]] auto allows(const std::string& name) const -> bool {
+        return all_except != names.contains(name);
+    }
+    /// Remove `name`: a consumer reads it.
+    void forbid(const std::string& name) {
+        if (all_except) {
+            names.insert(name);
+        } else {
+            names.erase(name);
+        }
+    }
+    /// Add `name`: no consumer reads it (dropped or overwritten).
+    void permit(const std::string& name) {
+        if (all_except) {
+            names.erase(name);
+        } else {
+            names.insert(name);
+        }
+    }
+};
+
+void forbid_reads(const Expr& expr, Allowed& allowed) {
+    std::vector<ColumnRef> refs;
+    collect_expr_columns(expr, refs);
+    for (const auto& ref : refs) {
+        if (!ref.lexical) {
+            allowed.forbid(ref.name);
+        }
+    }
+}
+
+void mark(Node& node, const Allowed& allowed);
+
+/// The marks of an update's fields, given what its consumers allow; returns
+/// what it allows its input. `windowed`: the fields run over each row's
+/// window (a `window` clause), where only a field passing poison on by rule
+/// P1, P2 or P5 carries it, and a `panic` is collected where it is computed.
+auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowed) -> Allowed {
+    const bool grouped = !update.group_by().empty();
+    // A field read by a field beside it cannot carry: that reader would see
+    // it before the clause's rules apply. A field reading its own name reads
+    // the input column, not itself.
+    Allowed reads = Allowed::everything();
+    for (const auto& field : update.fields()) {
+        Allowed by_field = Allowed::everything();
+        forbid_reads(field.expr, by_field);
+        for (const auto& name : by_field.names) {
+            if (name != field.alias) {
+                reads.forbid(name);
+            }
+        }
+    }
+    Allowed below = allowed;
+    for (const auto& field : update.fields()) {
+        below.permit(field.alias);  // overwritten, so never read
+    }
+    for (auto& field : update.mutable_fields()) {
+        // A field that carries poison may read poisoned columns when its
+        // expression passes their poison on (P1-P5). Whether it actually
+        // reads one is decided bottom-up (`settle`).
+        const auto rule = field_poison_rule(field.expr);
+        const bool row_local =
+            is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
+        bool passes_on = rule != FieldPoisonRule::Collects;
+        bool makes_poison = contains_panic(field.expr);
+        if (windowed) {
+            passes_on = !makes_poison &&
+                        (rule == FieldPoisonRule::Transparent || rule == FieldPoisonRule::Spread ||
+                         rule == FieldPoisonRule::Ordered);
+            makes_poison = false;
+        } else if (!row_local) {
+            // A field that reads its row's group or neighbours: rule P5. An
+            // aggregate needs a group (`grouped_update_carrying_poison`); a
+            // rolling call with its own window and an order-dependent call
+            // need none. A `panic` inside it is collected where it is
+            // computed, except as `lag`/`lead`'s `default`, whose kernel
+            // poisons the edge rows itself.
+            const auto* call = std::get_if<CallExpr>(&field.expr.node);
+            const bool panic_default = rule == FieldPoisonRule::Ordered && call != nullptr &&
+                                       std::ranges::none_of(call->args, [](const ExprPtr& arg) {
+                                           return arg != nullptr && contains_panic(*arg);
+                                       });
+            passes_on = (!makes_poison || panic_default) &&
+                        (rule == FieldPoisonRule::Ordered ||
+                         (rule == FieldPoisonRule::Spread &&
+                          (grouped || !contains_aggregate_call(field.expr))));
+            makes_poison = makes_poison && panic_default;
+        }
+        const bool carries =
+            allowed.allows(field.alias) && reads.allows(field.alias) && (makes_poison || passes_on);
+        field.carry_poison = carries;
+        if (!(carries && passes_on)) {
+            forbid_reads(field.expr, below);
+        }
+    }
+    for (const auto& key : update.group_by()) {
+        below.forbid(key.name);  // decides the groups
+    }
+    return below;
+}
+
+/// Rule P5: a poisoned row poisons its group's result of each aggregation
+/// that reads it. An input may be poisoned when every aggregation reading it
+/// has a result its consumers carry, or when none reads it (it is dropped); a
+/// key is collected (it decides the groups).
+auto mark_aggregations(const std::vector<AggSpec>& aggregations,
+                       const std::vector<ColumnRef>& group_by, const Allowed& allowed) -> Allowed {
+    Allowed below = Allowed::everything();
+    for (const auto& spec : aggregations) {
+        if (allowed.allows(spec.alias)) {
+            continue;
+        }
+        for (const auto* column : {&spec.column, &spec.paired}) {
+            if (!column->name.empty() && !column->lexical) {
+                below.forbid(column->name);
+            }
+        }
+    }
+    for (const auto& key : group_by) {
+        below.forbid(key.name);
+    }
+    return below;
+}
+
+/// Whether `node` keeps the row-poison column with its row and reads no
+/// other row, so that a row-poisoned row below it stays row-poisoned above.
+auto carries_row_poison(const Node& node) -> bool {
+    switch (node.kind()) {
+        case NodeKind::Filter:
+        case NodeKind::Project:
+        case NodeKind::Rename:
+            return true;
+        case NodeKind::Order:
+            return !node_cast<OrderNode>(node).keys().empty();
+        case NodeKind::Update: {
+            const auto& update = node_cast<UpdateNode>(node);
+            return update.group_by().empty() && update.guard() == nullptr &&
+                   update.tuple_fields().empty() &&
+                   std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
+                       return is_row_local_update_expr(field.expr) &&
+                              !contains_aggregate_call(field.expr);
+                   });
+        }
+        default:
+            return false;
+    }
+}
+
+void mark(Node& node, const Allowed& allowed) {
+    Allowed below = Allowed::nothing();
+    switch (node.kind()) {
+        case NodeKind::Project: {
+            // A dropped column is never read; a kept one is allowed if the
+            // consumers above allow it.
+            const auto& project = node_cast<ProjectNode>(node);
+            below = Allowed::everything();
+            for (const auto& column : project.columns()) {
+                if (!allowed.allows(column.name)) {
+                    below.forbid(column.name);
+                }
+            }
+            break;
+        }
+        case NodeKind::Rename: {
+            const auto& rename = node_cast<RenameNode>(node);
+            below = allowed;
+            for (const auto& spec : rename.renames()) {
+                below.permit(spec.new_name);  // overwritten by the rename
+            }
+            for (const auto& spec : rename.renames()) {
+                if (allowed.allows(spec.new_name)) {
+                    below.permit(spec.old_name);
+                } else {
+                    below.forbid(spec.old_name);
+                }
+            }
+            break;
+        }
+        case NodeKind::Filter: {
+            // A row whose predicate is poisoned is kept as a poisoned row
+            // when the consumers carry row poison; otherwise the predicate's
+            // poison is collected.
+            auto& filter = node_cast<FilterNode>(node);
+            below = allowed;
+            const auto rule = field_poison_rule(filter.predicate());
+            const bool passes_on = rule == FieldPoisonRule::Transparent ||
+                                   rule == FieldPoisonRule::Inspecting ||
+                                   rule == FieldPoisonRule::Nested;
+            const bool may_carry = allowed.allows(kRowPoisonColumn) &&
+                                   (passes_on || contains_panic(filter.predicate()));
+            filter.set_carry_row_poison(may_carry);  // settle narrows it
+            if (!may_carry || !passes_on) {
+                forbid_reads(filter.predicate(), below);
+            }
+            break;
+        }
+        case NodeKind::Order: {
+            // A sort moves each row's poison with it; the keys decide the
+            // order, so they are collected. A bare `order` sorts by every
+            // column.
+            const auto& keys = node_cast<OrderNode>(node).keys();
+            if (keys.empty()) {
+                break;
+            }
+            below = allowed;
+            for (const auto& key : keys) {
+                below.forbid(key.name);
+            }
+            break;
+        }
+        case NodeKind::Rbind: {
+            // Each output row keeps its source row's poison. A TimeFrame
+            // merge orders rows by the time index, which cannot be updated
+            // and so holds no poison.
+            Allowed inputs = allowed;
+            inputs.forbid(kRowPoisonColumn);  // operands must have one schema
+            for (auto& child : node.mutable_children()) {
+                if (child != nullptr) {
+                    mark(*child, inputs);
+                }
+            }
+            return;
+        }
+        case NodeKind::Head:
+        case NodeKind::Tail: {
+            // Rows kept by position keep their poison. Group keys decide
+            // which rows are kept, so they are collected.
+            const bool head = node.kind() == NodeKind::Head;
+            const auto& count = head ? node_cast<HeadNode>(node).count_expr()
+                                     : node_cast<TailNode>(node).count_expr();
+            const auto& group_by =
+                head ? node_cast<HeadNode>(node).group_by() : node_cast<TailNode>(node).group_by();
+            below = allowed;
+            forbid_reads(count, below);
+            for (const auto& key : group_by) {
+                below.forbid(key.name);
+            }
+            break;
+        }
+        case NodeKind::FilterHead:
+        case NodeKind::FilterTail: {
+            below = allowed;
+            forbid_reads(node.kind() == NodeKind::FilterHead
+                             ? node_cast<FilterHeadNode>(node).predicate()
+                             : node_cast<FilterTailNode>(node).predicate(),
+                         below);
+            break;
+        }
+        case NodeKind::TopK: {
+            // A sort and a head: the order keys and the group keys decide
+            // which rows are kept, so they are collected.
+            const auto& topk = node_cast<TopKNode>(node);
+            if (topk.keys().empty()) {
+                break;  // sorts by every column
+            }
+            below = allowed;
+            for (const auto& key : topk.keys()) {
+                below.forbid(key.name);
+            }
+            for (const auto& key : topk.group_by()) {
+                below.forbid(key.name);
+            }
+            break;
+        }
+        case NodeKind::Update: {
+            auto& update = node_cast<UpdateNode>(node);
+            if (!update.tuple_fields().empty() || update.guard() != nullptr) {
+                break;  // tuple and guarded updates do not carry poison yet
+            }
+            below = mark_update_fields(update, allowed, /*windowed=*/false);
+            break;
+        }
+        case NodeKind::Window: {
+            // A `window` clause over its update: the update's fields are
+            // evaluated over each row's window (`window_update_carrying_poison`).
+            const auto& window = node_cast<WindowNode>(node);
+            auto& children = node.mutable_children();
+            if (children.size() != 1 || children.front() == nullptr ||
+                children.front()->kind() != NodeKind::Update) {
+                break;
+            }
+            auto& update = node_cast<UpdateNode>(*children.front());
+            if (!update.tuple_fields().empty() || update.guard() != nullptr) {
+                break;
+            }
+            // `window` + `select` keeps the time index, the keys and the
+            // fields: every other column is dropped.
+            Allowed fields_allowed = allowed;
+            if (window.select_only()) {
+                fields_allowed = Allowed::everything();
+                for (const auto& field : update.fields()) {
+                    if (!allowed.allows(field.alias)) {
+                        fields_allowed.forbid(field.alias);
+                    }
+                }
+            }
+            Allowed update_below = mark_update_fields(update, fields_allowed, true);
+            update_below.forbid(kRowPoisonColumn);  // a window reads other rows
+            for (auto& child : update.mutable_children()) {
+                if (child != nullptr) {
+                    mark(*child, update_below);
+                }
+            }
+            return;
+        }
+        case NodeKind::Aggregate: {
+            const auto& aggregate = node_cast<AggregateNode>(node);
+            below = mark_aggregations(aggregate.aggregations(), aggregate.group_by(), allowed);
+            break;
+        }
+        case NodeKind::Resample: {
+            // An aggregate with the bucket start as one more key. The time
+            // index cannot be updated, so it holds no poison to forbid.
+            const auto& resample = node_cast<ResampleNode>(node);
+            below = mark_aggregations(resample.aggregations(), resample.group_by(), allowed);
+            break;
+        }
+        case NodeKind::Join: {
+            // An output row takes the poison of the input rows it is built
+            // from. A key or a column the predicate reads decides the
+            // matches, so it is collected. Under a suffix clause an input
+            // column's output name is its own or the suffixed one, depending
+            // on a collision this pass cannot see: both must be allowed.
+            auto& join = node_cast<JoinNode>(node);
+            const bool right_out = join.kind() != JoinKind::Semi && join.kind() != JoinKind::Anti;
+            const auto& suffix = join.suffix();
+            const auto side = [&](const std::string& tail) {
+                if (!suffix.present || !right_out) {
+                    return allowed;
+                }
+                Allowed out = allowed;
+                if (allowed.all_except) {
+                    for (const auto& name : allowed.names) {
+                        if (name.size() > tail.size() && name.ends_with(tail)) {
+                            out.forbid(name.substr(0, name.size() - tail.size()));
+                        }
+                    }
+                } else {
+                    for (const auto& name : allowed.names) {
+                        if (!allowed.allows(name + tail)) {
+                            out.forbid(name);
+                        }
+                    }
+                }
+                return out;
+            };
+            Allowed left = side(suffix.left);
+            // A semi or anti join emits no right column: only the right
+            // columns it reads (keys, predicate) are collected.
+            Allowed right = right_out ? side(suffix.right) : Allowed::everything();
+            for (const auto& key : join.keys()) {
+                left.forbid(key.left);
+                right.forbid(key.right);
+            }
+            if (join.predicate().has_value()) {
+                forbid_reads(*join.predicate(), left);
+                forbid_reads(*join.predicate(), right);
+            }
+            auto& children = node.mutable_children();
+            if (children.size() == 2 && children[0] != nullptr && children[1] != nullptr) {
+                // Row poison: an output row exists only if its input rows
+                // do, so it takes their row poison, on a side whose rows
+                // decide nothing else -- not a side whose rows only pad or
+                // test the other's (a left join's right side, a semi join's),
+                // nor one under a match selection, an assertion or a suffix
+                // clause (which would rename the hidden column).
+                // When the consumers do not carry it, it is collected at the
+                // join's output: only the rows the join keeps can fail.
+                const JoinKind kind = join.kind();
+                const bool plain = join.take() == MatchSelection::All &&
+                                   !join.expect().asserts_anything() && !suffix.present;
+                join.set_collect_row_poison(plain && !allowed.allows(kRowPoisonColumn));
+                left.permit(kRowPoisonColumn);
+                right.permit(kRowPoisonColumn);
+                const bool left_rows = kind == JoinKind::Inner || kind == JoinKind::Left ||
+                                       kind == JoinKind::Semi || kind == JoinKind::Anti ||
+                                       kind == JoinKind::Cross || kind == JoinKind::Asof;
+                const bool right_rows =
+                    kind == JoinKind::Inner || kind == JoinKind::Right || kind == JoinKind::Cross;
+                if (!plain || !left_rows) {
+                    left.forbid(kRowPoisonColumn);
+                }
+                if (!plain || !right_rows) {
+                    right.forbid(kRowPoisonColumn);
+                }
+                mark(*children[0], left);
+                mark(*children[1], right);
+            }
+            return;
+        }
+        case NodeKind::Scan: {
+            // A poisoned source column that no consumer carries is
+            // collected where it is scanned.
+            ScanNode::PoisonAllowance allowance{.all_except = allowed.all_except, .names = {}};
+            allowance.names.assign(allowed.names.begin(), allowed.names.end());
+            node_cast<ScanNode>(node).set_poison_allowance(std::move(allowance));
+            return;
+        }
+        case NodeKind::Construct: {
+            // A literal is a source too, under the testing hook.
+            ScanNode::PoisonAllowance allowance{.all_except = allowed.all_except, .names = {}};
+            allowance.names.assign(allowed.names.begin(), allowed.names.end());
+            node_cast<ConstructNode>(node).set_poison_allowance(std::move(allowance));
+            return;
+        }
+        default:
+            // Every other operator reads, moves or regroups rows in ways that
+            // do not carry poison yet: nothing below it may hold poison.
+            break;
+    }
+    // Row poison (a filter's poisoned decision) passes only through the
+    // operators that keep the row-poison column with its row and read no
+    // other row; everything else collects it.
+    if (!carries_row_poison(node) || !allowed.allows(kRowPoisonColumn)) {
+        below.forbid(kRowPoisonColumn);
+    }
+    for (auto& child : node.mutable_children()) {
+        if (child != nullptr) {
+            mark(*child, below);
+        }
+    }
+}
+
+/// Bottom-up: the output columns of `node` that may hold poison, given the
+/// marks. A transparent field keeps its mark only when it reads such a
+/// column; otherwise carrying would only cost it the parallel route.
+auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
+    std::vector<std::set<std::string>> inputs;
+    for (auto& child : node.mutable_children()) {
+        inputs.push_back(child != nullptr ? settle(*child, sources) : std::set<std::string>{});
+    }
+    std::set<std::string> input = inputs.size() == 1 ? inputs.front() : std::set<std::string>{};
+    switch (node.kind()) {
+        case NodeKind::Scan: {
+            // The source's poisoned columns this scan passes on.
+            const auto& scan = node_cast<ScanNode>(node);
+            std::set<std::string> out;
+            if (sources != nullptr) {
+                if (const auto it = sources->find(scan.source_name()); it != sources->end()) {
+                    for (const auto& name : it->second) {
+                        if (scan.poison_allowance().allows(name)) {
+                            out.insert(name);
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        case NodeKind::Rbind: {
+            std::set<std::string> out;
+            for (const auto& from : inputs) {
+                out.insert(from.begin(), from.end());
+            }
+            return out;
+        }
+        case NodeKind::Construct: {
+            std::set<std::string> out;
+            const auto& construct = node_cast<ConstructNode>(node);
+            if (sources != nullptr && sources->contains(kLiteralSources)) {
+                for (const auto& column : construct.columns()) {
+                    if (column.expr_node == nullptr &&
+                        construct.poison_allowance().allows(column.name)) {
+                        out.insert(column.name);
+                    }
+                }
+            }
+            return out;
+        }
+        case NodeKind::Filter: {
+            auto& filter = node_cast<FilterNode>(node);
+            if (filter.carry_row_poison()) {
+                std::vector<ColumnRef> refs;
+                collect_expr_columns(filter.predicate(), refs);
+                filter.set_carry_row_poison(contains_panic(filter.predicate()) ||
+                                            std::ranges::any_of(refs, [&](const ColumnRef& ref) {
+                                                return !ref.lexical && input.contains(ref.name);
+                                            }));
+            }
+            std::set<std::string> out = input;
+            if (filter.carry_row_poison()) {
+                out.insert(kRowPoisonColumn);
+            }
+            return out;
+        }
+        case NodeKind::Order:
+        case NodeKind::Head:
+        case NodeKind::Tail:
+        case NodeKind::FilterHead:
+        case NodeKind::FilterTail:
+            return input;
+        case NodeKind::TopK:
+            node_cast<TopKNode>(node).set_carry_poison(!input.empty());
+            return input;
+        case NodeKind::Window: {
+            // The update below settled its fields; what may be poisoned
+            // above is what it passes on.
+            node_cast<WindowNode>(node).set_carry_poison(!input.empty());
+            return input;
+        }
+        case NodeKind::Project: {
+            std::set<std::string> out;
+            auto& project = node_cast<ProjectNode>(node);
+            if (input.contains(kRowPoisonColumn) &&
+                std::ranges::none_of(project.columns(), [](const ColumnRef& column) {
+                    return column.name == kRowPoisonColumn;
+                })) {
+                // Kept with its rows, to be collected with the result.
+                project.mutable_columns().push_back(ColumnRef{.name = kRowPoisonColumn});
+            }
+            for (const auto& column : project.columns()) {
+                if (input.contains(column.name)) {
+                    out.insert(column.name);
+                }
+            }
+            return out;
+        }
+        case NodeKind::Rename: {
+            const auto& rename = node_cast<RenameNode>(node);
+            std::set<std::string> out = input;
+            for (const auto& spec : rename.renames()) {
+                out.erase(spec.old_name);
+                out.erase(spec.new_name);
+            }
+            for (const auto& spec : rename.renames()) {
+                if (input.contains(spec.old_name)) {
+                    out.insert(spec.new_name);
+                }
+            }
+            return out;
+        }
+        case NodeKind::Update: {
+            auto& update = node_cast<UpdateNode>(node);
+            std::set<std::string> out = input;
+            for (auto& field : update.mutable_fields()) {
+                if (field.carry_poison && !contains_panic(field.expr)) {
+                    std::vector<ColumnRef> refs;
+                    collect_expr_columns(field.expr, refs);
+                    field.carry_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
+                        return !ref.lexical && input.contains(ref.name);
+                    });
+                }
+            }
+            const bool carried =
+                !input.empty() || std::ranges::any_of(update.fields(), [](const FieldSpec& f) {
+                    return f.carry_poison;
+                });
+            for (const auto& field : update.fields()) {
+                if (field.carry_poison) {
+                    out.insert(field.alias);
+                } else {
+                    out.erase(field.alias);
+                }
+            }
+            update.set_carry_poison(!update.group_by().empty() && carried);
+            return out;
+        }
+        case NodeKind::Aggregate:
+        case NodeKind::Resample: {
+            const bool resample = node.kind() == NodeKind::Resample;
+            const auto& aggregations = resample ? node_cast<ResampleNode>(node).aggregations()
+                                                : node_cast<AggregateNode>(node).aggregations();
+            std::set<std::string> out;
+            for (const auto& spec : aggregations) {
+                if (input.contains(spec.column.name) || input.contains(spec.paired.name)) {
+                    out.insert(spec.alias);
+                }
+            }
+            if (!resample) {
+                node_cast<AggregateNode>(node).set_carry_poison(!out.empty());
+            }
+            return out;
+        }
+        case NodeKind::Join: {
+            auto& join = node_cast<JoinNode>(node);
+            const bool right_out = join.kind() != JoinKind::Semi && join.kind() != JoinKind::Anti;
+            const auto& suffix = join.suffix();
+            std::set<std::string> out;
+            const auto add = [&](const std::set<std::string>& from, const std::string& tail) {
+                for (const auto& name : from) {
+                    out.insert(name);
+                    if (suffix.present && right_out) {
+                        out.insert(name + tail);
+                    }
+                }
+            };
+            if (inputs.size() == 2) {
+                add(inputs[0], suffix.left);
+                if (right_out) {
+                    add(inputs[1], suffix.right);
+                }
+            }
+            // Also when only a semi or anti join's right side holds poison,
+            // so that the wrapper sets it aside for the kernel.
+            join.set_carry_poison(!out.empty() || (inputs.size() == 2 && !inputs[1].empty()));
+            if (!out.contains(kRowPoisonColumn)) {
+                join.set_collect_row_poison(false);
+            } else if (join.collect_row_poison()) {
+                out.erase(kRowPoisonColumn);
+            }
+            return out;
+        }
+        default:
+            // Nothing below another operator holds poison (`mark`), and the
+            // operators that create it are updates.
+            return {};
+    }
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto may_hold_poison(const Node& plan, const std::set<std::string>& poisoned, bool literals)
+    -> bool {
+    if (plan.kind() == NodeKind::Scan &&
+        poisoned.contains(node_cast<ScanNode>(plan).source_name())) {
+        return true;
+    }
+    if (literals && plan.kind() == NodeKind::Construct) {
+        return true;
+    }
+    if (plan_contains_panic(plan)) {
+        return true;
+    }
+    return std::ranges::any_of(plan.children(), [&](const NodePtr& child) {
+        return child != nullptr && may_hold_poison(*child, poisoned, literals);
+    });
+}
+
+auto plan_contains_panic(const Node& plan) -> bool {
+    const auto any = [](const auto& exprs) {
+        return std::ranges::any_of(exprs, [](const Expr& expr) { return contains_panic(expr); });
+    };
+    bool found = false;
+    switch (plan.kind()) {
+        case NodeKind::Filter:
+            found = contains_panic(node_cast<FilterNode>(plan).predicate());
+            break;
+        case NodeKind::FilterHead:
+            found = contains_panic(node_cast<FilterHeadNode>(plan).predicate());
+            break;
+        case NodeKind::FilterTail:
+            found = contains_panic(node_cast<FilterTailNode>(plan).predicate());
+            break;
+        case NodeKind::Update: {
+            const auto& update = node_cast<UpdateNode>(plan);
+            found =
+                std::ranges::any_of(update.fields(),
+                                    [](const FieldSpec& f) { return contains_panic(f.expr); }) ||
+                (update.guard() != nullptr && contains_panic(*update.guard())) ||
+                std::ranges::any_of(update.tuple_fields(), [](const TupleFieldSpec& t) {
+                    return t.source != nullptr && plan_contains_panic(*t.source);
+                });
+            break;
+        }
+        case NodeKind::Join: {
+            const auto& predicate = node_cast<JoinNode>(plan).predicate();
+            found = predicate.has_value() && contains_panic(*predicate);
+            break;
+        }
+        case NodeKind::ExternCall:
+            found = any(node_cast<ExternCallNode>(plan).args());
+            break;
+        case NodeKind::Map:
+            found = std::ranges::any_of(node_cast<MapNode>(plan).fields(),
+                                        [](const FieldSpec& f) { return contains_panic(f.expr); });
+            break;
+        default:
+            break;
+    }
+    return found || std::ranges::any_of(plan.children(), [](const NodePtr& child) {
+               return child != nullptr && plan_contains_panic(*child);
+           });
+}
+
+void mark_poison_carrying(Node& root, const SourcePoison* sources) {
+    mark(root, Allowed::everything());
+    (void)settle(root, sources);
+}
+
+}  // namespace ibex::ir

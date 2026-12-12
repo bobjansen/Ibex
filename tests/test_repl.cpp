@@ -1054,18 +1054,20 @@ namespace {
 auto register_recording_lazy_source(
     ibex::runtime::ExternRegistry& registry, std::vector<std::vector<std::string>>& decode_calls,
     std::vector<std::optional<ibex::runtime::Selection>>* decode_selections = nullptr,
-    bool report_no_nulls = false) -> void {
+    bool report_no_nulls = false, bool null_in_a = false) -> void {
     registry.register_lazy_table(
         "read_fake",
-        [&decode_calls, decode_selections, report_no_nulls](const ibex::runtime::ExternArgs&)
+        [&decode_calls, decode_selections, report_no_nulls,
+         null_in_a](const ibex::runtime::ExternArgs&)
             -> std::expected<ibex::runtime::LazyTablePtr, std::string> {
             ibex::runtime::Table schema;
             schema.add_column("a", ibex::Column<std::int64_t>{});
             schema.add_column("b", ibex::Column<std::int64_t>{});
             return std::make_shared<ibex::runtime::LazyTable>(
                 std::move(schema), 3,
-                [&decode_calls, decode_selections](const std::vector<std::string>& names,
-                                                   const ibex::runtime::Selection* selection)
+                [&decode_calls, decode_selections, null_in_a](
+                    const std::vector<std::string>& names,
+                    const ibex::runtime::Selection* selection)
                     -> std::expected<ibex::runtime::Table, std::string> {
                     decode_calls.push_back(names);
                     if (decode_selections != nullptr) {
@@ -1083,13 +1085,23 @@ auto register_recording_lazy_source(
                                 static_cast<std::int64_t>(name == "a" ? row + 1 : (row + 1) * 10));
                         }
                         table.add_column(name, ibex::Column<std::int64_t>{std::move(values)});
+                        if (null_in_a && name == "a") {
+                            auto& validity =
+                                table.columns.back().validity.emplace(rows.size(), true);
+                            for (std::size_t i = 0; i < rows.size(); ++i) {
+                                validity.set(i, rows[i] != 1);
+                            }
+                        }
                     }
                     table.logical_rows = rows.size();
                     return table;
                 },
-                report_no_nulls ? ibex::runtime::SourceColumnStats{{"a", {.null_count = 0}},
-                                                                   {"b", {.null_count = 0}}}
-                                : ibex::runtime::SourceColumnStats{});
+                report_no_nulls
+                    ? ibex::runtime::SourceColumnStats{{"a",
+                                                        {.min = {}, .max = {}, .null_count = 0}},
+                                                       {"b",
+                                                        {.min = {}, .max = {}, .null_count = 0}}}
+                    : ibex::runtime::SourceColumnStats{});
         });
 }
 
@@ -1519,6 +1531,75 @@ u[select { n = count() }];
     CHECK_FALSE(result.ok);
     CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
           std::string::npos);
+}
+
+TEST_CASE("non-null assertions check every alternative", "[repl][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    for (const auto* update :
+         {"[update { x = case { g == 1 => 1, else => x } }]", "[where g == 1 update { x = 1 }]"}) {
+        CAPTURE(update);
+        const std::string source = "let t = Table { g = [1, 2], x = [1, null] }; t" +
+                                   std::string(update) + " as DataFrame<{ x: Int64 }>;";
+        const auto result = ibex::repl::ReplSession({}, registry).execute(source);
+        CHECK_FALSE(result.ok);
+        CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("statement table declarations check nulls", "[repl][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    for (const auto* body :
+         {"let u: DataFrame<{ x: Int64 }> = t; u;",
+          "fn take_rows(d: DataFrame<{ x: Int64 }>) -> DataFrame { d; } take_rows(t);",
+          "fn give_rows(d: DataFrame) -> DataFrame<{ x: Int64 }> { d; } give_rows(t);"}) {
+        CAPTURE(body);
+        std::string source =
+            "let force_statement_path: Int64 = 1; let t = Table { x = [1, null] }; ";
+        source += body;
+        const auto result = ibex::repl::ReplSession({}, registry).execute(source);
+        CHECK_FALSE(result.ok);
+        CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
+              std::string::npos);
+        source.insert(source.find("x: Int64") + std::string_view("x: Int64").size(), "?");
+        CHECK(ibex::repl::execute_script(source, registry));
+    }
+}
+
+TEST_CASE("an eager reader checks declared non-null columns", "[repl][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    registry.register_table("read_eager",
+                            [](const ibex::runtime::ExternArgs&)
+                                -> std::expected<ibex::runtime::ExternValue, std::string> {
+                                ibex::runtime::Table data;
+                                data.add_column("x", ibex::Column<std::int64_t>{1, 0});
+                                data.columns.back().validity.emplace(2, true).set(1, false);
+                                return ibex::runtime::ExternValue{std::move(data)};
+                            });
+    const auto source = R"(extern fn read_eager() -> DataFrame<{ x: Int64 }> from "fake.hpp";
+        let force_statement_path: Int64 = 1;
+        let d = read_eager(); d;)";
+    const auto result = ibex::repl::ReplSession({}, registry).execute(source);
+    CHECK_FALSE(result.ok);
+    CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
+          std::string::npos);
+}
+
+TEST_CASE("lazy declarations check only unproved non-null columns", "[repl][lazy][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    std::vector<std::vector<std::string>> calls;
+    register_recording_lazy_source(registry, calls, nullptr, false, true);
+    for (const auto* source : {
+             R"(extern fn read_fake() -> DataFrame from "fake.hpp";
+           let force_statement_path: Int64 = 1;
+           let d: DataFrame<{ a: Int64, b: Int64? }> = read_fake();)",
+             R"(extern fn read_fake() -> DataFrame<{ a: Int64, b: Int64? }> from "fake.hpp";
+           let force_statement_path: Int64 = 1;
+           let d = read_fake();)"}) {
+        calls.clear();
+        CHECK_FALSE(ibex::repl::execute_script(source, registry));
+        CHECK(calls == std::vector<std::vector<std::string>>{{"a"}});
+    }
 }
 
 TEST_CASE("REPL typed let of a lazy source stays lazy and checks the schema", "[repl][lazy]") {

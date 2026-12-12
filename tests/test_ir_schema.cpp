@@ -698,6 +698,18 @@ TEST_CASE("schema: a source's nullability survives the row-shaping operators", "
     }
 }
 
+TEST_CASE("schema: nullable alternatives prevent a static non-null assertion", "[ir][schema]") {
+    for (const auto* query : {"t[update { b = case { a == 1 => 1.0, else => b } }]",
+                              "t[where a == 1 update { b = 1.0 }]"}) {
+        CAPTURE(query);
+        auto plan = lowered_of(std::string(query) + " as DataFrame<{ b: Float64 }>;");
+        REQUIRE(ibex::ir::check_ascriptions(*plan, nullable_sources()).has_value());
+        CHECK_FALSE(ibex::ir::node_cast<ibex::ir::AscribeNode>(*plan).checked());
+    }
+    auto present = schema_of("t[where a == 1 update { a = 2 }];", nullable_sources());
+    CHECK(nulls_of(present, "a") == Nullability::Never);
+}
+
 TEST_CASE("schema: a Table literal is null-free only without null elements", "[ir][schema]") {
     // `Never` here is a proof a later pass may fold `is null` against, so a
     // literal list written with `null` elements must not claim it.

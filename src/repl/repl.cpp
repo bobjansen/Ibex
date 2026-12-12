@@ -1867,6 +1867,48 @@ auto eval_series_literal(const parser::ArrayLiteralExpr& array,
     return SeriesLiteral{.column = std::move(out), .validity = std::move(validity)};
 }
 
+/// Reader declarations trust names and types, but must check non-null assertions.
+auto validate_non_null(const runtime::Table& table, const parser::Type& type)
+    -> std::optional<std::string> {
+    if (const auto* schema = std::get_if<parser::SchemaType>(&type.arg)) {
+        for (const auto& field : schema->fields) {
+            if (!field.nullable) {
+                if (const auto* entry = table.find_entry(field.name)) {
+                    if (auto error = runtime::non_null_error(*entry)) {
+                        return error;
+                    }
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+/// The empty schema table carries no proof. Read only the asserted columns
+/// whose metadata cannot settle the check, caching them for subsequent use.
+auto validate_lazy_non_null(runtime::LazyTable& lazy, const parser::Type& type)
+    -> std::optional<std::string> {
+    std::set<std::string> pending;
+    if (const auto* schema = std::get_if<parser::SchemaType>(&type.arg)) {
+        const auto& stats = lazy.column_stats();
+        for (const auto& field : schema->fields) {
+            const auto found = stats.find(field.name);
+            if (!field.nullable &&
+                (found == stats.end() || found->second.null_count != std::size_t{0})) {
+                pending.insert(field.name);
+            }
+        }
+    }
+    if (pending.empty()) {
+        return std::nullopt;
+    }
+    auto data = lazy.project(pending, command_exec());
+    if (!data) {
+        return std::move(data.error());
+    }
+    return validate_non_null(*data, type);
+}
+
 /// Validates that `table` satisfies the schema declared in `type`.
 /// All declared fields must be present with the correct type; extra columns are allowed.
 /// Returns nullopt on success, or an error message on failure.
@@ -1887,7 +1929,7 @@ auto validate_table_type(const runtime::Table& table, const parser::Type& type)
                    std::string(scalar_type_name(field.type)) + ")";
         }
     }
-    return std::nullopt;
+    return validate_non_null(table, type);
 }
 
 /// The columns a declared table type lists: what an ascription, a typed `let`
@@ -3951,14 +3993,23 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                 return std::unexpected("lazy source declined and has no eager reader: " +
                                        call.callee);
             }
-            return narrow_to_declared(std::move(lazy.value()), decl.return_type)
-                ->materialize(command_exec());
+            auto data = narrow_to_declared(std::move(lazy.value()), decl.return_type)
+                            ->materialize(command_exec());
+            if (data) {
+                if (auto error = validate_non_null(*data, decl.return_type)) {
+                    return std::unexpected(std::move(*error));
+                }
+            }
+            return data;
         }
         auto result = fn->func(args);
         if (!result) {
             return std::unexpected(result.error());
         }
         if (auto* table = std::get_if<runtime::Table>(&result.value())) {
+            if (auto error = validate_non_null(*table, decl.return_type)) {
+                return std::unexpected(std::move(*error));
+            }
             // A declared return schema narrows the result to its listed columns.
             return narrow_to_declared(std::move(*table), decl.return_type);
         }
@@ -4668,6 +4719,9 @@ auto try_bind_lazy_source(parser::Expr& expr, runtime::TableRegistry& tables,
         return lazy;
     }
     // A declared return schema narrows the source to its listed columns.
+    if (auto error = validate_lazy_non_null(**lazy, decl->second.return_type)) {
+        return std::unexpected(std::move(*error));
+    }
     return narrow_to_declared(std::move(lazy.value()), decl->second.return_type);
 }
 
@@ -6177,12 +6231,7 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                     continue;
                 }
                 if (expect_table) {
-                    // A lazy source checks the declared columns against its
-                    // schema and stays lazy: the declaration asserts columns
-                    // and types (extras allowed), so nothing here needs the
-                    // data. Evaluated eagerly, it decoded every column of the
-                    // file on this thread -- lineitem took 7.3 s with four
-                    // columns declared.
+                    // Check names and types before decoding any column for nulls.
                     if (auto lazy = try_bind_lazy_source(
                             *let_stmt.value, tables, lazy_tables, scalars, columns, models,
                             functions, compile_time_lists, extern_decls, externs)) {
@@ -6192,6 +6241,10 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                         }
                         if (auto err =
                                 validate_table_type(lazy->value()->schema(), *let_stmt.type)) {
+                            ibex::formatting::print("error: '{}': {}\n", let_stmt.name, *err);
+                            return false;
+                        }
+                        if (auto err = validate_lazy_non_null(*lazy->value(), *let_stmt.type)) {
                             ibex::formatting::print("error: '{}': {}\n", let_stmt.name, *err);
                             return false;
                         }

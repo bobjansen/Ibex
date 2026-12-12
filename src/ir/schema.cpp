@@ -395,8 +395,8 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
 /// Existing columns are retained, so they must be known: an Unknown input gives
 /// an Unknown result.
 auto update_schema(const std::vector<FieldSpec>& fields,
-                   const std::vector<TupleFieldSpec>& tuple_fields, const SchemaInfo& input)
-    -> SchemaInfo {
+                   const std::vector<TupleFieldSpec>& tuple_fields, const SchemaInfo& input,
+                   bool guarded) -> SchemaInfo {
     if (!input.is_known()) {
         return SchemaInfo::unknown();
     }
@@ -418,7 +418,13 @@ auto update_schema(const std::vector<FieldSpec>& fields,
     for (const auto& field : fields) {
         // Each field reads the *input* schema, not the running one: `update`
         // evaluates its fields against the rows as they arrived.
-        upsert(field.alias, expr_type(field.expr, input), expr_nullability(field.expr, input));
+        auto nulls = expr_nullability(field.expr, input);
+        if (guarded) {
+            // Unmatched rows retain the original value.
+            const auto* original = input.find(field.alias);
+            nulls = original ? weaker(original->nulls, nulls) : Nullability::Maybe;
+        }
+        upsert(field.alias, expr_type(field.expr, input), nulls);
     }
     for (const auto& tuple : tuple_fields) {
         for (const auto& alias : tuple.aliases) {
@@ -1092,7 +1098,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
             return update_schema(update.fields(), update.tuple_fields(),
-                                 child_schema(node, sources));
+                                 child_schema(node, sources), update.guard() != nullptr);
         }
 
         case NodeKind::Map: {

@@ -645,6 +645,19 @@ auto check_one(const AscribeNode& asc, const SchemaInfo& input)
     return {};
 }
 
+/// Whether the input already proves every column the ascription asserts
+/// non-null. If not, the data must be checked for nulls, so the ascription is
+/// not settled before execution.
+auto proves_declared_non_null(const AscribeNode& asc, const SchemaInfo& input) -> bool {
+    return std::ranges::all_of(asc.schema(), [&](const SchemaField& field) {
+        if (field.nulls != Nullability::Never) {
+            return true;
+        }
+        const auto* have = input.find(field.name);
+        return have != nullptr && have->non_null();
+    });
+}
+
 }  // namespace
 
 auto check_ascriptions(Node& root, const SourceSchemas& sources)
@@ -669,7 +682,9 @@ auto check_ascriptions(Node& root, const SourceSchemas& sources)
     if (auto ok = check_one(asc, input); !ok.has_value()) {
         return ok;
     }
-    asc.set_checked();
+    if (proves_declared_non_null(asc, input)) {
+        asc.set_checked();
+    }
     return {};
 }
 
@@ -1222,21 +1237,36 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             // physical columns pass through at run time, but are deliberately
             // hidden until a later ascription names them.
             //
-            // It asserts nothing about nullability -- there is no surface
-            // syntax to assert it with -- but it erases nothing either: an
-            // ascription is an identity on the data, so a proof the input
-            // carried is still true of the rows that come out. Assertion and
-            // preservation are different questions, and answering the first
-            // with "no" is not a reason to answer the second with it.
+            // A field written without `?` asserts the column holds no null.
+            // The assertion is a proof because it is checked: statically
+            // against a proof the input carries, otherwise on the data at run
+            // time (a null is an error). A field that makes no assertion
+            // erases nothing either: an ascription is an identity on the
+            // data, so a proof the input carried is still true of the rows
+            // that come out.
             const auto& asc = node_cast<AscribeNode>(node);
             const SchemaInfo input = child_schema(node, sources);
             if (!asc.narrows()) {
                 // A parameter check keeps every column: the caller can still
                 // name its extras, so the input's schema is the result's.
-                return input.is_known() ? input : SchemaInfo::known(asc.schema(), /*open=*/true);
+                if (!input.is_known()) {
+                    return SchemaInfo::known(asc.schema(), /*open=*/true);
+                }
+                std::vector<SchemaField> kept = input.fields();
+                for (auto& field : kept) {
+                    for (const auto& asserted : asc.schema()) {
+                        if (asserted.name == field.name && asserted.nulls == Nullability::Never) {
+                            field.nulls = Nullability::Never;
+                        }
+                    }
+                }
+                return SchemaInfo::known(std::move(kept), input.is_open());
             }
             std::vector<SchemaField> out = asc.schema();
             for (auto& field : out) {
+                if (field.nulls == Nullability::Never) {
+                    continue;  // asserted, and checked
+                }
                 if (const auto* from_input = input.find(field.name)) {
                     field.nulls = from_input->nulls;
                 }

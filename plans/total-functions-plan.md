@@ -1036,6 +1036,31 @@ ungrouped, would stop compiling. Staged:
      that compile or fail in codegen.
    - Tests: `test_no_answer.cpp` "a generator's column is never null" and
      "an ungrouped statistic over enough present rows has its values".
+4d. **Done (2026-12-12).** Nullable column types: `T?` in a schema field
+   (typed `let`, `as`, fn parameter/return, reader return schema). Unmarked
+   asserts the column holds no null and is CHECKED: an error naming the
+   column and first null row, like a wrong-type column. The assertion is a
+   `Nullability::Never` proof for everything downstream, so aggregates over a
+   declared column need no `default =` (decided with the user: unmarked is
+   non-null, a breaking default; a violation is an error, not poison).
+   - Where: lexer `?` (`TokenKind::Question`), `parser::SchemaField::nullable`,
+     `to_ir_schema_fields` (`nulls`), `infer_schema` Ascribe (asserted fields
+     are `Never`), `check_ascriptions` (settled statically only where the
+     input already proves it), the runtime check in `materialized_node.cpp`,
+     and the emitter (`ibex::ir::Nullability::Never` in the emitted field).
+   - A reader's declared return schema stays `Maybe` in `build_source_schemas`
+     (names and types are trusted, nullability is not), so the ascription it
+     is wrapped in runs the check.
+   - The REPL's lazy sources now carry `lazy_schema_info` (footer
+     `null_count == 0` => `Never`) into `build_lower_context`, so an
+     unmarked ascription over a Parquet source is settled from the footer and
+     the source stays lazy (PDS-H sources: no decode).
+   - Migrated: tests that ascribe nullable data (`test_join.cpp` null keys,
+     the lazy-source laziness tests) write `?`; `q01`, `q02`, `q17` shed three
+     `default = null`s (outputs identical to the release binary).
+   - Not yet: a source with no null statistics (a CSV, a Parquet written
+     without stats) decodes each unmarked ascribed column once to check it;
+     the check is O(rows) per column, word-wise would be faster.
 5. The list plan picks this up: `list_first(xs)` etc. need `default` unless
    the list facts prove non-emptiness.
 6. Migration step 3.

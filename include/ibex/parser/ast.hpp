@@ -61,6 +61,10 @@ struct SchemaField {
     ScalarType type = ScalarType::Int64;
     /// Set exactly when `type` is `Decimal`.
     std::optional<DecimalType> decimal = std::nullopt;
+    /// Written `T?`: the column may hold nulls. Unmarked, the declaration
+    /// asserts it holds none, and a null in the data is an error where the
+    /// declaration is checked (SPEC.md 3.6).
+    bool nullable = false;
 };
 
 struct SchemaType {

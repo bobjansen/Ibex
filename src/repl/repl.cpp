@@ -3787,7 +3787,7 @@ auto build_lower_context(const runtime::TableRegistry& tables, const LazyTableRe
         context.source_schemas.insert_or_assign(name, materialized_schema_info(table));
     }
     for (const auto& [name, lazy] : lazy_tables) {
-        context.source_schemas.insert_or_assign(name, table_schema_info(lazy->schema()));
+        context.source_schemas.insert_or_assign(name, lazy_schema_info(*lazy));
     }
     // A plan binding is inlined where it is read: the lowerer clones it at each
     // reference, so the whole query is planned as one.

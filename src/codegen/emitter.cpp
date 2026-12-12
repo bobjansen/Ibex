@@ -1125,6 +1125,9 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 } else {
                     *out_ << "std::nullopt";
                 }
+                if (field.nulls == ir::Nullability::Never) {
+                    *out_ << ", ibex::ir::Nullability::Never";
+                }
                 *out_ << "}";
             }
             *out_ << "}, " << (asc.open() ? "true" : "false") << ", "

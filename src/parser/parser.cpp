@@ -3070,8 +3070,11 @@ class Parser {
                     }
                     return std::nullopt;
                 }
-                fields.push_back(SchemaField{
-                    .name = std::move(*name), .type = scalar->type, .decimal = scalar->decimal});
+                const bool nullable = match(TokenKind::Question);
+                fields.push_back(SchemaField{.name = std::move(*name),
+                                             .type = scalar->type,
+                                             .decimal = scalar->decimal,
+                                             .nullable = nullable});
             } while (match(TokenKind::Comma) && !check(TokenKind::RBrace));
         }
         if (!consume(TokenKind::RBrace, "expected '}' after schema type")) {

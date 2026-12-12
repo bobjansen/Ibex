@@ -388,6 +388,9 @@ Postfix operators bind tighter than all prefix and infix operators.
 Join expressions (`A join B on key`, etc.) have **lower precedence** than all
 binary operators and associate **left**.
 
+A `?` directly after a scalar type in a schema field (`px: Float64?`) marks the
+column nullable (Section 3.6). It is not an operator and appears nowhere else.
+
 ### 2.6 Case Expressions
 
 `case` chooses the value from the first matching arm. A searched case uses a
@@ -1099,6 +1102,28 @@ permitted in the input and never kept. An ascription with no fields
 let trades = csv::read("trades.csv") as DataFrame<{ date: Date, px: Float64 }>;
 ```
 
+**Nullability.** A field type may end in `?` (`px: Float64?`): the column may
+hold nulls. A field written **without** `?` asserts that the column holds no
+null, and the assertion is checked: a null in such a column is an error that
+names the column and the first row (`schema ascription: column 'px' is declared
+non-null but row 17 is null`), the same as a missing or wrong-type column. A
+source whose metadata already counts no nulls in the column (a Parquet footer's
+`null_count`) settles the check without reading the data, and an input that is
+already proved null-free needs no check. What the check buys is a proof: a
+column declared without `?` is never null for everything downstream, so a call
+over it that would otherwise need `default =` does not (Section 7.1). Write `?`
+for a column that really can be null, and for one you do not want checked.
+
+```
+let trades = csv::read("trades.csv") as DataFrame<{ date: Date, px: Float64? }>;
+trades[select { hi = max(px, default = null) }, by date];   // px may be null
+```
+
+The same applies wherever a table type is declared: a typed `let`, a function's
+parameter and return types, and a reader's declared return schema. Of these a
+reader's declaration is checked like an ascription: its columns are checked
+against the data at the call unless the source's metadata settles it.
+
 The purpose is to recover a statically known schema at a boundary where it would
 otherwise be unknown. Sources such as `csv::read` produce a `DataFrame` with an
 implementation-inferred (statically unknown) schema; ascribing a schema lets the
@@ -1130,7 +1155,9 @@ columns), so a call like `read_typed(...)[select { typo }]` is checked
 statically against the declared columns. Like an ascription, the declaration
 also **narrows** the call's result to the listed columns, `*` or not: a column
 the reader yields beyond its declaration cannot be named, so it is not kept.
-The declaration is trusted rather than checked against the data.
+The declaration's column names and types are trusted rather than checked
+against the data; its nullability is not: a column declared without `?` is
+checked for nulls, as in an ascription.
 
 The runtime check and the narrowing are enforced on every execution path: the
 REPL statement by statement, the whole-script planner, and generated C++ (the
@@ -3163,7 +3190,7 @@ the result is null there, as before. The proofs are:
 
 | The call | Has an answer when |
 |---|---|
-| `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, a generator such as `rand_normal`, `seq` or `rep` over present arguments, ...) **and** its group is never empty |
+| `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, a generator such as `rand_normal`, `seq` or `rep` over present arguments, a column declared without `?` in a schema (Section 3.6), ...) **and** its group is never empty |
 | the same, as `rolling_*` | its column is never null (a window holds its own row) |
 | `std`, `skew`, `kurtosis`, `cov` | ungrouped, every column it reads is never null, and the input provably has at least 2 (3, 4, 2) rows (a `Table(n)` or literal table, through operators that keep every row) |
 | `corr`, the same per group, and the rolling forms | never proved: a group's size is unknown, and `corr` has no answer for a constant side |

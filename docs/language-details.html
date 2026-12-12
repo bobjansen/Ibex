@@ -262,6 +262,38 @@ prices[
         </div>
       </div>
 
+      <!-- Nullability of declared columns -->
+      <div class="tour-item">
+        <div class="tour-text">
+          <span class="tour-tag">Nulls</span>
+          <h3>Say which columns may be null</h3>
+          <p>
+            A declared schema marks a nullable column with <code>?</code>. A
+            column written without it asserts that it holds no null, and the
+            assertion is <strong>checked</strong>: a null there is an error
+            naming the column and the row. A source whose metadata counts no
+            nulls (a Parquet footer) settles the check without reading the data.
+          </p>
+          <p>
+            What it buys is proof. An aggregate over a column that cannot be
+            null has an answer for every group, so it needs no
+            <code>default =</code>.
+          </p>
+        </div>
+        <div class="tour-code">
+<pre><code>let typed = readings <span class="kw">as</span> DataFrame&lt;{
+    sensor: String,
+    temp: Float64?,   <span class="cm">// may be null</span>
+    hum: Float64      <span class="cm">// checked: never null</span>
+}&gt;;
+
+typed[<span class="kw">select</span> {
+    avg_temp = <span class="fn-name">mean</span>(temp, default = null),
+    avg_hum  = <span class="fn-name">mean</span>(hum)
+}, <span class="kw">by</span> sensor];</code></pre>
+        </div>
+      </div>
+
       <!-- 2. Aggregate -->
       <div class="tour-item">
         <div class="tour-text">

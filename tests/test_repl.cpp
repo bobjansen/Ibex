@@ -1053,10 +1053,11 @@ namespace {
 /// plan actually reads. Column `a` is {1,2,3}, column `b` is {10,20,30}.
 auto register_recording_lazy_source(
     ibex::runtime::ExternRegistry& registry, std::vector<std::vector<std::string>>& decode_calls,
-    std::vector<std::optional<ibex::runtime::Selection>>* decode_selections = nullptr) -> void {
+    std::vector<std::optional<ibex::runtime::Selection>>* decode_selections = nullptr,
+    bool report_no_nulls = false) -> void {
     registry.register_lazy_table(
         "read_fake",
-        [&decode_calls, decode_selections](const ibex::runtime::ExternArgs&)
+        [&decode_calls, decode_selections, report_no_nulls](const ibex::runtime::ExternArgs&)
             -> std::expected<ibex::runtime::LazyTablePtr, std::string> {
             ibex::runtime::Table schema;
             schema.add_column("a", ibex::Column<std::int64_t>{});
@@ -1085,7 +1086,10 @@ auto register_recording_lazy_source(
                     }
                     table.logical_rows = rows.size();
                     return table;
-                });
+                },
+                report_no_nulls ? ibex::runtime::SourceColumnStats{{"a", {.null_count = 0}},
+                                                                   {"b", {.null_count = 0}}}
+                                : ibex::runtime::SourceColumnStats{});
         });
 }
 
@@ -1443,7 +1447,7 @@ extern fn read_fake() -> DataFrame from "fake.hpp";
 extern fn capture(df: DataFrame) -> Int from "fake.hpp";
 
 let force_statement_path: Int64 = 1;
-let input = read_fake() as DataFrame<{ a: Int64, b: Int64 }>;
+let input = read_fake() as DataFrame<{ a: Int64?, b: Int64? }>;
 let result = collect(input[filter a > 1, select { n = count() }]);
 capture(result);
 result;
@@ -1467,6 +1471,54 @@ let input = read_fake() as DataFrame<{ a: String }>;
 )";
     CHECK_FALSE(ibex::repl::execute_script(mistyped, registry));
     CHECK(decode_calls.empty());
+}
+
+TEST_CASE("REPL ascription without ? stays lazy when the source counts no nulls",
+          "[repl][lazy][ascribe]") {
+    // Declared non-null is a checked proof. A source whose metadata counts no
+    // nulls settles it without decoding, so the columns the query does not
+    // read are still not read.
+    ibex::runtime::ExternRegistry registry;
+    std::vector<std::vector<std::string>> decode_calls;
+    std::vector<std::int64_t> captured;
+    register_recording_lazy_source(registry, decode_calls, nullptr, /*report_no_nulls=*/true);
+    register_int_capture(registry, "n", captured);
+
+    const char* src = R"(
+extern fn read_fake() -> DataFrame from "fake.hpp";
+extern fn capture(df: DataFrame) -> Int from "fake.hpp";
+
+let force_statement_path: Int64 = 1;
+let input = read_fake() as DataFrame<{ a: Int64, b: Int64 }>;
+let result = collect(input[filter a > 1, select { n = count() }]);
+capture(result);
+result;
+)";
+    REQUIRE(ibex::repl::execute_script(src, registry));
+    REQUIRE(captured == std::vector<std::int64_t>{2});
+    REQUIRE(decode_calls == std::vector<std::vector<std::string>>{{"a"}});
+}
+
+TEST_CASE("an ascribed column without ? must hold no null", "[repl][ascribe]") {
+    ibex::runtime::ExternRegistry registry;
+    const char* nullable = R"(
+let t = Table { x = [1, null, 3], y = [1, 2, 3] };
+let u = t as DataFrame<{ x: Int64?, y: Int64 }>;
+u[select { n = count() }];
+)";
+    CHECK(ibex::repl::execute_script(nullable, registry));
+    // The same data declared non-null is refused, naming the column and row.
+    const char* declared = R"(
+let t = Table { x = [1, null, 3], y = [1, 2, 3] };
+let u = t as DataFrame<{ x: Int64, y: Int64 }>;
+u[select { n = count() }];
+)";
+    CHECK_FALSE(ibex::repl::execute_script(declared, registry));
+    const auto result =
+        ibex::repl::ReplSession(ibex::repl::ReplConfig{}, registry).execute(declared);
+    CHECK_FALSE(result.ok);
+    CHECK(result.error.find("column 'x' is declared non-null but row 1 is null") !=
+          std::string::npos);
 }
 
 TEST_CASE("REPL typed let of a lazy source stays lazy and checks the schema", "[repl][lazy]") {
@@ -3281,7 +3333,7 @@ TEST_CASE("REPL wildcard ascription survives the IR clone", "[repl][lazy][planne
 
     const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
-let rows = read_fake() as DataFrame<{ a: Int, * }>;
+let rows = read_fake() as DataFrame<{ a: Int?, * }>;
 rows[select { n = count() }];
 )";
     CHECK(capture_planner_line(source, registry) == "planner: whole-script");
@@ -3301,7 +3353,7 @@ TEST_CASE("REPL wildcard ascription does not materialize what it only asserts",
     SECTION("only the asserted column is decoded, not the whole source") {
         const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
-let rows = read_fake() as DataFrame<{ a: Int, * }>;
+let rows = read_fake() as DataFrame<{ a: Int?, * }>;
 rows[select { n = count() }];
 )";
         REQUIRE(ibex::repl::execute_script(source, registry));
@@ -3316,7 +3368,7 @@ rows[select { n = count() }];
         // actually reads: here, count(), which reads nothing.
         const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
-let rows = read_fake() as DataFrame<{ a: Int, b: Int }>;
+let rows = read_fake() as DataFrame<{ a: Int?, b: Int? }>;
 rows[select { n = count() }];
 )";
         REQUIRE(ibex::repl::execute_script(source, registry));
@@ -3328,7 +3380,7 @@ rows[select { n = count() }];
     SECTION("an ascription permits an unlisted physical column") {
         const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
-let rows = read_fake() as DataFrame<{ a: Int }>;
+let rows = read_fake() as DataFrame<{ a: Int? }>;
 rows[select { n = count() }];
 )";
         REQUIRE(ibex::repl::execute_script(source, registry));

@@ -1092,6 +1092,22 @@ TEST_CASE("emitter: ascription emits a validating ops::ascribe call", "[codegen]
     CHECK(contains(out, ", false, true)"));  // exact, narrowing
 }
 
+TEST_CASE("emitter: an asserted non-null field is emitted so the program checks it", "[codegen]") {
+    ir::Builder b;
+    auto asc =
+        b.ascribe({ir::SchemaField{
+                       .name = "a", .type = ir::ColumnType::Int64, .nulls = ir::Nullability::Never},
+                   ir::SchemaField{.name = "b", .type = ir::ColumnType::Float64}},
+                  /*open=*/false, /*narrows=*/true);
+    asc->add_child(make_source(b, "iris.csv"));
+    auto out = emit_to_string(*asc);
+    CHECK(contains(
+        out,
+        R"(ibex::ir::SchemaField{"a", ibex::ir::ColumnType::Int64, ibex::ir::Nullability::Never})"));
+    // The field that asserts nothing keeps the plain form.
+    CHECK(contains(out, R"(ibex::ir::SchemaField{"b", ibex::ir::ColumnType::Float64})"));
+}
+
 TEST_CASE("emitter: wildcard ascription emits open=true", "[codegen]") {
     ir::Builder b;
     auto asc = b.ascribe({ir::SchemaField{.name = "a", .type = ir::ColumnType::Int64}},

@@ -558,6 +558,22 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     return std::unexpected("schema ascription: column '" + field.name +
                                            "' has the wrong type");
                 }
+                if (field.nulls == ir::Nullability::Never) {
+                    // Declared without `?`: the declaration is what proves the
+                    // column null-free downstream, so a null here is an error.
+                    const auto* entry = t.find_entry(field.name);
+                    if (entry != nullptr && entry->validity.has_value()) {
+                        const auto& bits = *entry->validity;
+                        for (std::size_t row = 0; row < bits.size(); ++row) {
+                            if (!bits[row]) {
+                                return std::unexpected("schema ascription: column '" + field.name +
+                                                       "' is declared non-null but row " +
+                                                       std::to_string(row) + " is null; write `" +
+                                                       field.name + ": T?` to allow nulls");
+                            }
+                        }
+                    }
+                }
             }
             return narrowed(t);
         }

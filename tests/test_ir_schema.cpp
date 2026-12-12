@@ -966,14 +966,31 @@ TEST_CASE("schema: a semi join keeps the left's proofs and an anti join its key"
     CHECK(nulls_of(a, "lv") == Nullability::Never);
 }
 
-TEST_CASE("schema: an ascription asserts nothing and erases nothing", "[ir][schema]") {
-    // There is no surface syntax to ascribe nullability with, so the ascription
-    // adds no proof -- but it is an identity on the data, so it must not take
-    // away the one its input arrived with either.
-    auto s = schema_of("t as DataFrame<{ a: Int64, b: Float64 }>;", nullable_sources());
+TEST_CASE("schema: an ascription with `?` asserts nothing and erases nothing", "[ir][schema]") {
+    // `T?` makes no claim about nulls -- but the ascription is an identity on
+    // the data, so it must not take away the proof its input arrived with.
+    auto s = schema_of("t as DataFrame<{ a: Int64?, b: Float64? }>;", nullable_sources());
     REQUIRE(s.is_known());
     CHECK(nulls_of(s, "a") == Nullability::Never);
     CHECK(nulls_of(s, "b") == Nullability::Maybe);
+}
+
+TEST_CASE("schema: an unmarked ascribed column is asserted non-null", "[ir][schema]") {
+    // Without `?` the ascription asserts the column holds no null, and checks
+    // it, so the column is proved whatever the input could say.
+    auto s = schema_of("t as DataFrame<{ a: Int64, b: Float64 }>;", nullable_sources());
+    REQUIRE(s.is_known());
+    CHECK(nulls_of(s, "a") == Nullability::Never);
+    CHECK(nulls_of(s, "b") == Nullability::Never);
+
+    // The assertion is settled before execution only where the input already
+    // proves it; `b` is not proved by `nullable_sources`, so the data is checked.
+    auto tree = lowered_of("t as DataFrame<{ a: Int64, b: Float64 }>;");
+    REQUIRE(ibex::ir::check_ascriptions(*tree, nullable_sources()).has_value());
+    CHECK_FALSE(static_cast<const ibex::ir::AscribeNode&>(*tree).checked());
+    auto proved = lowered_of("t as DataFrame<{ a: Int64 }>;");
+    REQUIRE(ibex::ir::check_ascriptions(*proved, nullable_sources()).has_value());
+    CHECK(static_cast<const ibex::ir::AscribeNode&>(*proved).checked());
 }
 
 TEST_CASE("schema: a literal column is null-free", "[ir][schema]") {
@@ -1196,7 +1213,7 @@ TEST_CASE("schema: a cross join preserves both sides' proofs", "[ir][schema]") {
 
 TEST_CASE("fuse_checked_ascriptions: a checked Ascribe(Scan) fuses into a bare Scan",
           "[ir][schema][fuse_checked_ascriptions]") {
-    auto tree = lowered_of("t as DataFrame<{ a: Int64, b: Float64 }>;");
+    auto tree = lowered_of("t as DataFrame<{ a: Int64?, b: Float64? }>;");
     REQUIRE(tree->kind() == ibex::ir::NodeKind::Ascribe);
     auto ok = ibex::ir::check_ascriptions(*tree, base_sources());
     REQUIRE(ok.has_value());
@@ -1239,7 +1256,7 @@ TEST_CASE("fuse_checked_ascriptions: a checked ascription over a non-Scan child 
     // bare source name -- here `base` is a Filter over the scan. The rule is
     // deliberately narrow to the direct Ascribe(Scan) shape, so this must
     // survive fusion unchanged even though the ascription itself is checked.
-    auto tree = lowered_of("t[filter a > 0] as DataFrame<{ a: Int64, b: Float64, c: String }>;");
+    auto tree = lowered_of("t[filter a > 0] as DataFrame<{ a: Int64?, b: Float64?, c: String? }>;");
     REQUIRE(tree->kind() == ibex::ir::NodeKind::Ascribe);
     auto ok = ibex::ir::check_ascriptions(*tree, base_sources());
     REQUIRE(ok.has_value());
@@ -1257,8 +1274,8 @@ TEST_CASE("fuse_checked_ascriptions: infer_schema is unchanged by fusion",
     // Highest-risk correctness surface: every schema-aware pass depends on
     // infer_schema, so a fused Scan must report byte-identical field names,
     // types and nullability to what the pre-fusion Ascribe(Scan) tree did.
-    auto pre = lowered_of("t as DataFrame<{ a: Int64, b: Float64 }>;");
-    auto post = lowered_of("t as DataFrame<{ a: Int64, b: Float64 }>;");
+    auto pre = lowered_of("t as DataFrame<{ a: Int64?, b: Float64? }>;");
+    auto post = lowered_of("t as DataFrame<{ a: Int64?, b: Float64? }>;");
     REQUIRE(ibex::ir::check_ascriptions(*post, nullable_sources()).has_value());
     post = ibex::ir::fuse_checked_ascriptions(std::move(post));
     REQUIRE(post->kind() == ibex::ir::NodeKind::Scan);

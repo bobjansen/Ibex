@@ -344,6 +344,9 @@ auto tokenize(std::string_view source) -> std::vector<Token> {
             case '~':
                 add_token(TokenKind::Tilde, token_start, 1, token_line, token_column);
                 continue;
+            case '?':
+                add_token(TokenKind::Question, token_start, 1, token_line, token_column);
+                continue;
             case '.':
                 add_token(TokenKind::Dot, token_start, 1, token_line, token_column);
                 continue;

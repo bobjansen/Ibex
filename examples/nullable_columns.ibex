@@ -1,0 +1,22 @@
+// Which columns may hold nulls
+//
+// A declared schema says it per column. `Float64` asserts the column holds no
+// null, and the declaration is checked against the data: a null there is an
+// error, naming the column and the row. `Float64?` allows nulls.
+//
+// What the declaration buys is proof. `mean(hum)` has an answer for every
+// group because `hum` is declared non-null, so it needs no `default =`;
+// `temp` may be null, so its mean states what a group with no reading gives.
+
+let readings = Table {
+    sensor = ["a", "a", "b", "b"],
+    temp   = [20.5, null, null, null],
+    hum    = [40.0, 41.0, 39.5, 38.0]
+};
+
+let typed = readings as DataFrame<{ sensor: String, temp: Float64?, hum: Float64 }>;
+
+typed[select {
+    avg_temp = mean(temp, default = null),
+    avg_hum  = mean(hum)
+}, by sensor, order sensor];

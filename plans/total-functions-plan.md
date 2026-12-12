@@ -56,7 +56,8 @@ Each class needs a different treatment.
 | list plan: `list_first`, `list_last`, `list_min`, `list_max`, `get(xs, i)` | empty list, index out of range | null (as proposed) |
 
 `count`, `count_distinct` and `count()` are total and stay as they are.
-(`sum` is not: SPEC §3 gives null for a group with no valid observations.)
+(`sum` was not: SPEC §3 gave null for a group with no valid observations.
+Since 2026-12-12 it is total: 0 over no values; see step 4b.)
 
 ### B. IEEE special values
 
@@ -979,6 +980,25 @@ ungrouped, would stop compiling. Staged:
    - Not yet: migrating those scripts (examples, benchmarks, docs) to state
      their defaults; the Python and R frontends should emit
      `default = null` where their SQL/dplyr semantics are the contract.
+4b. **Done (2026-12-12).** `sum` is total: `0` (of its result type, so
+   `0.0` and a Decimal 0 too) for an empty or all-null group, in every route,
+   and `rolling_sum` for a window with no value. Chosen over keeping SQL's
+   null; 35 of the 89 measured warnings were sums. Measured again the same
+   way: 53 warnings in 20 scripts (was 89 in 36).
+   - Where: `zero_fill_sums` on `aggregate_table`'s result (the materializing
+     kernels, grouped update's broadcast, resample, scalar sums) and on the
+     streaming/fused aggregate operators (`ZeroFillSumsOperator`), the
+     global-of-empty row, the native grouped update reduction, and the
+     rolling kernel. A poisoned group stays poisoned: 0 is for no values,
+     not for a value that failed.
+   - `agg_nullability`: a sum is Never null; the no-answer check no longer
+     warns on `sum`/`rolling_sum`; `default =` on them is refused, as on
+     `count` ("always has an answer (0 over no values)").
+   - The Python bridge's `nullable_sum` (Polars' null-when-empty sum) is
+     `__ibex_null_if_none(sum(x), count(x))`, a new internal builtin; its
+     plain `sum` no longer needs `coalesce(.., 0)`. The R backend already
+     required `na.rm = TRUE`, whose R result over no values is 0, which
+     Ibex now matches.
 5. The list plan picks this up: `list_first(xs)` etc. need `default` unless
    the list facts prove non-emptiness.
 6. Migration step 3.

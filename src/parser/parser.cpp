@@ -2025,8 +2025,7 @@ class Parser {
     /// The aggregates, and the rolling ones, whose "no answer" is their null
     /// result.
     static auto default_takes_effect(std::string_view callee) -> bool {
-        static constexpr std::array<std::string_view, 26> kNullWithoutAnswer{"sum",
-                                                                             "mean",
+        static constexpr std::array<std::string_view, 24> kNullWithoutAnswer{"mean",
                                                                              "min",
                                                                              "max",
                                                                              "sql_min",
@@ -2041,7 +2040,6 @@ class Parser {
                                                                              "cov",
                                                                              "corr",
                                                                              "ewma",
-                                                                             "rolling_sum",
                                                                              "rolling_mean",
                                                                              "rolling_min",
                                                                              "rolling_max",
@@ -2065,6 +2063,9 @@ class Parser {
         if (callee == "count" || callee == "count_distinct") {
             return name + " always has an answer (0 for no rows), so it takes no 'default ='";
         }
+        if (callee == "sum" || callee == "rolling_sum") {
+            return name + " always has an answer (0 over no values), so it takes no 'default ='";
+        }
         if (callee == "rolling_count" || callee == "rolling_first" || callee == "rolling_last") {
             return name +
                    " always has an answer (its window holds the current row), so it "
@@ -2083,7 +2084,8 @@ class Parser {
     static auto default_is_refused(std::string_view callee) -> bool {
         return ir::builtin_function_info(callee) != nullptr || callee == "lag" ||
                callee == "lead" || callee == "count" || callee == "count_distinct" ||
-               callee == "first_null" || callee == "last_null" || callee == "corr_or_nan";
+               callee == "sum" || callee == "rolling_sum" || callee == "first_null" ||
+               callee == "last_null" || callee == "corr_or_nan";
     }
 
     /// Parse `[expr, expr, ...]` — an array literal (column vector).

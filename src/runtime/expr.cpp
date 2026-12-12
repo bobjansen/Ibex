@@ -2232,6 +2232,47 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             });
         m.emplace("null_if_not_finite", m.at("null_if_nan"));
 
+        // `__ibex_null_if_none(value, count)`: `value`, or null where `count`
+        // is 0. The Python and R frontends write `sum(x)` as
+        // `__ibex_null_if_none(sum(x), count(x))` where their contract is
+        // SQL's null sum of no values; Ibex's own sum of no values is 0.
+        m.emplace("__ibex_null_if_none",
+                  BuiltinFn{
+                      .min_args = 2,
+                      .max_args = 2,
+                      .null_policy = NullPolicy::Handles,
+                      .infer = [](std::string_view name, const std::vector<ExprType>& a) -> IT {
+                          if (a.size() != 2 || a[1] != ExprType::Int) {
+                              return std::unexpected(std::string(name) +
+                                                     ": expected (value, Int64 count)");
+                          }
+                          return a[0];
+                      },
+                      .exec = ScalarExec{.eval = [](std::string_view name,
+                                                    const std::vector<ScalarValue>& a) -> IV {
+                          const auto* count = std::get_if<std::int64_t>(&a[1]);
+                          if (count == nullptr && !std::holds_alternative<NullScalar>(a[1])) {
+                              return std::unexpected(std::string(name) + ": count must be Int64");
+                          }
+                          if (count != nullptr && *count != 0) {
+                              return a[0];
+                          }
+                          if (std::holds_alternative<NullScalar>(a[0])) {
+                              return a[0];
+                          }
+                          if (std::holds_alternative<std::int64_t>(a[0])) {
+                              return ScalarValue{NullScalar{ScalarKind::Int}};
+                          }
+                          if (std::holds_alternative<double>(a[0])) {
+                              return ScalarValue{NullScalar{ScalarKind::Double}};
+                          }
+                          if (const auto* dec = std::get_if<DecimalValue>(&a[0])) {
+                              return ScalarValue{NullScalar{ScalarKind::Decimal, dec->type}};
+                          }
+                          return std::unexpected(std::string(name) + ": value must be numeric");
+                      }},
+                  });
+
         // coalesce(a, b, ...): first non-null argument, per row. The column
         // kernel lives in filter.cpp because its arguments are arbitrary
         // expressions evaluated through eval_value_vec.

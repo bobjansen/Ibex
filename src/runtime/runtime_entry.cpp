@@ -755,6 +755,36 @@ auto build_physical_join(const physical::Plan& plan, const ir::Node& node,
 /// An aggregate with no `by` yields one row even over an empty input (see
 /// `global_aggregate_of_empty`). The streaming kernels end such a stream with
 /// only zero-row schema chunks; this appends the row, typed from that schema.
+/// A sum over no values is 0 (SPEC §3): the streaming and fused aggregate
+/// kernels leave such a group null, and this turns it into 0 on the way out.
+class ZeroFillSumsOperator final : public Operator {
+   public:
+    ZeroFillSumsOperator(OperatorPtr child, const std::vector<ir::AggSpec>* aggregations)
+        : child_(std::move(child)), aggregations_(aggregations) {}
+
+    auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+        auto chunk = child_->next();
+        if (chunk.has_value() && chunk->has_value()) {
+            zero_fill_sums((*chunk)->columns, *aggregations_);
+        }
+        return chunk;
+    }
+
+   private:
+    OperatorPtr child_;
+    const std::vector<ir::AggSpec>* aggregations_;
+};
+
+auto zero_filling_sums(OperatorPtr op, const std::vector<ir::AggSpec>& aggregations)
+    -> OperatorPtr {
+    if (std::ranges::none_of(aggregations, [](const ir::AggSpec& spec) {
+            return spec.func == ir::AggFunc::Sum && !spec.is_count;
+        })) {
+        return op;
+    }
+    return std::make_unique<ZeroFillSumsOperator>(std::move(op), &aggregations);
+}
+
 class OneGroupIfUngroupedOperator final : public Operator {
    public:
     OneGroupIfUngroupedOperator(OperatorPtr child, const std::vector<ir::AggSpec>* aggregations)
@@ -1108,10 +1138,15 @@ auto build_operator_from_physical_plan(const physical::Plan& plan, const ir::Nod
         physical::note_map_pipeline_executed();
         auto op = build_physical_aggregate(plan, node, registry, scalars, externs, exec, model_out);
         const auto& agg = ir::node_cast<ir::AggregateNode>(node);
-        if (!op.has_value() || !agg.group_by().empty()) {
+        if (!op.has_value()) {
             return op;
         }
-        return std::make_unique<OneGroupIfUngroupedOperator>(std::move(*op), &agg.aggregations());
+        auto filled = zero_filling_sums(std::move(*op), agg.aggregations());
+        if (!agg.group_by().empty()) {
+            return filled;
+        }
+        return std::make_unique<OneGroupIfUngroupedOperator>(std::move(filled),
+                                                             &agg.aggregations());
     }
     if (plan.join.describes) {
         physical::note_map_pipeline_executed();
@@ -1533,8 +1568,13 @@ auto build_pipeline_source(const physical::Plan& pipeline, const TableRegistry& 
     }
     const auto build = [&] {
         physical::note_map_pipeline_executed();
-        return physical_executor_detail::build_physical_aggregate(
+        auto op = physical_executor_detail::build_physical_aggregate(
             plan, node, registry, scalars, externs, exec, model_out, prefilter);
+        if (!op.has_value()) {
+            return op;
+        }
+        return std::expected<OperatorPtr, std::string>(physical_executor_detail::zero_filling_sums(
+            std::move(*op), ir::node_cast<ir::AggregateNode>(node).aggregations()));
     };
     std::expected<OperatorPtr, std::string> result;
     if (exec.execution_profile == nullptr) {

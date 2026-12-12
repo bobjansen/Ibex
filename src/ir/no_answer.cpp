@@ -29,7 +29,6 @@ auto agg_needs(const AggSpec& agg) -> Needs {
         return Needs::Nothing;
     }
     switch (agg.func) {
-        case AggFunc::Sum:
         case AggFunc::Min:
         case AggFunc::Max:
         case AggFunc::SqlMax:
@@ -46,6 +45,9 @@ auto agg_needs(const AggSpec& agg) -> Needs {
         case AggFunc::Cov:
         case AggFunc::Corr:
             return Needs::SeveralValues;
+        case AggFunc::Sum:
+            // 0 over no values (SPEC §3): always an answer.
+            return Needs::Nothing;
         case AggFunc::FirstNull:
         case AggFunc::LastNull:
             // A null first element is an answer, so only an empty input has
@@ -97,24 +99,11 @@ auto agg_name(const AggSpec& agg) -> std::string_view {
 
 /// A call in an expression that may have no answer, by name.
 auto call_needs(const CallExpr& call) -> Needs {
-    static constexpr std::array<std::string_view, 18> kOneValue{"sum",
-                                                                "mean",
-                                                                "min",
-                                                                "max",
-                                                                "sql_min",
-                                                                "sql_max",
-                                                                "first",
-                                                                "last",
-                                                                "median",
-                                                                "quantile",
-                                                                "ewma",
-                                                                "rolling_sum",
-                                                                "rolling_mean",
-                                                                "rolling_min",
-                                                                "rolling_max",
-                                                                "rolling_median",
-                                                                "rolling_quantile",
-                                                                "rolling_ewma"};
+    static constexpr std::array<std::string_view, 16> kOneValue{
+        "mean",         "min",         "max",         "sql_min",        "sql_max",
+        "first",        "last",        "median",      "quantile",       "ewma",
+        "rolling_mean", "rolling_min", "rolling_max", "rolling_median", "rolling_quantile",
+        "rolling_ewma"};
     static constexpr std::array<std::string_view, 8> kSeveral{
         "std",  "skew",        "kurtosis",     "cov",
         "corr", "rolling_std", "rolling_skew", "rolling_kurtosis"};

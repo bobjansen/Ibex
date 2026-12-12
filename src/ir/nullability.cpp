@@ -111,9 +111,10 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
 }
 
 auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) -> Nullability {
-    if (agg.func == AggFunc::Count || agg.func == AggFunc::CountDistinct) {
-        // A count. Nothing it reads can make it absent, and a group with no
-        // present values counts zero rather than null.
+    if (agg.func == AggFunc::Count || agg.func == AggFunc::CountDistinct ||
+        agg.func == AggFunc::Sum) {
+        // A count or a sum. Nothing it reads can make it absent: a group with
+        // no present values counts, and sums to, zero rather than null.
         return Nullability::Never;
     }
     if (!grouped) {
@@ -124,7 +125,6 @@ auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) 
         return Nullability::Maybe;
     }
     switch (agg.func) {
-        case AggFunc::Sum:
         case AggFunc::Min:
         case AggFunc::Max:
         case AggFunc::First:
@@ -150,6 +150,7 @@ auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) 
             return Nullability::Maybe;
         case AggFunc::Count:
         case AggFunc::CountDistinct:
+        case AggFunc::Sum:
             break;  // handled above
     }
     return Nullability::Maybe;

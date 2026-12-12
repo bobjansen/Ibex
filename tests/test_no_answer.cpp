@@ -50,8 +50,11 @@ TEST_CASE("an aggregate needs a default unless its column and group are proved",
     }
     // Statistics that need several values are never proved.
     CHECK(one_warning_about("t[select { s = std(y) }, by g];", "std(y)"));
-    // Totals need nothing.
+    // Totals need nothing: a count, and a sum (0 over no values).
     CHECK(warnings(std::string(kTable) + "t[select { n = count(), c = count(x) }, by g];").empty());
+    CHECK(warnings(std::string(kTable) + "t[select { s = sum(x) }, by g];").empty());
+    CHECK(warnings(std::string(kTable) + "t[filter g == 9][select { s = sum(x) }];").empty());
+    CHECK(warnings(std::string(kTable) + "t[update { s = sum(x) }, by g];").empty());
 }
 
 TEST_CASE("an ungrouped aggregate needs an input with a row", "[no_answer]") {

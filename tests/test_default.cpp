@@ -108,7 +108,7 @@ TEST_CASE("default = gives an aggregate's value where it has no answer", "[defau
 
     // Ungrouped over no rows, and in a grouped update.
     auto empty = run(std::string(kTable) +
-                     "t[filter g == 9][select { s = sum(x, default = 0), "
+                     "t[filter g == 9][select { s = max(x, default = 0), "
                      "c = corr(f, f, default = 0.0) }];");
     REQUIRE(empty.has_value());
     CHECK(values<std::int64_t>(*empty, "s") == std::vector<std::int64_t>{0});
@@ -322,4 +322,52 @@ TEST_CASE("an aggregate's default reaches a correlated subquery's missing keys",
                        "default = 0)];");
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().find("give the aggregate the default") != std::string::npos);
+}
+
+TEST_CASE("sum is total: 0 over no values, and it takes no default", "[default][sum]") {
+    const std::string table =
+        std::string(kTable) +
+        "let d = Table { g = [1, 2], v = [decimal\"1.25\", null] };\n"
+        "let ts = Table { ts = [1000000000, 2000000000, 3000000000], v = [1, null, 3] };\n";
+    // Grouped, over an all-null group.
+    auto grouped = run(table + "t[select { s = sum(x), sf = sum(f) }, by g][order { g }];");
+    REQUIRE(grouped.has_value());
+    CHECK(values<std::int64_t>(*grouped, "s") == std::vector<std::int64_t>{3, 0, 7});
+    CHECK(values<double>(*grouped, "sf") == std::vector<double>{4.0, 0.0, 4.0});
+    CHECK(nulls(*grouped, "s") == 0);
+    CHECK(nulls(*grouped, "sf") == 0);
+    // Ungrouped over no rows.
+    auto empty = run(table + "t[filter g == 9][select { s = sum(x), sf = sum(f) }];");
+    REQUIRE(empty.has_value());
+    CHECK(values<std::int64_t>(*empty, "s") == std::vector<std::int64_t>{0});
+    CHECK(values<double>(*empty, "sf") == std::vector<double>{0.0});
+    // A grouped update broadcasts the 0.
+    auto updated = run(table + "t[update { s = sum(x) }, by g][order { g }];");
+    REQUIRE(updated.has_value());
+    CHECK(values<std::int64_t>(*updated, "s") == std::vector<std::int64_t>{3, 3, 0, 7});
+    CHECK(nulls(*updated, "s") == 0);
+    // A Decimal sum is 0 of its type.
+    auto decimal = run(table + "d[select { s = sum(v) }, by g][order { g }];");
+    REQUIRE(decimal.has_value());
+    CHECK(nulls(*decimal, "s") == 0);
+    // A rolling window of only nulls sums to 0.
+    auto rolling =
+        run(table + "as_timeframe(ts, \"ts\")[window 1s, update { r = rolling_sum(v) }];");
+    REQUIRE(rolling.has_value());
+    CHECK(values<std::int64_t>(*rolling, "r") == std::vector<std::int64_t>{1, 0, 3});
+    CHECK(nulls(*rolling, "r") == 0);
+    // A poisoned input still poisons its group: 0 is for no values, not for
+    // a value that failed.
+    auto poisoned = run(table +
+                        "t[update { y = case { g == 2 => panic(\"bad\"), else => x } }]"
+                        "[select { s = sum(y) }, by g];");
+    REQUIRE_FALSE(poisoned.has_value());
+    CHECK(poisoned.error() == "panic: bad");
+    // `default =` has nothing to do, so it is refused like count's.
+    for (const char* call : {"sum(x, default = 0)", "rolling_sum(x, default = 0)"}) {
+        INFO(call);
+        auto refused = run(table + "t[select { s = " + call + " }, by g];");
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().find("always has an answer (0 over no values)") != std::string::npos);
+    }
 }

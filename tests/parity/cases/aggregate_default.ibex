@@ -7,7 +7,7 @@ let t = Table { g = [1, 1, 2, 3], x = [1, 2, null, 7], f = [1.5, 2.5, null, 4.0]
 let ts = Table { ts = [1000000000, 2000000000, 5000000000], v = [1, null, 3] };
 
 t[select { m = min(x, default = 0), s = std(f, default = -1.0), q = median(f, default = 0),
-           a = mean(x, default = null), e = sum(d, default = 0) }, by g][order { g }];
-t[filter g == 9][select { s = sum(x, default = 0), c = corr(f, f, default = 0.0) }];
+           a = mean(x, default = null), e = min(d, default = 0) }, by g][order { g }];
+t[filter g == 9][select { s = max(x, default = 0), c = corr(f, f, default = 0.0) }];
 t[update { m = max(x, default = -1) }, by g][order { g, x }];
-as_timeframe(ts, "ts")[resample 2s, select { s = sum(v, default = 0), m = mean(v, default = 0) }];
+as_timeframe(ts, "ts")[resample 2s, select { s = max(v, default = 0), m = mean(v, default = 0) }];

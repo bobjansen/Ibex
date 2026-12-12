@@ -1642,6 +1642,24 @@ let input: DataFrame<{ c: Int64 }> = read_fake();
     CHECK(decode_calls.empty());
 }
 
+TEST_CASE("REPL reuses a reader's validation cache for one statement", "[repl][lazy]") {
+    ibex::runtime::ExternRegistry registry;
+    std::vector<std::vector<std::string>> calls;
+    register_recording_lazy_source(registry, calls);
+    ibex::repl::ReplSession session({}, registry);
+    const auto result = session.execute(R"(
+extern fn read_fake() -> DataFrame<{ a: Int64, b: Int64? }> from "fake.hpp";
+let force_statement_path: Int64 = 1;
+let input = read_fake();
+let first_read = collect(input[select { s = sum(a) }]);
+let second_read = collect(input[select { s = sum(a) }]);
+second_read;
+)");
+    CHECK(session_int(result, "s") == 6);
+    // Validation feeds the first read. The second read needs a fresh decode.
+    CHECK(calls == std::vector<std::vector<std::string>>{{"a"}, {"a"}});
+}
+
 TEST_CASE("REPL typed let accepts a dictionary-encoded column as String", "[repl]") {
     // Readers dictionary-encode string columns (Parquet does); the language
     // type is still String. A typed `let` naming one used to be rejected.

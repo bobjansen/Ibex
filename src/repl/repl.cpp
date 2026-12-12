@@ -252,12 +252,11 @@ void rename_scans(ir::NodePtr& node, const std::map<std::string, std::string>& t
     }
 }
 
-/// Between statements: drop the `__let` aliases no plan binding scans any
-/// more, and every lazy source's decoded columns. A source's column cache
-/// saves work within one statement (a key proof and the scan after it, two
-/// scans of one binding); across statements it was memory nobody asked for
-/// -- `collect(...)` is how a session keeps a table.
-void end_statement(runtime::TableRegistry& tables, LazyTableRegistry& lazy_tables) {
+/// Drop unused plan aliases and decoded columns. A newly bound source may
+/// already have decoded columns to validate its schema. Let the following
+/// statement reuse those columns, then release them like any other scan.
+void end_statement(runtime::TableRegistry& tables, LazyTableRegistry& lazy_tables,
+                   const runtime::LazyTablePtr& newly_bound = {}) {
     std::set<std::string> scanned;
     for (const auto& [name, binding] : lazy_tables.plans) {
         collect_scan_names(*binding.plan, scanned);
@@ -272,7 +271,9 @@ void end_statement(runtime::TableRegistry& tables, LazyTableRegistry& lazy_table
                  : std::next(it);
     }
     for (const auto& [name, lazy] : lazy_tables) {
-        lazy->clear_cache();
+        if (lazy != newly_bound) {
+            lazy->clear_cache();
+        }
     }
 }
 /// Resource bindings (`let db = adbc::connect(...)`). Only statement-level code
@@ -5971,9 +5972,11 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
         LazyTableRegistry* lazy_tables;
         ~EndOfBatch() { end_statement(*tables, *lazy_tables); }
     } const end_of_batch{.tables = &tables, .lazy_tables = &lazy_tables};
+    // Never carry a binding's validation cache across batches.
+    runtime::LazyTablePtr newly_bound;
     for (std::size_t stmt_index = 0; stmt_index < statements.size(); ++stmt_index) {
         auto& stmt = statements[stmt_index];
-        end_statement(tables, lazy_tables);
+        end_statement(tables, lazy_tables, std::exchange(newly_bound, {}));
         // Statement-level interruption boundary: a Ctrl+C during a multi
         // statement batch (:load, script) stops before the next statement.
         if (runtime::interrupt_requested()) {
@@ -6179,7 +6182,8 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                         return false;
                     }
                     lazy_tables.erase(let_stmt.name);
-                    lazy_tables.insert_or_assign(let_stmt.name, std::move(lazy->value()));
+                    newly_bound = std::move(lazy->value());
+                    lazy_tables.insert_or_assign(let_stmt.name, newly_bound);
                     // A name lives in exactly one registry, so drop any binding
                     // this one shadows.
                     tables.erase(let_stmt.name);
@@ -6252,9 +6256,8 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                             return false;
                         }
                         lazy_tables.erase(let_stmt.name);
-                        lazy_tables.insert_or_assign(
-                            let_stmt.name,
-                            narrow_to_declared(std::move(lazy->value()), *let_stmt.type));
+                        newly_bound = narrow_to_declared(std::move(lazy->value()), *let_stmt.type);
+                        lazy_tables.insert_or_assign(let_stmt.name, newly_bound);
                         tables.erase(let_stmt.name);
                         scalars.erase(let_stmt.name);
                         columns.erase(let_stmt.name);

@@ -45,7 +45,7 @@ let relevant_lineitems = selected_parts join lineitem_raw[
 ] on p_partkey;
 
 let quantity_limits = relevant_lineitems[
-    select { quantity_limit = 0.2 * mean(l_quantity, default = null) },
+    select { quantity_limit = 0.2 * mean(l_quantity) },
     by { p_partkey }
 ];
 

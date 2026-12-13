@@ -252,12 +252,11 @@ void rename_scans(ir::NodePtr& node, const std::map<std::string, std::string>& t
     }
 }
 
-/// Between statements: drop the `__let` aliases no plan binding scans any
-/// more, and every lazy source's decoded columns. A source's column cache
-/// saves work within one statement (a key proof and the scan after it, two
-/// scans of one binding); across statements it was memory nobody asked for
-/// -- `collect(...)` is how a session keeps a table.
-void end_statement(runtime::TableRegistry& tables, LazyTableRegistry& lazy_tables) {
+/// Drop unused plan aliases and decoded columns. A newly bound source may
+/// already have decoded columns to validate its schema. Let the following
+/// statement reuse those columns, then release them like any other scan.
+void end_statement(runtime::TableRegistry& tables, LazyTableRegistry& lazy_tables,
+                   const runtime::LazyTablePtr& newly_bound = {}) {
     std::set<std::string> scanned;
     for (const auto& [name, binding] : lazy_tables.plans) {
         collect_scan_names(*binding.plan, scanned);
@@ -272,7 +271,9 @@ void end_statement(runtime::TableRegistry& tables, LazyTableRegistry& lazy_table
                  : std::next(it);
     }
     for (const auto& [name, lazy] : lazy_tables) {
-        lazy->clear_cache();
+        if (lazy != newly_bound) {
+            lazy->clear_cache();
+        }
     }
 }
 /// Resource bindings (`let db = adbc::connect(...)`). Only statement-level code
@@ -1132,6 +1133,9 @@ auto type_to_string(const parser::Type& type) -> std::string {
             out += schema.fields[i].name;
             out += ": ";
             out += scalar_type_name(schema.fields[i].type);
+            if (schema.fields[i].nullable) {
+                out += '?';
+            }
         }
         out += " }>";
         return out;
@@ -1867,6 +1871,48 @@ auto eval_series_literal(const parser::ArrayLiteralExpr& array,
     return SeriesLiteral{.column = std::move(out), .validity = std::move(validity)};
 }
 
+/// Reader declarations trust names and types, but must check non-null assertions.
+auto validate_non_null(const runtime::Table& table, const parser::Type& type)
+    -> std::optional<std::string> {
+    if (const auto* schema = std::get_if<parser::SchemaType>(&type.arg)) {
+        for (const auto& field : schema->fields) {
+            if (!field.nullable) {
+                if (const auto* entry = table.find_entry(field.name)) {
+                    if (auto error = runtime::non_null_error(*entry)) {
+                        return error;
+                    }
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+/// The empty schema table carries no proof. Read only the asserted columns
+/// whose metadata cannot settle the check, caching them for subsequent use.
+auto validate_lazy_non_null(runtime::LazyTable& lazy, const parser::Type& type)
+    -> std::optional<std::string> {
+    std::set<std::string> pending;
+    if (const auto* schema = std::get_if<parser::SchemaType>(&type.arg)) {
+        const auto& stats = lazy.column_stats();
+        for (const auto& field : schema->fields) {
+            const auto found = stats.find(field.name);
+            if (!field.nullable &&
+                (found == stats.end() || found->second.null_count != std::size_t{0})) {
+                pending.insert(field.name);
+            }
+        }
+    }
+    if (pending.empty()) {
+        return std::nullopt;
+    }
+    auto data = lazy.project(pending, command_exec());
+    if (!data) {
+        return std::move(data.error());
+    }
+    return validate_non_null(*data, type);
+}
+
 /// Validates that `table` satisfies the schema declared in `type`.
 /// All declared fields must be present with the correct type; extra columns are allowed.
 /// Returns nullopt on success, or an error message on failure.
@@ -1887,7 +1933,7 @@ auto validate_table_type(const runtime::Table& table, const parser::Type& type)
                    std::string(scalar_type_name(field.type)) + ")";
         }
     }
-    return std::nullopt;
+    return validate_non_null(table, type);
 }
 
 /// The columns a declared table type lists: what an ascription, a typed `let`
@@ -3787,7 +3833,7 @@ auto build_lower_context(const runtime::TableRegistry& tables, const LazyTableRe
         context.source_schemas.insert_or_assign(name, materialized_schema_info(table));
     }
     for (const auto& [name, lazy] : lazy_tables) {
-        context.source_schemas.insert_or_assign(name, table_schema_info(lazy->schema()));
+        context.source_schemas.insert_or_assign(name, lazy_schema_info(*lazy));
     }
     // A plan binding is inlined where it is read: the lowerer clones it at each
     // reference, so the whole query is planned as one.
@@ -3951,14 +3997,23 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                 return std::unexpected("lazy source declined and has no eager reader: " +
                                        call.callee);
             }
-            return narrow_to_declared(std::move(lazy.value()), decl.return_type)
-                ->materialize(command_exec());
+            auto data = narrow_to_declared(std::move(lazy.value()), decl.return_type)
+                            ->materialize(command_exec());
+            if (data) {
+                if (auto error = validate_non_null(*data, decl.return_type)) {
+                    return std::unexpected(std::move(*error));
+                }
+            }
+            return data;
         }
         auto result = fn->func(args);
         if (!result) {
             return std::unexpected(result.error());
         }
         if (auto* table = std::get_if<runtime::Table>(&result.value())) {
+            if (auto error = validate_non_null(*table, decl.return_type)) {
+                return std::unexpected(std::move(*error));
+            }
             // A declared return schema narrows the result to its listed columns.
             return narrow_to_declared(std::move(*table), decl.return_type);
         }
@@ -4668,6 +4723,9 @@ auto try_bind_lazy_source(parser::Expr& expr, runtime::TableRegistry& tables,
         return lazy;
     }
     // A declared return schema narrows the source to its listed columns.
+    if (auto error = validate_lazy_non_null(**lazy, decl->second.return_type)) {
+        return std::unexpected(std::move(*error));
+    }
     return narrow_to_declared(std::move(lazy.value()), decl->second.return_type);
 }
 
@@ -5914,9 +5972,11 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
         LazyTableRegistry* lazy_tables;
         ~EndOfBatch() { end_statement(*tables, *lazy_tables); }
     } const end_of_batch{.tables = &tables, .lazy_tables = &lazy_tables};
+    // Never carry a binding's validation cache across batches.
+    runtime::LazyTablePtr newly_bound;
     for (std::size_t stmt_index = 0; stmt_index < statements.size(); ++stmt_index) {
         auto& stmt = statements[stmt_index];
-        end_statement(tables, lazy_tables);
+        end_statement(tables, lazy_tables, std::exchange(newly_bound, {}));
         // Statement-level interruption boundary: a Ctrl+C during a multi
         // statement batch (:load, script) stops before the next statement.
         if (runtime::interrupt_requested()) {
@@ -6122,7 +6182,8 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                         return false;
                     }
                     lazy_tables.erase(let_stmt.name);
-                    lazy_tables.insert_or_assign(let_stmt.name, std::move(lazy->value()));
+                    newly_bound = std::move(lazy->value());
+                    lazy_tables.insert_or_assign(let_stmt.name, newly_bound);
                     // A name lives in exactly one registry, so drop any binding
                     // this one shadows.
                     tables.erase(let_stmt.name);
@@ -6177,12 +6238,7 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                     continue;
                 }
                 if (expect_table) {
-                    // A lazy source checks the declared columns against its
-                    // schema and stays lazy: the declaration asserts columns
-                    // and types (extras allowed), so nothing here needs the
-                    // data. Evaluated eagerly, it decoded every column of the
-                    // file on this thread -- lineitem took 7.3 s with four
-                    // columns declared.
+                    // Check names and types before decoding any column for nulls.
                     if (auto lazy = try_bind_lazy_source(
                             *let_stmt.value, tables, lazy_tables, scalars, columns, models,
                             functions, compile_time_lists, extern_decls, externs)) {
@@ -6195,10 +6251,13 @@ auto execute_statements(std::vector<parser::Stmt>& statements, runtime::TableReg
                             ibex::formatting::print("error: '{}': {}\n", let_stmt.name, *err);
                             return false;
                         }
+                        if (auto err = validate_lazy_non_null(*lazy->value(), *let_stmt.type)) {
+                            ibex::formatting::print("error: '{}': {}\n", let_stmt.name, *err);
+                            return false;
+                        }
                         lazy_tables.erase(let_stmt.name);
-                        lazy_tables.insert_or_assign(
-                            let_stmt.name,
-                            narrow_to_declared(std::move(lazy->value()), *let_stmt.type));
+                        newly_bound = narrow_to_declared(std::move(lazy->value()), *let_stmt.type);
+                        lazy_tables.insert_or_assign(let_stmt.name, newly_bound);
                         tables.erase(let_stmt.name);
                         scalars.erase(let_stmt.name);
                         columns.erase(let_stmt.name);

@@ -388,6 +388,9 @@ Postfix operators bind tighter than all prefix and infix operators.
 Join expressions (`A join B on key`, etc.) have **lower precedence** than all
 binary operators and associate **left**.
 
+A `?` directly after a scalar type in a schema field (`px: Float64?`) marks the
+column nullable (Section 3.6). It is not an operator and appears nowhere else.
+
 ### 2.6 Case Expressions
 
 `case` chooses the value from the first matching arm. A searched case uses a
@@ -1099,6 +1102,28 @@ permitted in the input and never kept. An ascription with no fields
 let trades = csv::read("trades.csv") as DataFrame<{ date: Date, px: Float64 }>;
 ```
 
+**Nullability.** A field type may end in `?` (`px: Float64?`): the column may
+hold nulls. A field written **without** `?` asserts that the column holds no
+null, and the assertion is checked: a null in such a column is an error that
+names the column and the first row (`schema ascription: column 'px' is declared
+non-null but row 17 is null`), the same as a missing or wrong-type column. A
+source whose metadata already counts no nulls in the column (a Parquet footer's
+`null_count`) settles the check without reading the data, and an input that is
+already proved null-free needs no check. What the check buys is a proof: a
+column declared without `?` is never null for everything downstream, so a call
+over it that would otherwise need `default =` does not (Section 7.1). Write `?`
+for a column that really can be null, and for one you do not want checked.
+
+```
+let trades = csv::read("trades.csv") as DataFrame<{ date: Date, px: Float64? }>;
+trades[select { hi = max(px, default = null) }, by date];   // px may be null
+```
+
+The same applies wherever a table type is declared: a typed `let`, a function's
+parameter and return types, and a reader's declared return schema. Of these a
+reader's declaration is checked like an ascription: its columns are checked
+against the data at the call unless the source's metadata settles it.
+
 The purpose is to recover a statically known schema at a boundary where it would
 otherwise be unknown. Sources such as `csv::read` produce a `DataFrame` with an
 implementation-inferred (statically unknown) schema; ascribing a schema lets the
@@ -1130,7 +1155,9 @@ columns), so a call like `read_typed(...)[select { typo }]` is checked
 statically against the declared columns. Like an ascription, the declaration
 also **narrows** the call's result to the listed columns, `*` or not: a column
 the reader yields beyond its declaration cannot be named, so it is not kept.
-The declaration is trusted rather than checked against the data.
+The declaration's column names and types are trusted rather than checked
+against the data; its nullability is not: a column declared without `?` is
+checked for nulls, as in an ascription.
 
 The runtime check and the narrowing are enforced on every execution path: the
 REPL statement by statement, the whole-script planner, and generated C++ (the
@@ -2712,31 +2739,6 @@ Exact times match by default. Append `strict` immediately after the `on` key
 or key list to exclude all rows at the left time. A left row with no eligible
 right row has null right payloads.
 
-Same-name join expressions are **syntactic sugar** for the built-in join
-functions:
-
-- `A join B on key` → `inner_join(A, B, key)`
-- `A left join B on key` → `left_join(A, B, key)`
-- `A right join B on key` → `right_join(A, B, key)`
-- `A outer join B on key` → `outer_join(A, B, key)`
-- `A semi join B on key` → `semi_join(A, B, key)`
-- `A anti join B on key` → `anti_join(A, B, key)`
-- `A cross join B` → `cross_join(A, B)`
-- `A asof join B on time` → `asof_join(A, B, time, tolerance = 0s)`
-- `A join B on { k1, k2 }` → `inner_join(A, B, k1, k2)`
-- `A left join B on { k1, k2 }` → `left_join(A, B, k1, k2)`
-- `A right join B on { k1, k2 }` → `right_join(A, B, k1, k2)`
-- `A outer join B on { k1, k2 }` → `outer_join(A, B, k1, k2)`
-- `A semi join B on { k1, k2 }` → `semi_join(A, B, k1, k2)`
-- `A anti join B on { k1, k2 }` → `anti_join(A, B, k1, k2)`
-- `A asof join B on { time }` → `asof_join(A, B, time, tolerance = 0s)`
-- `A asof join B on { time, k1, k2 }` → `asof_join(A, B, time, k1, k2, tolerance = 0s)`
-
-Mapped-key forms lower to the same join operator with explicit left/right key
-pairs; the function shorthand accepts only common-name identifiers.
-
-For non-zero as-of tolerances, use the function forms directly (Section 11.3).
-
 ---
 
 ### 5.7 Scalar Subqueries
@@ -3163,7 +3165,7 @@ the result is null there, as before. The proofs are:
 
 | The call | Has an answer when |
 |---|---|
-| `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, a generator such as `rand_normal`, `seq` or `rep` over present arguments, ...) **and** its group is never empty |
+| `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, a generator such as `rand_normal`, `seq` or `rep` over present arguments, a column declared without `?` in a schema (Section 3.6), ...) **and** its group is never empty |
 | the same, as `rolling_*` | its column is never null (a window holds its own row) |
 | `std`, `skew`, `kurtosis`, `cov` | ungrouped, every column it reads is never null, and the input provably has at least 2 (3, 4, 2) rows (a `Table(n)` or literal table, through operators that keep every row) |
 | `corr`, the same per group, and the rolling forms | never proved: a group's size is unknown, and `corr` has no answer for a constant side |
@@ -4645,32 +4647,11 @@ let fee = scalar(fees[filter venue == "XNAS"], rate, default = 0.0);
 let n   = scalar(t[filter x > 5], x, default = panic("no match"));
 ```
 
-### 12.3 Join Functions
+### 12.3 Joining tables
 
-```
-inner_join(left: DataFrame<A>, right: DataFrame<B>, key1, ..., keyN) -> DataFrame<A ∪ B>
-left_join(left: DataFrame<A>, right: DataFrame<B>, key1, ..., keyN) -> DataFrame<A ∪ B>
-right_join(left: DataFrame<A>, right: DataFrame<B>, key1, ..., keyN) -> DataFrame<A ∪ B>
-outer_join(left: DataFrame<A>, right: DataFrame<B>, key1, ..., keyN) -> DataFrame<A ∪ B>
-asof_join(left: TimeFrame<A>, right: TimeFrame<B>, key1, ..., keyN, tolerance: Duration) -> TimeFrame<A ∪ B>
-```
-
-Function-form key arguments are unqualified identifiers naming columns present
-in **both** input schemas. Join-expression syntax additionally supports mapped
-pairs (`on { left_key = right_key }`). The output schema is the union of both
-input schemas: same-name key columns appear once, while differently named key
-columns both remain present.
-
-The `DataFrame`-returning joins make no promise about output row order
-(Section 5.6). `asof_join` returns a `TimeFrame` and therefore emits in
-ascending time-index order.
-
-`asof_join` is valid only on `TimeFrame` operands. The final argument is a
-duration literal specifying the maximum time difference for a match. Both
-Function-form operands must share the same time-index column name. A mapped
-as-of join expression may instead pair differently named time-index columns.
-Additional key arguments apply equality matching in addition to the time-based
-match. Join expressions (Section 5.5) always pass a tolerance of `0s`.
+Use a join expression such as `orders left join customers on customer_id`.
+See [Join Expressions](#56-join-expressions) for join kinds, key mappings,
+and time matching.
 
 ### 12.4 Ordering
 

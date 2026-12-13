@@ -1183,11 +1183,11 @@ TEST_CASE("join: multi-key semi join preserves left row order when left side is 
 // declines and the test above is the one that runs.
 TEST_CASE("join: two-Int64-key semi and anti stream with null and duplicate keys", "[join]") {
     constexpr const char* kSemi =
-        "(lhs as DataFrame<{ id: Int64, bucket: Int64, lval: Int64 }>) semi join "
-        "(rhs as DataFrame<{ id: Int64, bucket: Int64 }>) on { id, bucket };";
+        "(lhs as DataFrame<{ id: Int64?, bucket: Int64?, lval: Int64 }>) semi join "
+        "(rhs as DataFrame<{ id: Int64?, bucket: Int64? }>) on { id, bucket };";
     constexpr const char* kAnti =
-        "(lhs as DataFrame<{ id: Int64, bucket: Int64, lval: Int64 }>) anti join "
-        "(rhs as DataFrame<{ id: Int64, bucket: Int64 }>) on { id, bucket };";
+        "(lhs as DataFrame<{ id: Int64?, bucket: Int64?, lval: Int64 }>) anti join "
+        "(rhs as DataFrame<{ id: Int64?, bucket: Int64? }>) on { id, bucket };";
     {
         // The fast path must fire, or both expectations below would be met by
         // the old materializing join and guard nothing.

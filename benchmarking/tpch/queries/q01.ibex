@@ -32,9 +32,9 @@ let result = lineitem[
         sum_base_price = sum(l_extendedprice),
         sum_disc_price = sum(l_extendedprice * (1.0 - l_discount)),
         sum_charge = sum(l_extendedprice * (1.0 - l_discount) * (1.0 + l_tax)),
-        avg_qty = mean(l_quantity, default = null),
-        avg_price = mean(l_extendedprice, default = null),
-        avg_disc = mean(l_discount, default = null),
+        avg_qty = mean(l_quantity),
+        avg_price = mean(l_extendedprice),
+        avg_disc = mean(l_discount),
         count_order = count()
     },
     by { l_returnflag, l_linestatus },

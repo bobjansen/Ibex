@@ -517,6 +517,21 @@ struct ColumnEntry {
     return entry.validity.has_value() && !(*entry.validity)[row];
 }
 
+/// Shared by IR ascriptions and the statement interpreter's table declarations.
+[[nodiscard]] inline auto non_null_error(const ColumnEntry& entry) -> std::optional<std::string> {
+    if (entry.validity.has_value()) {
+        const auto& bits = *entry.validity;
+        for (std::size_t row = 0; row < bits.size(); ++row) {
+            if (!bits[row]) {
+                return "schema ascription: column '" + entry.name +
+                       "' is declared non-null but row " + std::to_string(row) +
+                       " is null; write `" + entry.name + ": T?` to allow nulls";
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 /// Returns the number of elements in a type-erased column. Every Column<T> move is
 /// noexcept, so ColumnValue never becomes valueless-by-exception; std::visit cannot throw.
 // NOLINTNEXTLINE(bugprone-exception-escape)

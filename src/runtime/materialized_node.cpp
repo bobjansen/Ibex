@@ -549,14 +549,19 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 return narrowed(t);
             }
             for (const auto& field : asc.schema()) {
-                const auto* col = t.find(field.name);
-                if (col == nullptr) {
+                const auto* entry = t.find_entry(field.name);
+                if (entry == nullptr) {
                     return std::unexpected("schema ascription: missing column '" + field.name +
                                            "'");
                 }
-                if (field.type.has_value() && !type_matches(*col, *field.type)) {
+                if (field.type.has_value() && !type_matches(*entry->column, *field.type)) {
                     return std::unexpected("schema ascription: column '" + field.name +
                                            "' has the wrong type");
+                }
+                if (field.nulls == ir::Nullability::Never) {
+                    if (auto error = non_null_error(*entry)) {
+                        return std::unexpected(std::move(*error));
+                    }
                 }
             }
             return narrowed(t);

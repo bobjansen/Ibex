@@ -77,7 +77,9 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
                     return Nullability::Maybe;
                 }
             }
-            return Nullability::Never;
+            // The final else value follows the condition/value pairs.
+            return call->args.empty() ? Nullability::Maybe
+                                      : expr_nullability(*call->args.back(), input);
         }
         if (fn_kind(call->callee) == FnKind::Generator) {
             // `rand_*`, `seq` and `rep` draw or tile values and never make a

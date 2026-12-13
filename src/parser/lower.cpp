@@ -219,7 +219,14 @@ auto build_source_schemas(const robin_hood::unordered_map<std::string, const Ext
         if (schema == nullptr || (schema->fields.empty() && !schema->open)) {
             continue;  // bare DataFrame carries no schema -> leave Unknown
         }
-        sources.emplace(name, ir::SchemaInfo::known(to_ir_schema_fields(*schema), schema->open));
+        // A reader's declared schema is trusted for names and types, but a
+        // `Never` here would be a promise nothing has checked: the ascription
+        // the call is wrapped in asserts it and checks the data.
+        auto fields = to_ir_schema_fields(*schema);
+        for (auto& field : fields) {
+            field.nulls = ir::Nullability::Maybe;
+        }
+        sources.emplace(name, ir::SchemaInfo::known(std::move(fields), schema->open));
     }
     return sources;
 }
@@ -253,8 +260,12 @@ auto to_ir_schema_fields(const SchemaType& schema) -> std::vector<ir::SchemaFiel
     std::vector<ir::SchemaField> fields;
     fields.reserve(schema.fields.size());
     for (const auto& field : schema.fields) {
+        // Unmarked asserts the column holds no null; `T?` makes no assertion.
         fields.push_back(ir::SchemaField{
-            .name = field.name, .type = to_ir_column_type(field.type), .decimal = field.decimal});
+            .name = field.name,
+            .type = to_ir_column_type(field.type),
+            .nulls = field.nullable ? ir::Nullability::Maybe : ir::Nullability::Never,
+            .decimal = field.decimal});
     }
     return fields;
 }

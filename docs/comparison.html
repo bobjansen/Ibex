@@ -11,44 +11,67 @@
   <link rel="stylesheet" href="./styles.css" />
   <script src="./code-copy.js" defer></script>
   <style>
-    /* Inline tweaks for collapsible language alternatives. */
-    details.lang {
-      margin: 0.75rem 0 0;
-      border: 1px solid var(--card-border, #2a2f3a);
-      border-radius: 8px;
-      background: var(--card-bg, rgba(255,255,255,0.02));
+    .page { max-width: 1240px; }
+    .query-pair {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.75rem;
+      margin-top: 0.8rem;
     }
-    details.lang > summary {
+    .query-pair h3, .languages {
+      display: flex;
+      align-items: center;
+      min-height: 2rem;
+      margin: 0 0 0.35rem;
+    }
+    .query-pair > h3 { color: var(--accent); }
+    .languages { gap: 0.25rem; flex-wrap: wrap; }
+    .languages button {
+      font: 600 0.86rem "Space Grotesk", sans-serif;
+      padding: 0.4rem 0.65rem;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--paper);
+      color: var(--ink);
       cursor: pointer;
-      padding: 0.6rem 0.9rem;
-      font-family: "Space Grotesk", sans-serif;
-      font-weight: 500;
-      list-style: none;
-      user-select: none;
     }
-    details.lang > summary::-webkit-details-marker { display: none; }
-    details.lang > summary::before {
-      content: "\25B6"; /* right triangle */
-      display: inline-block;
-      width: 1em;
-      margin-right: 0.25rem;
-      transition: transform 0.15s;
+    .languages button:hover { border-color: var(--accent); }
+    .languages button[aria-pressed="true"] {
+      background: var(--accent);
+      color: white;
     }
-    details.lang[open] > summary::before { transform: rotate(90deg); }
-    details.lang > pre { margin: 0 0.9rem 0.9rem; }
-    .label-pill {
-      display: inline-block;
-      padding: 0.1rem 0.55rem;
-      margin-right: 0.4rem;
-      border-radius: 999px;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 0.78rem;
+    .query-pair pre {
+      margin: 0;
+      padding: 0.85rem;
+      font-size: 0.8rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .query-pair > pre { grid-column: 1; grid-row: 2; }
+    .alternatives { grid-column: 2; grid-row: 1 / 3; }
+    .alternatives.enhanced { display: contents; }
+    .enhanced > h3 { display: none; }
+    .results summary {
+      cursor: pointer;
+      padding: 0.55rem 0;
+      color: var(--accent);
       font-weight: 600;
-      letter-spacing: 0.03em;
-      vertical-align: middle;
     }
-    .pill-ibex   { background: #2a5b9a; color: #fff; }
-    .pill-pandas { background: #314b69; color: #c8e6ff; }
+    .results pre { margin: 0; padding: 0.85rem; }
+    pre .copy-code {
+      /* Keep the float within the first code line. */
+      height: 1.15rem;
+      padding-block: 0;
+      position: static;
+      float: right;
+      margin-left: 0.6rem;
+    }
+    .query-pair .cm { color: #a7b9bf; }
+    @media (max-width: 850px) {
+      .query-pair { display: block; }
+      .languages, .alternatives h3 { margin-top: 0.65rem; }
+    }
     .heads-up {
       padding: 0.9rem 1rem;
       margin: 1rem 0 0;
@@ -62,14 +85,11 @@
 <main class="page">
 
   <nav class="nav">
-    <span class="nav-logo">Ibex</span>
+    <a class="nav-logo" href="./index.html">Ibex</a>
     <div class="nav-links">
-      <a class="nav-link" href="./index.html">Home</a>
       <a class="nav-link" href="./docs.html">Docs</a>
       <a class="nav-link active" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
-      <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
-      <a class="nav-link" href="./polars.html">For Polars</a>
       <a class="nav-link" href="./reference.html">Reference</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
@@ -80,15 +100,11 @@
     <p class="eyebrow">Side-by-side</p>
     <h1>Five small tasks, five languages</h1>
     <p class="lead">
-      The same five data-shape questions, asked of the same dataset, in
-      <strong>Ibex</strong>, <strong>Pandas</strong>, <strong>Polars</strong>,
-      <strong>DuckDB SQL</strong>, and <strong>R</strong>. No installation
-      beyond each language's own runtime &mdash; every snippet pulls the data
-      straight from a public HTTPS URL, so you can paste any block into a REPL
-      and see the result immediately.
+      Compare Ibex with Polars, DuckDB SQL, Pandas and R on the same NYC taxi data.
+      Choose a language beside any query to switch all five tasks.
     </p>
     <div class="cta-row">
-      <a class="button primary" href="./index.html">Back to Home</a>
+      <a class="button primary" href="#query-syntax">Compare queries</a>
       <a class="button" href="./io.html">I/O guide</a>
     </div>
   </section>
@@ -106,15 +122,8 @@
 <pre><code>https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet
 https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv</code></pre>
       <p>
-        Each task shows <span class="label-pill pill-ibex">Ibex</span>
-        first, then the <span class="label-pill pill-pandas">Pandas</span>
-        equivalent inline. The Polars, DuckDB, and R versions are tucked into
-        collapsible sections &mdash; click to expand. Every snippet is a leaf
-        expression, written for an interactive REPL where the trailing value
-        auto-prints (Ibex <code>;</code>, Python's <code>&gt;&gt;&gt;</code>,
-        the DuckDB CLI, R's <code>&gt;</code>). All Ibex outputs shown below
-        are real &mdash; captured from running the same script against the
-        live URL.
+        Start with Task 1 to load the trips data. Later tasks reuse that setup.
+        Open “Ibex output” below a query to see the result captured from the live dataset.
       </p>
       <div class="heads-up">
         <strong>Ibex setup.</strong> The Ibex snippets use
@@ -141,25 +150,77 @@ https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv</code></pre>
   </section>
 
   <!-- ============================== TASK 1 ============================== -->
-  <section class="section">
+  <section class="section" id="query-syntax">
     <p class="section-label">Task 1</p>
     <h2>Trip count and average fare by pickup hour</h2>
     <p class="section-sub">
       How does the city's taxi load vary across the 24 hours of the day?
     </p>
 
-    <article class="card">
-      <h3><span class="label-pill pill-ibex">Ibex</span></h3>
+    <div class="query-pair">
+      <h3>Ibex</h3>
 <pre><code>import "parquet";
 
 let trips = parquet::read(
   "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet");
 
-trips[head 5];
-
-trips[select { trips = count(), avg_fare = mean(fare_amount) },
+trips[select { trips = count(),
+               avg_fare = mean(fare_amount) },
       by { hour = hour(tpep_pickup_datetime) },
       order { hour asc }];</code></pre>
+      <div class="alternatives">
+        <h3>Polars</h3>
+<pre><code>import polars as pl
+
+trips = pl.scan_parquet(
+  "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet")
+
+(trips
+  .group_by(hour=pl.col("tpep_pickup_datetime").dt.hour())
+  .agg(trips=pl.len(), avg_fare=pl.col("fare_amount").mean())
+  .sort("hour")
+  .collect())</code></pre>
+        <h3>DuckDB SQL</h3>
+<pre><code>INSTALL httpfs; LOAD httpfs;
+
+SELECT hour(tpep_pickup_datetime) AS hour,
+       count(*)                   AS trips,
+       avg(fare_amount)           AS avg_fare
+FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet'
+GROUP BY hour
+ORDER BY hour;</code></pre>
+        <h3>Pandas</h3>
+<pre><code>import pandas as pd
+
+trips = pd.read_parquet(
+  "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet")
+
+(trips
+  .assign(hour=trips["tpep_pickup_datetime"].dt.hour)
+  .groupby("hour", as_index=False)
+  .agg(
+    trips=("tpep_pickup_datetime", "size"),
+    avg_fare=("fare_amount", "mean"))
+  .sort_values("hour"))</code></pre>
+        <h3>R (arrow + dplyr)</h3>
+<pre><code># R's arrow reads naive Parquet timestamps as UTC and lubridate's hour()
+# returns the hour in the system-local timezone &mdash; pin to UTC first so
+# hour() matches the values stored in the file.
+Sys.setenv(TZ = "UTC")
+library(arrow); library(dplyr); library(lubridate)
+
+trips &lt;- parquet::read(
+  "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet")
+
+trips |&gt;
+  mutate(hour = hour(tpep_pickup_datetime)) |&gt;
+  group_by(hour) |&gt;
+  summarise(trips = n(), avg_fare = mean(fare_amount)) |&gt;
+  arrange(hour)</code></pre>
+      </div>
+    </div>
+    <details class="results">
+      <summary>Ibex output</summary>
 <pre><code>rows: 24
 +------+--------+----------+
 | hour | trips  | avg_fare |
@@ -176,65 +237,6 @@ trips[select { trips = count(), avg_fare = mean(fare_amount) },
 | 9    | 128970 | 17.70842 |
 +------+--------+----------+
 ... (14 more rows)</code></pre>
-    </article>
-
-    <article class="card">
-      <h3><span class="label-pill pill-pandas">Pandas</span></h3>
-<pre><code>import pandas as pd
-
-trips = pd.read_parquet(
-    "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet")
-
-print(trips.head())
-
-(trips.assign(hour=trips["tpep_pickup_datetime"].dt.hour)
-      .groupby("hour", as_index=False)
-      .agg(trips=("tpep_pickup_datetime", "size"),
-           avg_fare=("fare_amount", "mean"))
-      .sort_values("hour"))</code></pre>
-    </article>
-
-    <details class="lang">
-      <summary>Polars</summary>
-<pre><code>import polars as pl
-
-trips = pl.scan_parquet(
-    "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet")
-
-(trips.group_by(hour=pl.col("tpep_pickup_datetime").dt.hour())
-      .agg(trips=pl.len(), avg_fare=pl.col("fare_amount").mean())
-      .sort("hour")
-      .collect())</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>DuckDB SQL</summary>
-<pre><code>INSTALL httpfs; LOAD httpfs;
-
-SELECT hour(tpep_pickup_datetime) AS hour,
-       count(*)                   AS trips,
-       avg(fare_amount)           AS avg_fare
-FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet'
-GROUP BY hour
-ORDER BY hour;</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>R (arrow + dplyr)</summary>
-<pre><code># R's arrow reads naive Parquet timestamps as UTC and lubridate's hour()
-# returns the hour in the system-local timezone &mdash; pin to UTC first so
-# hour() matches the values stored in the file.
-Sys.setenv(TZ = "UTC")
-library(arrow); library(dplyr); library(lubridate)
-
-trips &lt;- parquet::read(
-  "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet")
-
-trips |&gt;
-  mutate(hour = hour(tpep_pickup_datetime)) |&gt;
-  group_by(hour) |&gt;
-  summarise(trips = n(), avg_fare = mean(fare_amount)) |&gt;
-  arrange(hour)</code></pre>
     </details>
   </section>
 
@@ -244,12 +246,46 @@ trips |&gt;
     <h2>Top 10 pickup zones by revenue</h2>
     <p class="section-sub">Which pickup zones brought in the most fare revenue?</p>
 
-    <article class="card">
-      <h3><span class="label-pill pill-ibex">Ibex</span></h3>
-<pre><code>let zones = trips[select { revenue = sum(total_amount), n = count() },
-                  by PULocationID];
-
-zones[order { revenue desc }, head 10];</code></pre>
+    <div class="query-pair">
+      <h3>Ibex</h3>
+<pre><code>trips[
+  select { revenue = sum(total_amount), n = count() },
+  by PULocationID
+][order { revenue desc }, head 10];</code></pre>
+      <div class="alternatives">
+        <h3>Polars</h3>
+<pre><code>(trips
+  .group_by("PULocationID")
+  .agg(revenue=pl.col("total_amount").sum(), n=pl.len())
+  .sort("revenue", descending=True)
+  .head(10)
+  .collect())</code></pre>
+        <h3>DuckDB SQL</h3>
+<pre><code>SELECT PULocationID,
+       sum(total_amount) AS revenue,
+       count(*)          AS n
+FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet'
+GROUP BY PULocationID
+ORDER BY revenue DESC
+LIMIT 10;</code></pre>
+        <h3>Pandas</h3>
+<pre><code>(trips
+  .groupby("PULocationID", as_index=False)
+  .agg(
+    revenue=("total_amount", "sum"),
+    n=("total_amount", "size"))
+  .sort_values("revenue", ascending=False)
+  .head(10))</code></pre>
+        <h3>R (arrow + dplyr)</h3>
+<pre><code>trips |&gt;
+  group_by(PULocationID) |&gt;
+  summarise(revenue = sum(total_amount), n = n()) |&gt;
+  arrange(desc(revenue)) |&gt;
+  head(10)</code></pre>
+      </div>
+    </div>
+    <details class="results">
+      <summary>Ibex output</summary>
 <pre><code>rows: 10
 +--------------+------------+--------+
 | PULocationID | revenue    | n      |
@@ -265,43 +301,6 @@ zones[order { revenue desc }, head 10];</code></pre>
 | 142          | 2185566    | 104080 |
 | 163          | 1980377    |  85692 |
 +--------------+------------+--------+</code></pre>
-    </article>
-
-    <article class="card">
-      <h3><span class="label-pill pill-pandas">Pandas</span></h3>
-<pre><code>(trips.groupby("PULocationID", as_index=False)
-      .agg(revenue=("total_amount", "sum"), n=("total_amount", "size"))
-      .sort_values("revenue", ascending=False)
-      .head(10))</code></pre>
-    </article>
-
-    <details class="lang">
-      <summary>Polars</summary>
-<pre><code>(trips.group_by("PULocationID")
-      .agg(revenue=pl.col("total_amount").sum(), n=pl.len())
-      .sort("revenue", descending=True)
-      .head(10)
-      .collect())</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>DuckDB SQL</summary>
-<pre><code>SELECT PULocationID,
-       sum(total_amount) AS revenue,
-       count(*)          AS n
-FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet'
-GROUP BY PULocationID
-ORDER BY revenue DESC
-LIMIT 10;</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>R (arrow + dplyr)</summary>
-<pre><code>trips |&gt;
-  group_by(PULocationID) |&gt;
-  summarise(revenue = sum(total_amount), n = n()) |&gt;
-  arrange(desc(revenue)) |&gt;
-  head(10)</code></pre>
     </details>
   </section>
 
@@ -310,59 +309,29 @@ LIMIT 10;</code></pre>
     <p class="section-label">Task 2b</p>
     <h2>Top 3 busiest hours <em>per zone</em></h2>
     <p class="section-sub">
-      Same idea, but with the twist every analyst eventually hits: <em>top-N
-      inside each group</em>. SQL needs a window function; Pandas pushes you
-      into <code>groupby().apply(lambda x: x.nlargest(...))</code>; Ibex says
-      <code>head 3, by zone</code>.
+      Count trips by pickup zone and hour, then rank the hours by trip count.
+      Here <code>head 3, by zone</code> keeps up to three hours per zone.
+      In Task 2a, <code>head 10</code> applies to the whole ranking.
     </p>
 
-    <article class="card">
-      <h3><span class="label-pill pill-ibex">Ibex</span></h3>
-<pre><code>let by_zh = trips[select { n = count() },
-                  by { zone = PULocationID,
-                       h    = hour(tpep_pickup_datetime) }];
-
-by_zh[order { n desc }, head 3, by zone];</code></pre>
-<pre><code>rows: ~780  (3 per zone &times; 261 zones)
-+------+----+-----+
-| zone | h  | n   |
-+------+----+-----+
-|  1   | 17 |  37 |
-|  1   | 14 |  35 |
-|  1   | 15 |  33 |
-|  2   |  5 |   1 |
-|  2   | 22 |   1 |
-|  2   | 23 |   1 |
-|  3   |  6 |  10 |
-|  3   | 12 |   9 |
-|  3   |  8 |   9 |
-...</code></pre>
-    </article>
-
-    <article class="card">
-      <h3><span class="label-pill pill-pandas">Pandas</span></h3>
-<pre><code>by_zh = (trips.assign(h=trips["tpep_pickup_datetime"].dt.hour)
-              .groupby(["PULocationID", "h"], as_index=False)
-              .size().rename(columns={"size": "n",
-                                       "PULocationID": "zone"}))
-
-(by_zh.sort_values("n", ascending=False)
-      .groupby("zone", as_index=False)
-      .head(3))</code></pre>
-    </article>
-
-    <details class="lang">
-      <summary>Polars</summary>
-<pre><code>(trips.group_by(zone="PULocationID",
-                h=pl.col("tpep_pickup_datetime").dt.hour())
-      .agg(n=pl.len())
-      .sort("n", descending=True)
-      .group_by("zone").head(3)
-      .collect())</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>DuckDB SQL</summary>
+    <div class="query-pair">
+      <h3>Ibex</h3>
+<pre><code>trips[
+  select { n = count() },
+  by { zone = PULocationID,
+       h = hour(tpep_pickup_datetime) }
+][order { n desc }, head 3, by zone];</code></pre>
+      <div class="alternatives">
+        <h3>Polars</h3>
+<pre><code>(trips
+  .group_by(
+    zone="PULocationID",
+    h=pl.col("tpep_pickup_datetime").dt.hour())
+  .agg(n=pl.len())
+  .sort("n", descending=True)
+  .group_by("zone").head(3)
+  .collect())</code></pre>
+        <h3>DuckDB SQL</h3>
 <pre><code>WITH counted AS (
   SELECT PULocationID AS zone,
          hour(tpep_pickup_datetime) AS h,
@@ -373,10 +342,18 @@ by_zh[order { n desc }, head 3, by zone];</code></pre>
   GROUP BY zone, h
 )
 SELECT zone, h, n FROM counted WHERE rk &lt;= 3;</code></pre>
-    </details>
+        <h3>Pandas</h3>
+<pre><code>by_zh = (trips
+  .assign(h=trips["tpep_pickup_datetime"].dt.hour)
+  .groupby(["PULocationID", "h"], as_index=False)
+  .size()
+  .rename(columns={"size": "n", "PULocationID": "zone"}))
 
-    <details class="lang">
-      <summary>R (arrow + dplyr)</summary>
+(by_zh
+  .sort_values("n", ascending=False)
+  .groupby("zone", as_index=False)
+  .head(3))</code></pre>
+        <h3>R (arrow + dplyr)</h3>
 <pre><code>Sys.setenv(TZ = "UTC")   # see Task 1 R note
 
 trips |&gt;
@@ -384,6 +361,26 @@ trips |&gt;
   count(zone, h, name = "n") |&gt;
   group_by(zone) |&gt;
   slice_max(n, n = 3, with_ties = FALSE)</code></pre>
+      </div>
+    </div>
+    <details class="results">
+      <summary>Ibex output</summary>
+<pre><code>rows: 759
++------+----+-------+
+| zone | h  | n     |
++------+----+-------+
+| 161  | 18 | 13916 |
+| 161  | 17 | 13172 |
+| 236  | 15 | 12085 |
+| 237  | 14 | 11905 |
+| 161  | 19 | 11747 |
+| 237  | 15 | 11446 |
+| 132  | 16 | 11192 |
+| 237  | 13 | 10515 |
+| 236  | 14 | 10488 |
+| 236  | 17 | 10334 |
++------+----+-------+
+... (749 more rows)</code></pre>
     </details>
   </section>
 
@@ -398,18 +395,68 @@ trips |&gt;
       <code>window</code> clause does the rest.
     </p>
 
-    <article class="card">
-      <h3><span class="label-pill pill-ibex">Ibex</span></h3>
-<pre><code>let jfk     = trips[filter PULocationID == 132];
-let jfk_ts  = as_timeframe(jfk, "tpep_pickup_datetime");
+    <div class="query-pair">
+      <h3>Ibex</h3>
+<pre><code>as_timeframe(
+  trips[filter PULocationID == 132,
+        select { tpep_pickup_datetime, fare_amount }],
+  "tpep_pickup_datetime"
+)[window 1h,
+  update {
+    rolling_avg_fare = rolling_mean(fare_amount),
+    rolling_trips = rolling_count()
+  },
+  head 10
+];</code></pre>
+      <div class="alternatives">
+        <h3>Polars</h3>
+<pre><code>(trips
+  .filter(pl.col("PULocationID") == 132)
+  .sort("tpep_pickup_datetime")
+  .rolling(index_column="tpep_pickup_datetime", period="1h")
+  .agg(
+    fare_amount=pl.col("fare_amount").last(),
+    rolling_avg_fare=pl.col("fare_amount").mean(),
+    rolling_trips=pl.len())
+  .head(10)
+  .collect())</code></pre>
+        <h3>DuckDB SQL</h3>
+<pre><code>SELECT tpep_pickup_datetime, fare_amount,
+       avg(fare_amount) OVER w AS rolling_avg_fare,
+       count(*)         OVER w AS rolling_trips
+FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet'
+WHERE PULocationID = 132
+WINDOW w AS (ORDER BY tpep_pickup_datetime
+             RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW)
+ORDER BY tpep_pickup_datetime
+LIMIT 10;</code></pre>
+        <h3>Pandas</h3>
+<pre><code>jfk = (trips[trips["PULocationID"] == 132]
+  .sort_values("tpep_pickup_datetime")
+  .set_index("tpep_pickup_datetime"))
 
-let smoothed = jfk_ts[window 1h,
-                      update { rolling_avg_fare = rolling_mean(fare_amount),
-                               rolling_trips    = rolling_count() }];
+roll = jfk["fare_amount"].rolling("1h")
+jfk = jfk.assign(
+  rolling_avg_fare=roll.mean(),
+  rolling_trips=roll.count())
 
-smoothed[select { tpep_pickup_datetime, fare_amount,
-                  rolling_avg_fare, rolling_trips },
-         head 10];</code></pre>
+jfk[["fare_amount", "rolling_avg_fare", "rolling_trips"]].head(10)</code></pre>
+        <h3>R (arrow + dplyr + slider)</h3>
+<pre><code>Sys.setenv(TZ = "UTC")   # see Task 1 R note
+library(slider); library(lubridate)
+
+trips |&gt;
+  filter(PULocationID == 132) |&gt;
+  arrange(tpep_pickup_datetime) |&gt;
+  mutate(rolling_avg_fare = slide_index_mean(fare_amount, tpep_pickup_datetime,
+                                             before = hours(1)),
+         rolling_trips    = slide_index_dbl(fare_amount, tpep_pickup_datetime,
+                                            ~ length(.x), .before = hours(1))) |&gt;
+  head(10)</code></pre>
+      </div>
+    </div>
+    <details class="results">
+      <summary>Ibex output</summary>
 <pre><code>rows: 10
 +-------------------------------+-------------+------------------+---------------+
 | tpep_pickup_datetime          | fare_amount | rolling_avg_fare | rolling_trips |
@@ -425,59 +472,6 @@ smoothed[select { tpep_pickup_datetime, fare_amount,
 | 2024-01-01 00:03:19.000000000 | 70.0        | 59.45556         | 9             |
 | 2024-01-01 00:03:51.000000000 | 33.1        | 56.82000         | 10            |
 +-------------------------------+-------------+------------------+---------------+</code></pre>
-    </article>
-
-    <article class="card">
-      <h3><span class="label-pill pill-pandas">Pandas</span></h3>
-<pre><code>jfk = (trips[trips["PULocationID"] == 132]
-       .sort_values("tpep_pickup_datetime")
-       .set_index("tpep_pickup_datetime"))
-
-roll = jfk["fare_amount"].rolling("1h")
-jfk = jfk.assign(rolling_avg_fare=roll.mean(),
-                 rolling_trips=roll.count())
-
-jfk[["fare_amount", "rolling_avg_fare", "rolling_trips"]].head(10)</code></pre>
-    </article>
-
-    <details class="lang">
-      <summary>Polars</summary>
-<pre><code>(trips.filter(pl.col("PULocationID") == 132)
-      .sort("tpep_pickup_datetime")
-      .rolling(index_column="tpep_pickup_datetime", period="1h")
-      .agg(fare_amount=pl.col("fare_amount").last(),
-           rolling_avg_fare=pl.col("fare_amount").mean(),
-           rolling_trips=pl.len())
-      .head(10)
-      .collect())</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>DuckDB SQL</summary>
-<pre><code>SELECT tpep_pickup_datetime, fare_amount,
-       avg(fare_amount) OVER w AS rolling_avg_fare,
-       count(*)         OVER w AS rolling_trips
-FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet'
-WHERE PULocationID = 132
-WINDOW w AS (ORDER BY tpep_pickup_datetime
-             RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW)
-ORDER BY tpep_pickup_datetime
-LIMIT 10;</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>R (arrow + dplyr + slider)</summary>
-<pre><code>Sys.setenv(TZ = "UTC")   # see Task 1 R note
-library(slider); library(lubridate)
-
-trips |&gt;
-  filter(PULocationID == 132) |&gt;
-  arrange(tpep_pickup_datetime) |&gt;
-  mutate(rolling_avg_fare = slide_index_mean(fare_amount, tpep_pickup_datetime,
-                                             before = hours(1)),
-         rolling_trips    = slide_index_dbl(fare_amount, tpep_pickup_datetime,
-                                            ~ length(.x), .before = hours(1))) |&gt;
-  head(10)</code></pre>
     </details>
   </section>
 
@@ -492,16 +486,78 @@ trips |&gt;
       average per pickup hour.
     </p>
 
-    <article class="card">
-      <h3><span class="label-pill pill-ibex">Ibex</span></h3>
-<pre><code>let clean = trips[filter fare_amount &gt; 5.0
-                      &amp;&amp; tip_amount  &gt;= 0.0
-                      &amp;&amp; tip_amount  &lt;  fare_amount];
+    <div class="query-pair">
+      <h3>Ibex</h3>
+<pre><code>trips[
+  filter fare_amount &gt; 5.0
+      &amp;&amp; tip_amount &gt;= 0.0
+      &amp;&amp; tip_amount &lt; fare_amount,
+  select {
+    n = count(),
+    avg_tip_rate = mean(tip_amount / fare_amount)
+  },
+  by { hour = hour(tpep_pickup_datetime) },
+  order { hour asc }
+];</code></pre>
+      <div class="alternatives">
+        <h3>Polars</h3>
+<pre><code>(trips
+  .filter(
+    (pl.col("fare_amount") &gt; 5)
+    &amp; (pl.col("tip_amount") &gt;= 0)
+    &amp; (pl.col("tip_amount") &lt; pl.col("fare_amount"))
+  )
+  .group_by(
+    hour=pl.col("tpep_pickup_datetime").dt.hour()
+  )
+  .agg(
+    n=pl.len(),
+    avg_tip_rate=(
+      pl.col("tip_amount") / pl.col("fare_amount")
+    ).mean()
+  )
+  .sort("hour")
+  .collect())</code></pre>
+        <h3>DuckDB SQL</h3>
+<pre><code>SELECT hour(tpep_pickup_datetime)        AS hour,
+       count(*)                           AS n,
+       avg(tip_amount / fare_amount)      AS avg_tip_rate
+FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet'
+WHERE fare_amount &gt; 5
+  AND tip_amount  &gt;= 0
+  AND tip_amount  &lt;  fare_amount
+GROUP BY hour
+ORDER BY hour;</code></pre>
+        <h3>Pandas</h3>
+<pre><code>clean = trips[
+  (trips["fare_amount"] &gt; 5) &amp;
+  (trips["tip_amount"]  &gt;= 0) &amp;
+  (trips["tip_amount"]  &lt;  trips["fare_amount"])
+].copy()
 
-clean[select { n = count(),
-               avg_tip_rate = mean(tip_amount / fare_amount) },
-      by { hour = hour(tpep_pickup_datetime) },
-      order { hour asc }];</code></pre>
+clean["tip_rate"] = clean["tip_amount"] / clean["fare_amount"]
+clean["hour"]     = clean["tpep_pickup_datetime"].dt.hour
+
+(clean
+  .groupby("hour", as_index=False)
+  .agg(
+    n=("tip_rate", "size"),
+    avg_tip_rate=("tip_rate", "mean"))
+  .sort_values("hour"))</code></pre>
+        <h3>R (arrow + dplyr)</h3>
+<pre><code>Sys.setenv(TZ = "UTC")   # see Task 1 R note
+
+trips |&gt;
+  filter(fare_amount &gt; 5, tip_amount &gt;= 0, tip_amount &lt; fare_amount) |&gt;
+  mutate(hour     = hour(tpep_pickup_datetime),
+         tip_rate = tip_amount / fare_amount) |&gt;
+  group_by(hour) |&gt;
+  summarise(n = n(), avg_tip_rate = mean(tip_rate)) |&gt;
+  arrange(hour)</code></pre>
+      </div>
+    </div>
+    <details class="results">
+      <summary>Ibex output</summary>
 <pre><code>rows: 24
 +------+--------+--------------+
 | hour | n      | avg_tip_rate |
@@ -518,58 +574,6 @@ clean[select { n = count(),
 |  9   | 125007 | 0.1959586    |
 +------+--------+--------------+
 ... (14 more rows)</code></pre>
-    </article>
-
-    <article class="card">
-      <h3><span class="label-pill pill-pandas">Pandas</span></h3>
-<pre><code>clean = trips[(trips["fare_amount"] &gt; 5) &amp;
-              (trips["tip_amount"]  &gt;= 0) &amp;
-              (trips["tip_amount"]  &lt;  trips["fare_amount"])].copy()
-
-clean["tip_rate"] = clean["tip_amount"] / clean["fare_amount"]
-clean["hour"]     = clean["tpep_pickup_datetime"].dt.hour
-
-(clean.groupby("hour", as_index=False)
-      .agg(n=("tip_rate", "size"), avg_tip_rate=("tip_rate", "mean"))
-      .sort_values("hour"))</code></pre>
-    </article>
-
-    <details class="lang">
-      <summary>Polars</summary>
-<pre><code>(trips.filter((pl.col("fare_amount") &gt; 5) &amp;
-              (pl.col("tip_amount")  &gt;= 0) &amp;
-              (pl.col("tip_amount")  &lt;  pl.col("fare_amount")))
-      .group_by(hour=pl.col("tpep_pickup_datetime").dt.hour())
-      .agg(n=pl.len(),
-           avg_tip_rate=(pl.col("tip_amount") / pl.col("fare_amount")).mean())
-      .sort("hour")
-      .collect())</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>DuckDB SQL</summary>
-<pre><code>SELECT hour(tpep_pickup_datetime)        AS hour,
-       count(*)                           AS n,
-       avg(tip_amount / fare_amount)      AS avg_tip_rate
-FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet'
-WHERE fare_amount &gt; 5
-  AND tip_amount  &gt;= 0
-  AND tip_amount  &lt;  fare_amount
-GROUP BY hour
-ORDER BY hour;</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>R (arrow + dplyr)</summary>
-<pre><code>Sys.setenv(TZ = "UTC")   # see Task 1 R note
-
-trips |&gt;
-  filter(fare_amount &gt; 5, tip_amount &gt;= 0, tip_amount &lt; fare_amount) |&gt;
-  mutate(hour     = hour(tpep_pickup_datetime),
-         tip_rate = tip_amount / fare_amount) |&gt;
-  group_by(hour) |&gt;
-  summarise(n = n(), avg_tip_rate = mean(tip_rate)) |&gt;
-  arrange(hour)</code></pre>
     </details>
   </section>
 
@@ -582,18 +586,69 @@ trips |&gt;
       second file. Join the two and roll up to borough level.
     </p>
 
-    <article class="card">
-      <h3><span class="label-pill pill-ibex">Ibex</span></h3>
+    <div class="query-pair">
+      <h3>Ibex</h3>
 <pre><code>import "csv";
 
-let zones  = csv::read(
+let zones = csv::read(
   "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv");
 
-let joined = trips join zones on PULocationID == LocationID;
+(trips join zones on PULocationID == LocationID)[
+  select { revenue = sum(total_amount), n = count() },
+  by Borough,
+  order { revenue desc }
+];</code></pre>
+      <div class="alternatives">
+        <h3>Polars</h3>
+<pre><code>zones = pl.scan_csv(
+  "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv")
 
-joined[select { revenue = sum(total_amount), n = count() },
-       by Borough,
-       order { revenue desc }];</code></pre>
+(trips
+  .join(zones, left_on="PULocationID", right_on="LocationID")
+  .group_by("Borough")
+  .agg(revenue=pl.col("total_amount").sum(), n=pl.len())
+  .sort("revenue", descending=True)
+  .collect())</code></pre>
+        <h3>DuckDB SQL</h3>
+<pre><code>SELECT z.Borough,
+       sum(t.total_amount) AS revenue,
+       count(*)            AS n
+FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet' t
+JOIN read_csv_auto('https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv') z
+  ON t.PULocationID = z.LocationID
+GROUP BY z.Borough
+ORDER BY revenue DESC;</code></pre>
+        <h3>Pandas</h3>
+<pre><code># Keep "N/A" as a borough when grouping.
+zones = pd.read_csv(
+  "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv",
+  keep_default_na=False)
+
+joined = trips.merge(
+  zones,
+  left_on="PULocationID",
+  right_on="LocationID",
+  how="inner")
+
+(joined
+  .groupby("Borough", as_index=False)
+  .agg(
+    revenue=("total_amount", "sum"),
+    n=("total_amount", "size"))
+  .sort_values("revenue", ascending=False))</code></pre>
+        <h3>R (arrow + dplyr)</h3>
+<pre><code>zones &lt;- read_csv_arrow(
+  "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv")
+
+trips |&gt;
+  inner_join(zones, by = c("PULocationID" = "LocationID")) |&gt;
+  group_by(Borough) |&gt;
+  summarise(revenue = sum(total_amount), n = n()) |&gt;
+  arrange(desc(revenue))</code></pre>
+      </div>
+    </div>
+    <details class="results">
+      <summary>Ibex output</summary>
 <pre><code>rows: 8
 +-----------------+------------+---------+
 | Borough         | revenue    | n       |
@@ -607,58 +662,6 @@ joined[select { revenue = sum(total_amount), n = count() },
 | "EWR"           |    30738.0 |     295 |
 | "Staten Island" |     3966.4 |      72 |
 +-----------------+------------+---------+</code></pre>
-    </article>
-
-    <article class="card">
-      <h3><span class="label-pill pill-pandas">Pandas</span></h3>
-<pre><code># keep_default_na=False so the literal string "N/A" (a real Borough value)
-# isn't silently turned into a NaN and dropped at groupby time.
-zones = pd.read_csv(
-    "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv",
-    keep_default_na=False)
-
-joined = trips.merge(zones, left_on="PULocationID", right_on="LocationID",
-                     how="inner")
-
-(joined.groupby("Borough", as_index=False)
-       .agg(revenue=("total_amount", "sum"), n=("total_amount", "size"))
-       .sort_values("revenue", ascending=False))</code></pre>
-    </article>
-
-    <details class="lang">
-      <summary>Polars</summary>
-<pre><code>zones = pl.scan_csv(
-    "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv")
-
-(trips.join(zones, left_on="PULocationID", right_on="LocationID")
-      .group_by("Borough")
-      .agg(revenue=pl.col("total_amount").sum(), n=pl.len())
-      .sort("revenue", descending=True)
-      .collect())</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>DuckDB SQL</summary>
-<pre><code>SELECT z.Borough,
-       sum(t.total_amount) AS revenue,
-       count(*)            AS n
-FROM 'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet' t
-JOIN read_csv_auto('https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv') z
-  ON t.PULocationID = z.LocationID
-GROUP BY z.Borough
-ORDER BY revenue DESC;</code></pre>
-    </details>
-
-    <details class="lang">
-      <summary>R (arrow + dplyr)</summary>
-<pre><code>zones &lt;- read_csv_arrow(
-  "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv")
-
-trips |&gt;
-  inner_join(zones, by = c("PULocationID" = "LocationID")) |&gt;
-  group_by(Borough) |&gt;
-  summarise(revenue = sum(total_amount), n = n()) |&gt;
-  arrange(desc(revenue))</code></pre>
     </details>
   </section>
 
@@ -674,7 +677,7 @@ trips |&gt;
 cmake --build build-release --target ibex ibex_parquet_plugin ibex_csv_plugin
 IBEX_LIBRARY_PATH=build-release/tools ./build-release/tools/ibex</code></pre>
       <p>
-        Paste any of the Ibex blocks above. Everything else (the Parquet file,
+        Run Task 1 before the later Ibex queries. Everything else (the Parquet file,
         the zone lookup CSV) is fetched over HTTPS &mdash; no AWS credentials,
         no environment setup, no Docker.
       </p>
@@ -682,11 +685,81 @@ IBEX_LIBRARY_PATH=build-release/tools ./build-release/tools/ibex</code></pre>
         The other languages each take their normal install
         (<code>pip install pandas pyarrow polars duckdb</code>,
         <code>install.packages(c("arrow", "dplyr", "lubridate", "slider"))</code>);
-        the snippets above are otherwise self-contained too.
+        start with the corresponding setup in Task 1.
       </p>
     </article>
   </section>
 
 </main>
+<script>
+  // Mark up the examples without changing the source copied to the clipboard.
+  const keywords = new Set((
+    "import as let select by order asc desc filter head join on window default null " +
+    "True False TRUE FALSE INSTALL LOAD SELECT AS FROM WHERE GROUP BY ORDER LIMIT " +
+    "DESC ASC WITH OVER PARTITION QUALIFY RANGE BETWEEN INTERVAL PRECEDING CURRENT " +
+    "ROW AND JOIN ON"
+  ).split(" "));
+  const tokens = /"[^"\n]*"|'[^'\n]*'|#[^\n]*|\b\d+(?:\.\d+)?h?\b|\b\w+\b/g;
+  for (const code of document.querySelectorAll(".query-pair pre > code")) {
+    const source = code.textContent;
+    const fragment = document.createDocumentFragment();
+    let start = 0;
+    for (const match of source.matchAll(tokens)) {
+      const word = match[0];
+      const end = match.index + word.length;
+      let kind;
+      if (word.startsWith("#")) kind = "cm";
+      else if (/^["']/.test(word)) kind = "str";
+      else if (/^\d/.test(word)) kind = "num";
+      else if (source[end] === "(") kind = "fn-name";
+      else if (keywords.has(word)) kind = "kw";
+      else continue;
+      const span = document.createElement("span");
+      span.className = kind;
+      span.textContent = word;
+      fragment.append(source.slice(start, match.index), span);
+      start = end;
+    }
+    fragment.append(source.slice(start));
+    code.replaceChildren(fragment);
+  }
+
+  const groups = document.querySelectorAll(".alternatives");
+  function compare(language) {
+    for (const group of groups) {
+      for (const button of group.querySelectorAll(".languages button")) {
+        const selected = button.textContent === language;
+        button.setAttribute("aria-pressed", String(selected));
+        document.getElementById(button.getAttribute("aria-controls")).hidden = !selected;
+      }
+    }
+  }
+
+  groups.forEach((group, task) => {
+    const controls = document.createElement("div");
+    controls.className = "languages";
+    controls.setAttribute("role", "group");
+    controls.setAttribute("aria-label", "Compare Ibex with");
+    group.querySelectorAll("h3").forEach((heading, index) => {
+      const code = heading.nextElementSibling;
+      code.id = `query-${task}-${index}`;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = heading.textContent.split(" (")[0];
+      button.title = heading.textContent;
+      button.setAttribute("aria-controls", code.id);
+      button.addEventListener("click", () => {
+        // Earlier queries may change height. Keep this selector in view.
+        const top = button.getBoundingClientRect().top;
+        compare(button.textContent);
+        window.scrollBy(0, button.getBoundingClientRect().top - top);
+      });
+      controls.append(button);
+    });
+    group.prepend(controls);
+    group.classList.add("enhanced");
+  });
+  compare("Polars");
+</script>
 </body>
 </html>

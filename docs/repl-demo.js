@@ -4,8 +4,8 @@
   const transcript = [
     {
       command: "import data_gen;",
-      output: "time: 1.126 ms",
-      elapsed: 1,
+      output: "time: 1.942 ms",
+      elapsed: 2,
     },
     {
       command: 'let ticks = gen::ticks(10000000, "AAPL,MSFT,NVDA");',
@@ -13,7 +13,14 @@
       elapsed: 261,
     },
     {
-      command: "ticks[select { avg_price = mean(price), traded = sum(volume) }, by symbol, order { avg_price desc }];",
+      command: `ticks[
+  select {
+    avg_price = mean(price),
+    traded = sum(volume)
+  },
+  by symbol,
+  order { avg_price desc }
+];`,
       output: `rows: 3
 +--------+-----------+-------------+
 | symbol | avg_price | traded      |
@@ -53,7 +60,6 @@ time: 9.3 ms`,
   document.querySelectorAll("[data-repl-demo]").forEach((terminal) => {
     const output = terminal.querySelector("[data-repl-output]");
     const replay = terminal.querySelector("[data-repl-replay]");
-    let started = false;
     let run = 0;
 
     const addLine = (text, className = "") => {
@@ -61,7 +67,7 @@ time: 9.3 ms`,
       line.className = `terminal-line ${className}`;
       line.textContent = text;
       output.append(line);
-      terminal.scrollTop = terminal.scrollHeight;
+      output.scrollTop = output.scrollHeight;
       return line;
     };
 
@@ -89,22 +95,10 @@ time: 9.3 ms`,
     };
 
     replay.addEventListener("click", play);
-    const begin = () => {
-      if (!started) {
-        started = true;
-        play();
-      }
-    };
-    if (!("IntersectionObserver" in window)) {
-      begin();
-      return;
+    for (const { command, output: response } of transcript) {
+      addLine(`ibex> ${command}`, "terminal-command");
+      response.split("\n").forEach((line) => addLine(line, "terminal-response"));
     }
-    const observer = new IntersectionObserver((entries) => {
-      if (!started && entries.some((entry) => entry.isIntersecting)) {
-        begin();
-        observer.disconnect();
-      }
-    }, { threshold: 0.28 });
-    observer.observe(terminal);
+    output.scrollTop = 0;
   });
 })();

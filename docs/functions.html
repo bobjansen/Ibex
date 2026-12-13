@@ -15,14 +15,11 @@
 <main class="page">
 
   <nav class="nav">
-    <span class="nav-logo">Ibex</span>
+    <a class="nav-logo" href="./index.html">Ibex</a>
     <div class="nav-links">
-      <a class="nav-link" href="./index.html">Home</a>
       <a class="nav-link" href="./docs.html">Docs</a>
       <a class="nav-link" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
-      <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
-      <a class="nav-link" href="./polars.html">For Polars</a>
       <a class="nav-link" href="./reference.html">Reference</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
@@ -34,8 +31,6 @@
     <h1>Ibex function reference</h1>
     <p class="lead">
       This page lists built-in Ibex functions and standard I/O library functions.
-      For most operations, prefer the Ibex syntax shown below (for example
-      <code>df1 join df2 on key</code>) over direct helper function calls.
     </p>
   </section>
 
@@ -47,20 +42,15 @@
 
   <section class="section">
     <p class="section-label">Ibex syntax</p>
-    <h2>How you usually write these</h2>
+    <h2>Common table expressions</h2>
     <article class="card">
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
-          <tr><td><code>a join b on key</code></td><td>Inner join (equivalent to <code>inner_join(a, b, key)</code>).</td></tr>
-          <tr><td><code>a left join b on key</code></td><td>Left join (equivalent to <code>left_join(a, b, key)</code>).</td></tr>
-          <tr><td><code>a right join b on key</code></td><td>Right join (equivalent to <code>right_join(a, b, key)</code>).</td></tr>
-          <tr><td><code>a outer join b on key</code></td><td>Outer join (equivalent to <code>outer_join(a, b, key)</code>).</td></tr>
-          <tr><td><code>a semi join b on key</code></td><td>Semi join (equivalent to <code>semi_join(a, b, key)</code>).</td></tr>
-          <tr><td><code>a anti join b on key</code></td><td>Anti join (equivalent to <code>anti_join(a, b, key)</code>).</td></tr>
           <tr><td><code>df[select { x = sum(col) }, by key]</code></td><td>Standard aggregate usage.</td></tr>
           <tr><td><code>tf[window 5m, update { x = rolling_mean(price) }]</code></td><td>Typical rolling-window usage.</td></tr>
           <tr><td><code>df[update { x = fill_forward(x) }]</code></td><td>Typical null-fill usage.</td></tr>
           <tr><td><code>df[map { y = effect(x) }]</code></td><td>Ordered row-wise scalar evaluation, including effectful extern calls.</td></tr>
+          <tr><td><code>df as { price: Float64 }</code></td><td>Keep the price column and check its type. See <a href="./language.html#schema-ascription">schema ascription</a>.</td></tr>
           <tr><td><code>df[order key]</code></td><td>Standard ordering syntax (instead of <code>order(df, key)</code>).</td></tr>
           <tr><td><code>import "csv"; csv::read("file.csv")</code></td><td>Typical file I/O usage.</td></tr>
           <tr><td><code>df[cov]</code> / <code>df[corr]</code></td><td>Covariance or correlation matrix of numeric columns.</td></tr>
@@ -71,189 +61,194 @@
     </article>
   </section>
 
+  <section class="section" id="joins">
+    <p class="section-label">Ibex syntax</p>
+    <h2>Join expressions</h2>
+    <p>Choose a join by the rows you want to keep. <a href="./language.html#joins">Work through an orders and customers example</a>.</p>
+    <article class="card">
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>a join b on id</code></td><td>Return one row for each matching pair (inner join).</td></tr>
+          <tr><td><code>a left join b on id</code></td><td>Keep every row of a. Fill columns from b with nulls when there is no match.</td></tr>
+          <tr><td><code>a right join b on id</code></td><td>Keep every row of b. Fill columns from a with nulls when there is no match.</td></tr>
+          <tr><td><code>a outer join b on id</code></td><td>Keep matching pairs and unmatched rows from either side. Fill the missing side with nulls.</td></tr>
+          <tr><td><code>a semi join b on id</code></td><td>Keep each row of a that has a match. Return only columns from a.</td></tr>
+          <tr><td><code>a anti join b on id</code></td><td>Keep each row of a that has no match. Return only columns from a.</td></tr>
+          <tr><td><code>a cross join b</code></td><td>Pair every row of a with every row of b.</td></tr>
+          <tr><td><code>a asof join b on ts</code></td><td>For each row of TimeFrame a, take the last row of TimeFrame b at or before its time.</td></tr>
+          <tr><td><code>a forward asof join b on ts</code></td><td>Take the first right row at or after the left time.</td></tr>
+          <tr><td><code>a nearest join b on ts</code></td><td>Take the closest right row in time. A tie goes to the later time.</td></tr>
+        </tbody>
+      </table>
+    </article>
+    <h3>Join clauses</h3>
+    <ul>
+      <li><a href="./language.html#join-suffix"><code>suffix { "_left", "_right" }</code></a> gives distinct names to columns that would collide in the output.</li>
+      <li><a href="./language-details.html#join-null-keys"><code>nulls equal</code></a> lets a null equality key match another null.</li>
+      <li><a href="./language-details.html#join-cardinality"><code>expect n:1</code></a> checks that each left row matches at most one right row.</li>
+      <li><a href="./language-details.html#join-take"><code>take first</code> or <code>take last</code></a> selects one match using the right table’s declared order.</li>
+    </ul>
+  </section>
+
   <section class="section">
     <p class="section-label">Core</p>
-    <h2>Table and join functions</h2>
-    <div class="grid-2">
-      <article class="card">
-        <h3>Core table functions</h3>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>as_timeframe(df, "time_col")</code></td><td>Convert a table to a time-indexed table using <code>time_col</code>.</td></tr>
-            <tr><td><code>scalar(df, col)</code></td><td>Extract one value from a one-row table. A null cell yields a null scalar.</td></tr>
-            <tr><td><code>scalar(one_col_df)</code></td><td>Extract from a one-column table; an empty table yields a null scalar, which can be handled with <code>coalesce</code>.</td></tr>
-            <tr><td><code>exists(df[filter k == outer(j)])</code></td><td>In a <code>filter</code>: true when at least one inner row matches the <code>outer(...)</code> captures. A whole <code>&amp;&amp;</code> term is a semi join (<code>!exists</code> an anti join); under <code>||</code> it is a mark join. Never null.</td></tr>
-            <tr><td><code>order(df, key1, ...)</code></td><td>Return a table ordered by keys. Usually written as <code>df[order key1, ...]</code>.</td></tr>
-            <tr><td><code>print(value)</code></td><td>Print a human-readable value in scripts and REPL sessions.</td></tr>
-            <tr><td><code>collect(df)</code></td><td>Materialize a table once, where its <code>let</code> is, instead of re-reading its source in every query that uses the name. A <code>select</code> or <code>filter</code> inside decides what is decoded and kept: <code>let k = collect(parquet::read(p)[select { a, b }]);</code></td></tr>
-          </tbody>
-        </table>
-      </article>
-      <article class="card">
-        <h3>Join functions</h3>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>inner_join(left, right, key1, ...)</code></td><td>Keep rows with matching keys. Ibex syntax: <code>df1 join df2 on key1</code>.</td></tr>
-            <tr><td><code>left_join(left, right, key1, ...)</code></td><td>Keep all left rows, attach right matches when present. Ibex syntax: <code>df1 left join df2 on key1</code>.</td></tr>
-            <tr><td><code>right_join(left, right, key1, ...)</code></td><td>Keep all right rows, attach left matches when present. Ibex syntax: <code>df1 right join df2 on key1</code>.</td></tr>
-            <tr><td><code>outer_join(left, right, key1, ...)</code></td><td>Keep all rows from both sides. Ibex syntax: <code>df1 outer join df2 on key1</code>.</td></tr>
-            <tr><td><code>semi_join(left, right, key1, ...)</code></td><td>Keep left rows with a right-side match. Ibex syntax: <code>df1 semi join df2 on key1</code>.</td></tr>
-            <tr><td><code>anti_join(left, right, key1, ...)</code></td><td>Keep left rows with no right-side match. Ibex syntax: <code>df1 anti join df2 on key1</code>.</td></tr>
-            <tr><td><code>cross_join(left, right)</code></td><td>Cartesian product. Ibex syntax: <code>df1 cross join df2</code>.</td></tr>
-            <tr><td><code>asof_join(left, right, key1, ...)</code></td><td>Nearest-in-time join for time-indexed tables. Ibex syntax: <code>tf1 asof join tf2 on key1</code>.</td></tr>
-          </tbody>
-        </table>
-      </article>
-    </div>
+    <h2>Table functions</h2>
+    <article class="card">
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>as_timeframe(df, "time_col")</code></td><td>Convert a table to a time-indexed table using <code>time_col</code>.</td></tr>
+          <tr><td><code>scalar(df, col)</code></td><td>Extract one value from a one-row table. A null cell yields a null scalar.</td></tr>
+          <tr><td><code>scalar(one_col_df)</code></td><td>Extract from a one-column table; an empty table yields a null scalar, which can be handled with <code>coalesce</code>.</td></tr>
+          <tr><td><code>exists(df[filter k == outer(j)])</code></td><td>In a <code>filter</code>: true when at least one inner row matches the <code>outer(...)</code> captures. A whole <code>&amp;&amp;</code> term is a semi join (<code>!exists</code> an anti join); under <code>||</code> it is a mark join. Never null.</td></tr>
+          <tr><td><code>order(df, key1, ...)</code></td><td>Return a table ordered by keys. Usually written as <code>df[order key1, ...]</code>.</td></tr>
+          <tr><td><code>print(value)</code></td><td>Print a human-readable value in scripts and REPL sessions.</td></tr>
+          <tr><td><code>collect(df)</code></td><td>Materialize a table once, where its <code>let</code> is, instead of re-reading its source in every query that uses the name. A <code>select</code> or <code>filter</code> inside decides what is decoded and kept: <code>let k = collect(parquet::read(p)[select { a, b }]);</code></td></tr>
+        </tbody>
+      </table>
+    </article>
   </section>
 
   <section class="section">
     <p class="section-label">Analytics</p>
     <h2>Aggregates and time functions</h2>
-    <div class="grid-2">
-      <article class="card">
-        <h3>Aggregate functions</h3>
-        <p>Use these inside <code>select { ... }</code> (often with <code>by</code>), e.g. <code>df[select { x = sum(col) }, by key]</code>. Nulls are skipped; every value-bearing aggregate returns null for a group with no valid observations (<code>count</code> never does).</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>sum(col)</code></td><td>Sum of non-null values.</td></tr>
-            <tr><td><code>mean(col)</code></td><td>Arithmetic mean of non-null values.</td></tr>
-            <tr><td><code>min(col)</code></td><td>Minimum non-null value (numbers, text, dates and timestamps).</td></tr>
-            <tr><td><code>max(col)</code></td><td>Maximum non-null value.</td></tr>
-            <tr><td><code>count()</code></td><td>Row count for the current group/window, nulls included.</td></tr>
-            <tr><td><code>count(col)</code></td><td>Count of the <strong>non-null</strong> values of <code>col</code> — <code>0</code>, not null, for a group with none. The difference from <code>count()</code> matters after a left join, where an unmatched row is still a row.</td></tr>
-            <tr><td><code>first(col)</code></td><td>First non-null value in order.</td></tr>
-            <tr><td><code>last(col)</code></td><td>Last non-null value in order.</td></tr>
-            <tr><td><code>median(col)</code></td><td>Median of non-null values.</td></tr>
-            <tr><td><code>std(col)</code></td><td>Sample standard deviation (n-1 denominator).</td></tr>
-            <tr><td><code>ewma(col, alpha)</code></td><td>Exponentially weighted moving average.</td></tr>
-            <tr><td><code>quantile(col, p)</code></td><td>p-quantile with linear interpolation.</td></tr>
-            <tr><td><code>skew(col)</code></td><td>Sample skewness.</td></tr>
-            <tr><td><code>kurtosis(col)</code></td><td>Sample excess kurtosis.</td></tr>
-            <tr><td><code>cov(x, y)</code></td><td>Sample covariance over the rows where both are non-null.</td></tr>
-            <tr><td><code>corr(x, y)</code></td><td>Pearson correlation over the rows where both are non-null; null when either is constant.</td></tr>
-          </tbody>
-        </table>
-      </article>
-      <article class="card">
-        <h3>Window and cumulative functions</h3>
-        <p>Rolling functions are usually used with <code>window</code> on a time-indexed table; cumulative functions also work in plain <code>update</code>/<code>select</code>.</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>rolling_count()</code></td><td>Row count in the active window.</td></tr>
-            <tr><td><code>rolling_sum(col)</code></td><td>Rolling sum over the active window; <code>Decimal(p, s)</code> input sums to <code>Decimal(38, s)</code>.</td></tr>
-            <tr><td><code>rolling_mean(col)</code></td><td>Rolling mean over the active window.</td></tr>
-            <tr><td><code>rolling_min(col)</code></td><td>Rolling minimum over the active window (keeps a Decimal input&rsquo;s type).</td></tr>
-            <tr><td><code>rolling_max(col)</code></td><td>Rolling maximum over the active window (keeps a Decimal input&rsquo;s type).</td></tr>
-            <tr><td><code>rolling_median(col)</code></td><td>Rolling median over the active window.</td></tr>
-            <tr><td><code>rolling_std(col)</code></td><td>Rolling sample standard deviation.</td></tr>
-            <tr><td><code>rolling_ewma(col, alpha)</code></td><td>Rolling EWMA within each window.</td></tr>
-            <tr><td><code>rolling_quantile(col, p)</code></td><td>Rolling quantile within each window.</td></tr>
-            <tr><td><code>rolling_skew(col)</code></td><td>Rolling sample skewness.</td></tr>
-            <tr><td><code>rolling_kurtosis(col)</code></td><td>Rolling sample excess kurtosis.</td></tr>
-            <tr><td><code>lag(col, n)</code></td><td>Shift backward by <code>n</code> rows in current row order; <code>n</code> may be an <code>Int64</code> scalar expression.</td></tr>
-            <tr><td><code>lead(col, n)</code></td><td>Shift forward by <code>n</code> rows in current row order; <code>n</code> may be an <code>Int64</code> scalar expression.</td></tr>
-            <tr><td><code>Date - Date</code></td><td>Calendar day delta as <code>Int64</code>, useful with <code>lag</code>/<code>lead</code>.</td></tr>
-            <tr><td><code>cumsum(col)</code></td><td>Prefix sum, one output per row; <code>Decimal(p, s)</code> input sums to <code>Decimal(38, s)</code>, overflow-checked.</td></tr>
-            <tr><td><code>cumprod(col)</code></td><td>Prefix product, one output per row (<code>Int</code> or <code>Float</code>; not Decimal).</td></tr>
-          </tbody>
-        </table>
-      </article>
-    </div>
+    <article class="card">
+      <h3>Aggregate functions</h3>
+      <p>Use these inside <code>select { ... }</code> (often with <code>by</code>), e.g. <code>df[select { x = sum(col) }, by key]</code>. Nulls are skipped; every value-bearing aggregate returns null for a group with no valid observations (<code>count</code> never does).</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>sum(col)</code></td><td>Sum of non-null values.</td></tr>
+          <tr><td><code>mean(col)</code></td><td>Arithmetic mean of non-null values.</td></tr>
+          <tr><td><code>min(col)</code></td><td>Minimum non-null value (numbers, text, dates and timestamps).</td></tr>
+          <tr><td><code>max(col)</code></td><td>Maximum non-null value.</td></tr>
+          <tr><td><code>count()</code></td><td>Row count for the current group/window, nulls included.</td></tr>
+          <tr><td><code>count(col)</code></td><td>Count of the <strong>non-null</strong> values of <code>col</code> — <code>0</code>, not null, for a group with none. The difference from <code>count()</code> matters after a left join, where an unmatched row is still a row.</td></tr>
+          <tr><td><code>first(col)</code></td><td>First non-null value in order.</td></tr>
+          <tr><td><code>last(col)</code></td><td>Last non-null value in order.</td></tr>
+          <tr><td><code>median(col)</code></td><td>Median of non-null values.</td></tr>
+          <tr><td><code>std(col)</code></td><td>Sample standard deviation (n-1 denominator).</td></tr>
+          <tr><td><code>ewma(col, alpha)</code></td><td>Exponentially weighted moving average.</td></tr>
+          <tr><td><code>quantile(col, p)</code></td><td>p-quantile with linear interpolation.</td></tr>
+          <tr><td><code>skew(col)</code></td><td>Sample skewness.</td></tr>
+          <tr><td><code>kurtosis(col)</code></td><td>Sample excess kurtosis.</td></tr>
+          <tr><td><code>cov(x, y)</code></td><td>Sample covariance over the rows where both are non-null.</td></tr>
+          <tr><td><code>corr(x, y)</code></td><td>Pearson correlation over the rows where both are non-null; null when either is constant.</td></tr>
+        </tbody>
+      </table>
+    </article>
+    <article class="card">
+      <h3>Window and cumulative functions</h3>
+      <p>Rolling functions are usually used with <code>window</code> on a time-indexed table; cumulative functions also work in plain <code>update</code>/<code>select</code>.</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>rolling_count()</code></td><td>Row count in the active window.</td></tr>
+          <tr><td><code>rolling_sum(col)</code></td><td>Rolling sum over the active window; <code>Decimal(p, s)</code> input sums to <code>Decimal(38, s)</code>.</td></tr>
+          <tr><td><code>rolling_mean(col)</code></td><td>Rolling mean over the active window.</td></tr>
+          <tr><td><code>rolling_min(col)</code></td><td>Rolling minimum over the active window (keeps a Decimal input&rsquo;s type).</td></tr>
+          <tr><td><code>rolling_max(col)</code></td><td>Rolling maximum over the active window (keeps a Decimal input&rsquo;s type).</td></tr>
+          <tr><td><code>rolling_median(col)</code></td><td>Rolling median over the active window.</td></tr>
+          <tr><td><code>rolling_std(col)</code></td><td>Rolling sample standard deviation.</td></tr>
+          <tr><td><code>rolling_ewma(col, alpha)</code></td><td>Rolling EWMA within each window.</td></tr>
+          <tr><td><code>rolling_quantile(col, p)</code></td><td>Rolling quantile within each window.</td></tr>
+          <tr><td><code>rolling_skew(col)</code></td><td>Rolling sample skewness.</td></tr>
+          <tr><td><code>rolling_kurtosis(col)</code></td><td>Rolling sample excess kurtosis.</td></tr>
+          <tr><td><code>lag(col, n)</code></td><td>Shift backward by <code>n</code> rows in current row order; <code>n</code> may be an <code>Int64</code> scalar expression.</td></tr>
+          <tr><td><code>lead(col, n)</code></td><td>Shift forward by <code>n</code> rows in current row order; <code>n</code> may be an <code>Int64</code> scalar expression.</td></tr>
+          <tr><td><code>Date - Date</code></td><td>Calendar day delta as <code>Int64</code>, useful with <code>lag</code>/<code>lead</code>.</td></tr>
+          <tr><td><code>cumsum(col)</code></td><td>Prefix sum, one output per row; <code>Decimal(p, s)</code> input sums to <code>Decimal(38, s)</code>, overflow-checked.</td></tr>
+          <tr><td><code>cumprod(col)</code></td><td>Prefix product, one output per row (<code>Int</code> or <code>Float</code>; not Decimal).</td></tr>
+        </tbody>
+      </table>
+    </article>
   </section>
 
   <section class="section">
     <p class="section-label">Transforms</p>
     <h2>Missing data, sequence, and randomness</h2>
-    <div class="grid-2">
-      <article class="card">
-        <h3>Null and sequence functions</h3>
-        <p>Most often used in <code>update { ... }</code>, e.g. <code>df[update { x = fill_forward(x) }]</code>.</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>fill_null(x, value)</code></td><td>Replace nulls in <code>x</code> with <code>value</code> (any expression of the column's type).</td></tr>
-            <tr><td><code>fill_forward(col)</code></td><td>Fill missing values using the last earlier non-missing value.</td></tr>
-            <tr><td><code>fill_backward(col)</code></td><td>Fill missing values using the next later non-missing value.</td></tr>
-            <tr><td><code>coalesce(a, b, ...)</code></td><td>First non-null argument per row; arguments share one type.</td></tr>
-            <tr><td><code>null_if_nan(x)</code></td><td>Turn <code>NaN</code> cells into null; existing nulls stay null.</td></tr>
-            <tr><td><code>null_if_not_finite(x)</code></td><td>Turn <code>NaN</code>/<code>&plusmn;Inf</code> cells into null.</td></tr>
-            <tr><td><code>is_nan(x)</code></td><td><code>Bool</code>: true for a valid <code>NaN</code> cell; null cells stay null.</td></tr>
-            <tr><td><code>rep(x, times=1, each=1)</code></td><td>Repeat or cycle a value/column to build a full output column.</td></tr>
-            <tr><td><code>seq(from, by)</code></td><td>Arithmetic ramp, one value per row; positional, defaulting to <code>0</code> and <code>1</code>; <code>Float64</code> if either argument is.</td></tr>
-          </tbody>
-        </table>
-      </article>
-      <article class="card">
-        <h3>Vectorized RNG functions</h3>
-        <p>Used in expressions like <code>df[update { noise = rand_normal(0.0, 1.0) }]</code>.</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>rand_uniform(low, high)</code></td><td>Uniform float draws in [low, high).</td></tr>
-            <tr><td><code>rand_normal(mean, stddev)</code></td><td>Normal-distributed float draws.</td></tr>
-            <tr><td><code>rand_student_t(df)</code></td><td>Student-t float draws with <code>df</code> degrees of freedom.</td></tr>
-            <tr><td><code>rand_gamma(shape, scale)</code></td><td>Gamma-distributed float draws.</td></tr>
-            <tr><td><code>rand_exponential(lambda)</code></td><td>Exponential float draws with rate <code>lambda</code>.</td></tr>
-            <tr><td><code>rand_bernoulli(p)</code></td><td>Bernoulli draws as Int (0/1).</td></tr>
-            <tr><td><code>rand_poisson(lambda)</code></td><td>Poisson draws as Int.</td></tr>
-            <tr><td><code>rand_int(lo, hi)</code></td><td>Uniform integer draws in [lo, hi].</td></tr>
-          </tbody>
-        </table>
-      </article>
-    </div>
+    <article class="card">
+      <h3>Null and sequence functions</h3>
+      <p>Most often used in <code>update { ... }</code>, e.g. <code>df[update { x = fill_forward(x) }]</code>.</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>fill_null(x, value)</code></td><td>Replace nulls in <code>x</code> with <code>value</code> (any expression of the column's type).</td></tr>
+          <tr><td><code>fill_forward(col)</code></td><td>Fill missing values using the last earlier non-missing value.</td></tr>
+          <tr><td><code>fill_backward(col)</code></td><td>Fill missing values using the next later non-missing value.</td></tr>
+          <tr><td><code>coalesce(a, b, ...)</code></td><td>First non-null argument per row; arguments share one type.</td></tr>
+          <tr><td><code>null_if_nan(x)</code></td><td>Turn <code>NaN</code> cells into null; existing nulls stay null.</td></tr>
+          <tr><td><code>null_if_not_finite(x)</code></td><td>Turn <code>NaN</code>/<code>&plusmn;Inf</code> cells into null.</td></tr>
+          <tr><td><code>is_nan(x)</code></td><td><code>Bool</code>: true for a valid <code>NaN</code> cell; null cells stay null.</td></tr>
+          <tr><td><code>rep(x, times=1, each=1)</code></td><td>Repeat or cycle a value/column to build a full output column.</td></tr>
+          <tr><td><code>seq(from, by)</code></td><td>Arithmetic ramp, one value per row; positional, defaulting to <code>0</code> and <code>1</code>; <code>Float64</code> if either argument is.</td></tr>
+        </tbody>
+      </table>
+    </article>
+    <article class="card">
+      <h3>Vectorized RNG functions</h3>
+      <p>Used in expressions like <code>df[update { noise = rand_normal(0.0, 1.0) }]</code>.</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>rand_uniform(low, high)</code></td><td>Uniform float draws in [low, high).</td></tr>
+          <tr><td><code>rand_normal(mean, stddev)</code></td><td>Normal-distributed float draws.</td></tr>
+          <tr><td><code>rand_student_t(df)</code></td><td>Student-t float draws with <code>df</code> degrees of freedom.</td></tr>
+          <tr><td><code>rand_gamma(shape, scale)</code></td><td>Gamma-distributed float draws.</td></tr>
+          <tr><td><code>rand_exponential(lambda)</code></td><td>Exponential float draws with rate <code>lambda</code>.</td></tr>
+          <tr><td><code>rand_bernoulli(p)</code></td><td>Bernoulli draws as Int (0/1).</td></tr>
+          <tr><td><code>rand_poisson(lambda)</code></td><td>Poisson draws as Int.</td></tr>
+          <tr><td><code>rand_int(lo, hi)</code></td><td>Uniform integer draws in [lo, hi].</td></tr>
+        </tbody>
+      </table>
+    </article>
   </section>
 
   <section class="section">
     <p class="section-label">Scalar</p>
     <h2>Scalar helpers and casts</h2>
-    <div class="grid-2">
-      <article class="card">
-        <h3>Scalar/date functions</h3>
-        <p>Use in expressions, filters, and updates, e.g. <code>df[filter year(ts) = 2025]</code>.</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>abs(x)</code></td><td>Absolute value (a Decimal keeps its type).</td></tr>
-            <tr><td><code>log(x)</code></td><td>Natural logarithm.</td></tr>
-            <tr><td><code>sqrt(x)</code></td><td>Square root.</td></tr>
-            <tr><td><code>floordiv(a, b)</code></td><td>Integer division rounding toward minus infinity, as Python's <code>//</code>: <code>floordiv(-7, 3)</code> is <code>-3</code>. Exact over all of <code>Int64</code>; <code>/</code> always returns <code>Float64</code>.</td></tr>
-            <tr><td><code>floormod(a, b)</code></td><td>The matching remainder, with the divisor's sign: <code>floormod(-7, 3)</code> is <code>2</code> (<code>%</code> truncates, giving <code>-1</code>). A zero divisor gives <code>0</code> for both.</td></tr>
-            <tr><td><code>year(t)</code></td><td>Year component from Date/Timestamp.</td></tr>
-            <tr><td><code>month(t)</code></td><td>Month component from Date/Timestamp.</td></tr>
-            <tr><td><code>day(t)</code></td><td>Day-of-month component from Date/Timestamp.</td></tr>
-            <tr><td><code>hour(t)</code></td><td>Hour component from Timestamp.</td></tr>
-            <tr><td><code>minute(t)</code></td><td>Minute component from Timestamp.</td></tr>
-            <tr><td><code>second(t)</code></td><td>Second component from Timestamp.</td></tr>
-            <tr><td><code>round(x, mode)</code></td><td>Round Float to Int with a <code>RoundMode</code>: <code>Nearest</code>, <code>Bankers</code>, <code>Floor</code>, <code>Ceil</code>, or <code>Trunc</code> (or qualified, <code>RoundMode::Nearest</code>). An Int is returned unchanged; a <code>Decimal(p, s)</code> rounds exactly to a scale-zero Decimal.</td></tr>
-            <tr><td><code>pad_start(s, width[, fill])</code>, <code>pad_end(s, width[, fill])</code>, <code>zfill(s, width)</code></td><td>Pad to a minimum character width. Zero filling preserves a leading sign.</td></tr>
-            <tr><td><code>regex_escape(s)</code></td><td>Quote regex metacharacters in a string.</td></tr>
-            <tr><td><code>regex_extract(s, pattern, group)</code></td><td>Extract a numbered capture or the whole match (group zero). An absent group or match yields null.</td></tr>
-            <tr><td><code>from_code_point(n)</code></td><td>Encode a Unicode scalar value as a UTF-8 string.</td></tr>
-            <tr><td><code>regex_contains(s, pattern)</code>, <code>regex_replace(s, pattern, replacement[, limit])</code></td><td>Search or replace with RE2. Replacement defaults to the first match. A negative limit replaces all. Use <code>$1</code> for a capture.</td></tr>
-            <tr><td><code>strip_chars(s[, chars])</code>, <code>strip_chars_start</code>, <code>strip_chars_end</code></td><td>Trim surrounding, leading, or trailing Unicode whitespace or a set of literal characters.</td></tr>
-            <tr><td><code>contains_fragments(s, pattern)</code></td><td>Search anywhere for ordered literals. Each <code>.*</code> gap can span any characters except a line feed. All other characters are literal. A null argument yields null.</td></tr>
-            <tr><td><code>like(s, pattern)</code></td><td><code>Bool</code>: SQL-LIKE match over the whole string. See below.</td></tr>
-            <tr><td><code>length(s)</code></td><td><code>Int64</code>: Unicode code-point count.</td></tr>
-            <tr><td><code>byte_length(s)</code></td><td><code>Int64</code>: UTF-8 byte count; use for wire/SQL compatibility.</td></tr>
-            <tr><td><code>substring(s, start[, len])</code></td><td><code>String</code>: 0-based codepoint slice, Polars <code>str.slice</code> semantics. See below.</td></tr>
-          </tbody>
-        </table>
-      </article>
-      <article class="card">
-        <h3>Cast constructors</h3>
-        <p>These are regular call syntax in Ibex, used in expressions and updates. A cast of <code>NULL</code> is a typed null: <code>Int64(NULL)</code>.</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>Int64(x)</code></td><td>Explicit cast to 64-bit integer. A <code>Bool</code> casts to 0/1, so <code>sum(Int64(price &gt; vwap))</code> counts a predicate.</td></tr>
-            <tr><td><code>Int32(x)</code></td><td>Explicit cast to 32-bit integer.</td></tr>
-            <tr><td><code>Int(x)</code></td><td>Alias for <code>Int64(x)</code>.</td></tr>
-            <tr><td><code>Float64(x)</code></td><td>Explicit cast to 64-bit float.</td></tr>
-            <tr><td><code>Float32(x)</code></td><td>Explicit cast to 32-bit float.</td></tr>
-            <tr><td><code>Date(x)</code></td><td>Cast a Timestamp to its UTC calendar day, or an Int64 read as days since the epoch.</td></tr>
-            <tr><td><code>String(x)</code></td><td>Any value as text, exactly as it prints: the same as <code>`${x}`</code>. Turns a number into a label, e.g. a <code>dcast</code> pivot column. Null stays null.</td></tr>
-            <tr><td><code>Decimal(x, p, s)</code></td><td>Exact cast to <code>Decimal(p, s)</code> (precision 1&ndash;38, scale 0&ndash;p) from an Int, Decimal, String, or Float (read from its shortest text, so <code>Decimal(0.1, 10, 2)</code> is <code>0.10</code>). Rounds half away from zero; a value that does not fit is an error.</td></tr>
-          </tbody>
-        </table>
-      </article>
-    </div>
+    <article class="card">
+      <h3>Scalar/date functions</h3>
+      <p>Use in expressions, filters, and updates, e.g. <code>df[filter year(ts) = 2025]</code>.</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>abs(x)</code></td><td>Absolute value (a Decimal keeps its type).</td></tr>
+          <tr><td><code>log(x)</code></td><td>Natural logarithm.</td></tr>
+          <tr><td><code>sqrt(x)</code></td><td>Square root.</td></tr>
+          <tr><td><code>floordiv(a, b)</code></td><td>Integer division rounding toward minus infinity, as Python's <code>//</code>: <code>floordiv(-7, 3)</code> is <code>-3</code>. Exact over all of <code>Int64</code>; <code>/</code> always returns <code>Float64</code>.</td></tr>
+          <tr><td><code>floormod(a, b)</code></td><td>The matching remainder, with the divisor's sign: <code>floormod(-7, 3)</code> is <code>2</code> (<code>%</code> truncates, giving <code>-1</code>). A zero divisor gives <code>0</code> for both.</td></tr>
+          <tr><td><code>year(t)</code></td><td>Year component from Date/Timestamp.</td></tr>
+          <tr><td><code>month(t)</code></td><td>Month component from Date/Timestamp.</td></tr>
+          <tr><td><code>day(t)</code></td><td>Day-of-month component from Date/Timestamp.</td></tr>
+          <tr><td><code>hour(t)</code></td><td>Hour component from Timestamp.</td></tr>
+          <tr><td><code>minute(t)</code></td><td>Minute component from Timestamp.</td></tr>
+          <tr><td><code>second(t)</code></td><td>Second component from Timestamp.</td></tr>
+          <tr><td><code>round(x, mode)</code></td><td>Round Float to Int with a <code>RoundMode</code>: <code>Nearest</code>, <code>Bankers</code>, <code>Floor</code>, <code>Ceil</code>, or <code>Trunc</code> (or qualified, <code>RoundMode::Nearest</code>). An Int is returned unchanged; a <code>Decimal(p, s)</code> rounds exactly to a scale-zero Decimal.</td></tr>
+          <tr><td><code>pad_start(s, width[, fill])</code>, <code>pad_end(s, width[, fill])</code>, <code>zfill(s, width)</code></td><td>Pad to a minimum character width. Zero filling preserves a leading sign.</td></tr>
+          <tr><td><code>regex_escape(s)</code></td><td>Quote regex metacharacters in a string.</td></tr>
+          <tr><td><code>regex_extract(s, pattern, group)</code></td><td>Extract a numbered capture or the whole match (group zero). An absent group or match yields null.</td></tr>
+          <tr><td><code>from_code_point(n)</code></td><td>Encode a Unicode scalar value as a UTF-8 string.</td></tr>
+          <tr><td><code>regex_contains(s, pattern)</code>, <code>regex_replace(s, pattern, replacement[, limit])</code></td><td>Search or replace with RE2. Replacement defaults to the first match. A negative limit replaces all. Use <code>$1</code> for a capture.</td></tr>
+          <tr><td><code>strip_chars(s[, chars])</code>, <code>strip_chars_start</code>, <code>strip_chars_end</code></td><td>Trim surrounding, leading, or trailing Unicode whitespace or a set of literal characters.</td></tr>
+          <tr><td><code>contains_fragments(s, pattern)</code></td><td>Search anywhere for ordered literals. Each <code>.*</code> gap can span any characters except a line feed. All other characters are literal. A null argument yields null.</td></tr>
+          <tr><td><code>like(s, pattern)</code></td><td><code>Bool</code>: SQL-LIKE match over the whole string. See below.</td></tr>
+          <tr><td><code>length(s)</code></td><td><code>Int64</code>: Unicode code-point count.</td></tr>
+          <tr><td><code>byte_length(s)</code></td><td><code>Int64</code>: UTF-8 byte count; use for wire/SQL compatibility.</td></tr>
+          <tr><td><code>substring(s, start[, len])</code></td><td><code>String</code>: 0-based codepoint slice, Polars <code>str.slice</code> semantics. See below.</td></tr>
+        </tbody>
+      </table>
+    </article>
+    <article class="card">
+      <h3>Cast constructors</h3>
+      <p>These are regular call syntax in Ibex, used in expressions and updates. A cast of <code>NULL</code> is a typed null: <code>Int64(NULL)</code>.</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>Int64(x)</code></td><td>Explicit cast to 64-bit integer. A <code>Bool</code> casts to 0/1, so <code>sum(Int64(price &gt; vwap))</code> counts a predicate.</td></tr>
+          <tr><td><code>Int32(x)</code></td><td>Explicit cast to 32-bit integer.</td></tr>
+          <tr><td><code>Int(x)</code></td><td>Alias for <code>Int64(x)</code>.</td></tr>
+          <tr><td><code>Float64(x)</code></td><td>Explicit cast to 64-bit float.</td></tr>
+          <tr><td><code>Float32(x)</code></td><td>Explicit cast to 32-bit float.</td></tr>
+          <tr><td><code>Date(x)</code></td><td>Cast a Timestamp to its UTC calendar day, or an Int64 read as days since the epoch.</td></tr>
+          <tr><td><code>String(x)</code></td><td>Any value as text, exactly as it prints: the same as <code>`${x}`</code>. Turns a number into a label, e.g. a <code>dcast</code> pivot column. Null stays null.</td></tr>
+          <tr><td><code>Decimal(x, p, s)</code></td><td>Exact cast to <code>Decimal(p, s)</code> (precision 1&ndash;38, scale 0&ndash;p) from an Int, Decimal, String, or Float (read from its shortest text, so <code>Decimal(0.1, 10, 2)</code> is <code>0.10</code>). Rounds half away from zero; a value that does not fit is an error.</td></tr>
+        </tbody>
+      </table>
+    </article>
   </section>
 
   <section class="section">
@@ -261,7 +256,7 @@
     <h2>Pattern matching with <code>like</code></h2>
     <article class="card">
       <p><code>like(value, pattern)</code> is SQL-LIKE matching: <code>(String, String) -&gt; Bool</code>. The pattern must match the <strong>whole</strong> value, so <code>like(s, "green")</code> is equality rather than a substring test. There is no infix <code>LIKE</code> keyword — <code>NOT LIKE</code> is written with the ordinary <code>!</code> operator.</p>
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
           <tr><td><code>%</code></td><td>Matches zero or more characters.</td></tr>
           <tr><td><code>_</code></td><td>Matches exactly one character (one UTF-8 code point, so a multi-byte character counts as one).</td></tr>
@@ -269,7 +264,7 @@
         </tbody>
       </table>
       <p>Matching is case-sensitive and locale-independent. Null propagates like it does through any scalar function: a null value or a null pattern gives null, and a null predicate does not keep the row in <code>filter</code> (so <code>!like(...)</code> does not resurrect it either).</p>
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
           <tr><td><code>parts[filter like(p_name, "%green%")]</code></td><td>Substring: <code>green</code> anywhere in the name.</td></tr>
           <tr><td><code>parts[filter like(p_type, "%BRASS")]</code></td><td>Suffix.</td></tr>
@@ -284,7 +279,7 @@
       <p>Use <code>length</code> for normal text. <code>byte_length</code> is for byte-oriented formats and SQL compatibility, including ClickBench's <code>STRLEN</code>.</p>
       <h3><code>substring</code></h3>
       <p><code>substring(s, start[, length])</code> extracts a run of Unicode <strong>codepoints</strong>: <code>(String, Int[, Int]) -&gt; String</code>. It follows Polars <code>str.slice</code>, not SQL — <code>start</code> is <strong>0-based</strong> and may be negative (counted from the end), and <code>length</code> is optional (to the end of the string when omitted).</p>
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
           <tr><td><code>substring(c_phone, 0, 2)</code></td><td>First two characters — the TPC-H Q22 country code.</td></tr>
           <tr><td><code>substring(s, 3)</code></td><td>From the 4th character to the end.</td></tr>
@@ -300,7 +295,7 @@
     <h2>Matrix operations</h2>
     <article class="card">
       <p>These treat a DataFrame as a column-major matrix. Non-numeric columns are silently dropped for <code>cov</code>, <code>corr</code>, and <code>matmul</code>; Int64 columns are widened to Float64. <code>transpose</code> requires all data columns to share the same type.</p>
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
           <tr><td><code>df[cov]</code></td><td>Sample covariance matrix of all numeric columns. Returns an N×N Float64 table with a leading <code>column: String</code> label column. Denominator is n−1.</td></tr>
           <tr><td><code>df[corr]</code></td><td>Pearson correlation matrix of all numeric columns. Same schema as <code>cov</code>; diagonal values are exactly 1.0.</td></tr>
@@ -311,7 +306,7 @@
     </article>
     <article class="card">
       <h3>Examples</h3>
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
           <tr><td><code>prices[select { open, high, low, close }][cov]</code></td><td>4×4 covariance matrix of OHLC columns.</td></tr>
           <tr><td><code>prices[select { open, close }][corr]</code></td><td>2×2 correlation matrix; off-diagonal is the open/close correlation.</td></tr>
@@ -327,7 +322,7 @@
     <h2>Model specification</h2>
     <article class="card">
       <p>The <code>model</code> clause fits a regression using R-style formula syntax. Numeric columns pass through to the design matrix; String columns are dummy-encoded (treatment coding). The result is a <code>ModelResult</code> — an opaque type accessed via the functions below.</p>
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
           <tr><td><code>df[model { y ~ x1 + x2 }]</code></td><td>OLS regression of <code>y</code> on <code>x1</code> and <code>x2</code> with intercept.</td></tr>
           <tr><td><code>df[model { y ~ . }]</code></td><td>Regress <code>y</code> on all other columns (dot notation).</td></tr>
@@ -340,7 +335,7 @@
     </article>
     <article class="card">
       <h3>Accessor functions</h3>
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
           <tr><td><code>model_coef(m)</code></td><td>Coefficient table with columns <code>term: String</code> and <code>estimate: Float64</code>.</td></tr>
           <tr><td><code>model_summary(m)</code></td><td>Full summary: <code>term</code>, <code>estimate</code>, <code>std_error</code>, <code>t_stat</code>, <code>p_value</code> (two-sided, Student&rsquo;s t with n&minus;p degrees of freedom).</td></tr>
@@ -352,7 +347,7 @@
     </article>
     <article class="card">
       <h3>Examples</h3>
-      <table class="repl-table">
+      <table class="function-table">
         <tbody>
           <tr><td><code>prices[model { close ~ open + volume }]</code></td><td>Simple OLS of closing price on open and volume.</td></tr>
           <tr><td><code>prices[filter volume > 1000000, model { close ~ open + high + low }]</code></td><td>Filtered regression — only fit on high-volume rows.</td></tr>
@@ -368,49 +363,47 @@
     <article class="card">
       <p>For a focused CSV / Parquet / SQLite / Kafka guide with examples and usage notes, see <a href="./io.html">the I/O page</a>.</p>
     </article>
-    <div class="grid-2">
-      <article class="card">
-        <h3>CSV and JSON</h3>
-        <p>Typical workflow: <code>import "csv"</code> or <code>import "json"</code>, then call these directly.</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>csv::read(path)</code></td><td>Load a CSV file into a DataFrame.</td></tr>
-            <tr><td><code>csv::write(df, path)</code></td><td>Write a DataFrame as CSV and return row count.</td></tr>
-            <tr><td><code>json::read(path)</code></td><td>Load JSON (array, object, or JSON-lines) into a DataFrame.</td></tr>
-            <tr><td><code>json::write(df, path)</code></td><td>Write a DataFrame to JSON and return row count.</td></tr>
-          </tbody>
-        </table>
-      </article>
-      <article class="card">
-        <h3>Parquet and stream I/O</h3>
-        <p>Use parquet for local batch files, HTTPS URLs, and S3-compatible object reads; UDP, WebSocket, and Kafka functions are commonly used in <code>Stream { ... }</code> pipelines.</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>parquet::read(path)</code></td><td>Load Apache Parquet from disk, <code>https://</code>, or <code>s3://</code> into a DataFrame.</td></tr>
-            <tr><td><code>parquet::write(df, path)</code></td><td>Write a DataFrame to Parquet and return row count.</td></tr>
-            <tr><td><code>kafka::recv(brokers, topic, group, schema[, options])</code></td><td>Poll one JSON Kafka message, decode it with an explicit schema, and return a one-row DataFrame or <code>StreamTimeout</code>.</td></tr>
-            <tr><td><code>kafka::recv_avro(brokers, topic, group, schema, registry_url[, options])</code></td><td>Poll one Schema-Registry-framed Avro Kafka message, decode it with an explicit schema plus registry URL, and return a one-row DataFrame or <code>StreamTimeout</code>.</td></tr>
-            <tr><td><code>kafka::send(df, brokers, topic[, options])</code></td><td>Serialize each DataFrame row to one JSON Kafka message and return sent-row count.</td></tr>
-            <tr><td><code>udp::recv(port, schema[, options])</code></td><td>Read JSON datagrams into a DataFrame batch, decoded with an explicit schema.</td></tr>
-            <tr><td><code>udp::send(df, host, port)</code></td><td>Send a DataFrame batch via UDP and return sent-row count.</td></tr>
-            <tr><td><code>ws::listen(port)</code></td><td>Start a WebSocket listener.</td></tr>
-            <tr><td><code>ws::recv(port, schema[, options])</code></td><td>Receive JSON WebSocket messages as one-row DataFrames, decoded with an explicit schema.</td></tr>
-            <tr><td><code>ws::connect(url, schema[, options])</code></td><td>Connect to an external WebSocket feed (<code>ws://…</code>) and receive JSON messages as one-row DataFrames.</td></tr>
-            <tr><td><code>ws::send(df, port)</code></td><td>Broadcast a DataFrame batch to connected WebSocket clients.</td></tr>
-          </tbody>
-        </table>
-      </article>
-      <article class="card">
-        <h3>Arguments and filesystems</h3>
-        <p>Import <code>"args"</code> for declarative command-line parsing and <code>"fs"</code> for deterministic directory enumeration.</p>
-        <table class="repl-table">
-          <tbody>
-            <tr><td><code>args::parse(spec[, argv])</code></td><td>Return one row per parsed option, flag, or positional argument with fixed columns <code>kind</code>, <code>name</code>, <code>index</code>, and <code>value</code>. Values are strings and optional missing arguments produce no row.</td></tr>
-            <tr><td><code>fs::list(dir[, pattern[, recursive]])</code></td><td>Return directory entries ordered by path, with path, name, stem, extension, size, and directory status.</td></tr>
-          </tbody>
-        </table>
-      </article>
-    </div>
+    <article class="card">
+      <h3>CSV and JSON</h3>
+      <p>Typical workflow: <code>import "csv"</code> or <code>import "json"</code>, then call these directly.</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>csv::read(path)</code></td><td>Load a CSV file into a DataFrame.</td></tr>
+          <tr><td><code>csv::write(df, path)</code></td><td>Write a DataFrame as CSV and return row count.</td></tr>
+          <tr><td><code>json::read(path)</code></td><td>Load JSON (array, object, or JSON-lines) into a DataFrame.</td></tr>
+          <tr><td><code>json::write(df, path)</code></td><td>Write a DataFrame to JSON and return row count.</td></tr>
+        </tbody>
+      </table>
+    </article>
+    <article class="card">
+      <h3>Parquet and stream I/O</h3>
+      <p>Use parquet for local batch files, HTTPS URLs, and S3-compatible object reads; UDP, WebSocket, and Kafka functions are commonly used in <code>Stream { ... }</code> pipelines.</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>parquet::read(path)</code></td><td>Load Apache Parquet from disk, <code>https://</code>, or <code>s3://</code> into a DataFrame.</td></tr>
+          <tr><td><code>parquet::write(df, path)</code></td><td>Write a DataFrame to Parquet and return row count.</td></tr>
+          <tr><td><code>kafka::recv(brokers, topic, group, schema[, options])</code></td><td>Poll one JSON Kafka message, decode it with an explicit schema, and return a one-row DataFrame or <code>StreamTimeout</code>.</td></tr>
+          <tr><td><code>kafka::recv_avro(brokers, topic, group, schema, registry_url[, options])</code></td><td>Poll one Schema-Registry-framed Avro Kafka message, decode it with an explicit schema plus registry URL, and return a one-row DataFrame or <code>StreamTimeout</code>.</td></tr>
+          <tr><td><code>kafka::send(df, brokers, topic[, options])</code></td><td>Serialize each DataFrame row to one JSON Kafka message and return sent-row count.</td></tr>
+          <tr><td><code>udp::recv(port, schema[, options])</code></td><td>Read JSON datagrams into a DataFrame batch, decoded with an explicit schema.</td></tr>
+          <tr><td><code>udp::send(df, host, port)</code></td><td>Send a DataFrame batch via UDP and return sent-row count.</td></tr>
+          <tr><td><code>ws::listen(port)</code></td><td>Start a WebSocket listener.</td></tr>
+          <tr><td><code>ws::recv(port, schema[, options])</code></td><td>Receive JSON WebSocket messages as one-row DataFrames, decoded with an explicit schema.</td></tr>
+          <tr><td><code>ws::connect(url, schema[, options])</code></td><td>Connect to an external WebSocket feed (<code>ws://…</code>) and receive JSON messages as one-row DataFrames.</td></tr>
+          <tr><td><code>ws::send(df, port)</code></td><td>Broadcast a DataFrame batch to connected WebSocket clients.</td></tr>
+        </tbody>
+      </table>
+    </article>
+    <article class="card">
+      <h3>Arguments and filesystems</h3>
+      <p>Import <code>"args"</code> for declarative command-line parsing and <code>"fs"</code> for deterministic directory enumeration.</p>
+      <table class="function-table">
+        <tbody>
+          <tr><td><code>args::parse(spec[, argv])</code></td><td>Return one row per parsed option, flag, or positional argument with fixed columns <code>kind</code>, <code>name</code>, <code>index</code>, and <code>value</code>. Values are strings and optional missing arguments produce no row.</td></tr>
+          <tr><td><code>fs::list(dir[, pattern[, recursive]])</code></td><td>Return directory entries ordered by path, with path, name, stem, extension, size, and directory status.</td></tr>
+        </tbody>
+      </table>
+    </article>
   </section>
 
   <footer class="footer">

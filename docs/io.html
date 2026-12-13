@@ -15,14 +15,11 @@
 <main class="page">
 
   <nav class="nav">
-    <span class="nav-logo">Ibex</span>
+    <a class="nav-logo" href="./index.html">Ibex</a>
     <div class="nav-links">
-      <a class="nav-link" href="./index.html">Home</a>
       <a class="nav-link" href="./docs.html">Docs</a>
       <a class="nav-link" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
-      <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
-      <a class="nav-link" href="./polars.html">For Polars</a>
       <a class="nav-link" href="./reference.html">Reference</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
@@ -239,7 +236,8 @@
       <h3>Schema hints</h3>
       <p>
         If you already know the CSV schema, pass it explicitly to skip most of
-        the inference work. For large repeated loads, this is the right shape.
+        the inference work. To check the resulting table and keep specific columns, use
+        <a href="./language.html#schema-ascription">schema ascription (<code>as</code>)</a> on the reader result.
       </p>
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
 

@@ -15,12 +15,9 @@
   <nav class="nav">
     <a class="nav-logo" href="./index.html">Ibex</a>
     <div class="nav-links">
-      <a class="nav-link" href="./index.html">Home</a>
       <a class="nav-link active" href="./docs.html">Docs</a>
       <a class="nav-link" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
-      <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
-      <a class="nav-link" href="./polars.html">For Polars</a>
       <a class="nav-link" href="./reference.html">Reference</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
@@ -45,11 +42,13 @@
         <a href="./language.html#analytics">Aggregation &amp; windows</a>
         <a href="./connections.html">Database connections</a>
         <p>Integration</p>
+        <a href="./polars.html">For Polars</a>
         <a href="./polars-engine.html">Polars engine</a>
         <a href="./notebook-details.html">Python notebooks</a>
         <a href="./integrations.html#r">R</a>
         <a href="./notebooks.html">C++ / native compilation</a>
         <a href="./advanced.html">Streams and advanced workflows</a>
+        <a href="./benchmarks.html">Benchmarks</a>
         <a href="./performance-details.html">Performance and editor support</a>
         <p>Tooling</p>
         <a href="#cli">CLI</a>
@@ -86,7 +85,7 @@
       <section id="repl"><h2>REPL</h2><p>Use the REPL to inspect tables, run expressions, and load scripts. See the <a href="./getting-started.html#inspect">REPL walkthrough</a>.</p></section>
 
       <section id="pipelines"><h2>Language</h2><h3>Pipelines</h3><p>Tables flow through bracketed clauses such as <code>filter</code>, <code>select</code>, and <code>update</code>. Use the <a href="./language.html">language guide</a> for an overview and the <a href="./language-details.html">language walkthrough</a> for detailed examples.</p></section>
-      <section id="expressions"><h3>Expressions and types</h3><p>Expressions combine columns, literals, operators, and calls. Ibex has static scalar, series, table, and time-frame types.</p></section>
+      <section id="expressions"><h3>Expressions and types</h3><p>Expressions combine columns, literals, operators, and calls. Ibex has static scalar, series, table, and time-frame types. Use <a href="./language.html#schema-ascription">schema ascription (<code>as</code>)</a> to declare the columns a table expression must provide.</p></section>
       <section id="functions"><h3>Functions</h3><p>Use built-ins for common data work and typed <code>fn</code> declarations for reusable code. Browse the <a href="./functions.html">function reference</a>.</p></section>
       <section id="control-flow"><h3>Control flow</h3><p>Use expressions, <code>case</code>, and typed functions to define transformations; pipelines keep data work declarative.</p></section>
 

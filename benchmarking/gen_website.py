@@ -45,16 +45,12 @@ from h2o.publication import archive_inputs as h2o_archive_inputs, read as read_h
 GITHUB = "https://github.com/bobjansen/Ibex/blob/main"
 
 BENCHMARK_NAV = """  <nav class="nav">
-    <span class="nav-logo">Ibex</span>
+    <a class="nav-logo" href="./index.html">Ibex</a>
     <div class="nav-links">
-      <a class="nav-link" href="./index.html">Home</a>
-      <a class="nav-link" href="./getting-started.html">Getting started</a>
-      <a class="nav-link active" href="./benchmarks.html">Benchmarks</a>
-      <a class="nav-link" href="./comparison.html">Comparison</a>
+      <a class="nav-link" href="./docs.html">Docs</a>
+      <a class="nav-link" href="./examples.html">Examples</a>
+      <a class="nav-link" href="./playground.html">Playground</a>
       <a class="nav-link" href="./reference.html">Reference</a>
-      <a class="nav-link" href="./io.html">I/O</a>
-      <a class="nav-link" href="./functions.html">Function reference</a>
-      <a class="nav-link" href="./cheatsheet.html">Cheat sheet</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
   </nav>"""
@@ -1040,7 +1036,7 @@ CODE_PAGE_TEMPLATE = """<!doctype html>
 __BENCHMARK_NAV__
 
   <section class="hero">
-    <p class="eyebrow">Methodology &amp; code</p>
+    <p class="eyebrow"><a href="./benchmarks.html">Benchmarks</a> / Methodology &amp; code</p>
     <h1>How the benchmark works</h1>
     <p class="lead">
       Everything behind the benchmark numbers is here: how to run the full suite

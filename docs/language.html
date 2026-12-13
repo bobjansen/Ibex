@@ -14,9 +14,13 @@
 <body>
 <main class="page">
   <nav class="nav">
-    <span class="nav-logo">Ibex</span>
+    <a class="nav-logo" href="./index.html">Ibex</a>
     <div class="nav-links">
-      <a class="nav-link" href="./index.html">Home</a><a class="nav-link active" href="./docs.html">Docs</a><a class="nav-link" href="./examples.html">Examples</a><a class="nav-link" href="./playground.html">Playground</a><a class="nav-link" href="./benchmarks.html">Benchmarks</a><a class="nav-link" href="./polars.html">For Polars</a><a class="nav-link" href="./reference.html">Reference</a><a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
+      <a class="nav-link active" href="./docs.html">Docs</a>
+      <a class="nav-link" href="./examples.html">Examples</a>
+      <a class="nav-link" href="./playground.html">Playground</a>
+      <a class="nav-link" href="./reference.html">Reference</a>
+      <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
   </nav>
   <section class="hero">
@@ -41,16 +45,42 @@
     <p>When an operation is inherently row-wise, <code>map { name = expr, ... }</code> evaluates scalar fields in input order and returns exactly those fields. It may contain effectful extern calls, such as reading and converting each path returned by <code>fs::list</code>. Bind the map result before applying another clause.</p>
   </section>
 
+  <section class="section" id="schema-ascription">
+    <p class="section-label">Table types</p><h2>Schema ascription with <code>as</code></h2>
+    <p>Use <code>as</code> after a table expression to declare which columns you need and their types. For example, when a CSV reader infers its schema from a file, an ascription lets Ibex check column references in the rest of the pipeline.</p>
+<pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
+<span class="kw">let</span> trades = <span class="fn-name">csv::read</span>(<span class="str">"trades.csv"</span>) <span class="kw">as</span> { symbol: String, price: Float64 };
+trades[<span class="kw">select</span> { high = <span class="fn-name">max</span>(price) }, <span class="kw">by</span> symbol];</code></pre>
+    <p>Both columns must exist and match their declared types. The result keeps only those two columns, in their original order. Ibex reports a mismatch at compile time when it can prove one and checks the data at runtime when needed.</p>
+    <p><code>as { ... }</code> is shorthand for <code>as DataFrame&lt;{ ... }&gt;</code>. For a TimeFrame, write <code>as TimeFrame&lt;{ ... }&gt;</code>. A typed <code>let</code> or a declared table return type applies the same checks and narrowing. <a href="https://github.com/bobjansen/Ibex/blob/main/SPEC.md#36-schema-ascription-as">Full rules in the language specification</a>.</p>
+  </section>
+
   <section class="section" id="joins">
-    <p class="section-label">Combining tables</p><h2>Joins, binding, and reshaping</h2>
-    <div class="grid-3">
-      <article class="card"><h3>Joins</h3><p>Use inner, left, right, outer, semi, anti, cross, and as-of joins. Join on a shared key or map different key names with <code>on { left_key = right_key }</code>.</p></article>
+    <p class="section-label">Combining tables</p><h2>Join orders to customers</h2>
+    <p>Suppose you want each order alongside its customer’s name. Put <code>orders</code> on the left, <code>customers</code> on the right, and name the shared column after <code>on</code>. Use <code>left join</code> to keep orders whose customer is missing.</p>
+<pre><code><span class="kw">let</span> orders = Table { order_id = [101, 102], customer_id = [7, 9] };
+<span class="kw">let</span> customers = Table { customer_id = [7, 8], name = ["Ada", "Bo"] };
+
+orders <span class="kw">left join</span> customers <span class="kw">on</span> customer_id;</code></pre>
+    <p>Order 101 matches customer 7, so it gets the name <code>"Ada"</code>. Order 102 stays in the result with a null name. Changing <code>left join</code> to <code>join</code> returns only order 101. If a customer ID appears twice on the right, a matching order produces two rows. To keep that order once with just its original columns, use <code>semi join</code>.</p>
+    <p>For a shared key with several columns, write <code>on { region, customer_id }</code>. If the customer table calls its key <code>id</code>, write <code>on { customer_id = id }</code>. A shared key appears once in the result. A mapped key keeps both names.</p>
+    <h3 id="join-suffix">When both tables have a column with the same name</h3>
+    <p>Suppose the orders table records the shipping city and the customers table records the billing city. Both call their column <code>city</code>. Joining on <code>customer_id</code> alone raises an error because two output columns would be named <code>city</code>. Add <code>suffix</code> after the keys to name each copy.</p>
+<pre><code><span class="kw">let</span> orders = Table { order_id = [101], customer_id = [7], city = ["Delft"] };
+<span class="kw">let</span> customers = Table { customer_id = [7], city = ["Leiden"] };
+
+orders <span class="kw">left join</span> customers <span class="kw">on</span> customer_id <span class="kw">suffix</span> { <span class="str">"_ship"</span>, <span class="str">"_bill"</span> };</code></pre>
+    <p>The first suffix names the left column, <code>city_ship</code> (“Delft”). The second names the right column, <code>city_bill</code> (“Leiden”). The shared key <code>customer_id</code> appears once, and <code>order_id</code> keeps its name because only one input supplies it.</p>
+    <p>To keep the left column named <code>city</code>, write <code>suffix { "", "_bill" }</code>. Both resulting names must be distinct from every other output column. If either input already contributes a column named <code>city_bill</code>, choose a different suffix. Semi and anti joins return only left columns, so overlapping right names need no suffix.</p>
+    <p><a href="./functions.html#joins">Compare join kinds and syntax</a> or <a href="./language-details.html#joins">explore join predicates, column name collisions, and null keys</a>.</p>
+  </section>
+
+  <section class="section">
+    <h2>Binding and reshaping</h2>
+    <div class="grid-2">
       <article class="card"><h3>Binding</h3><p>Append compatible tables with row binding, or combine columns with column binding when row alignment is intentional.</p></article>
       <article class="card"><h3>Reshaping</h3><p>Use <code>melt</code> to convert wide data to long form and <code>dcast</code> to pivot long data back to a wide table.</p></article>
     </div>
-<pre><code><span class="kw">let</span> enriched = (trades <span class="kw">left join</span> symbols <span class="kw">on</span> symbol)[
-  <span class="kw">select</span> { symbol, sector, price, size }
-];</code></pre>
   </section>
 
   <section class="section" id="analytics">

@@ -14,14 +14,11 @@
 <body>
 <main class="page">
   <nav class="nav">
-    <span class="nav-logo">Ibex</span>
+    <a class="nav-logo" href="./index.html">Ibex</a>
     <div class="nav-links">
-      <a class="nav-link" href="./index.html">Home</a>
       <a class="nav-link" href="./docs.html">Docs</a>
       <a class="nav-link" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
-      <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
-      <a class="nav-link" href="./polars.html">For Polars</a>
       <a class="nav-link active" href="./reference.html">Reference</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
@@ -57,10 +54,12 @@
   <section class="section">
     <p class="section-label">Language</p>
     <h2>Core forms and table operations</h2>
+    <p>See also <a href="#operation-notes">operation details and defaults</a>.</p>
     <div class="card">
       <table class="repl-table">
         <tbody>
           <tr><td><code>let name = value</code></td><td>Bind an immutable scalar, series, table, or function result.</td></tr>
+          <tr><td><code>df as { x: Int64 }</code></td><td>Check column types and keep the declared columns. See <a href="./language.html#schema-ascription">schema ascription</a>.</td></tr>
           <tr><td><code>fn name(args) -&gt; Type { ... }</code></td><td>Declare a typed reusable function.</td></tr>
           <tr><td><code>import "plugin"</code></td><td>Load a bundled I/O plugin.</td></tr>
           <tr><td><code>extern fn ... from "header.hpp"</code></td><td>Declare a native function or source.</td></tr>
@@ -91,6 +90,51 @@
       <article class="card"><h3>Interactive and host use</h3><p>The REPL, script execution, C++23 transpilation, Python notebooks, and the R/dplyr integration.</p><p><a href="./notebooks.html">Read integration guides &rarr;</a></p></article>
       <article class="card"><h3>Advanced workflows</h3><p>C++ code generation, continuous streams, producer queues, and formula-based model specifications.</p><p><a href="./advanced.html">Read advanced workflows &rarr;</a></p></article>
     </div>
+  </section>
+
+  <section class="section" id="operation-notes">
+    <h2>Operation details and defaults</h2>
+    <dl class="reference-notes">
+      <dt>Aggregates and nulls</dt>
+      <dd><code>first</code> and <code>last</code> skip nulls.
+        Use <code>first_null</code> or <code>last_null</code> to keep the value
+        at the edge of the group, even when it is null.</dd>
+      <dt>NaN and undefined results</dt>
+      <dd><code>min</code> and <code>max</code> skip NaN. <code>sql_max</code>
+        ranks NaN highest. For undefined correlations, <code>corr</code> returns
+        null and <code>corr_or_nan</code> returns NaN.</dd>
+      <dt>TimeFrame joins</dt>
+      <dd><code>trades nearest join quotes on { time, symbol }</code> finds the closest
+        quote for each symbol. Use <code>asof join</code> for the last quote at or before
+        a trade and <code>forward asof join</code> for the first at or after it.
+        Append <code>strict</code> after the keys to exclude exact timestamps.</dd>
+      <dt>Text search</dt>
+      <dd><code>contains_fragments(name, "forest.*green")</code> matches the two
+        fragments in order anywhere in the value. The gap cannot cross a line feed.
+        See the <a href="./functions.html">function reference</a> for RE2 patterns,
+        trimming, padding and Unicode conversion.</dd>
+      <dt>Row-wise and column calls</dt>
+      <dd>Use <code>map { name = expr }</code> for ordered, per-row calls such as file
+        conversions. In <code>select</code>, <code>update</code> and <code>filter</code>,
+        an <code>extern fn</code> returning <code>Series&lt;T&gt;</code> receives whole
+        columns. A <code>Series&lt;T&gt;</code> parameter on other externs takes a list,
+        as in <code>csv::read(path, nulls = ["NA"])</code>.</dd>
+      <dt>Lazy reads</dt>
+      <dd>After <code>import "parquet"</code>, <code>let h = parquet::read(path)</code>
+        creates a lazy source. Use <code>collect(h[select { a, b }])</code> to materialize
+        the selected columns once for several queries.</dd>
+      <dt>Parquet writes</dt>
+      <dd><code>parquet::write(df, path)</code> returns the row count and can stream a
+        lazy query at the top level. Defaults are <code>compression</code> of
+        <code>zstd</code>, <code>compression_level</code> of 3,
+        <code>row_group_size</code> of 122,880 rows and <code>statistics</code> enabled.
+        Other codecs are <code>snappy</code> and <code>uncompressed</code>.</dd>
+      <dt>Namespaces and enums</dt>
+      <dd>After <code>import "csv"</code>, call <code>csv::read(path)</code> or
+        use <code>using csv;</code> to call <code>read(path)</code>. Scripts can declare
+        <code>namespace name { fn ... }</code>. Enum values can also be qualified,
+        as in <code>round(x, RoundMode::Bankers)</code> or <code>round(x, Bankers)</code>.</dd>
+    </dl>
   </section>
 
   <footer class="footer">

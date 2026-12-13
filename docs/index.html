@@ -17,64 +17,31 @@
 
   <!-- Nav -->
   <nav class="nav">
-    <span class="nav-logo">Ibex</span>
+    <a class="nav-logo" href="./index.html">Ibex</a>
     <div class="nav-links">
-      <a class="nav-link active" href="./index.html">Home</a>
       <a class="nav-link" href="./docs.html">Docs</a>
       <a class="nav-link" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
-      <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
-      <a class="nav-link" href="./polars.html">For Polars</a>
       <a class="nav-link" href="./reference.html">Reference</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
   </nav>
 
-  <!-- Hero -->
-  <section class="hero hero-home">
-    <img class="hero-logo" src="./Ibex.png" alt="Ibex logo" />
-    <p class="eyebrow">Ibex</p>
-    <h1>Fast, concise table pipelines</h1>
-    <p class="lead"> Ibex gives DataFrame pipelines their own compact language.
-    Explore in a notebook (Jupyter, R/dplyr, or Ibex's own web UI)
-    and compile it to <span class="nowrap">C++</span> when the pipeline needs
-    to ship.
-    </p>
-    <div class="cta-row">
-      <a class="button primary" href="./docs.html">Read the docs</a>
-      <a class="button" href="./benchmarks.html">See the benchmarks</a>
-      <a class="button" href="./polars.html">Polars engine</a>
-      <a class="button" href="https://github.com/bobjansen/Ibex/releases" target="_blank" rel="noopener">Download a release &#8599;</a>
-      <a class="button" href="#install">Install &darr;</a>
-    </div>
-    <div class="home-highlights" aria-label="Ibex highlights">
-      <span><strong>Concise</strong> table expressions</span>
-      <span><strong>Fast</strong> execution</span>
-      <span><strong>Interactive</strong> and <strong>compiled</strong>
-        workflows</span>
-    </div>
-  </section>
-
-  <!-- Interactive REPL -->
-  <section class="section repl-showcase" aria-labelledby="repl-demo-title">
-    <div class="repl-copy">
-      <p class="section-label">Explore</p>
-      <h2 id="repl-demo-title">Try the thought, see the table</h2>
-      <p class="section-sub">
-        Ibex is designed for interactive data exploration. Type a pipeline into
-        the REPL, evaluate the result, adjust your code, and repeat.
+  <section class="hero repl-showcase">
+    <div>
+      <img class="repl-mark" src="./Ibex.png" alt="" width="90" height="80" />
+      <h1>Fast, concise table pipelines</h1>
+      <p class="lead">Ibex is a typed language for DataFrames. Explore data in a
+        notebook or the REPL, then compile the same pipeline to C++.</p>
+      <div class="cta-row">
+        <a class="button primary" href="./playground.html">Try in browser</a>
+        <a class="button" href="#install">Install Ibex</a>
+      </div>
+      <p class="repl-caption">
+        <strong>10 million trades &rarr; 3 symbols</strong>
+        The recorded query took 9.3 ms on generated data, excluding setup.
+        Timings vary by machine.
       </p>
-      <p class="section-sub">
-        The same pipeline can run in a notebook, script, or compiled binary
-        unchanged, without switching languages or API.
-      </p>
-      <p class="section-sub">
-        This session groups 10 million generated ticks and shows the actual
-        output and measured runtime on my workstation.
-      </p>
-      <p class="repl-caption">Sample captured locally using <code>:timing
-        on</code> in the REPL: 10M generated ticks. Timings vary by machine and
-      run. <a href="./playground.html">Run Ibex live in your browser &#8594;</a></p>
     </div>
     <div class="repl-terminal" data-repl-demo aria-label="Animated Ibex REPL session">
       <div class="terminal-titlebar">
@@ -82,6 +49,77 @@
         <button class="terminal-replay" type="button" data-repl-replay>Replay</button>
       </div>
       <pre class="terminal-output" data-repl-output></pre>
+    </div>
+  </section>
+
+  <!-- Vocabulary -->
+  <section class="section">
+    <p class="section-label">Language guide</p>
+    <h2>Six ways to work with tables</h2>
+    <dl class="operations">
+      <div>
+        <dt><code><b>filter</b> rain_mm &gt; 0</code></dt>
+        <dd>Keep only rainy days.</dd>
+      </div>
+      <div>
+        <dt><code><b>select</b> { city, temp_c }</code></dt>
+        <dd>Keep just the city and temperature.</dd>
+      </div>
+      <div>
+        <dt><code><b>update</b> { range_c = high_c - low_c }</code></dt>
+        <dd>Add the daily temperature range.</dd>
+      </div>
+      <div>
+        <dt><code>weather <b>join</b> cities on city</code></dt>
+        <dd>Match weather records to cities to add elevation.</dd>
+      </div>
+      <div>
+        <dt><code><b>by</b> city</code></dt>
+        <dd>Calculate a separate result for each city.</dd>
+      </div>
+      <div>
+        <dt><code><b>order</b> { temp_c desc }</code></dt>
+        <dd>Show the warmest days first.</dd>
+      </div>
+    </dl>
+    <p class="section-sub">Combine these operations in the
+      <a href="./getting-started.html#transform">tutorial</a> or browse the
+      <a href="./reference.html">language reference</a>.</p>
+  </section>
+
+  <!-- Performance proof -->
+  <section class="section home-proof">
+    <p class="section-label">Performance</p>
+    <h2>Three queries on 16 million rows</h2>
+    <p class="section-sub">
+      These timings use each engine’s default settings. The full results
+      include single-threaded runs for comparison.
+    </p>
+    <!-- These headline figures are copied by hand from the published run behind
+         benchmarks.html — currently benchmarking/results/scales_aws_20260813T070455.csv,
+         the 16M rows. Refresh them from the same sweep that regenerates that
+         page; never hand-edit them from a developer box, because the table
+         beside them comes from the r7i box and the two must agree. -->
+    <div class="grid-3 proof-grid">
+      <article class="card proof-card">
+        <span class="proof-stat">7.2 ms</span>
+        <h3>mean by symbol, 16M rows</h3>
+        <p>Polars: 63.8 ms. DataFusion: 35.2 ms. Ibex single-threaded: 34.4 ms.</p>
+      </article>
+      <article class="card proof-card">
+        <span class="proof-stat">18.9 ms</span>
+        <h3>count by symbol x day, 16M rows</h3>
+        <p>Polars: 290 ms. DuckDB: 66.1 ms. DataFusion: 49.1 ms.</p>
+      </article>
+      <article class="card proof-card">
+        <span class="proof-stat">50.5 ms</span>
+        <h3>rolling sum 1m, 16M rows</h3>
+        <p>Polars: 146 ms. DuckDB: 1.24 s. DataFusion: 14.0 s.</p>
+      </article>
+    </div>
+    <div class="cta-row">
+      <a class="button primary" href="./benchmarks.html">View benchmarks</a>
+      <a class="button" href="./comparison.html#query-syntax">Compare query syntax</a>
     </div>
   </section>
 
@@ -115,155 +153,6 @@ query = lazy.<span class="fn-name">group_by</span>(<span class="str">"symbol"</s
 df = query.<span class="fn-name">collect</span>(engine=<span class="fn-name">IbexEngine</span>())</code></pre>
   </section>
 
-  <section class="section home-next">
-    <div class="grid-3">
-      <article class="card">
-        <span class="tour-tag">Performance</span>
-        <h3>Exceptional single-core performance</h3>
-        <p>Ibex delivers <a href="benchmarks.html">leading per-core
-        performance</a> on common columnar queries. Multi-core execution is
-        being expanding from that baseline.</p>
-      </article>
-      <article class="card">
-        <span class="tour-tag">Language</span>
-        <h3>Write columns as columns</h3>
-        <p>Named clauses describe each transformation, and columns are
-        referenced directly by name. Aggregates <code>first</code> and <code>last</code>
-        skip nulls; <code>first_null</code> and <code>last_null</code> preserve the edge row,
-        including its null value. <code>min</code> and <code>max</code> skip NaN as Polars
-        does; <code>sql_max</code> ranks NaN highest as SQL does. <code>corr</code> is null where it is
-        undefined, as SQL's is; <code>corr_or_nan</code> gives NaN there, as Polars does. In Ibex you write <code>px</code>, not
-        <code>pl.col("px")</code>.</p>
-      </article>
-      <article class="card">
-        <span class="tour-tag">Deployment</span>
-        <h3>One pipeline, many interfaces</h3>
-        <p>Use Python or R notebooks, the web UI, or a REPL for exploration and
-        modelling, then use C++23 codegen for native binaries. Type errors are
-        caught before the pipeline runs.</p>
-        <p>From Python, existing Polars lazy queries run on Ibex with
-        <code>collect(engine=IbexEngine())</code>, including all 22 PDS-H queries.
-        <a href="./polars.html">See the overview</a> or
-        <a href="./polars-engine.html">install and use the Polars engine</a>.</p>
-      </article>
-    </div>
-  </section>
-
-  <!-- Performance proof -->
-  <section class="section home-proof">
-    <p class="section-label">Performance</p>
-    <h2>Speed, measured</h2>
-    <p class="section-sub">
-      Ibex is built for the hard part of table work: grouped aggregation,
-      rolling time windows, joins, filters, null handling, and reshaping. The
-      <a href="benchmarks.html"> benchmark suite</a> compares each query
-      against the same operation in Polars, DuckDB, ClickHouse, DataFusion,
-      pandas, data.table, and dplyr.
-    </p>
-    <!-- These headline figures are copied by hand from the published run behind
-         benchmarks.html — currently benchmarking/results/scales_aws_20260813T070455.csv,
-         the 16M rows. Refresh them from the same sweep that regenerates that
-         page; never hand-edit them from a developer box, because the table
-         beside them comes from the r7i box and the two must agree. -->
-    <div class="grid-3 proof-grid">
-      <article class="card proof-card">
-        <span class="proof-stat">7.2 ms</span>
-        <h3>mean by symbol, 16M rows</h3>
-        <p>Polars: 63.8 ms. DataFusion: 35.2 ms. Ibex single-threaded: 34.4 ms.</p>
-      </article>
-      <article class="card proof-card">
-        <span class="proof-stat">18.9 ms</span>
-        <h3>count by symbol x day, 16M rows</h3>
-        <p>Polars: 290 ms. DuckDB: 66.1 ms. DataFusion: 49.1 ms.</p>
-      </article>
-      <article class="card proof-card">
-        <span class="proof-stat">50.5 ms</span>
-        <h3>rolling sum 1m, 16M rows</h3>
-        <p>Polars: 146 ms. DuckDB: 1.24 s. DataFusion: 14.0 s.</p>
-      </article>
-    </div>
-    <div class="cta-row">
-      <a class="button primary" href="./benchmarks.html">Explore all benchmark rows</a>
-      <a class="button" href="./comparison.html">Compare query syntax</a>
-    </div>
-    <p class="bench-note">
-      Ibex parallelises some operators by default. The benchmark page shows every
-      engine at its default settings alongside a single-threaded run of each —
-      including <code>ibex-st</code>, which makes Ibex's own threading gain
-      visible and gives a same-core comparison against the other engines.
-    </p>
-  </section>
-
-  <!-- Vocabulary -->
-  <section class="section">
-    <p class="section-label">The vocabulary</p>
-    <h2>A small vocabulary for table work</h2>
-    <p class="section-sub">
-      Clauses compose inside a pipeline. Start with these common operations,
-      then see the <a href="./getting-started.html#transform">tutorial</a> or
-      <a href="./reference.html">reference</a> for the full syntax.
-    </p>
-    <div class="home-highlights" aria-label="Common Ibex clauses">
-      <span><code>filter</code></span>
-      <span><code>select</code></span>
-      <span><code>update</code></span>
-      <span><code>map</code></span>
-      <span><code>by</code></span>
-      <span><code>order</code></span>
-    </div>
-    <p class="section-sub" style="margin-top: 1rem;">
-      Use <code>map { name = expr }</code> when work is genuinely row-wise,
-      including ordered file conversions and other effectful extern calls.
-      The same script runs in the REPL, whole-script planner, and generated
-      C++ binary. Scalar lookups may be null, so optional configuration can be
-      recovered explicitly with <code>coalesce</code>.
-    </p>
-    <p class="section-sub">
-      Align two TimeFrames with <code>trades nearest join quotes on { time, symbol }</code>.
-      Use <code>asof join</code> for the last quote at or before a trade and
-      <code>forward asof join</code> for the first quote at or after it.
-      Append <code>strict</code> after the keys to exclude exact timestamps.
-    </p>
-    <p class="section-sub">
-      Search text with <code>parts[filter contains_fragments(name, "forest.*green")]</code>.
-      Use <code>strip_chars(name)</code> to trim surrounding Unicode whitespace.
-      The fragments can match anywhere in the value, and the gap stops at a line feed.
-      Use <code>regex_contains</code>, <code>regex_extract</code>, or <code>regex_replace</code> for RE2 patterns. <code>pad_start</code>, <code>pad_end</code>, and <code>zfill</code> pad to a minimum character width. <code>regex_escape</code> quotes a literal pattern. <code>from_code_point</code> encodes a Unicode scalar value.
-    </p>
-    <p class="section-sub">
-      Native functions extend expressions. An <code>extern fn</code> declared
-      <code>-&gt; Series&lt;T&gt;</code> is a column function: inside
-      <code>select</code>, <code>update</code> or <code>filter</code> it is
-      called with whole columns of the rows, such as
-      <code>t[update { px = clamp(price, hi = 500.0) }]</code>. A
-      <code>Series&lt;T&gt;</code> parameter of any other extern takes a list,
-      as in <code>csv::read(path, nulls = ["NA"])</code>.
-    </p>
-    <p class="section-sub">
-      Sources are lazy: <code>let h = parquet::read(path)</code> reads nothing,
-      and each query streams just the columns and rows it needs.
-      <code>collect(h[select { a, b }])</code> materializes a table once when
-      several queries should share it.
-    </p>
-    <p class="section-sub">
-      With <code>import "parquet"</code>, <code>parquet::write(df, path)</code>
-      writes a local file and returns its row count. It defaults to Zstandard
-      level 3, 122,880 rows per row group, and column statistics. Use
-      <code>compression</code>, <code>compression_level</code>,
-      <code>row_group_size</code>, and <code>statistics</code> to override them.
-      Supported codecs are <code>zstd</code>, <code>snappy</code>, and
-      <code>uncompressed</code>. A top-level write can stream a lazy query.
-    </p>
-    <p class="section-sub">
-      Library functions live in namespaces: <code>import "csv"</code> then
-      <code>csv::read(path)</code>, or <code>using csv;</code> and
-      <code>read(path)</code>. Scripts declare their own with
-      <code>namespace name { fn ... }</code>. Fixed choices are built-in
-      enums: <code>round(x, Bankers)</code>, or qualified,
-      <code>round(x, RoundMode::Bankers)</code>.
-    </p>
-  </section>
-
   <!-- Install -->
   <section class="section" id="install">
     <p class="section-label">Install &amp; run</p>
@@ -275,7 +164,7 @@ df = query.<span class="fn-name">collect</span>(engine=<span class="fn-name">Ibe
     <div class="steps">
 
       <div>
-        <p class="step-label">Option A &mdash; install a release</p>
+        <p class="step-label">1. Install a release</p>
         <p style="margin: 0 0 0.7rem; color: var(--muted); font-size: 0.93rem;">
           The prebuilt <code>ibex</code> REPL, bundled plugins and browser UI
           &mdash; no toolchain required.
@@ -291,7 +180,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/bobjansen/Ibex/rel
       </div>
 
       <div>
-        <p class="step-label">Run your first pipeline</p>
+        <p class="step-label">2. Run your first pipeline</p>
 <pre><code>ibex</code></pre>
 <pre><code><span class="kw">import</span> <span class="str">"data_gen"</span>;
 <span class="kw">let</span> ticks = <span class="fn-name">gen::ticks</span>(<span class="num">100</span>);
@@ -306,27 +195,12 @@ ticks[
     </div>
   </section>
 
-  <!-- Where next -->
   <section class="section">
-    <p class="section-label">Where to go next</p>
-    <h2>Keep going</h2>
+    <h2>Explore further</h2>
     <div class="grid-3">
-      <article class="card">
-        <h3><a href="./docs.html">Docs</a></h3>
-        <p>Start with installation and a first pipeline, then work through language, data, and integration topics.</p>
-      </article>
-      <article class="card">
-        <h3><a href="./benchmarks.html">Benchmarks</a></h3>
-        <p>Interactive timings and memory use against Polars, DuckDB, ClickHouse, DataFusion, pandas, and R.</p>
-      </article>
-      <article class="card">
-        <h3><a href="./examples.html">Examples</a></h3>
-        <p>Follow runnable data workflows, comparisons, and time-series examples.</p>
-      </article>
-      <article class="card">
-        <h3><a href="./reference.html">Reference</a></h3>
-        <p>A guided walk through every clause, with runnable snippets for deeper evaluation.</p>
-      </article>
+      <a class="card example-card" href="./getting-started.html"><h3>Getting started</h3><p>Load a file and build your first query.</p></a>
+      <a class="card example-card" href="./examples.html"><h3>Examples</h3><p>Work through complete data and time-series pipelines.</p></a>
+      <a class="card example-card" href="./notebooks.html"><h3>Notebooks</h3><p>Use Ibex from Python or R.</p></a>
     </div>
   </section>
 

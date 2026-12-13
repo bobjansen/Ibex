@@ -21,5 +21,5 @@ document.querySelectorAll("pre > code").forEach((code) => {
     }
   });
 
-  pre.append(button);
+  pre.prepend(button);
 });

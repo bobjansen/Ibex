@@ -47,6 +47,17 @@ namespace ibex::ir {
                                         bool assume_unknown_present = false)
     -> std::vector<std::string>;
 
+/// `sources` with what was observed in data erased: an `observed()` schema
+/// keeps its columns and types, but every column becomes Maybe-null and its
+/// row floor 0. Acceptance rests on declarations (`as`, typed `let`, `fn`
+/// signatures, extern schemas) and on what the program proves (literals,
+/// filters, generators), never on the contents of a file, so a script that
+/// runs today is not rejected tomorrow because a column gained a null.
+/// `calls_without_answer` applies it itself; a caller that derives schemas
+/// from `sources` before the check (a script's shared bindings) applies it
+/// first, so nothing observed reaches the check through a derived schema.
+[[nodiscard]] auto declared_facts(SourceSchemas sources) -> SourceSchemas;
+
 /// A sound lower bound on `node`'s row count: 0 unless the plan proves more
 /// (a literal table, an ungrouped aggregate, operators that keep every row,
 /// a scan of a source whose schema records its row count).

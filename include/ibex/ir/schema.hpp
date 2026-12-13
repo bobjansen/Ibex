@@ -5,7 +5,9 @@
 
 #include <ibex/ir/node.hpp>
 
+#include <cstddef>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <robin_hood.h>
 #include <string>
@@ -85,6 +87,29 @@ class SchemaInfo {
     [[nodiscard]] auto min_rows() const noexcept -> std::size_t { return min_rows_; }
     void set_min_rows(std::size_t rows) noexcept { min_rows_ = rows; }
 
+    /// True when the fields' nullability and `min_rows` were read off data
+    /// (a Parquet footer's null counts, a materialized table's validity and
+    /// length) rather than declared or proved by the program. Such a fact
+    /// holds for this file today and may not for the next one, so the
+    /// optimizer may use it and acceptance may not: the no-answer check
+    /// erases it first (`ir::declared_facts`).
+    [[nodiscard]] auto observed() const noexcept -> bool { return observed_; }
+    void set_observed(bool observed) noexcept { observed_ = observed; }
+
+    /// For an observed schema: what the program states about the same
+    /// result -- a typed `let`, an `as`, or the schema inferred from the plan
+    /// that made it, with that plan's row floor -- or nullptr when it states
+    /// nothing. The no-answer check takes a column as never null (or the rows
+    /// as many) only where this statement and the observation agree: a
+    /// truthful statement always agrees, so acceptance does not move with the
+    /// data, and a stale one cannot prove what the data contradicts.
+    [[nodiscard]] auto declared() const noexcept -> const std::shared_ptr<const SchemaInfo>& {
+        return declared_;
+    }
+    void set_declared(std::shared_ptr<const SchemaInfo> declared) noexcept {
+        declared_ = std::move(declared);
+    }
+
     /// True when some unique key is a *subset* of `columns` — i.e. `columns`
     /// determines at most one row. The subset direction is the useful one: an
     /// inner join on keys {a, b} is bounded by uniqueness on {a} alone.
@@ -97,6 +122,8 @@ class SchemaInfo {
     std::optional<std::string> time_index_;
     std::vector<UniqueKey> unique_keys_;
     std::size_t min_rows_ = 0;
+    bool observed_ = false;
+    std::shared_ptr<const SchemaInfo> declared_;
 };
 
 /// Maps a source/extern table name to its declared schema. An entry that is

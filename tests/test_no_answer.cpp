@@ -4,13 +4,19 @@
 // The no-answer check (SPEC.md §7.1 "When a default is needed"): a partial
 // call that states no fallback and is not proved to have an answer is an error.
 
+#include <ibex/ir/builder.hpp>
 #include <ibex/ir/no_answer.hpp>
+#include <ibex/ir/node.hpp>
+#include <ibex/ir/schema.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ibex;
@@ -175,8 +181,7 @@ TEST_CASE("a statement that is not the script's last is checked too", "[no_answe
               .empty());
 }
 
-TEST_CASE("a fallback on one output does not excuse another that is returned",
-          "[no_answer]") {
+TEST_CASE("a fallback on one output does not excuse another that is returned", "[no_answer]") {
     // `a` is returned as it is, so min(x) is a call with no answer even though
     // `b` reads it behind a coalesce.
     CHECK(one_warning_about("t[select { a = min(x) }, by g][update { b = coalesce(a, 0) }];",
@@ -238,4 +243,101 @@ TEST_CASE("a preflight takes unknown columns to be present", "[no_answer]") {
         "read_fake()[update { y = lag(x, 1) }];\n");
     REQUIRE(lag.has_value());
     CHECK_FALSE(parser::lower_script(*lag, {}, {}, true).has_value());
+}
+
+namespace {
+
+// `min(x)` over the source `t`, grouped by `g` or not.
+auto min_over_t(bool grouped) -> ir::NodePtr {
+    ir::Builder builder;
+    std::vector<ir::ColumnRef> keys;
+    if (grouped) {
+        keys.push_back(ir::ColumnRef{.name = "g"});
+    }
+    auto aggregate = builder.aggregate(
+        std::move(keys),
+        {ir::AggSpec{
+            .func = ir::AggFunc::Min, .column = ir::ColumnRef{.name = "x"}, .alias = "m"}});
+    aggregate->add_child(builder.scan("t"));
+    return aggregate;
+}
+
+// What reading a file or a materialized table reports: `x` holds no null in
+// this data, and there are `rows` rows of it.
+auto observed_t(std::size_t rows) -> ir::SchemaInfo {
+    auto info = ir::SchemaInfo::known(
+        {ir::SchemaField{
+             .name = "g", .type = ir::ColumnType::Int64, .nulls = ir::Nullability::Never},
+         ir::SchemaField{
+             .name = "x", .type = ir::ColumnType::Int64, .nulls = ir::Nullability::Never}});
+    info.set_min_rows(rows);
+    info.set_observed(true);
+    return info;
+}
+
+auto stated_t(ir::Nullability x_nulls, std::size_t rows) -> std::shared_ptr<const ir::SchemaInfo> {
+    auto info = ir::SchemaInfo::known(
+        {ir::SchemaField{
+             .name = "g", .type = ir::ColumnType::Int64, .nulls = ir::Nullability::Never},
+         ir::SchemaField{.name = "x", .type = ir::ColumnType::Int64, .nulls = x_nulls}});
+    info.set_min_rows(rows);
+    return std::make_shared<const ir::SchemaInfo>(std::move(info));
+}
+
+}  // namespace
+
+TEST_CASE("what was observed in data proves no answer", "[no_answer]") {
+    // The same facts, declared, prove the call.
+    ir::SourceSchemas declared;
+    auto as_declared = observed_t(3);
+    as_declared.set_observed(false);
+    declared.insert_or_assign("t", as_declared);
+    CHECK(ir::calls_without_answer(*min_over_t(true), declared).empty());
+    CHECK(ir::calls_without_answer(*min_over_t(false), declared).empty());
+
+    // Observed, they do not: a script that runs on today's file is not
+    // rejected tomorrow because a column gained a null or the file emptied.
+    ir::SourceSchemas observed;
+    observed.insert_or_assign("t", observed_t(3));
+    CHECK(ir::calls_without_answer(*min_over_t(true), observed).size() == 1);
+    CHECK(ir::calls_without_answer(*min_over_t(false), observed).size() == 1);
+
+    // The types survive: only nullability and the row floor are erased.
+    const auto erased = ir::declared_facts(observed);
+    const auto* x = erased.at("t").find("x");
+    REQUIRE(x != nullptr);
+    CHECK(x->type == ir::ColumnType::Int64);
+    CHECK(x->nulls == ir::Nullability::Maybe);
+    CHECK(erased.at("t").min_rows() == 0);
+    CHECK_FALSE(erased.at("t").observed());
+}
+
+TEST_CASE("an observed schema proves what its declaration and its data agree on", "[no_answer]") {
+    // The program states x is never null and there are rows: proved.
+    auto agreed = observed_t(3);
+    agreed.set_declared(stated_t(ir::Nullability::Never, 2));
+    ir::SourceSchemas sources;
+    sources.insert_or_assign("t", agreed);
+    CHECK(ir::calls_without_answer(*min_over_t(true), sources).empty());
+    CHECK(ir::calls_without_answer(*min_over_t(false), sources).empty());
+    CHECK(ir::declared_facts(sources).at("t").min_rows() == 2);
+
+    // The program allows a null in x: the data's having none proves nothing.
+    auto allowed = observed_t(3);
+    allowed.set_declared(stated_t(ir::Nullability::Maybe, 3));
+    sources.insert_or_assign("t", allowed);
+    CHECK(ir::calls_without_answer(*min_over_t(true), sources).size() == 1);
+
+    // A statement the data contradicts proves nothing either: a stale one
+    // cannot make a null column never null.
+    auto contradicted = observed_t(0);
+    contradicted.set_declared(stated_t(ir::Nullability::Never, 3));
+    auto fields = contradicted.fields();
+    fields[1].nulls = ir::Nullability::Maybe;
+    auto nullable = ir::SchemaInfo::known(std::move(fields));
+    nullable.set_observed(true);
+    nullable.set_declared(contradicted.declared());
+    sources.insert_or_assign("t", nullable);
+    CHECK(ir::calls_without_answer(*min_over_t(true), sources).size() == 1);
+    CHECK(ir::calls_without_answer(*min_over_t(false), sources).size() == 1);
 }

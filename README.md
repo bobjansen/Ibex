@@ -5,10 +5,10 @@ with a fast parallel interpreter and transpilation to C++23.
 
 See the [website](https://ibexlang.org/docs.html) for more information.
 
-Ibex is licensed under the Apache License, Version 2.0 (`Apache-2.0`). See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md),
-including the separate MIT attribution for Poorman-derived Ibex test material.
-Small pull requests are welcome under the contribution terms in
-[CONTRIBUTING.md](CONTRIBUTING.md).
+Ibex is licensed under the Apache License, Version 2.0 (`Apache-2.0`). See
+[LICENSE](LICENSE) and [LICENSING.md](LICENSING.md), including the separate MIT
+attribution for Poorman-derived Ibex test material. Small pull requests are
+welcome under the contribution terms in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Install
 

@@ -15,7 +15,7 @@
     {
       command: `ticks[
   select {
-    avg_price = mean(price),
+    avg_price = mean(price, default = null),
     traded = sum(volume)
   },
   by symbol,

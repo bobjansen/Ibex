@@ -49,9 +49,9 @@
     <p class="section-label">Table types</p><h2>Schema ascription with <code>as</code></h2>
     <p>Use <code>as</code> after a table expression to declare which columns you need and their types. For example, when a CSV reader infers its schema from a file, an ascription lets Ibex check column references in the rest of the pipeline.</p>
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
-<span class="kw">let</span> trades = <span class="fn-name">csv::read</span>(<span class="str">"trades.csv"</span>) <span class="kw">as</span> { symbol: String, price: Float64 };
-trades[<span class="kw">select</span> { high = <span class="fn-name">max</span>(price) }, <span class="kw">by</span> symbol];</code></pre>
-    <p>Both columns must exist and match their declared types. The result keeps only those two columns, in their original order. Ibex reports a mismatch at compile time when it can prove one and checks the data at runtime when needed.</p>
+<span class="kw">let</span> trades = <span class="fn-name">csv::read</span>(<span class="str">"trades.csv"</span>) <span class="kw">as</span> { symbol: String, price: Float64? };
+trades[<span class="kw">select</span> { high = <span class="fn-name">max</span>(price, default = <span class="kw">null</span>) }, <span class="kw">by</span> symbol];</code></pre>
+    <p>Both columns must exist and match their declared types. Here <code>symbol</code> must contain a value in every row, while <code>price: Float64?</code> permits nulls. The result keeps only those two columns, in their original order. Ibex reports a mismatch at compile time when it can prove one and checks the data at runtime when needed.</p>
     <p><code>as { ... }</code> is shorthand for <code>as DataFrame&lt;{ ... }&gt;</code>. For a TimeFrame, write <code>as TimeFrame&lt;{ ... }&gt;</code>. A typed <code>let</code> or a declared table return type applies the same checks and narrowing. <a href="https://github.com/bobjansen/Ibex/blob/main/SPEC.md#36-schema-ascription-as">Full rules in the language specification</a>.</p>
   </section>
 

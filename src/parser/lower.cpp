@@ -7606,7 +7606,10 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
             }
         }
     };
-    lint_script(*lowered, source_schemas);
+    // Observed facts (a footer's null counts) are erased before any binding's
+    // schema is derived from them: acceptance rests on declarations alone.
+    const auto declared_schemas = ir::declared_facts(source_schemas);
+    lint_script(*lowered, declared_schemas);
     lowered->discarded.clear();
     // A resource `fn` body is a script of its own: it sees the program's
     // sources, and its parameters are unknown (so maybe null).
@@ -7615,7 +7618,7 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
             // A parameter shadows a source of the same name: the caller's
             // table is not the program's, so no schema or row count of the
             // source may prove anything about it.
-            auto visible = source_schemas;
+            auto visible = declared_schemas;
             for (const auto& param : function->decl->params) {
                 visible.erase(param.name);
             }

@@ -3183,6 +3183,29 @@ left side). A `filter` or a scanned source proves no row, so an ungrouped
 aggregate of a table read from a file needs a default, as `SELECT min(x) FROM t`
 is null over an empty `t`.
 
+A proof comes from the program, never from the data. That a file's footer
+counts no nulls in a column, or that a table bound earlier has no null or has
+rows, is true of this file today; the next one may differ, and a script that
+runs today must not be rejected tomorrow for it. Such facts still let the
+engine skip work (the `?` check above), but whether a script is accepted
+depends only on what it states: a schema (`as`, a typed `let`, an `extern`
+declaration's or a function's table type, or the Arrow schema of a table a
+host passes in, where a field with `nullable=False` is declared without `?`)
+and what its own operators prove (a literal table, a filter, a generator).
+Arrow does not enforce `nullable=False`, so the import does: a null in such a
+field is an error that names the column and the row. A table bound by `let` carries what its
+expression states into the statements that read it. The same script is then
+accepted or rejected alike in the REPL, as a script and by `ibex_compile`, and
+a column declared without `?` that turns out to hold a null fails where the
+declaration is checked, naming the column and the row.
+
+```
+let t = parquet::read("prices.parquet");                     // no nulls today
+t[select { m = min(px) }, by sym]                            // error: px may be null
+let p = parquet::read("prices.parquet") as { sym: String, px: Float64 };
+p[select { m = min(px) }, by sym]                            // proved, and checked
+```
+
 A call states its fallback with `default =` (a value, `null` or `panic`), or
 by standing inside a `coalesce` with a later argument. And a call that is a
 direct operand of a comparison which is a top-level conjunct of a `filter`

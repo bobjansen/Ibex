@@ -2727,7 +2727,7 @@ TEST_CASE("REPL correlated subquery reads a shared source once", "[repl][subquer
         });
 
     const std::string source = R"(
-extern fn load_supply() -> DataFrame from "x.hpp";
+extern fn load_supply() -> DataFrame<{ ps_partkey: Int64, ps_suppkey: Int64, ps_cost: Float64 }> from "x.hpp";
 let parts = Table { p_partkey = [1, 2], p_name = ["nut", "bolt"] };
 let supply = load_supply();
 let cheapest = (
@@ -2742,6 +2742,47 @@ print(cheapest[select { n = count() }]);
 
     REQUIRE(ibex::repl::execute_script(source, registry));
     CHECK(reads == 1);
+}
+
+TEST_CASE("REPL accepts a partial call on what is declared, not on what the data holds",
+          "[repl][no_answer]") {
+    // A table with no null in it, from a function that declares nothing.
+    ibex::runtime::ExternRegistry registry;
+    registry.register_table("load_prices",
+                            [](const ibex::runtime::ExternArgs&)
+                                -> std::expected<ibex::runtime::ExternValue, std::string> {
+                                ibex::runtime::Table table;
+                                table.add_column("g", ibex::Column<std::int64_t>{1, 1, 2});
+                                table.add_column("x", ibex::Column<std::int64_t>{5, 3, 9});
+                                return ibex::runtime::ExternValue{std::move(table)};
+                            });
+    const std::string undeclared = "extern fn load_prices() -> DataFrame from \"x.hpp\";\n";
+    const std::string declared =
+        "extern fn load_prices() -> DataFrame<{ g: Int64, x: Int64 }> from \"x.hpp\";\n";
+
+    // The data has no null today; nothing says it never will.
+    CHECK_FALSE(ibex::repl::execute_script(
+        undeclared + "let t = load_prices();\nt[select { m = min(x) }, by g];\n", registry));
+    // It has rows today; nothing says it always will.
+    CHECK_FALSE(ibex::repl::execute_script(
+        undeclared + "let t = load_prices();\nt[select { m = min(x) }];\n", registry));
+    // Declared, at the source, at the binding, or by an ascription.
+    CHECK(ibex::repl::execute_script(
+        declared + "let t = load_prices();\nt[select { m = min(x) }, by g];\n", registry));
+    CHECK(ibex::repl::execute_script(
+        undeclared + "let t: DataFrame<{ g: Int64, x: Int64 }> = load_prices();\n"
+                     "t[select { m = min(x) }, by g];\n",
+        registry));
+    CHECK(ibex::repl::execute_script(undeclared +
+                                         "let t = load_prices() as { g: Int64, x: Int64 };\n"
+                                         "t[select { m = min(x) }, by g];\n",
+                                     registry));
+    // A literal is the program's own statement, read through its binding.
+    CHECK(
+        ibex::repl::execute_script("let t = Table { g = [1, 2], x = [1, 2] };\n"
+                                   "let u = t[filter x > 0];\n"
+                                   "u[select { m = min(x) }, by g];\n",
+                                   registry));
 }
 
 namespace {

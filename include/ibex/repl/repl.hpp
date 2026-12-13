@@ -10,6 +10,8 @@
 
 #include <cstddef>
 #include <expected>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,6 +20,13 @@
 #include <vector>
 
 namespace ibex::repl {
+
+/// What a host declares about the tables it binds by name -- an Arrow
+/// schema's `nullable=False` fields, the schema of the plan that made a
+/// table -- as opposed to what their data happens to hold. The no-answer
+/// check proves a column never null only where the declaration and the data
+/// agree (`ir::SchemaInfo::declared`); a table with no entry proves nothing.
+using DeclaredSchemas = std::map<std::string, std::shared_ptr<const ir::SchemaInfo>, std::less<>>;
 
 /// Configuration for the REPL session.
 struct ReplConfig {
@@ -100,6 +109,9 @@ class ReplSession {
         /// the name, in which case its binding stays.
         runtime::TableRegistry tables;
         runtime::ScalarRegistry scalars;
+        /// What the caller declares about `tables`, by name (see
+        /// `DeclaredSchemas`): bound and removed with them.
+        DeclaredSchemas declared;
         /// Format each value to text as the terminal REPL does. A caller that
         /// reads `ExecutionResult::table` / `scalar` itself can skip it.
         bool render = true;
@@ -164,15 +176,26 @@ void run(const ReplConfig& config, runtime::ExternRegistry& registry);
 /// one per line; empty when there are none. `tables` gives the sources'
 /// schemas, with the nullability a materialized table proves. For callers that
 /// lower and interpret a plan themselves rather than through a session.
-[[nodiscard]] auto no_answer_error(const ir::Node& plan, const runtime::TableRegistry& tables)
-    -> std::string;
+/// `declared` says what the caller states about those tables: their data
+/// alone proves nothing.
+[[nodiscard]] auto no_answer_error(const ir::Node& plan, const runtime::TableRegistry& tables,
+                                   const DeclaredSchemas& declared = {}) -> std::string;
 
 /// As `no_answer_error`, for a whole program rather than one lowered plan: the
 /// program is lowered as a script, so the check sees each statement's plan
 /// before the optimizer fuses a filter into the operator above it. For callers
 /// that evaluate a program through `parser::lower` (it has no such check).
 [[nodiscard]] auto script_no_answer_error(const parser::Program& program,
-                                          const runtime::TableRegistry& tables) -> std::string;
+                                          const runtime::TableRegistry& tables,
+                                          const DeclaredSchemas& declared = {}) -> std::string;
+
+/// What `plan` states about its result, from what `declared` states about
+/// the `tables` it reads and never from their data: the declaration for a
+/// caller that binds the result by name and checks later plans against it.
+/// nullptr when the plan's schema is not known.
+[[nodiscard]] auto stated_table_schema(const ir::Node& plan, const runtime::TableRegistry& tables,
+                                       const DeclaredSchemas& declared = {})
+    -> std::shared_ptr<const ir::SchemaInfo>;
 
 /// Normalize a single REPL input line (e.g., inject implicit semicolon).
 [[nodiscard]] auto normalize_input(std::string_view input) -> std::string;

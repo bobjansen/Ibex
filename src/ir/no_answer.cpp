@@ -501,9 +501,40 @@ auto min_row_count(const Node& node, const SourceSchemas& sources) -> std::size_
     }
 }
 
+auto declared_facts(SourceSchemas sources) -> SourceSchemas {
+    for (auto& [name, schema] : sources) {
+        if (!schema.observed() || !schema.is_known()) {
+            continue;  // an Unknown schema states no fact to erase
+        }
+        // Never null, or this many rows, only where the program says so and
+        // the data agrees.
+        const SchemaInfo* stated = schema.declared().get();
+        if (stated != nullptr && !stated->is_known()) {
+            stated = nullptr;
+        }
+        std::vector<SchemaField> fields = schema.fields();
+        for (auto& field : fields) {
+            const auto* said = stated != nullptr ? stated->find(field.name) : nullptr;
+            if (said == nullptr || !said->non_null()) {
+                field.nulls = Nullability::Maybe;
+            }
+        }
+        auto declared = SchemaInfo::known(std::move(fields), schema.is_open(), schema.time_index());
+        for (const auto& key : schema.unique_keys()) {
+            declared.add_unique_key(key);
+        }
+        if (stated != nullptr) {
+            declared.set_min_rows(std::min(stated->min_rows(), schema.min_rows()));
+        }
+        schema = std::move(declared);  // not observed
+    }
+    return sources;
+}
+
 auto calls_without_answer(const Node& root, const SourceSchemas& sources,
                           bool assume_unknown_present) -> std::vector<std::string> {
-    Checker checker(sources, assume_unknown_present);
+    const auto declared = declared_facts(sources);
+    Checker checker(declared, assume_unknown_present);
     checker.visit(root, nullptr);
     return checker.take();
 }

@@ -4678,3 +4678,36 @@ TEST_CASE("a correlated subquery tells a missing key from a null result", "[repl
     CHECK(keys("o[filter scalar(w[filter k == outer(k), select { s = sum(v) }]) == 0];") ==
           std::vector<std::int64_t>{3});
 }
+
+TEST_CASE("a correlated subquery's match column never collides with a column", "[repl][subquery]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    REQUIRE(session
+                .execute("let o = Table { k = [1, 2, 3], __ibex_scalar_0__match = [0, 0, 0] };\n"
+                         "let w = Table { k = [1, 1, 2], v = [5, 5, 100000000000000] };")
+                .ok);
+    const auto result = session.execute(
+        "o[filter scalar(w[filter k == outer(k), select { s = Date(sum(v), default = null) }]) "
+        "== Date(0)][select { k }];");
+    INFO(result.error);
+    REQUIRE(result.ok);
+    REQUIRE(result.table.has_value());
+    CHECK(result.table->rows() == 1);
+}
+
+TEST_CASE("a correlated subquery's match column avoids the inner key too", "[repl][subquery]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    REQUIRE(session
+                .execute("let o = Table { k = [1, 2, 3] };\n"
+                         "let w = Table { __ibex_scalar_0__match = [1, 1, 2], "
+                         "v = [5, 5, 100000000000000] };")
+                .ok);
+    const auto result = session.execute(
+        "o[filter scalar(w[filter __ibex_scalar_0__match == outer(k), "
+        "select { s = Date(sum(v), default = null) }]) == Date(0)][select { k }];");
+    INFO(result.error);
+    REQUIRE(result.ok);
+    REQUIRE(result.table.has_value());
+    CHECK(result.table->rows() == 1);
+}

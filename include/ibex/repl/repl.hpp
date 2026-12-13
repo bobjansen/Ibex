@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ibex/ir/schema.hpp>
+#include <ibex/parser/ast.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 
@@ -165,6 +166,13 @@ void run(const ReplConfig& config, runtime::ExternRegistry& registry);
 /// lower and interpret a plan themselves rather than through a session.
 [[nodiscard]] auto no_answer_error(const ir::Node& plan, const runtime::TableRegistry& tables)
     -> std::string;
+
+/// As `no_answer_error`, for a whole program rather than one lowered plan: the
+/// program is lowered as a script, so the check sees each statement's plan
+/// before the optimizer fuses a filter into the operator above it. For callers
+/// that evaluate a program through `parser::lower` (it has no such check).
+[[nodiscard]] auto script_no_answer_error(const parser::Program& program,
+                                          const runtime::TableRegistry& tables) -> std::string;
 
 /// Normalize a single REPL input line (e.g., inject implicit semicolon).
 [[nodiscard]] auto normalize_input(std::string_view input) -> std::string;

@@ -384,6 +384,15 @@ def main() -> int:
         ok = call("t[update { y = lag(x, 1, default = null) }];")
         assert ok is not None and ok.column("y").to_pylist() == [None, 1, 2]
     ibex_pyarrow.reset_session(bare)
+    # A fused filter-then-head must not hide the call from the check.
+    for tail in ("", "[head 1]", "[tail 1]"):
+        try:
+            ibex_pyarrow.eval_table("t[filter is_null(lag(x, 1))]" + tail + ";",
+                                    tables={"t": series})
+        except RuntimeError as exc:
+            assert "may have no answer" in str(exc), str(exc)
+        else:
+            raise AssertionError("expected the filter's lag to be rejected: " + tail)
 
     try:
         ibex_pyarrow.eval_file(str(missing_ibex))

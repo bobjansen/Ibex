@@ -145,7 +145,8 @@ auto several_proved(const AggSpec& agg, const SchemaInfo& input, std::size_t row
 
 class Checker {
    public:
-    explicit Checker(const SourceSchemas& sources) : sources_(&sources) {}
+    Checker(const SourceSchemas& sources, bool assume_unknown_present)
+        : sources_(&sources), assume_unknown_present_(assume_unknown_present) {}
 
     void visit(const Node& node, const Node* parent) {
         for (const auto& child : node.children()) {
@@ -258,10 +259,16 @@ class Checker {
                 },
                 expr.node);
         };
-        bool hidden = alias.starts_with("_agg");
+        // The lowering's temporaries are `_agg` and a number; a column the
+        // user named `_aggregate` is theirs. A guarded update overwrites only
+        // the rows it selects.
+        const bool temporary =
+            alias.size() > 4 && alias.starts_with("_agg") &&
+            std::ranges::all_of(alias.substr(4), [](char c) { return c >= '0' && c <= '9'; });
+        bool hidden = temporary;
         for (const auto& field : update.fields()) {
             scan(scan, field.expr);
-            hidden = hidden || field.alias == alias;
+            hidden = hidden || (field.alias == alias && update.guard() == nullptr);
         }
         return hidden && covered > 0 && covered == reads;
     }
@@ -293,8 +300,9 @@ class Checker {
                 continue;
             }
             const auto* field = input.find(agg.column.name);
-            const bool present =
-                field != nullptr ? field->non_null() : filtered_present(child, agg.column.name);
+            const bool present = field != nullptr ? field->non_null()
+                                                  : assume_unknown_present_ ||
+                                                        filtered_present(child, agg.column.name);
             if (present && non_empty) {
                 continue;  // proved
             }
@@ -370,7 +378,8 @@ class Checker {
             }
             const auto* ref = std::get_if<ColumnRef>(&arg.node);
             if (ref != nullptr && !ref->lexical && input.find(ref->name) == nullptr &&
-                input_node_ != nullptr && filtered_present(*input_node_, ref->name)) {
+                (assume_unknown_present_ ||
+                 (input_node_ != nullptr && filtered_present(*input_node_, ref->name)))) {
                 return;
             }
         }
@@ -405,6 +414,7 @@ class Checker {
     }
 
     const SourceSchemas* sources_;
+    bool assume_unknown_present_ = false;
     const Node* input_node_ = nullptr;  // the input of the fields being checked
     std::vector<std::string> found_;
 };
@@ -488,9 +498,9 @@ auto min_row_count(const Node& node) -> std::size_t {
     }
 }
 
-auto calls_without_answer(const Node& root, const SourceSchemas& sources)
-    -> std::vector<std::string> {
-    Checker checker(sources);
+auto calls_without_answer(const Node& root, const SourceSchemas& sources,
+                          bool assume_unknown_present) -> std::vector<std::string> {
+    Checker checker(sources, assume_unknown_present);
     checker.visit(root, nullptr);
     return checker.take();
 }

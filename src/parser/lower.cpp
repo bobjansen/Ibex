@@ -138,6 +138,22 @@ namespace {
     }
 }
 
+/// The table a deferred scalar `let` reads: the argument of its `scalar(..)`
+/// under any casts and literal `coalesce`s (see `is_deferred_scalar_let_shape`).
+[[nodiscard]] auto deferred_scalar_table(const Expr& value) -> const Expr* {
+    const Expr* cur = &value;
+    while (const auto* call = std::get_if<CallExpr>(&cur->node)) {
+        if (call->callee == "scalar") {
+            return call->args.empty() ? nullptr : call->args.front().get();
+        }
+        if (call->args.empty()) {
+            return nullptr;
+        }
+        cur = call->args.front().get();
+    }
+    return nullptr;
+}
+
 struct LoweredAggList {
     std::vector<ir::AggSpec> aggs;
     std::vector<ir::FieldSpec> preagg_updates;
@@ -2280,7 +2296,16 @@ class Lowerer {
                             return scalar_let_in_function();
                         }
                         // A runtime scalar(<table>) binding: collected separately
-                        // into ir::DeferredScalarBinding; nothing to lower here.
+                        // into ir::DeferredScalarBinding; nothing to run here.
+                        // Its table is lowered for the no-answer check only (a
+                        // call in it is as much the program's as any other's);
+                        // one that does not lower is the runtime layer's error.
+                        if (const auto* table = deferred_scalar_table(*let_stmt.value);
+                            table != nullptr) {
+                            if (auto plan = lower_expr(*table); plan.has_value()) {
+                                discarded_exprs_.push_back(std::move(plan.value()));
+                            }
+                        }
                         continue;
                     }
                     // `let n = f(...)` with `f` an extern: the call is an effect
@@ -5509,7 +5534,19 @@ class Lowerer {
         // silently multiply the outer rows.
         // `with_match` adds a count column, non-null for every key that has
         // inner rows.
-        const std::string match_name = alias + "__match";
+        // Named from the result's alias, and moved off any outer column of the
+        // same name.
+        std::string match_name = alias + "__match";
+        const auto outer = ir::infer_schema(outer_input, source_schemas());
+        const auto taken = [&](const std::string& name) {
+            return (outer.is_known() && outer.find(name) != nullptr) ||
+                   std::ranges::any_of(captures, [&](const CapturedKey& capture) {
+                       return capture.inner == name || capture.outer == name;
+                   });
+        };
+        while (taken(match_name)) {
+            match_name += '_';
+        }
         const auto build = [&](bool with_match) -> std::expected<ir::NodePtr, LowerError> {
             BlockExpr grouped;
             grouped.base = clone_expr(*block->base);
@@ -5536,8 +5573,8 @@ class Lowerer {
             if (with_match) {
                 Expr count_expr;
                 count_expr.node = CallExpr{.callee = "count", .args = {}, .named_args = {}};
-                projection.fields.push_back(
-                    Field{.name = match_name, .expr = std::make_unique<Expr>(std::move(count_expr))});
+                projection.fields.push_back(Field{
+                    .name = match_name, .expr = std::make_unique<Expr>(std::move(count_expr))});
             }
             grouped.clauses.emplace_back(std::move(projection));
 
@@ -7491,7 +7528,8 @@ auto lower(const Program& program) -> LowerResult {
 }
 
 auto lower_script(const Program& program, const ir::SourceSchemas& reader_schemas,
-                  std::span<const Program* const> prelude) -> ScriptPlanResult {
+                  std::span<const Program* const> prelude, bool assume_unknown_present)
+    -> ScriptPlanResult {
     auto effects = analyze_effects(program);
     if (!effects.has_value()) {
         return std::unexpected(LowerError{.message = effects.error().format()});
@@ -7542,7 +7580,7 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     // compiled program does not give (checked, not run), and the value.
     const auto lint_script = [&](const ScriptPlan& script, ir::SourceSchemas schemas) {
         const auto warn_with = [&](const ir::Node& plan) {
-            for (auto& warning : ir::calls_without_answer(plan, schemas)) {
+            for (auto& warning : ir::calls_without_answer(plan, schemas, assume_unknown_present)) {
                 unanswered.push_back(std::move(warning));
             }
         };

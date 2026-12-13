@@ -1899,6 +1899,12 @@ class Parser {
         if (!consume(TokenKind::RParen, "expected ')' after argument list")) {
             return nullptr;
         }
+        if (callee == "coalesce" && args.size() == 1 && named_args.empty()) {
+            // The one-argument form is what `default = null` expands to below;
+            // written by hand it would state a fallback that is not there.
+            return fail_expr(previous(),
+                             "coalesce(x) has no fallback: give a second value, coalesce(x, v)");
+        }
         // `default =` on an aggregate (SPEC.md 7.1, phase
         // 2): its value where the aggregate has no answer. A null-skipping
         // aggregate is null exactly then, so `f(.., default = d)` is

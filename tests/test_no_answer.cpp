@@ -196,3 +196,46 @@ TEST_CASE("an update's guard is checked like a filter", "[no_answer]") {
                    "t[where is_null(lag(y, 1, default = null)) update { y = 777 }];")
               .empty());
 }
+
+TEST_CASE("a table inside a scalar binding is checked too", "[no_answer]") {
+    CHECK(one_warning_about("let v = scalar(t[update { z = lag(y, 1) }][head 1], z);\nt;",
+                            "lag(y, ..)"));
+    CHECK(warnings(std::string(kTable) +
+                   "let v = scalar(t[update { z = lag(y, 1, default = 0) }][head 1], z);\n"
+                   "t;")
+              .empty());
+}
+
+TEST_CASE("coalesce of one argument states no fallback", "[no_answer][parser]") {
+    CHECK_FALSE(parser::parse("Table { x = [1] }[update { y = coalesce(x) }];").has_value());
+    // `default = null` still means the aggregate's own null.
+    CHECK(
+        warnings(std::string(kTable) + "t[select { m = min(x, default = null) }, by g];").empty());
+}
+
+TEST_CASE("an aggregate stays bare unless every read and the column are covered", "[no_answer]") {
+    // A guarded overwrite leaves the other rows' null in place.
+    CHECK(one_warning_about(
+        "t[select { a = min(x) }, by g][where g == 1 update { a = coalesce(a, 0) }];", "min(x)"));
+    // A column the user named like the lowering's temporaries is still theirs.
+    CHECK(one_warning_about(
+        "t[select { _aggregate = min(x) }, by g][update { b = coalesce(_aggregate, 0) }];",
+        "min(x)"));
+}
+
+TEST_CASE("a preflight takes unknown columns to be present", "[no_answer]") {
+    const std::string script =
+        "extern fn read_fake() -> DataFrame from \"fake.hpp\";\n"
+        "read_fake()[select { m = min(x) }, by g];\n";
+    // Exact: nothing says x holds no null, so the call is flagged.
+    CHECK_FALSE(warnings(script).empty());
+    // Before the source is opened: only what no data could fix.
+    auto parsed = parser::parse(script);
+    REQUIRE(parsed.has_value());
+    CHECK(parser::lower_script(*parsed, {}, {}, true).has_value());
+    auto lag = parser::parse(
+        "extern fn read_fake() -> DataFrame from \"fake.hpp\";\n"
+        "read_fake()[update { y = lag(x, 1) }];\n");
+    REQUIRE(lag.has_value());
+    CHECK_FALSE(parser::lower_script(*lag, {}, {}, true).has_value());
+}

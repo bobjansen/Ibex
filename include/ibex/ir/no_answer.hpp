@@ -38,7 +38,13 @@ namespace ibex::ir {
 ///
 /// Returns one message per such call, for the caller to report as a warning.
 /// Run it on a lowered plan before the optimizer rewrites it.
-[[nodiscard]] auto calls_without_answer(const Node& root, const SourceSchemas& sources = {})
+///
+/// `assume_unknown_present`: a column the schemas do not describe (a reader's
+/// output, before its footer is read) is taken to be never null. That is the
+/// check that cannot be wrong about data it has not seen, for a caller that
+/// has to decide before the sources are opened.
+[[nodiscard]] auto calls_without_answer(const Node& root, const SourceSchemas& sources = {},
+                                        bool assume_unknown_present = false)
     -> std::vector<std::string>;
 
 /// A sound lower bound on `node`'s row count: 0 unless the plan proves more

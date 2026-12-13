@@ -7196,7 +7196,9 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
     // Lower once to discover which readers are called with which arguments, ask
     // each for its schema, then lower for real with the answers.
     ir::SourceSchemas reader_schemas;
-    if (auto probe = parser::lower_script(program, {}, prelude); probe.has_value()) {
+    // The probe only finds the readers; with no schemas yet it must not fail on
+    // a check that those schemas decide.
+    if (auto probe = parser::lower_script(program, {}, prelude, true); probe.has_value()) {
         std::vector<ir::NodePtr> probe_plans;
         probe_plans.push_back(std::move(probe->result));
         for (auto& shared : probe->shared_bindings) {
@@ -7227,12 +7229,19 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
                     // unknown and let lowering proceed as it did before.
                     continue;
                 }
-                reader_schemas.insert_or_assign(*key, table_schema_info(lazy.value()->schema()));
+                reader_schemas.insert_or_assign(*key, lazy_schema_info(*lazy.value()));
             }
         }
     }
 
     auto script = parser::lower_script(program, reader_schemas, prelude);
+    if (!script.has_value() && script.error().no_answer) {
+        // With the readers' schemas this is the exact check: a program error,
+        // reported before the first statement runs rather than a shape for the
+        // statement path to take over (which would run the effects first).
+        ibex::formatting::print("error: {}\n", script.error().message);
+        return std::optional<bool>{false};
+    }
     if (!script.has_value()) {
         return decline(
             ibex::formatting::format("script did not lower: {}", script.error().message));
@@ -7521,6 +7530,17 @@ auto no_answer_error(const ir::Node& plan, const runtime::TableRegistry& tables)
     return calls_without_answer_error(plan, schemas);
 }
 
+auto script_no_answer_error(const parser::Program& program, const runtime::TableRegistry& tables)
+    -> std::string {
+    ir::SourceSchemas schemas;
+    for (const auto& [name, table] : tables) {
+        schemas.insert_or_assign(name, materialized_schema_info(table));
+    }
+    const auto lowered = parser::lower_script(program, schemas);
+    return !lowered.has_value() && lowered.error().no_answer ? lowered.error().message
+                                                             : std::string{};
+}
+
 auto normalize_input(std::string_view input) -> std::string {
     auto normalized = std::string(ibex::trim(input));
     // A missing final `;` is supplied for an expression typed without one,
@@ -7544,7 +7564,10 @@ auto execute_script(std::string_view source, runtime::ExternRegistry& registry,
     // A call with no answer is a program error, and a program error stops the
     // script before its first effect: lowering the whole script reports it
     // before any statement writes a file or sends a message.
-    if (const auto checked = parser::lower_script(*parsed);
+    // Before any source is opened its columns are unknown, so the check takes
+    // them to be never null and reports only what cannot depend on the data;
+    // each statement is checked again with what it reads.
+    if (const auto checked = parser::lower_script(*parsed, {}, {}, true);
         !checked.has_value() && checked.error().no_answer) {
         ibex::formatting::print("error: {}\n", checked.error().message);
         return false;

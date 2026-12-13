@@ -4752,7 +4752,7 @@ extern implementations. The recommended path for custom scalar logic is
 | `byte_length(s)` | `String -> Int64` (UTF-8 byte count, see below) |
 | `substring(s, start[, len])` | `(String, Int[, Int]) -> String` (0-based codepoint slice, see below) |
 | `is_null(x)` / `is_not_null(x)` | `Any -> Bool` (tests the value's null bit; never null itself) |
-| `coalesce(a, b, ...)` | `T{1+} -> T` (first non-null argument per row; args share one type) |
+| `coalesce(a, b, ...)` | `T{2+} -> T` (first non-null argument per row; args share one type) |
 | `year(t)`       | `Date|Timestamp -> Int32`          |
 | `month(t)`      | `Date|Timestamp -> Int32`          |
 | `day(t)`        | `Date|Timestamp -> Int32`          |

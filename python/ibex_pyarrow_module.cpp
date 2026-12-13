@@ -607,9 +607,10 @@ auto eval_table_impl(const std::string& source, const ibex::runtime::TableRegist
             format_ibex_pyarrow_error("lowering error", lowered.error().message));
     }
 
-    // `lower()` does not look for calls with no answer (`lower_script` does);
-    // a bare `lag(y, 1)` must not reach the interpreter through here.
-    if (const auto message = ibex::repl::no_answer_error(*lowered.value(), registry);
+    // `lower()` does not look for calls with no answer (`lower_script` does),
+    // and its plan is already optimized: a bare `lag(y, 1)` must not reach the
+    // interpreter through here, even where a fused operator has hidden it.
+    if (const auto message = ibex::repl::script_no_answer_error(*expanded, registry);
         !message.empty()) {
         return std::unexpected(format_ibex_pyarrow_error("lowering error", message));
     }

@@ -222,9 +222,15 @@ using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 /// and so cannot be copied into a combined program; the caller keeps them alive
 /// for the call. Only declarations are read from them, so a prelude carrying
 /// anything else contributes nothing.
+///
+/// `assume_unknown_present` is for a caller that must decide before it has the
+/// sources' schemas (a preflight): the no-answer check then takes a column no
+/// schema describes to be never null, so it reports only what cannot depend on
+/// data it has not read.
 [[nodiscard]] auto lower_script(const Program& program,
                                 const ir::SourceSchemas& reader_schemas = {},
-                                std::span<const Program* const> prelude = {}) -> ScriptPlanResult;
+                                std::span<const Program* const> prelude = {},
+                                bool assume_unknown_present = false) -> ScriptPlanResult;
 
 /// Lower a single expression with an external context.
 [[nodiscard]] auto lower_expr(const Expr& expr, LowerContext& context) -> LowerResult;

@@ -181,10 +181,10 @@ void check_poison_invariants(const Table& table, std::string_view where) {
             continue;
         }
         const bool in_range = poison->empty() || poison->rows.back() < rows;
-        const bool null = entry.validity.has_value() &&
-                          std::ranges::none_of(poison->rows, [&](std::uint32_t row) {
-                              return row < entry.validity->size() && (*entry.validity)[row];
-                          });
+        const bool null =
+            entry.validity.has_value() && std::ranges::none_of(poison->rows, [&](PoisonRow row) {
+                return row < entry.validity->size() && (*entry.validity)[row];
+            });
         if (!poison->well_formed() || !in_range || !null) {
             invariant_violation(std::string(where) + ": malformed poison set in column '" +
                                 entry.name + "'");

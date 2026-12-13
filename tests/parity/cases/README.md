@@ -55,7 +55,7 @@ use this; `panic_untaken` is the matching case that must run.
 
 With `PARITY_INJECT_SEEDS=N`, every case that does not have a `.fails`
 marker also runs with its `Table { }` literals poisoned by the testing hook
-(`IBEX_POISON_INJECT`, `include/ibex/runtime/poison_inject.hpp`): for each
+(`include/ibex/runtime/poison_inject.hpp`, set by `structured_runner`): for each
 seed 1..N, a fifth of the cells, then half the columns whole. The cases are
 then compiled with `ibex_compile --poison-literals`, which marks the plan as
 the interpreter marks it when the hook is on. For each injection

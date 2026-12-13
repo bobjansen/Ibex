@@ -104,7 +104,7 @@ auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
     }
     // Kept: a true row, and a row whose predicate is poisoned (its fate is
     // unknown). A null or false row is dropped, its poison with it.
-    std::vector<std::uint32_t> kept;
+    std::vector<std::uint64_t> kept;
     PoisonSet row_poison;
     std::size_t next = 0;  // into unknown->rows, ascending
     for (std::size_t row = 0; row < rows; ++row) {
@@ -114,11 +114,11 @@ auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
         }
         const bool valid = !validity.has_value() || (*validity)[row];
         if (site.has_value()) {
-            row_poison.rows.push_back(static_cast<std::uint32_t>(kept.size()));
+            row_poison.rows.push_back(static_cast<runtime::PoisonRow>(kept.size()));
             row_poison.sites.push_back(*site);
-            kept.push_back(static_cast<std::uint32_t>(row));
+            kept.push_back(static_cast<std::uint64_t>(row));
         } else if (valid && (*values)[row]) {
-            kept.push_back(static_cast<std::uint32_t>(row));
+            kept.push_back(static_cast<std::uint64_t>(row));
         }
     }
     Table out = gather_rows(input, kept);
@@ -170,7 +170,7 @@ auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicat
     // In order (from the end for a tail), a row whose predicate is poisoned
     // may be one of the `count` rows, which shifts the rest: it is collected
     // when it comes before the last row taken, and ignored after it.
-    std::vector<std::uint32_t> kept;
+    std::vector<std::uint64_t> kept;
     for (std::size_t i = 0; i < rows && kept.size() < count; ++i) {
         const std::size_t row = from_end ? rows - 1 - i : i;
         if (validity.poison != nullptr) {
@@ -179,7 +179,7 @@ auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicat
             }
         }
         if ((!validity.has_value() || (*validity)[row]) && (*values)[row]) {
-            kept.push_back(static_cast<std::uint32_t>(row));
+            kept.push_back(static_cast<std::uint64_t>(row));
         }
     }
     if (from_end) {

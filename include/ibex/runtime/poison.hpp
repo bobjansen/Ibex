@@ -13,7 +13,7 @@
 // collected (the result, a sink, an extern call, a key, ...).
 //
 // This header holds the side table and the row-space operations every
-// operator needs to carry it: slicing, gathering, appending, merging. A kernel
+// operator needs to carry it: slicing, gathering, concatenating, merging. A kernel
 // never handles poison itself; the rules (P1-P5) are applied around it.
 
 #include <algorithm>
@@ -35,11 +35,14 @@ namespace ibex::runtime {
 /// panic site table.
 using PanicSiteId = std::uint16_t;
 
+/// A row number in a poison set: 64 bits, as a column's length is.
+using PoisonRow = std::uint64_t;
+
 /// The poisoned rows of one column (or the row poison of one chunk): row
 /// indices, ascending and unique, each with the panic that poisoned it.
 /// Immutable once built and shared between columns like column data.
 struct PoisonSet {
-    std::vector<std::uint32_t> rows;
+    std::vector<PoisonRow> rows;
     std::vector<PanicSiteId> sites;  // parallel to `rows`
 
     [[nodiscard]] auto size() const noexcept -> std::size_t { return rows.size(); }
@@ -73,7 +76,7 @@ namespace poison {
     if (set.empty()) {
         return nullptr;
     }
-    return std::make_shared<const PoisonSet>(std::move(set));
+    return std::make_shared<PoisonSet>(std::move(set));
 }
 
 /// Every row of `[0, rows)` poisoned by `site`: what `panic(..)` evaluates to
@@ -82,7 +85,7 @@ namespace poison {
     PoisonSet set;
     set.rows.reserve(rows);
     for (std::size_t r = 0; r < rows; ++r) {
-        set.rows.push_back(static_cast<std::uint32_t>(r));
+        set.rows.push_back(static_cast<PoisonRow>(r));
     }
     set.sites.assign(rows, site);
     return make(std::move(set));
@@ -105,7 +108,7 @@ namespace poison {
     out.rows.reserve(to - from);
     out.sites.reserve(to - from);
     for (std::size_t i = from; i < to; ++i) {
-        out.rows.push_back(static_cast<std::uint32_t>(src->rows[i] - begin));
+        out.rows.push_back(src->rows[i] - begin);
         out.sites.push_back(src->sites[i]);
     }
     return make(std::move(out));
@@ -119,10 +122,18 @@ template <typename Index>
     if (src == nullptr) {
         return nullptr;
     }
+    // Poison is sparse: an index outside its span (nearly all of them) costs
+    // two compares, not a binary search.
+    const std::uint64_t first = src->rows.front();
+    const std::uint64_t last = src->rows.back();
     PoisonSet out;
     for (std::size_t i = 0; i < indices.size(); ++i) {
-        if (const auto site = src->site_of(static_cast<std::size_t>(indices[i]))) {
-            out.rows.push_back(static_cast<std::uint32_t>(i));
+        const auto index = static_cast<std::uint64_t>(indices[i]);
+        if (index < first || index > last) {
+            continue;
+        }
+        if (const auto site = src->site_of(static_cast<std::size_t>(index))) {
+            out.rows.push_back(static_cast<PoisonRow>(i));
             out.sites.push_back(*site);
         }
     }
@@ -159,28 +170,54 @@ template <typename Index>
             continue;
         }
         const auto below = static_cast<std::size_t>(std::popcount(words[w] & (bit - 1)));
-        out.rows.push_back(static_cast<std::uint32_t>(out_base + kept_before_word + below));
+        out.rows.push_back(static_cast<PoisonRow>(out_base + kept_before_word + below));
         out.sites.push_back(src->sites[i]);
     }
     return make(std::move(out));
 }
 
-/// `src` appended after `prev_rows` rows of `dst`: chunk concatenation.
-inline void append(PoisonPtr& dst, std::size_t prev_rows, const PoisonPtr& src) {
-    if (src == nullptr) {
-        return;
+/// One chunk's poison in a concatenation: its set, and the output row its
+/// first row lands on.
+struct Part {
+    std::size_t offset = 0;
+    PoisonPtr set;
+};
+
+/// The poison of chunks laid end to end, each part's rows shifted by its
+/// offset; parts come in row order. Built once from every part, so a
+/// concatenation of k chunks is linear in their poison and no set is ever
+/// changed after it is made: collect the parts while the chunks are appended,
+/// then call this.
+[[nodiscard]] inline auto concat(std::span<const Part> parts) -> PoisonPtr {
+    std::size_t total = 0;
+    std::size_t count = 0;
+    const Part* only = nullptr;
+    for (const auto& part : parts) {
+        if (part.set != nullptr) {
+            total += part.set->size();
+            only = &part;
+            ++count;
+        }
+    }
+    if (count == 0) {
+        return nullptr;
+    }
+    if (count == 1 && only->offset == 0) {
+        return only->set;  // shared, as sets are
     }
     PoisonSet out;
-    if (dst != nullptr) {
-        out = *dst;
+    out.rows.reserve(total);
+    out.sites.reserve(total);
+    for (const auto& part : parts) {
+        if (part.set == nullptr) {
+            continue;
+        }
+        for (const PoisonRow row : part.set->rows) {
+            out.rows.push_back(part.offset + row);
+        }
+        out.sites.insert(out.sites.end(), part.set->sites.begin(), part.set->sites.end());
     }
-    out.rows.reserve(out.rows.size() + src->rows.size());
-    out.sites.reserve(out.sites.size() + src->sites.size());
-    for (std::size_t i = 0; i < src->rows.size(); ++i) {
-        out.rows.push_back(static_cast<std::uint32_t>(prev_rows + src->rows[i]));
-        out.sites.push_back(src->sites[i]);
-    }
-    dst = make(std::move(out));
+    return make(std::move(out));
 }
 
 /// Rule P1: a row is poisoned when any input is poisoned there, with the

@@ -393,6 +393,13 @@ class ChunkedOrderOperator final : public Operator {
             out.index[out.columns[i].name] = i;
         }
         const std::size_t n_cols = out.columns.size();
+        std::vector<std::vector<poison::Part>> poison_parts(n_cols);
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            if (out.columns[i].validity.poison != nullptr) {
+                poison_parts[i].push_back(
+                    poison::Part{.offset = 0, .set = out.columns[i].validity.poison});
+            }
+        }
         for (std::size_t bi = 1; bi < buffered_.size(); ++bi) {
             Chunk& chunk = buffered_[bi];
             if (chunk.columns.size() != n_cols) {
@@ -409,9 +416,12 @@ class ChunkedOrderOperator final : public Operator {
                     return std::unexpected("order: chunk schema mismatch (column type)");
                 }
                 append_validity(out.columns[i].validity, dst_rows, chunk.columns[i].validity,
-                                src_rows);
+                                src_rows, poison_parts[i]);
                 append_column_values(out.mutable_column(i), *chunk.columns[i].column);
             }
+        }
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            out.columns[i].validity.poison = poison::concat(poison_parts[i]);
         }
         return {};
     }

@@ -1900,8 +1900,8 @@ class Parser {
             return nullptr;
         }
         if (callee == "coalesce" && args.size() == 1 && named_args.empty()) {
-            // The one-argument form is what `default = null` expands to below;
-            // written by hand it would state a fallback that is not there.
+            // There is no one-argument coalesce: `default = null` expands to
+            // `coalesce(f(..), null)` below, which states the null.
             return fail_expr(previous(),
                              "coalesce(x) has no fallback: give a second value, coalesce(x, v)");
         }
@@ -1909,7 +1909,7 @@ class Parser {
         // 2): its value where the aggregate has no answer. A null-skipping
         // aggregate is null exactly then, so `f(.., default = d)` is
         // `coalesce(f(..), d)`, wherever the call stands (grouped or not, in
-        // `select`, `update` or `resample`); `default = null` is `coalesce(f(..))`.
+        // `select`, `update` or `resample`); `default = null` is `coalesce(f(..), null)`.
         auto defaulted = std::ranges::find_if(
             named_args, [](const NamedArg& named) { return named.name == "default"; });
         ExprPtr default_value;
@@ -1940,14 +1940,11 @@ class Parser {
         if (default_value == nullptr) {
             return expr;
         }
+        // `default = null` is `coalesce(f(..), null)`: the aggregate's own
+        // null, stated (the no-answer warning looks for the coalesce).
         std::vector<ExprPtr> alternatives;
         alternatives.push_back(std::move(expr));
-        if (const auto* literal = std::get_if<CallExpr>(&default_value->node);
-            literal == nullptr || literal->callee != "__null") {
-            alternatives.push_back(std::move(default_value));
-        }
-        // `default = null` is `coalesce(f(..))`: the aggregate's own null,
-        // stated (the no-answer warning looks for the coalesce).
+        alternatives.push_back(std::move(default_value));
         auto wrapped = std::make_unique<Expr>();
         wrapped->node =
             CallExpr{.callee = "coalesce", .args = std::move(alternatives), .named_args = {}};

@@ -8,7 +8,6 @@
 
 #include <charconv>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,13 +36,9 @@ auto hash_name(std::string_view name) -> std::uint64_t {  // FNV-1a
 }
 
 auto injection_slot() -> std::optional<PoisonInjection>& {
-    static std::optional<PoisonInjection> slot = [] -> std::optional<PoisonInjection> {
-        const char* env = std::getenv("IBEX_POISON_INJECT");
-        if (env == nullptr || *env == '\0') {
-            return std::nullopt;
-        }
-        return parse_poison_injection(env);
-    }();
+    // Off until a test turns it on: an ambient environment variable must never
+    // be able to null or poison the cells of a user's table literal.
+    static std::optional<PoisonInjection> slot;
     return slot;
 }
 
@@ -145,7 +140,7 @@ auto inject_source_poison(Table& table, std::string_view column, bool may_carry)
         switch (injection->mode) {
             case PoisonInjection::Mode::Poison:
                 validity.set(row, false);
-                poisoned.rows.push_back(static_cast<std::uint32_t>(row));
+                poisoned.rows.push_back(static_cast<runtime::PoisonRow>(row));
                 poisoned.sites.push_back(intern_panic_site("injected " + std::string(column) + "[" +
                                                            std::to_string(row) + "]"));
                 break;

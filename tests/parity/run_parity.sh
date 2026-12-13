@@ -116,7 +116,7 @@ trap cleanup EXIT
 # suite so it gets deleted). An unmarked case that does not transpile fails with
 # instructions.
 # PARITY_INJECT_SEEDS=N also runs every case with its Table literals
-# poisoned (IBEX_POISON_INJECT); the cases are then compiled marking their
+# poisoned (the runner's `@inject`); the cases are then compiled marking their
 # literals as possible poison sources, as the interpreter marks them.
 INJECT_SPECS=()
 INJECT_COMPILE_FLAGS=()

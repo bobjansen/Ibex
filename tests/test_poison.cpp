@@ -25,12 +25,12 @@ namespace poison = ibex::runtime::poison;
 
 namespace {
 
-auto set_of(std::vector<std::uint32_t> rows, std::vector<PanicSiteId> sites) -> PoisonPtr {
+auto set_of(std::vector<std::uint64_t> rows, std::vector<PanicSiteId> sites) -> PoisonPtr {
     return poison::make(PoisonSet{.rows = std::move(rows), .sites = std::move(sites)});
 }
 
-auto rows_of(const PoisonPtr& p) -> std::vector<std::uint32_t> {
-    return p == nullptr ? std::vector<std::uint32_t>{} : p->rows;
+auto rows_of(const PoisonPtr& p) -> std::vector<std::uint64_t> {
+    return p == nullptr ? std::vector<std::uint64_t>{} : p->rows;
 }
 
 auto sites_of(const PoisonPtr& p) -> std::vector<PanicSiteId> {
@@ -45,7 +45,7 @@ TEST_CASE("poison: an empty set is spelled nullptr", "[poison]") {
     const auto all = poison::all_rows(3, 7);
     REQUIRE(all != nullptr);
     CHECK(all->well_formed());
-    CHECK(rows_of(all) == std::vector<std::uint32_t>{0, 1, 2});
+    CHECK(rows_of(all) == std::vector<std::uint64_t>{0, 1, 2});
     CHECK(sites_of(all) == std::vector<PanicSiteId>{7, 7, 7});
     CHECK(all->site_of(1) == PanicSiteId{7});
     CHECK_FALSE(all->site_of(3).has_value());
@@ -61,7 +61,7 @@ TEST_CASE("poison: well_formed rejects unsorted, duplicate and ragged sets", "[p
 TEST_CASE("poison: slice renumbers from the start of the range", "[poison]") {
     const auto p = set_of({1, 4, 5, 9}, {0, 1, 2, 3});
     const auto s = poison::slice(p, 4, 9);
-    CHECK(rows_of(s) == std::vector<std::uint32_t>{0, 1});
+    CHECK(rows_of(s) == std::vector<std::uint64_t>{0, 1});
     CHECK(sites_of(s) == std::vector<PanicSiteId>{1, 2});
     CHECK(poison::slice(p, 6, 9) == nullptr);
     CHECK(poison::slice(nullptr, 0, 10) == nullptr);
@@ -73,23 +73,53 @@ TEST_CASE("poison: gather follows the index, fan-out included", "[poison]") {
     const auto g = poison::gather(p, std::span<const std::uint32_t>(idx));
     REQUIRE(g != nullptr);
     CHECK(g->well_formed());
-    CHECK(rows_of(g) == std::vector<std::uint32_t>{0, 2, 3});
+    CHECK(rows_of(g) == std::vector<std::uint64_t>{0, 2, 3});
     CHECK(sites_of(g) == std::vector<PanicSiteId>{6, 5, 5});
     const std::array<std::uint32_t, 2> none{0, 2};
     CHECK(poison::gather(p, std::span<const std::uint32_t>(none)) == nullptr);
 }
 
-TEST_CASE("poison: append offsets the later chunk", "[poison]") {
-    PoisonPtr dst;
-    poison::append(dst, 0, nullptr);
-    CHECK(dst == nullptr);
-    poison::append(dst, 0, set_of({2}, {1}));
-    poison::append(dst, 4, nullptr);
-    poison::append(dst, 7, set_of({0, 3}, {2, 3}));
-    REQUIRE(dst != nullptr);
-    CHECK(dst->well_formed());
-    CHECK(rows_of(dst) == std::vector<std::uint32_t>{2, 7, 10});
-    CHECK(sites_of(dst) == std::vector<PanicSiteId>{1, 2, 3});
+TEST_CASE("poison: concat offsets each later chunk", "[poison]") {
+    CHECK(poison::concat({}) == nullptr);
+    const std::array<poison::Part, 2> none{poison::Part{.offset = 0, .set = nullptr},
+                                           poison::Part{.offset = 4, .set = nullptr}};
+    CHECK(poison::concat(none) == nullptr);
+    const std::array<poison::Part, 4> parts{
+        poison::Part{.offset = 0, .set = nullptr},
+        poison::Part{.offset = 0, .set = set_of({2}, {1})},
+        poison::Part{.offset = 4, .set = nullptr},
+        poison::Part{.offset = 7, .set = set_of({0, 3}, {2, 3})}};
+    const auto out = poison::concat(parts);
+    REQUIRE(out != nullptr);
+    CHECK(out->well_formed());
+    CHECK(rows_of(out) == std::vector<std::uint64_t>{2, 7, 10});
+    CHECK(sites_of(out) == std::vector<PanicSiteId>{1, 2, 3});
+}
+
+TEST_CASE("poison: concat leaves its parts untouched", "[poison]") {
+    const PoisonPtr first = set_of({1}, {7});
+    const std::array<poison::Part, 2> parts{poison::Part{.offset = 0, .set = first},
+                                            poison::Part{.offset = 3, .set = first}};
+    const auto out = poison::concat(parts);
+    CHECK(rows_of(out) == std::vector<std::uint64_t>{1, 4});
+    CHECK(rows_of(first) == std::vector<std::uint64_t>{1});
+    // One poisoned part at offset 0 is that part, shared.
+    const std::array<poison::Part, 2> alone{poison::Part{.offset = 0, .set = first},
+                                            poison::Part{.offset = 5, .set = nullptr}};
+    CHECK(poison::concat(alone) == first);
+}
+
+TEST_CASE("poison: a row past 2^32 keeps its number", "[poison]") {
+    const std::size_t offset = std::size_t{1} << 32;
+    const std::array<poison::Part, 2> parts{
+        poison::Part{.offset = 0, .set = set_of({1}, {7})},
+        poison::Part{.offset = offset, .set = set_of({5}, {8})}};
+    const auto out = poison::concat(parts);
+    CHECK(rows_of(out) == std::vector<std::uint64_t>{1, offset + 5});
+    CHECK(out->well_formed());
+    const auto tail = poison::slice(out, offset, offset + 6);
+    REQUIRE(tail != nullptr);
+    CHECK(rows_of(tail) == std::vector<std::uint64_t>{5});
 }
 
 TEST_CASE("poison: merge is a union and the leftmost input names the site", "[poison]") {
@@ -99,7 +129,7 @@ TEST_CASE("poison: merge is a union and the leftmost input names the site", "[po
     const auto m = poison::merge(inputs);
     REQUIRE(m != nullptr);
     CHECK(m->well_formed());
-    CHECK(rows_of(m) == std::vector<std::uint32_t>{0, 1, 3, 4});
+    CHECK(rows_of(m) == std::vector<std::uint64_t>{0, 1, 3, 4});
     CHECK(sites_of(m) == std::vector<PanicSiteId>{2, 1, 1, 2});
 
     const std::array<PoisonPtr, 2> flipped{right, left};
@@ -114,7 +144,7 @@ TEST_CASE("poison: merge is a union and the leftmost input names the site", "[po
 TEST_CASE("poison: keep_if filters rows and shares an unchanged set", "[poison]") {
     const auto p = set_of({0, 2, 5}, {1, 2, 3});
     const auto even = poison::keep_if(p, [](std::size_t r) { return r % 2 == 0; });
-    CHECK(rows_of(even) == std::vector<std::uint32_t>{0, 2});
+    CHECK(rows_of(even) == std::vector<std::uint64_t>{0, 2});
     CHECK(poison::keep_if(p, [](std::size_t) { return true; }) == p);
     CHECK(poison::keep_if(p, [](std::size_t) { return false; }) == nullptr);
 }
@@ -151,12 +181,12 @@ TEST_CASE("poison: select_words renumbers the kept rows densely", "[poison]") {
     const std::array<std::uint64_t, 2> words{0b101U, 0b111U};
     const auto p = set_of({50, 100, 101, 102, 165, 300}, {1, 2, 3, 4, 5, 6});
     const auto kept = poison::select_words(p, words.data(), words.size(), 100, 10);
-    CHECK(rows_of(kept) == std::vector<std::uint32_t>{10, 11, 13});
+    CHECK(rows_of(kept) == std::vector<std::uint64_t>{10, 11, 13});
     CHECK(sites_of(kept) == std::vector<PanicSiteId>{2, 4, 5});
 
     PoisonPtr acc;
     poison::add(acc, set_of({4}, {9}));
     poison::add(acc, kept);
     poison::add(acc, nullptr);
-    CHECK(rows_of(acc) == std::vector<std::uint32_t>{4, 10, 11, 13});
+    CHECK(rows_of(acc) == std::vector<std::uint64_t>{4, 10, 11, 13});
 }

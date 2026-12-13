@@ -7612,7 +7612,14 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     // sources, and its parameters are unknown (so maybe null).
     for (const auto& function : lowered->functions) {
         if (function != nullptr) {
-            lint_script(function->body, source_schemas);
+            // A parameter shadows a source of the same name: the caller's
+            // table is not the program's, so no schema or row count of the
+            // source may prove anything about it.
+            auto visible = source_schemas;
+            for (const auto& param : function->decl->params) {
+                visible.erase(param.name);
+            }
+            lint_script(function->body, std::move(visible));
         }
     }
     if (!unanswered.empty()) {

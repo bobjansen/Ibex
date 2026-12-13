@@ -225,7 +225,7 @@ class Checker {
                         }
                     } else if constexpr (std::is_same_v<T, CallExpr>) {
                         if (n.callee == "coalesce") {
-                            const std::size_t covers = n.args.size() == 1 ? 1 : n.args.size() - 1;
+                            const std::size_t covers = n.args.size() - 1;
                             for (std::size_t i = 0; i < covers; ++i) {
                                 const auto* ref =
                                     n.args[i] ? std::get_if<ColumnRef>(&n.args[i]->node) : nullptr;
@@ -280,7 +280,7 @@ class Checker {
         }
         const Node& child = *node.children().front();
         const auto input = infer_schema(child, *sources_);
-        const bool non_empty = grouped || min_row_count(child) >= 1;
+        const bool non_empty = grouped || min_row_count(child, *sources_) >= 1;
         for (const auto& agg : aggregations) {
             const Needs needs = requirement(aggregate_name(agg.func));
             if (needs == Needs::None || covered_above(parent, agg.alias)) {
@@ -293,7 +293,7 @@ class Checker {
             }
             what += ')';
             if (needs == Needs::SeveralValues) {
-                if (!grouped && several_proved(agg, input, min_row_count(child))) {
+                if (!grouped && several_proved(agg, input, min_row_count(child, *sources_))) {
                     continue;
                 }
                 found_.push_back(message(what, several_reason(aggregate_name(agg.func)), ""));
@@ -322,8 +322,7 @@ class Checker {
                 if constexpr (std::is_same_v<T, CallExpr>) {
                     check_call(n, input, covered);
                     const bool fallback = n.callee == "coalesce";
-                    const std::size_t covers =
-                        !fallback ? 0 : (n.args.size() == 1 ? 1 : n.args.size() - 1);
+                    const std::size_t covers = !fallback || n.args.empty() ? 0 : n.args.size() - 1;
                     for (std::size_t i = 0; i < n.args.size(); ++i) {
                         if (n.args[i]) {
                             check_expr(*n.args[i], input, i < covers);
@@ -421,13 +420,17 @@ class Checker {
 
 }  // namespace
 
-auto min_row_count(const Node& node) -> std::size_t {
+auto min_row_count(const Node& node, const SourceSchemas& sources) -> std::size_t {
     const auto child = [&](std::size_t i) -> std::size_t {
         return i < node.children().size() && node.children()[i] != nullptr
-                   ? min_row_count(*node.children()[i])
+                   ? min_row_count(*node.children()[i], sources)
                    : 0;
     };
     switch (node.kind()) {
+        case NodeKind::Scan: {
+            const auto found = sources.find(node_cast<ScanNode>(node).source_name());
+            return found == sources.end() ? 0 : found->second.min_rows();
+        }
         case NodeKind::Construct: {
             const auto& construct = node_cast<ConstructNode>(node);
             if (construct.row_count().has_value()) {

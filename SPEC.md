@@ -463,57 +463,56 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   away, or never read does not fail the query.
 - **The message** is a string literal. When several poisoned values are
   collected, the one reported is the first in result order.
-- **Current implementation.** Propagation through operators is being built
-  (the retired total-functions plan, steps 1b.3 to 1b.5). A poisoned column
-  reaches the result through `select`, `rename`, unguarded `update` and
-  `filter` when none of them reads it, and through `update` fields that read
-  it with arithmetic, comparisons, `&&` / `||` / `!`, null-propagating scalar
-  functions, `is null`, `coalesce`, `case` and `fill_null` (nested in one
-  another, and holding `panic` at any depth), and (at the top of the field)
-  `lag`, `lead`, `cumsum`, `cumprod`, `fill_forward` and `fill_backward`;
-  and through `filter`, whose predicate may read it or hold a `panic`: a row
-  whose predicate is poisoned is kept as a poisoned row, which `select`,
-  `rename`, `order`, an ungrouped row-local `update`, a later `filter` (one
-  that is false or null for it drops it, its poison with it) and a join
-  carry (an inner join's either side, the preserved side of a left, right,
-  semi, anti or asof join; a row without a match is dropped with its
-  poison), and every other operator collects (a join collects it at its
-  output, so only the rows it keeps);
-  and through aggregates, where a poisoned row poisons its group's result of
-  each aggregation that reads it (`count()` does not read it; `first` and
-  `last` read only rows up to the one they return, `first_null` and
-  `last_null` only the group's first and last row), in `select`
-  and in a grouped `update`, where it poisons every row of the group (an
-  order-dependent call there poisons the rows of the group after the
-  poisoned one); and through rolling calls (`rolling_sum(r, 3)`,
-  `rolling_mean(r, 5s)`) and `window` clauses, where a row is poisoned when
-  its window holds a poisoned row (an aligned window: its bucket; a call
-  with no window of its own in a `window` clause uses the clause's); and
-  through `order`, which moves each row's poison with it (its keys are collected);
-  and through `resample`, as an aggregate whose groups are its buckets; and
-  through `head`, `tail` and top-k (`order` then `head`), whose kept rows keep
-  their poison (group and sort keys are collected), and `rbind`;
-  and through joins, where an output row takes the poison of the input rows
-  it is built from (keys and the columns a join predicate reads are
-  collected). A `let` binding, and a function's table argument, hold their
-  table's poison: each later read collects only the poison it reaches,
-  through the operators above. A read that is not a table expression (such as
-  `scalar(...)` or printing the binding) collects what it reads.
-  So a poisoned
-  row that such a `filter` drops, a column `select` drops, or a group a later
-  `filter` drops, does not fail the query, and `filter y != 0 && case { y == 0
-  => panic("..."), else => x / y > 1 }` keeps exactly the rows where `y != 0`.
-  Every other use of a poisoned value (a function not listed above, a
-  grouping, sort or join key, `distinct`, which compares every column it
-  keeps, or a poisoned row reaching an operator not listed above) is still a
-  collection point. A `filter` followed by `head n` (`tail n`) collects a
-  row whose predicate is poisoned only when it comes before the last row
-  taken. Plan rewrites (merging filters, moving a filter below an `update`
-  or a join, fusing it with `head`/`tail`) never make a query fail that the
+- **Where poison travels.** A poisoned value is carried, not collected, by the
+  operators below; every other use of one is a collection point.
+  - *Row-local expressions* (`update` fields, and `filter` predicates). A
+    field may read a poisoned column through arithmetic, comparisons,
+    `&&` / `||` / `!`, null-propagating scalar functions, `is null`,
+    `coalesce`, `case` and `fill_null`, nested in one another and holding
+    `panic` at any depth; and, at the top of the field, `lag`, `lead`,
+    `cumsum`, `cumprod`, `fill_forward` and `fill_backward`.
+  - *`filter`.* The predicate may read poison or hold a `panic`. A row whose
+    predicate is poisoned is kept, as a poisoned row. `select`, `rename`,
+    `order`, an ungrouped row-local `update`, a later `filter` (one that is
+    false or null for the row drops it, its poison with it) and joins carry
+    a poisoned row: an inner join's either side, the preserved side of a
+    left, right, semi, anti or asof join (a row without a match is dropped
+    with its poison). Any other operator collects it, and a join collects it
+    at its output, so only for the rows it keeps.
+  - *Aggregates* (`select`, grouped `update`, `resample` buckets). A poisoned
+    row poisons its group's result of each aggregation that reads it:
+    `count()` does not read it; `first` and `last` read only rows up to the
+    one they return; `first_null` and `last_null` only the group's first and
+    last row. In a grouped `update` it poisons every row of the group (an
+    order-dependent call there poisons the rows of the group after the
+    poisoned one).
+  - *Windows.* Rolling calls (`rolling_sum(r, 3)`, `rolling_mean(r, 5s)`) and
+    `window` clauses poison a row when its window holds a poisoned row (an
+    aligned window: its bucket; a call with no window of its own in a
+    `window` clause uses the clause's).
+  - *Row movers.* `order`, `head`, `tail`, top-k (`order` then `head`) and
+    `rbind` move each row's poison with it. Their sort and group keys are
+    collected.
+  - *Joins.* An output row takes the poison of the input rows it is built
+    from. Keys, and the columns a join predicate reads, are collected.
+  - *Bindings.* A `let` binding and a function's table argument hold their
+    table's poison; each later read collects only the poison it reaches,
+    through the operators above. A read that is not a table expression
+    (such as `scalar(...)` or printing the binding) collects what it reads.
+- **Consequences.** A poisoned row that such a `filter` drops, a column
+  `select` drops, or a group a later `filter` drops does not fail the query,
+  and `filter y != 0 && case { y == 0 => panic("..."), else => x / y > 1 }`
+  keeps exactly the rows where `y != 0`. Collection points include a
+  function not listed above, a grouping, sort or join key, `distinct` (it
+  compares every column it keeps), and a poisoned row reaching an operator
+  not listed above. A `filter` followed by `head n` (`tail n`) collects a row
+  whose predicate is poisoned only when it comes before the last row taken.
+- **Plan rewrites.** Merging filters, moving a filter below an `update` or a
+  join, and fusing it with `head`/`tail` never make a query fail that the
   rules above let succeed. A `panic` placed where its poison is collected at
-  once (an argument of a function not listed above) fails for every row
-  that reaches it; a rewrite may only spare it rows (a filter moved below
-  the `update` that holds it), never add them.
+  once (an argument of a function not listed above) fails for every row that
+  reaches it; a rewrite may only spare it rows (a filter moved below the
+  `update` that holds it), never add them.
 
 ---
 

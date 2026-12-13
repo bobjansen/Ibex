@@ -202,12 +202,15 @@ inline void materialize_append_validity(std::optional<ValidityBitmap>& dst_valid
     }
 }
 
-/// `materialize_append_validity`, for a column's whole null-ness: its poison
-/// is appended with its validity.
+/// `materialize_append_validity`, for a column's whole null-ness: `src`'s
+/// poison is added to `poison`, the column's parts, which the caller turns
+/// into the column's poison with `poison::concat` once every chunk is in.
 inline void append_nullness(Nullness& dst, std::size_t prev_rows, const Nullness& src,
-                            std::size_t src_rows) {
+                            std::size_t src_rows, std::vector<poison::Part>& poison) {
     materialize_append_validity(dst, prev_rows, src, src_rows);
-    poison::append(dst.poison, prev_rows, src.poison);
+    if (src.poison != nullptr) {
+        poison.push_back(poison::Part{.offset = prev_rows, .set = src.poison});
+    }
 }
 
 /// Append every value of `src_value` onto `dst_value`. Both must already hold
@@ -453,6 +456,14 @@ class MaterializeOperator {
         for (std::size_t i = 0; i < n_cols; ++i) {
             reserved[i] = column_size(*result.columns[i].column);
         }
+        // Each column's poison, chunk by chunk, built once at the end.
+        std::vector<std::vector<poison::Part>> poison_parts(n_cols);
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            if (result.columns[i].validity.poison != nullptr) {
+                poison_parts[i].push_back(
+                    poison::Part{.offset = 0, .set = result.columns[i].validity.poison});
+            }
+        }
 
         while (true) {
             // Per-chunk interruption boundary for streamed pipelines.
@@ -534,12 +545,15 @@ class MaterializeOperator {
                 }
                 append_column_values(dst_col, *chunk.columns[i].column);
                 append_nullness(result.columns[i].validity, prev_rows, chunk.columns[i].validity,
-                                src_rows);
+                                src_rows, poison_parts[i]);
             }
             // `chunk` goes out of scope here, releasing its memory before
             // the next `child_->next()` call.
         }
 
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            result.columns[i].validity.poison = poison::concat(poison_parts[i]);
+        }
         return result;
     }
 

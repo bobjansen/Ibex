@@ -32,8 +32,8 @@ struct PoisonInjection {
 /// Parses `<seed>[,cells|columns][,poison|null|value]`.
 [[nodiscard]] auto parse_poison_injection(std::string_view text) -> std::optional<PoisonInjection>;
 
-/// The injection in force: set by `set_poison_injection`, else read once
-/// from `IBEX_POISON_INJECT`; nullopt when off.
+/// The injection in force: set by `set_poison_injection` (a test, before any
+/// query runs; not thread-safe), never from the environment; nullopt when off.
 [[nodiscard]] auto poison_injection() -> const std::optional<PoisonInjection>&;
 void set_poison_injection(std::optional<PoisonInjection> injection);
 

@@ -1377,7 +1377,9 @@ auto materialized_schema_info(const runtime::Table& table) -> ir::SchemaInfo {
             .type = column_ir_type(*entry.column),
             .nulls = entry.validity.has_value() ? ir::Nullability::Maybe : ir::Nullability::Never});
     }
-    return ir::SchemaInfo::known(std::move(fields), /*open=*/false);
+    auto info = ir::SchemaInfo::known(std::move(fields), /*open=*/false);
+    info.set_min_rows(table.rows());
+    return info;
 }
 
 /// `table_schema_info` for a lazy source, with the nullability proof its
@@ -3985,7 +3987,7 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
             }
             if (std::holds_alternative<parser::ArrayLiteralExpr>(col_def.expr->node)) {
                 // A literal is a source: the testing hook poisons (or
-                // substitutes) its cells when IBEX_POISON_INJECT is set. The
+                // substitutes) its cells when an injection is set. The
                 // table is bound or returned whole, so its poison is carried
                 // to whichever read collects it.
                 (void)runtime::inject_source_poison(out, col_def.name, true);

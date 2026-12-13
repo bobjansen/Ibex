@@ -48,7 +48,9 @@ namespace ibex::ir {
     -> std::vector<std::string>;
 
 /// A sound lower bound on `node`'s row count: 0 unless the plan proves more
-/// (a literal table, an ungrouped aggregate, operators that keep every row).
-[[nodiscard]] auto min_row_count(const Node& node) -> std::size_t;
+/// (a literal table, an ungrouped aggregate, operators that keep every row,
+/// a scan of a source whose schema records its row count).
+[[nodiscard]] auto min_row_count(const Node& node, const SourceSchemas& sources = {})
+    -> std::size_t;
 
 }  // namespace ibex::ir

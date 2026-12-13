@@ -166,7 +166,7 @@ TEST_CASE("a panic evaluates to poison until it is collected", "[panic][poison]"
     auto carried = runtime::evaluate_field_carrying(expr, t, runtime::RowRange::whole(3), ctx);
     REQUIRE(carried.has_value());
     REQUIRE(carried->validity.poisoned());
-    CHECK(carried->validity.poison->rows == std::vector<std::uint32_t>{1});
+    CHECK(carried->validity.poison->rows == std::vector<std::uint64_t>{1});
     REQUIRE(carried->validity.has_value());
     CHECK_FALSE((*carried->validity)[1]);
     CHECK(runtime::panic_site(carried->validity.poison->sites.front()).message == "zero divisor");

@@ -59,8 +59,8 @@ auto poison_aggregate_groups(const Table& input, const std::vector<ir::ColumnRef
     }
     // Each poisoned row's group, found by its key among the output rows. Only
     // poisoned rows are looked up, so a scan of the output per row is fine.
-    std::map<std::uint32_t, std::optional<std::size_t>> group_of;
-    const auto find_group = [&](std::uint32_t row) -> std::optional<std::size_t> {
+    std::map<PoisonRow, std::optional<std::size_t>> group_of;
+    const auto find_group = [&](PoisonRow row) -> std::optional<std::size_t> {
         if (const auto it = group_of.find(row); it != group_of.end()) {
             return it->second;
         }
@@ -92,7 +92,7 @@ auto poison_aggregate_groups(const Table& input, const std::vector<ir::ColumnRef
     // never consulted, so its poison does not matter. `first_null`/`last_null`
     // read the group's first/last row, null or not.
     const auto relevant = [&](const ir::AggSpec& spec, const ColumnEntry& column, std::size_t group,
-                              std::uint32_t row) -> bool {
+                              PoisonRow row) -> bool {
         const bool first = spec.func == ir::AggFunc::First || spec.func == ir::AggFunc::FirstNull;
         const bool last = spec.func == ir::AggFunc::Last || spec.func == ir::AggFunc::LastNull;
         if (!first && !last) {
@@ -105,7 +105,7 @@ auto poison_aggregate_groups(const Table& input, const std::vector<ir::ColumnRef
         // it never shadows a null-skipping endpoint, and any member shadows a
         // null-keeping one.
         const auto shadows = [&](std::size_t q) {
-            if (find_group(static_cast<std::uint32_t>(q)) != group) {
+            if (find_group(static_cast<PoisonRow>(q)) != group) {
                 return false;
             }
             return !skips_nulls || !std::holds_alternative<NullScalar>(cell(column, q));
@@ -168,7 +168,7 @@ auto poison_aggregate_groups(const Table& input, const std::vector<ir::ColumnRef
         PoisonSet set;
         for (const auto& [group, site] : sites) {
             validity->set(group, false);
-            set.rows.push_back(static_cast<std::uint32_t>(group));
+            set.rows.push_back(static_cast<runtime::PoisonRow>(group));
             set.sites.push_back(site);
         }
         poison::add(validity.poison, poison::make(std::move(set)));

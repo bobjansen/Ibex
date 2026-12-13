@@ -1571,7 +1571,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                     col.elements[0].value);
             }
             // A literal is a source: the testing hook poisons (or substitutes)
-            // its cells when IBEX_POISON_INJECT is set, as the interpreter's.
+            // its cells when an injection is set, as the interpreter's.
             for (const auto& col : cn.columns()) {
                 if (!col.expr_node && !col.elements.empty()) {
                     *out_ << "    if (auto __panic = ibex::runtime::inject_source_poison(" << var

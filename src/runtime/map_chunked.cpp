@@ -351,6 +351,13 @@ class ChunkedFilterTailOperator final : public Operator {
         Table out = std::move(buffered_.front());
         buffered_.pop_front();
         const std::size_t n_cols = out.columns.size();
+        std::vector<std::vector<poison::Part>> poison_parts(n_cols);
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            if (out.columns[i].validity.poison != nullptr) {
+                poison_parts[i].push_back(
+                    poison::Part{.offset = 0, .set = out.columns[i].validity.poison});
+            }
+        }
         while (!buffered_.empty()) {
             Table& src_t = buffered_.front();
             if (src_t.columns.size() != n_cols) {
@@ -372,10 +379,13 @@ class ChunkedFilterTailOperator final : public Operator {
                     return std::unexpected("tail: chunk schema mismatch (column type)");
                 }
                 append_validity(out.columns[i].validity, dst_rows, src_t.columns[i].validity,
-                                src_rows);
+                                src_rows, poison_parts[i]);
                 append_column_values(out.mutable_column(i), *src_t.columns[i].column);
             }
             buffered_.pop_front();
+        }
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            out.columns[i].validity.poison = poison::concat(poison_parts[i]);
         }
         return out;
     }

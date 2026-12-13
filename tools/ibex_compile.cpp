@@ -327,7 +327,7 @@ auto run(int argc, char** argv) -> int {
     app.add_flag("--no-print", no_print, "Disable ibex::ops::print() in generated code");
     app.add_flag("--poison-literals", poison_literals,
                  "Mark the plan as if every Table literal may hold poison (the "
-                 "IBEX_POISON_INJECT testing hook)");
+                 "poison-injection testing hook)");
     app.add_flag("--table-entry-point", table_entry_point,
                  "Emit ibex_generated_execute() returning Table instead of main()");
     app.add_flag("--bench", bench,

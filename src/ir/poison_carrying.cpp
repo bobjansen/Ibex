@@ -236,6 +236,26 @@ auto is_spread_transparent(const Expr& expr, bool& saw) -> bool {
                 return node.left != nullptr && is_spread_transparent(*node.left, saw) &&
                        (node.right == nullptr || is_spread_transparent(*node.right, saw));
             } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (node.callee == "coalesce" && node.named_args.empty()) {
+                    // A poisoned group is an unknown result, so whether the
+                    // fallback applies is unknown too: the group's rows are
+                    // poisoned, as for any other call over an aggregate.
+                    // Only constants and aggregates: a bare column's poison
+                    // is a row's own, which coalesce would read as a null.
+                    // The first argument may read the group; a later one is a
+                    // constant, so it adds no poison of its own (an aggregate
+                    // there supplies the result only where the first is null,
+                    // which this rule cannot tell).
+                    return node.args.size() >= 2 && node.args.front() != nullptr &&
+                           contains_aggregate_call(*node.args.front()) &&
+                           is_spread_transparent(*node.args.front(), saw) &&
+                           std::ranges::all_of(
+                               node.args.begin() + 1, node.args.end(), [](const ExprPtr& arg) {
+                                   return arg != nullptr &&
+                                          (std::holds_alternative<Literal>(arg->node) ||
+                                           is_null_literal_call(*arg));
+                               });
+                }
                 const auto behavior = scalar_null_behavior(node.callee);
                 if (node.callee == "panic" || !behavior.has_value() ||
                     *behavior == NullBehavior::Absorbs || !node.named_args.empty()) {
@@ -296,6 +316,24 @@ auto filter_evaluates_poison(const FilterNode& filter) -> bool {
 auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
     if (is_poison_transparent(top)) {
         return FieldPoisonRule::Transparent;
+    }
+    // A top-level coalesce over aggregates: each aggregate argument is its
+    // own spread field and the coalesce runs over their results (see
+    // `grouped_update_carrying_poison`), so its other arguments may be
+    // anything a coalesce passes on, a `panic` fallback included.
+    if (const auto* call = std::get_if<CallExpr>(&top.node);
+        call != nullptr && call->callee == "coalesce" && call->named_args.empty() &&
+        call->args.size() >= 2 && contains_aggregate_call(top) &&
+        std::ranges::all_of(call->args, [](const ExprPtr& arg) {
+            if (arg == nullptr) {
+                return false;
+            }
+            bool saw = false;
+            return is_panic_call(*arg) || is_null_literal_call(*arg) ||
+                   is_poison_transparent(*arg) ||
+                   (contains_aggregate_call(*arg) && is_spread_transparent(*arg, saw));
+        })) {
+        return FieldPoisonRule::Spread;
     }
     if (bool saw = false; is_spread_transparent(top, saw) && saw) {
         return FieldPoisonRule::Spread;
@@ -444,11 +482,18 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
                                        std::ranges::none_of(call->args, [](const ExprPtr& arg) {
                                            return arg != nullptr && contains_panic(*arg);
                                        });
-            passes_on = (!makes_poison || panic_default) &&
+            // A coalesce's own `panic` fallback is made where the coalesce runs
+            // (row-locally, after its aggregates), which carries it.
+            const bool coalesce_panic =
+                rule == FieldPoisonRule::Spread && call != nullptr && call->callee == "coalesce" &&
+                std::ranges::all_of(call->args, [](const ExprPtr& arg) {
+                    return arg != nullptr && (is_panic_call(*arg) || !contains_panic(*arg));
+                });
+            passes_on = (!makes_poison || panic_default || coalesce_panic) &&
                         (rule == FieldPoisonRule::Ordered ||
                          (rule == FieldPoisonRule::Spread &&
                           (grouped || !contains_aggregate_call(field.expr))));
-            makes_poison = makes_poison && panic_default;
+            makes_poison = makes_poison && (panic_default || coalesce_panic);
         }
         const bool carries =
             allowed.allows(field.alias) && reads.allows(field.alias) && (makes_poison || passes_on);

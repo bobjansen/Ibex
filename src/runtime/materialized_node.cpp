@@ -1058,7 +1058,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 }
             }
             // A literal is a source: the testing hook poisons (or substitutes)
-            // its cells when IBEX_POISON_INJECT is set.
+            // its cells when an injection is set.
             for (const auto& col : cn.columns()) {
                 if (!col.expr_node) {
                     if (auto panic = inject_source_poison(result, col.name,

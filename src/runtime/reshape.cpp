@@ -976,7 +976,7 @@ auto rbind_table(const std::vector<const Table*>& tables,
                     continue;
                 }
                 if (const auto site = poison->site_of(r)) {
-                    poisoned.rows.push_back(static_cast<std::uint32_t>(k));
+                    poisoned.rows.push_back(static_cast<runtime::PoisonRow>(k));
                     poisoned.sites.push_back(*site);
                 }
             }

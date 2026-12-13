@@ -2031,6 +2031,18 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
     if (call.args.empty()) {
         return std::unexpected("coalesce: expected an argument");
     }
+    // A trailing NULL (`f(.., default = null)` is `coalesce(f(..), null)`)
+    // adds no value: the answer is the other arguments' coalesce.
+    if (call.args.size() >= 2 && call.args.back() != nullptr) {
+        if (const auto* last = std::get_if<ir::CallExpr>(&call.args.back()->node);
+            last != nullptr && last->callee == "__null" && last->args.empty()) {
+            ir::CallExpr others{.callee = call.callee, .args = {}, .named_args = {}};
+            for (std::size_t i = 0; i + 1 < call.args.size(); ++i) {
+                others.args.push_back(ir::make_expr_ptr(*call.args[i]));
+            }
+            return eval_coalesce_column(others, input, scalars, rows);
+        }
+    }
     // An integer literal after a Float64 or Decimal first argument takes its
     // type (`coalesce(mean(x), 0)`, `sum(d, default = 0)`): exact for a
     // decimal, as Int64 meets decimals everywhere.

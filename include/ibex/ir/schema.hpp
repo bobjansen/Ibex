@@ -80,6 +80,11 @@ class SchemaInfo {
     /// makes later subset tests slower).
     void add_unique_key(UniqueKey key);
 
+    /// Rows the result is known to have at least: the row count of a
+    /// materialized table. 0 says nothing.
+    [[nodiscard]] auto min_rows() const noexcept -> std::size_t { return min_rows_; }
+    void set_min_rows(std::size_t rows) noexcept { min_rows_ = rows; }
+
     /// True when some unique key is a *subset* of `columns` — i.e. `columns`
     /// determines at most one row. The subset direction is the useful one: an
     /// inner join on keys {a, b} is bounded by uniqueness on {a} alone.
@@ -91,6 +96,7 @@ class SchemaInfo {
     std::vector<SchemaField> fields_;
     std::optional<std::string> time_index_;
     std::vector<UniqueKey> unique_keys_;
+    std::size_t min_rows_ = 0;
 };
 
 /// Maps a source/extern table name to its declared schema. An entry that is

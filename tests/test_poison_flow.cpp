@@ -768,3 +768,45 @@ TEST_CASE("the injection hook poisons table literals", "[poison][inject]") {
     REQUIRE(plain.has_value());
     CHECK(runtime::compare_tables(*plain, *changed).has_value());
 }
+
+TEST_CASE("a fallback on a grouped first does not hide the endpoint rule",
+          "[poison][flow][aggregate]") {
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(10, {}));
+    const auto query = [&](const std::string& panic_at, const std::string& call) {
+        return run("t[update { g = x % 2, r = case { x == " + panic_at + " => panic(\"x is " +
+                       panic_at +
+                       "\"), else => x } }]"
+                       "[update { f = " +
+                       call + " }, by g][select { g, f }];",
+                   registry);
+    };
+    CHECK(query("4", "first(r, default = 0)").has_value());
+    CHECK(query("4", "last(r, default = 0)").has_value());
+    CHECK_FALSE(query("0", "first(r, default = 0)").has_value());
+    CHECK_FALSE(query("8", "last(r, default = null)").has_value());
+    // The argument may be arithmetic over columns, not only a column.
+    CHECK(query("4", "first(r + 1, default = 0)").has_value());
+    CHECK_FALSE(query("0", "first(r + 1, default = 0)").has_value());
+    CHECK(query("0", "last(r * 2, default = 0)").has_value());
+}
+
+TEST_CASE("a grouped coalesce is poisoned only by the argument that supplies it",
+          "[poison][flow][aggregate]") {
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(10, {}));
+    const auto query = [&](const std::string& panic_at, const std::string& call) {
+        return run("t[update { g = x % 2, r = case { x == " + panic_at + " => panic(\"x is " +
+                       panic_at + "\"), else => x + 1 } }]"
+                       "[update { f = " + call + " }, by g][select { g, f }];",
+                   registry);
+    };
+    // Group 0 holds x = 0, 2, 4, 6, 8; r is x + 1 except where it panics. The
+    // first argument is never null, so a poisoned fallback is never read.
+    CHECK(query("8", "coalesce(first(x), last(r))").has_value());
+    // A poisoned argument that is read still poisons the group.
+    CHECK_FALSE(query("0", "coalesce(first(r), last(x))").has_value());
+    // A panic fallback fires only where every argument before it is null.
+    CHECK(query("8", "first(r, default = panic(\"no value\"))").has_value());
+    CHECK_FALSE(query("0", "first(r, default = panic(\"no value\"))").has_value());
+}

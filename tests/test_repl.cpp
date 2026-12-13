@@ -4648,6 +4648,15 @@ TEST_CASE("a script with a call that has no answer runs none of its effects",
     CHECK(effects == 1);
 }
 
+TEST_CASE("a bound literal table proves the rows a statistic needs", "[repl][no_answer]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    REQUIRE(session.execute("let t = Table { f = [1.5, 2.5, 3.5] };").ok);
+    CHECK(session.execute("t[select { s = std(f), m = max(f) }];").ok);
+    // A filter takes the proof away again.
+    CHECK_FALSE(session.execute("t[filter f > 2.0][select { s = std(f) }];").ok);
+}
+
 TEST_CASE("a correlated subquery tells a missing key from a null result", "[repl][subquery]") {
     ibex::runtime::ExternRegistry registry;
     ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);

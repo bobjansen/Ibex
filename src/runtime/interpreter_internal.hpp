@@ -2156,7 +2156,7 @@ struct WindowClause {
                                const std::vector<std::vector<std::size_t>>& groups,
                                const WindowClause* clause,
                                const std::function<bool(std::size_t)>& null_at,
-                               std::map<std::uint32_t, PanicSiteId>& out)
+                               std::map<PoisonRow, PanicSiteId>& out)
     -> std::expected<void, std::string>;
 /// A `window` clause's update whose input or fields may hold poison
 /// (poison_update.cpp): run over its source with the poison set aside, then

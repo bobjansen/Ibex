@@ -128,69 +128,105 @@ if ((${PARITY_INJECT_SEEDS:-0} > 0)); then
 fi
 
 fail=0
+
+# The structured runner is the same for every case: compile it once.
+RUNNER_OBJ="$TMPDIR_WORK/structured_runner.o"
+"$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" "${IBEX_INCS[@]}" \
+    -c "$STRUCTURED_RUNNER" -o "$RUNNER_OBJ"
+
+# One case: its messages go to $name.out / $name.err and its verdict to
+# $name.status (0 or 1), so cases can run side by side and be reported in order.
+run_case() {
+    local case_file="$1"
+    local name
+    name="$(basename "${case_file%.ibex}")"
+    local cpp_file="$TMPDIR_WORK/$name.cpp"
+    local bin_file="$TMPDIR_WORK/$name.bin"
+    local marker="$CASES_DIR/$name.unsupported"
+    local compile_err="$TMPDIR_WORK/$name.compile.err"
+    local status=0
+    {
+        if [[ -f "$marker" ]]; then
+            local reason
+            reason="$(head -n 1 "$marker")"
+            if ! "$IBEX_EVAL" "$case_file" >/dev/null 2>&1; then
+                echo "parity: $name is marked .unsupported but the interpreter rejects it" >&2
+                echo "    marker reason: $reason" >&2
+                echo "    a parity case must be valid Ibex the interpreter runs" >&2
+                status=1
+            elif "$IBEX_COMPILE" "$case_file" --table-entry-point -o "$cpp_file" >/dev/null 2>&1; then
+                echo "parity: $name.unsupported is STALE — ibex_compile now handles this case" >&2
+                echo "    delete tests/parity/cases/$name.unsupported and let the case run for real" >&2
+                status=1
+            else
+                echo "parity skip: $name (unsupported: $reason)"
+            fi
+        elif ! "$IBEX_COMPILE" "$case_file" --table-entry-point ${INJECT_COMPILE_FLAGS[@]+"${INJECT_COMPILE_FLAGS[@]}"} \
+            -o "$cpp_file" 2>"$compile_err"; then
+            echo "parity: $name does not transpile —" >&2
+            sed 's/^/    /' "$compile_err" >&2
+            echo "    fix ibex_compile, or add tests/parity/cases/$name.unsupported" >&2
+            echo "    with a one-line reason (see cases/README.md)" >&2
+            status=1
+        elif ! "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" \
+            "${IBEX_INCS[@]}" -c "$cpp_file" -o "$TMPDIR_WORK/$name.o" ||
+            ! "$CXX" "$TMPDIR_WORK/$name.o" "$RUNNER_OBJ" "${IBEX_LIBS[@]}" \
+                ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} -o "$bin_file"; then
+            echo "parity: $name failed to build" >&2
+            status=1
+        else
+            # A `<name>.fails` marker: the case must fail on both sides, with an
+            # error containing the marker's first line.
+            local expected_error=()
+            if [[ -f "$CASES_DIR/$name.fails" ]]; then
+                expected_error=("$(head -n 1 "$CASES_DIR/$name.fails")")
+            fi
+            if ! "$bin_file" "$case_file" ${expected_error[@]+"${expected_error[@]}"}; then
+                echo "parity mismatch: $name" >&2
+                status=1
+            else
+                echo "parity ok: $name"
+            fi
+            # Poison injection (PARITY_INJECT_SEEDS=N): the case's literals
+            # poisoned by seeds 1..N, cell by cell and whole columns. See
+            # structured_runner.cpp.
+            if ((${#INJECT_SPECS[@]})) && ((${#expected_error[@]} == 0)); then
+                if ! "$bin_file" "$case_file" @inject "${INJECT_SPECS[@]}"; then
+                    echo "parity injection mismatch: $name" >&2
+                    status=1
+                else
+                    echo "parity injection ok: $name"
+                fi
+            fi
+        fi
+    } >"$TMPDIR_WORK/$name.out" 2>"$TMPDIR_WORK/$name.err"
+    # Each case's binary and object are deleted as soon as it has run.
+    rm -f "$bin_file" "$TMPDIR_WORK/$name.o"
+    echo "$status" >"$TMPDIR_WORK/$name.status"
+}
+
+# Cases run PARITY_JOBS at a time (each is a compile and a link, so it is the
+# build that decides the speed); their messages are printed in case order.
+PARITY_JOBS="${PARITY_JOBS:-4}"
+case_names=()
 for case_file in "$CASES_DIR"/*.ibex; do
     name="$(basename "${case_file%.ibex}")"
     if [[ -n "${PARITY_CASE:-}" && "$name" != "$PARITY_CASE" ]]; then
         continue
     fi
-    cpp_file="$TMPDIR_WORK/$name.cpp"
-    bin_file="$TMPDIR_WORK/$name.bin"
-    marker="$CASES_DIR/$name.unsupported"
-    compile_err="$TMPDIR_WORK/$name.compile.err"
-
-    if [[ -f "$marker" ]]; then
-        reason="$(head -n 1 "$marker")"
-        if ! "$IBEX_EVAL" "$case_file" >/dev/null 2>&1; then
-            echo "parity: $name is marked .unsupported but the interpreter rejects it" >&2
-            echo "    marker reason: $reason" >&2
-            echo "    a parity case must be valid Ibex the interpreter runs" >&2
-            fail=1
-            continue
-        fi
-        if "$IBEX_COMPILE" "$case_file" --table-entry-point -o "$cpp_file" >/dev/null 2>&1; then
-            echo "parity: $name.unsupported is STALE — ibex_compile now handles this case" >&2
-            echo "    delete tests/parity/cases/$name.unsupported and let the case run for real" >&2
-            fail=1
-            continue
-        fi
-        echo "parity skip: $name (unsupported: $reason)"
-        continue
-    fi
-
-    if ! "$IBEX_COMPILE" "$case_file" --table-entry-point ${INJECT_COMPILE_FLAGS[@]+"${INJECT_COMPILE_FLAGS[@]}"} \
-        -o "$cpp_file" 2>"$compile_err"; then
-        echo "parity: $name does not transpile —" >&2
-        sed 's/^/    /' "$compile_err" >&2
-        echo "    fix ibex_compile, or add tests/parity/cases/$name.unsupported" >&2
-        echo "    with a one-line reason (see cases/README.md)" >&2
+    case_names+=("$name")
+    while (($(jobs -rp | wc -l) >= PARITY_JOBS)); do
+        wait -n || true
+    done
+    run_case "$case_file" &
+done
+wait || true
+for name in ${case_names[@]+"${case_names[@]}"}; do
+    cat "$TMPDIR_WORK/$name.out"
+    cat "$TMPDIR_WORK/$name.err" >&2
+    if [[ "$(cat "$TMPDIR_WORK/$name.status" 2>/dev/null || echo 1)" != 0 ]]; then
         fail=1
-        continue
     fi
-    "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" \
-        "${IBEX_INCS[@]}" "$cpp_file" "$STRUCTURED_RUNNER" "${IBEX_LIBS[@]}" ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} -o "$bin_file"
-    # A `<name>.fails` marker: the case must fail on both sides, with an error
-    # containing the marker's first line.
-    expected_error=()
-    if [[ -f "$CASES_DIR/$name.fails" ]]; then
-        expected_error=("$(head -n 1 "$CASES_DIR/$name.fails")")
-    fi
-    if ! "$bin_file" "$case_file" ${expected_error[@]+"${expected_error[@]}"}; then
-        echo "parity mismatch: $name" >&2
-        fail=1
-    else
-        echo "parity ok: $name"
-    fi
-    # Poison injection (PARITY_INJECT_SEEDS=N): the case's literals poisoned
-    # by seeds 1..N, cell by cell and whole columns. See structured_runner.cpp.
-    if ((${#INJECT_SPECS[@]})) && ((${#expected_error[@]} == 0)); then
-        if ! "$bin_file" "$case_file" @inject "${INJECT_SPECS[@]}"; then
-            echo "parity injection mismatch: $name" >&2
-            fail=1
-        else
-            echo "parity injection ok: $name"
-        fi
-    fi
-    rm -f "$bin_file"
 done
 
 # Effect cases: scripts whose statements have effects (a table sink between two

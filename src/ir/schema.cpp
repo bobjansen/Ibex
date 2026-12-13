@@ -206,7 +206,16 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
     if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
         if (call->callee == "__case") {
             std::optional<ColumnType> result;
+            // Value arms sit at odd positions; the final else, when there is
+            // one (odd argument count), follows the pairs.
+            std::vector<std::size_t> value_arms;
             for (std::size_t i = 1; i < call->args.size(); i += 2) {
+                value_arms.push_back(i);
+            }
+            if (call->args.size() % 2 == 1) {
+                value_arms.push_back(call->args.size() - 1);
+            }
+            for (const std::size_t i : value_arms) {
                 const auto* null_arm = std::get_if<CallExpr>(&call->args[i]->node);
                 if ((null_arm != nullptr && null_arm->callee == "__null") ||
                     is_panic_call(*call->args[i])) {

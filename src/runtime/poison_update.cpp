@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
-// Poison through grouped updates (plans/total-functions-plan.md, step 1b.3).
+// Poison through grouped updates (SPEC.md 7.1, step 1b.3).
 // Rare (a `panic` or a poisoned binding feeds the update), so the fields run
 // one at a time rather than teaching each grouped kernel poison: a row-local
 // field as an ungrouped update, which already carries poison (rules P1-P4),
@@ -123,6 +123,43 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
                 return std::unexpected(std::move(resolved.error()));
             }
             bounds.emplace(std::move(*resolved));
+        }
+        // `first`/`last` read only up to the row they return, `first_null`/
+        // `last_null` only the group's end row: a poisoned row beyond that
+        // does not poison the group (the rule `poison_aggregate_groups` applies
+        // to a `select`).
+        const bool from_front = call->callee == "first" || call->callee == "first_null";
+        const bool from_back = call->callee == "last" || call->callee == "last_null";
+        const bool skips_nulls = call->callee == "first" || call->callee == "last";
+        const ColumnEntry* endpoint_column = nullptr;
+        if (skips_nulls && !call->args.empty() && call->args.front() != nullptr) {
+            if (const auto* ref = ir::as_column_ref(*call->args.front())) {
+                endpoint_column = input.find_entry(ref->name);
+            }
+        }
+        if (!bounds && (from_front || from_back) && (!skips_nulls || endpoint_column != nullptr)) {
+            for (const auto& group : groups) {
+                // Walk from the endpoint inwards: the first row that would be
+                // returned decides. A poisoned row is stored null, so it is
+                // reached before any value only when it comes first.
+                std::optional<PanicSiteId> site;
+                for (std::size_t k = 0; k < group.size(); ++k) {
+                    const auto row = from_front ? group[k] : group[group.size() - 1 - k];
+                    if (const auto poisoned = read->site_of(row)) {
+                        site = poisoned;
+                        break;
+                    }
+                    if (!skips_nulls || !is_null(*endpoint_column, row)) {
+                        break;
+                    }
+                }
+                if (site.has_value()) {
+                    for (const auto row : group) {
+                        out.emplace(static_cast<std::uint32_t>(row), *site);
+                    }
+                }
+            }
+            continue;
         }
         for (const auto& group : groups) {
             // Track the earliest poisoned position still in the window. Both

@@ -477,7 +477,7 @@ void for_row_ranges(const ExecutionContext* exec, std::size_t n, const Body& bod
 // because the gather kernel below needs it and this is the lower layer.
 [[noreturn]] void invariant_violation(std::string_view detail);
 
-/// The poison invariants at an operator boundary (plans/total-functions-plan.md,
+/// The poison invariants at an operator boundary (SPEC.md 7.1,
 /// "Testing", layer 3): each poisoned column's rows ascending, unique, in
 /// range and null. Cheap, so always on: it touches only the poisoned rows.
 /// A violation is an internal error (`invariant_violation`), naming `where`.

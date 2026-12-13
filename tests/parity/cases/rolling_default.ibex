@@ -2,5 +2,5 @@
 // answer. rolling_std needs two values.
 let t = as_timeframe(Table { ts = [1, 2, 3, 4], x = [1, null, 3, 4], f = [1.0, 2.0, 4.0, 8.0] }, "ts");
 
-t[window 2ns, update { r = rolling_std(f), r0 = rolling_std(f, default = 0.0),
+t[window 2ns, update { r = rolling_std(f, default = null), r0 = rolling_std(f, default = 0.0),
                        m = rolling_mean(x, default = -1) }];

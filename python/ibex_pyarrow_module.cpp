@@ -607,6 +607,13 @@ auto eval_table_impl(const std::string& source, const ibex::runtime::TableRegist
             format_ibex_pyarrow_error("lowering error", lowered.error().message));
     }
 
+    // `lower()` does not look for calls with no answer (`lower_script` does);
+    // a bare `lag(y, 1)` must not reach the interpreter through here.
+    if (const auto message = ibex::repl::no_answer_error(*lowered.value(), registry);
+        !message.empty()) {
+        return std::unexpected(format_ibex_pyarrow_error("lowering error", message));
+    }
+
     auto evaluated = ibex::runtime::interpret(*lowered.value(), registry, &scalars, &externs);
     if (!evaluated.has_value()) {
         return std::unexpected(format_ibex_pyarrow_error("runtime error", evaluated.error()));
@@ -715,6 +722,10 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
                     "ibex_pyarrow sessions currently support only table-valued let bindings: " +
                         lowered.error().message));
             }
+            if (const auto message = ibex::repl::no_answer_error(*lowered.value(), runtime_registry);
+                !message.empty()) {
+                return std::unexpected(format_ibex_pyarrow_error("lowering error", message));
+            }
             auto evaluated = ibex::runtime::interpret(*lowered.value(), runtime_registry,
                                                       &runtime_scalars, &session.externs);
             if (!evaluated.has_value()) {
@@ -732,6 +743,10 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
                 "lowering error",
                 "ibex_pyarrow sessions currently support only table-valued expressions: " +
                     lowered.error().message));
+        }
+        if (const auto message = ibex::repl::no_answer_error(*lowered.value(), runtime_registry);
+            !message.empty()) {
+            return std::unexpected(format_ibex_pyarrow_error("lowering error", message));
         }
         auto evaluated = ibex::runtime::interpret(*lowered.value(), runtime_registry,
                                                   &runtime_scalars, &session.externs);

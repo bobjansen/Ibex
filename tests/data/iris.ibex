@@ -2,5 +2,5 @@ extern fn csv::read(path: String) -> DataFrame from "csv.hpp";
 
 let iris = csv::read("data/iris.csv");
 iris[filter `Sepal.Length` > 5.0, select `Sepal.Length`];
-iris[select m = mean(`Sepal.Length`), by Species];
-iris[filter `Sepal.Length` > 5.0, select m = mean(`Sepal.Length`), by Species];
+iris[select m = mean(`Sepal.Length`, default = null), by Species];
+iris[filter `Sepal.Length` > 5.0, select m = mean(`Sepal.Length`, default = null), by Species];

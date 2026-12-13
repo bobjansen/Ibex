@@ -47,8 +47,8 @@ let fact = parquet::read("tests/data/parquet_key_scan_facts.parquet");
     select {
         rows = count(),
         key_total = sum(fact_key),
-        lo = min(fact_key),
-        hi = max(fact_key),
+        lo = min(fact_key, default = null),
+        hi = max(fact_key, default = null),
         payload_total = sum(payload)
     }
 ];

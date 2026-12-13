@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
-// `default =` (plans/total-functions-plan.md, phase 2): the value a function
+// `default =` (SPEC.md 7.1, phase 2): the value a function
 // gives where it has no answer: an aggregate's empty or all-null group (too
 // few values for a statistic), a rolling window likewise, `lag`/`lead` past
 // the edge, a cast that fails, `scalar()` over no rows. Not a null filler: a

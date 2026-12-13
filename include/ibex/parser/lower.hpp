@@ -22,6 +22,10 @@ namespace ibex::parser {
 
 struct LowerError {
     std::string message;
+    /// The script calls a partial function that may have no answer and states
+    /// no fallback (SPEC.md 7.1): a program error, not a shape `lower_script`
+    /// merely declines.
+    bool no_answer = false;
 };
 
 using LowerResult = std::expected<ir::NodePtr, LowerError>;
@@ -122,14 +126,9 @@ struct ScriptPlan {
     std::vector<std::unique_ptr<FunctionPlan>> functions;
     /// The plans of the table expressions that are not the script's last
     /// statement: a compiled program gives only the last one, so these are
-    /// dropped, but `lower_script` still checks them for `warnings` (and then
-    /// empties this) so a call cannot hide in an earlier statement.
+    /// dropped, but `lower_script` still checks them for calls without an answer
+    /// (and then empties this) so a call cannot hide in an earlier statement.
     std::vector<ir::NodePtr> discarded;
-    /// The partial calls of the shared bindings, sinks and result that state
-    /// no fallback and are not proved to have an answer
-    /// (`ir::calls_without_answer`), for the caller to report as warnings;
-    /// the discarded statements' too.
-    std::vector<std::string> warnings;
 };
 
 /// A resource `fn`, lowered. `body` holds its statements and its value.

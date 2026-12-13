@@ -159,6 +159,13 @@ void run(const ReplConfig& config, runtime::ExternRegistry& registry);
 [[nodiscard]] auto run_file(const std::string& path, const ReplConfig& config,
                             runtime::ExternRegistry& registry) -> bool;
 
+/// The calls in `plan` that have no answer and state no fallback (SPEC.md 7.1),
+/// one per line; empty when there are none. `tables` gives the sources'
+/// schemas, with the nullability a materialized table proves. For callers that
+/// lower and interpret a plan themselves rather than through a session.
+[[nodiscard]] auto no_answer_error(const ir::Node& plan, const runtime::TableRegistry& tables)
+    -> std::string;
+
 /// Normalize a single REPL input line (e.g., inject implicit semicolon).
 [[nodiscard]] auto normalize_input(std::string_view input) -> std::string;
 

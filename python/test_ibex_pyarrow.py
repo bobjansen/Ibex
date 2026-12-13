@@ -369,6 +369,22 @@ def main() -> int:
     assert session_result.to_pydict() == {"total": [150]}
     ibex_pyarrow.reset_session(session)
 
+    # A call with no answer is rejected on every entry point, not only in a
+    # whole script: a bare `lag` has no value on the first row.
+    series = pa.table({"x": [1, 2, 3]})
+    bare = ibex_pyarrow.create_session()
+    for call in (lambda src: ibex_pyarrow.eval_table(src, tables={"t": series}),
+                 lambda src: ibex_pyarrow.session_eval_table(bare, src, tables={"t": series})):
+        try:
+            call("t[update { y = lag(x, 1) }];")
+        except RuntimeError as exc:
+            assert "may have no answer" in str(exc), str(exc)
+        else:
+            raise AssertionError("expected a call with no answer to be rejected")
+        ok = call("t[update { y = lag(x, 1, default = null) }];")
+        assert ok is not None and ok.column("y").to_pylist() == [None, 1, 2]
+    ibex_pyarrow.reset_session(bare)
+
     try:
         ibex_pyarrow.eval_file(str(missing_ibex))
     except RuntimeError as exc:

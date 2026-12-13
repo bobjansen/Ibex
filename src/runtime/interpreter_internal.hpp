@@ -1762,7 +1762,7 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
                                    const std::vector<ir::AggSpec>& aggregations,
                                    const ExecutionContext* exec = nullptr)
     -> std::expected<Table, std::string>;
-/// Rule P5 (plans/total-functions-plan.md): poison each group of `output`
+/// Rule P5 (SPEC.md 7.1): poison each group of `output`
 /// that holds a poisoned input row, in the result of every aggregation that
 /// reads that row's column; a poisoned key is collected. `output` is
 /// `aggregate_table(input, group_by, aggregations)`.
@@ -1804,7 +1804,7 @@ using RowSelectionRunner = std::function<std::expected<Table, std::string>(Table
 /// Runs one join over two inputs (`join_tables` or a kernel), poison-free.
 using JoinRunner =
     std::function<std::expected<Table, std::string>(const Table& left, const Table& right)>;
-/// A join whose inputs may hold poison (plans/total-functions-plan.md,
+/// A join whose inputs may hold poison (SPEC.md 7.1,
 /// 1b.3): `join` runs on the inputs with their poison set aside, and each
 /// output column then takes the poison of the input rows it came from. A
 /// poisoned key, or a column `predicate` reads, is collected.
@@ -2123,7 +2123,7 @@ enum class FloatCleanMode : std::uint8_t {
 // own asserts for what happens if that gate and this function disagree.
 //
 // Poison is collected here: a `panic` a row reached fails the field. Until the
-// operators carry poison (plans/total-functions-plan.md, step 1b.3) this is
+// operators carry poison (SPEC.md 7.1, step 1b.3) this is
 // where every poisoned value is collected; `evaluate_field_carrying` returns it
 // instead, for the evaluators that apply a poison rule themselves.
 [[nodiscard]] auto evaluate_field(const ir::Expr& expr, const Table& input, RowRange range,
@@ -2169,7 +2169,7 @@ struct WindowClause {
                                                  const ExecutionContext& exec)
     -> std::expected<Table, std::string>;
 /// A grouped `update` whose input or fields may hold poison
-/// (plans/total-functions-plan.md, 1b.3; poison_update.cpp): its fields run
+/// (SPEC.md 7.1, 1b.3; poison_update.cpp): its fields run
 /// one at a time, row-local ones as an ungrouped update, which carries
 /// poison, and the rest over the input with its poison set aside, then rule
 /// P5 per group. A poisoned key is collected.

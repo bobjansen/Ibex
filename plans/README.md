@@ -66,7 +66,6 @@ in [correlation-and-duckdb-refresh.md](correlation-and-duckdb-refresh.md).
 
 | Plan | Notes |
 |---|---|
-| [total-functions-plan.md](total-functions-plan.md) | Proposal (2026-12-10): partial functions (empty/all-null aggregates, `std` under 2 values, `lag`/`lead` past the edge, list accessors) must be proved total or take `default = <value> \| null \| panic("...")`; `panic` also gives strict `case` arms. Blocks the list-columns plan (branch `claude/confident-fermi-5du1wq`). |
 | [streaming-pipelines-plan.md](streaming-pipelines-plan.md) | Proposal (2026-10-20): one worker takes one decode unit through the whole pipeline (probes, maps, per-worker sinks), for the 8-core idle and miss-cost gap measured on AWS. Records the q09 deadlock diagnosis of the (since deleted) `IBEX_PROBE_MORSELS` path. |
 | [in-subquery-plan.md](in-subquery-plan.md) | Proposal: `x in (table_expr)` / `!(x in …)` as semi / null-aware anti join — a sibling of `exists`; readability, not new queries |
 | [extern-series-arguments-plan.md](extern-series-arguments-plan.md) | Proposal: `Series<T>` as a first-class extern argument, starting with CSV null tokens |
@@ -87,6 +86,22 @@ from git history — `git log --diff-filter=D --name-only -- plans/done/`
 lists them, and the removal commit's parent still has every file. Citations
 in active plans to `plans/done/...` paths refer to that history.
 
+- **Retired 2026-12-13**: **total-functions-plan.md** — partial functions
+  are total or state a fallback. `default = <value> | null | panic("...")` on
+  the aggregates, `lag`/`lead` and the rolling functions; `panic` as an
+  expression, evaluated by poison values (a poisoned row fails the query only
+  where it is collected); proofs that remove the fallback (never-null
+  columns, a group that cannot be empty, enough rows for a statistic, a
+  declared non-null column); `T?` in schemas, where an unmarked column is
+  checked non-null; `sum` of no values is `0`; a call with no fallback and no
+  proof is an error. Read it at
+  `git show e28d337f:plans/total-functions-plan.md`; the rules are SPEC.md
+  §3.6 (nullability), §7.1 (defaults and proofs) and the `panic` section, the
+  tests `test_no_answer.cpp`, `test_default.cpp`, `test_poison*.cpp` and
+  `tests/parity/cases/`. Left for their own work: `list_first` and the other
+  list accessors (the list-columns plan, branch
+  `claude/confident-fermi-5du1wq`), poisoned join/group keys (a poisoned key
+  fails the query), and a word-wise null scan for the `T?` check.
 - **Retired 2026-11-10**: **native-int32-storage.md** — compact Int32
   backing for logically Int64 columns, opt-in through `IBEX_COMPACT_INT32=1`
   until 2026-11-12, when it became the only behaviour and the switch went.

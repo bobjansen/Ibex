@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
-// The poison side table (plans/total-functions-plan.md, "Poison values"): the
+// The poison side table (SPEC.md 7.1, "Poison values"): the
 // row-space operations that carry it through operators, and Nullness.
 
 #include <ibex/runtime/interpreter.hpp>

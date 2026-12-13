@@ -95,6 +95,18 @@ TEST_CASE("schema: update adds derived columns with inferred types", "[ir][schem
     REQUIRE(type_of(s, "e") == ColumnType::Int64);  // integer literal
 }
 
+TEST_CASE("schema: a case takes its type from every value arm, else included",
+          "[ir][schema]") {
+    // The else arm is the last argument: a panic arm leaves it the only typed one.
+    auto s = schema_of(
+        "t[update { d = case { a == 2 => panic(\"two\"), else => a }, "
+        "e = case { a == 2 => 1, else => b } }];",
+        base_sources());
+    REQUIRE(s.is_known());
+    REQUIRE(type_of(s, "d") == ColumnType::Int64);
+    REQUIRE(type_of(s, "e") == ColumnType::Float64);  // 1 and b: the numeric join
+}
+
 TEST_CASE("schema: rename relabels columns, keeping the rest", "[ir][schema]") {
     auto s = schema_of("t[rename { x = a }];", base_sources());
     REQUIRE(s.is_known());

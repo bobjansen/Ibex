@@ -118,7 +118,7 @@ class SchemaCarrier {
 /// null-bearing column disagreeing with itself between the serial and parallel
 /// gather, both of which were faithfully reading a bitmap that had run out.
 ///
-/// `src`'s poison moves with its rows (plans/total-functions-plan.md, 1b.3).
+/// `src`'s poison moves with its rows (SPEC.md 7.1, 1b.3).
 inline void append_validity(Nullness& dst, std::size_t dst_rows, const Nullness& src,
                             std::size_t src_rows) {
     if (!dst.has_value() && !src.has_value()) {

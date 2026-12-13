@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 // A filter that keeps a row whose predicate is poisoned as a poisoned row
-// (plans/total-functions-plan.md, "Filters: row poison instead of a
+// (SPEC.md 7.1, "Filters: row poison instead of a
 // decision"). Marked by `ir::mark_poison_carrying` only when the consumers
 // carry row poison, which is rare (a `panic`, or poison, reaches the
 // predicate), so it runs whole-table.

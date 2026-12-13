@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 // The no-answer check (SPEC.md §7.1 "When a default is needed"): a partial
-// call that states no fallback and is not proved to have an answer warns.
+// call that states no fallback and is not proved to have an answer is an error.
 
 #include <ibex/ir/no_answer.hpp>
 #include <ibex/parser/lower.hpp>
@@ -17,12 +17,27 @@ using namespace ibex;
 
 namespace {
 
+// The calls the script is rejected for, one per line of the error; none when
+// it lowers.
 auto warnings(const std::string& source) -> std::vector<std::string> {
     auto parsed = parser::parse(source);
     REQUIRE(parsed.has_value());
     auto lowered = parser::lower_script(*parsed);
-    REQUIRE(lowered.has_value());
-    return lowered->warnings;
+    if (lowered.has_value()) {
+        return {};
+    }
+    REQUIRE(lowered.error().no_answer);
+    std::vector<std::string> lines;
+    const std::string& message = lowered.error().message;
+    for (std::size_t start = 0; start <= message.size();) {
+        const auto end = message.find('\n', start);
+        lines.push_back(message.substr(start, end == std::string::npos ? end : end - start));
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return lines;
 }
 
 // `x` may be null; `y` is never null (a literal column without one).
@@ -157,5 +172,27 @@ TEST_CASE("a statement that is not the script's last is checked too", "[no_answe
     CHECK(found.front().starts_with("min(x) may have no answer"));
     CHECK(warnings(std::string(kTable) + "t[select { m = min(x, default = null) }, by g];\n"
                                          "t[select { n = count() }, by g];")
+              .empty());
+}
+
+TEST_CASE("a fallback on one output does not excuse another that is returned",
+          "[no_answer]") {
+    // `a` is returned as it is, so min(x) is a call with no answer even though
+    // `b` reads it behind a coalesce.
+    CHECK(one_warning_about("t[select { a = min(x) }, by g][update { b = coalesce(a, 0) }];",
+                            "min(x)"));
+    // Overwriting `a` with its coalesce leaves no bare copy to return.
+    CHECK(warnings(std::string(kTable) +
+                   "t[select { a = min(x) }, by g][update { a = coalesce(a, 0) }];")
+              .empty());
+    // A bare read next to a covered one is still bare.
+    CHECK(one_warning_about(
+        "t[select { a = min(x) }, by g][update { a = coalesce(a, 0), c = a + 1 }];", "min(x)"));
+}
+
+TEST_CASE("an update's guard is checked like a filter", "[no_answer]") {
+    CHECK(one_warning_about("t[where is_null(lag(y, 1)) update { y = 777 }];", "lag(y, ..)"));
+    CHECK(warnings(std::string(kTable) +
+                   "t[where is_null(lag(y, 1, default = null)) update { y = 777 }];")
               .empty());
 }

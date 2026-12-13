@@ -659,7 +659,7 @@ auto try_filter_past_update(NodePtr node) -> TryResult {
     const auto& upd = node_cast<UpdateNode>(*node->children().front());
     // An update that holds a `panic` may stay above too: the rows the
     // filter drops never reach it, as they would have been poisoned and then
-    // dropped with their poison (plans/total-functions-plan.md, "Poison
+    // dropped with their poison (SPEC.md 7.1, "Poison
     // values").
     const bool update_eligible =
         !upd.children().empty() && upd.group_by().empty() && upd.tuple_fields().empty() &&

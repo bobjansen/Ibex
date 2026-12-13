@@ -571,7 +571,7 @@ auto gather_rows_parallel(const Table& input, const std::vector<Idx>& idx,
     for (const auto& entry : input.columns) {
         output.add_column(entry.name, make_gather_column(*entry.column, rows));
         if (entry.validity.has_value()) {
-            // Poison moves with its row (plans/total-functions-plan.md, 1b.3).
+            // Poison moves with its row (SPEC.md 7.1, 1b.3).
             output.columns.back().validity =
                 Nullness(Nullness::Base(ValidityBitmap(rows, false)),
                          poison::gather(entry.validity.poison, std::span<const Idx>(idx)));

@@ -149,14 +149,16 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             # non-null indicator reduction, including zero for empty input.
             return f"coalesce(sum(Int64(!is_null({render(args[0])}))), {bind(0)})"
         if op == "mean":
-            return f"mean({render(args[0])})"
+            return f"mean({render(args[0])}, default = null)"
         if op in ("first", "last", "first_non_null", "last_non_null"):
             native = op.removesuffix("_non_null") if op.endswith("_non_null") else op + "_null"
-            return f"{native}({render(args[0])})"
+            if native.endswith("_null"):
+                return f"{native}({render(args[0])})"
+            return f"{native}({render(args[0])}, default = null)"
         if op in ("polars_min", "polars_max"):
             # Native min/max follow Polars: NaN is skipped unless every value
             # in the group is NaN.
-            return f"{op.removeprefix('polars_')}({render(args[0])})"
+            return f"{op.removeprefix('polars_')}({render(args[0])}, default = null)"
         if op == "temporal_quantile":
             child, probability, method, unit = args
             return f"__ibex_temporal_quantile({render(child)}, {bind(probability)}, {method}, {unit})"
@@ -164,14 +166,14 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             child, probability, method = args
             return f"__ibex_numeric_quantile({render(child)}, {bind(probability)}, {method})"
         if op == "polars_median":
-            return f"median({render(args[0])})"
+            return f"median({render(args[0])}, default = null)"
         if op == "polars_var":
             value = render(args[0])
             # Polars clips negative roundoff to zero. Keeping the covariance
             # first preserves NaN, and the scalar maximum propagates nulls.
-            return f"pmax(cov({value}, {value}), 0.0)"
+            return f"pmax(cov({value}, {value}, default = null), 0.0)"
         if op == "polars_std":
-            return f"std({render(args[0])})"
+            return f"std({render(args[0])}, default = null)"
         if op == "polars_corr":
             # Polars' corr is NaN where it is undefined (one complete pair, a
             # constant column, NaN input) and null only without any complete
@@ -191,7 +193,7 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         if op == "count_distinct":
             return f"count_distinct({render(args[0])})"
         if op in ("min", "max"):
-            return f"{op}({render(args[0])})"
+            return f"{op}({render(args[0])}, default = null)"
         if op in ("len", "column_len"):
             # Supported column-length operands are row expressions, so their
             # length equals the frame's height, independently of null values.
@@ -316,7 +318,10 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
             ascending = "false" if descending else "true"
             return f"rank({render(child)}, method = {method}, ascending = {ascending}, na_option = keep)"
         if op in ("lag", "lead", "rolling_mean", "rolling_sum", "rolling_min", "rolling_max", "rolling_count"):
-            return f"{op}({render(args[0])}, {args[1]})"
+            # The ones whose answer can be missing (the first rows have no
+            # previous row; a window may hold only nulls) say so: null.
+            stated = ", default = null" if op in ("lag", "lead", "rolling_min", "rolling_max") else ""
+            return f"{op}({render(args[0])}, {args[1]}{stated})"
         if op in ("grouped_endpoint", "ordered_diff"):
             operands = [render(args[0])]
             ordering = args[1:]

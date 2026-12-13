@@ -1121,12 +1121,11 @@ let db = open("file:x");
 let s = digest(db);
 s;
 )IBEX");
-    const std::string why = lowered.has_value() ? std::string() : lowered.error().message;
-    INFO(why);
-    REQUIRE(lowered.has_value());
-    REQUIRE(lowered->warnings.size() == 2);
-    CHECK(lowered->warnings[0].starts_with("min(x) may have no answer"));
-    CHECK(lowered->warnings[1].starts_with("max(x) may have no answer"));
+    // An error, naming every call, not just the first.
+    REQUIRE_FALSE(lowered.has_value());
+    CHECK(lowered.error().no_answer);
+    CHECK(lowered.error().message.starts_with("min(x) may have no answer"));
+    CHECK(lowered.error().message.find("\nmax(x) may have no answer") != std::string::npos);
 
     auto stated = lower_resource_script(R"IBEX(
 fn digest(mutable db: Conn) -> DataFrame {
@@ -1139,7 +1138,6 @@ let s = digest(db);
 s;
 )IBEX");
     REQUIRE(stated.has_value());
-    CHECK(stated->warnings.empty());
 }
 
 TEST_CASE("lower_script lowers a resource fn as a function of the program",
@@ -1321,7 +1319,7 @@ TEST_CASE("lower_script does not share a rebound name", "[parser][lower]") {
     auto program = require_parse(R"(
 let agg = t[select { b, s = sum(a) }, by { b }];
 let lo = agg[filter b == 1];
-let agg = t[select { b, s = max(a) }, by { b }];
+let agg = t[select { b, s = max(a, default = null) }, by { b }];
 let hi = agg[filter b == 2];
 let result = lo join hi on b suffix { "_lo", "_hi" };
 result;

@@ -53,7 +53,7 @@ auto without_empty_bitmaps(ibex::runtime::Table table) -> ibex::runtime::Table {
     return table;
 }
 
-/// Poison injection (`@inject <seed,scope>...`, plans/total-functions-plan.md
+/// Poison injection (`@inject <seed,scope>...`, SPEC.md 7.1
 /// "Testing"): with the case's literals poisoned, the interpreter and the
 /// transpiled program must agree, failing on the same injected panic or
 /// giving the same table; and a table they give must not depend on the

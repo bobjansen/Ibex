@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
-// Poison through the operators that carry it (plans/total-functions-plan.md,
+// Poison through the operators that carry it (SPEC.md 7.1,
 // step 1b.3): a poisoned value that is filtered or projected away does not
 // fail the query; one that reaches the result does, with its own panic. Each
 // case runs small (serial) and large (morsel-parallel and chunked), since
@@ -361,6 +361,53 @@ TEST_CASE("a poisoned row poisons its group's aggregate", "[poison][flow][aggreg
             registry);
     REQUIRE_FALSE(keyed.has_value());
     CHECK(keyed.error() == "panic: x is 4");
+}
+
+TEST_CASE("first and last are poisoned only by rows up to the one they return",
+          "[poison][flow][aggregate]") {
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(10, {}));
+    // Group g = x % 2; group 0 holds x = 0, 2, 4, 6, 8 in that order.
+    const auto query = [&](const std::string& panic_at, const std::string& select) {
+        return run("t[update { g = x % 2, r = case { x == " + panic_at +
+                       " => panic(\"x is " + panic_at + "\"), else => x } }]"
+                       "[select { f = first(r), l = last(r), fnull = first_null(r), "
+                       "lnull = last_null(r) }, by g]" + select + ";",
+                   registry);
+    };
+    // The poisoned row is x = 4: after group 0's first row and before its last.
+    CHECK(query("4", "[select { g, f, l, fnull, lnull }]").has_value());
+    // x = 0 is group 0's first row: first and first_null are poisoned, last is not.
+    CHECK_FALSE(query("0", "[select { g, f }]").has_value());
+    CHECK_FALSE(query("0", "[select { g, fnull }]").has_value());
+    CHECK(query("0", "[select { g, l, lnull }]").has_value());
+    // x = 8 is group 0's last row: the mirror image.
+    CHECK_FALSE(query("8", "[select { g, l }]").has_value());
+    CHECK_FALSE(query("8", "[select { g, lnull }]").has_value());
+    CHECK(query("8", "[select { g, f, fnull }]").has_value());
+}
+
+TEST_CASE("a grouped update's first and last read only up to the row they return",
+          "[poison][flow][aggregate]") {
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(10, {}));
+    // Group 0 holds x = 0, 2, 4, 6, 8 in that order.
+    const auto query = [&](const std::string& panic_at, const std::string& call) {
+        return run("t[update { g = x % 2, r = case { x == " + panic_at + " => panic(\"x is " +
+                       panic_at + "\"), else => x } }]"
+                       "[update { f = " + call + " }, by g][select { g, f }];",
+                   registry);
+    };
+    CHECK(query("4", "first(r)").has_value());
+    CHECK(query("4", "last(r)").has_value());
+    CHECK_FALSE(query("0", "first(r)").has_value());
+    CHECK(query("0", "last(r)").has_value());
+    CHECK_FALSE(query("8", "last(r)").has_value());
+    CHECK(query("8", "first(r)").has_value());
+    CHECK_FALSE(query("0", "first_null(r)").has_value());
+    CHECK(query("4", "first_null(r)").has_value());
+    CHECK_FALSE(query("8", "last_null(r)").has_value());
+    CHECK(query("4", "last_null(r)").has_value());
 }
 
 TEST_CASE("a sort moves each row's poison with it", "[poison][flow][order]") {

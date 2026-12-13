@@ -3,7 +3,7 @@
 
 #pragma once
 
-// Poison injection (plans/total-functions-plan.md, "Testing"): table literals
+// Poison injection (SPEC.md 7.1, "Testing"): table literals
 // poison a seeded sample of their cells, or whole columns, so that every
 // parity case exercises the poison paths without a `panic` of its own. The
 // same choice of cells can instead be nulled or given other values: a query

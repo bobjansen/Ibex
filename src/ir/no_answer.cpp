@@ -175,6 +175,11 @@ class Checker {
                 for (const auto& field : update.fields()) {
                     check_expr(field.expr, input, false);
                 }
+                // A guard picks the rows to change: it reads values as a
+                // filter's predicate does, so the same rule applies to it.
+                if (const auto* guard = update.guard(); guard != nullptr) {
+                    check_predicate(*guard, input);
+                }
                 break;
             }
             case NodeKind::Filter: {
@@ -202,19 +207,29 @@ class Checker {
             return false;
         }
         const auto& update = node_cast<UpdateNode>(*parent);
-        bool covered = false;
+        // Every read of the alias must sit where a fallback follows it, and
+        // the alias itself must not stay visible: the lowering's own temporary
+        // (`_agg<n>`, which `default =` reads), or a column the update
+        // overwrites. Otherwise a protected copy excuses a bare one that the
+        // result still returns.
+        std::size_t covered = 0;
+        std::size_t reads = 0;
         const auto scan = [&](const auto& self, const Expr& expr) -> void {
             std::visit(
                 [&](const auto& n) {
                     using T = std::decay_t<decltype(n)>;
-                    if constexpr (std::is_same_v<T, CallExpr>) {
+                    if constexpr (std::is_same_v<T, ColumnRef>) {
+                        if (!n.lexical && n.name == alias) {
+                            ++reads;
+                        }
+                    } else if constexpr (std::is_same_v<T, CallExpr>) {
                         if (n.callee == "coalesce") {
                             const std::size_t covers = n.args.size() == 1 ? 1 : n.args.size() - 1;
                             for (std::size_t i = 0; i < covers; ++i) {
                                 const auto* ref =
                                     n.args[i] ? std::get_if<ColumnRef>(&n.args[i]->node) : nullptr;
                                 if (ref != nullptr && !ref->lexical && ref->name == alias) {
-                                    covered = true;
+                                    ++covered;
                                 }
                             }
                         }
@@ -243,10 +258,12 @@ class Checker {
                 },
                 expr.node);
         };
+        bool hidden = alias.starts_with("_agg");
         for (const auto& field : update.fields()) {
             scan(scan, field.expr);
+            hidden = hidden || field.alias == alias;
         }
-        return covered;
+        return hidden && covered > 0 && covered == reads;
     }
 
     void check_aggregations(const std::vector<AggSpec>& aggregations, bool grouped,

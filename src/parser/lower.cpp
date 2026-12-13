@@ -2516,8 +2516,7 @@ class Lowerer {
             .return_call = std::move(return_call_),
             .return_expr = std::move(return_expr_),
             .functions = {},
-            .discarded = std::move(discarded_exprs_),
-            .warnings = {}};
+            .discarded = std::move(discarded_exprs_)};
     }
 
     auto lower_script(const Program& program) -> ScriptPlanResult {
@@ -4716,12 +4715,20 @@ class Lowerer {
         /// no inner rows is a missing group of the caller's left join, which
         /// takes this value.
         std::optional<ir::Expr> empty_value;
+        /// A column of the subquery that is non-null exactly for the keys
+        /// that have inner rows, when `empty_value` cannot be told apart by
+        /// the selected column itself: that column may be null for a key that
+        /// does have rows (`Date(sum(w), default = null)`), and a coalesce
+        /// would then replace that null with the empty-group value. Empty
+        /// when the selected column is never null.
+        std::string match;
     };
 
     struct ReusableScalarSubquery {
         const Expr* argument;
         std::string alias;
         std::optional<ir::Expr> empty_value;  // for a missing group
+        std::string match;
     };
 
     /// Lower a `filter` predicate over `input`.
@@ -5174,6 +5181,7 @@ class Lowerer {
         }
 
         std::string alias;
+        std::string match;
         std::optional<ir::Expr> empty_value;
         const auto found = std::ranges::find_if(reusable, [&](const ReusableScalarSubquery& prior) {
             return same_subquery_expr(prior.argument, subquery->args.front().get());
@@ -5181,6 +5189,7 @@ class Lowerer {
         if (found != reusable.end()) {
             alias = found->alias;
             empty_value = found->empty_value;
+            match = found->match;
         } else {
             alias = next_scalar_alias(*input);
             auto subplan = lower_scalar_subquery(*subquery, *input, alias);
@@ -5190,6 +5199,7 @@ class Lowerer {
             const bool correlated = !subplan->keys.empty();
             if (correlated) {
                 empty_value = std::move(subplan->empty_value);
+                match = std::move(subplan->match);
             }
             // Reuse only repeatable plans. In particular, identical calls to a
             // generator or an extern must keep their independent evaluations.
@@ -5197,7 +5207,8 @@ class Lowerer {
             if (ir::clone_replayable_subplan(*subplan->plan, unused_id) != nullptr) {
                 reusable.push_back({.argument = subquery->args.front().get(),
                                     .alias = alias,
-                                    .empty_value = empty_value});
+                                    .empty_value = empty_value,
+                                    .match = match});
             }
 
             // Missing correlated groups are null (coalesced to 0 for counts).
@@ -5215,7 +5226,18 @@ class Lowerer {
             return std::unexpected(lowered_value.error());
         }
         auto scalar_ref = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = alias}});
-        if (empty_value.has_value()) {
+        if (empty_value.has_value() && !match.empty()) {
+            // The selected column can be null for a key that has rows, so the
+            // missing keys are told apart by the match column, not by null.
+            ir::CallExpr choose{.callee = "__case", .args = {}, .named_args = {}};
+            choose.args.push_back(ir::make_expr_ptr(ir::Expr{
+                .node = ir::IsNullExpr{
+                    .operand = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = match}}),
+                    .negated = false}}));
+            choose.args.push_back(ir::make_expr_ptr(std::move(*empty_value)));
+            choose.args.push_back(std::move(scalar_ref));
+            scalar_ref = ir::make_expr_ptr(ir::Expr{.node = std::move(choose)});
+        } else if (empty_value.has_value()) {
             ir::CallExpr coalesce{.callee = "coalesce", .args = {}, .named_args = {}};
             coalesce.args.push_back(std::move(scalar_ref));
             coalesce.args.push_back(ir::make_expr_ptr(std::move(*empty_value)));
@@ -5485,37 +5507,64 @@ class Lowerer {
         // makes the uncorrelated form safe to cross-join, because it collapses
         // to exactly one row (none, if its input was empty) and so can never
         // silently multiply the outer rows.
-        BlockExpr grouped;
-        grouped.base = clone_expr(*block->base);
-        if (!local.empty()) {
-            grouped.clauses.emplace_back(FilterClause{.predicate = clone_conjunction(local)});
-        }
-        if (!captures.empty()) {
-            ByClause by;
-            by.is_braced = true;
-            by.keys.reserve(captures.size());
-            for (const auto& capture : captures) {
-                // `a == outer(x) && a == outer(y)` captures one inner column
-                // twice; it is one group key, compared against two outer ones.
-                const bool grouped_already = std::ranges::any_of(
-                    by.keys, [&](const Field& key) { return key.name == capture.inner; });
-                if (!grouped_already) {
-                    by.keys.push_back(Field{.name = capture.inner, .expr = nullptr});
-                }
+        // `with_match` adds a count column, non-null for every key that has
+        // inner rows.
+        const std::string match_name = alias + "__match";
+        const auto build = [&](bool with_match) -> std::expected<ir::NodePtr, LowerError> {
+            BlockExpr grouped;
+            grouped.base = clone_expr(*block->base);
+            if (!local.empty()) {
+                grouped.clauses.emplace_back(FilterClause{.predicate = clone_conjunction(local)});
             }
-            grouped.clauses.emplace_back(std::move(by));
-        }
-        SelectClause projection;
-        projection.fields.push_back(Field{.name = alias, .expr = clone_expr(*aggregate.expr)});
-        grouped.clauses.emplace_back(std::move(projection));
+            if (!captures.empty()) {
+                ByClause by;
+                by.is_braced = true;
+                by.keys.reserve(captures.size());
+                for (const auto& capture : captures) {
+                    // `a == outer(x) && a == outer(y)` captures one inner column
+                    // twice; it is one group key, compared against two outer ones.
+                    const bool grouped_already = std::ranges::any_of(
+                        by.keys, [&](const Field& key) { return key.name == capture.inner; });
+                    if (!grouped_already) {
+                        by.keys.push_back(Field{.name = capture.inner, .expr = nullptr});
+                    }
+                }
+                grouped.clauses.emplace_back(std::move(by));
+            }
+            SelectClause projection;
+            projection.fields.push_back(Field{.name = alias, .expr = clone_expr(*aggregate.expr)});
+            if (with_match) {
+                Expr count_expr;
+                count_expr.node = CallExpr{.callee = "count", .args = {}, .named_args = {}};
+                projection.fields.push_back(
+                    Field{.name = match_name, .expr = std::make_unique<Expr>(std::move(count_expr))});
+            }
+            grouped.clauses.emplace_back(std::move(projection));
 
-        Expr grouped_expr;
-        grouped_expr.node = std::move(grouped);
-        auto lowered = lower_expr(grouped_expr);
+            Expr grouped_expr;
+            grouped_expr.node = std::move(grouped);
+            return lower_expr(grouped_expr);
+        };
+        auto lowered = build(false);
         if (!lowered.has_value()) {
             return std::unexpected(lowered.error());
         }
         auto plan = std::move(lowered.value());
+        std::string match;
+        if (empty_value.has_value() && !captures.empty()) {
+            // A coalesce over the left join is exact only when the selected
+            // column is never null for a key that has rows.
+            const ir::SchemaInfo produced = ir::infer_schema(*plan, source_schemas());
+            const auto* field = produced.find(alias);
+            if (field == nullptr || field->nulls != ir::Nullability::Never) {
+                auto matched = build(true);
+                if (!matched.has_value()) {
+                    return std::unexpected(matched.error());
+                }
+                plan = std::move(matched.value());
+                match = match_name;
+            }
+        }
 
         // The aggregate keys carry the inner names and the outer query its
         // own; the join reads each side natively and folds the pair into one
@@ -5538,7 +5587,8 @@ class Lowerer {
         }
         return ScalarSubqueryPlan{.plan = std::move(plan),
                                   .keys = std::move(keys),
-                                  .empty_value = std::move(empty_value)};
+                                  .empty_value = std::move(empty_value),
+                                  .match = std::move(match)};
     }
 
     /// Read `inner_column == outer(outer_column)` (either way round).
@@ -7484,14 +7534,16 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     const auto optimization_context = build_optimization_context(*effects);
     ir::OptimizationStats optimization_stats;
     // Partial calls without a fallback, on the plans as lowered (the
-    // optimizer's fusions hide the `coalesce` a default became).
+    // optimizer's fusions hide the `coalesce` a default became). Any is an
+    // error, reported together after every plan has been checked.
+    std::vector<std::string> unanswered;
     // One script's plans in the order it runs them: each shared binding sees
     // the schemas of those before it, then the sinks, the statements a
     // compiled program does not give (checked, not run), and the value.
     const auto lint_script = [&](const ScriptPlan& script, ir::SourceSchemas schemas) {
         const auto warn_with = [&](const ir::Node& plan) {
             for (auto& warning : ir::calls_without_answer(plan, schemas)) {
-                lowered->warnings.push_back(std::move(warning));
+                unanswered.push_back(std::move(warning));
             }
         };
         for (const auto& shared : script.shared_bindings) {
@@ -7524,6 +7576,13 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
         if (function != nullptr) {
             lint_script(function->body, source_schemas);
         }
+    }
+    if (!unanswered.empty()) {
+        std::string message;
+        for (const auto& line : unanswered) {
+            message += (message.empty() ? "" : "\n") + line;
+        }
+        return std::unexpected(LowerError{.message = std::move(message), .no_answer = true});
     }
     for (auto& shared : lowered->shared_bindings) {
         if (auto err = ir::check_column_refs(*shared.plan, source_schemas)) {

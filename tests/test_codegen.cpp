@@ -1605,3 +1605,16 @@ TEST_CASE("internal NaN comparison policy survives lowering and code generation"
     CHECK(out.find(policy, first + policy.size()) != std::string::npos);
     CHECK_FALSE(contains(out, "__ibex_nan_high_"));
 }
+
+TEST_CASE("emitter: --no-print still collects the result's panics", "[codegen][panic]") {
+    ir::Builder b;
+    const auto source = make_source(b, "data.csv");
+    codegen::Emitter::Config config;
+    config.print_result = true;
+    const auto printed = emit_to_string(*source, config);
+    CHECK(contains(printed, "ibex::ops::print(ibex::ops::checked_result("));
+    config.print_result = false;
+    const auto silent = emit_to_string(*source, config);
+    CHECK_FALSE(contains(silent, "ibex::ops::print("));
+    CHECK(contains(silent, "ibex::ops::checked_result("));
+}

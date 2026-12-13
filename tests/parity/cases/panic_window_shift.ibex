@@ -3,5 +3,5 @@
 let t = Table { x = [1, 2, 3, 4, 5] };
 
 t[update { r = case { x == 3 => panic("x is 3"), else => x } }]
- [update { l = lag(r, 1), c = cumsum(r) }]
+ [update { l = lag(r, 1, default = null), c = cumsum(r) }]
  [filter x < 3];

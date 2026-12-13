@@ -127,12 +127,15 @@ auto equality_joins_as_keys(ir::NodePtr plan, const ir::SourceSchemas& schemas) 
 }
 
 /// The partial calls in a statement's plan, as lowered, that state no
-/// fallback and are not proved to have an answer (plans/total-functions-plan.md,
-/// migration step 2), as warnings.
-void warn_calls_without_answer(const ir::Node& plan, const ir::SourceSchemas& schemas) {
-    for (const auto& warning : ir::calls_without_answer(plan, schemas)) {
-        runtime::warn(warning);
+/// fallback and are not proved to have an answer (SPEC.md 7.1,
+/// migration step 3), as one error message (empty when there are none).
+auto calls_without_answer_error(const ir::Node& plan, const ir::SourceSchemas& schemas)
+    -> std::string {
+    std::string message;
+    for (const auto& found : ir::calls_without_answer(plan, schemas)) {
+        message += (message.empty() ? "" : "\n") + found;
     }
+    return message;
 }
 
 /// A `let` of a table expression held as its plan rather than its value
@@ -511,7 +514,7 @@ auto result_chunk_sink() -> ResultChunkSink& {
 }
 
 // The value of the `let` being bound, while it is evaluated: its table keeps
-// its poison (plans/total-functions-plan.md, step 1b.3), which the binding
+// its poison (SPEC.md 7.1, step 1b.3), which the binding
 // then holds for each read to collect what it reaches (`bind_table_let`).
 // Only the plan of that expression itself keeps it; one evaluated for it,
 // such as a function's table argument, is another expression and collects.
@@ -1975,10 +1978,29 @@ auto is_cast_callee(std::string_view callee) -> bool {
            callee == "Float32" || callee == "Date";
 }
 
+/// True when some row of `entry` is null: a column that needs `T?` to be
+/// declared as it is.
+auto holds_null(const runtime::ColumnEntry& entry) -> bool {
+    if (!entry.validity.has_value()) {
+        return false;
+    }
+    const auto rows = runtime::column_size(*entry.column);
+    for (std::size_t row = 0; row < rows; ++row) {
+        if (runtime::is_null(entry, row)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A column's type as a schema writes it: `T?` where it may hold a null.
 void print_schema(const runtime::Table& table) {
     ibex::formatting::print("columns:\n");
     for (const auto& entry : table.columns) {
-        ibex::formatting::print("  {}: {}\n", entry.name, column_type_name(*entry.column));
+        const auto note = detail::poison_note(entry);
+        ibex::formatting::print("  {}: {}{}{}\n", entry.name, column_type_name(*entry.column),
+                                holds_null(entry) ? "?" : "",
+                                note.empty() ? std::string{} : "  [" + note + "]");
     }
 }
 
@@ -2014,7 +2036,27 @@ auto schema_field_type_name(const ir::SchemaField& field) -> std::string {
 void print_schema(const ir::SchemaInfo& schema) {
     ibex::formatting::print("columns:\n");
     for (const auto& field : schema.fields()) {
-        ibex::formatting::print("  {}: {}\n", field.name, schema_field_type_name(field));
+        // `?` where the plan does not prove the column free of nulls.
+        ibex::formatting::print("  {}: {}{}\n", field.name, schema_field_type_name(field),
+                                field.nulls == ir::Nullability::Never ? "" : "?");
+    }
+}
+
+/// The poisoned columns of a `let` that bound a poisoned table, which is held
+/// as a plan scanning a hidden alias (`bind_table_let`): one line per column,
+/// for `:schema` and `:head`, which would otherwise show a plain table.
+void print_binding_poison(const PlanBinding& binding, const runtime::TableRegistry& tables) {
+    if (binding.plan == nullptr || binding.plan->kind() != ir::NodeKind::Scan) {
+        return;
+    }
+    const auto it = tables.find(ir::node_cast<ir::ScanNode>(*binding.plan).source_name());
+    if (it == tables.end()) {
+        return;
+    }
+    for (const auto& entry : it->second.columns) {
+        if (const auto note = detail::poison_note(entry); !note.empty()) {
+            ibex::formatting::print("  {} holds {}\n", entry.name, note);
+        }
     }
 }
 
@@ -2341,7 +2383,7 @@ void print_doc(std::string_view name, const runtime::TableRegistry& tables,
     }
     if (const auto it = lazy_tables.find(key); it != lazy_tables.end()) {
         ibex::formatting::print("table {}\n", key);
-        print_schema(it->second->schema());
+        print_schema(lazy_schema_info(*it->second));
         ibex::formatting::print("rows: {}\n", it->second->rows());
         return;
     }
@@ -4168,7 +4210,10 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
     // must precede canonicalize; `push_semi_joins_down` reads what
     // `push_filters_into_joins` leaves behind, and both must land before
     // `required_columns` computes column demand below.
-    warn_calls_without_answer(*lowered.value(), context.source_schemas);
+    if (auto message = calls_without_answer_error(*lowered.value(), context.source_schemas);
+        !message.empty()) {
+        return std::unexpected(std::move(message));
+    }
     lowered.value() = equality_joins_as_keys(std::move(lowered.value()), context.source_schemas);
     lowered.value() =
         ir::push_filters_into_joins(std::move(lowered.value()), context.source_schemas);
@@ -4391,7 +4436,7 @@ auto reads_bare_binding(const ir::Node& node, const ir::SourceSchemas& sources,
 /// scanning it under a hidden alias instead, so that every read of it is a
 /// plan: the scan passes on the poison that read carries and collects the
 /// rest, and a reader that is not a plan (a function argument, `scalar`, an
-/// extern) evaluates it, which collects (plans/total-functions-plan.md,
+/// extern) evaluates it, which collects (SPEC.md 7.1,
 /// step 1b.3).
 void bind_table_let(const std::string& name, runtime::Table table, runtime::TableRegistry& tables,
                     LazyTableRegistry& lazy_tables) {
@@ -7446,7 +7491,11 @@ void print_physical_explain(const parser::Expr& expr, const runtime::TableRegist
         return;
     }
     lowered.value() = runtime::bind_plan_constants(std::move(lowered.value()), scalars);
-    warn_calls_without_answer(*lowered.value(), context.source_schemas);
+    if (auto message = calls_without_answer_error(*lowered.value(), context.source_schemas);
+        !message.empty()) {
+        ibex::formatting::print("error: {}\n", message);
+        return;
+    }
     lowered.value() = equality_joins_as_keys(std::move(lowered.value()), context.source_schemas);
     lowered.value() =
         ir::push_filters_into_joins(std::move(lowered.value()), context.source_schemas);
@@ -7463,6 +7512,14 @@ void print_physical_explain(const parser::Expr& expr, const runtime::TableRegist
 }
 
 }  // namespace
+
+auto no_answer_error(const ir::Node& plan, const runtime::TableRegistry& tables) -> std::string {
+    ir::SourceSchemas schemas;
+    for (const auto& [name, table] : tables) {
+        schemas.insert_or_assign(name, materialized_schema_info(table));
+    }
+    return calls_without_answer_error(plan, schemas);
+}
 
 auto normalize_input(std::string_view input) -> std::string {
     auto normalized = std::string(ibex::trim(input));
@@ -7482,6 +7539,14 @@ auto execute_script(std::string_view source, runtime::ExternRegistry& registry,
     auto parsed = parser::parse(source);
     if (!parsed) {
         ibex::formatting::print("error: {}\n", parsed.error().format());
+        return false;
+    }
+    // A call with no answer is a program error, and a program error stops the
+    // script before its first effect: lowering the whole script reports it
+    // before any statement writes a file or sends a message.
+    if (const auto checked = parser::lower_script(*parsed);
+        !checked.has_value() && checked.error().no_answer) {
+        ibex::formatting::print("error: {}\n", checked.error().message);
         return false;
     }
     std::string decline_reason;
@@ -7823,12 +7888,13 @@ void run(const ReplConfig& config, runtime::ExternRegistry& registry) {
             }
             if (const auto lazy = lazy_tables.find(std::string(arg)); lazy != lazy_tables.end()) {
                 // Known from the source's metadata — no column is decoded to answer this.
-                print_schema(lazy->second->schema());
+                print_schema(lazy_schema_info(*lazy->second));
                 continue;
             }
             if (const auto plan = lazy_tables.plans.find(std::string(arg));
                 plan != lazy_tables.plans.end()) {
                 print_schema(plan->second.schema);  // inferred at the `let`; nothing runs
+                print_binding_poison(plan->second, tables);
                 continue;
             }
             const auto it = tables.find(std::string(arg));
@@ -7855,7 +7921,11 @@ void run(const ReplConfig& config, runtime::ExternRegistry& registry) {
             const std::size_t count = parse_optional_size(count_text, 10);
             // A plan binding runs with the row limit on top of it, so a
             // streamed plan stops reading once it has the rows.
-            if (lazy_tables.plans.contains(std::string(name))) {
+            if (const auto bound = lazy_tables.plans.find(std::string(name));
+                bound != lazy_tables.plans.end()) {
+                // Reading a poisoned row fails the query; say which columns
+                // hold them before the read does.
+                print_binding_poison(bound->second, tables);
                 auto parsed = parser::parse(ibex::formatting::format("{}[head {}];", name, count));
                 auto* stmt = parsed.has_value() && parsed->statements.size() == 1
                                  ? std::get_if<parser::ExprStmt>(&parsed->statements.front())

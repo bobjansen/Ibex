@@ -162,6 +162,10 @@ void Emitter::emit(std::ostream& out, const Script& script, const Config& config
         out << "    return ibex::ops::checked_result(" << result_var << ");\n";
     } else if (config.print_result) {
         out << "    ibex::ops::print(ibex::ops::checked_result(" << result_var << "));\n";
+    } else if (!config.bench_mode) {
+        // `--no-print` drops the display, not the collection: a panic the
+        // result holds still fails the run.
+        out << "    static_cast<void>(ibex::ops::checked_result(" << result_var << "));\n";
     }
     emit_footer(out, config);
 }
@@ -648,6 +652,8 @@ void Emitter::emit_query(std::ostream& out, const ir::Node& root, const Config& 
             out << "    return ibex::ops::checked_result(" << result_var << ");\n";
         } else if (config.print_result) {
             out << "    ibex::ops::print(ibex::ops::checked_result(" << result_var << "));\n";
+        } else {
+            out << "    static_cast<void>(ibex::ops::checked_result(" << result_var << "));\n";
         }
     }
 }

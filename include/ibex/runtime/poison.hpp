@@ -3,7 +3,7 @@
 
 #pragma once
 
-// Poison values (plans/total-functions-plan.md, "Poison values").
+// Poison values (SPEC.md 7.1, "Poison values").
 //
 // `panic("message")` does not fail a query when it is evaluated: it yields a
 // poisoned value. A poisoned cell is stored as a null (its validity bit is

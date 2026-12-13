@@ -3,7 +3,7 @@
 
 #pragma once
 
-// Which `update` fields may keep their poison (plans/total-functions-plan.md,
+// Which `update` fields may keep their poison (SPEC.md 7.1,
 // "Poison values", step 1b.3).
 //
 // A `panic` a row reaches yields a poisoned value, and the query fails only

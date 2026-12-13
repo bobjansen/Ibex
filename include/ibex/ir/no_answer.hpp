@@ -13,7 +13,7 @@
 namespace ibex::ir {
 
 /// The calls that may have no answer and state no fallback
-/// (plans/total-functions-plan.md, migration step 2; SPEC.md §7.1 "When a
+/// (SPEC.md 7.1, migration step 2; SPEC.md §7.1 "When a
 /// default is needed").
 ///
 /// A partial function (an aggregate that skips nulls, a rolling function,

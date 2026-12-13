@@ -1899,7 +1899,7 @@ class Parser {
         if (!consume(TokenKind::RParen, "expected ')' after argument list")) {
             return nullptr;
         }
-        // `default =` on an aggregate (plans/total-functions-plan.md, phase
+        // `default =` on an aggregate (SPEC.md 7.1, phase
         // 2): its value where the aggregate has no answer. A null-skipping
         // aggregate is null exactly then, so `f(.., default = d)` is
         // `coalesce(f(..), d)`, wherever the call stands (grouped or not, in

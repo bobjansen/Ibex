@@ -410,7 +410,8 @@ TEST_CASE("REPL print passes its argument through for binding", "[repl][print]")
     ibex::runtime::ExternRegistry registry;
     // print(x) returns x, so it can be bound and used downstream.
     REQUIRE(ibex::repl::execute_script(
-        "let m = print(trades[select { hi = max(price) }]); m[select { hi }];", registry));
+        "let m = print(trades[select { hi = max(price, default = null) }]); m[select { hi }];",
+        registry));
 }
 
 TEST_CASE("REPL print rejects the wrong number of arguments", "[repl][print]") {
@@ -506,7 +507,7 @@ TEST_CASE("REPL executes compile-time map expansion with string-list let binding
 let trades = Table { price = [10.0, 20.0], qty = [2.0, 4.0] };
 let measures = ["price", "qty"];
 trades[select {
-    map m in measures => `avg_${m}` = mean(get(m))
+    map m in measures => `avg_${m}` = mean(get(m), default = null)
 }];
 )";
 
@@ -567,7 +568,7 @@ TEST_CASE("REPL executes function-local compile-time map expansion") {
 fn summarize(t: DataFrame) -> DataFrame {
     let measures = ["price", "qty"];
     t[select {
-        map m in measures => `avg_${m}` = mean(get(m))
+        map m in measures => `avg_${m}` = mean(get(m), default = null)
     }];
 }
 
@@ -3106,13 +3107,13 @@ TEST_CASE("REPL narrows an in-memory table to the columns a plan reads, on both 
 
         // cov(x, y) reads its second column too: Σ(v - 29/6)(pad1 - 1/2) = -1/2,
         // over n - 1 = 5.
-        run("x[select { c = cov(v, pad1) }]");
+        run("x[select { c = cov(v, pad1, default = null) }]");
         REQUIRE(doubles("c").size() == 1);
         CHECK(doubles("c")[0] == Catch::Approx(-0.1));
         CHECK(dropped == 2);  // g, pad2
         // With a count() beside it the aggregate keeps no projection of its
         // inputs below it, so the demand comes from the aggregate itself.
-        run("x[select { c = cov(v, pad1), n = count() }]");
+        run("x[select { c = cov(v, pad1, default = null), n = count() }]");
         REQUIRE(doubles("c").size() == 1);
         CHECK(doubles("c")[0] == Catch::Approx(-0.1));
         CHECK(ints("n") == std::vector<std::int64_t>{6});
@@ -3415,7 +3416,7 @@ TEST_CASE("REPL shared bindings keep their schema for scalar() decorrelation",
     const std::string source = R"(
 extern fn read_fake() -> DataFrame from "fake.hpp";
 let totals = read_fake()[select { total = sum(b) }, by { a }];
-totals[filter total == scalar(totals[select { m = max(total) }])];
+totals[filter total == scalar(totals[select { m = max(total, default = null) }])];
 )";
     CHECK(capture_planner_line(source, registry) == "planner: whole-script");
 }
@@ -4382,7 +4383,7 @@ TEST_CASE("ReplSession: a scalar statement means what the same expression means 
         session
             .execute("let t = Table { a = [1] }[update { v = case { a > 5 => 1, else => NULL } }];")
             .ok);
-    REQUIRE(session.execute("let n = scalar(t[select { m = max(v) }], m);").ok);
+    REQUIRE(session.execute("let n = scalar(t[select { m = max(v, default = null) }], m);").ok);
     CHECK(is_null(value("n;")));
     CHECK(is_null(value("n + 1;")));
     CHECK(std::get<bool>(value("n is null;")));
@@ -4423,7 +4424,8 @@ TEST_CASE("ReplSession: REPL-only parts of a scalar compose with the runtime's o
     REQUIRE(session.execute("fn twice(x: Int) -> Int { x * 2; }").ok);
     REQUIRE(session.execute("let s = [1, 5, 3];").ok);
 
-    CHECK(std::get<std::int64_t>(value("scalar(t[select { m = max(a) }], m) + 1;")) == 4);
+    CHECK(std::get<std::int64_t>(
+              value("scalar(t[select { m = max(a, default = null) }], m) + 1;")) == 4);
     CHECK(std::get<double>(value("twice(4) / 2;")) == 4.0);
     CHECK(std::get<std::int64_t>(value("max(s) * 10;")) == 50);
     CHECK(std::get<std::string>(value("`t=${twice(2)}`;")) == "t=4");
@@ -4463,7 +4465,7 @@ TEST_CASE("ReplSession: a null scalar records the type it was made with",
     run("let n = scalar(t[filter a == 1, select { v }], v);");
     CHECK(null_kind("n;") == ScalarKind::Int);
     CHECK(null_kind("scalar(t[filter a > 9, select { s }]);") == ScalarKind::String);
-    CHECK(null_kind("scalar(t[select { m = max(v) }], m);") == ScalarKind::Int);
+    CHECK(null_kind("scalar(t[select { m = max(v, default = null) }], m);") == ScalarKind::Int);
     // Through an operator, a cast, a case, a template.
     CHECK(null_kind("n + 1;") == ScalarKind::Int);
     CHECK(null_kind("n / 2;") == ScalarKind::Double);
@@ -4618,4 +4620,61 @@ let p = rows[update { r = case { a == 2 => panic("a is 2"), else => b } }];
         script("rbind(p[filter a == 1][select { a }], p[select { a }]);"), registry));
     CHECK_FALSE(
         ibex::repl::execute_script(script("rbind(p[filter a == 1], p[filter a == 2]);"), registry));
+}
+
+TEST_CASE("a script with a call that has no answer runs none of its effects",
+          "[repl][no_answer]") {
+    ibex::runtime::ExternRegistry registry;
+    int effects = 0;
+    registry.register_scalar(
+        "mark", ibex::runtime::ScalarKind::Int,
+        [&effects](const ibex::runtime::ExternArgs& args)
+            -> std::expected<ibex::runtime::ExternValue, std::string> {
+            ++effects;
+            return args.at(0);
+        });
+    const std::string prefix =
+        "extern fn mark(x: Int) -> Int from \"fake.hpp\";\n"
+        "let m = mark(1);\n"
+        "let t = Table { x = [1, 2, 3], g = [1, 1, 2] };\n"
+        "let n = t[update { x = case { x > 1 => null, else => x } }];\n";
+    // The bad aggregate is the last statement; the effect comes first. The
+    // script is rejected before the effect runs.
+    CHECK_FALSE(ibex::repl::execute_script(prefix + "n[select { b = min(x) }, by g];\n", registry));
+    CHECK(effects == 0);
+    // With a fallback stated, the same script runs, and the effect with it.
+    CHECK(ibex::repl::execute_script(
+        prefix + "n[select { b = min(x, default = null) }, by g];\n", registry));
+    CHECK(effects == 1);
+}
+
+TEST_CASE("a correlated subquery tells a missing key from a null result", "[repl][subquery]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    const auto bound = session.execute(
+        "let o = Table { k = [1, 2, 3] };\n"
+        // k = 1 sums to 10; k = 2 sums out of the Date range, which is null;
+        // k = 3 has no rows, so its sum is 0.
+        "let w = Table { k = [1, 1, 2], v = [5, 5, 100000000000000] };");
+    REQUIRE(bound.ok);
+    const auto keys = [&](const std::string& source) {
+        const auto result = session.execute(source);
+        INFO(source << ": " << result.error);
+        REQUIRE(result.ok);
+        REQUIRE(result.table.has_value());
+        std::vector<std::int64_t> out;
+        const auto* column = result.table->find("k");
+        REQUIRE(column != nullptr);
+        const auto& values = std::get<ibex::Column<std::int64_t>>(*column);
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            out.push_back(values[i]);
+        }
+        return out;
+    };
+    // Only the missing key takes the empty-group value (sum 0 = Date(0)); the
+    // key whose sum is out of range stays null and matches nothing.
+    CHECK(keys("o[filter scalar(w[filter k == outer(k), select { s = Date(sum(v), "
+               "default = null) }]) == Date(0)];") == std::vector<std::int64_t>{3});
+    CHECK(keys("o[filter scalar(w[filter k == outer(k), select { s = sum(v) }]) == 0];") ==
+          std::vector<std::int64_t>{3});
 }

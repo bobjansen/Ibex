@@ -406,11 +406,9 @@ auto run(int argc, char** argv) -> int {
     // emitted in statement order. Everything else keeps the single-plan path.
     std::optional<ibex::parser::ScriptPlan> script_plan;
     auto scripted = ibex::parser::lower_script(*program);
-    if (scripted.has_value()) {
-        // Partial calls with no stated fallback (SPEC.md §7.1).
-        for (const auto& warning : scripted->warnings) {
-            std::cerr << "warning: " << warning << "\n";
-        }
+    if (!scripted.has_value() && scripted.error().no_answer) {
+        std::cerr << "ibex_compile: " << scripted.error().message << "\n";
+        return 1;
     }
     if (scripted.has_value() &&
         (!scripted->sinks.empty() ||

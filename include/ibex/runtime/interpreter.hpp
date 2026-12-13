@@ -430,7 +430,7 @@ class ValidityBitmap {
 /// A column's null-ness: its validity bitmap (`nullopt`: every row is valid)
 /// and its poison (`nullptr`: none), which travel together.
 ///
-/// Every poisoned row is also null in the bitmap (plans/total-functions-plan.md,
+/// Every poisoned row is also null in the bitmap (SPEC.md 7.1,
 /// "Poison values"), so code that knows nothing of poison reads a poisoned
 /// cell as a null and never its payload. What such code must not do is build
 /// a column's null-ness afresh from another column's bitmap, which would drop
@@ -465,7 +465,7 @@ class Nullness : public std::optional<ValidityBitmap> {
 
     /// Validity an operator rebuilt from `source`'s, moving rows, without
     /// carrying `source`'s poison yet. Fails loudly rather than drop poison:
-    /// every caller is a place the poison work (plans/total-functions-plan.md,
+    /// every caller is a place the poison work (SPEC.md 7.1,
     /// step 1b.3) still has to teach to carry it.
     [[nodiscard]] static auto rebuilt_from(const Nullness& source, Base validity) -> Nullness {
         source.expect_unpoisoned();
@@ -494,7 +494,7 @@ class Nullness : public std::optional<ValidityBitmap> {
     }
 };
 
-/// Collection (plans/total-functions-plan.md, "Collection"): the error a
+/// Collection (SPEC.md 7.1, "Collection"): the error a
 /// poisoned column raises where its values are needed, naming the panic of
 /// its first poisoned row; nullopt when it holds no poison.
 [[nodiscard]] inline auto collect_poison(const Nullness& nullness) -> std::optional<std::string> {

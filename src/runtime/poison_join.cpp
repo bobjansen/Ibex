@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
-// Poison through joins (plans/total-functions-plan.md, step 1b.3): an output
+// Poison through joins (SPEC.md 7.1, step 1b.3): an output
 // row takes the poison of the input rows it was built from, in the columns it
 // takes from them. The join kernels run unchanged on the inputs with their
 // poison set aside (a poisoned cell is the null it is stored as) and a

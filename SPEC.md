@@ -115,7 +115,9 @@ In interactive mode:
   column demand pushed down, never decoded whole first.
 - A `let` of a table expression binds its **plan** and runs nothing. It is
   lowered and checked at the `let` (an unknown column is reported there, and
-  `:schema` answers without running it), and inlined into every statement that
+  `:schema` answers without running it, writing `T?` for a column the plan
+  does not prove free of nulls, and naming a column that holds poisoned rows),
+  and inlined into every statement that
   reads the name, so `let t = h[filter ...]; t[select ...]` is planned and
   streamed as one query. Each read runs it again; nothing is kept between
   statements. One exception, as a script shares it: when the rest of the same
@@ -462,7 +464,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
 - **The message** is a string literal. When several poisoned values are
   collected, the one reported is the first in result order.
 - **Current implementation.** Propagation through operators is being built
-  (plans/total-functions-plan.md, steps 1b.3 to 1b.5). A poisoned column
+  (the retired total-functions plan, steps 1b.3 to 1b.5). A poisoned column
   reaches the result through `select`, `rename`, unguarded `update` and
   `filter` when none of them reads it, and through `update` fields that read
   it with arithmetic, comparisons, `&&` / `||` / `!`, null-propagating scalar
@@ -478,7 +480,9 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   poison), and every other operator collects (a join collects it at its
   output, so only the rows it keeps);
   and through aggregates, where a poisoned row poisons its group's result of
-  each aggregation that reads it (`count()` does not read it), in `select`
+  each aggregation that reads it (`count()` does not read it; `first` and
+  `last` read only rows up to the one they return, `first_null` and
+  `last_null` only the group's first and last row), in `select`
   and in a grouped `update`, where it poisons every row of the group (an
   order-dependent call there poisons the rows of the group after the
   poisoned one); and through rolling calls (`rolling_sum(r, 3)`,
@@ -3160,8 +3164,8 @@ take their own.
 
 **When a default is needed.** A call to a function that can have no answer
 needs `default =` unless the compiler proves it always has one. For now a
-call that needs one and has none is a **warning** (it will become an error);
-the result is null there, as before. The proofs are:
+call that needs one and has none is an **error**, reported with every such
+call of the script, before anything runs. The proofs are:
 
 | The call | Has an answer when |
 |---|---|
@@ -3187,11 +3191,11 @@ direct operand of a comparison which is a top-level conjunct of a `filter`
 none: no answer is null there, and the row does not match.
 
 ```
-t[select { m = min(px) }, by sym]                            // warns: px may be null
+t[select { m = min(px) }, by sym]                            // error: px may be null
 t[filter !is_null(px)][select { m = min(px) }, by sym]       // proved
 t[select { m = min(px, default = null) }, by sym]            // stated
 t[filter px > lag(px, 1)]                                    // a top-level comparison
-t[update { up = px > lag(px, 1) }]                           // warns
+t[update { up = px > lag(px, 1) }]                           // error
 ```
 
 All other functions (user-defined externs, built-in scalars) are **scalar

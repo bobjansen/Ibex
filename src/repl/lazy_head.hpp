@@ -21,4 +21,10 @@ namespace ibex::repl::detail {
                                     const runtime::ExecutionContext& exec)
     -> std::expected<std::string, std::string>;
 
+/// What a column of `table` holds that its values do not show: the rows a
+/// `panic` poisoned (`SPEC.md 7.1`). Such a row displays as
+/// null, and reading it fails the query, so `:schema` and `:head` name the
+/// columns, how many rows, and the first. Empty for a table with no poison.
+[[nodiscard]] auto poison_note(const runtime::ColumnEntry& entry) -> std::string;
+
 }  // namespace ibex::repl::detail

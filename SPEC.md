@@ -474,13 +474,19 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     `panic` at any depth; and, at the top of the field, `lag`, `lead`,
     `cumsum`, `cumprod`, `fill_forward` and `fill_backward`.
   - *`filter`.* The predicate may read poison or hold a `panic`. A row whose
-    predicate is poisoned is kept, as a poisoned row. `select`, `rename`,
+    predicate is poisoned is kept, as a poisoned row; one the rest of the
+    predicate decides is not (`x != 2 && y > 0` drops the row with x == 2
+    whether or not its `y` is poisoned), whatever operator comes next.
+    `select`, `rename`,
     `order`, an ungrouped row-local `update`, a later `filter` (one that is
     false or null for the row drops it, its poison with it) and joins carry
     a poisoned row: an inner join's either side, the preserved side of a
     left, right, semi, anti or asof join (a row without a match is dropped
-    with its poison). Any other operator collects it, and a join collects it
-    at its output, so only for the rows it keeps.
+    with its poison). `head`, `tail` and top-k collect it when they keep it
+    (were the row missing, the next one would take its place), and only
+    then: `t[filter p][head 2][filter x == 3]` fails when a row with a
+    poisoned `p` is among the two taken. Any other operator collects it
+    where it reads it.
   - *Aggregates* (`select`, grouped `update`, `resample` buckets). A poisoned
     row poisons its group's result of each aggregation that reads it:
     `count()` does not read it; `first` and `last` read only rows up to the
@@ -548,7 +554,8 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   compares every column it keeps), an unplaced row reaching an operator that
   depends on where rows are, and a poisoned row reaching an operator not
   listed above. A `filter` followed by `head n` (`tail n`) collects a row
-  whose predicate is poisoned only when it comes before the last row taken.
+  whose predicate is poisoned only when it would be among the `n` rows
+  taken, fused or not, even when a later operator would drop it.
 - **Plan rewrites.** Merging filters, moving a filter below an `update` or a
   join, and fusing it with `head`/`tail` never change whether a query fails.
   A `panic` placed where its poison is collected at once (an argument of a

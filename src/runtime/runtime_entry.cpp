@@ -1173,16 +1173,19 @@ auto build_operator_from_physical_plan(const physical::Plan& plan, const ir::Nod
 namespace {
 
 /// A fused filter and `head`/`tail` whose predicate holds a `panic` its rule
-/// passes on (`filter_limit_evaluating_poison`).
+/// passes on, or reads a column that may be poisoned
+/// (`filter_limit_evaluating_poison`).
 auto poison_filter_limit(const ir::Node& node) -> bool {
     if (node.children().size() != 1) {
         return false;
     }
     if (node.kind() == ir::NodeKind::FilterHead) {
-        return ir::predicate_evaluates_poison(ir::node_cast<ir::FilterHeadNode>(node).predicate());
+        const auto& fused = ir::node_cast<ir::FilterHeadNode>(node);
+        return fused.reads_poison() || ir::predicate_evaluates_poison(fused.predicate());
     }
     if (node.kind() == ir::NodeKind::FilterTail) {
-        return ir::predicate_evaluates_poison(ir::node_cast<ir::FilterTailNode>(node).predicate());
+        const auto& fused = ir::node_cast<ir::FilterTailNode>(node);
+        return fused.reads_poison() || ir::predicate_evaluates_poison(fused.predicate());
     }
     return false;
 }

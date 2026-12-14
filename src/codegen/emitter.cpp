@@ -1774,7 +1774,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             // the ops layer has no fused primitive.
             const auto& fh = ir::node_cast<ir::FilterHeadNode>(node);
             const auto child = emit_node(require_single_child(fh, "FilterHeadNode"));
-            if (ir::predicate_evaluates_poison(fh.predicate())) {
+            if (fh.reads_poison() || ir::predicate_evaluates_poison(fh.predicate())) {
                 // Fused, so the rows after the last one taken never decide.
                 auto var = fresh_var();
                 *out_ << "    auto " << var << " = ibex::ops::filter_head(" << child << ", "
@@ -1793,7 +1793,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             // Fused shape produced by canonicalize R8. Emit as filter + tail.
             const auto& ft = ir::node_cast<ir::FilterTailNode>(node);
             const auto child = emit_node(require_single_child(ft, "FilterTailNode"));
-            if (ir::predicate_evaluates_poison(ft.predicate())) {
+            if (ft.reads_poison() || ir::predicate_evaluates_poison(ft.predicate())) {
                 // Fused, so the rows after the last one taken never decide.
                 auto var = fresh_var();
                 *out_ << "    auto " << var << " = ibex::ops::filter_tail(" << child << ", "

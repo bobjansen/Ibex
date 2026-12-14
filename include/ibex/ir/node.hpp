@@ -1674,9 +1674,16 @@ class FilterHeadNode final : public Node {
     [[nodiscard]] auto predicate() const noexcept -> const Expr& { return predicate_; }
     [[nodiscard]] auto count() const noexcept -> std::size_t { return count_; }
 
+    /// Set by `mark_poison_carrying` when the predicate reads a column that
+    /// may be poisoned: a row whose decision is poisoned is collected when
+    /// it comes before the last row taken (`filter_limit_evaluating_poison`).
+    [[nodiscard]] auto reads_poison() const noexcept -> bool { return reads_poison_; }
+    void set_reads_poison(bool reads) noexcept { reads_poison_ = reads; }
+
    private:
     Expr predicate_;
     std::size_t count_;
+    bool reads_poison_ = false;
 };
 
 /// Fused Tail(Filter(x)) — produced by canonicalize R8 when the Tail has
@@ -1689,9 +1696,16 @@ class FilterTailNode final : public Node {
     [[nodiscard]] auto predicate() const noexcept -> const Expr& { return predicate_; }
     [[nodiscard]] auto count() const noexcept -> std::size_t { return count_; }
 
+    /// Set by `mark_poison_carrying` when the predicate reads a column that
+    /// may be poisoned: a row whose decision is poisoned is collected when
+    /// it comes before the last row taken (`filter_limit_evaluating_poison`).
+    [[nodiscard]] auto reads_poison() const noexcept -> bool { return reads_poison_; }
+    void set_reads_poison(bool reads) noexcept { reads_poison_ = reads; }
+
    private:
     Expr predicate_;
     std::size_t count_;
+    bool reads_poison_ = false;
 };
 
 /// Fused Head(Order(x)) / Tail(Order(x)) — produced by canonicalize R16.

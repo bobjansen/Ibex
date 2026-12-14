@@ -9,6 +9,7 @@
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
+#include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/ops.hpp>
 #include <ibex/runtime/table_format.hpp>
@@ -71,6 +72,16 @@ auto step_may_see_poison(const runtime::Table& t, const std::vector<ir::FieldSpe
     return std::ranges::any_of(
                t.columns, [](const runtime::ColumnEntry& e) { return e.validity.poisoned(); }) ||
            std::ranges::any_of(fields, [](const ir::FieldSpec& f) { return f.carry_poison; });
+}
+
+/// Whether `predicate` reads a column of `t` that holds poison.
+auto predicate_reads_poison(const ir::Expr& predicate, const runtime::Table& t) -> bool {
+    std::vector<ir::ColumnRef> refs;
+    ir::collect_expr_columns(predicate, refs);
+    return std::ranges::any_of(refs, [&](const ir::ColumnRef& ref) {
+        const auto* entry = ref.lexical ? nullptr : t.find_entry(ref.name);
+        return entry != nullptr && entry->validity.poisoned();
+    });
 }
 
 auto delegate(ir::NodePtr node, const runtime::Table& src) -> runtime::Table {
@@ -250,14 +261,22 @@ auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, b
 
 auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count) -> runtime::Table {
     ir::Builder b;
+    // Whether the predicate reads poison is read off the step's input (the
+    // interpreter reads it off the plan's mark).
+    const bool reads_poison = predicate_reads_poison(pred, t);
     auto node = b.filter_head(std::move(pred), count);
+    ir::node_cast<ir::FilterHeadNode>(*node).set_reads_poison(reads_poison);
     node->add_child(b.scan(kSrcKey));
     return delegate(std::move(node), t);
 }
 
 auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count) -> runtime::Table {
     ir::Builder b;
+    // Whether the predicate reads poison is read off the step's input (the
+    // interpreter reads it off the plan's mark).
+    const bool reads_poison = predicate_reads_poison(pred, t);
     auto node = b.filter_tail(std::move(pred), count);
+    ir::node_cast<ir::FilterTailNode>(*node).set_reads_poison(reads_poison);
     node->add_child(b.scan(kSrcKey));
     return delegate(std::move(node), t);
 }

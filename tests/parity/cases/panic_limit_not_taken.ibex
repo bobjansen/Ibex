@@ -1,0 +1,7 @@
+// A row that may not exist after the last row `head` (`tail`) takes does not
+// change which rows are taken: it is dropped with its poison, whether the
+// filter is fused with the limit (canonicalize R7/R8) or not.
+let t = Table { x = [1, 2, 3, 4] };
+let s = t[update { y = case { x == 2 => panic("bad"), else => x } }];
+
+rbind(s[filter y > 0][head 1], s[filter y > 0][tail 2], s[filter y > 0][order x desc, head 2]);

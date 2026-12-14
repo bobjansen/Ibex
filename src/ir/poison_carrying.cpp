@@ -693,17 +693,18 @@ void mark(Node& node, const Allowed& allowed) {
             break;
         }
         case NodeKind::Filter: {
-            // A row whose predicate is poisoned is kept as a poisoned row
-            // when the consumers carry row poison; otherwise the predicate's
-            // poison is collected.
+            // A row whose predicate is poisoned is kept as a poisoned row,
+            // collected under the first operator above that does not take it
+            // (`settle`), so the predicate reads poison whatever its
+            // consumers carry: `x != 2 && y > 0` is false for a row with
+            // x == 2 whether or not its y is poisoned.
             auto& filter = node_cast<FilterNode>(node);
             below = allowed;
             const auto rule = field_poison_rule(filter.predicate());
             const bool passes_on = rule == FieldPoisonRule::Transparent ||
                                    rule == FieldPoisonRule::Inspecting ||
                                    rule == FieldPoisonRule::Nested;
-            const bool may_carry = allowed.allows(kRowPoisonColumn) &&
-                                   (passes_on || contains_panic(filter.predicate()));
+            const bool may_carry = passes_on || contains_panic(filter.predicate());
             filter.set_carry_row_poison(may_carry);  // settle narrows it
             if (!may_carry || !passes_on) {
                 forbid_reads(filter.predicate(), below);
@@ -757,13 +758,14 @@ void mark(Node& node, const Allowed& allowed) {
             for (const auto& key : group_by) {
                 below.permit(key.name);
             }
-            // Row poison passes through: a row the limit drops takes its
-            // poison with it. When the consumers do not carry it, it is
-            // collected at the output, for the rows kept only -- as a
+            // Row poison: a row the limit drops takes its poison with it. A
+            // row it keeps that may not exist is collected at its output:
+            // were it missing, the next row would take its place, so which
+            // rows are kept depends on it. Only the kept rows are, as a
             // `head`/`tail` fused with the filter below (canonicalize R7/R8)
             // decides only the rows it keeps.
             {
-                const bool collect = !allowed.allows(kRowPoisonColumn);
+                const bool collect = true;
                 if (head) {
                     node_cast<HeadNode>(node).set_collect_row_poison(collect);
                 } else {
@@ -780,11 +782,10 @@ void mark(Node& node, const Allowed& allowed) {
         }
         case NodeKind::FilterHead:
         case NodeKind::FilterTail: {
+            // A predicate poisoned by a column it reads is decided as one
+            // whose own `panic` fired: collected when the row comes before
+            // the last row taken, as the unfused filter and limit do.
             below = allowed;
-            forbid_reads(node.kind() == NodeKind::FilterHead
-                             ? node_cast<FilterHeadNode>(node).predicate()
-                             : node_cast<FilterTailNode>(node).predicate(),
-                         below);
             break;
         }
         case NodeKind::TopK: {
@@ -804,7 +805,8 @@ void mark(Node& node, const Allowed& allowed) {
             }
             // Row poison passes through, as for `head` (an `order` then a
             // `head`, fused by canonicalize R16).
-            node_cast<TopKNode>(node).set_collect_row_poison(!allowed.allows(kRowPoisonColumn));
+            // A kept row that may not exist is collected, as for `head`.
+            node_cast<TopKNode>(node).set_collect_row_poison(true);
             below.permit(kRowPoisonColumn);
             for (auto& child : node.mutable_children()) {
                 if (child != nullptr) {
@@ -967,8 +969,8 @@ void mark(Node& node, const Allowed& allowed) {
     }
     // Row poison (a filter's poisoned decision) passes only through the
     // operators that keep the row-poison column with its row and read no
-    // other row; everything else collects it.
-    if (!carries_row_poison(node) || !allowed.allows(kRowPoisonColumn)) {
+    // other row; the first other one collects it (`settle`).
+    if (!carries_row_poison(node)) {
         below.forbid(kRowPoisonColumn);
     }
     for (auto& child : node.mutable_children()) {
@@ -1309,8 +1311,22 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             return out;
         }
         case NodeKind::FilterHead:
-        case NodeKind::FilterTail:
+        case NodeKind::FilterTail: {
+            const bool head = node.kind() == NodeKind::FilterHead;
+            const Expr& predicate = head ? node_cast<FilterHeadNode>(node).predicate()
+                                         : node_cast<FilterTailNode>(node).predicate();
+            std::vector<ColumnRef> refs;
+            collect_expr_columns(predicate, refs);
+            const bool reads = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
+                return !ref.lexical && input.contains(ref.name);
+            });
+            if (head) {
+                node_cast<FilterHeadNode>(node).set_reads_poison(reads);
+            } else {
+                node_cast<FilterTailNode>(node).set_reads_poison(reads);
+            }
             return input;
+        }
         case NodeKind::TopK: {
             auto& topk = node_cast<TopKNode>(node);
             topk.set_carry_poison(!input.empty());

@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -389,6 +391,12 @@ auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
     return FieldPoisonRule::Collects;
 }
 
+auto update_holds_panic(const UpdateNode& update) -> bool {
+    return (update.guard() != nullptr && contains_panic(*update.guard())) ||
+           std::ranges::any_of(update.fields(),
+                               [](const FieldSpec& field) { return contains_panic(field.expr); });
+}
+
 auto is_hoistable_aggregate_argument(const Expr& arg) -> bool {
     return contains_panic(arg) && is_row_local_update_expr(arg) && !contains_aggregate_call(arg) &&
            field_poison_rule(arg) != FieldPoisonRule::Collects;
@@ -456,7 +464,9 @@ struct Allowed {
     [[nodiscard]] static auto nothing() -> Allowed { return {.all_except = false, .names = {}}; }
 
     [[nodiscard]] auto allows(const std::string& name) const -> bool {
-        return all_except != names.contains(name);
+        // Unplaced rows are collected under whatever cannot take them
+        // (`settle`), never refused above.
+        return name == kUnplacedColumn || all_except != names.contains(name);
     }
     /// Remove `name`: a consumer reads it.
     void forbid(const std::string& name) {
@@ -568,7 +578,13 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
         }
     }
     for (const auto& key : update.group_by()) {
-        below.forbid(key.name);  // decides the groups
+        // A key decides the groups: its poison is collected under the update
+        // (`settle`), which a `window` clause's update does not do.
+        if (windowed) {
+            below.forbid(key.name);
+        } else {
+            below.permit(key.name);
+        }
     }
     return below;
 }
@@ -576,7 +592,7 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
 /// Rule P5: a poisoned row poisons its group's result of each aggregation
 /// that reads it. An input may be poisoned when every aggregation reading it
 /// has a result its consumers carry, or when none reads it (it is dropped); a
-/// key is collected (it decides the groups).
+/// key is collected where it is computed (it decides the groups).
 auto mark_aggregations(const std::vector<AggSpec>& aggregations,
                        const std::vector<ColumnRef>& group_by, const Allowed& allowed) -> Allowed {
     Allowed below = Allowed::everything();
@@ -670,18 +686,23 @@ void mark(Node& node, const Allowed& allowed) {
         }
         case NodeKind::Order: {
             // A sort moves each row's poison with it; the keys decide the
-            // order, so they are collected. A bare `order` sorts by every
-            // column.
+            // order, so their poison is collected under the sort (`settle`).
+            // A bare `order` sorts by every column.
             const auto& keys = node_cast<OrderNode>(node).keys();
             if (keys.empty()) {
                 break;
             }
             below = allowed;
             for (const auto& key : keys) {
-                below.forbid(key.name);
+                below.permit(key.name);
             }
             break;
         }
+        case NodeKind::Distinct:
+            // Every column decides which rows are duplicates: all their poison
+            // is collected under it (`settle`).
+            below = Allowed::everything();
+            break;
         case NodeKind::Rbind: {
             // Each output row keeps its source row's poison. A TimeFrame
             // merge orders rows by the time index, which cannot be updated
@@ -698,7 +719,8 @@ void mark(Node& node, const Allowed& allowed) {
         case NodeKind::Head:
         case NodeKind::Tail: {
             // Rows kept by position keep their poison. Group keys decide
-            // which rows are kept, so they are collected.
+            // which rows are kept, so their poison is collected under it
+            // (`settle`).
             const bool head = node.kind() == NodeKind::Head;
             const auto& count = head ? node_cast<HeadNode>(node).count_expr()
                                      : node_cast<TailNode>(node).count_expr();
@@ -707,7 +729,7 @@ void mark(Node& node, const Allowed& allowed) {
             below = allowed;
             forbid_reads(count, below);
             for (const auto& key : group_by) {
-                below.forbid(key.name);
+                below.permit(key.name);
             }
             // Row poison passes through: a row the limit drops takes its
             // poison with it. When the consumers do not carry it, it is
@@ -741,17 +763,18 @@ void mark(Node& node, const Allowed& allowed) {
         }
         case NodeKind::TopK: {
             // A sort and a head: the order keys and the group keys decide
-            // which rows are kept, so they are collected.
+            // which rows are kept, so their poison is collected under it
+            // (`settle`).
             const auto& topk = node_cast<TopKNode>(node);
             if (topk.keys().empty()) {
                 break;  // sorts by every column
             }
             below = allowed;
             for (const auto& key : topk.keys()) {
-                below.forbid(key.name);
+                below.permit(key.name);
             }
             for (const auto& key : topk.group_by()) {
-                below.forbid(key.name);
+                below.permit(key.name);
             }
             // Row poison passes through, as for `head` (an `order` then a
             // `head`, fused by canonicalize R16).
@@ -820,7 +843,7 @@ void mark(Node& node, const Allowed& allowed) {
         case NodeKind::Join: {
             // An output row takes the poison of the input rows it is built
             // from. A key or a column the predicate reads decides the
-            // matches, so it is collected. Under a suffix clause an input
+            // matches, so it is collected where it is computed. Under a suffix clause an input
             // column's output name is its own or the suffixed one, depending
             // on a collision this pass cannot see: both must be allowed.
             auto& join = node_cast<JoinNode>(node);
@@ -893,15 +916,19 @@ void mark(Node& node, const Allowed& allowed) {
         case NodeKind::Scan: {
             // A poisoned source column that no consumer carries is
             // collected where it is scanned.
-            ScanNode::PoisonAllowance allowance{.all_except = allowed.all_except, .names = {}};
-            allowance.names.assign(allowed.names.begin(), allowed.names.end());
+            Allowed passed = allowed;
+            passed.permit(kUnplacedColumn);
+            ScanNode::PoisonAllowance allowance{.all_except = passed.all_except, .names = {}};
+            allowance.names.assign(passed.names.begin(), passed.names.end());
             node_cast<ScanNode>(node).set_poison_allowance(std::move(allowance));
             return;
         }
         case NodeKind::Construct: {
             // A literal is a source too, under the testing hook.
-            ScanNode::PoisonAllowance allowance{.all_except = allowed.all_except, .names = {}};
-            allowance.names.assign(allowed.names.begin(), allowed.names.end());
+            Allowed passed = allowed;
+            passed.permit(kUnplacedColumn);
+            ScanNode::PoisonAllowance allowance{.all_except = passed.all_except, .names = {}};
+            allowance.names.assign(passed.names.begin(), passed.names.end());
             node_cast<ConstructNode>(node).set_poison_allowance(std::move(allowance));
             return;
         }
@@ -923,13 +950,160 @@ void mark(Node& node, const Allowed& allowed) {
     }
 }
 
+/// The columns of child `index` of `node` that `node` reads as keys, whose
+/// poison is collected under it (`CollectPoisonNode`): grouped-update,
+/// `head`/`tail` group, top-k and distinct keys. `all` for a distinct (every column is a key). An
+/// update under a `window` clause collects its keys where they are computed. A sort collects none:
+/// it unplaces the rows (`kUnplacedColumn`).
+struct KeyColumns {
+    std::vector<std::string> names;
+    bool all = false;
+};
+
+auto key_columns(const Node& node, bool windowed) -> KeyColumns {
+    KeyColumns keys;
+    const auto add = [&](const std::vector<ColumnRef>& refs) {
+        for (const auto& ref : refs) {
+            keys.names.push_back(ref.name);
+        }
+    };
+    switch (node.kind()) {
+        case NodeKind::TopK: {
+            const auto& topk = node_cast<TopKNode>(node);
+            if (topk.keys().empty()) {
+                break;
+            }
+            for (const auto& key : topk.keys()) {
+                keys.names.push_back(key.name);
+            }
+            add(topk.group_by());
+            break;
+        }
+        case NodeKind::Head:
+            add(node_cast<HeadNode>(node).group_by());
+            break;
+        case NodeKind::Tail:
+            add(node_cast<TailNode>(node).group_by());
+            break;
+        case NodeKind::Update: {
+            const auto& update = node_cast<UpdateNode>(node);
+            if (!windowed && update.tuple_fields().empty() && update.guard() == nullptr) {
+                add(update.group_by());
+            }
+            break;
+        }
+        case NodeKind::Distinct:
+            keys.all = true;
+            break;
+        default:
+            break;
+    }
+    return keys;
+}
+
+/// Whether `node` takes unplaced rows (`kUnplacedColumn`) from its input:
+/// it keeps each row's column with the row and depends on no row's
+/// position, or (an aggregate whose results do not depend on the rows'
+/// order) it drops the column. Everything else collects it.
+auto takes_unplaced(const Node& node) -> bool {
+    switch (node.kind()) {
+        case NodeKind::Filter:
+        case NodeKind::Project:
+        case NodeKind::Rename:
+            return true;
+        case NodeKind::Order:
+            // Sorted again, an unplaced row stays unplaced: its place among
+            // the rows its new keys tie with is not known.
+            return !node_cast<OrderNode>(node).keys().empty();
+        case NodeKind::Update: {
+            const auto& update = node_cast<UpdateNode>(node);
+            return update.group_by().empty() && update.guard() == nullptr &&
+                   update.tuple_fields().empty() &&
+                   std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
+                       return is_row_local_update_expr(field.expr) &&
+                              !contains_aggregate_call(field.expr);
+                   });
+        }
+        case NodeKind::Aggregate:
+            return std::ranges::none_of(
+                node_cast<AggregateNode>(node).aggregations(), [](const AggSpec& spec) {
+                    return spec.func == AggFunc::First || spec.func == AggFunc::Last ||
+                           spec.func == AggFunc::FirstNull || spec.func == AggFunc::LastNull ||
+                           spec.func == AggFunc::Ewma;
+                });
+        default:
+            return false;
+    }
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+void remove_collectors(Node& node) {
+    for (auto& child : node.mutable_children()) {
+        while (child != nullptr && child->kind() == NodeKind::CollectPoison) {
+            NodePtr inner = std::move(child->mutable_children().front());
+            child = std::move(inner);
+        }
+        if (child != nullptr) {
+            remove_collectors(*child);
+        }
+    }
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+void max_node_id(const Node& node, std::uint64_t& max) {
+    max = std::max(max, node.id().value);
+    for (const auto& child : node.children()) {
+        if (child != nullptr) {
+            max_node_id(*child, max);
+        }
+    }
+}
+
 /// Bottom-up: the output columns of `node` that may hold poison, given the
 /// marks. A transparent field keeps its mark only when it reads such a
 /// column; otherwise carrying would only cost it the parallel route.
-auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
+auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, bool windowed)
+    -> std::set<std::string> {
     std::vector<std::set<std::string>> inputs;
+    const bool window = node.kind() == NodeKind::Window;
     for (auto& child : node.mutable_children()) {
-        inputs.push_back(child != nullptr ? settle(*child, sources) : std::set<std::string>{});
+        inputs.push_back(child != nullptr ? settle(*child, sources, next_id, window)
+                                          : std::set<std::string>{});
+    }
+    // A key that may be poisoned is collected under its operator, after the
+    // rows dropped below it are gone (`mark` lets it be poisoned there).
+    for (std::size_t index = 0; index < inputs.size(); ++index) {
+        auto& slot = node.mutable_children()[index];
+        const KeyColumns keys = key_columns(node, windowed);
+        std::vector<std::string> poisoned;
+        if (keys.all) {
+            poisoned.assign(inputs[index].begin(), inputs[index].end());
+            if (inputs[index].contains(kUnplacedColumn) &&
+                std::ranges::find(poisoned, kUnplacedColumn) == poisoned.end()) {
+                poisoned.emplace_back(kUnplacedColumn);
+            }
+        } else {
+            for (const auto& name : keys.names) {
+                if (inputs[index].contains(name) &&
+                    std::ranges::find(poisoned, name) == poisoned.end()) {
+                    poisoned.push_back(name);
+                }
+            }
+        }
+        // Unplaced rows reaching an operator that depends on where rows are.
+        if (inputs[index].contains(kUnplacedColumn) && !keys.all && !takes_unplaced(node)) {
+            poisoned.emplace_back(kUnplacedColumn);
+        }
+        if (slot == nullptr || poisoned.empty()) {
+            continue;
+        }
+        for (const auto& name : poisoned) {
+            inputs[index].erase(name);
+        }
+        auto collector =
+            std::make_unique<CollectPoisonNode>(NodeId{next_id++}, std::move(poisoned), keys.all);
+        collector->add_child(std::move(slot));
+        slot = std::move(collector);
     }
     std::set<std::string> input = inputs.size() == 1 ? inputs.front() : std::set<std::string>{};
     switch (node.kind()) {
@@ -999,7 +1173,18 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
             return node.kind() == NodeKind::Head ? settle_collect(node_cast<HeadNode>(node))
                                                  : settle_collect(node_cast<TailNode>(node));
         }
-        case NodeKind::Order:
+        case NodeKind::Order: {
+            // A row whose key may be poisoned is unplaced (`kUnplacedColumn`).
+            auto& order = node_cast<OrderNode>(node);
+            const bool unplaces = std::ranges::any_of(
+                order.keys(), [&](const OrderKey& key) { return input.contains(key.name); });
+            order.set_unplaces_poisoned_keys(unplaces);
+            std::set<std::string> out = input;
+            if (unplaces) {
+                out.insert(kUnplacedColumn);
+            }
+            return out;
+        }
         case NodeKind::FilterHead:
         case NodeKind::FilterTail:
             return input;
@@ -1024,12 +1209,14 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
         case NodeKind::Project: {
             std::set<std::string> out;
             auto& project = node_cast<ProjectNode>(node);
-            if (input.contains(kRowPoisonColumn) &&
-                std::ranges::none_of(project.columns(), [](const ColumnRef& column) {
-                    return column.name == kRowPoisonColumn;
-                })) {
-                // Kept with its rows, to be collected with the result.
-                project.mutable_columns().push_back(ColumnRef{.name = kRowPoisonColumn});
+            for (const char* hidden : {kRowPoisonColumn, kUnplacedColumn}) {
+                if (input.contains(hidden) &&
+                    std::ranges::none_of(project.columns(), [&](const ColumnRef& column) {
+                        return column.name == hidden;
+                    })) {
+                    // Kept with its rows, to be collected with the result.
+                    project.mutable_columns().push_back(ColumnRef{.name = hidden});
+                }
             }
             for (const auto& column : project.columns()) {
                 if (input.contains(column.name)) {
@@ -1197,8 +1384,14 @@ auto plan_contains_panic(const Node& plan) -> bool {
 }
 
 void mark_poison_carrying(Node& root, const SourcePoison* sources) {
+    // Marking again (the interpreter re-marks a plan once its sources are
+    // known) starts from the plan without the collectors the last marks put.
+    remove_collectors(root);
+    std::uint64_t next_id = 0;
+    max_node_id(root, next_id);
+    ++next_id;
     mark(root, Allowed::everything());
-    (void)settle(root, sources);
+    (void)settle(root, sources, next_id, /*windowed=*/false);
 }
 
 }  // namespace ibex::ir

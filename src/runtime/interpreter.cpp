@@ -204,6 +204,9 @@ auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns
             continue;
         }
         const auto* entry = input.find_entry(col.name);
+        if (entry == nullptr && ir::is_unplaced_column(col.name)) {
+            continue;
+        }
         if (entry == nullptr) {
             return std::unexpected("select column not found: " + col.name +
                                    " (available: " + format_columns(input) + ")");
@@ -777,11 +780,16 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
             }
         } else if (exec.keep_row_poison) {
             return table;
-        } else if (const auto* rows = table->find_entry(ir::kRowPoisonColumn)) {
-            // A table kept with its poison (a `let`) holds no row poison:
-            // whether such a row exists is decided here.
-            if (auto error = collect_poison(rows->validity)) {
-                return std::unexpected(std::move(*error));
+        } else {
+            // A table kept with its poison (a `let`) holds no row poison and
+            // no unplaced row: whether such a row exists, and where it is,
+            // is decided here.
+            for (const char* hidden : {ir::kRowPoisonColumn, ir::kUnplacedColumn}) {
+                if (const auto* rows = table->find_entry(hidden)) {
+                    if (auto error = collect_poison(rows->validity)) {
+                        return std::unexpected(std::move(*error));
+                    }
+                }
             }
         }
         strip_row_poison_column(*table);

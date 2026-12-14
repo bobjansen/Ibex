@@ -151,7 +151,8 @@ auto eval_row_count(const ir::Expr& expr) -> std::size_t {
 auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null)
     -> runtime::ScalarValue {
     // As at a result: the subquery's poison, and its row poison, are collected.
-    if (table.find_entry(ir::kRowPoisonColumn) != nullptr) {
+    if (table.find_entry(ir::kRowPoisonColumn) != nullptr ||
+        table.find_entry(ir::kUnplacedColumn) != nullptr) {
         return scalar_of_table(checked_result(table), column, zero_rows_is_null);
     }
     std::string col = column;
@@ -172,7 +173,8 @@ auto scalar_of_table(const runtime::Table& table, const std::string& column, boo
 
 auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null,
                      const ir::Expr& fallback) -> runtime::ScalarValue {
-    if (table.find_entry(ir::kRowPoisonColumn) != nullptr) {
+    if (table.find_entry(ir::kRowPoisonColumn) != nullptr ||
+        table.find_entry(ir::kUnplacedColumn) != nullptr) {
         return scalar_of_table(checked_result(table), column, zero_rows_is_null, fallback);
     }
     if (table.rows() != 0) {
@@ -239,6 +241,15 @@ auto collect_row_poison(runtime::Table t) -> runtime::Table {
     return t;
 }
 
+auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, bool all)
+    -> runtime::Table {
+    if (auto error = runtime::collect_columns_poison(t, columns, all)) {
+        throw std::runtime_error(*error);
+    }
+    runtime::strip_hidden_column(t, ir::kUnplacedColumn);  // its rows are placed
+    return t;
+}
+
 auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count) -> runtime::Table {
     ir::Builder b;
     auto node = b.filter_head(std::move(pred), count);
@@ -278,10 +289,12 @@ auto distinct(const runtime::Table& t) -> runtime::Table {
     return delegate(std::move(distinct_node), t);
 }
 
-auto order(const runtime::Table& t, const std::vector<ir::OrderKey>& keys) -> runtime::Table {
+auto order(const runtime::Table& t, const std::vector<ir::OrderKey>& keys, bool unplaces)
+    -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto order_node = b.order(keys);
+    ir::node_cast<ir::OrderNode>(*order_node).set_unplaces_poisoned_keys(unplaces);
     order_node->add_child(std::move(scan_node));
     return delegate(std::move(order_node), t);
 }

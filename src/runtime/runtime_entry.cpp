@@ -1393,6 +1393,21 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
     if (poison_filter_limit(node)) {
         return build_poison_filter_limit(node, registry, scalars, externs, exec);
     }
+    if (node.kind() == ir::NodeKind::Order &&
+        ir::node_cast<ir::OrderNode>(node).unplaces_poisoned_keys() &&
+        node.children().size() == 1) {
+        // Rare (a `panic` reaches a sort key), so the whole table.
+        auto input = materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+        if (!input.has_value()) {
+            return std::unexpected(std::move(input.error()));
+        }
+        auto sorted =
+            order_unplacing_poisoned_keys(*input, ir::node_cast<ir::OrderNode>(node).keys(), exec);
+        if (!sorted.has_value()) {
+            return std::unexpected(std::move(sorted.error()));
+        }
+        return make_table_source(std::move(*sorted));
+    }
     if (node.kind() == ir::NodeKind::Aggregate &&
         ir::node_cast<ir::AggregateNode>(node).carry_poison()) {
         return build_poison_aggregate(ir::node_cast<ir::AggregateNode>(node), registry, scalars,

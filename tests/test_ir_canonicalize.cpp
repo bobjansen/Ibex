@@ -298,6 +298,29 @@ TEST_CASE("canonicalize R12: Filter(Update(x)) sinks when predicate is independe
     REQUIRE(out->children().front()->children().front()->kind() == ir::NodeKind::Scan);
 }
 
+TEST_CASE("canonicalize R12: an update that holds a panic is a barrier", "[ir][canonicalize]") {
+    // `b = fill_null(raw_b, panic("p"))`: the filter reads only "a", but a
+    // `panic` may be collected where the update computes it, so the rows the
+    // filter drops must still reach it (SPEC.md 7.1, "Plan rewrites").
+    std::vector<ir::ExprPtr> panic_args;
+    panic_args.push_back(ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::string{"p"}}}));
+    std::vector<ir::ExprPtr> args;
+    args.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "raw_b"}}));
+    args.push_back(ir::make_expr_ptr(ir::Expr{
+        ir::CallExpr{.callee = "panic", .args = std::move(panic_args), .named_args = {}}}));
+    std::vector<ir::FieldSpec> fields;
+    fields.push_back({.alias = "b",
+                      .expr = ir::Expr{ir::CallExpr{
+                          .callee = "fill_null", .args = std::move(args), .named_args = {}}}});
+    auto tree =
+        with_child(make_filter_cmp_col({1}, "a", 500),
+                   with_child(std::make_unique<ir::UpdateNode>(ir::NodeId{2}, std::move(fields)),
+                              make_scan({3}, "t")));
+    auto out = ir::canonicalize(std::move(tree));
+    REQUIRE(out->kind() == ir::NodeKind::Filter);
+    REQUIRE(out->children().front()->kind() == ir::NodeKind::Update);
+}
+
 TEST_CASE("canonicalize R12: Filter(Update(x)) preserved when predicate reads computed output",
           "[ir][canonicalize]") {
     // Predicate references "b", which the update produces — swapping would

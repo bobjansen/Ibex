@@ -447,14 +447,24 @@ TEST_CASE("a sort moves each row's poison with it", "[poison][flow][order]") {
     REQUIRE(read.has_value());
     CHECK(read->rows() == n - 2);
 
-    // A poisoned key decides the order: collected, where its row is kept.
+    // A poisoned key leaves its row unplaced: collected where the row is
+    // kept, by the result.
     auto keyed = run(update + "[order { r }][filter x != 4];", registry);
     REQUIRE_FALSE(keyed.has_value());
-    // Dropping a row does not reorder the others, so a filter that drops
-    // every poisoned row may run before the sort (and the update).
+    CHECK(keyed.error() == "panic: x is late");
+    // A filter that drops every unplaced row leaves a sorted table.
     auto keyed_dropped =
         run(update + "[order { r }][filter x != 4 && x != " + late + "];", registry);
     REQUIRE(keyed_dropped.has_value());
+    CHECK(keyed_dropped->rows() == n - 2);
+    // A `head` depends on where every row is: an unplaced row in its input
+    // is collected even when the rows it keeps are placed.
+    auto keyed_head = run(update + "[order { r }][head 1];", registry);
+    REQUIRE_FALSE(keyed_head.has_value());
+    CHECK(keyed_head.error() == "panic: x is 4");
+    // A sum does not depend on the rows' order: an unplaced row is summed.
+    auto keyed_sum = run(update + "[order { r }][select { s = sum(x) }];", registry);
+    REQUIRE(keyed_sum.has_value());
 }
 
 TEST_CASE("a join gives each output row its input rows' poison", "[poison][flow][join]") {

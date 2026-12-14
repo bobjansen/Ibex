@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ibex::ir {
@@ -45,6 +46,19 @@ inline constexpr const char* kLiteralSources = "\x1fliterals";
 /// untouched). Operators that carry row poison keep it with the row; the
 /// result is collected with it and then loses it.
 inline constexpr const char* kRowPoisonColumn = "\x1frow_poison";
+/// The hidden column a sort adds for its unplaced rows: a row whose sort key
+/// is poisoned has no known position, so the sort puts it before the others,
+/// and this column is null and poisoned there (with the key's panic). A
+/// row-local operator keeps it with its row; any other operator, and the
+/// result, collects it (`CollectPoisonNode`), so the query fails only if an
+/// unplaced row reaches something that depends on where it is.
+inline constexpr const char* kUnplacedColumn = "\x1funplaced";
+/// A projection lists `kUnplacedColumn` when a sort below may unplace rows;
+/// the sort adds it only when one does, so a projection skips it when it is
+/// missing (no row is unplaced).
+[[nodiscard]] inline auto is_unplaced_column(std::string_view name) -> bool {
+    return name == kUnplacedColumn;
+}
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
 
 /// True when a predicate holds a `panic` whose poison its rule passes on
@@ -124,6 +138,16 @@ enum class FieldPoisonRule : std::uint8_t {
 [[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
 
 [[nodiscard]] auto field_poison_rule(const Expr& top) -> FieldPoisonRule;
+
+/// True when a field or the guard of `update` holds a `panic`: a rewrite
+/// barrier. Such a `panic` may be collected where it is computed (its field
+/// is `Collects`, or a consumer above cannot take its poison, such as a group
+/// or order key), so it fails for every row that reaches it, and which rows
+/// reach it must not depend on the plan: no rewrite drops rows below it that
+/// the query drops above it (SPEC.md 7.1, "Plan rewrites"). Where its poison
+/// is carried instead, the rows are dropped with their poison above it, so
+/// leaving them in changes nothing.
+[[nodiscard]] auto update_holds_panic(const UpdateNode& update) -> bool;
 
 /// An aggregate's argument that holds a `panic` and is row-local, by a rule
 /// that carries poison (not `Collects`). A grouped update computes it first,

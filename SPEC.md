@@ -458,8 +458,8 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   poisoned, as a poisoned row.
 - **Collection.** The query fails when a poisoned value (or a poisoned row)
   reaches the result, a sink, an extern call, an export, a place a value must
-  be present (`scalar`, a row count, a window size), or a key (join, `by`,
-  `order`, `distinct`). A poisoned value that is filtered away, projected
+  be present (`scalar`, a row count, a window size), or a key (see *Keys*
+  and *Sort keys* below). A poisoned value that is filtered away, projected
   away, or never read does not fail the query.
 - **The message** is a string literal. When several poisoned values are
   collected, the one reported is the first in result order.
@@ -491,10 +491,27 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     aligned window: its bucket; a call with no window of its own in a
     `window` clause uses the clause's).
   - *Row movers.* `order`, `head`, `tail`, top-k (`order` then `head`) and
-    `rbind` move each row's poison with it. Their sort and group keys are
-    collected.
+    `rbind` move each row's poison with it.
+  - *Sort keys.* A row whose `order` key is poisoned has no known place: it
+    is *unplaced*, put before the other rows (in their input order), which
+    are sorted. `select`,
+    `rename`, `filter` (which may drop it), an ungrouped row-local `update`
+    and a later `order` (its place among the rows its new keys tie with is
+    still unknown) keep it unplaced. An aggregate whose results do not
+    depend on the rows' order takes it like any other row; one with
+    `first`, `last`, `first_null`, `last_null` or `ewma` collects it, as do
+    `head`, `tail`, top-k, an order-dependent call, every other operator
+    and the result. So `t[order y][filter x != 2]` succeeds when only the
+    row with `x == 2` has a poisoned `y`, and `t[order y][head 1]` fails.
+  - *Keys.* The group keys of a grouped `update`, of `head`/`tail` and of
+    top-k, top-k's sort keys, and `distinct`'s columns are collected where
+    that operator reads them, so only for the rows that reach it: a
+    `filter` between the `panic` and the key that drops the poisoned rows
+    lets the query succeed. The keys of `select ... by`, `resample` and a
+    join are collected where they are computed.
   - *Joins.* An output row takes the poison of the input rows it is built
-    from. Keys, and the columns a join predicate reads, are collected.
+    from. Keys (see *Keys*), and the columns a join predicate reads, are
+    collected.
   - *Bindings.* A `let` binding and a function's table argument hold their
     table's poison; each later read collects only the poison it reaches,
     through the operators above. A read that is not a table expression
@@ -503,16 +520,19 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   `select` drops, or a group a later `filter` drops does not fail the query,
   and `filter y != 0 && case { y == 0 => panic("..."), else => x / y > 1 }`
   keeps exactly the rows where `y != 0`. Collection points include a
-  function not listed above, a grouping, sort or join key, `distinct` (it
-  compares every column it keeps), and a poisoned row reaching an operator
-  not listed above. A `filter` followed by `head n` (`tail n`) collects a row
+  function not listed above, a grouping, top-k or join key, `distinct` (it
+  compares every column it keeps), an unplaced row reaching an operator that
+  depends on where rows are, and a poisoned row reaching an operator not
+  listed above. A `filter` followed by `head n` (`tail n`) collects a row
   whose predicate is poisoned only when it comes before the last row taken.
 - **Plan rewrites.** Merging filters, moving a filter below an `update` or a
-  join, and fusing it with `head`/`tail` never make a query fail that the
-  rules above let succeed. A `panic` placed where its poison is collected at
-  once (an argument of a function not listed above) fails for every row that
-  reaches it; a rewrite may only spare it rows (a filter moved below the
-  `update` that holds it), never add them.
+  join, and fusing it with `head`/`tail` never change whether a query fails.
+  A `panic` placed where its poison is collected at once (an argument of a
+  function not listed above, or a column a consumer collects where it is
+  computed, such as a `select ... by` or join key) fails for every row that
+  reaches it,
+  and the same rows reach it in every plan: no filter and no key restriction
+  is moved below an `update` that holds a `panic`.
 
 ---
 

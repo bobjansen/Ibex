@@ -92,6 +92,32 @@ TEST_CASE("probed key restriction: a join over a grouped aggregate restricts it"
     CHECK(aggregate->children()[0]->kind() == ir::NodeKind::Join);
 }
 
+TEST_CASE("probed key restriction: an update that holds a panic is a barrier",
+          "[ir][probed-keys]") {
+    // Join(Inner, probes, Update{ y = fill_null(m, panic("p")) }(Aggregate)):
+    // the restriction would spare the update the groups the join drops, and
+    // its `panic` may be collected where it is computed (SPEC.md 7.1, "Plan
+    // rewrites").
+    std::vector<ir::ExprPtr> panic_args;
+    panic_args.push_back(ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::string{"p"}}}));
+    std::vector<ir::ExprPtr> args;
+    args.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "m"}}));
+    args.push_back(ir::make_expr_ptr(ir::Expr{
+        ir::CallExpr{.callee = "panic", .args = std::move(panic_args), .named_args = {}}}));
+    std::vector<ir::FieldSpec> fields;
+    fields.push_back({.alias = "y",
+                      .expr = ir::Expr{ir::CallExpr{
+                          .callee = "fill_null", .args = std::move(args), .named_args = {}}}});
+    auto update = std::make_unique<ir::UpdateNode>(ir::NodeId{4}, std::move(fields));
+    update->add_child(aggregate_over_facts());
+    auto join = std::make_unique<ir::JoinNode>(ir::NodeId{10}, ir::JoinKind::Inner,
+                                               std::vector<ir::JoinKey>{ir::JoinKey{"k"}});
+    join->add_child(make_scan(ir::NodeId{3}, "probes"));
+    join->add_child(std::move(update));
+    auto root = ir::restrict_aggregates_to_probed_keys(std::move(join), stats());
+    CHECK(restriction_of(*root) == nullptr);
+}
+
 TEST_CASE("probed key restriction: it is idempotent", "[ir][probed-keys]") {
     auto once = ir::restrict_aggregates_to_probed_keys(
         plan(ir::JoinKind::Left, make_scan(ir::NodeId{3}, "probes")), stats());

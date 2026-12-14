@@ -319,6 +319,11 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
 
         case NodeKind::Order: {
             ColumnDemand below = need;
+            // A sort that unplaces rows makes the hidden column itself; its
+            // input need not have it.
+            if (node_cast<OrderNode>(node).unplaces_poisoned_keys()) {
+                below.names.erase(std::string(kUnplacedColumn));
+            }
             for (const auto& key : node_cast<OrderNode>(node).keys()) {
                 below.add(key.name);
             }

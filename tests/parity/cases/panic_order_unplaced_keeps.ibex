@@ -1,0 +1,6 @@
+// panic_order_unplaced with a `head` over the unplaced row: which rows come
+// first depends on where it is, so it is collected even though the rows
+// `head` keeps are placed.
+let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };
+
+t[update { y = case { x == 2 => panic("x is 2"), else => 10 - x } }][order y][head 1];

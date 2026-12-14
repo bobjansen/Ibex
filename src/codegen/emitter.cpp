@@ -796,7 +796,8 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << "ibex::ir::OrderKey{\"" << escape_string(key.name) << "\", "
                       << (key.ascending ? "true" : "false") << (key.nulls_first ? ", true}" : "}");
             }
-            *out_ << "});\n";
+            // A sort that may unplace rows (a key may be poisoned) says so.
+            *out_ << (order.unplaces_poisoned_keys() ? "}, true);\n" : "});\n");
             return var;
         }
 
@@ -1107,6 +1108,22 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             return var;
         }
 
+        case ir::NodeKind::CollectPoison: {
+            const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
+            const auto child = emit_node(require_single_child(collect, "CollectPoisonNode"));
+            auto var = fresh_var();
+            *out_ << "    auto " << var << " = ibex::ops::collect_poison(" << child << ", {";
+            bool first = true;
+            for (const auto& name : collect.columns()) {
+                if (!first) {
+                    *out_ << ", ";
+                }
+                first = false;
+                *out_ << '"' << escape_string(name) << '"';
+            }
+            *out_ << "}, " << (collect.all() ? "true" : "false") << ");\n";
+            return var;
+        }
         case ir::NodeKind::Ascribe: {
             const auto& asc = ir::node_cast<ir::AscribeNode>(node);
             const auto child = emit_node(require_single_child(asc, "AscribeNode"));

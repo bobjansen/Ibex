@@ -188,15 +188,33 @@ auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicat
     return gather_rows(input, kept);
 }
 
-void strip_row_poison_column(Table& table) {
-    const auto it = table.index.find(ir::kRowPoisonColumn);
+auto collect_columns_poison(const Table& table, const std::vector<std::string>& names, bool all)
+    -> std::optional<std::string> {
+    if (all) {
+        return collect_table_poison(table);
+    }
+    // In the table's column order, as the result would be collected.
+    Table keys;
+    for (const auto& entry : table.columns) {
+        if (entry.validity.poisoned() && std::ranges::find(names, entry.name) != names.end()) {
+            keys.add_column_from(entry.name, entry);
+        }
+    }
+    if (keys.columns.empty()) {
+        return std::nullopt;
+    }
+    return collect_table_poison(keys);
+}
+
+void strip_hidden_column(Table& table, const std::string& name) {
+    const auto it = table.index.find(name);
     if (it == table.index.end()) {
         return;
     }
     Table out;
     out.set_properties(table.properties());
     for (auto& entry : table.columns) {
-        if (entry.name != ir::kRowPoisonColumn) {
+        if (entry.name != name) {
             out.add_column_shared(entry.name, std::move(entry.column), std::move(entry.validity));
         }
     }
@@ -204,6 +222,110 @@ void strip_row_poison_column(Table& table) {
         out.logical_rows = table.rows();
     }
     table = std::move(out);
+}
+
+void strip_row_poison_column(Table& table) {
+    strip_hidden_column(table, ir::kRowPoisonColumn);
+    strip_hidden_column(table, ir::kUnplacedColumn);
+}
+
+auto order_unplacing_poisoned_keys(const Table& input, const std::vector<ir::OrderKey>& keys,
+                                   const ExecutionContext& exec)
+    -> std::expected<Table, std::string> {
+    const std::size_t rows = input.rows();
+    // Each row's first poisoned key (rule P1's leftmost input), if any.
+    std::vector<std::optional<PanicSiteId>> sites(rows);
+    for (const auto& key : keys) {
+        const auto* entry = input.find_entry(key.name);
+        if (entry == nullptr || !entry->validity.poisoned()) {
+            continue;
+        }
+        const PoisonSet& poison = *entry->validity.poison;
+        for (std::size_t at = 0; at < poison.rows.size(); ++at) {
+            auto& site = sites[static_cast<std::size_t>(poison.rows[at])];
+            if (!site.has_value()) {
+                site = poison.sites[at];
+            }
+        }
+    }
+    // No row unplaced (and none unplaced below): an ordinary sort, which
+    // also records the table's ordering.
+    if (std::ranges::none_of(sites, [](const auto& site) { return site.has_value(); }) &&
+        input.find_entry(ir::kUnplacedColumn) == nullptr) {
+        return order_table(input, keys, exec);
+    }
+    std::vector<std::uint64_t> placed;
+    std::vector<std::uint64_t> unplaced;
+    placed.reserve(rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+        (sites[row].has_value() ? unplaced : placed).push_back(row);
+    }
+    // The placed rows, sorted by their keys alone, carrying their row numbers.
+    Table sortable;
+    for (const auto& key : keys) {
+        const auto* entry = input.find_entry(key.name);
+        if (entry == nullptr) {
+            return std::unexpected("order: column '" + key.name + "' not found");
+        }
+        if (sortable.find_entry(key.name) == nullptr) {
+            sortable.add_column_from(key.name, *entry);
+        }
+    }
+    sortable = gather_rows(sortable, placed);
+    const std::string index_column = "\x1fplaced_row";
+    Column<std::int64_t> numbers;
+    numbers.reserve(placed.size());
+    for (const auto row : placed) {
+        numbers.push_back(static_cast<std::int64_t>(row));
+    }
+    sortable.add_column(index_column, std::move(numbers));
+    auto sorted = order_table(sortable, keys, exec);
+    if (!sorted.has_value()) {
+        return std::unexpected(std::move(sorted.error()));
+    }
+    const auto* order_entry = sorted->find_entry(index_column);
+    const auto* order_numbers = order_entry == nullptr
+                                    ? nullptr
+                                    : std::get_if<Column<std::int64_t>>(order_entry->column.get());
+    if (order_numbers == nullptr) {
+        return std::unexpected("order: lost the placed rows' numbers");
+    }
+    // The unplaced rows first, in input order, then the sorted ones: where an
+    // unplaced row belongs is unknown, and first keeps the panic collected
+    // from them the one the input order would give.
+    std::vector<std::uint64_t> permutation;
+    permutation.reserve(rows);
+    for (const auto row : unplaced) {
+        permutation.push_back(row);
+    }
+    for (const auto number : *order_numbers) {
+        permutation.push_back(static_cast<std::uint64_t>(number));
+    }
+    // A row unplaced by a sort below stays unplaced (its earlier site wins).
+    const auto* before = input.find_entry(ir::kUnplacedColumn);
+    const PoisonSet* earlier =
+        before != nullptr && before->validity.poisoned() ? before->validity.poison.get() : nullptr;
+    PoisonSet marks;
+    for (std::size_t at = 0; at < permutation.size(); ++at) {
+        const auto row = static_cast<std::size_t>(permutation[at]);
+        std::optional<PanicSiteId> site = earlier != nullptr ? earlier->site_of(row) : std::nullopt;
+        if (!site.has_value()) {
+            site = sites[row];
+        }
+        if (site.has_value()) {
+            marks.rows.push_back(static_cast<PoisonRow>(at));
+            marks.sites.push_back(*site);
+        }
+    }
+    Table out = gather_rows(input, permutation);
+    strip_hidden_column(out, ir::kUnplacedColumn);
+    ValidityBitmap bits(rows, true);
+    for (const auto row : marks.rows) {
+        bits.set(static_cast<std::size_t>(row), false);
+    }
+    out.add_column(ir::kUnplacedColumn, Column<bool>(rows, false));
+    out.columns.back().validity = Nullness(std::move(bits), poison::make(std::move(marks)));
+    return out;
 }
 
 }  // namespace ibex::runtime

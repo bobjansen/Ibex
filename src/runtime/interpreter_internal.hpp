@@ -1795,6 +1795,13 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
 /// false ones dropped.
 /// `keep` false: the filter does not carry row poison, so the first row
 /// whose predicate stays poisoned is collected instead.
+/// A sort whose keys may be poisoned: the rows with a poisoned key are put
+/// before the others, in input order, as unplaced rows (`ir::kUnplacedColumn`,
+/// null and poisoned there with the key's panic); the others are sorted.
+[[nodiscard]] auto order_unplacing_poisoned_keys(const Table& input,
+                                                 const std::vector<ir::OrderKey>& keys,
+                                                 const ExecutionContext& exec)
+    -> std::expected<Table, std::string>;
 [[nodiscard]] auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
                                              const ColumnEvalCtx& ctx, bool keep = true)
     -> std::expected<Table, std::string>;

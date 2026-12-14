@@ -6,6 +6,7 @@
 #include <ibex/core/column.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/operator.hpp>
@@ -91,6 +92,9 @@ auto build_filter_chunk_output_layout(const ChunkView& input,
     layout.src_of_dst.reserve(project->size());
     for (const auto& col : *project) {
         const auto position = input.find_column(col.name);
+        if (!position.has_value() && ir::is_unplaced_column(col.name)) {
+            continue;
+        }
         if (!position.has_value()) {
             return std::unexpected("select column not found: " + col.name);
         }
@@ -353,6 +357,9 @@ auto project_chunk(const Chunk& input, const std::vector<ir::ColumnRef>& columns
             continue;
         }
         const auto position = view.find_column(column.name);
+        if (!position.has_value() && ir::is_unplaced_column(column.name)) {
+            continue;
+        }
         if (!position.has_value())
             return std::unexpected("select column not found: " + column.name);
         map.push_back({.source_position = *position, .name = column.name});

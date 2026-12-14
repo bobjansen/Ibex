@@ -18,6 +18,7 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/interrupt.hpp>
@@ -490,6 +491,23 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             }
             sorted->set_properties(TableProperties::time_frame(atf.column()));
             return sorted;
+        }
+        case ir::NodeKind::CollectPoison: {
+            // A key's poison, collected where its operator reads it.
+            const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
+            if (node.children().empty() || node.children().front() == nullptr) {
+                return std::unexpected("collect_poison node missing child");
+            }
+            auto child =
+                materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+            if (!child.has_value()) {
+                return child;
+            }
+            if (auto error = collect_columns_poison(*child, collect.columns(), collect.all())) {
+                return std::unexpected(std::move(*error));
+            }
+            strip_hidden_column(*child, ir::kUnplacedColumn);  // its rows are placed
+            return child;
         }
         case ir::NodeKind::Ascribe: {
             const auto& asc = ir::node_cast<ir::AscribeNode>(node);

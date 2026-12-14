@@ -1392,9 +1392,17 @@ class ExternArgs;
 /// first poisoned value in result order (lowest row, then leftmost column),
 /// or nullopt when it holds none.
 [[nodiscard]] auto collect_table_poison(const Table& table) -> std::optional<std::string>;
+/// `collect_table_poison` over the columns `names` of `table` only, or over
+/// all of them when `all` (an `ir::CollectPoisonNode`). A name `table` lacks
+/// holds no poison.
+[[nodiscard]] auto collect_columns_poison(const Table& table, const std::vector<std::string>& names,
+                                          bool all) -> std::optional<std::string>;
 /// `table` without its row-poison column (`ir::kRowPoisonColumn`), once that
 /// has been collected: the result a caller sees never has it.
 void strip_row_poison_column(Table& table);
+/// `table` without its column `name`, if it has one: a hidden column
+/// (`ir::kUnplacedColumn`) once it has been collected.
+void strip_hidden_column(Table& table, const std::string& name);
 
 using TableChunkSink = std::function<std::expected<void, std::string>(Table)>;
 

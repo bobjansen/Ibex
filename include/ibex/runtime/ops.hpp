@@ -271,6 +271,10 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 /// The row poison a join's consumers do not carry, collected at its output
 /// (the plan's `JoinNode::collect_row_poison`).
 [[nodiscard]] auto collect_row_poison(runtime::Table t) -> runtime::Table;
+/// The poison of `columns` of `t` (all of them when `all`), collected where
+/// an operator reads them as keys (the plan's `ir::CollectPoisonNode`).
+[[nodiscard]] auto collect_poison(runtime::Table t, const std::vector<std::string>& columns,
+                                  bool all) -> runtime::Table;
 [[nodiscard]] auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count)
     -> runtime::Table;
 [[nodiscard]] auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count)
@@ -314,8 +318,9 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 
 [[nodiscard]] auto distinct(const runtime::Table& t) -> runtime::Table;
 
-[[nodiscard]] auto order(const runtime::Table& t, const std::vector<ir::OrderKey>& keys)
-    -> runtime::Table;
+/// `unplaces`: a key may be poisoned (`ir::OrderNode::unplaces_poisoned_keys`).
+[[nodiscard]] auto order(const runtime::Table& t, const std::vector<ir::OrderKey>& keys,
+                         bool unplaces = false) -> runtime::Table;
 
 [[nodiscard]] auto head(const runtime::Table& t, std::size_t count,
                         const std::vector<std::string>& group_by = {}) -> runtime::Table;

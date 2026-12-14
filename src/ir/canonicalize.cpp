@@ -657,12 +657,12 @@ auto try_filter_past_update(NodePtr node) -> TryResult {
     }
     auto& filter = node_cast<FilterNode>(*node);
     const auto& upd = node_cast<UpdateNode>(*node->children().front());
-    // An update that holds a `panic` may stay above too: the rows the
-    // filter drops never reach it, as they would have been poisoned and then
-    // dropped with their poison (SPEC.md 7.1, "Poison
-    // values").
+    // An update that holds a `panic` is a barrier (`update_holds_panic`): a
+    // `panic` collected where it is computed must see the same rows in every
+    // plan.
     const bool update_eligible =
         !upd.children().empty() && upd.group_by().empty() && upd.tuple_fields().empty() &&
+        !update_holds_panic(upd) &&
         std::all_of(upd.fields().begin(), upd.fields().end(),
                     [](const FieldSpec& f) { return is_row_local_update_expr(f.expr); });
     if (!update_eligible) {

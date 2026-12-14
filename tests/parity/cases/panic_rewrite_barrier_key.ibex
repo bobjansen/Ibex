@@ -1,0 +1,7 @@
+// panic_rewrite_barrier with a carrying field whose consumer cannot take its
+// poison: y is a group key, so its `panic` is collected where the update
+// computes it, and the filter between them is not moved below the update.
+let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };
+
+t[update { y = case { x == 2 => panic("x is 2"), else => x } }][filter x != 2]
+ [select { n = count() }, by y];

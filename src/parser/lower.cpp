@@ -1277,6 +1277,7 @@ auto infer_output_column_names(const ir::Node& node) -> std::optional<std::vecto
         }
         case NodeKind::AsTimeframe:
         case NodeKind::Ascribe:
+        case NodeKind::CollectPoison:
         case NodeKind::Filter:
         case NodeKind::Distinct:
         case NodeKind::Order:

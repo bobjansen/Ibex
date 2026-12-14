@@ -4,6 +4,7 @@
 #include <ibex/ir/cardinality.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/probed_key_restriction.hpp>
 #include <ibex/ir/replayable.hpp>
 
@@ -79,7 +80,10 @@ auto aggregate_below(Node& node, const std::vector<std::string>& key_names) -> A
                             return std::ranges::find(key_names, alias) != key_names.end();
                         });
                     });
-                if (writes_a_key) {
+                // A `panic` above the aggregate is a barrier
+                // (`update_holds_panic`): the restriction would spare it the
+                // groups the join drops.
+                if (writes_a_key || update_holds_panic(update)) {
                     return nullptr;
                 }
                 break;

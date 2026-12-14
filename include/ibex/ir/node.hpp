@@ -765,20 +765,21 @@ enum class NodeKind : std::uint8_t {
     Melt,
     Dcast,
     Stream,
-    Construct,   ///< Build a Table from inline literal column vectors.
-    Program,     ///< Top-level program: zero or more preamble side-effect calls + one main node.
-    Cov,         ///< Covariance matrix of all numeric columns.
-    Corr,        ///< Pearson correlation matrix of all numeric columns.
-    Transpose,   ///< Transpose: swap rows and columns (homogeneous-type DataFrames).
-    Matmul,      ///< Matrix multiply: (m×k) × (k×n) → (m×n).
-    Rbind,       ///< Row-bind: vertically concatenate operands with matching schemas.
-    Model,       ///< Model fitting: formula → ModelResult.
-    FilterHead,  ///< Fused Head(Filter(x)) — produced by canonicalize R7.
-    FilterTail,  ///< Fused Tail(Filter(x)) — produced by canonicalize R8.
-    TopK,        ///< Fused Head(Order(x)) / Tail(Order(x)) — produced by canonicalize R16.
-    Map,         ///< Row-wise `map { name = expr, ... }`: one row per input row, only the
-                 ///< named columns. All surfaces produce it; the optimizer treats it as an
-                 ///< ordered, effectful barrier.
+    Construct,      ///< Build a Table from inline literal column vectors.
+    Program,        ///< Top-level program: zero or more preamble side-effect calls + one main node.
+    Cov,            ///< Covariance matrix of all numeric columns.
+    Corr,           ///< Pearson correlation matrix of all numeric columns.
+    Transpose,      ///< Transpose: swap rows and columns (homogeneous-type DataFrames).
+    Matmul,         ///< Matrix multiply: (m×k) × (k×n) → (m×n).
+    Rbind,          ///< Row-bind: vertically concatenate operands with matching schemas.
+    Model,          ///< Model fitting: formula → ModelResult.
+    FilterHead,     ///< Fused Head(Filter(x)) — produced by canonicalize R7.
+    FilterTail,     ///< Fused Tail(Filter(x)) — produced by canonicalize R8.
+    TopK,           ///< Fused Head(Order(x)) / Tail(Order(x)) — produced by canonicalize R16.
+    CollectPoison,  ///< Collects its input's poison in named columns (`mark_poison_carrying`).
+    Map,            ///< Row-wise `map { name = expr, ... }`: one row per input row, only the
+                    ///< named columns. All surfaces produce it; the optimizer treats it as an
+                    ///< ordered, effectful barrier.
 };
 
 /// How a StreamNode triggers output emission.
@@ -919,6 +920,28 @@ class DistinctNode final : public Node {
     explicit DistinctNode(NodeId id) : Node(NodeKind::Distinct, id) {}
 };
 
+/// Collects the poison of `columns()` of its input, or of every column when
+/// `all()`: a poisoned cell fails the query with its panic; otherwise the
+/// input passes through unchanged. `mark_poison_carrying` puts one under an
+/// operator whose keys decide its result (group, order, join and distinct
+/// keys) when a key may be poisoned, so the key's poison is collected where
+/// the operator reads it, for the rows that reach it, rather than where the
+/// key is computed. Lowering never writes one.
+class CollectPoisonNode final : public Node {
+   public:
+    CollectPoisonNode(NodeId id, std::vector<std::string> columns, bool all)
+        : Node(NodeKind::CollectPoison, id), columns_(std::move(columns)), all_(all) {}
+
+    [[nodiscard]] auto columns() const noexcept -> const std::vector<std::string>& {
+        return columns_;
+    }
+    [[nodiscard]] auto all() const noexcept -> bool { return all_; }
+
+   private:
+    std::vector<std::string> columns_;
+    bool all_ = false;
+};
+
 /// Order node: sorts rows by one or more keys.
 class OrderNode final : public Node {
    public:
@@ -927,8 +950,15 @@ class OrderNode final : public Node {
 
     [[nodiscard]] auto keys() const noexcept -> const std::vector<OrderKey>& { return keys_; }
 
+    /// Set by `mark_poison_carrying` when a key may be poisoned: the rows
+    /// whose key is poisoned are put first, as unplaced rows
+    /// (`kUnplacedColumn`).
+    [[nodiscard]] auto unplaces_poisoned_keys() const noexcept -> bool { return unplaces_; }
+    void set_unplaces_poisoned_keys(bool unplaces) noexcept { unplaces_ = unplaces; }
+
    private:
     std::vector<OrderKey> keys_;
+    bool unplaces_ = false;
 };
 
 /// Head node: keep the first N rows, optionally per group.
@@ -1703,6 +1733,7 @@ template <> inline constexpr NodeKind node_kind_v<ScanNode>        = NodeKind::S
 template <> inline constexpr NodeKind node_kind_v<FilterNode>      = NodeKind::Filter;
 template <> inline constexpr NodeKind node_kind_v<ProjectNode>     = NodeKind::Project;
 template <> inline constexpr NodeKind node_kind_v<DistinctNode>    = NodeKind::Distinct;
+template <> inline constexpr NodeKind node_kind_v<CollectPoisonNode> = NodeKind::CollectPoison;
 template <> inline constexpr NodeKind node_kind_v<OrderNode>       = NodeKind::Order;
 template <> inline constexpr NodeKind node_kind_v<HeadNode>        = NodeKind::Head;
 template <> inline constexpr NodeKind node_kind_v<TailNode>        = NodeKind::Tail;

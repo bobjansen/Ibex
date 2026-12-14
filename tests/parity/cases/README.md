@@ -81,7 +81,7 @@ rewrites that move filters, limits and keys leave the plan as lowered, while
 the plan then fails as a parity mismatch. Two plans may build a column with
 kernels that differ only in keeping an all-valid bitmap, so this mode compares
 values, not bitmap backing. Combine it with `PARITY_INJECT_SEEDS` to check
-poisoned inputs too.
+poisoned inputs too; CI runs it with three seeds, after the plain parity run.
 
 ## `../effect_cases/` — scripts whose statement order is the point
 

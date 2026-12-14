@@ -1,0 +1,10 @@
+// A row whose sort key is poisoned is unplaced: the sort puts it first, and a
+// row-local operator keeps it (SPEC.md 7.1, "Sort keys"). The filter after
+// the sort drops it, so the query succeeds, as it would with the filter
+// first. A second sort keeps the row unplaced; a sum does not depend on where
+// it is.
+let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };
+let s = t[update { y = case { x == 2 => panic("x is 2"), else => 10 - x } }];
+
+rbind(s[order y][filter x != 2],
+      s[order y][order g][rename { z = y }][select { x, g, y = z }][filter x != 2]);

@@ -129,6 +129,8 @@ thread_local std::uint64_t t_pool_park_ns = 0;
             return "as_timeframe";
         case Ascribe:
             return "ascribe";
+        case CollectPoison:
+            return "collect_poison";
         case Columns:
             return "columns";
         case ExternCall:

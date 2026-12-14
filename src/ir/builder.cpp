@@ -127,6 +127,11 @@ auto Builder::clone_node(const ir::Node& node) -> ir::NodePtr {
             }
             break;
         }
+        case ir::NodeKind::CollectPoison: {
+            const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
+            clone = this->collect_poison(collect.columns(), collect.all());
+            break;
+        }
         case ir::NodeKind::Columns: {
             clone = this->columns();
             break;

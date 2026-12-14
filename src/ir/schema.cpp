@@ -969,6 +969,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
         case NodeKind::Order:
         case NodeKind::Head:
         case NodeKind::Tail:
+        case NodeKind::CollectPoison:
             return child_schema(node, sources);
 
         // Filter is row-shaping too, but the rows it drops are informative: a

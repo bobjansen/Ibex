@@ -13,6 +13,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/morsel.hpp>
@@ -3059,6 +3060,9 @@ auto build_filter_output_layout(const Table& input, const std::vector<ir::Column
     layout.src_of_dst.reserve(project->size());
     for (const auto& col : *project) {
         const auto it = input.index.find(col.name);
+        if (it == input.index.end() && ir::is_unplaced_column(col.name)) {
+            continue;
+        }
         if (it == input.index.end()) {
             return std::unexpected("select column not found: " + col.name);
         }

@@ -1,0 +1,5 @@
+// panic_key_collected with the poisoned row kept: the grouped update's key
+// is collected where the update reads it.
+let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };
+
+t[update { y = case { x == 2 => panic("x is 2"), else => x * 10 } }][update { n = count() }, by y];

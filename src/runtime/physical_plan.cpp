@@ -306,6 +306,8 @@ auto node_kind_name_impl(ir::NodeKind kind) -> std::string_view {
             return "Resample";
         case ir::NodeKind::Ascribe:
             return "Ascribe";
+        case ir::NodeKind::CollectPoison:
+            return "CollectPoison";
         case ir::NodeKind::Melt:
             return "Melt";
         case ir::NodeKind::Dcast:

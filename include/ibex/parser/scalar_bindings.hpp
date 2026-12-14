@@ -11,13 +11,16 @@
 // a parsed Program, so the logic lives here in one place.
 
 #include <ibex/ir/model_accessors.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/parser/ast.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
 #include <ibex/parser/resource_functions.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <robin_hood.h>
@@ -112,6 +115,36 @@ struct DeferredWrap {
 // wrapped in any number of scalar casts and `coalesce(_, <literal>)` layers.
 // Returns nullopt when `value` is not one of those shapes (the caller then
 // treats it as a plain scalar let). A recognized-but-malformed shape errors.
+/// Whether a `scalar(.., default = d)` literal can stand for a value of a
+/// column of `type`, as `runtime::fit_scalar_default` takes it: a whole number
+/// for a floating column too, a string for a categorical one, null for any.
+[[nodiscard]] inline auto default_fits_column(const ir::Literal& literal, ir::ColumnType type)
+    -> bool {
+    using CT = ir::ColumnType;
+    return std::visit(
+        [&]<typename T>(const T&) {
+            if constexpr (std::is_same_v<T, NullScalar>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, std::int64_t>) {
+                return type == CT::Int32 || type == CT::Int64 || type == CT::Float32 ||
+                       type == CT::Float64;
+            } else if constexpr (std::is_same_v<T, double>) {
+                return type == CT::Float32 || type == CT::Float64;
+            } else if constexpr (std::is_same_v<T, bool>) {
+                return type == CT::Bool;
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                return type == CT::String || type == CT::Categorical;
+            } else if constexpr (std::is_same_v<T, Date>) {
+                return type == CT::Date;
+            } else if constexpr (std::is_same_v<T, Timestamp>) {
+                return type == CT::Timestamp;
+            } else {
+                return type == CT::Decimal;
+            }
+        },
+        literal.value);
+}
+
 [[nodiscard]] inline auto try_build_deferred_scalar_binding(const std::string& name,
                                                             const Expr& value, LowerContext& ctx,
                                                             int& counter)
@@ -204,6 +237,25 @@ struct DeferredWrap {
         }
     }
 
+    // The default's type is checked against the column's, statically: whether
+    // the table has a row must not decide whether the program is accepted.
+    if (const auto* literal =
+            fallback.has_value() ? std::get_if<ir::Literal>(&fallback->node) : nullptr;
+        literal != nullptr) {
+        const ir::SchemaInfo schema = ir::infer_schema(*plan.value(), ctx.source_schemas);
+        const ir::SchemaField* field = nullptr;
+        if (column.has_value()) {
+            field = schema.find(*column);
+        } else if (schema.is_known() && schema.fields().size() == 1) {
+            field = &schema.fields().front();
+        }
+        if (field != nullptr && field->type.has_value() &&
+            !default_fits_column(*literal, *field->type)) {
+            return Ret{std::unexpected("scalar let '" + name +
+                                       "': scalar(): the default must have the column's type")};
+        }
+    }
+
     std::string tmp = "__ibex_scalar_src_" + std::to_string(counter++);
     ir::Expr residual{.node = ir::ColumnRef{.name = tmp, .lexical = true}};
     // Rebuild the wrapper layers inside-out.
@@ -217,10 +269,32 @@ struct DeferredWrap {
         residual = ir::Expr{.node = std::move(call)};
     }
 
+    // `scalar(t, c)` reads only `c`: the plan keeps only it, so the other
+    // columns' poison is not collected (SPEC.md 7.1, "Bindings").
+    ir::NodePtr source_plan = std::move(plan.value());
+    if (column.has_value()) {
+        std::uint64_t max_id = 0;
+        const auto walk = [&](const auto& self, const ir::Node& node) -> void {
+            max_id = std::max(max_id, node.id().value);
+            for (const auto& child : node.children()) {
+                if (child != nullptr) {
+                    self(self, *child);
+                }
+            }
+        };
+        walk(walk, *source_plan);
+        auto project = std::make_unique<ir::ProjectNode>(
+            ir::NodeId{max_id + 1}, std::vector<ir::ColumnRef>{ir::ColumnRef{.name = *column}});
+        project->add_child(std::move(source_plan));
+        source_plan = std::move(project);
+    }
+    // Marked as a statement's plan is: its fields keep the poison the
+    // extraction does not read.
+    ir::mark_poison_carrying(*source_plan);
     ir::DeferredScalarBinding binding;
     binding.name = name;
     binding.sources.push_back(ir::DeferredScalarSource{.tmp_name = std::move(tmp),
-                                                       .plan = std::move(plan.value()),
+                                                       .plan = std::move(source_plan),
                                                        .column = std::move(column),
                                                        .fallback = std::move(fallback)});
     binding.value = std::move(residual);

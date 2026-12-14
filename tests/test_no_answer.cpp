@@ -226,6 +226,10 @@ TEST_CASE("an aggregate stays bare unless every read and the column are covered"
     CHECK(one_warning_about(
         "t[select { _aggregate = min(x) }, by g][update { b = coalesce(_aggregate, 0) }];",
         "min(x)"));
+    // Even one spelled exactly like a temporary: provenance is recorded by
+    // the lowering, not read off the name.
+    CHECK(one_warning_about(
+        "t[select { _agg0 = min(x) }, by g][update { z = coalesce(_agg0, 0) }];", "min(x)"));
 }
 
 TEST_CASE("a preflight takes unknown columns to be present", "[no_answer]") {

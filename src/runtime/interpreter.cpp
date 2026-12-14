@@ -920,26 +920,40 @@ auto extract_scalar(const Table& table, const std::string& column, bool zero_row
 auto extract_scalar_or(const Table& table, const std::string& column, bool zero_rows_is_null,
                        const ir::Expr* fallback, const ScalarRegistry* scalars,
                        const ExternRegistry* externs) -> std::expected<ScalarValue, std::string> {
-    if (fallback == nullptr || table.rows() != 0) {
+    if (fallback == nullptr) {
         return extract_scalar(table, column, zero_rows_is_null);
     }
     const auto* entry = table.find_entry(column);
     if (entry == nullptr || entry->column == nullptr) {
         return std::unexpected("column not found: " + column);
     }
-    if (ir::is_panic_call(*fallback)) {
+    const bool panics = ir::is_panic_call(*fallback);
+    const auto* call = std::get_if<ir::CallExpr>(&fallback->node);
+    const bool null_default = call != nullptr && call->callee == "__null";
+    // A default of the wrong type is an error whether or not the table has
+    // a row: the data must not decide whether the program is accepted.
+    std::optional<ScalarValue> fitted;
+    if (!panics && !null_default) {
+        auto value = evaluate_scalar_expr(*fallback, scalars, externs);
+        if (!value) {
+            return value;
+        }
+        auto fit = fit_scalar_default(table, column, std::move(*value));
+        if (!fit) {
+            return fit;
+        }
+        fitted = std::move(*fit);
+    }
+    if (table.rows() != 0) {
+        return extract_scalar(table, column, zero_rows_is_null);
+    }
+    if (panics) {
         return std::unexpected(panic_error(ir::panic_message(*fallback)));
     }
-    const NullScalar null = null_of_column(*entry->column);
-    if (const auto* call = std::get_if<ir::CallExpr>(&fallback->node);
-        call != nullptr && call->callee == "__null") {
-        return ScalarValue{null};
+    if (null_default) {
+        return ScalarValue{null_of_column(*entry->column)};
     }
-    auto value = evaluate_scalar_expr(*fallback, scalars, externs);
-    if (!value) {
-        return value;
-    }
-    return fit_scalar_default(table, column, std::move(*value));
+    return std::move(*fitted);
 }
 
 auto fit_scalar_default(const Table& table, const std::string& column, ScalarValue value)

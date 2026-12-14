@@ -330,6 +330,12 @@ TEST_CASE("default = on scalar() covers a table with no row", "[default][scalar]
         "let a = scalar(t[filter x > 5], x, default = \"s\");\nt[update { a = ^a }];");
     REQUIRE_FALSE(mistyped.has_value());
     CHECK(mistyped.error().find("default") != std::string::npos);
+    // Also when the table has a row: the data does not decide the type check.
+    auto mistyped_with_row = run_with_scalars(
+        std::string(kSmall) +
+        "let a = scalar(t[filter x > 2], x, default = \"s\");\nt[update { a = ^a }];");
+    REQUIRE_FALSE(mistyped_with_row.has_value());
+    CHECK(mistyped_with_row.error().find("default") != std::string::npos);
 }
 
 TEST_CASE("default = on the Decimal and Date casts", "[default][cast]") {

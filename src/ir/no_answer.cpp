@@ -203,7 +203,8 @@ class Checker {
    private:
     /// Whether the node above reads `alias` only inside a `coalesce` that
     /// gives it a fallback: how `f(.., default = d)` reaches an aggregate.
-    static auto covered_above(const Node* parent, const std::string& alias) -> bool {
+    static auto covered_above(const Node* parent, const std::string& alias, bool temporary)
+        -> bool {
         if (parent == nullptr || parent->kind() != NodeKind::Update) {
             return false;
         }
@@ -259,12 +260,9 @@ class Checker {
                 },
                 expr.node);
         };
-        // The lowering's temporaries are `_agg` and a number; a column the
-        // user named `_aggregate` is theirs. A guarded update overwrites only
-        // the rows it selects.
-        const bool temporary =
-            alias.size() > 4 && alias.starts_with("_agg") &&
-            std::ranges::all_of(alias.substr(4), [](char c) { return c >= '0' && c <= '9'; });
+        // The lowering marks its temporaries (`AggSpec::temporary`); a
+        // column the user named like one is theirs. A guarded update
+        // overwrites only the rows it selects.
         bool hidden = temporary;
         for (const auto& field : update.fields()) {
             scan(scan, field.expr);
@@ -283,7 +281,7 @@ class Checker {
         const bool non_empty = grouped || min_row_count(child, *sources_) >= 1;
         for (const auto& agg : aggregations) {
             const Needs needs = requirement(aggregate_name(agg.func));
-            if (needs == Needs::None || covered_above(parent, agg.alias)) {
+            if (needs == Needs::None || covered_above(parent, agg.alias, agg.temporary)) {
                 continue;
             }
             const std::string column = shown(agg.column.name);

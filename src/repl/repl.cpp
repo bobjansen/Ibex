@@ -3585,12 +3585,42 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
             if (call->args.size() != 1 && call->args.size() != 2) {
                 return std::unexpected("scalar() expects (table) or (table, column)");
             }
-            auto table =
-                eval_table_expr(*call->args[0], tables, lazy_tables, scalars, columns, models,
-                                functions, compile_time_lists, extern_decls, externs);
+            // `default =` takes what lowering takes, checked before anything is
+            // evaluated: a literal (a negated number too), `null` or
+            // `panic("..")` (parser::try_build_deferred_scalar_binding).
+            for (const auto& named : call->named_args) {
+                if (named.name != "default" || named.value == nullptr) {
+                    return std::unexpected("scalar() takes no '" + named.name + " =' argument");
+                }
+                const parser::Expr& given = *named.value;
+                const auto* given_call = std::get_if<parser::CallExpr>(&given.node);
+                const bool is_null = given_call != nullptr && given_call->callee == "__null" &&
+                                     given_call->args.empty() && given_call->named_args.empty();
+                if (!parser::ir_literal_from_ast(given).has_value() &&
+                    !parser::negated_literal_from_ast(given).has_value() && !is_null &&
+                    !parser::panic_message_from_ast(given).has_value()) {
+                    return std::unexpected(
+                        "scalar()'s 'default =' must be a literal, null or panic(\"..\")");
+                }
+            }
+            // The table keeps its poison: the extraction collects only what it
+            // reads (SPEC.md 7.1, "Bindings").
+            auto table = [&] {
+                const KeepPoisonOf keep_poison(*call->args[0]);
+                return eval_table_expr(*call->args[0], tables, lazy_tables, scalars, columns,
+                                       models, functions, compile_time_lists, extern_decls,
+                                       externs);
+            }();
             if (!table) {
                 return std::unexpected(table.error());
             }
+            // A row that may not exist, or whose place is unknown, decides
+            // which row is read.
+            if (auto error = runtime::collect_columns_poison(
+                    *table, {ir::kRowPoisonColumn, ir::kUnplacedColumn}, false)) {
+                return std::unexpected(std::move(*error));
+            }
+            runtime::strip_row_poison_column(*table);
             // One-argument form: the table must have exactly one column, and an
             // empty result yields null (SPEC 5.7 / 12.2) rather than erroring.
             std::string column_name;
@@ -3607,10 +3637,33 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                 }
                 column_name = std::move(*named);
             }
+            if (auto error = runtime::collect_columns_poison(*table, {column_name}, false)) {
+                return std::unexpected(std::move(*error));
+            }
             // `default = d`: the value for a table with no row.
             const auto defaulted = std::ranges::find_if(
                 call->named_args,
                 [](const parser::NamedArg& named) { return named.name == "default"; });
+            // A default of the wrong type is an error whether or not the
+            // table has a row: the data must not decide that.
+            if (defaulted != call->named_args.end() && table->rows() != 0) {
+                const auto* given = std::get_if<parser::CallExpr>(&defaulted->value->node);
+                const bool panics = given != nullptr && given->callee == "panic";
+                const bool null_default = given != nullptr && given->callee == "__null";
+                if (!panics && !null_default) {
+                    auto value = eval_scalar_expr(*defaulted->value, tables, lazy_tables, scalars,
+                                                  columns, models, functions, compile_time_lists,
+                                                  extern_decls, externs);
+                    if (!value) {
+                        return std::unexpected(value.error());
+                    }
+                    if (auto fit = runtime::fit_scalar_default(table.value(), column_name,
+                                                               std::move(*value));
+                        !fit) {
+                        return std::unexpected(fit.error());
+                    }
+                }
+            }
             if (defaulted != call->named_args.end() && table->rows() == 0) {
                 const auto* given = std::get_if<parser::CallExpr>(&defaulted->value->node);
                 if (given != nullptr && given->callee == "panic" && given->args.size() == 1) {

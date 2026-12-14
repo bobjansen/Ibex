@@ -6230,7 +6230,12 @@ class Lowerer {
         robin_hood::unordered_map<std::string, bool> temp_columns;
         std::size_t temp_counter = 0;
 
-        auto make_temp = [&] -> std::string { return "_agg" + std::to_string(temp_counter++); };
+        robin_hood::unordered_set<std::string> temp_names;
+        auto make_temp = [&] -> std::string {
+            auto name = "_agg" + std::to_string(temp_counter++);
+            temp_names.insert(name);
+            return name;
+        };
 
         std::function<const IdentifierExpr*(const Expr&)> extract_column_ident;
         extract_column_ident = [&](const Expr& expr) -> const IdentifierExpr* {
@@ -6698,6 +6703,11 @@ class Lowerer {
             node = std::move(preagg);
         }
 
+        // Provenance is recorded, not read off a spelling: a user's column
+        // may be named like a temporary.
+        for (auto& spec : aggs) {
+            spec.temporary = temp_names.contains(spec.alias);
+        }
         auto aggregate = builder_.aggregate(std::move(group_by), std::move(aggs));
         aggregate->add_child(std::move(node));
         node = std::move(aggregate);
@@ -6881,7 +6891,12 @@ class Lowerer {
         LoweredAggList lowered;
         std::size_t temp_counter = 0;
 
-        auto make_temp = [&] -> std::string { return "_agg" + std::to_string(temp_counter++); };
+        robin_hood::unordered_set<std::string> temp_names;
+        auto make_temp = [&] -> std::string {
+            auto name = "_agg" + std::to_string(temp_counter++);
+            temp_names.insert(name);
+            return name;
+        };
 
         std::function<const IdentifierExpr*(const Expr&)> extract_column_ident;
         extract_column_ident = [&](const Expr& expr) -> const IdentifierExpr* {
@@ -7113,6 +7128,9 @@ class Lowerer {
             lowered.aggs.push_back(ir::AggSpec{.func = func.value(),
                                                .column = {.name = std::move(column_name.value())},
                                                .alias = field.name});
+        }
+        for (auto& spec : lowered.aggs) {
+            spec.temporary = temp_names.contains(spec.alias);
         }
         return lowered;
     }

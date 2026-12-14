@@ -668,6 +668,10 @@ struct AggSpec {
     /// pass that reads, renames or demands an aggregate's input column must
     /// treat this one the same way.
     ColumnRef paired{};
+    /// Set by lowering when `alias` is its own temporary (`f(..,
+    /// default = d)` reads one inside a `coalesce`, and a projection drops
+    /// it): the user never sees it. A column the user named so is not one.
+    bool temporary = false;
 };
 
 /// Rename specification: maps an old column name to a new column name.

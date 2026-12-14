@@ -3349,6 +3349,93 @@ auto eval_over_rows(const ir::Expr& expr, const Table& input, RowRange range,
     return RowsValue{.column = std::move(*some), .by_row = false};
 }
 
+/// The rows of a `case` whose output is an Int64, Double or Bool column and
+/// each of whose evaluated arms is a column of exactly that type, written in
+/// place: no per-cell `ScalarValue`. Nullopt for any other shape (a
+/// conversion between arm and output types, strings, decimals, ...), which the
+/// general loop handles.
+auto assemble_case_direct(const ColumnValue& typed, std::size_t n,
+                          const std::vector<std::size_t>& arm_of,
+                          const std::vector<std::size_t>& position,
+                          const std::vector<std::optional<RowsValue>>& values,
+                          const std::vector<std::optional<PanicSiteId>>& panic_arms)
+    -> std::optional<ComputedColumn> {
+    const bool supported = std::holds_alternative<Column<std::int64_t>>(typed) ||
+                           std::holds_alternative<Column<double>>(typed) ||
+                           std::holds_alternative<Column<bool>>(typed);
+    if (!supported || std::ranges::any_of(values, [&](const std::optional<RowsValue>& value) {
+            return value.has_value() && deref_col(value->column).index() != typed.index();
+        })) {
+        return std::nullopt;
+    }
+    return std::visit(
+        [&](const auto& like) -> std::optional<ComputedColumn> {
+            using Col = std::decay_t<decltype(like)>;
+            if constexpr (!std::is_same_v<Col, Column<std::int64_t>> &&
+                          !std::is_same_v<Col, Column<double>> &&
+                          !std::is_same_v<Col, Column<bool>>) {
+                return std::nullopt;
+            } else {
+                using Value = Col::value_type;
+                ValidityBitmap validity(n, true);
+                bool any_null = false;
+                PoisonSet poisoned;
+                Col out = [&] {
+                    if constexpr (std::is_same_v<Col, Column<bool>>) {
+                        return Col(n, false);
+                    } else {
+                        Col fresh;
+                        fresh.resize_for_overwrite(n);
+                        return fresh;
+                    }
+                }();
+                out.set_meta(like.meta());
+                // Reads arm `arm`'s value for output row `row`; nullopt when null.
+                const auto read = [&](std::size_t arm, std::size_t row) -> std::optional<Value> {
+                    const auto& taken = values[arm];
+                    if (!taken.has_value()) {
+                        return std::nullopt;
+                    }
+                    const std::size_t at =
+                        taken->column.offset + (taken->by_row ? row : position[row]);
+                    if (const auto* valid = taken->column.get_validity();
+                        valid != nullptr && !(*valid)[at]) {
+                        return std::nullopt;
+                    }
+                    const auto& source = std::get<Col>(deref_col(taken->column));
+                    if constexpr (std::is_same_v<Col, Column<std::int64_t>>) {
+                        return source.integer_view()[at];
+                    } else {
+                        return static_cast<Value>(source[at]);
+                    }
+                };
+                for (std::size_t row = 0; row < n; ++row) {
+                    const std::size_t arm = arm_of[row];
+                    if (const auto site = panic_arms[arm]) {
+                        poisoned.rows.push_back(static_cast<runtime::PoisonRow>(row));
+                        poisoned.sites.push_back(*site);
+                    }
+                    const auto value = read(arm, row);
+                    if constexpr (std::is_same_v<Col, Column<bool>>) {
+                        out[row] = value.value_or(false);
+                    } else {
+                        out.data()[row] = value.value_or(Value{});
+                    }
+                    if (!value.has_value()) {
+                        validity.set(row, false);
+                        any_null = true;
+                    }
+                }
+                return ComputedColumn{
+                    .column = std::move(out),
+                    .validity = Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)}
+                                                  : std::nullopt,
+                                         poison::make(std::move(poisoned)))};
+            }
+        },
+        typed);
+}
+
 // `case` over columns. Arms are tried in order, and a row's later conditions
 // and untaken values are never evaluated -- each condition runs over the rows
 // no earlier arm took, each value over the rows that take it -- so an arm a
@@ -3371,6 +3458,33 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
             return std::unexpected(condition.error());
         }
         std::vector<std::size_t> still_open;
+        if (const auto* bools = std::get_if<Column<bool>>(&deref_col(condition->column))) {
+            // The common shape: a Bool column, read in place.
+            const auto* valid = condition->column.get_validity();
+            const std::size_t offset = condition->column.offset;
+            const auto matches = [&](std::size_t p) {
+                const std::size_t at = offset + (condition->by_row ? open[p] : p);
+                return (valid == nullptr || (*valid)[at]) && (*bools)[at];
+            };
+            std::size_t first = 0;
+            while (first < open.size() && !matches(first)) {
+                ++first;
+            }
+            if (first == open.size()) {
+                continue;  // no row takes this arm (a guard that never fires)
+            }
+            still_open.reserve(open.size());
+            for (std::size_t p = 0; p < open.size(); ++p) {
+                const std::size_t at = offset + (condition->by_row ? open[p] : p);
+                if ((valid == nullptr || (*valid)[at]) && (*bools)[at]) {
+                    arm_of[open[p]] = arm;
+                } else {
+                    still_open.push_back(open[p]);
+                }
+            }
+            open = std::move(still_open);
+            continue;
+        }
         for (std::size_t p = 0; p < open.size(); ++p) {
             const auto value = cell_value(condition->column, condition->by_row ? open[p] : p);
             // A null condition does not match (three-valued logic).
@@ -3384,6 +3498,36 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
             }
         }
         open = std::move(still_open);
+    }
+
+    // Every row takes the else arm (no condition matched): the case is that
+    // arm, over the whole range.
+    if (open.size() == n && n > 0 && !is_null_call(*call.args.back()) &&
+        !ir::is_panic_call(*call.args.back())) {
+        auto evaluated = eval_over_rows(*call.args.back(), input, range, open, ctx);
+        if (!evaluated) {
+            return std::unexpected(evaluated.error());
+        }
+        auto column = typed_column_for(type, expr, input, ctx.scalars);
+        if (!column) {
+            return std::unexpected(column.error());
+        }
+        if (auto* owned = std::get_if<ColumnValue>(&evaluated->column.data);
+            owned != nullptr && evaluated->column.offset == 0 &&
+            owned->index() == column->index() && evaluated->column.validity == nullptr) {
+            // Computed for this range alone, of the case's own type: taken as
+            // is. Its nulls only, as the general assembly reads them.
+            Nullness validity = std::move(evaluated->column.owned_validity);
+            validity.poison = nullptr;
+            return ComputedColumn{.column = std::move(*owned), .validity = std::move(validity)};
+        }
+        std::vector<std::optional<RowsValue>> values(arms + 1);
+        values[arms] = std::move(*evaluated);
+        const std::vector<std::optional<PanicSiteId>> no_panics(arms + 1);
+        if (auto direct = assemble_case_direct(*column, n, arm_of, {}, values, no_panics)) {
+            return std::move(*direct);
+        }
+        // Another shape: the general assembly below re-evaluates the arm.
     }
 
     // Each arm's rows, and each row's position among them.
@@ -3416,6 +3560,9 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     auto column = typed_column_for(type, expr, input, ctx.scalars);
     if (!column) {
         return std::unexpected(column.error());
+    }
+    if (auto direct = assemble_case_direct(*column, n, arm_of, position, values, panic_arms)) {
+        return std::move(*direct);
     }
     std::visit([&](auto& col) { col.reserve(n); }, *column);
     ValidityBitmap validity(n, true);

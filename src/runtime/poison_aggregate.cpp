@@ -42,6 +42,30 @@ auto first_panic(const PoisonPtr& poison) -> std::string {
     return panic_error(panic_site(poison->sites.front()).message);
 }
 
+/// Overwrites each listed group's result (alias -> group -> panic) with a
+/// poisoned null.
+auto poison_results(const std::map<std::string, std::map<std::size_t, PanicSiteId>>& poisoned,
+                    Table& output) -> std::expected<void, std::string> {
+    for (const auto& [alias, sites] : poisoned) {
+        const auto idx = output.index.find(alias);
+        if (idx == output.index.end()) {
+            return std::unexpected("aggregate: result column '" + alias + "' not found");
+        }
+        auto& validity = output.columns[idx->second].validity;
+        if (!validity.has_value()) {
+            validity.emplace(output.rows(), true);
+        }
+        PoisonSet set;
+        for (const auto& [group, site] : sites) {
+            validity->set(group, false);
+            set.rows.push_back(static_cast<runtime::PoisonRow>(group));
+            set.sites.push_back(site);
+        }
+        poison::add(validity.poison, poison::make(std::move(set)));
+    }
+    return {};
+}
+
 }  // namespace
 
 auto poison_aggregate_groups(const Table& input, const std::vector<ir::ColumnRef>& group_by,
@@ -161,24 +185,61 @@ auto poison_aggregate_groups(const Table& input, const std::vector<ir::ColumnRef
             }
         }
     }
-    for (auto& [alias, sites] : poisoned) {
-        const auto idx = output.index.find(alias);
-        if (idx == output.index.end()) {
-            return std::unexpected("aggregate: result column '" + alias + "' not found");
+    return poison_results(poisoned, output);
+}
+
+auto poison_aggregate_recorded(const std::vector<RecordedAggregatePoison>& recorded,
+                               const std::vector<ir::ColumnRef>& group_by,
+                               const std::vector<ir::AggSpec>& aggregations, Table& output)
+    -> std::expected<void, std::string> {
+    std::vector<const ColumnEntry*> out_keys;
+    for (const auto& key : group_by) {
+        const auto* out = output.find_entry(key.name);
+        if (out == nullptr) {
+            return std::unexpected("aggregate: key column '" + key.name + "' not found");
         }
-        auto& validity = output.columns[idx->second].validity;
-        if (!validity.has_value()) {
-            validity.emplace(output.rows(), true);
-        }
-        PoisonSet set;
-        for (const auto& [group, site] : sites) {
-            validity->set(group, false);
-            set.rows.push_back(static_cast<runtime::PoisonRow>(group));
-            set.sites.push_back(site);
-        }
-        poison::add(validity.poison, poison::make(std::move(set)));
+        out_keys.push_back(out);
     }
-    return {};
+    // As `poison_aggregate_groups`, from the rows the input stream recorded
+    // instead of from the whole input.
+    const auto find_group = [&](const std::vector<ScalarValue>& key) -> std::optional<std::size_t> {
+        if (group_by.empty()) {
+            return output.rows() == 1 ? std::optional<std::size_t>{0} : std::nullopt;
+        }
+        for (std::size_t g = 0; g < output.rows(); ++g) {
+            bool same = true;
+            for (std::size_t k = 0; k < out_keys.size() && same; ++k) {
+                same = cell(*out_keys[k], g) == key[k];
+            }
+            if (same) {
+                return g;
+            }
+        }
+        return std::nullopt;
+    };
+    std::map<std::string, std::map<std::size_t, PanicSiteId>> poisoned;
+    for (const auto& spec : aggregations) {
+        for (const auto* column : {&spec.column, &spec.paired}) {
+            if (column->name.empty()) {
+                continue;
+            }
+            std::optional<PanicSiteId> first;
+            for (const auto& row : recorded) {
+                if (row.column != column->name) {
+                    continue;
+                }
+                if (!first.has_value()) {
+                    first = row.site;
+                }
+                const auto group = find_group(row.key);
+                if (!group.has_value()) {
+                    return std::unexpected(panic_error(panic_site(*first).message));
+                }
+                poisoned[spec.alias].emplace(*group, row.site);
+            }
+        }
+    }
+    return poison_results(poisoned, output);
 }
 
 namespace {

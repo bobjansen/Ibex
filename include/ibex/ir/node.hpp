@@ -1057,11 +1057,21 @@ class AggregateNode final : public Node {
     /// belongs to (rule P5) instead of reading the row as a null.
     [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
     void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+    /// Set by `mark_poison_carrying` when a key column may be poisoned: the
+    /// runtime then needs the whole input to place a row whose key is
+    /// unknown (`aggregate_with_poisoned_keys`). Otherwise a carrying
+    /// aggregate streams, deciding per chunk which groups a poisoned row
+    /// poisons.
+    [[nodiscard]] auto keys_may_hold_poison() const noexcept -> bool {
+        return keys_may_hold_poison_;
+    }
+    void set_keys_may_hold_poison(bool may) noexcept { keys_may_hold_poison_ = may; }
 
    private:
     std::vector<ColumnRef> group_by_;
     std::vector<AggSpec> aggregations_;
     bool carry_poison_ = false;
+    bool keys_may_hold_poison_ = false;
 };
 
 /// Update node: adds or replaces columns while retaining all existing ones.

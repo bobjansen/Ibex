@@ -3694,6 +3694,76 @@ TEST_CASE("A case evaluates an arm only for the rows that take it", "[interprete
     CHECK(std::vector<std::int64_t>(v.begin(), v.end()) == std::vector<std::int64_t>{0, 7, 0});
 }
 
+TEST_CASE("A case over columns keeps the nulls of its arms and conditions",
+          "[interpreter][case]") {
+    // Computed arms, so the case is assembled from evaluated columns: a null
+    // in a taken arm is a null result, a null condition does not match, and
+    // a case every row of which takes `else` is that arm, nulls included.
+    runtime::TableRegistry registry;
+    runtime::Table table;
+    table.add_column("x", Column<std::int64_t>{1, 2, 3, 4},
+                     runtime::ValidityBitmap{true, false, true, true});
+    table.add_column("c", Column<bool>{true, true, false, true},
+                     runtime::ValidityBitmap{true, true, true, false});
+    table.add_column("y", Column<double>{0.5, 1.5, 2.5, 3.5},
+                     runtime::ValidityBitmap{true, true, false, true});
+    registry.emplace("t", table);
+
+    auto result = runtime::interpret(
+        *require_ir("t[update { i = case { c => x + 0, else => x * 10 },"
+                    " d = case { c => y * 2.0, else => y + 0.0 },"
+                    " b = case { c => x > 1, else => y > 1.0 },"
+                    " ei = case { x > 100 => 0, else => x + 1 },"
+                    " eb = case { x > 100 => false, else => y > 1.0 },"
+                    " nc = case { x > 1 => y + 0.0, else => y * 10.0 } }];"),
+        registry);
+    REQUIRE(result.has_value());
+    const auto valid = [&](const char* name) {
+        const auto* entry = result->find_entry(name);
+        REQUIRE(entry != nullptr);
+        std::vector<bool> out;
+        for (std::size_t row = 0; row < 4; ++row) {
+            out.push_back(!entry->validity.has_value() || (*entry->validity)[row]);
+        }
+        return out;
+    };
+    const auto& i = std::get<Column<std::int64_t>>(*result->find("i"));
+    CHECK(valid("i") == std::vector<bool>{true, false, true, true});
+    CHECK(i[0] == 1);
+    CHECK(i[2] == 30);
+    CHECK(i[3] == 40);  // a null condition does not match: else
+
+    const auto& d = std::get<Column<double>>(*result->find("d"));
+    CHECK(valid("d") == std::vector<bool>{true, true, false, true});
+    CHECK(d[0] == 1.0);
+    CHECK(d[1] == 3.0);
+    CHECK(d[3] == 3.5);
+
+    const auto& b = std::get<Column<bool>>(*result->find("b"));
+    CHECK(valid("b") == std::vector<bool>{true, false, false, true});
+    CHECK(!b[0]);
+    CHECK(b[3]);
+
+    const auto& ei = std::get<Column<std::int64_t>>(*result->find("ei"));
+    CHECK(valid("ei") == std::vector<bool>{true, false, true, true});
+    CHECK(ei[0] == 2);
+    CHECK(ei[2] == 4);
+    CHECK(ei[3] == 5);
+
+    const auto& eb = std::get<Column<bool>>(*result->find("eb"));
+    CHECK(valid("eb") == std::vector<bool>{true, true, false, true});
+    CHECK(!eb[0]);
+    CHECK(eb[1]);
+    CHECK(eb[3]);
+
+    // `x > 1` is null where x is: that row takes else.
+    const auto& nc = std::get<Column<double>>(*result->find("nc"));
+    CHECK(valid("nc") == std::vector<bool>{true, true, false, true});
+    CHECK(nc[0] == 5.0);
+    CHECK(nc[1] == 15.0);
+    CHECK(nc[3] == 3.5);
+}
+
 TEST_CASE("Every case arm is type-checked, the else arm included", "[interpreter][case][types]") {
     // A case is well typed or rejected before any row runs, whichever arm the
     // data would take: the else arm used to escape the check.

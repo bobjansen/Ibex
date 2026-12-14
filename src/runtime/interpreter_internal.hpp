@@ -1790,6 +1790,19 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
                                            const std::vector<ir::ColumnRef>& group_by,
                                            const std::vector<ir::AggSpec>& aggregations,
                                            Table& output) -> std::expected<void, std::string>;
+/// A poisoned cell an aggregate's input stream passed on: the row's key
+/// values, the column it is in, and its panic. In row order.
+struct RecordedAggregatePoison {
+    std::vector<ScalarValue> key;
+    std::string column;
+    PanicSiteId site;
+};
+/// `poison_aggregate_groups` over the poisoned cells a stream recorded, for
+/// aggregations that read every row of a group (not `first`/`last`).
+[[nodiscard]] auto poison_aggregate_recorded(const std::vector<RecordedAggregatePoison>& recorded,
+                                             const std::vector<ir::ColumnRef>& group_by,
+                                             const std::vector<ir::AggSpec>& aggregations,
+                                             Table& output) -> std::expected<void, std::string>;
 /// An aggregate some of whose rows have a poisoned key (SPEC.md 7.1,
 /// "Keys"), or nullopt when none has. Such a row may belong to any group that
 /// agrees with it on its known keys, whose results are poisoned, or to a group

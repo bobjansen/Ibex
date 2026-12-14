@@ -559,13 +559,15 @@ class ChunkedUpdateOperator final : public Operator {
     const ExecutionContext* exec_;
 };
 
-/// Collects the row poison (`ir::kRowPoisonColumn`) of each chunk its child
-/// passes on, then drops the hidden column: a `CollectPoisonNode` of row
-/// poison alone, such as the one above a `head` whose kept rows may not
-/// exist.
-class ChunkedCollectRowPoisonOperator final : public Operator {
+/// An unconditional `CollectPoisonNode`, chunk by chunk: collects the named
+/// columns (every column, for `all`) of each chunk its child passes on and
+/// drops the hidden columns it spent. Chunks arrive in row order, so the first
+/// poisoned chunk holds the poisoned row a whole-table collection reports.
+class ChunkedCollectPoisonOperator final : public Operator {
    public:
-    explicit ChunkedCollectRowPoisonOperator(OperatorPtr child) : child_(std::move(child)) {}
+    ChunkedCollectPoisonOperator(OperatorPtr child, const std::vector<std::string>* columns,
+                                 bool all)
+        : child_(std::move(child)), columns_(columns), all_(all) {}
 
     [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
         auto chunk_res = child_->next();
@@ -578,17 +580,16 @@ class ChunkedCollectRowPoisonOperator final : public Operator {
         Chunk chunk = std::move(*chunk_res.value());
         const auto identity = chunk_identity_of(chunk);
         Table table = chunk_to_table(std::move(chunk));
-        if (const auto* rows = table.find_entry(ir::kRowPoisonColumn)) {
-            if (auto error = collect_poison(rows->validity)) {
-                return std::unexpected(std::move(*error));
-            }
-            strip_row_poison_column(table);
+        if (auto error = collect_poison_node(table, *columns_, all_, {})) {
+            return std::unexpected(std::move(*error));
         }
         return std::optional<Chunk>{table_to_chunk(std::move(table), identity)};
     }
 
    private:
     OperatorPtr child_;
+    const std::vector<std::string>* columns_;
+    bool all_;
 };
 
 class ChunkedHeadOperator final : public Operator {
@@ -1014,8 +1015,9 @@ auto build_physical_head(const ir::Node& node, const TableRegistry& registry,
                                                  &head.group_by());
 }
 
-auto make_collect_row_poison_operator(OperatorPtr child) -> OperatorPtr {
-    return std::make_unique<ChunkedCollectRowPoisonOperator>(std::move(child));
+auto make_collect_poison_operator(OperatorPtr child, const std::vector<std::string>* columns,
+                                  bool all) -> OperatorPtr {
+    return std::make_unique<ChunkedCollectPoisonOperator>(std::move(child), columns, all);
 }
 
 /// Build a `FilterHead` / `FilterTail` breaker (fused `Head(Filter(x))` /

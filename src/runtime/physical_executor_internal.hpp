@@ -55,9 +55,12 @@ namespace physical_executor_detail {
                                        const ExecutionContext& exec, ModelResult* model_out)
     -> std::expected<OperatorPtr, std::string>;
 
-/// Streams `child`, collecting each chunk's row poison (`ir::kRowPoisonColumn`)
-/// and dropping the hidden column: a `CollectPoisonNode` of row poison alone.
-[[nodiscard]] auto make_collect_row_poison_operator(OperatorPtr child) -> OperatorPtr;
+/// Streams `child`, collecting each chunk's poison in `columns` (every column,
+/// for `all`) and dropping the hidden columns it spent: an unconditional
+/// `CollectPoisonNode`. `columns` must outlive the operator (the node's).
+[[nodiscard]] auto make_collect_poison_operator(OperatorPtr child,
+                                                const std::vector<std::string>* columns, bool all)
+    -> OperatorPtr;
 
 [[nodiscard]] auto build_physical_tail(const ir::Node& node, const TableRegistry& registry,
                                        const ScalarRegistry* scalars, const ExternRegistry* externs,

@@ -1598,10 +1598,13 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             if (!resample) {
                 // A poisoned key (not collected under it): every result, the
                 // keys and the group that may not exist (SPEC.md 7.1, "Keys").
-                const auto& aggregate = node_cast<AggregateNode>(node);
-                if (std::ranges::any_of(aggregate.group_by(), [&](const ColumnRef& key) {
+                auto& aggregate = node_cast<AggregateNode>(node);
+                const bool keyed_poison =
+                    std::ranges::any_of(aggregate.group_by(), [&](const ColumnRef& key) {
                         return input.contains(key.name);
-                    })) {
+                    });
+                aggregate.set_keys_may_hold_poison(keyed_poison);
+                if (keyed_poison) {
                     for (const auto& key : aggregate.group_by()) {
                         out.insert(key.name);
                     }

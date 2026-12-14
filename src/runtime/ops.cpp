@@ -369,6 +369,8 @@ auto aggregate(const runtime::Table& t, const std::vector<std::string>& group_by
                                               }) ||
                           std::ranges::any_of(group_by, poisoned_column);
     ir::node_cast<ir::AggregateNode>(*agg_node).set_carry_poison(poisoned);
+    ir::node_cast<ir::AggregateNode>(*agg_node).set_keys_may_hold_poison(
+        std::ranges::any_of(group_by, poisoned_column));
     agg_node->add_child(std::move(scan_node));
     return delegate(std::move(agg_node), t);
 }

@@ -331,6 +331,25 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             return;
         }
 
+        case NodeKind::CollectPoison: {
+            // Reads only the columns it collects (and those of its
+            // condition); one that collects every column reads them all.
+            const auto& collect = node_cast<CollectPoisonNode>(node);
+            if (collect.all()) {
+                visit_children_widened(node, out);
+                return;
+            }
+            ColumnDemand below = need;
+            for (const auto& name : collect.columns()) {
+                below.add(name);
+            }
+            for (const auto& name : collect.when_any()) {
+                below.add(name);
+            }
+            visit_children(node, below, out);
+            return;
+        }
+
         case NodeKind::TopK: {
             const auto& topk = node_cast<TopKNode>(node);
             ColumnDemand below = need;

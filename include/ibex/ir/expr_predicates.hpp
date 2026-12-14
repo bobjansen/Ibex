@@ -125,6 +125,12 @@ struct BuiltinFunctionInfo {
 /// which every caller must treat as the conservative answer.
 [[nodiscard]] auto scalar_null_behavior(std::string_view name) -> std::optional<NullBehavior>;
 
+/// Whether an integer division (`%`, `floordiv`, `floormod`) by `divisor` can
+/// never meet a zero divisor, which makes the row null (SPEC.md §3, Arithmetic Type Rules), from
+/// the divisor's shape alone: a non-zero integer literal, or a float literal
+/// (a float `%` is `fmod`, never null). Anything else may be 0 somewhere.
+[[nodiscard]] auto divisor_never_zero(const Expr& divisor) -> bool;
+
 /// True for `panic("message")` as the parser builds it: a call of `panic`
 /// with one String literal argument.
 [[nodiscard]] auto is_panic_call(const Expr& expr) -> bool;

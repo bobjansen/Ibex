@@ -518,9 +518,39 @@ auto to_numeric_column(const ColumnValue& src, ExprType want) -> std::optional<C
 // in interpreter_internal.hpp for why it must not be an inline header variable.
 std::atomic<std::uint64_t> g_column_kernel_splices{0};
 
+/// Whether `expr` calls floordiv/floormod anywhere.
+auto contains_floor_division(const ir::Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& n) -> bool {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, ir::BinaryExpr> || std::is_same_v<T, ir::CompareExpr>) {
+                return contains_floor_division(*n.left) || contains_floor_division(*n.right);
+            } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
+                return contains_floor_division(*n.left) ||
+                       (n.right != nullptr && contains_floor_division(*n.right));
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                return contains_floor_division(*n.operand);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                return n.callee == "floordiv" || n.callee == "floormod" ||
+                       std::ranges::any_of(
+                           n.args, [](const auto& a) { return contains_floor_division(*a); }) ||
+                       std::ranges::any_of(n.named_args, [](const auto& na) {
+                           return contains_floor_division(*na.value);
+                       });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+/// `floor_nulls` is set when the spliced column may hold a floordiv/floormod
+/// zero-divisor null that `collect_expr_validity` would have to find: the
+/// floor kernel made nulls, or a floor call hides in another kernel's
+/// arguments.
 auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const ScalarRegistry* scalars,
                             std::vector<NumericUpdateNode>& nodes, std::vector<ColumnValue>& temps,
-                            RowRange range) -> std::optional<std::uint32_t> {
+                            RowRange range, bool& floor_nulls) -> std::optional<std::uint32_t> {
     const auto* call = std::get_if<ir::CallExpr>(&expr.node);
     if (call == nullptr || !call->named_args.empty()) {
         return std::nullopt;
@@ -567,7 +597,9 @@ auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const Scal
             case ScalarKernel::Like:
             case ScalarKernel::StringLength:
             case ScalarKernel::NumericCast:
-            case ScalarKernel::FloorDivMod:  // a zero divisor gives 0, not null
+            // A zero divisor's null, which `collect_expr_validity` adds for
+            // floordiv/floormod as it does for `%`.
+            case ScalarKernel::FloorDivMod:
                 return true;
             case ScalarKernel::FillNull:
             case ScalarKernel::Coalesce:
@@ -590,6 +622,20 @@ auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const Scal
     auto col = kernel(*kernel_call, input, input.rows(), ctx);
     if (!col.has_value()) {
         return std::nullopt;
+    }
+    // A floor kernel's validity carries its arguments' nulls too, so any
+    // validity counts; another kernel's arguments are searched for a floor call.
+    // (No kernel spliced today can hold one: a scalar kernel takes only columns
+    // and literals, and the column-only builtins have no kernel to splice. The
+    // search keeps a future one from hiding a floor null.)
+    const bool floor_argument =
+        std::ranges::any_of(kernel_call->args,
+                            [](const auto& arg) { return contains_floor_division(*arg); }) ||
+        std::ranges::any_of(kernel_call->named_args,
+                            [](const auto& arg) { return contains_floor_division(*arg.value); });
+    if (fn->scalar_kernel == ScalarKernel::FloorDivMod ? col->validity.has_value()
+                                                       : floor_argument) {
+        floor_nulls = true;
     }
     // No cast wrapper: keep the kernel's own numeric type; a bool result with no
     // cast is not a numeric leaf, so decline (the per-row path handles it).
@@ -626,16 +672,16 @@ auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const Scal
 auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
                                      const ScalarRegistry* scalars,
                                      std::vector<NumericUpdateNode>& nodes,
-                                     std::vector<ColumnValue>& temps, RowRange range)
-    -> std::optional<std::uint32_t> {
+                                     std::vector<ColumnValue>& temps, RowRange range,
+                                     bool& floor_nulls) -> std::optional<std::uint32_t> {
     if (const auto* bin = std::get_if<ir::BinaryExpr>(&expr.node)) {
-        auto left =
-            try_compile_numeric_update_expr(*bin->left, input, scalars, nodes, temps, range);
+        auto left = try_compile_numeric_update_expr(*bin->left, input, scalars, nodes, temps, range,
+                                                    floor_nulls);
         if (!left.has_value()) {
             return std::nullopt;
         }
-        auto right =
-            try_compile_numeric_update_expr(*bin->right, input, scalars, nodes, temps, range);
+        auto right = try_compile_numeric_update_expr(*bin->right, input, scalars, nodes, temps,
+                                                     range, floor_nulls);
         if (!right.has_value()) {
             return std::nullopt;
         }
@@ -664,8 +710,8 @@ auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
             return std::nullopt;
         }
 
-        auto child =
-            try_compile_numeric_update_expr(*call->args[0], input, scalars, nodes, temps, range);
+        auto child = try_compile_numeric_update_expr(*call->args[0], input, scalars, nodes, temps,
+                                                     range, floor_nulls);
         if (!child.has_value()) {
             return std::nullopt;
         }
@@ -687,7 +733,8 @@ auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
         if ((is_min || is_max) && call->args.size() >= 2 && call->named_args.empty()) {
             std::optional<std::uint32_t> acc;
             for (const auto& arg : call->args) {
-                auto a = try_compile_numeric_update_expr(*arg, input, scalars, nodes, temps, range);
+                auto a = try_compile_numeric_update_expr(*arg, input, scalars, nodes, temps, range,
+                                                         floor_nulls);
                 if (!a.has_value()) {
                     return std::nullopt;  // non-numeric arg (string/date/…): slow path
                 }
@@ -713,7 +760,7 @@ auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
         if (call->args.size() == 1 && call->named_args.empty()) {
             if (const auto fn = lookup_unary_math(call->callee); fn.has_value()) {
                 auto child = try_compile_numeric_update_expr(*call->args[0], input, scalars, nodes,
-                                                             temps, range);
+                                                             temps, range, floor_nulls);
                 if (!child.has_value()) {
                     return std::nullopt;
                 }
@@ -734,7 +781,7 @@ auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
         // A column-kernel call (e.g. `Int64(like(col, "pat"))`): evaluate it once
         // into a numeric column leaf rather than dropping the whole enclosing
         // expression to the per-row evaluator.
-        return try_splice_column_leaf(expr, input, scalars, nodes, temps, range);
+        return try_splice_column_leaf(expr, input, scalars, nodes, temps, range, floor_nulls);
     }
 
     auto operand = resolve_fast_operand(expr, input, scalars);
@@ -1291,8 +1338,13 @@ void reset_column_kernel_splice_count() {
 }
 
 auto try_fast_update_numeric_expr(const ir::Expr& expr, const Table& input, RowRange range,
-                                  ExprType output_kind, const ScalarRegistry* scalars)
-    -> std::optional<ColumnValue> {
+                                  ExprType output_kind, const ScalarRegistry* scalars,
+                                  bool* floor_nulls) -> std::optional<ColumnValue> {
+    // Possible unless the compiled tree below proves otherwise: the paths
+    // before it can evaluate a floor call through a materialised argument.
+    if (floor_nulls != nullptr) {
+        *floor_nulls = true;
+    }
     const std::size_t rows = range.count;
     if (auto fast = try_fast_update_binary(expr, input, range, output_kind, scalars);
         fast.has_value()) {
@@ -1317,11 +1369,15 @@ auto try_fast_update_numeric_expr(const ir::Expr& expr, const Table& input, RowR
     // pointers into these; reserved so pushes never reallocate mid-compile.
     std::vector<ColumnValue> temps;
     temps.reserve(8);
-    auto root = try_compile_numeric_update_expr(expr, input, scalars, nodes, temps, range);
+    bool spliced_floor_nulls = false;
+    auto root = try_compile_numeric_update_expr(expr, input, scalars, nodes, temps, range,
+                                                spliced_floor_nulls);
     if (!root.has_value() || nodes[*root].type != output_kind) {
         return std::nullopt;
     }
-
+    if (floor_nulls != nullptr) {
+        *floor_nulls = spliced_floor_nulls;
+    }
     return eval_numeric_update_blocks(nodes, *root, rows, output_kind);
 }
 
@@ -1345,7 +1401,10 @@ auto try_write_compiled_numeric_update_expr(const ir::Expr& expr, const Table& i
     nodes.reserve(8);
     std::vector<ColumnValue> temps;
     temps.reserve(8);
-    const auto root = try_compile_numeric_update_expr(expr, input, scalars, nodes, temps, range);
+    // The caller searches the validity for floor-division nulls itself.
+    bool floor_nulls = true;
+    const auto root =
+        try_compile_numeric_update_expr(expr, input, scalars, nodes, temps, range, floor_nulls);
     if (!root.has_value() || nodes[*root].type != output_kind) {
         return false;
     }
@@ -4314,10 +4373,13 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
                     values = std::move(out);
                     window.doubles = std::get<Column<double>>(values).data();
                 }
-                if (kernel::write_direct_numeric_tree_range(*plan, RowRange::whole(rows), window)) {
+                bool zero_divisor = false;
+                if (kernel::write_direct_numeric_tree_range(*plan, RowRange::whole(rows), window,
+                                                            &zero_divisor)) {
                     return ComputedColumn{.column = std::move(values),
                                           .validity = Nullness::fresh(collect_expr_validity(
-                                              expr, direct_input, RowRange::whole(rows)))};
+                                              expr, direct_input, RowRange::whole(rows),
+                                              ctx.scalars, {.remainder = zero_divisor}))};
                 }
             }
         }
@@ -4392,7 +4454,7 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         if (try_write_compiled_numeric_update_expr(expr, table, range, inferred.value(),
                                                    ctx.scalars, window.ints, window.doubles)) {
             direct_numeric_writer.store(true, std::memory_order_relaxed);
-            return collect_expr_validity(expr, PredicateInput(table), range);
+            return collect_expr_validity(expr, PredicateInput(table), range, ctx.scalars);
         }
         auto piece = evaluate_field(expr, table, range, ctx);
         if (!piece.has_value()) {
@@ -4975,7 +5037,8 @@ auto try_fused_guarded_tree(const Table& input, const ir::UpdateNode& update,
                     continue;
                 }
                 // Null rows of the value itself: a shift's edge.
-                const auto value_valid = collect_expr_validity(fp->field->expr, source, block);
+                const auto value_valid =
+                    collect_expr_validity(fp->field->expr, source, block, scalars);
                 for (std::size_t w = 0; w * kBits < len; ++w) {
                     const std::size_t base = w * kBits;
                     const std::size_t count = std::min(kBits, len - base);

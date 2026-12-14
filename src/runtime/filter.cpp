@@ -13,6 +13,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/poison.hpp>
@@ -95,9 +96,150 @@ auto merge_validity(const ValidityBitmap* a, std::size_t a_off, const ValidityBi
     return out;
 }
 
+namespace {
+
+/// The rows of `values[0, n)` that are not 0, as a validity bitmap; nullopt
+/// when none is 0. A branch-free scan first, so a divisor without zeros costs
+/// one vectorized pass; the bitmap is then built a word at a time.
+template <typename T>
+auto nonzero_rows(const T* values, std::size_t n) -> std::optional<ValidityBitmap> {
+    std::uint8_t any_zero = 0;
+    for (std::size_t row = 0; row < n; ++row) {
+        any_zero |= static_cast<std::uint8_t>(values[row] == 0);
+    }
+    if (any_zero == 0) {
+        return std::nullopt;
+    }
+    ValidityBitmap bitmap(n, true);
+    auto* words = bitmap.words_data();
+    for (std::size_t base = 0; base < n; base += 64) {
+        const std::size_t count = std::min<std::size_t>(64, n - base);
+        std::uint64_t word = 0;
+        for (std::size_t bit = 0; bit < count; ++bit) {
+            word |= static_cast<std::uint64_t>(values[base + bit] != 0) << bit;
+        }
+        words[base / 64] = word;
+    }
+    return bitmap;
+}
+
+/// Integer `x % 0` has no value: it is null (SPEC.md §3, Arithmetic Type Rules), as in Polars.
+/// Clears, in `validity` (dense, `n` rows), every row where `divisor` (read
+/// from `divisor_off`) is 0, when the division is an integer one
+/// (`integer_result`): a float `%` is `fmod`, whose zero divisor gives NaN.
+void clear_zero_divisors(std::optional<ValidityBitmap>& validity, bool integer_result,
+                         const ColumnValue& divisor, std::size_t divisor_off, std::size_t n) {
+    const auto* ints = std::get_if<Column<std::int64_t>>(&divisor);
+    if (!integer_result || ints == nullptr) {
+        return;
+    }
+    auto nonzero = ::ibex::runtime::nonzero_rows(*ints, divisor_off, n);
+    if (!nonzero.has_value()) {
+        return;
+    }
+    if (!validity.has_value()) {
+        validity = std::move(nonzero);
+        return;
+    }
+    validity = merge_validity(&*validity, 0, &*nonzero, 0, n);
+}
+
+/// The type of `expr`'s value, read from its shape and its inputs' types
+/// without evaluating it: literals, columns, scalar bindings, arithmetic and
+/// built-in calls (through each built-in's `infer`). nullopt when the shape
+/// does not say (an extern call, a column of another type).
+// NOLINTNEXTLINE(misc-no-recursion)
+auto shape_type(const ir::Expr& expr, const PredicateInput& input, const ScalarRegistry* scalars)
+    -> std::optional<ExprType> {
+    const auto of_value = [](const auto& value) -> std::optional<ExprType> {
+        if (std::holds_alternative<std::int64_t>(value)) {
+            return ExprType::Int;
+        }
+        if (std::holds_alternative<double>(value)) {
+            return ExprType::Double;
+        }
+        if (std::holds_alternative<bool>(value)) {
+            return ExprType::Bool;
+        }
+        return std::nullopt;
+    };
+    if (const auto* literal = std::get_if<ir::Literal>(&expr.node)) {
+        return of_value(literal->value);
+    }
+    if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {
+        if (ref->lexical) {
+            if (scalars == nullptr) {
+                return std::nullopt;
+            }
+            const auto it = scalars->find(ref->name);
+            return it == scalars->end() ? std::nullopt : of_value(it->second);
+        }
+        const auto* entry = input.find(ref->name);
+        if (entry == nullptr) {
+            return std::nullopt;
+        }
+        if (std::holds_alternative<Column<std::int64_t>>(*entry->column)) {
+            return ExprType::Int;
+        }
+        if (std::holds_alternative<Column<double>>(*entry->column)) {
+            return ExprType::Double;
+        }
+        if (std::holds_alternative<Column<bool>>(*entry->column)) {
+            return ExprType::Bool;
+        }
+        return std::nullopt;
+    }
+    if (const auto* bin = std::get_if<ir::BinaryExpr>(&expr.node)) {
+        if (bin->op == ir::ArithmeticOp::Div) {
+            return ExprType::Double;  // `/` is a float division
+        }
+        const auto left = shape_type(*bin->left, input, scalars);
+        const auto right = shape_type(*bin->right, input, scalars);
+        if (left == ExprType::Double || right == ExprType::Double) {
+            return ExprType::Double;
+        }
+        if (left == ExprType::Int && right == ExprType::Int) {
+            return ExprType::Int;
+        }
+        return std::nullopt;
+    }
+    if (const auto* call = std::get_if<ir::CallExpr>(&expr.node)) {
+        const auto* fn = find_builtin(call->callee);
+        if (fn == nullptr || fn->infer == nullptr) {
+            return std::nullopt;
+        }
+        std::vector<ExprType> args;
+        args.reserve(call->args.size());
+        for (const auto& arg : call->args) {
+            const auto type = arg != nullptr ? shape_type(*arg, input, scalars) : std::nullopt;
+            if (!type.has_value()) {
+                return std::nullopt;
+            }
+            args.push_back(*type);
+        }
+        if (auto type = fn->infer(call->callee, args); type.has_value()) {
+            return *type;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+auto nonzero_rows(const Column<std::int64_t>& divisor, std::size_t offset, std::size_t n)
+    -> std::optional<ValidityBitmap> {
+    const IntegerView values = divisor.integer_view() + offset;
+    if (const auto* wide = values.wide_data()) {
+        return nonzero_rows(wide, n);
+    }
+    return nonzero_rows(static_cast<const std::int32_t*>(values.physical_data()), n);
+}
+
 // Collect the merged validity bitmap for all column refs in an ir::Expr.
-// Returns nullopt if no referenced column has a validity bitmap.
-auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, RowRange rows)
+// Returns nullopt if no referenced column has a validity bitmap. An integer
+// `%` adds the rows its divisor is 0 in (`clear_zero_divisors`).
+auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, RowRange rows,
+                           const ScalarRegistry* scalars, ZeroDivisorSearch search)
     -> std::optional<ValidityBitmap> {
     std::optional<ValidityBitmap> result;
     // `result` is already dense (offset 0); each newly merged table bitmap is
@@ -154,6 +296,98 @@ auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, Ro
         result = merge_validity(result ? &*result : nullptr, 0, &shifted, 0, rows.count);
         return true;
     };
+    // An operand of a `%` over the range. A chunk has no table, and a call
+    // needs one (`eval_value_vec`), so for a chunk the columns the operand
+    // reads are shared into a transient one; nothing is copied.
+    auto eval_operand = [&](const ir::Expr& operand) -> std::expected<ColResult, std::string> {
+        if (input.table() != nullptr) {
+            return eval_value_vec(operand, input, scalars, rows);
+        }
+        std::vector<ir::ColumnRef> refs;
+        ir::collect_expr_columns(operand, refs);
+        Table transient;
+        for (const auto& ref : refs) {
+            if (ref.lexical || transient.find_entry(ref.name) != nullptr) {
+                continue;
+            }
+            if (const auto* entry = input.find(ref.name)) {
+                transient.add_column_from(ref.name, *entry);
+            }
+        }
+        if (transient.columns.empty()) {
+            return eval_value_vec(operand, input, scalars, rows);
+        }
+        return eval_value_vec(operand, PredicateInput(transient), scalars, rows);
+    };
+    // A `%` whose divisor may be 0: where the divisor is 0 its kernel computed
+    // a placeholder; the row is null. Whether it is an integer division comes
+    // from the operands' types (`shape_type`), and the divisor is read
+    // where it already is (a column, a literal, a scalar binding); only a
+    // computed divisor, or an operand whose type the shape does not give, is
+    // evaluated over the range. That evaluation repeats work the kernel did,
+    // so it is the last resort: it doubled the cost of `(a * 3 + b) % (b + 1)`.
+    auto merge_nonzero = [&](std::optional<ValidityBitmap> nonzero) {
+        if (nonzero.has_value()) {
+            result = merge_validity(result ? &*result : nullptr, 0, &*nonzero, 0, rows.count);
+        }
+    };
+    // The rows where an integer division's `divisor` is 0, made null.
+    auto merge_divisor_zeros = [&](const ir::Expr& divisor) {
+        if (shape_type(divisor, input, scalars) == ExprType::Double) {
+            return;
+        }
+        const auto all_null = [&] { merge_nonzero(ValidityBitmap(rows.count, false)); };
+        if (const auto* literal = std::get_if<ir::Literal>(&divisor.node)) {
+            if (const auto* value = std::get_if<std::int64_t>(&literal->value);
+                value && *value == 0) {
+                all_null();
+            }
+            return;
+        }
+        if (const auto* ref = std::get_if<ir::ColumnRef>(&divisor.node)) {
+            if (ref->lexical && scalars != nullptr) {
+                if (const auto it = scalars->find(ref->name); it != scalars->end()) {
+                    if (const auto* value = std::get_if<std::int64_t>(&it->second);
+                        value && *value == 0) {
+                        all_null();
+                    }
+                    return;
+                }
+            } else if (const auto* entry = !ref->lexical ? input.find(ref->name) : nullptr) {
+                if (const auto* ints = std::get_if<Column<std::int64_t>>(entry->column.get())) {
+                    merge_nonzero(nonzero_rows(*ints, rows.begin, rows.count));
+                    return;
+                }
+            }
+        }
+        auto evaluated = eval_operand(divisor);
+        if (!evaluated.has_value()) {
+            return;
+        }
+        std::optional<ValidityBitmap> zeros;
+        clear_zero_divisors(zeros, true, deref_col(*evaluated), evaluated->offset, rows.count);
+        merge_nonzero(std::move(zeros));
+    };
+    auto merge_zero_divisors = [&](const ir::BinaryExpr& node) {
+        // A float operand makes it `fmod`, never null.
+        auto dividend = shape_type(*node.left, input, scalars);
+        if (!dividend.has_value()) {
+            auto lhs = eval_operand(*node.left);
+            if (lhs.has_value()) {
+                dividend = std::holds_alternative<Column<std::int64_t>>(deref_col(*lhs))
+                               ? ExprType::Int
+                               : ExprType::Double;
+            }
+        }
+        // Neither its shape nor an evaluation over the range gives the
+        // dividend's type (an extern call): take it as an integer, so a zero
+        // divisor's row is null rather than the kernel's placeholder 0. That
+        // is wrong only for a float dividend, whose `fmod` would give NaN.
+        if (dividend.has_value() && *dividend != ExprType::Int) {
+            return;
+        }
+        merge_divisor_zeros(*node.right);
+    };
     std::function<void(const ir::Expr&)> walk = [&](const ir::Expr& e) {
         std::visit(
             [&](const auto& node) {
@@ -169,12 +403,22 @@ auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, Ro
                 } else if constexpr (std::is_same_v<T, ir::BinaryExpr>) {
                     walk(*node.left);
                     walk(*node.right);
+                    if (search.remainder && node.op == ir::ArithmeticOp::Mod &&
+                        !ir::divisor_never_zero(*node.right)) {
+                        merge_zero_divisors(node);
+                    }
                 } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
                     if (merge_shifted(node)) {
                         return;
                     }
                     for (const auto& arg : node.args)
                         walk(*arg);
+                    // Int64 only, and null where the divisor is 0, as `%`.
+                    if (search.floor && (node.callee == "floordiv" || node.callee == "floormod") &&
+                        node.args.size() == 2 && node.args[1] != nullptr &&
+                        !ir::divisor_never_zero(*node.args[1])) {
+                        merge_divisor_zeros(*node.args[1]);
+                    }
                 }
                 // ir::Literal — no column refs
             },
@@ -1220,7 +1464,6 @@ auto try_extract_numeric_arith_cmp_spec(const ir::CompareExpr& cmp, const Predic
     if (!lhs || !rhs) {
         return std::nullopt;
     }
-
     NumericArithCmpSpec spec{};
     spec.arith_op = bin->op;
     spec.cmp_op = op;
@@ -1340,12 +1583,25 @@ auto arith_eval(L lhs, R rhs) -> std::common_type_t<L, R> {
 
 namespace {
 
+/// Returns whether an integer `%` met a zero divisor (its rows are null; see
+/// `null_zero_divisor_rows`), found in the same pass: always false otherwise.
 template <ir::ArithmeticOp ArithOp, ir::CompareOp CmpOp, typename Lhs, typename Rhs, typename Lit>
-
 auto numeric_arith_cmp_mask(Lhs lhs, Rhs rhs, Lit lit, uint8_t* __restrict out, std::size_t n)
-    -> void {
-    for (std::size_t i = 0; i < n; ++i) {
-        out[i] = cmp_eval<CmpOp>(arith_eval<ArithOp>(lhs.value(i), rhs.value(i)), lit);
+    -> bool {
+    using Out = std::common_type_t<decltype(lhs.value(0)), decltype(rhs.value(0))>;
+    if constexpr (ArithOp == ir::ArithmeticOp::Mod && std::is_integral_v<Out>) {
+        std::uint8_t zero = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto divisor = rhs.value(i);
+            zero |= static_cast<std::uint8_t>(divisor == 0);
+            out[i] = cmp_eval<CmpOp>(arith_eval<ArithOp>(lhs.value(i), divisor), lit);
+        }
+        return zero != 0;
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = cmp_eval<CmpOp>(arith_eval<ArithOp>(lhs.value(i), rhs.value(i)), lit);
+        }
+        return false;
     }
 }
 
@@ -1356,27 +1612,22 @@ namespace {
 template <ir::ArithmeticOp ArithOp, typename Lhs, typename Rhs, typename Lit>
 
 auto dispatch_numeric_arith_cmp_op(ir::CompareOp cmp_op, Lhs lhs, Rhs rhs, Lit lit, uint8_t* out,
-                                   std::size_t n) -> void {
+                                   std::size_t n) -> bool {
     switch (cmp_op) {
         case ir::CompareOp::Eq:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Eq>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Eq>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Ne:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Ne>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Ne>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Lt:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Lt>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Lt>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Le:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Le>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Le>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Gt:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Gt>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Gt>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Ge:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Ge>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Ge>(lhs, rhs, lit, out, n);
     }
+    return false;
 }
 
 }  // namespace
@@ -1386,39 +1637,65 @@ namespace {
 template <typename Lhs, typename Rhs, typename Lit>
 
 auto dispatch_numeric_arith_op(ir::ArithmeticOp arith_op, ir::CompareOp cmp_op, Lhs lhs, Rhs rhs,
-                               Lit lit, uint8_t* out, std::size_t n) -> void {
+                               Lit lit, uint8_t* out, std::size_t n) -> bool {
     switch (arith_op) {
         case ir::ArithmeticOp::Add:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Add>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Add>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
         case ir::ArithmeticOp::Sub:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Sub>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Sub>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
         case ir::ArithmeticOp::Mul:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Mul>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Mul>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
         case ir::ArithmeticOp::Div:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Div>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Div>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
         case ir::ArithmeticOp::Mod:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Mod>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Mod>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
     }
+    return false;
 }
 
+/// Returns whether an integer `%` met a zero divisor.
 auto dispatch_numeric_arith_cmp_kernel(const NumericArithCmpSpec& spec, uint8_t* out, std::size_t n)
-    -> void {
+    -> bool {
+    bool zero_divisor = false;
     visit_numeric_operand(spec.lhs, [&](auto lhs) {
         visit_numeric_operand(spec.rhs, [&](auto rhs) {
             if (spec.lit_is_int) {
-                dispatch_numeric_arith_op(spec.arith_op, spec.cmp_op, lhs, rhs, spec.lit_i64, out,
-                                          n);
+                zero_divisor = dispatch_numeric_arith_op(spec.arith_op, spec.cmp_op, lhs, rhs,
+                                                         spec.lit_i64, out, n);
             } else {
-                dispatch_numeric_arith_op(spec.arith_op, spec.cmp_op, lhs, rhs, spec.lit_dbl, out,
-                                          n);
+                zero_divisor = dispatch_numeric_arith_op(spec.arith_op, spec.cmp_op, lhs, rhs,
+                                                         spec.lit_dbl, out, n);
             }
         });
     });
+    return zero_divisor;
+}
+
+/// An integer `x % 0` is null (SPEC.md §3, Arithmetic Type Rules), and so is
+/// its comparison: the rows of `mask` whose divisor is 0 are made null (3VL,
+/// so a `!` or `||` above sees a null, not a false). The kernel's value there
+/// compared the placeholder 0, which the null hides. The kernel reports
+/// whether it met a zero divisor (`zero_divisor`); only then is the validity
+/// built, so a divisor column without zeros costs nothing more.
+void null_zero_divisor_rows(const NumericArithCmpSpec& spec, bool zero_divisor, Mask& mask,
+                            std::size_t n) {
+    if (!zero_divisor) {
+        return;
+    }
+    if (spec.rhs.is_lit) {
+        mask.valid.emplace(n, std::uint8_t{0});  // `x % 0`: every row
+        return;
+    }
+    const std::int64_t* divisor = spec.rhs.i64;
+    auto& valid = mask.valid.emplace(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        valid[i] = static_cast<std::uint8_t>(divisor[i] != 0);
+    }
 }
 
 }  // namespace
@@ -1900,9 +2177,15 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                                         rhs->offset, n);
                 if (!result)
                     return std::unexpected(result.error());
+                auto validity = merge_validity(lhs->get_validity(), lhs->offset,
+                                               rhs->get_validity(), rhs->offset, n);
+                if (node.op == ir::ArithmeticOp::Mod) {
+                    clear_zero_divisors(validity,
+                                        std::holds_alternative<Column<std::int64_t>>(*result),
+                                        deref_col(*rhs), rhs->offset, n);
+                }
                 ColResult res{std::move(*result)};
-                res.owned_validity = Nullness::fresh(merge_validity(
-                    lhs->get_validity(), lhs->offset, rhs->get_validity(), rhs->offset, n));
+                res.owned_validity = Nullness::fresh(std::move(validity));
                 return res;
             } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
                 // A row-local builtin's kernel only for the whole table; over a
@@ -2431,7 +2714,9 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                     spec.has_value()) {
                     Mask fused;
                     fused.value.resize(n);
-                    dispatch_numeric_arith_cmp_kernel(*spec, fused.value.data(), n);
+                    const bool zero_divisor =
+                        dispatch_numeric_arith_cmp_kernel(*spec, fused.value.data(), n);
+                    null_zero_divisor_rows(*spec, zero_divisor, fused, n);
                     return fused;
                 }
                 // Fast path: column/expr op literal (no broadcast needed).

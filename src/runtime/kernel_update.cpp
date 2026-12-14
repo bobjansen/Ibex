@@ -613,12 +613,14 @@ auto try_numeric_tree_update(const Chunk& input, const std::vector<ir::FieldSpec
         values = std::move(output);
         window.doubles = std::get<Column<double>>(values).data();
     }
-    if (!write_direct_numeric_tree_range(*plan, range, window)) {
+    bool zero_divisor = false;
+    if (!write_direct_numeric_tree_range(*plan, range, window, &zero_divisor)) {
         return std::nullopt;
     }
     return write_direct_update(input, fields.front().alias,
                                std::make_shared<ColumnValue>(std::move(values)),
-                               collect_expr_validity(fields.front().expr, source, range));
+                               collect_expr_validity(fields.front().expr, source, range, scalars,
+                                                     {.remainder = zero_divisor}));
 }
 
 auto try_metadata_alias_update(const Chunk& input, const std::vector<ir::FieldSpec>& fields)
@@ -1330,7 +1332,7 @@ auto try_shared_string_update(const Chunk& input, const std::vector<ir::FieldSpe
         return std::nullopt;
     }
     auto validity = collect_expr_validity(fields.front().expr, source,
-                                          ::ibex::runtime::RowRange::whole(view.rows()));
+                                          ::ibex::runtime::RowRange::whole(view.rows()), scalars);
 
     // Pass one is precisely the string gather presize contract: establish the
     // single character slab before handing its raw window to the writer.
@@ -1375,32 +1377,37 @@ auto try_planned_fixed_width_update(const Chunk& input, const std::vector<ir::Fi
     }
     const auto range = ::ibex::runtime::RowRange::whole(view.rows());
     std::optional<ValidityBitmap> validity;
-    if (!direct_field_owns_validity(*plan)) {
-        validity = collect_expr_validity(fields.front().expr, source, range);
-    }
+    bool zero_divisor = true;
+    // The validity is collected after the write, which says whether an integer
+    // `%` met a zero divisor that it must make null.
+    const auto collected = [&] -> std::optional<ValidityBitmap> {
+        if (direct_field_owns_validity(*plan)) {
+            return std::move(validity);
+        }
+        return collect_expr_validity(fields.front().expr, source, range, scalars,
+                                     {.remainder = zero_divisor});
+    };
     if (plan->numeric_kind == FixedWidthNumericKind::Int) {
         Column<std::int64_t> values;
         values.resize_for_overwrite(view.rows());
         if (!write_direct_field_range(*plan, source, range, scalars,
                                       {.numeric = {.ints = values.data(), .doubles = nullptr}},
-                                      &validity)) {
+                                      &validity, &zero_divisor)) {
             return std::nullopt;
         }
         return write_direct_update(input, fields.front().alias,
-                                   std::make_shared<ColumnValue>(std::move(values)),
-                                   std::move(validity));
+                                   std::make_shared<ColumnValue>(std::move(values)), collected());
     }
 
     Column<double> values;
     values.resize_for_overwrite(view.rows());
     if (!write_direct_field_range(*plan, source, range, scalars,
                                   {.numeric = {.ints = nullptr, .doubles = values.data()}},
-                                  &validity)) {
+                                  &validity, &zero_divisor)) {
         return std::nullopt;
     }
     return write_direct_update(input, fields.front().alias,
-                               std::make_shared<ColumnValue>(std::move(values)),
-                               std::move(validity));
+                               std::make_shared<ColumnValue>(std::move(values)), collected());
 }
 
 /// Nullable numeric direct families use the same output ownership contract as
@@ -1992,11 +1999,15 @@ auto direct_field_owns_validity(const DirectFieldPlan& plan) -> bool {
 auto write_direct_field_range(const DirectFieldPlan& plan, const PredicateInput& input,
                               ::ibex::runtime::RowRange range, const ScalarRegistry* scalars,
                               DirectOutputWindow output,
-                              std::optional<ValidityBitmap>* own_validity) -> bool {
+                              std::optional<ValidityBitmap>* own_validity, bool* zero_divisor)
+    -> bool {
+    if (zero_divisor != nullptr) {
+        *zero_divisor = true;  // unless the writer says otherwise
+    }
     if (plan.kind == DirectFieldKind::NumericBinary) {
         return plan.expression != nullptr &&
                write_fixed_width_numeric_binary(*plan.expression, input, range, scalars,
-                                                plan.numeric_kind, output.numeric);
+                                                plan.numeric_kind, output.numeric, zero_divisor);
     }
     if (plan.kind == DirectFieldKind::PredicateInt) {
         if (output.numeric.ints == nullptr || plan.expression == nullptr) {
@@ -2115,8 +2126,9 @@ auto write_direct_predicate_range(const DirectPredicatePlan& plan, const Predica
                                   ::ibex::runtime::RowRange range, const ScalarRegistry* scalars,
                                   BoolOutputSpan output)
     -> std::expected<std::optional<ValidityBitmap>, std::string> {
-    if (plan.expression == nullptr || output.words == nullptr || output.begin != range.begin ||
-        output.count != range.count) {
+    // An empty window may have no buffer: an empty vector's data() can be null.
+    if (plan.expression == nullptr || (output.words == nullptr && range.count != 0) ||
+        output.begin != range.begin || output.count != range.count) {
         return std::unexpected("write_direct_predicate_range: output window shape mismatch");
     }
     auto mask = compute_mask(*plan.expression, input, scalars, range, nullptr);
@@ -2381,8 +2393,11 @@ auto write_direct_validity_field_range(const DirectValidityPlan& plan, const Pre
                                        ::ibex::runtime::RowRange range,
                                        const ScalarRegistry* scalars, DirectOutputWindow output)
     -> std::expected<std::optional<ValidityBitmap>, std::string> {
-    if ((plan.numeric_kind == FixedWidthNumericKind::Int && output.numeric.ints == nullptr) ||
-        (plan.numeric_kind == FixedWidthNumericKind::Double && output.numeric.doubles == nullptr)) {
+    // An empty window may have no buffer: an empty vector's data() can be null.
+    if (range.count != 0 &&
+        ((plan.numeric_kind == FixedWidthNumericKind::Int && output.numeric.ints == nullptr) ||
+         (plan.numeric_kind == FixedWidthNumericKind::Double &&
+          output.numeric.doubles == nullptr))) {
         return std::unexpected("write_direct_validity_field_range: output window shape mismatch");
     }
     if (plan.kind != DirectValidityKind::Case &&
@@ -2582,7 +2597,9 @@ auto write_direct_categorical_field_range(const DirectCategoricalPlan& plan,
                                           const ScalarRegistry* scalars,
                                           CategoricalOutputSpan output)
     -> std::expected<std::optional<ValidityBitmap>, std::string> {
-    if (output.codes == nullptr || output.begin != range.begin || output.count != range.count) {
+    // An empty window may have no buffer: an empty vector's data() can be null.
+    if ((output.codes == nullptr && range.count != 0) || output.begin != range.begin ||
+        output.count != range.count) {
         return std::unexpected(
             "write_direct_categorical_field_range: output window shape mismatch");
     }
@@ -2650,8 +2667,13 @@ auto write_direct_categorical_field_range(const DirectCategoricalPlan& plan,
 auto write_fixed_width_numeric_binary(const ir::Expr& expr, const PredicateInput& input,
                                       ::ibex::runtime::RowRange range,
                                       const ScalarRegistry* scalars,
-                                      FixedWidthNumericKind output_kind, NumericOutputSpan output)
-    -> bool {
+                                      FixedWidthNumericKind output_kind, NumericOutputSpan output,
+                                      bool* zero_divisor) -> bool {
+    // Only an integer `%` meets a zero divisor that makes a row null; it says
+    // so below. A float `%` is `fmod`.
+    if (zero_divisor != nullptr) {
+        *zero_divisor = false;
+    }
     const auto* binary = std::get_if<ir::BinaryExpr>(&expr.node);
     const auto operands = numeric_binary_operands(expr, input, scalars);
     if (binary == nullptr || !operands.has_value() ||
@@ -2757,9 +2779,29 @@ auto write_fixed_width_numeric_binary(const ir::Expr& expr, const PredicateInput
                 break;
             case ir::ArithmeticOp::Div:
                 return false;
-            case ir::ArithmeticOp::Mod:
-                write([](std::int64_t a, std::int64_t b) { return safe_imod(a, b); });
+            case ir::ArithmeticOp::Mod: {
+                // A zero divisor's row is null (SPEC.md §3, Arithmetic Type
+                // Rules). Integer division does not vectorize, so noting a
+                // zero in the same loop costs next to nothing.
+                bool zero = rp == nullptr && rs == 0;
+                if (rp != nullptr) {
+                    const std::size_t n = rows;
+                    std::int64_t* const out = output.ints;
+                    std::uint8_t any = 0;
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const std::int64_t divisor = rp[i];
+                        any |= static_cast<std::uint8_t>(divisor == 0);
+                        out[i] = safe_imod(lp != nullptr ? lp[i] : ls, divisor);
+                    }
+                    zero = any != 0;
+                } else {
+                    write([](std::int64_t a, std::int64_t b) { return safe_imod(a, b); });
+                }
+                if (zero_divisor != nullptr) {
+                    *zero_divisor = zero;
+                }
                 break;
+            }
         }
         return true;
     }
@@ -2780,22 +2822,71 @@ auto try_plan_direct_numeric_tree(const ir::Expr& expr, const PredicateInput& in
     return plan;
 }
 
+namespace {
+
+/// `eval_node`, noting in `zero` when a `%` node's divisor block holds a 0: a
+/// row the caller must make null (SPEC.md §3, Arithmetic Type Rules). The
+/// divisor block was just computed, so the check reads it from cache.
+template <typename T, typename EvalNode>
+auto noting_zero_divisors(EvalNode eval_node, bool& zero) {
+    return [eval_node, &zero](const NumericTreeNode& node,
+                              const std::vector<NumericTreeBlock<T>>& values, std::size_t row,
+                              std::size_t count, T* dst) -> NumericTreeBlock<T> {
+        if (node.kind == NumericTreeNode::Kind::Binary && node.op == ir::ArithmeticOp::Mod) {
+            const NumericTreeBlock<T>& divisor = values[node.right];
+            if (divisor.data == nullptr) {
+                zero = zero || divisor.scalar == T{0};
+            } else {
+                std::uint8_t any = 0;
+                for (std::size_t i = 0; i < count; ++i) {
+                    any |= static_cast<std::uint8_t>(divisor.data[i] == T{0});
+                }
+                zero = zero || any != 0;
+            }
+        }
+        return eval_node(node, values, row, count, dst);
+    };
+}
+
+}  // namespace
+
 auto write_direct_numeric_tree_range(const DirectNumericTreePlan& plan,
-                                     ::ibex::runtime::RowRange range, NumericOutputSpan output)
-    -> bool {
+                                     ::ibex::runtime::RowRange range, NumericOutputSpan output,
+                                     bool* zero_divisor) -> bool {
     // Node column pointers are absolute-row, so a range reads its own rows and
     // writes the window the caller positioned at `range.begin`.
+    const bool has_mod = std::ranges::any_of(plan.nodes, [](const NumericTreeNode& node) {
+        return node.kind == NumericTreeNode::Kind::Binary && node.op == ir::ArithmeticOp::Mod;
+    });
+    bool zero = false;
+    if (zero_divisor != nullptr) {
+        *zero_divisor = false;
+    }
     if (plan.type == ExprType::Int) {
         if (output.ints == nullptr) {
             return false;
         }
-        eval_numeric_tree_blocks(plan, range.begin, range.count, output.ints, eval_int_tree_node);
+        if (zero_divisor != nullptr && has_mod) {
+            eval_numeric_tree_blocks(plan, range.begin, range.count, output.ints,
+                                     noting_zero_divisors<std::int64_t>(eval_int_tree_node, zero));
+            *zero_divisor = zero;
+        } else {
+            eval_numeric_tree_blocks(plan, range.begin, range.count, output.ints,
+                                     eval_int_tree_node);
+        }
         return true;
     }
     if (output.doubles == nullptr) {
         return false;
     }
-    eval_numeric_tree_blocks(plan, range.begin, range.count, output.doubles, eval_double_tree_node);
+    if (zero_divisor != nullptr && has_mod) {
+        eval_numeric_tree_blocks(plan, range.begin, range.count, output.doubles,
+                                 noting_zero_divisors<double>(eval_double_tree_node, zero));
+        *zero_divisor = zero;
+    } else {
+        eval_numeric_tree_blocks(plan, range.begin, range.count, output.doubles,
+                                 eval_double_tree_node);
+    }
     return true;
 }
 
@@ -2833,28 +2924,35 @@ auto plan_direct_field(const ir::Expr& expr, const PredicateInput& input,
 
 namespace {
 
-/// Merge the per-range validity bitmaps a split field produced. Each range owns
-/// a dense bitmap of its own rows, so this is positional and needs no lock; a
-/// range that produced none was wholly valid.
+/// Merge the per-range validity bitmaps a split field produced. Range `index`
+/// covers rows `[index * grain, ..)` and owns a dense bitmap of them; a range
+/// that produced none was wholly valid. The ranges come in row order, so the
+/// merge appends them a word at a time (it runs serially, after the workers:
+/// a bit at a time it cost ~20 ms for 10M rows).
 auto merge_range_validity(
     std::span<const std::expected<std::optional<ValidityBitmap>, std::string>> pieces,
     std::size_t rows, std::size_t grain) -> std::optional<ValidityBitmap> {
     if (!std::ranges::any_of(pieces, [](const auto& piece) { return piece->has_value(); })) {
         return std::nullopt;
     }
-    ValidityBitmap merged(rows, true);
+    ValidityBitmap merged;
+    merged.reserve(rows);
     for (std::size_t index = 0; index < pieces.size(); ++index) {
-        const auto& piece_result = pieces[index];
-        const auto& piece = piece_result.value();
-        if (!piece.has_value()) {
-            continue;
-        }
-        const std::size_t begin = index * grain;
-        const ValidityBitmap& source = piece.value();
-        for (std::size_t offset = 0; offset < source.size(); ++offset) {
-            merged.set(begin + offset, source[offset]);
+        const std::size_t begin = std::min(index * grain, rows);
+        const std::size_t count = std::min(grain, rows - begin);
+        const auto& piece = pieces[index].value();
+        if (piece.has_value() && piece->size() >= count) {
+            merged.append(*piece, count);
+        } else {
+            merged.resize(begin + count, true);
+            if (piece.has_value()) {
+                for (std::size_t offset = 0; offset < piece->size(); ++offset) {
+                    merged.set(begin + offset, (*piece)[offset]);
+                }
+            }
         }
     }
+    merged.resize(rows, true);
     return merged;
 }
 
@@ -2918,7 +3016,7 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                     return;
                 }
                 const auto range = range_of(index);
-                auto validity = collect_expr_validity(expr, input, range);
+                auto validity = collect_expr_validity(expr, input, range, scalars);
                 const auto count = direct_string_bytes(*route.string, range,
                                                        validity.has_value() ? &*validity : nullptr);
                 if (!count.has_value()) {
@@ -3135,12 +3233,14 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                  (route.fixed_width->numeric_kind == FixedWidthNumericKind::Double &&
                   dst_double != nullptr));
             std::optional<ValidityBitmap> own_validity;
+            bool fixed_zero_divisor = true;
             if (fixed_width_destination &&
                 write_direct_field_range(*route.fixed_width, input, range, scalars,
-                                         {.numeric = window}, &own_validity)) {
+                                         {.numeric = window}, &own_validity, &fixed_zero_divisor)) {
                 pieces[index] = direct_field_owns_validity(*route.fixed_width)
                                     ? std::move(own_validity)
-                                    : collect_expr_validity(expr, input, range);
+                                    : collect_expr_validity(expr, input, range, scalars,
+                                                            {.remainder = fixed_zero_divisor});
                 if (route.fixed_width->kind == DirectFieldKind::NumericBinary) {
                     used_direct_numeric.store(true, std::memory_order_relaxed);
                 }
@@ -3150,9 +3250,11 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                 route.numeric_tree.has_value() &&
                 ((route.numeric_tree->type == ExprType::Int && dst_int != nullptr) ||
                  (route.numeric_tree->type == ExprType::Double && dst_double != nullptr));
-            if (tree_destination &&
-                write_direct_numeric_tree_range(*route.numeric_tree, range, window)) {
-                pieces[index] = collect_expr_validity(expr, input, range);
+            bool zero_divisor = false;
+            if (tree_destination && write_direct_numeric_tree_range(*route.numeric_tree, range,
+                                                                    window, &zero_divisor)) {
+                pieces[index] =
+                    collect_expr_validity(expr, input, range, scalars, {.remainder = zero_divisor});
                 used_direct_numeric.store(true, std::memory_order_relaxed);
                 continue;
             }

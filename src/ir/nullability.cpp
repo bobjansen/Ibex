@@ -25,6 +25,17 @@ auto all_present(const SchemaInfo& input, const Operands&... operands) -> Nullab
     return result;
 }
 
+/// A float column or literal: a `%` with one is `fmod`, never null.
+auto float_operand(const Expr& operand, const SchemaInfo& input) -> bool {
+    if (const auto* literal = std::get_if<Literal>(&operand.node)) {
+        return std::holds_alternative<double>(literal->value);
+    }
+    const auto* ref = std::get_if<ColumnRef>(&operand.node);
+    const auto* field = ref != nullptr && !ref->lexical ? input.find(ref->name) : nullptr;
+    return field != nullptr && field->type.has_value() &&
+           (*field->type == ColumnType::Float64 || *field->type == ColumnType::Float32);
+}
+
 }  // namespace
 
 auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability {
@@ -59,13 +70,24 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
                                          : left;
     }
     if (const auto* bin = std::get_if<BinaryExpr>(&expr.node)) {
-        // Including Div: integer division by zero is an error and float
-        // division yields an infinity, so neither manufactures a null.
+        // `/` is a float division (an infinity, never a null). An integer `%`
+        // is null where its divisor is 0 (SPEC.md §3, Arithmetic Type Rules); a float one is
+        // `fmod`, never null.
+        if (bin->op == ArithmeticOp::Mod && !divisor_never_zero(*bin->right) &&
+            !float_operand(*bin->left, input) && !float_operand(*bin->right, input)) {
+            return Nullability::Maybe;
+        }
         return all_present(input, bin->left, bin->right);
     }
     if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
         if (call->callee == "__null") {
             return Nullability::Maybe;
+        }
+        // Registered as introducing nulls for a zero divisor: present when the
+        // divisor is a non-zero literal and both arguments are present.
+        if ((call->callee == "floordiv" || call->callee == "floormod") && call->args.size() == 2 &&
+            call->args[1] != nullptr && divisor_never_zero(*call->args[1])) {
+            return all_present(input, call->args[0], call->args[1]);
         }
         if (is_panic_call(expr)) {
             return Nullability::Never;  // it yields no value at all, null or not

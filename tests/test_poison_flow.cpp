@@ -369,10 +369,12 @@ TEST_CASE("first and last are poisoned only by rows up to the one they return",
     registry.emplace("t", poisoned_table(10, {}));
     // Group g = x % 2; group 0 holds x = 0, 2, 4, 6, 8 in that order.
     const auto query = [&](const std::string& panic_at, const std::string& select) {
-        return run("t[update { g = x % 2, r = case { x == " + panic_at +
-                       " => panic(\"x is " + panic_at + "\"), else => x } }]"
+        return run("t[update { g = x % 2, r = case { x == " + panic_at + " => panic(\"x is " +
+                       panic_at +
+                       "\"), else => x } }]"
                        "[select { f = first(r), l = last(r), fnull = first_null(r), "
-                       "lnull = last_null(r) }, by g]" + select + ";",
+                       "lnull = last_null(r) }, by g]" +
+                       select + ";",
                    registry);
     };
     // The poisoned row is x = 4: after group 0's first row and before its last.
@@ -394,8 +396,10 @@ TEST_CASE("a grouped update's first and last read only up to the row they return
     // Group 0 holds x = 0, 2, 4, 6, 8 in that order.
     const auto query = [&](const std::string& panic_at, const std::string& call) {
         return run("t[update { g = x % 2, r = case { x == " + panic_at + " => panic(\"x is " +
-                       panic_at + "\"), else => x } }]"
-                       "[update { f = " + call + " }, by g][select { g, f }];",
+                       panic_at +
+                       "\"), else => x } }]"
+                       "[update { f = " +
+                       call + " }, by g][select { g, f }];",
                    registry);
     };
     CHECK(query("4", "first(r)").has_value());
@@ -797,8 +801,10 @@ TEST_CASE("a grouped coalesce is poisoned only by the argument that supplies it"
     registry.emplace("t", poisoned_table(10, {}));
     const auto query = [&](const std::string& panic_at, const std::string& call) {
         return run("t[update { g = x % 2, r = case { x == " + panic_at + " => panic(\"x is " +
-                       panic_at + "\"), else => x + 1 } }]"
-                       "[update { f = " + call + " }, by g][select { g, f }];",
+                       panic_at +
+                       "\"), else => x + 1 } }]"
+                       "[update { f = " +
+                       call + " }, by g][select { g, f }];",
                    registry);
     };
     // Group 0 holds x = 0, 2, 4, 6, 8; r is x + 1 except where it panics. The

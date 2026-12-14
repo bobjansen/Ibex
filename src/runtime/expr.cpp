@@ -851,8 +851,7 @@ auto string_length_kernel(const ir::CallExpr& call, const Table& input, std::siz
 
 /// `floordiv(a, b)` / `floormod(a, b)` over Int64 columns: one pass, one
 /// division per row (see safe_ifloordiv). A row null in either argument is
-/// null; a zero divisor gives 0, as `%` does (the Polars adapter adds
-/// Polars' null for it where the divisor can be zero).
+/// null, and so is a row whose divisor is 0, as for `%` (SPEC.md §3, Arithmetic Type Rules).
 auto floor_divmod_kernel(const ir::CallExpr& call, const Table& input, std::size_t rows,
                          const ColumnEvalCtx& ctx) -> std::expected<ComputedColumn, std::string> {
     if (call.args.size() != 2) {
@@ -882,28 +881,33 @@ auto floor_divmod_kernel(const ir::CallExpr& call, const Table& input, std::size
     Column<std::int64_t> out;
     out.resize_for_overwrite(rows);
     std::int64_t* dest = out.data();
+    // A zero divisor's row is null. Integer division does not vectorize, so
+    // noting a zero in the same loop costs next to nothing; the rows are
+    // found again only when there is one.
+    std::uint8_t zero_divisor = 0;
     if (divide) {
         for (std::size_t i = 0; i < rows; ++i) {
-            dest[i] = safe_ifloordiv(av[a_off + i], bv[b_off + i]);
+            const std::int64_t divisor = bv[b_off + i];
+            zero_divisor |= static_cast<std::uint8_t>(divisor == 0);
+            dest[i] = safe_ifloordiv(av[a_off + i], divisor);
         }
     } else {
         for (std::size_t i = 0; i < rows; ++i) {
-            dest[i] = safe_ifloormod(av[a_off + i], bv[b_off + i]);
+            const std::int64_t divisor = bv[b_off + i];
+            zero_divisor |= static_cast<std::uint8_t>(divisor == 0);
+            dest[i] = safe_ifloormod(av[a_off + i], divisor);
         }
     }
     std::optional<ValidityBitmap> validity;
     for (const ColResult* operand : {&*lhs, &*rhs}) {
-        const ValidityBitmap* valid = operand->get_validity();
-        if (valid == nullptr) {
-            continue;
+        if (const ValidityBitmap* valid = operand->get_validity()) {
+            validity =
+                merge_validity(validity ? &*validity : nullptr, 0, valid, operand->offset, rows);
         }
-        if (!validity) {
-            validity.emplace(rows, true);
-        }
-        for (std::size_t i = 0; i < rows; ++i) {
-            if (!(*valid)[operand->offset + i]) {
-                validity->set(i, false);
-            }
+    }
+    if (zero_divisor != 0) {
+        if (auto nonzero = nonzero_rows(*b, b_off, rows)) {
+            validity = merge_validity(validity ? &*validity : nullptr, 0, &*nonzero, 0, rows);
         }
     }
     return ComputedColumn{.column = ColumnValue{std::move(out)},
@@ -1926,10 +1930,12 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
         // Integer division with floor semantics (SPEC.md 12.6): floordiv
         // rounds toward minus infinity and floormod takes the divisor's sign,
         // as Python's and Polars' `//` and `%` do; the `%` operator truncates.
-        // Int64 only; a zero divisor gives 0, as `%` does.
+        // Int64 only; a zero divisor gives null, as `%` does.
         const BuiltinFn floor_divmod{
             .min_args = 2,
             .max_args = 2,
+            // It makes a null of its own, for a zero divisor.
+            .null_policy = NullPolicy::Handles,
             .scalar_kernel = ScalarKernel::FloorDivMod,
             .infer = [](std::string_view name, const std::vector<ExprType>& a) -> IT {
                 if (a[0] != ExprType::Int || a[1] != ExprType::Int) {
@@ -1941,10 +1947,16 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                           const std::vector<ScalarValue>& a) -> IV {
                 const ScalarValue& dividend = a[0];
                 const ScalarValue& divisor = a[1];
+                if (is_null_scalar(dividend) || is_null_scalar(divisor)) {
+                    return ScalarValue{NullScalar{ScalarKind::Int}};
+                }
                 const auto* x = std::get_if<std::int64_t>(&dividend);
                 const auto* y = std::get_if<std::int64_t>(&divisor);
                 if (x == nullptr || y == nullptr) {
                     return std::unexpected(std::string(name) + ": arguments must be Int64");
+                }
+                if (*y == 0) {
+                    return ScalarValue{NullScalar{ScalarKind::Int}};  // x % 0 is null
                 }
                 return ScalarValue{name == "floordiv" ? safe_ifloordiv(*x, *y)
                                                       : safe_ifloormod(*x, *y)};
@@ -4482,11 +4494,13 @@ auto evaluate_field_kernels(const ir::Expr& expr, const Table& input, RowRange r
     }
     // The fused numeric tree is range-aware: its leaves advance their base
     // pointers by `range.begin`. It declines anything it cannot compile.
-    if (auto fast = try_fast_update_numeric_expr(expr, input, range, inferred.value(), ctx.scalars);
+    bool floor_nulls = true;
+    if (auto fast = try_fast_update_numeric_expr(expr, input, range, inferred.value(), ctx.scalars,
+                                                 &floor_nulls);
         fast.has_value()) {
-        return ComputedColumn{
-            .column = std::move(fast.value()),
-            .validity = Nullness::fresh(collect_expr_validity(expr, input, range))};
+        return ComputedColumn{.column = std::move(fast.value()),
+                              .validity = Nullness::fresh(collect_expr_validity(
+                                  expr, input, range, ctx.scalars, {.floor = floor_nulls}))};
     }
     if (const auto* call = std::get_if<ir::CallExpr>(&expr.node)) {
         return eval_call_columns(*call, expr, input, range, ctx, inferred.value());

@@ -167,8 +167,9 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"with_timezone", {.kind = FnKind::Transform}},
     {"in_timezone", {.kind = FnKind::Transform}},
     {"floor", {.kind = FnKind::Scalar}},
-    {"floordiv", {.kind = FnKind::Scalar}},
-    {"floormod", {.kind = FnKind::Scalar}},
+    // Null where the divisor is 0 as well as where an argument is null.
+    {"floordiv", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"floormod", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
     {"hour", {.kind = FnKind::Scalar}},
     {"is_nan", {.kind = FnKind::Scalar}},
     {"__ibex_nan_high_eq", {.kind = FnKind::Scalar}},
@@ -269,6 +270,17 @@ auto scalar_null_behavior(std::string_view name) -> std::optional<NullBehavior> 
         return std::nullopt;
     }
     return info->null_behavior;
+}
+
+auto divisor_never_zero(const Expr& divisor) -> bool {
+    const auto* literal = std::get_if<Literal>(&divisor.node);
+    if (literal == nullptr) {
+        return false;
+    }
+    if (const auto* integer = std::get_if<std::int64_t>(&literal->value)) {
+        return *integer != 0;
+    }
+    return std::holds_alternative<double>(literal->value);
 }
 
 namespace {

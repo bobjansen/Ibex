@@ -662,8 +662,12 @@ Mixed `Int64`/`Float64` arithmetic promotes to `Float64`. Division is the one
 operator with a fixed result type: `a / b` yields `Float64` regardless of
 operand types — `20 / 8` is `2.5`, and division by zero follows IEEE 754
 (`inf` / `-inf` / `nan`), never a trap. Only `%` stays integral for `Int64`
-operands (`x % 0` is `0` by the safe-arithmetic rule); it truncates, so its
-result takes the dividend's sign (`-7 % 3` is `-1`).
+operands; it truncates, so its result takes the dividend's sign (`-7 % 3` is
+`-1`). An integer `x % 0` has no value: the row is null, as in Polars, so
+`filter x % d == 0` never keeps a row where `d` is `0`, and
+`coalesce(x % d, fallback)` names the answer for one. `%` is therefore nullable
+unless its divisor is a non-zero literal (or a `Float64`, whose `%` is `fmod`
+and gives `nan`). `INT_MIN % -1` is `0`.
 
 For integer division use `floordiv(a, b)`, and `floormod(a, b)` for the
 remainder that goes with it, as Python's and Polars' `//` and `%`: the quotient
@@ -671,7 +675,7 @@ rounds toward minus infinity and the remainder takes the divisor's sign, so
 `floordiv(-7, 3)` is `-3`, `floormod(-7, 3)` is `2`, and
 `a == b * floordiv(a, b) + floormod(a, b)`. They are exact over the whole
 `Int64` range, unlike a `Float64` round trip through `/`. A zero divisor gives
-`0`, as for `%`, and `floordiv(min, -1)` wraps to `min`. (`//` itself is not an
+null, as for `%`, and `floordiv(min, -1)` wraps to `min`. (`//` itself is not an
 operator: it starts a comment.) These rules hold
 identically on every evaluation path, including aggregate-broadcast
 expressions such as `sum(x*x) / sum(x)`.

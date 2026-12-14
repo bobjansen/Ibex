@@ -1475,13 +1475,33 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
 [[nodiscard]] auto arith_vec(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t lhs_off,
                              const ColumnValue& rhs, std::size_t rhs_off, std::size_t n)
     -> std::expected<ColumnValue, std::string>;
+/// The rows of an Int64 column's `[offset, offset + n)` that are not 0, as a
+/// validity bitmap built a word at a time; nullopt when none is 0. Either
+/// physical width.
+[[nodiscard]] auto nonzero_rows(const Column<std::int64_t>& divisor, std::size_t offset,
+                                std::size_t n) -> std::optional<ValidityBitmap>;
 /// AND two validity bitmaps into a dense `n`-bit result, reading each from its
 /// own offset. Keeps the whole-bitmap copy when both offsets are 0.
 [[nodiscard]] auto merge_validity(const ValidityBitmap* a, std::size_t a_off,
                                   const ValidityBitmap* b, std::size_t b_off, std::size_t n)
     -> std::optional<ValidityBitmap>;
+/// Which zero-divisor nulls `collect_expr_validity` must look for. A field is
+/// cleared only by a caller whose kernel proved there are none in its rows.
+struct ZeroDivisorSearch {
+    /// Integer `%` (`kernel::write_direct_numeric_tree_range` and the
+    /// NumericBinary writer note a zero divisor as they divide).
+    bool remainder = true;
+    /// `floordiv`/`floormod` (`try_fast_update_numeric_expr` notes whether a
+    /// spliced kernel made a null).
+    bool floor = true;
+};
+/// `scalars` resolves a `^name` divisor of an integer `%`, whose zero rows are
+/// null; without it such a divisor is not seen. `search` skips the zero-divisor
+/// searches a caller's kernel has proved unneeded.
 [[nodiscard]] auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input,
-                                         RowRange rows) -> std::optional<ValidityBitmap>;
+                                         RowRange rows, const ScalarRegistry* scalars = nullptr,
+                                         ZeroDivisorSearch search = {})
+    -> std::optional<ValidityBitmap>;
 [[nodiscard]] auto filter_table(const Table& input, const ir::Expr& predicate,
                                 const ScalarRegistry* scalars, const ExternRegistry* externs)
     -> std::expected<Table, std::string>;
@@ -1998,10 +2018,13 @@ void reset_column_kernel_splice_count();
 /// The fused numeric fast path, evaluated over `range`. Input columns are read
 /// from `range.begin`; the result is dense. A leaf that would need whole-table
 /// evaluation (a spliced `like`/cast kernel) declines under a partial range
-/// rather than re-running over the whole column per call.
+/// rather than re-running over the whole column per call. `floor_nulls`, when
+/// given, is set to false only when the result is known to hold no
+/// floordiv/floormod zero-divisor null (see `ZeroDivisorSearch::floor`).
 [[nodiscard]] auto try_fast_update_numeric_expr(const ir::Expr& expr, const Table& input,
                                                 RowRange range, ExprType output_kind,
-                                                const ScalarRegistry* scalars)
+                                                const ScalarRegistry* scalars,
+                                                bool* floor_nulls = nullptr)
     -> std::optional<ColumnValue>;
 
 // expr.cpp — builtin-function registry, type inference, per-row and per-field

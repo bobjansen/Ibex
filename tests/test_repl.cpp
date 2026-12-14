@@ -4663,17 +4663,15 @@ let p = rows[update { r = case { a == 2 => panic("a is 2"), else => b } }];
         ibex::repl::execute_script(script("rbind(p[filter a == 1], p[filter a == 2]);"), registry));
 }
 
-TEST_CASE("a script with a call that has no answer runs none of its effects",
-          "[repl][no_answer]") {
+TEST_CASE("a script with a call that has no answer runs none of its effects", "[repl][no_answer]") {
     ibex::runtime::ExternRegistry registry;
     int effects = 0;
-    registry.register_scalar(
-        "mark", ibex::runtime::ScalarKind::Int,
-        [&effects](const ibex::runtime::ExternArgs& args)
-            -> std::expected<ibex::runtime::ExternValue, std::string> {
-            ++effects;
-            return args.at(0);
-        });
+    registry.register_scalar("mark", ibex::runtime::ScalarKind::Int,
+                             [&effects](const ibex::runtime::ExternArgs& args)
+                                 -> std::expected<ibex::runtime::ExternValue, std::string> {
+                                 ++effects;
+                                 return args.at(0);
+                             });
     const std::string prefix =
         "extern fn mark(x: Int) -> Int from \"fake.hpp\";\n"
         "let m = mark(1);\n"
@@ -4684,8 +4682,8 @@ TEST_CASE("a script with a call that has no answer runs none of its effects",
     CHECK_FALSE(ibex::repl::execute_script(prefix + "n[select { b = min(x) }, by g];\n", registry));
     CHECK(effects == 0);
     // With a fallback stated, the same script runs, and the effect with it.
-    CHECK(ibex::repl::execute_script(
-        prefix + "n[select { b = min(x, default = null) }, by g];\n", registry));
+    CHECK(ibex::repl::execute_script(prefix + "n[select { b = min(x, default = null) }, by g];\n",
+                                     registry));
     CHECK(effects == 1);
 }
 

@@ -73,6 +73,7 @@ set(IBEX_TEST_SOURCES
     test_lower.cpp
     test_null_keys.cpp
     test_panic.cpp
+    test_zero_divisor.cpp
     test_default.cpp
     test_no_answer.cpp
     test_poison.cpp

@@ -13,14 +13,15 @@
 #include <ibex/runtime/poison.hpp>
 
 #include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <map>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "ibex/core/scalar_value.hpp"
 #include "interpreter_internal.hpp"
 
 namespace ibex::runtime {

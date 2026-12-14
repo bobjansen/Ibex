@@ -95,8 +95,7 @@ TEST_CASE("schema: update adds derived columns with inferred types", "[ir][schem
     REQUIRE(type_of(s, "e") == ColumnType::Int64);  // integer literal
 }
 
-TEST_CASE("schema: a case takes its type from every value arm, else included",
-          "[ir][schema]") {
+TEST_CASE("schema: a case takes its type from every value arm, else included", "[ir][schema]") {
     // The else arm is the last argument: a panic arm leaves it the only typed one.
     auto s = schema_of(
         "t[update { d = case { a == 2 => panic(\"two\"), else => a }, "

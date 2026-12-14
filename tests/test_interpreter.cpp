@@ -10175,6 +10175,31 @@ TEST_CASE("categorical CASE and coalesce use planned dictionary remaps", "[updat
     CHECK(stats.parallel_fields.load() >= 2);
 }
 
+// An empty table has empty output buffers, whose data() may be null: a
+// direct writer must take that for an empty window, not a misshapen one.
+// `first(x, default = null)` over no rows of a Categorical (the Polars engine's
+// first/last with ignore_nulls) reached it as `coalesce(_agg, null)`.
+TEST_CASE("direct update writers accept an empty table", "[update]") {
+    runtime::Table input;
+    input.add_column("a", Column<Categorical>({"A"}), std::vector<bool>{});
+    input.add_column("price", Column<std::int64_t>{}, std::vector<bool>{});
+    REQUIRE(input.rows() == 0);
+    runtime::TableRegistry registry;
+    registry.emplace("t", input);
+    auto program = require_ir(
+        R"(t[update { merged = coalesce(a, "fallback"), picked = case { price > 1 => a, else => "D" }, filled = coalesce(price, 0), big = price > 1 }];)");
+    for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+        runtime::ExecutionContext exec;
+        exec.parallel_threads = threads;
+        exec.parallel_min_rows = 0;
+        auto out = runtime::interpret(*program, registry, nullptr, nullptr, nullptr, exec);
+        REQUIRE(out.has_value());
+        CHECK(out->rows() == 0);
+        CHECK(std::get_if<Column<Categorical>>(out->find("merged")) != nullptr);
+        CHECK(std::get_if<Column<Categorical>>(out->find("picked")) != nullptr);
+    }
+}
+
 // `grouped_update_table` now shares the windowed path's grouping, which means
 // it reaches the PARALLEL bucketing it never used before: worker-local group
 // numbering plus a reconcile pass. Two things have to hold and neither is
@@ -12615,7 +12640,8 @@ TEST_CASE("safe_idiv / safe_imod guard the UB cases", "[safe_arith]") {
     using ibex::runtime::safe_imod;
     constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
 
-    // Division / modulo by zero -> 0 (Ibex's defined result), never SIGFPE.
+    // Division / modulo by zero -> 0, never SIGFPE. The 0 is the placeholder
+    // under the null the evaluators make for it (tests/test_zero_divisor.cpp).
     CHECK(safe_idiv<std::int64_t>(10, 0) == 0);
     CHECK(safe_imod<std::int64_t>(10, 0) == 0);
     // INT_MIN / -1 overflow -> two's-complement wrap, never #DE.

@@ -939,7 +939,7 @@ TEST_CASE("Row-local Int64 literal update preserves nullable source validity", "
     REQUIRE_FALSE((*updated->columns[1].validity)[1]);
 }
 
-TEST_CASE("Row-local Int64 literal modulo keeps zero-divisor semantics", "[kernel][update]") {
+TEST_CASE("Row-local Int64 literal modulo by zero is null", "[kernel][update]") {
     runtime::Chunk chunk;
     chunk.add_column("price", Column<std::int64_t>{10, 20});
     const std::vector<ir::FieldSpec> fields{
@@ -955,9 +955,9 @@ TEST_CASE("Row-local Int64 literal modulo keeps zero-divisor semantics", "[kerne
     auto updated =
         runtime::kernel::update_row_local_chunk(std::move(chunk), fields, nullptr, nullptr, exec);
     REQUIRE(updated.has_value());
-    const auto& remainder = std::get<Column<std::int64_t>>(*updated->columns[1].column);
-    REQUIRE(remainder[0] == 0);
-    REQUIRE(remainder[1] == 0);
+    REQUIRE(updated->columns[1].validity.has_value());
+    CHECK_FALSE((*updated->columns[1].validity)[0]);
+    CHECK_FALSE((*updated->columns[1].validity)[1]);
 }
 
 TEST_CASE("Row-local literal update replaces a nullable column with valid values",

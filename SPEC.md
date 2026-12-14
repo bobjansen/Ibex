@@ -525,7 +525,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     `g == 2`. The keys of `select ... by` are collected under it instead
     when a key a later operator cannot carry (such as one a `filter`
     collects) is poisoned, or a result is. The keys of `resample` are
-    collected where they are computed; join keys, see *Joins*.
+    collected where it reads them; join keys, see *Joins*.
   - *Joins.* An output row takes the poison of the input rows it is built
     from. A row whose key is poisoned, on a side whose rows an inner, left,
     semi or anti equijoin keeps (with no predicate, match selection,
@@ -540,8 +540,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     row that may not exist, its unknown keys poisoned, unplaced (see *Sort
     keys*). So `(s join k on y)[filter x != 2]` succeeds when only the row
     with `x == 2` has a poisoned `y`. Every other join collects a poisoned
-    key where it reads it, as it does the columns a join predicate reads
-    (which are collected where they are computed).
+    key where it reads it, as it does the columns a join predicate reads.
   - *Bindings.* A `let` binding and a function's table argument hold their
     table's poison; each later read collects only the poison it reaches,
     through the operators above. A read that is not a table expression
@@ -559,11 +558,14 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
 - **Plan rewrites.** Merging filters, moving a filter below an `update` or a
   join, and fusing it with `head`/`tail` never change whether a query fails.
   A `panic` placed where its poison is collected at once (an argument of a
-  function not listed above, or a column a consumer collects where it is
-  computed, such as a `resample` key or a join predicate's column) fails for every row that
-  reaches it,
-  and the same rows reach it in every plan: no filter and no key restriction
-  is moved below an `update` that holds a `panic`.
+  function not listed above) fails for every row that reaches it, and the
+  same rows reach it in every plan: no filter and no key restriction is
+  moved below an `update` that holds a `panic`. Where an operator collects
+  a column is decided by that operator alone, never by what consumes its
+  result: a column a later operator reads (a key, a join predicate's
+  column, a `filter`'s) is collected where that operator reads it, so a
+  `filter` between them that drops the poisoned rows lets the query
+  succeed.
 
 ---
 

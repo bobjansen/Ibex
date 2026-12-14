@@ -1,7 +1,7 @@
-// panic_rewrite_barrier with a carrying field whose consumer cannot take its
-// poison: y is read by a join predicate, so its `panic` is collected where
-// the update computes it, and the filter between them is not moved below the
-// update.
+// panic_rewrite_barrier with a field a join predicate reads: y is collected
+// where the join reads it, after the filter dropped the row whose y is
+// poisoned, so the query succeeds. The filter is still not moved below the
+// update that holds the panic (SPEC.md 7.1, "Plan rewrites").
 let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };
 let k = Table { w = [2, 4] };
 

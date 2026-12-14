@@ -2714,15 +2714,6 @@ auto build_physical_topk(const ir::Node& node, const TableRegistry& registry,
         if (!kept.has_value()) {
             return std::unexpected(std::move(kept.error()));
         }
-        // Row poison the consumers do not carry: the kept rows' only.
-        if (topk.collect_row_poison()) {
-            if (const auto* rows = kept->find_entry(ir::kRowPoisonColumn)) {
-                if (auto error = collect_poison(rows->validity)) {
-                    return std::unexpected(std::move(*error));
-                }
-            }
-            strip_row_poison_column(*kept);
-        }
         return make_table_source(std::move(*kept));
     }
     if (auto late = try_late_topk(topk, registry, scalars, externs, exec, model_out)) {

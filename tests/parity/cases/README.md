@@ -51,6 +51,16 @@ marker's first line (for example `panic: zero divisor`). A case that succeeds,
 or fails with another error, on either side is a mismatch. The `panic_*` cases
 use this; `panic_untaken` is the matching case that must run.
 
+## `<name>.expected` — the table a case must give
+
+The comparison above checks that the two sides agree, not that they are
+right. A case with a sibling `<name>.expected` must also give the table that
+file's program evaluates to: a `Table { }` literal worked out by hand from
+SPEC.md, never pasted from either side's output. Values are compared, not
+bitmap backing. A case that must fail cannot also have one. The poison cases
+whose outcome a rewrite or a consumer once changed carry one, so that a
+change that makes both sides wrong the same way still fails.
+
 ## Poison injection — `PARITY_INJECT_SEEDS=N`
 
 With `PARITY_INJECT_SEEDS=N`, every case that does not have a `.fails`
@@ -62,7 +72,9 @@ the interpreter marks it when the hook is on. For each injection
 `structured_runner` checks that:
 
 - the interpreter and the transpiled program agree: both fail on the same
-  injected panic, or both give the same table;
+  panic, or both give the same table. The panic is usually an injected one,
+  but may be one of the case's own when an injected cell leaves a row that
+  carries it undecided;
 - a table they give does not depend on the poisoned cells: the interpreter
   gives the same table with those cells left as they were, nulled, and given
   other values (Int64, Float64 and Bool columns). A kernel that drops poison
@@ -71,19 +83,28 @@ the interpreter marks it when the hook is on. For each injection
 CI runs it with three seeds. To run one case: `PARITY_INJECT_SEEDS=3
 PARITY_CASE=<name> BUILD_DIR=build tests/parity/run_parity.sh`.
 
-## Plan independence — `PARITY_NO_REWRITES=1`
+## Plan independence — `PARITY_COMPILED_REWRITES`, `PARITY_INTERPRETER_REWRITES`
 
 A query's outcome, its table or its failure, must not depend on which plan
-rewrites ran (SPEC.md, "Plan rewrites"). With `PARITY_NO_REWRITES=1` every case
-is compiled with `IBEX_PLAN_REWRITES=0` (`include/ibex/ir/optimizer.hpp`): the
-rewrites that move filters, limits and keys leave the plan as lowered, while
-`structured_runner`'s interpreter keeps them. A case whose outcome depends on
-the plan then fails as a parity mismatch; when the query fails in both, the
-panics they report may differ (`IBEX_PARITY_ANY_PANIC`): a query that several
-poisoned values could fail reports the one its plan collects first. Two plans may build a column with
-kernels that differ only in keeping an all-valid bitmap, so this mode compares
-values, not bitmap backing. Combine it with `PARITY_INJECT_SEEDS` to check
-poisoned inputs too; CI runs it with three seeds, after the plain parity run.
+rewrites ran (SPEC.md, "Plan rewrites"). Each side's rewrites are set on their
+own, both on by default:
+
+- `PARITY_COMPILED_REWRITES=0` compiles every case with `IBEX_PLAN_REWRITES=0`
+  (`include/ibex/ir/optimizer.hpp`): the rewrites that move filters, limits
+  and keys leave the plan as lowered. `PARITY_NO_REWRITES=1` means the same.
+- `PARITY_INTERPRETER_REWRITES=0` runs the interpreter side, `structured_runner`
+  and `ibex_eval` for effect cases, with `IBEX_PLAN_REWRITES=0`.
+
+When the sides differ, a case whose outcome depends on the plan fails as a
+parity mismatch; when the query fails in both, the panics they report may
+differ (`IBEX_PARITY_ANY_PANIC`): a query that several poisoned values could
+fail reports the one its plan collects first. Two plans may build a column
+with kernels that differ only in keeping an all-valid bitmap, so a mixed mode
+compares values, not bitmap backing. With both off, the sides run the same
+unrewritten plan and are compared strictly. Combine either with
+`PARITY_INJECT_SEEDS` to check poisoned inputs too; CI runs
+`PARITY_NO_REWRITES=1` with three seeds, after the plain parity run. An
+`IBEX_PLAN_REWRITES` in the caller's environment is ignored.
 
 ## `../effect_cases/` — scripts whose statement order is the point
 

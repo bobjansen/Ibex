@@ -560,8 +560,9 @@ class ChunkedUpdateOperator final : public Operator {
 };
 
 /// Collects the row poison (`ir::kRowPoisonColumn`) of each chunk its child
-/// passes on, then drops the hidden column: the rows a `head` keeps, when its
-/// consumers do not carry row poison (`ir::HeadNode::collect_row_poison`).
+/// passes on, then drops the hidden column: a `CollectPoisonNode` of row
+/// poison alone, such as the one above a `head` whose kept rows may not
+/// exist.
 class ChunkedCollectRowPoisonOperator final : public Operator {
    public:
     explicit ChunkedCollectRowPoisonOperator(OperatorPtr child) : child_(std::move(child)) {}
@@ -1009,12 +1010,12 @@ auto build_physical_head(const ir::Node& node, const TableRegistry& registry,
     if (!child_op.has_value()) {
         return std::unexpected(std::move(child_op.error()));
     }
-    OperatorPtr op = std::make_unique<ChunkedHeadOperator>(std::move(child_op.value()), *count,
-                                                           &head.group_by());
-    if (head.collect_row_poison()) {
-        op = std::make_unique<ChunkedCollectRowPoisonOperator>(std::move(op));
-    }
-    return op;
+    return std::make_unique<ChunkedHeadOperator>(std::move(child_op.value()), *count,
+                                                 &head.group_by());
+}
+
+auto make_collect_row_poison_operator(OperatorPtr child) -> OperatorPtr {
+    return std::make_unique<ChunkedCollectRowPoisonOperator>(std::move(child));
 }
 
 /// Build a `FilterHead` / `FilterTail` breaker (fused `Head(Filter(x))` /

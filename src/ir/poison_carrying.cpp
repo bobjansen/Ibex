@@ -14,6 +14,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -498,6 +499,7 @@ void forbid_reads(const Expr& expr, Allowed& allowed) {
 }
 
 void mark(Node& node, const Allowed& allowed);
+auto carries_row_poison(const Node& node) -> bool;
 
 /// The marks of an update's fields, given what its consumers allow; returns
 /// what it allows its input. `windowed`: the fields run over each row's
@@ -522,6 +524,7 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
     for (const auto& field : update.fields()) {
         below.permit(field.alias);  // overwritten, so never read
     }
+    const bool row_local_update = !windowed && carries_row_poison(update);
     for (auto& field : update.mutable_fields()) {
         // A field that carries poison may read poisoned columns when its
         // expression passes their poison on (P1-P5). Whether it actually
@@ -571,8 +574,11 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
                           (grouped || !contains_aggregate_call(field.expr))));
             makes_poison = makes_poison && (panic_default || coalesce_panic);
         }
-        const bool carries =
-            allowed.allows(field.alias) && reads.allows(field.alias) && (makes_poison || passes_on);
+        // A row-local update's field carries whatever its consumers do
+        // (`forward_reads_before` settles it); only a field that reads its
+        // row's group or neighbours still asks them.
+        const bool carries = (row_local_update || allowed.allows(field.alias)) &&
+                             reads.allows(field.alias) && (makes_poison || passes_on);
         field.carry_poison = carries;
         if (!(carries && passes_on)) {
             forbid_reads(field.expr, below);
@@ -651,6 +657,10 @@ struct MarkState {
     /// The nodes whose consumers take row poison: a row-poisoned row reaching
     /// any other node is collected above it.
     std::set<const Node*> row_poison_allowed;
+    /// What `mark` allowed each node's output to hold. The forward pass
+    /// collects anything else a legacy operator's input may hold before it.
+    std::map<const Node*, Allowed> allowed_of;
+    PoisonPassStats stats;
 };
 
 auto mark_state() -> MarkState& {
@@ -660,6 +670,7 @@ auto mark_state() -> MarkState& {
 
 // NOLINTNEXTLINE(misc-no-recursion)
 void mark(Node& node, const Allowed& allowed) {
+    mark_state().allowed_of.insert_or_assign(&node, allowed);
     if (allowed.allows(kRowPoisonColumn)) {
         mark_state().row_poison_allowed.insert(&node);
     }
@@ -759,19 +770,11 @@ void mark(Node& node, const Allowed& allowed) {
                 below.permit(key.name);
             }
             // Row poison: a row the limit drops takes its poison with it. A
-            // row it keeps that may not exist is collected at its output:
-            // were it missing, the next row would take its place, so which
-            // rows are kept depends on it. Only the kept rows are, as a
-            // `head`/`tail` fused with the filter below (canonicalize R7/R8)
+            // row it keeps that may not exist is collected right above it
+            // (`settle`): were it missing, the next row would take its place,
+            // so which rows are kept depends on it. Only the kept rows are, as
+            // a `head`/`tail` fused with the filter below (canonicalize R7/R8)
             // decides only the rows it keeps.
-            {
-                const bool collect = true;
-                if (head) {
-                    node_cast<HeadNode>(node).set_collect_row_poison(collect);
-                } else {
-                    node_cast<TailNode>(node).set_collect_row_poison(collect);
-                }
-            }
             below.permit(kRowPoisonColumn);
             for (auto& child : node.mutable_children()) {
                 if (child != nullptr) {
@@ -804,9 +807,8 @@ void mark(Node& node, const Allowed& allowed) {
                 below.permit(key.name);
             }
             // Row poison passes through, as for `head` (an `order` then a
-            // `head`, fused by canonicalize R16).
-            // A kept row that may not exist is collected, as for `head`.
-            node_cast<TopKNode>(node).set_collect_row_poison(true);
+            // `head`, fused by canonicalize R16), and a kept row that may not
+            // exist is collected right above it, as for `head`.
             below.permit(kRowPoisonColumn);
             for (auto& child : node.mutable_children()) {
                 if (child != nullptr) {
@@ -1089,6 +1091,13 @@ auto takes_row_poison(const Node& node, const Node& child) -> bool {
     }
 }
 
+/// A `head`, `tail` or top-k: which rows it keeps depends on every row before
+/// them, so a kept row that may not exist is collected right above it.
+auto keeps_rows_by_position(const Node& node) -> bool {
+    return node.kind() == NodeKind::Head || node.kind() == NodeKind::Tail ||
+           node.kind() == NodeKind::TopK;
+}
+
 // NOLINTNEXTLINE(misc-no-recursion)
 void remove_collectors(Node& node) {
     for (auto& child : node.mutable_children()) {
@@ -1112,6 +1121,140 @@ void max_node_id(const Node& node, std::uint64_t& max) {
     }
 }
 
+/// True when an expression of `node` itself, not of its children, calls
+/// `panic`.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto node_holds_panic(const Node& plan) -> bool {
+    switch (plan.kind()) {
+        case NodeKind::Filter:
+            return contains_panic(node_cast<FilterNode>(plan).predicate());
+        case NodeKind::FilterHead:
+            return contains_panic(node_cast<FilterHeadNode>(plan).predicate());
+        case NodeKind::FilterTail:
+            return contains_panic(node_cast<FilterTailNode>(plan).predicate());
+        case NodeKind::Update: {
+            const auto& update = node_cast<UpdateNode>(plan);
+            return std::ranges::any_of(update.fields(),
+                                       [](const FieldSpec& f) { return contains_panic(f.expr); }) ||
+                   (update.guard() != nullptr && contains_panic(*update.guard())) ||
+                   std::ranges::any_of(update.tuple_fields(), [](const TupleFieldSpec& t) {
+                       return t.source != nullptr && plan_contains_panic(*t.source);
+                   });
+        }
+        case NodeKind::Join: {
+            const auto& predicate = node_cast<JoinNode>(plan).predicate();
+            return predicate.has_value() && contains_panic(*predicate);
+        }
+        case NodeKind::ExternCall:
+            return std::ranges::any_of(node_cast<ExternCallNode>(plan).args(),
+                                       [](const Expr& expr) { return contains_panic(expr); });
+        case NodeKind::Map:
+            return std::ranges::any_of(node_cast<MapNode>(plan).fields(),
+                                       [](const FieldSpec& f) { return contains_panic(f.expr); });
+        default:
+            return false;
+    }
+}
+
+/// Whether the forward pass decides `node`'s poison policy from its inputs
+/// alone (plan step 1a): the row-local operators and the limits. Every
+/// other operator keeps the marks `mark` gave it, behind an adapter.
+auto forward_migrated(const Node& node, bool windowed) -> bool {
+    switch (node.kind()) {
+        case NodeKind::Filter:
+        case NodeKind::Project:
+        case NodeKind::Rename:
+        case NodeKind::Head:
+        case NodeKind::Tail:
+        case NodeKind::FilterHead:
+        case NodeKind::FilterTail:
+            return true;
+        case NodeKind::Order:
+            return !node_cast<OrderNode>(node).keys().empty();
+        case NodeKind::TopK:
+            return !node_cast<TopKNode>(node).keys().empty();
+        case NodeKind::Update:
+            return !windowed && carries_row_poison(node);
+        default:
+            return false;
+    }
+}
+
+/// The columns of `refs` that `input` may hold poisoned, each once.
+auto poisoned_reads(const std::vector<ColumnRef>& refs, const std::set<std::string>& input,
+                    std::vector<std::string>& out) {
+    for (const auto& ref : refs) {
+        if (!ref.lexical && input.contains(ref.name) &&
+            std::ranges::find(out, ref.name) == out.end()) {
+            out.push_back(ref.name);
+        }
+    }
+}
+
+/// The forward transfer of a migrated operator's own reads: what it needs
+/// present, collected just before it, given only what its input may hold.
+/// A row-local update's fields are marked here, without asking consumers.
+auto forward_reads_before(Node& node, const std::set<std::string>& input)
+    -> std::vector<std::string> {
+    std::vector<std::string> before;
+    switch (node.kind()) {
+        case NodeKind::Update: {
+            auto& update = node_cast<UpdateNode>(node);
+            // As `mark_update_fields`: a field read by a field beside it
+            // cannot carry.
+            Allowed reads = Allowed::everything();
+            for (const auto& field : update.fields()) {
+                Allowed by_field = Allowed::everything();
+                forbid_reads(field.expr, by_field);
+                for (const auto& name : by_field.names) {
+                    if (name != field.alias) {
+                        reads.forbid(name);
+                    }
+                }
+            }
+            for (auto& field : update.mutable_fields()) {
+                const bool passes_on = field_poison_rule(field.expr) != FieldPoisonRule::Collects;
+                const bool makes_poison = contains_panic(field.expr);
+                std::vector<ColumnRef> refs;
+                collect_expr_columns(field.expr, refs);
+                const bool reads_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
+                    return !ref.lexical && input.contains(ref.name);
+                });
+                field.carry_poison =
+                    reads.allows(field.alias) && (makes_poison || (passes_on && reads_poison));
+                if (!(field.carry_poison && passes_on)) {
+                    poisoned_reads(refs, input, before);
+                }
+            }
+            break;
+        }
+        case NodeKind::Filter: {
+            const auto& predicate = node_cast<FilterNode>(node).predicate();
+            const auto rule = field_poison_rule(predicate);
+            if (rule != FieldPoisonRule::Transparent && rule != FieldPoisonRule::Inspecting &&
+                rule != FieldPoisonRule::Nested) {
+                std::vector<ColumnRef> refs;
+                collect_expr_columns(predicate, refs);
+                poisoned_reads(refs, input, before);
+            }
+            break;
+        }
+        case NodeKind::Head:
+        case NodeKind::Tail: {
+            const auto& count = node.kind() == NodeKind::Head
+                                    ? node_cast<HeadNode>(node).count_expr()
+                                    : node_cast<TailNode>(node).count_expr();
+            std::vector<ColumnRef> refs;
+            collect_expr_columns(count, refs);
+            poisoned_reads(refs, input, before);
+            break;
+        }
+        default:
+            break;
+    }
+    return before;
+}
+
 /// Bottom-up: the output columns of `node` that may hold poison, given the
 /// marks. A transparent field keeps its mark only when it reads such a
 /// column; otherwise carrying would only cost it the parallel route.
@@ -1122,6 +1265,42 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
     for (auto& child : node.mutable_children()) {
         inputs.push_back(child != nullptr ? settle(*child, sources, next_id, window)
                                           : std::set<std::string>{});
+    }
+    // The forward pass: what each input must have collected just before
+    // `node`. A migrated operator's own reads; for a legacy operator,
+    // whatever `mark` did not allow its input to hold, which the legacy
+    // marks collected further down.
+    std::vector<std::vector<std::string>> before(inputs.size());
+    {
+        const bool migrated = forward_migrated(node, windowed);
+        const bool touches =
+            node_holds_panic(node) ||
+            std::ranges::any_of(inputs, [](const auto& in) { return !in.empty(); });
+        if (touches) {
+            ++(migrated ? mark_state().stats.forward : mark_state().stats.legacy);
+        }
+        if (migrated && inputs.size() == 1) {
+            before.front() = forward_reads_before(node, inputs.front());
+        } else if (!migrated) {
+            for (std::size_t index = 0; index < inputs.size(); ++index) {
+                const auto& child = node.children()[index];
+                const auto allowed = child != nullptr ? mark_state().allowed_of.find(child.get())
+                                                      : mark_state().allowed_of.end();
+                if (allowed == mark_state().allowed_of.end()) {
+                    continue;
+                }
+                for (const auto& name : inputs[index]) {
+                    if (!is_optional_hidden_column(name) && !allowed->second.allows(name)) {
+                        before[index].push_back(name);
+                    }
+                }
+            }
+        }
+        for (std::size_t index = 0; index < inputs.size(); ++index) {
+            for (const auto& name : before[index]) {
+                inputs[index].erase(name);
+            }
+        }
     }
     // An aggregate carries its poisoned keys when its consumers carry every
     // result (each may be a candidate group's) and the cells of the keys
@@ -1169,9 +1348,10 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
     for (std::size_t index = 0; index < inputs.size(); ++index) {
         auto& slot = node.mutable_children()[index];
         const KeyColumns keys = key_columns(node, windowed);
-        std::vector<std::string> poisoned;
+        const std::vector<std::string> before_names = before[index];
+        std::vector<std::string> poisoned = std::move(before[index]);
         if (keys.all) {
-            poisoned.assign(inputs[index].begin(), inputs[index].end());
+            poisoned.insert(poisoned.end(), inputs[index].begin(), inputs[index].end());
             if (inputs[index].contains(kUnplacedColumn) &&
                 std::ranges::find(poisoned, kUnplacedColumn) == poisoned.end()) {
                 poisoned.emplace_back(kUnplacedColumn);
@@ -1185,13 +1365,22 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             }
         }
         // A carrying aggregate's keys: collected only if one it cannot carry
-        // is poisoned, or not at all.
+        // is poisoned, or not at all. (The forward pass's adapter columns
+        // stay unconditional.)
         std::vector<std::string> conditional;
         if (mark_state().aggregates_carrying_keys.contains(&node)) {
-            if (!collect_when_any.empty()) {
-                conditional = std::move(poisoned);
+            std::vector<std::string> keyed;
+            for (const auto& name : poisoned) {
+                if (std::ranges::find(before_names, name) == before_names.end()) {
+                    keyed.push_back(name);
+                }
             }
-            poisoned.clear();
+            std::erase_if(poisoned, [&](const std::string& name) {
+                return std::ranges::find(before_names, name) == before_names.end();
+            });
+            if (!collect_when_any.empty()) {
+                conditional = std::move(keyed);
+            }
         }
         if (index == 0) {
             for (const auto& name : join_left_keys) {
@@ -1205,9 +1394,12 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
         // A row that may not exist (an aggregate's group of a poisoned key)
         // reaching an operator that does not take row poison: collected under
         // it, not under the carriers between (a filter may drop the row). A
-        // join takes it on the sides `mark` let it.
+        // join takes it on the sides `mark` let it. A row that may not exist
+        // which a `head`, `tail` or top-k kept is collected right above the
+        // limit, whatever takes it.
         if (slot != nullptr && inputs[index].contains(kRowPoisonColumn) &&
-            !takes_row_poison(node, *slot)) {
+            (!takes_row_poison(node, *slot) || keeps_rows_by_position(*slot)) &&
+            std::ranges::find(poisoned, kRowPoisonColumn) == poisoned.end()) {
             poisoned.emplace_back(kRowPoisonColumn);
         }
         if (slot == nullptr) {
@@ -1233,7 +1425,11 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
     std::set<std::string> input = inputs.size() == 1 ? inputs.front() : std::set<std::string>{};
     switch (node.kind()) {
         case NodeKind::Scan: {
-            // The source's poisoned columns this scan passes on.
+            // The source's poisoned columns this scan passes on. The forward
+            // pass passes them all; the first operator that needs one present
+            // collects it.
+            node_cast<ScanNode>(node).set_poison_allowance(
+                ScanNode::PoisonAllowance{.all_except = true, .names = {}});
             const auto& scan = node_cast<ScanNode>(node);
             std::set<std::string> out;
             if (sources != nullptr) {
@@ -1255,6 +1451,8 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             return out;
         }
         case NodeKind::Construct: {
+            node_cast<ConstructNode>(node).set_poison_allowance(
+                ScanNode::PoisonAllowance{.all_except = true, .names = {}});
             std::set<std::string> out;
             const auto& construct = node_cast<ConstructNode>(node);
             if (sources != nullptr && sources->contains(kLiteralSources)) {
@@ -1284,20 +1482,10 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             return out;
         }
         case NodeKind::Head:
-        case NodeKind::Tail: {
-            const auto settle_collect = [&](auto& limit) {
-                if (!input.contains(kRowPoisonColumn)) {
-                    limit.set_collect_row_poison(false);
-                }
-                std::set<std::string> out = input;
-                if (limit.collect_row_poison()) {
-                    out.erase(kRowPoisonColumn);
-                }
-                return out;
-            };
-            return node.kind() == NodeKind::Head ? settle_collect(node_cast<HeadNode>(node))
-                                                 : settle_collect(node_cast<TailNode>(node));
-        }
+        case NodeKind::Tail:
+            // Row poison it keeps is collected right above it (`settle`'s
+            // parent, `keeps_rows_by_position`).
+            return input;
         case NodeKind::Order: {
             // A row whose key may be poisoned is unplaced (`kUnplacedColumn`).
             auto& order = node_cast<OrderNode>(node);
@@ -1328,16 +1516,8 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             return input;
         }
         case NodeKind::TopK: {
-            auto& topk = node_cast<TopKNode>(node);
-            topk.set_carry_poison(!input.empty());
-            if (!input.contains(kRowPoisonColumn)) {
-                topk.set_collect_row_poison(false);
-            }
-            std::set<std::string> out = input;
-            if (topk.collect_row_poison()) {
-                out.erase(kRowPoisonColumn);
-            }
-            return out;
+            node_cast<TopKNode>(node).set_carry_poison(!input.empty());
+            return input;  // row poison it keeps: as for `head`
         }
         case NodeKind::Window: {
             // The update below settled its fields; what may be poisoned
@@ -1507,50 +1687,15 @@ auto may_hold_poison(const Node& plan, const std::set<std::string>& poisoned, bo
     });
 }
 
+// NOLINTNEXTLINE(misc-no-recursion)
 auto plan_contains_panic(const Node& plan) -> bool {
-    const auto any = [](const auto& exprs) {
-        return std::ranges::any_of(exprs, [](const Expr& expr) { return contains_panic(expr); });
-    };
-    bool found = false;
-    switch (plan.kind()) {
-        case NodeKind::Filter:
-            found = contains_panic(node_cast<FilterNode>(plan).predicate());
-            break;
-        case NodeKind::FilterHead:
-            found = contains_panic(node_cast<FilterHeadNode>(plan).predicate());
-            break;
-        case NodeKind::FilterTail:
-            found = contains_panic(node_cast<FilterTailNode>(plan).predicate());
-            break;
-        case NodeKind::Update: {
-            const auto& update = node_cast<UpdateNode>(plan);
-            found =
-                std::ranges::any_of(update.fields(),
-                                    [](const FieldSpec& f) { return contains_panic(f.expr); }) ||
-                (update.guard() != nullptr && contains_panic(*update.guard())) ||
-                std::ranges::any_of(update.tuple_fields(), [](const TupleFieldSpec& t) {
-                    return t.source != nullptr && plan_contains_panic(*t.source);
-                });
-            break;
-        }
-        case NodeKind::Join: {
-            const auto& predicate = node_cast<JoinNode>(plan).predicate();
-            found = predicate.has_value() && contains_panic(*predicate);
-            break;
-        }
-        case NodeKind::ExternCall:
-            found = any(node_cast<ExternCallNode>(plan).args());
-            break;
-        case NodeKind::Map:
-            found = std::ranges::any_of(node_cast<MapNode>(plan).fields(),
-                                        [](const FieldSpec& f) { return contains_panic(f.expr); });
-            break;
-        default:
-            break;
-    }
-    return found || std::ranges::any_of(plan.children(), [](const NodePtr& child) {
+    return node_holds_panic(plan) || std::ranges::any_of(plan.children(), [](const NodePtr& child) {
                return child != nullptr && plan_contains_panic(*child);
            });
+}
+
+auto last_poison_pass_stats() -> PoisonPassStats {
+    return mark_state().stats;
 }
 
 void mark_poison_carrying(Node& root, const SourcePoison* sources) {

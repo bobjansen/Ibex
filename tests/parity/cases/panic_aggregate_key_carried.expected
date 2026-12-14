@@ -1,0 +1,3 @@
+// Worked out by hand: the table the case must give.
+Table { y = [30, 40, 0, 30, 40], g = [2, 2, 0, 2, 2], n = [1, 1, 2, 1, 1],
+        m = [3, 4, 7, 5, 5] };

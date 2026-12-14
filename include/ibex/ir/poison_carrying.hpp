@@ -32,11 +32,10 @@ namespace ibex::ir {
 /// carry poison up to that point. Only fields that contain a `panic` are
 /// marked; the rest cannot be poisoned yet.
 ///
-/// Each scan records which of its source's columns it may pass on poisoned
-/// (`ScanNode::poison_allowance`); the runtime collects any other poisoned
-/// column where it is scanned. `sources`, when given, names each source's
-/// poisoned columns (a `let` that bound a poisoned table), so that the
-/// fields reading them keep their marks.
+/// Each scan passes every poisoned column of its source on
+/// (`ScanNode::poison_allowance`). `sources`, when given, names each
+/// source's poisoned columns (a `let` that bound a poisoned table), so that
+/// the fields reading them keep their marks.
 using SourcePoison = std::map<std::string, std::set<std::string>>;
 /// A `SourcePoison` key: the literal columns of every `Table { }` may hold
 /// poison (the testing hook `runtime::inject_source_poison` is on).
@@ -61,6 +60,24 @@ inline constexpr const char* kUnplacedColumn = "\x1funplaced";
     return name == kUnplacedColumn || name == kRowPoisonColumn;
 }
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
+
+/// The pass is forward for the row-local operators and the limits
+/// (plans/poison-propagation-plan.md, step 1a): filter, project, rename,
+/// keyed order and top-k, head, tail, the fused filter-limits and row-local
+/// updates decide what they carry from what their inputs may hold, never from
+/// their consumers, and collect just before themselves only what they need
+/// present. Scans pass every poisoned column on. Every other operator keeps
+/// the marks its consumers' allowances give it, behind an adapter that
+/// collects before it what those would not have let it receive.
+///
+/// How many operators that may see poison (an input that may hold it, or a
+/// `panic` of their own) the last pass on this thread decided forward, and
+/// how many it left to the legacy marks.
+struct PoisonPassStats {
+    std::size_t forward = 0;
+    std::size_t legacy = 0;
+};
+[[nodiscard]] auto last_poison_pass_stats() -> PoisonPassStats;
 /// Whether a join carries a poisoned key on the side whose rows it keeps
 /// (SPEC.md 7.1, "Keys"): an inner, left, semi or anti equijoin with no
 /// predicate, match selection, assertion or suffix clause, whose null keys

@@ -1085,17 +1085,7 @@ auto build_physical_tail(const ir::Node& node, const TableRegistry& registry,
     return build_unary_materializing_operator(
         *tail.children().front(), registry, scalars, externs, exec, model_out,
         [&](const Table& input) -> std::expected<Table, std::string> {
-            auto out = tail_table(input, *count, tail.group_by());
-            // Row poison the consumers do not carry: the kept rows' only.
-            if (out.has_value() && tail.collect_row_poison()) {
-                if (const auto* rows = out->find_entry(ir::kRowPoisonColumn)) {
-                    if (auto error = collect_poison(rows->validity)) {
-                        return std::unexpected(std::move(*error));
-                    }
-                }
-                strip_row_poison_column(*out);
-            }
-            return out;
+            return tail_table(input, *count, tail.group_by());
         });
 }
 
@@ -1406,6 +1396,21 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
     }
     if (poison_filter_limit(node)) {
         return build_poison_filter_limit(node, registry, scalars, externs, exec);
+    }
+    if (node.kind() == ir::NodeKind::CollectPoison && node.children().size() == 1) {
+        // Row poison alone (above a `head`, `tail` or top-k whose kept rows
+        // may not exist) is collected chunk by chunk, so the limit below
+        // still streams. Any other collector materializes its input.
+        const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
+        if (!collect.all() && collect.when_any().empty() && collect.columns().size() == 1 &&
+            collect.columns().front() == ir::kRowPoisonColumn) {
+            auto child = build_operator(*node.children().front(), registry, scalars, externs, exec,
+                                        model_out);
+            if (!child.has_value()) {
+                return std::unexpected(std::move(child.error()));
+            }
+            return physical_executor_detail::make_collect_row_poison_operator(std::move(*child));
+        }
     }
     if (node.kind() == ir::NodeKind::Order &&
         ir::node_cast<ir::OrderNode>(node).unplaces_poisoned_keys() &&

@@ -118,15 +118,39 @@ trap cleanup EXIT
 # PARITY_INJECT_SEEDS=N also runs every case with its Table literals
 # poisoned (the runner's `@inject`); the cases are then compiled marking their
 # literals as possible poison sources, as the interpreter marks them.
-# PARITY_NO_REWRITES=1 compiles every case without the plan rewrites that move
-# filters, limits and keys (IBEX_PLAN_REWRITES=0, see ir/optimizer.hpp), while
-# the runner's interpreter keeps them: a case whose outcome -- its table, or
-# whether it fails -- depends on the plan then fails as a parity mismatch
-# (which panic a failing query reports may differ between plans). Combine
-# with PARITY_INJECT_SEEDS to check that for poisoned inputs too.
-COMPILE_ENV=()
+# PARITY_COMPILED_REWRITES=0 compiles every case without the plan rewrites
+# that move filters, limits and keys (IBEX_PLAN_REWRITES=0, see
+# ir/optimizer.hpp); PARITY_INTERPRETER_REWRITES=0 runs the interpreter side
+# (the runner, and ibex_eval for effect cases) without them. Both default to 1.
+# When the two sides plan differently, a case whose outcome -- its table, or
+# whether it fails -- depends on the plan fails as a parity mismatch (which
+# panic a failing query reports may differ between plans). With both 0 the
+# sides run the same unrewritten plan and are compared as strictly as by
+# default. PARITY_NO_REWRITES=1 means PARITY_COMPILED_REWRITES=0. Combine
+# with PARITY_INJECT_SEEDS to check poisoned inputs too.
+PARITY_COMPILED_REWRITES="${PARITY_COMPILED_REWRITES:-1}"
+PARITY_INTERPRETER_REWRITES="${PARITY_INTERPRETER_REWRITES:-1}"
 if [[ "${PARITY_NO_REWRITES:-0}" == 1 ]]; then
+    PARITY_COMPILED_REWRITES=0
+fi
+for setting in PARITY_COMPILED_REWRITES PARITY_INTERPRETER_REWRITES; do
+    if [[ "${!setting}" != 0 && "${!setting}" != 1 ]]; then
+        echo "error: $setting must be 0 or 1, not '${!setting}'" >&2
+        exit 1
+    fi
+done
+# An IBEX_PLAN_REWRITES from the caller's environment must not override
+# either setting. The transpiled program was planned by ibex_compile, so the
+# variable reaches only the interpreter side when the case runs.
+COMPILE_ENV=(env -u IBEX_PLAN_REWRITES)
+if [[ "$PARITY_COMPILED_REWRITES" == 0 ]]; then
     COMPILE_ENV=(env IBEX_PLAN_REWRITES=0)
+fi
+INTERPRET_ENV=(env -u IBEX_PLAN_REWRITES)
+if [[ "$PARITY_INTERPRETER_REWRITES" == 0 ]]; then
+    INTERPRET_ENV=(env IBEX_PLAN_REWRITES=0)
+fi
+if [[ "$PARITY_COMPILED_REWRITES" != "$PARITY_INTERPRETER_REWRITES" ]]; then
     # Two plans may differ in which columns carry an all-valid bitmap.
     export IBEX_PARITY_VALUES_ONLY=1
     # Two plans may collect different panics of a query that fails either way.
@@ -192,11 +216,16 @@ run_case() {
         else
             # A `<name>.fails` marker: the case must fail on both sides, with an
             # error containing the marker's first line.
+            # A `<name>.expected` file: the case must give the table it evaluates to.
             local expected_error=()
+            local expected_result=()
             if [[ -f "$CASES_DIR/$name.fails" ]]; then
                 expected_error=("$(head -n 1 "$CASES_DIR/$name.fails")")
+            elif [[ -f "$CASES_DIR/$name.expected" ]]; then
+                expected_result=(@expected "$CASES_DIR/$name.expected")
             fi
-            if ! "$bin_file" "$case_file" ${expected_error[@]+"${expected_error[@]}"}; then
+            if ! "${INTERPRET_ENV[@]}" "$bin_file" "$case_file" ${expected_error[@]+"${expected_error[@]}"} \
+                ${expected_result[@]+"${expected_result[@]}"}; then
                 echo "parity mismatch: $name" >&2
                 status=1
             else
@@ -206,7 +235,7 @@ run_case() {
             # poisoned by seeds 1..N, cell by cell and whole columns. See
             # structured_runner.cpp.
             if ((${#INJECT_SPECS[@]})) && ((${#expected_error[@]} == 0)); then
-                if ! "$bin_file" "$case_file" @inject "${INJECT_SPECS[@]}"; then
+                if ! "${INTERPRET_ENV[@]}" "$bin_file" "$case_file" @inject "${INJECT_SPECS[@]}"; then
                     echo "parity injection mismatch: $name" >&2
                     status=1
                 else
@@ -303,7 +332,7 @@ if [[ -d "$EFFECT_CASES_DIR" ]]; then
             continue
         fi
         rm -f /tmp/ibex_parity_"$name"* "$bin_file"
-        if ! "$IBEX_EVAL" "$case_file" --plugin-path "$BUILD_DIR/tools" \
+        if ! "${INTERPRET_ENV[@]}" "$IBEX_EVAL" "$case_file" --plugin-path "$BUILD_DIR/tools" \
             >"$TMPDIR_WORK/effect_$name.interp.out" 2>&1; then
             echo "parity: effect case $name — the interpreter failed:" >&2
             sed 's/^/    /' "$TMPDIR_WORK/effect_$name.interp.out" >&2
@@ -328,10 +357,17 @@ if [[ -d "$EFFECT_CASES_DIR" ]]; then
 fi
 
 # Orphan markers (no matching case) are almost always a rename left half-done.
-for marker in "$CASES_DIR"/*.unsupported "$CASES_DIR"/*.fails; do
+for marker in "$CASES_DIR"/*.unsupported "$CASES_DIR"/*.fails "$CASES_DIR"/*.expected; do
     [[ -e "$marker" ]] || continue
     if [[ ! -f "${marker%.*}.ibex" ]]; then
         echo "parity: $(basename "$marker") has no matching .ibex case" >&2
+        fail=1
+    fi
+done
+for expected in "$CASES_DIR"/*.expected; do
+    [[ -e "$expected" ]] || continue
+    if [[ -f "${expected%.*}.fails" ]]; then
+        echo "parity: $(basename "$expected") belongs to a case that must fail" >&2
         fail=1
     fi
 done

@@ -1277,6 +1277,17 @@ auto build_poison_aggregate(const ir::AggregateNode& agg, const TableRegistry& r
     if (!input.has_value()) {
         return std::unexpected(std::move(input.error()));
     }
+    // A key that may be poisoned reaches here only when the aggregate's
+    // consumers carry what it makes of it (`mark_poison_carrying`).
+    if (!agg.group_by().empty()) {
+        auto keyed = aggregate_with_poisoned_keys(*input, agg.group_by(), agg.aggregations(), exec);
+        if (!keyed.has_value()) {
+            return std::unexpected(std::move(keyed.error()));
+        }
+        if (keyed->has_value()) {
+            return make_table_source(std::move(**keyed));
+        }
+    }
     auto output = aggregate_table(*input, agg.group_by(), agg.aggregations(), &exec);
     if (!output.has_value()) {
         return std::unexpected(std::move(output.error()));

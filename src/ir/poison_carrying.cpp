@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -591,10 +592,10 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
 
 /// Rule P5: a poisoned row poisons its group's result of each aggregation
 /// that reads it. An input may be poisoned when every aggregation reading it
-/// has a result its consumers carry, or when none reads it (it is dropped); a
-/// key is collected where it is computed (it decides the groups).
-auto mark_aggregations(const std::vector<AggSpec>& aggregations,
-                       const std::vector<ColumnRef>& group_by, const Allowed& allowed) -> Allowed {
+/// has a result its consumers carry, or when none reads it (it is dropped). A
+/// key may be poisoned too: see the `Aggregate` and `Resample` cases.
+auto mark_aggregations(const std::vector<AggSpec>& aggregations, const Allowed& allowed)
+    -> Allowed {
     Allowed below = Allowed::everything();
     for (const auto& spec : aggregations) {
         if (allowed.allows(spec.alias)) {
@@ -605,9 +606,6 @@ auto mark_aggregations(const std::vector<AggSpec>& aggregations,
                 below.forbid(column->name);
             }
         }
-    }
-    for (const auto& key : group_by) {
-        below.forbid(key.name);
     }
     return below;
 }
@@ -636,7 +634,35 @@ auto carries_row_poison(const Node& node) -> bool {
     }
 }
 
+auto join_expands(const JoinNode& join) -> bool {
+    return join_expands_poisoned_keys(join.kind(), join.predicate().has_value(), join.keys().size(),
+                                      join.null_match(), join.expect(), join.take(), join.suffix());
+}
+
+/// What `mark` decided that `settle` reads, for one marking pass.
+struct MarkState {
+    /// What each aggregate's and join's consumers carry, read by `settle` to
+    /// decide whether it carries what it makes of a poisoned key.
+    std::map<const Node*, Allowed> consumer_allowed;
+    /// The aggregates whose consumers carry what they make of a poisoned key
+    /// (`aggregate_with_poisoned_keys`); every other aggregate's poisoned keys
+    /// are collected under it.
+    std::set<const Node*> aggregates_carrying_keys;
+    /// The nodes whose consumers take row poison: a row-poisoned row reaching
+    /// any other node is collected above it.
+    std::set<const Node*> row_poison_allowed;
+};
+
+auto mark_state() -> MarkState& {
+    thread_local MarkState state;
+    return state;
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
 void mark(Node& node, const Allowed& allowed) {
+    if (allowed.allows(kRowPoisonColumn)) {
+        mark_state().row_poison_allowed.insert(&node);
+    }
     Allowed below = Allowed::nothing();
     switch (node.kind()) {
         case NodeKind::Project: {
@@ -830,20 +856,23 @@ void mark(Node& node, const Allowed& allowed) {
         }
         case NodeKind::Aggregate: {
             const auto& aggregate = node_cast<AggregateNode>(node);
-            below = mark_aggregations(aggregate.aggregations(), aggregate.group_by(), allowed);
+            below = mark_aggregations(aggregate.aggregations(), allowed);
+            // Whether a poisoned key is carried is decided by `settle`, which
+            // knows which keys may be poisoned.
+            mark_state().consumer_allowed.insert_or_assign(&node, allowed);
             break;
         }
         case NodeKind::Resample: {
             // An aggregate with the bucket start as one more key. The time
             // index cannot be updated, so it holds no poison to forbid.
             const auto& resample = node_cast<ResampleNode>(node);
-            below = mark_aggregations(resample.aggregations(), resample.group_by(), allowed);
+            below = mark_aggregations(resample.aggregations(), allowed);
             break;
         }
         case NodeKind::Join: {
             // An output row takes the poison of the input rows it is built
-            // from. A key or a column the predicate reads decides the
-            // matches, so it is collected where it is computed. Under a suffix clause an input
+            // from. A column the predicate reads decides the matches, so it
+            // is collected where it is computed. Under a suffix clause an input
             // column's output name is its own or the suffixed one, depending
             // on a collision this pass cannot see: both must be allowed.
             auto& join = node_cast<JoinNode>(node);
@@ -873,10 +902,9 @@ void mark(Node& node, const Allowed& allowed) {
             // A semi or anti join emits no right column: only the right
             // columns it reads (keys, predicate) are collected.
             Allowed right = right_out ? side(suffix.right) : Allowed::everything();
-            for (const auto& key : join.keys()) {
-                left.forbid(key.left);
-                right.forbid(key.right);
-            }
+            // Keys reach the join, which collects them where it reads them,
+            // or carries them (`settle`, `ir::join_expands_poisoned_keys`).
+            mark_state().consumer_allowed.insert_or_assign(&node, allowed);
             if (join.predicate().has_value()) {
                 forbid_reads(*join.predicate(), left);
                 forbid_reads(*join.predicate(), right);
@@ -995,6 +1023,13 @@ auto key_columns(const Node& node, bool windowed) -> KeyColumns {
         case NodeKind::Distinct:
             keys.all = true;
             break;
+        case NodeKind::Aggregate:
+            // A carrying aggregate's keys get a conditional collector (`settle`).
+            add(node_cast<AggregateNode>(node).group_by());
+            break;
+        case NodeKind::Resample:
+            add(node_cast<ResampleNode>(node).group_by());
+            break;
         default:
             break;
     }
@@ -1036,6 +1071,22 @@ auto takes_unplaced(const Node& node) -> bool {
     }
 }
 
+/// Whether `node` takes row poison from its input `child`: it carries it
+/// (`carries_row_poison`), collects it for the rows it keeps (`head`,
+/// `tail`, top-k), or is a join whose `mark` let it in on that side.
+auto takes_row_poison(const Node& node, const Node& child) -> bool {
+    switch (node.kind()) {
+        case NodeKind::Head:
+        case NodeKind::Tail:
+        case NodeKind::TopK:
+            return true;
+        case NodeKind::Join:
+            return mark_state().row_poison_allowed.contains(&child);
+        default:
+            return carries_row_poison(node);
+    }
+}
+
 // NOLINTNEXTLINE(misc-no-recursion)
 void remove_collectors(Node& node) {
     for (auto& child : node.mutable_children()) {
@@ -1070,6 +1121,47 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
         inputs.push_back(child != nullptr ? settle(*child, sources, next_id, window)
                                           : std::set<std::string>{});
     }
+    // An aggregate carries its poisoned keys when its consumers carry every
+    // result (each may be a candidate group's) and the cells of the keys
+    // that are poisoned; the group that may not exist is collected above it
+    // where it must be. Which keys are poisoned is known only when the query
+    // runs, so the keys whose cells the consumers cannot carry are the
+    // collector's condition (`CollectPoisonNode::when_any`): the keys are
+    // collected only if one of those is poisoned.
+    std::vector<std::string> collect_when_any;
+    if (node.kind() == NodeKind::Aggregate && inputs.size() == 1) {
+        const auto& aggregate = node_cast<AggregateNode>(node);
+        const auto allowed = mark_state().consumer_allowed.find(&node);
+        const bool results =
+            !aggregate.group_by().empty() && allowed != mark_state().consumer_allowed.end() &&
+            std::ranges::all_of(aggregate.aggregations(), [&](const AggSpec& spec) {
+                return allowed->second.allows(spec.alias);
+            });
+        if (results) {
+            for (const auto& key : aggregate.group_by()) {
+                if (inputs.front().contains(key.name) && !allowed->second.allows(key.name)) {
+                    collect_when_any.push_back(key.name);
+                }
+            }
+            mark_state().aggregates_carrying_keys.insert(&node);
+        }
+    }
+    // A join that carries a poisoned key on its left side leaves the key
+    // cell of a left, semi or anti join's row unknown: collected under the
+    // join when its consumers cannot carry that.
+    std::vector<std::string> join_left_keys;
+    if (node.kind() == NodeKind::Join && inputs.size() == 2) {
+        const auto& join = node_cast<JoinNode>(node);
+        const auto allowed = mark_state().consumer_allowed.find(&node);
+        if (join_expands(join) && join.kind() != JoinKind::Inner &&
+            allowed != mark_state().consumer_allowed.end()) {
+            for (const auto& key : join.keys()) {
+                if (inputs[0].contains(key.left) && !allowed->second.allows(key.left)) {
+                    join_left_keys.push_back(key.left);
+                }
+            }
+        }
+    }
     // A key that may be poisoned is collected under its operator, after the
     // rows dropped below it are gone (`mark` lets it be poisoned there).
     for (std::size_t index = 0; index < inputs.size(); ++index) {
@@ -1090,20 +1182,51 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                 }
             }
         }
+        // A carrying aggregate's keys: collected only if one it cannot carry
+        // is poisoned, or not at all.
+        std::vector<std::string> conditional;
+        if (mark_state().aggregates_carrying_keys.contains(&node)) {
+            if (!collect_when_any.empty()) {
+                conditional = std::move(poisoned);
+            }
+            poisoned.clear();
+        }
+        if (index == 0) {
+            for (const auto& name : join_left_keys) {
+                poisoned.push_back(name);
+            }
+        }
         // Unplaced rows reaching an operator that depends on where rows are.
         if (inputs[index].contains(kUnplacedColumn) && !keys.all && !takes_unplaced(node)) {
             poisoned.emplace_back(kUnplacedColumn);
         }
-        if (slot == nullptr || poisoned.empty()) {
+        // A row that may not exist (an aggregate's group of a poisoned key)
+        // reaching an operator that does not take row poison: collected under
+        // it, not under the carriers between (a filter may drop the row). A
+        // join takes it on the sides `mark` let it.
+        if (slot != nullptr && inputs[index].contains(kRowPoisonColumn) &&
+            !takes_row_poison(node, *slot)) {
+            poisoned.emplace_back(kRowPoisonColumn);
+        }
+        if (slot == nullptr) {
             continue;
         }
-        for (const auto& name : poisoned) {
-            inputs[index].erase(name);
+        if (!poisoned.empty()) {
+            for (const auto& name : poisoned) {
+                inputs[index].erase(name);
+            }
+            auto collector = std::make_unique<CollectPoisonNode>(NodeId{next_id++},
+                                                                 std::move(poisoned), keys.all);
+            collector->add_child(std::move(slot));
+            slot = std::move(collector);
         }
-        auto collector =
-            std::make_unique<CollectPoisonNode>(NodeId{next_id++}, std::move(poisoned), keys.all);
-        collector->add_child(std::move(slot));
-        slot = std::move(collector);
+        if (!conditional.empty()) {
+            // Passes its columns on when it does not collect them.
+            auto collector = std::make_unique<CollectPoisonNode>(
+                NodeId{next_id++}, std::move(conditional), false, collect_when_any);
+            collector->add_child(std::move(slot));
+            slot = std::move(collector);
+        }
     }
     std::set<std::string> input = inputs.size() == 1 ? inputs.front() : std::set<std::string>{};
     switch (node.kind()) {
@@ -1277,6 +1400,21 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                 }
             }
             if (!resample) {
+                // A poisoned key (not collected under it): every result, the
+                // keys and the group that may not exist (SPEC.md 7.1, "Keys").
+                const auto& aggregate = node_cast<AggregateNode>(node);
+                if (std::ranges::any_of(aggregate.group_by(), [&](const ColumnRef& key) {
+                        return input.contains(key.name);
+                    })) {
+                    for (const auto& key : aggregate.group_by()) {
+                        out.insert(key.name);
+                    }
+                    for (const auto& spec : aggregations) {
+                        out.insert(spec.alias);
+                    }
+                    out.insert(kRowPoisonColumn);
+                    out.insert(kUnplacedColumn);
+                }
                 node_cast<AggregateNode>(node).set_carry_poison(!out.empty());
             }
             return out;
@@ -1299,15 +1437,31 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                 if (right_out) {
                     add(inputs[1], suffix.right);
                 }
+                // A row whose key is poisoned becomes rows that may not exist.
+                if (join_expands(join) && std::ranges::any_of(join.keys(), [&](const JoinKey& key) {
+                        return inputs[0].contains(key.left) ||
+                               (join.kind() == JoinKind::Inner && inputs[1].contains(key.right));
+                    })) {
+                    out.insert(kRowPoisonColumn);
+                }
+                // An inner join's pair of rows whose keys are both poisoned
+                // is one unplaced row (`poisoned_pairs`).
+                if (join_expands(join) && join.kind() == JoinKind::Inner &&
+                    std::ranges::any_of(
+                        join.keys(),
+                        [&](const JoinKey& key) { return inputs[0].contains(key.left); }) &&
+                    std::ranges::any_of(join.keys(), [&](const JoinKey& key) {
+                        return inputs[1].contains(key.right);
+                    })) {
+                    out.insert(kUnplacedColumn);
+                }
             }
             // Also when only a semi or anti join's right side holds poison,
             // so that the wrapper sets it aside for the kernel.
             join.set_carry_poison(!out.empty() || (inputs.size() == 2 && !inputs[1].empty()));
-            if (!out.contains(kRowPoisonColumn)) {
-                join.set_collect_row_poison(false);
-            } else if (join.collect_row_poison()) {
-                out.erase(kRowPoisonColumn);
-            }
+            // Row poison passes on, to be collected under the first operator
+            // that does not take it (a filter between may drop the row).
+            join.set_collect_row_poison(false);
             return out;
         }
         default:
@@ -1387,6 +1541,7 @@ void mark_poison_carrying(Node& root, const SourcePoison* sources) {
     // Marking again (the interpreter re-marks a plan once its sources are
     // known) starts from the plan without the collectors the last marks put.
     remove_collectors(root);
+    mark_state() = MarkState{};
     std::uint64_t next_id = 0;
     max_node_id(root, next_id);
     ++next_id;

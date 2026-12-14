@@ -92,7 +92,7 @@ auto build_filter_chunk_output_layout(const ChunkView& input,
     layout.src_of_dst.reserve(project->size());
     for (const auto& col : *project) {
         const auto position = input.find_column(col.name);
-        if (!position.has_value() && ir::is_unplaced_column(col.name)) {
+        if (!position.has_value() && ir::is_optional_hidden_column(col.name)) {
             continue;
         }
         if (!position.has_value()) {
@@ -357,7 +357,7 @@ auto project_chunk(const Chunk& input, const std::vector<ir::ColumnRef>& columns
             continue;
         }
         const auto position = view.find_column(column.name);
-        if (!position.has_value() && ir::is_unplaced_column(column.name)) {
+        if (!position.has_value() && ir::is_optional_hidden_column(column.name)) {
             continue;
         }
         if (!position.has_value())

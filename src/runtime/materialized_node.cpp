@@ -18,7 +18,6 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/node.hpp>
-#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/interrupt.hpp>
@@ -503,10 +502,10 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (!child.has_value()) {
                 return child;
             }
-            if (auto error = collect_columns_poison(*child, collect.columns(), collect.all())) {
+            if (auto error = collect_poison_node(*child, collect.columns(), collect.all(),
+                                                 collect.when_any())) {
                 return std::unexpected(std::move(*error));
             }
-            strip_hidden_column(*child, ir::kUnplacedColumn);  // its rows are placed
             return child;
         }
         case ir::NodeKind::Ascribe: {

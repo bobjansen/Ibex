@@ -6,6 +6,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/table_properties.hpp>
@@ -681,11 +682,14 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                      const ir::JoinExpect& expect, ir::MatchSelection take,
                      const ExecutionContext* exec, AsofOptions asof)
     -> std::expected<Table, std::string> {
-    return join_carrying_poison(
-        left, right, kind, keys, predicate, suffix, [&](const Table& l, const Table& r) {
-            return join_table_kernel(l, r, kind, keys, predicate, scalars, mask_evaluator, suffix,
-                                     pending_order, null_match, expect, take, exec, asof);
-        });
+    const bool expand_keys = ir::join_expands_poisoned_keys(kind, predicate != nullptr, keys.size(),
+                                                            null_match, expect, take, suffix);
+    return join_carrying_poison(left, right, kind, keys, predicate, suffix, expand_keys,
+                                [&](const Table& l, const Table& r) {
+                                    return join_table_kernel(l, r, kind, keys, predicate, scalars,
+                                                             mask_evaluator, suffix, pending_order,
+                                                             null_match, expect, take, exec, asof);
+                                });
 }
 
 namespace {

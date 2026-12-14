@@ -14,7 +14,6 @@
 #include <ibex/runtime/table_format.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -241,12 +240,11 @@ auto collect_row_poison(runtime::Table t) -> runtime::Table {
     return t;
 }
 
-auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, bool all)
-    -> runtime::Table {
-    if (auto error = runtime::collect_columns_poison(t, columns, all)) {
+auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, bool all,
+                    const std::vector<std::string>& when_any) -> runtime::Table {
+    if (auto error = runtime::collect_poison_node(t, columns, all, when_any)) {
         throw std::runtime_error(*error);
     }
-    runtime::strip_hidden_column(t, ir::kUnplacedColumn);  // its rows are placed
     return t;
 }
 
@@ -339,12 +337,18 @@ auto aggregate(const runtime::Table& t, const std::vector<std::string>& group_by
     auto agg_node = b.aggregate(to_col_refs(group_by), aggs);
     // The step's input is at hand, so whether rule P5 applies is read off it
     // (the interpreter reads it off the plan's mark).
-    const bool poisoned = std::ranges::any_of(aggs, [&](const ir::AggSpec& spec) {
-        return std::ranges::any_of(std::array{&spec.column, &spec.paired}, [&](const auto* col) {
-            const auto* entry = col->name.empty() ? nullptr : t.find_entry(col->name);
-            return entry != nullptr && entry->validity.poisoned();
-        });
-    });
+    const auto poisoned_column = [&](const std::string& name) {
+        const auto* entry = name.empty() ? nullptr : t.find_entry(name);
+        return entry != nullptr && entry->validity.poisoned();
+    };
+    // A poisoned key reaches the step only when the plan carries it (an
+    // `ir::CollectPoisonNode` under the aggregate collects it otherwise).
+    const bool poisoned = std::ranges::any_of(aggs,
+                                              [&](const ir::AggSpec& spec) {
+                                                  return poisoned_column(spec.column.name) ||
+                                                         poisoned_column(spec.paired.name);
+                                              }) ||
+                          std::ranges::any_of(group_by, poisoned_column);
     ir::node_cast<ir::AggregateNode>(*agg_node).set_carry_poison(poisoned);
     agg_node->add_child(std::move(scan_node));
     return delegate(std::move(agg_node), t);

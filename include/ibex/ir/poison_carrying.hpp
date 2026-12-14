@@ -53,13 +53,29 @@ inline constexpr const char* kRowPoisonColumn = "\x1frow_poison";
 /// result, collects it (`CollectPoisonNode`), so the query fails only if an
 /// unplaced row reaches something that depends on where it is.
 inline constexpr const char* kUnplacedColumn = "\x1funplaced";
-/// A projection lists `kUnplacedColumn` when a sort below may unplace rows;
-/// the sort adds it only when one does, so a projection skips it when it is
-/// missing (no row is unplaced).
-[[nodiscard]] inline auto is_unplaced_column(std::string_view name) -> bool {
-    return name == kUnplacedColumn;
+/// A projection lists a hidden column (`kUnplacedColumn`, `kRowPoisonColumn`)
+/// when an operator below may make it; a sort or an aggregate adds it only
+/// when it does (a row is unplaced, a group may not exist), so a projection
+/// skips it when it is missing.
+[[nodiscard]] inline auto is_optional_hidden_column(std::string_view name) -> bool {
+    return name == kUnplacedColumn || name == kRowPoisonColumn;
 }
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
+/// Whether a join carries a poisoned key on the side whose rows it keeps
+/// (SPEC.md 7.1, "Keys"): an inner, left, semi or anti equijoin with no
+/// predicate, match selection, assertion or suffix clause, whose null keys
+/// match nothing. Such a row may match any row of the other side that agrees
+/// with it on its known keys: it becomes one row that may not exist per
+/// such key (`kRowPoisonColumn`). Every other join collects its keys.
+[[nodiscard]] inline auto join_expands_poisoned_keys(JoinKind kind, bool has_predicate,
+                                                     std::size_t keys, NullMatch null_match,
+                                                     const JoinExpect& expect, MatchSelection take,
+                                                     const JoinSuffixPolicy& suffix) -> bool {
+    return (kind == JoinKind::Inner || kind == JoinKind::Left || kind == JoinKind::Semi ||
+            kind == JoinKind::Anti) &&
+           !has_predicate && keys > 0 && null_match == NullMatch::Never &&
+           !expect.asserts_anything() && take == MatchSelection::All && !suffix.present;
+}
 
 /// True when a predicate holds a `panic` whose poison its rule passes on
 /// (`FieldPoisonRule::Nested` or `Inspecting`): the filter evaluates it with

@@ -1121,7 +1121,16 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 first = false;
                 *out_ << '"' << escape_string(name) << '"';
             }
-            *out_ << "}, " << (collect.all() ? "true" : "false") << ");\n";
+            *out_ << "}, " << (collect.all() ? "true" : "false");
+            if (!collect.when_any().empty()) {
+                *out_ << ", {";
+                for (std::size_t i = 0; i < collect.when_any().size(); ++i) {
+                    *out_ << (i == 0 ? "" : ", ") << '"' << escape_string(collect.when_any()[i])
+                          << '"';
+                }
+                *out_ << "}";
+            }
+            *out_ << ");\n";
             return var;
         }
         case ir::NodeKind::Ascribe: {

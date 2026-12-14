@@ -78,7 +78,9 @@ rewrites ran (SPEC.md, "Plan rewrites"). With `PARITY_NO_REWRITES=1` every case
 is compiled with `IBEX_PLAN_REWRITES=0` (`include/ibex/ir/optimizer.hpp`): the
 rewrites that move filters, limits and keys leave the plan as lowered, while
 `structured_runner`'s interpreter keeps them. A case whose outcome depends on
-the plan then fails as a parity mismatch. Two plans may build a column with
+the plan then fails as a parity mismatch; when the query fails in both, the
+panics they report may differ (`IBEX_PARITY_ANY_PANIC`): a query that several
+poisoned values could fail reports the one its plan collects first. Two plans may build a column with
 kernels that differ only in keeping an all-valid bitmap, so this mode compares
 values, not bitmap backing. Combine it with `PARITY_INJECT_SEEDS` to check
 poisoned inputs too; CI runs it with three seeds, after the plain parity run.

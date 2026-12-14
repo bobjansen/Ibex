@@ -462,7 +462,9 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   and *Sort keys* below). A poisoned value that is filtered away, projected
   away, or never read does not fail the query.
 - **The message** is a string literal. When several poisoned values are
-  collected, the one reported is the first in result order.
+  collected, the one reported is the first in result order. Whether a query
+  fails does not depend on the plan (see *Plan rewrites*); which of several
+  poisoned values it reports may.
 - **Where poison travels.** A poisoned value is carried, not collected, by the
   operators below; every other use of one is a collection point.
   - *Row-local expressions* (`update` fields, and `filter` predicates). A
@@ -507,11 +509,33 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     top-k, top-k's sort keys, and `distinct`'s columns are collected where
     that operator reads them, so only for the rows that reach it: a
     `filter` between the `panic` and the key that drops the poisoned rows
-    lets the query succeed. The keys of `select ... by`, `resample` and a
-    join are collected where they are computed.
+    lets the query succeed. A row whose `select ... by` key is poisoned is
+    in an unknown group: any group that agrees with it on its other keys
+    (each result of those groups is poisoned), or a group of its own, which
+    may not exist. That group is a poisoned row with its unknown keys and
+    its results poisoned; it is unplaced, put before the other groups. So
+    `t[select { n = count() }, by { y, g }][filter g == 2]` succeeds when
+    the row with a poisoned `y` has `g == 1`, and fails when it has
+    `g == 2`. The keys of `select ... by` are collected under it instead
+    when a key a later operator cannot carry (such as one a `filter`
+    collects) is poisoned, or a result is. The keys of `resample` are
+    collected where they are computed; join keys, see *Joins*.
   - *Joins.* An output row takes the poison of the input rows it is built
-    from. Keys (see *Keys*), and the columns a join predicate reads, are
-    collected.
+    from. A row whose key is poisoned, on a side whose rows an inner, left,
+    semi or anti equijoin keeps (with no predicate, match selection,
+    assertion or suffix clause, and null keys matching nothing), may match
+    any row of the other side that agrees with it on its other keys: it
+    becomes one row that may not exist per such distinct key, with that key
+    (the matches); a left join also keeps it unmatched, a poisoned row unless
+    nothing agrees; a semi join keeps it once, poisoned, if anything agrees;
+    an anti join keeps it, poisoned if anything agrees. Its key cell stays
+    poisoned where the key is not known. Two rows of an inner join whose
+    keys are both poisoned and agree where both are known give one output
+    row that may not exist, its unknown keys poisoned, unplaced (see *Sort
+    keys*). So `(s join k on y)[filter x != 2]` succeeds when only the row
+    with `x == 2` has a poisoned `y`. Every other join collects a poisoned
+    key where it reads it, as it does the columns a join predicate reads
+    (which are collected where they are computed).
   - *Bindings.* A `let` binding and a function's table argument hold their
     table's poison; each later read collects only the poison it reaches,
     through the operators above. A read that is not a table expression
@@ -520,7 +544,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   `select` drops, or a group a later `filter` drops does not fail the query,
   and `filter y != 0 && case { y == 0 => panic("..."), else => x / y > 1 }`
   keeps exactly the rows where `y != 0`. Collection points include a
-  function not listed above, a grouping, top-k or join key, `distinct` (it
+  function not listed above, a grouping, top-k or join key (see *Keys*), `distinct` (it
   compares every column it keeps), an unplaced row reaching an operator that
   depends on where rows are, and a poisoned row reaching an operator not
   listed above. A `filter` followed by `head n` (`tail n`) collects a row
@@ -529,7 +553,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   join, and fusing it with `head`/`tail` never change whether a query fails.
   A `panic` placed where its poison is collected at once (an argument of a
   function not listed above, or a column a consumer collects where it is
-  computed, such as a `select ... by` or join key) fails for every row that
+  computed, such as a `resample` key or a join predicate's column) fails for every row that
   reaches it,
   and the same rows reach it in every plan: no filter and no key restriction
   is moved below an `update` that holds a `panic`.

@@ -204,7 +204,7 @@ auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns
             continue;
         }
         const auto* entry = input.find_entry(col.name);
-        if (entry == nullptr && ir::is_unplaced_column(col.name)) {
+        if (entry == nullptr && ir::is_optional_hidden_column(col.name)) {
             continue;
         }
         if (entry == nullptr) {

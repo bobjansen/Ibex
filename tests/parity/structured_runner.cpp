@@ -106,7 +106,12 @@ auto check_injection(const std::string& spec, const std::function<Run()>& interp
                       << poisoned.error() << '\n';
             return false;
         }
-        if (!transpiled.error().contains(poisoned.error().substr(at))) {
+        // Across plans (`IBEX_PARITY_ANY_PANIC`, set by PARITY_NO_REWRITES)
+        // only failing matters: when several poisoned values could fail the
+        // query, which one is reported may depend on where the plan collects.
+        static const bool any_panic = std::getenv("IBEX_PARITY_ANY_PANIC") != nullptr;
+        if (any_panic ? !transpiled.error().contains("panic: ")
+                      : !transpiled.error().contains(poisoned.error().substr(at))) {
             std::cerr << where << "transpiled: collected '" << transpiled.error()
                       << "', the interpreter '" << poisoned.error() << "'\n";
             return false;

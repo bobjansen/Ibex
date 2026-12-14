@@ -1790,6 +1790,16 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
                                            const std::vector<ir::ColumnRef>& group_by,
                                            const std::vector<ir::AggSpec>& aggregations,
                                            Table& output) -> std::expected<void, std::string>;
+/// An aggregate some of whose rows have a poisoned key (SPEC.md 7.1,
+/// "Keys"), or nullopt when none has. Such a row may belong to any group that
+/// agrees with it on its known keys, whose results are poisoned, or to a group
+/// of its own: one output row per such group, first, with its unknown keys
+/// and its results poisoned, row-poisoned (it may not exist) and unplaced.
+[[nodiscard]] auto aggregate_with_poisoned_keys(const Table& input,
+                                                const std::vector<ir::ColumnRef>& group_by,
+                                                const std::vector<ir::AggSpec>& aggregations,
+                                                const ExecutionContext& exec)
+    -> std::expected<std::optional<Table>, std::string>;
 /// A filter that keeps a row whose predicate is poisoned, as a row-poisoned
 /// row (`ir::kRowPoisonColumn`, always added); true rows are kept, null and
 /// false ones dropped.
@@ -1834,11 +1844,15 @@ using JoinRunner =
 /// A join whose inputs may hold poison (SPEC.md 7.1,
 /// 1b.3): `join` runs on the inputs with their poison set aside, and each
 /// output column then takes the poison of the input rows it came from. A
-/// poisoned key, or a column `predicate` reads, is collected.
+/// poisoned key, or a column `predicate` reads, is collected, unless
+/// `expand_keys` (`ir::join_expands_poisoned_keys`): then a row whose key is
+/// poisoned on a side whose rows the join keeps becomes rows that may not
+/// exist, one per key of the other side it may equal.
 [[nodiscard]] auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind kind,
                                         const std::vector<ir::JoinKey>& keys,
                                         const ir::Expr* predicate,
-                                        const ir::JoinSuffixPolicy& suffix, const JoinRunner& join)
+                                        const ir::JoinSuffixPolicy& suffix, bool expand_keys,
+                                        const JoinRunner& join)
     -> std::expected<Table, std::string>;
 /// Global cov/corr after aggregate_table has validated both numeric inputs.
 /// Fixed row blocks and merge order give bit-identical results at every budget.

@@ -121,13 +121,16 @@ trap cleanup EXIT
 # PARITY_NO_REWRITES=1 compiles every case without the plan rewrites that move
 # filters, limits and keys (IBEX_PLAN_REWRITES=0, see ir/optimizer.hpp), while
 # the runner's interpreter keeps them: a case whose outcome -- its table, or
-# its failure -- depends on the plan then fails as a parity mismatch. Combine
+# whether it fails -- depends on the plan then fails as a parity mismatch
+# (which panic a failing query reports may differ between plans). Combine
 # with PARITY_INJECT_SEEDS to check that for poisoned inputs too.
 COMPILE_ENV=()
 if [[ "${PARITY_NO_REWRITES:-0}" == 1 ]]; then
     COMPILE_ENV=(env IBEX_PLAN_REWRITES=0)
     # Two plans may differ in which columns carry an all-valid bitmap.
     export IBEX_PARITY_VALUES_ONLY=1
+    # Two plans may collect different panics of a query that fails either way.
+    export IBEX_PARITY_ANY_PANIC=1
 fi
 INJECT_SPECS=()
 INJECT_COMPILE_FLAGS=()

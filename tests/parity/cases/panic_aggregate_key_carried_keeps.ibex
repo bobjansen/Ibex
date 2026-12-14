@@ -1,0 +1,7 @@
+// panic_aggregate_key_carried with the poisoned row's candidate group kept:
+// the result of group g == 1 may count the poisoned row, so it is poisoned
+// and collected with the result.
+let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };
+
+t[update { y = case { x == 2 => panic("x is 2"), else => x * 10 } }]
+    [select { n = count() }, by { y, g }][filter g == 1][order y];

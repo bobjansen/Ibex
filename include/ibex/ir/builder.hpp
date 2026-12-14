@@ -32,8 +32,10 @@ class Builder {
         return std::make_unique<ScanNode>(next_id(), std::move(source_name));
     }
 
-    [[nodiscard]] auto collect_poison(std::vector<std::string> columns, bool all) -> NodePtr {
-        return std::make_unique<CollectPoisonNode>(next_id(), std::move(columns), all);
+    [[nodiscard]] auto collect_poison(std::vector<std::string> columns, bool all,
+                                      std::vector<std::string> when_any = {}) -> NodePtr {
+        return std::make_unique<CollectPoisonNode>(next_id(), std::move(columns), all,
+                                                   std::move(when_any));
     }
 
     [[nodiscard]] auto filter(Expr predicate) -> NodePtr {

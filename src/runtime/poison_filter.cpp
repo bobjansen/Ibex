@@ -188,6 +188,29 @@ auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicat
     return gather_rows(input, kept);
 }
 
+auto collect_poison_node(Table& table, const std::vector<std::string>& columns, bool all,
+                         const std::vector<std::string>& when_any) -> std::optional<std::string> {
+    if (!when_any.empty() && std::ranges::none_of(when_any, [&](const std::string& name) {
+            const auto* entry = table.find_entry(name);
+            return entry != nullptr && entry->validity.poisoned();
+        })) {
+        return std::nullopt;
+    }
+    if (auto error = collect_columns_poison(table, columns, all)) {
+        return error;
+    }
+    // The hidden columns it collected are spent.
+    for (const auto& name : columns) {
+        if (name == ir::kUnplacedColumn || name == ir::kRowPoisonColumn) {
+            strip_hidden_column(table, name);
+        }
+    }
+    if (all) {
+        strip_hidden_column(table, ir::kUnplacedColumn);
+    }
+    return std::nullopt;
+}
+
 auto collect_columns_poison(const Table& table, const std::vector<std::string>& names, bool all)
     -> std::optional<std::string> {
     if (all) {

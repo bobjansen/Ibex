@@ -1355,6 +1355,7 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
     if (input.columns.empty()) {
         output.logical_rows = rows;
     }
+    output.row_state = row_state::gather(input.row_state, std::span<const Idx>(idx));
 
     // A gather either subsets the rows or reorders them; under neither does a
     // group boundary stop existing, so the whole claim rides along and only the
@@ -1803,6 +1804,9 @@ struct RecordedAggregatePoison {
                                              const std::vector<ir::ColumnRef>& group_by,
                                              const std::vector<ir::AggSpec>& aggregations,
                                              Table& output) -> std::expected<void, std::string>;
+/// `table` without its column `name`, if it has one: a working column a
+/// kernel added (a join's row ids or row marks).
+void strip_hidden_column(Table& table, const std::string& name);
 /// An aggregate some of whose rows have a poisoned key (SPEC.md 7.1,
 /// "Keys"), or nullopt when none has. Such a row may belong to any group that
 /// agrees with it on its known keys, whose results are poisoned, or to a group
@@ -1813,18 +1817,18 @@ struct RecordedAggregatePoison {
                                                 const std::vector<ir::AggSpec>& aggregations,
                                                 const ExecutionContext& exec)
     -> std::expected<std::optional<Table>, std::string>;
-/// A filter that keeps a row whose predicate is poisoned, as a row-poisoned
-/// row (`ir::kRowPoisonColumn`, always added); true rows are kept, null and
-/// false ones dropped.
-/// `keep` false: the filter does not carry row poison, so the first row
-/// whose predicate stays poisoned is collected instead.
 /// A sort whose keys may be poisoned: the rows with a poisoned key are put
-/// before the others, in input order, as unplaced rows (`ir::kUnplacedColumn`,
-/// null and poisoned there with the key's panic); the others are sorted.
+/// before the others, in input order, as unplaced rows (`RowState::unplaced`,
+/// with the key's panic); the others are sorted.
 [[nodiscard]] auto order_unplacing_poisoned_keys(const Table& input,
                                                  const std::vector<ir::OrderKey>& keys,
                                                  const ExecutionContext& exec)
     -> std::expected<Table, std::string>;
+/// A filter that keeps a row whose predicate is poisoned, as a row that may
+/// not exist (`RowState::poisoned`); true rows are kept, null and false ones
+/// dropped.
+/// `keep` false: the filter does not carry row poison, so the first row
+/// whose predicate stays poisoned is collected instead.
 [[nodiscard]] auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
                                              const ColumnEvalCtx& ctx, bool keep = true)
     -> std::expected<Table, std::string>;

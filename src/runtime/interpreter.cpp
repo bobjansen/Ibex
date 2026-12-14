@@ -190,6 +190,12 @@ void check_poison_invariants(const Table& table, std::string_view where) {
                                 entry.name + "'");
         }
     }
+    for (const auto* set : {table.row_state.poisoned.get(), table.row_state.unplaced.get()}) {
+        if (set != nullptr &&
+            (!set->well_formed() || (!set->empty() && set->rows.back() >= rows))) {
+            invariant_violation(std::string(where) + ": malformed row state");
+        }
+    }
 }
 
 auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns)
@@ -225,6 +231,7 @@ auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns
                                                                               : KeyFate::dropped();
                                        },
                                        RowTransform::Preserve));
+    output.row_state = input.row_state;  // the same rows
     return output;
 }
 
@@ -784,28 +791,32 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
             // A table kept with its poison (a `let`) holds no row poison and
             // no unplaced row: whether such a row exists, and where it is,
             // is decided here.
-            for (const char* hidden : {ir::kRowPoisonColumn, ir::kUnplacedColumn}) {
-                if (const auto* rows = table->find_entry(hidden)) {
-                    if (auto error = collect_poison(rows->validity)) {
-                        return std::unexpected(std::move(*error));
-                    }
+            for (const char* state : {ir::kRowPoisonColumn, ir::kUnplacedColumn}) {
+                if (auto error = collect_columns_poison(*table, {state}, false)) {
+                    return std::unexpected(std::move(*error));
                 }
             }
         }
-        strip_row_poison_column(*table);
+        clear_row_state(*table);
     }
     return table;
 }
 
 auto collect_table_poison(const Table& table) -> std::optional<std::string> {
+    // The lowest poisoned row; at a tie its cells (leftmost first), then
+    // whether it exists, then where it is.
     const PoisonSet* first = nullptr;
-    for (const auto& entry : table.columns) {
-        const auto& poison = entry.validity.poison;
+    const auto consider = [&](const PoisonPtr& poison) {
         if (poison != nullptr && !poison->empty() &&
             (first == nullptr || poison->rows.front() < first->rows.front())) {
             first = poison.get();
         }
+    };
+    for (const auto& entry : table.columns) {
+        consider(entry.validity.poison);
     }
+    consider(table.row_state.poisoned);
+    consider(table.row_state.unplaced);
     if (first == nullptr) {
         return std::nullopt;
     }
@@ -840,7 +851,7 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
                                      if (auto error = collect_table_poison(chunk)) {
                                          return std::unexpected(std::move(*error));
                                      }
-                                     strip_row_poison_column(chunk);
+                                     clear_row_state(chunk);
                                      return sink(std::move(chunk));
                                  });
 }

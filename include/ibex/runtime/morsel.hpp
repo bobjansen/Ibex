@@ -118,6 +118,7 @@ struct TableRangeMorsel {
     if (input.columns.empty()) {
         chunk.logical_rows = end - begin;
     }
+    chunk.row_state = row_state::slice(input.row_state, begin, end);
     // A morsel is a contiguous row range: a `Subset`, under which all three
     // properties survive. `grouped_by` in particular must come along — it is the
     // hazard flag that stops an unpartitioned order-dependent call from reading

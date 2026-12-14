@@ -569,6 +569,11 @@ struct Table {
     /// added the count is derived from the columns as usual.
     std::optional<std::size_t> logical_rows;
 
+    /// Rows that may not exist or whose place is unknown (`RowState`). Moves
+    /// with the rows: an operator that slices, gathers or concatenates rows
+    /// moves it as it moves the columns.
+    RowState row_state;
+
     void add_column(std::string name, ColumnValue column);
     /// Add a column with an explicit validity bitmap (true = valid, false = null).
     void add_column(std::string name, ColumnValue column, ValidityBitmap validity);
@@ -1096,8 +1101,8 @@ struct ExecutionContext {
     /// (`ir::ScanNode::poison_allowance`). False only where the caller
     /// marked the program as a whole, as compiled programs do.
     bool collect_scanned_poison = true;
-    /// Whether `interpret()` keeps its result's hidden row-poison column
-    /// (`ir::kRowPoisonColumn`) for the next step. True only for each
+    /// Whether `interpret()` keeps its result's row state (`RowState`) for
+    /// the next step. True only for each
     /// `ibex::ops` step of a compiled program, whose plan the compiler marked
     /// as a whole: `checked_result` collects and strips it at the end.
     bool keep_row_poison = false;
@@ -1394,21 +1399,19 @@ class ExternArgs;
 [[nodiscard]] auto collect_table_poison(const Table& table) -> std::optional<std::string>;
 /// `collect_table_poison` over the columns `names` of `table` only, or over
 /// all of them when `all` (an `ir::CollectPoisonNode`). A name `table` lacks
-/// holds no poison.
+/// holds no poison. `ir::kRowPoisonColumn` and `ir::kUnplacedColumn` name the
+/// two parts of its row state.
 [[nodiscard]] auto collect_columns_poison(const Table& table, const std::vector<std::string>& names,
                                           bool all) -> std::optional<std::string>;
 /// What an `ir::CollectPoisonNode` does: unless `when_any` is given and none
 /// of its columns of `table` is poisoned, collects `columns` (all when `all`)
-/// and removes the hidden columns it collected.
+/// and clears the row state it collected.
 [[nodiscard]] auto collect_poison_node(Table& table, const std::vector<std::string>& columns,
                                        bool all, const std::vector<std::string>& when_any)
     -> std::optional<std::string>;
-/// `table` without its row-poison column (`ir::kRowPoisonColumn`), once that
-/// has been collected: the result a caller sees never has it.
-void strip_row_poison_column(Table& table);
-/// `table` without its column `name`, if it has one: a hidden column
-/// (`ir::kUnplacedColumn`) once it has been collected.
-void strip_hidden_column(Table& table, const std::string& name);
+/// `table` without its row state, once that has been collected: the result
+/// a caller sees never has it.
+void clear_row_state(Table& table);
 
 using TableChunkSink = std::function<std::expected<void, std::string>(Table)>;
 

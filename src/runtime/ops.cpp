@@ -161,8 +161,7 @@ auto eval_row_count(const ir::Expr& expr) -> std::size_t {
 auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null)
     -> runtime::ScalarValue {
     // As at a result: the subquery's poison, and its row poison, are collected.
-    if (table.find_entry(ir::kRowPoisonColumn) != nullptr ||
-        table.find_entry(ir::kUnplacedColumn) != nullptr) {
+    if (!table.row_state.empty()) {
         return scalar_of_table(checked_result(table), column, zero_rows_is_null);
     }
     std::string col = column;
@@ -183,8 +182,7 @@ auto scalar_of_table(const runtime::Table& table, const std::string& column, boo
 
 auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null,
                      const ir::Expr& fallback) -> runtime::ScalarValue {
-    if (table.find_entry(ir::kRowPoisonColumn) != nullptr ||
-        table.find_entry(ir::kUnplacedColumn) != nullptr) {
+    if (!table.row_state.empty()) {
         return scalar_of_table(checked_result(table), column, zero_rows_is_null, fallback);
     }
     if (table.rows() != 0) {
@@ -242,12 +240,10 @@ auto filter(const runtime::Table& t, ir::Expr pred, bool carry_row_poison) -> ru
 }
 
 auto collect_row_poison(runtime::Table t) -> runtime::Table {
-    if (const auto* rows = t.find_entry(ir::kRowPoisonColumn)) {
-        if (auto error = runtime::collect_poison(rows->validity)) {
-            throw std::runtime_error(*error);
-        }
+    if (auto error = runtime::collect_columns_poison(t, {ir::kRowPoisonColumn}, false)) {
+        throw std::runtime_error(*error);
     }
-    runtime::strip_row_poison_column(t);
+    runtime::clear_row_state(t);
     return t;
 }
 
@@ -912,7 +908,7 @@ auto checked_result(runtime::Table t) -> runtime::Table {
     if (auto error = runtime::collect_table_poison(t)) {
         throw std::runtime_error(*error);
     }
-    runtime::strip_row_poison_column(t);
+    runtime::clear_row_state(t);
     return t;
 }
 

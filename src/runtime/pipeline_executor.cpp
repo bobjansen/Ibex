@@ -1305,6 +1305,19 @@ class TwoPhaseFilterOperator final : public Operator {
             failure.has_value()) {
             return std::unexpected(std::move(*failure));
         }
+        // The rows' own state, kept with them: each morsel's at its offset.
+        if (!input_->row_state.empty()) {
+            std::vector<row_state::Part> parts;
+            parts.reserve(selections_.size());
+            for (std::size_t m = 0; m < selections_.size(); ++m) {
+                const auto range = morsel_range(m);
+                parts.push_back({.offset = 0,
+                                 .state = row_state::select_words(
+                                     input_->row_state, selections_[m].keep_words.data(),
+                                     selections_[m].keep_words.size(), range.begin, row_at_[m])});
+            }
+            layout_.output.row_state = row_state::concat(parts);
+        }
 
         // Identical rule to the serial filter: a row-local filter preserves
         // order and time index; a fused projection keeps each only when its

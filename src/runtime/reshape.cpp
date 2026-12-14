@@ -988,6 +988,27 @@ auto rbind_table(const std::vector<const Table*>& tables,
             out.add_column(ref_entry.name, std::move(built));
         }
     }
+    // Each output row keeps its source row's state.
+    if (std::ranges::any_of(tables, [](const Table* t) { return !t->row_state.empty(); })) {
+        PoisonSet poisoned;
+        PoisonSet unplaced;
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            const auto& [ti, r] = order[k];
+            const RowState& state = tables[ti]->row_state;
+            for (auto [set, into] : {std::pair{state.poisoned.get(), &poisoned},
+                                     std::pair{state.unplaced.get(), &unplaced}}) {
+                if (set == nullptr) {
+                    continue;
+                }
+                if (const auto site = set->site_of(r)) {
+                    into->rows.push_back(static_cast<PoisonRow>(k));
+                    into->sites.push_back(*site);
+                }
+            }
+        }
+        out.row_state = {.poisoned = poison::make(std::move(poisoned)),
+                         .unplaced = poison::make(std::move(unplaced))};
+    }
     return out;
 }
 

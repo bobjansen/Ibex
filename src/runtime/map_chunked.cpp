@@ -353,6 +353,8 @@ class ChunkedFilterTailOperator final : public Operator {
         Table out = std::move(buffered_.front());
         buffered_.pop_front();
         const std::size_t n_cols = out.columns.size();
+        std::vector<row_state::Part> state_parts;
+        state_parts.push_back({.offset = 0, .state = std::move(out.row_state)});
         std::vector<std::vector<poison::Part>> poison_parts(n_cols);
         for (std::size_t i = 0; i < n_cols; ++i) {
             if (out.columns[i].validity.poison != nullptr) {
@@ -370,6 +372,7 @@ class ChunkedFilterTailOperator final : public Operator {
             // column after the first.
             const std::size_t dst_rows = out.rows();
             const std::size_t src_rows = src_t.rows();
+            state_parts.push_back({.offset = dst_rows, .state = std::move(src_t.row_state)});
             if (n_cols == 0) {
                 out.logical_rows = dst_rows + src_rows;
             }
@@ -389,6 +392,7 @@ class ChunkedFilterTailOperator final : public Operator {
         for (std::size_t i = 0; i < n_cols; ++i) {
             out.columns[i].validity.poison = poison::concat(poison_parts[i]);
         }
+        out.row_state = row_state::concat(state_parts);
         return out;
     }
 

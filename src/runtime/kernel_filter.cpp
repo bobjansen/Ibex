@@ -237,6 +237,8 @@ auto filter_chunk_selection(const ChunkView& input, const FilterSelection& selec
     count_selected_chunk_chars(input, layout->src_of_dst, selection, row_base, chars);
     presize_filter_chunk_output(layout->output, input, layout->src_of_dst, selection.kept, chars);
     gather_chunk_selection_into(layout->output, input, layout->src_of_dst, selection, row_base);
+    layout->output.row_state = row_state::select_words(
+        input.row_state(), selection.keep_words.data(), selection.keep_words.size(), row_base, 0);
     if (layout->output.columns.empty()) {
         layout->output.logical_rows = selection.kept;
     }

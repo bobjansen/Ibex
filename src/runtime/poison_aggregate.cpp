@@ -272,11 +272,14 @@ void poison_cells(ColumnEntry& entry, const std::map<std::size_t, PanicSiteId>& 
     entry.validity.poison = poison::make(std::move(set));
 }
 
-/// A hidden Bool column over `rows` rows, null and poisoned at `cells`.
-void add_marks(Table& table, const char* name, const std::map<std::size_t, PanicSiteId>& cells,
-               std::size_t rows) {
-    table.add_column(name, Column<bool>(rows, false));
-    poison_cells(table.columns.back(), cells, rows);
+/// `cells` (row -> site) as a poison set.
+auto marks(const std::map<std::size_t, PanicSiteId>& cells) -> PoisonPtr {
+    PoisonSet set;
+    for (const auto& [row, site] : cells) {
+        set.rows.push_back(static_cast<PoisonRow>(row));
+        set.sites.push_back(site);
+    }
+    return poison::make(std::move(set));
 }
 
 }  // namespace
@@ -356,8 +359,8 @@ auto aggregate_with_poisoned_keys(const Table& input, const std::vector<ir::Colu
     }
     // Or to a group of its own, which may or may not exist: one row per such
     // group, its unknown keys and its results poisoned, kept as a row that
-    // may not exist (`kRowPoisonColumn`) and whose place is unknown
-    // (`kUnplacedColumn`). The poisoned keys compare as nulls here.
+    // may not exist and whose place is unknown (its `RowState`). The
+    // poisoned keys compare as nulls here.
     Table stripped = gather_rows(input, unknown);
     for (auto& entry : stripped.columns) {
         entry.validity.poison = nullptr;
@@ -404,10 +407,8 @@ auto aggregate_with_poisoned_keys(const Table& input, const std::vector<ir::Colu
             poison_cells(own->columns[idx->second], own_rows, own->rows());
         }
     }
-    add_marks(*own, ir::kRowPoisonColumn, own_rows, own->rows());
-    add_marks(*own, ir::kUnplacedColumn, own_rows, own->rows());
-    add_marks(*output, ir::kRowPoisonColumn, {}, output->rows());
-    add_marks(*output, ir::kUnplacedColumn, {}, output->rows());
+    // A group of its own may not exist, and where it is is unknown.
+    own->row_state = {.poisoned = marks(own_rows), .unplaced = marks(own_rows)};
     // Their own groups first, as a sort puts its unplaced rows.
     const std::vector<const Table*> parts{&*own, &*output};
     auto joined = rbind_table(parts);

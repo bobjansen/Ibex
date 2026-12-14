@@ -299,6 +299,78 @@ template <typename Keep>
 
 }  // namespace poison
 
+/// The row-level poison of a table or chunk (SPEC.md 2.7): rows that may not
+/// exist (a filter could not decide them, a join or a grouping may not have
+/// made them), and rows whose place is unknown (a sort whose key was
+/// poisoned put them first). Each set holds the panic that would decide its
+/// rows. Cell poison lives in column validity instead. Never part of a
+/// schema: it moves with the rows, not with the columns.
+struct RowState {
+    PoisonPtr poisoned;  ///< rows that may not exist
+    PoisonPtr unplaced;  ///< rows whose position is unknown
+
+    [[nodiscard]] auto empty() const noexcept -> bool {
+        return poisoned == nullptr && unplaced == nullptr;
+    }
+};
+
+namespace row_state {
+
+/// Rows `[begin, end)`, renumbered from 0.
+[[nodiscard]] inline auto slice(const RowState& src, std::size_t begin, std::size_t end)
+    -> RowState {
+    if (src.empty()) {
+        return {};
+    }
+    return {.poisoned = poison::slice(src.poisoned, begin, end),
+            .unplaced = poison::slice(src.unplaced, begin, end)};
+}
+
+/// Output row `i` is input row `indices[i]`.
+template <typename Index>
+[[nodiscard]] auto gather(const RowState& src, std::span<const Index> indices) -> RowState {
+    if (src.empty()) {
+        return {};
+    }
+    return {.poisoned = poison::gather(src.poisoned, indices),
+            .unplaced = poison::gather(src.unplaced, indices)};
+}
+
+/// The rows a filter keeps, as `poison::select_words`.
+[[nodiscard]] inline auto select_words(const RowState& src, const std::uint64_t* words,
+                                       std::size_t word_count, std::size_t row_base,
+                                       std::size_t out_base) -> RowState {
+    if (src.empty()) {
+        return {};
+    }
+    return {.poisoned = poison::select_words(src.poisoned, words, word_count, row_base, out_base),
+            .unplaced = poison::select_words(src.unplaced, words, word_count, row_base, out_base)};
+}
+
+/// One chunk's row state in a concatenation, and the output row its first
+/// row lands on.
+struct Part {
+    std::size_t offset = 0;
+    RowState state;
+};
+
+/// The row states of chunks laid end to end, in row order.
+[[nodiscard]] inline auto concat(std::span<const Part> parts) -> RowState {
+    std::vector<poison::Part> poisoned;
+    std::vector<poison::Part> unplaced;
+    for (const auto& part : parts) {
+        if (part.state.poisoned != nullptr) {
+            poisoned.push_back({.offset = part.offset, .set = part.state.poisoned});
+        }
+        if (part.state.unplaced != nullptr) {
+            unplaced.push_back({.offset = part.offset, .set = part.state.unplaced});
+        }
+    }
+    return {.poisoned = poison::concat(poisoned), .unplaced = poison::concat(unplaced)};
+}
+
+}  // namespace row_state
+
 /// What a `panic` was written as, and where: the message the query fails
 /// with when one of its poisoned values is collected.
 struct PanicSite {

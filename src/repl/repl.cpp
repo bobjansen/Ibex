@@ -3620,7 +3620,7 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                     *table, {ir::kRowPoisonColumn, ir::kUnplacedColumn}, false)) {
                 return std::unexpected(std::move(*error));
             }
-            runtime::strip_row_poison_column(*table);
+            runtime::clear_row_state(*table);
             // One-argument form: the table must have exactly one column, and an
             // empty result yields null (SPEC 5.7 / 12.2) rather than erroring.
             std::string column_name;

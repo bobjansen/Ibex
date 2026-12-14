@@ -40,22 +40,23 @@ using SourcePoison = std::map<std::string, std::set<std::string>>;
 /// A `SourcePoison` key: the literal columns of every `Table { }` may hold
 /// poison (the testing hook `runtime::inject_source_poison` is on).
 inline constexpr const char* kLiteralSources = "\x1fliterals";
-/// The hidden column that holds row poison: a row a filter kept because its
-/// predicate was poisoned is null and poisoned here (its other columns are
-/// untouched). Operators that carry row poison keep it with the row; the
-/// result is collected with it and then loses it.
+/// The name this pass gives row poison, wherever it tracks what an operator
+/// may hold or collect (`CollectPoisonNode::columns`, projection lists): a row
+/// a filter kept because its predicate was poisoned may not exist. At run
+/// time it is a table's `runtime::RowState::poisoned`, never a column.
+/// Operators that carry row poison keep it with the row; the result is
+/// collected with it and then loses it.
 inline constexpr const char* kRowPoisonColumn = "\x1frow_poison";
-/// The hidden column a sort adds for its unplaced rows: a row whose sort key
-/// is poisoned has no known position, so the sort puts it before the others,
-/// and this column is null and poisoned there (with the key's panic). A
-/// row-local operator keeps it with its row; any other operator, and the
-/// result, collects it (`CollectPoisonNode`), so the query fails only if an
-/// unplaced row reaches something that depends on where it is.
+/// The name this pass gives unplaced rows (`runtime::RowState::unplaced` at
+/// run time): a row whose sort key is poisoned has no known position, so the
+/// sort puts it before the others. A row-local operator keeps it with its
+/// row; any other operator, and the result, collects it
+/// (`CollectPoisonNode`), so the query fails only if an unplaced row reaches
+/// something that depends on where it is.
 inline constexpr const char* kUnplacedColumn = "\x1funplaced";
-/// A projection lists a hidden column (`kUnplacedColumn`, `kRowPoisonColumn`)
-/// when an operator below may make it; a sort or an aggregate adds it only
-/// when it does (a row is unplaced, a group may not exist), so a projection
-/// skips it when it is missing.
+/// A projection lists the row-state names (`kUnplacedColumn`,
+/// `kRowPoisonColumn`) when an operator below may make that state; they name
+/// no column, so a projection skips them.
 [[nodiscard]] inline auto is_optional_hidden_column(std::string_view name) -> bool {
     return name == kUnplacedColumn || name == kRowPoisonColumn;
 }

@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "interpreter_internal.hpp"
+#include "runtime_internal.hpp"
 
 namespace ibex::runtime {
 
@@ -125,32 +126,11 @@ auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
     if (!keep) {
         return out;
     }
-    const std::size_t out_rows = kept.size();
-    ValidityBitmap marks(out_rows, true);
-    for (const auto row : row_poison.rows) {
-        marks.set(row, false);
-    }
-    PoisonPtr fresh = poison::make(std::move(row_poison));
-    if (const auto* existing = out.find_entry(ir::kRowPoisonColumn)) {
-        // A row a filter below already kept as poisoned stays so; its
-        // earlier site wins (rule P1's leftmost input).
-        Nullness merged = existing->validity;
-        if (merged.has_value()) {
-            for (std::size_t row = 0; row < out_rows; ++row) {
-                if (!(*merged)[row]) {
-                    marks.set(row, false);
-                }
-            }
-        }
-        const std::array<PoisonPtr, 2> both{merged.poison, std::move(fresh)};
-        Nullness validity_out(std::move(marks), poison::merge(both));
-        out.add_column_shared(ir::kRowPoisonColumn, existing->column, std::move(validity_out));
-        return out;
-    }
-    // Always added, so the schema does not depend on whether a row was
-    // poisoned: the projections above list it (`mark_poison_carrying`).
-    out.add_column(ir::kRowPoisonColumn, Column<bool>(out_rows, false));
-    out.columns.back().validity = Nullness(std::move(marks), std::move(fresh));
+    // A row a filter below already kept as poisoned stays so; its earlier
+    // site wins (rule P1's leftmost input).
+    const std::array<PoisonPtr, 2> both{out.row_state.poisoned,
+                                        poison::make(std::move(row_poison))};
+    out.row_state.poisoned = poison::merge(both);
     return out;
 }
 
@@ -199,14 +179,15 @@ auto collect_poison_node(Table& table, const std::vector<std::string>& columns, 
     if (auto error = collect_columns_poison(table, columns, all)) {
         return error;
     }
-    // The hidden columns it collected are spent.
-    for (const auto& name : columns) {
-        if (name == ir::kUnplacedColumn || name == ir::kRowPoisonColumn) {
-            strip_hidden_column(table, name);
-        }
+    // The row state it collected is spent.
+    const auto collected = [&](const char* name) {
+        return all || std::ranges::find(columns, name) != columns.end();
+    };
+    if (collected(ir::kRowPoisonColumn)) {
+        table.row_state.poisoned = nullptr;
     }
-    if (all) {
-        strip_hidden_column(table, ir::kUnplacedColumn);
+    if (collected(ir::kUnplacedColumn)) {
+        table.row_state.unplaced = nullptr;
     }
     return std::nullopt;
 }
@@ -216,14 +197,24 @@ auto collect_columns_poison(const Table& table, const std::vector<std::string>& 
     if (all) {
         return collect_table_poison(table);
     }
-    // In the table's column order, as the result would be collected.
+    // In the table's column order, as the result would be collected, then
+    // the named row state.
+    const auto named = [&](const std::string& name) {
+        return std::ranges::find(names, name) != names.end();
+    };
     Table keys;
     for (const auto& entry : table.columns) {
-        if (entry.validity.poisoned() && std::ranges::find(names, entry.name) != names.end()) {
+        if (entry.validity.poisoned() && named(entry.name)) {
             keys.add_column_from(entry.name, entry);
         }
     }
-    if (keys.columns.empty()) {
+    if (named(ir::kRowPoisonColumn)) {
+        keys.row_state.poisoned = table.row_state.poisoned;
+    }
+    if (named(ir::kUnplacedColumn)) {
+        keys.row_state.unplaced = table.row_state.unplaced;
+    }
+    if (keys.columns.empty() && keys.row_state.empty()) {
         return std::nullopt;
     }
     return collect_table_poison(keys);
@@ -244,12 +235,12 @@ void strip_hidden_column(Table& table, const std::string& name) {
     if (out.columns.empty()) {
         out.logical_rows = table.rows();
     }
+    out.row_state = table.row_state;
     table = std::move(out);
 }
 
-void strip_row_poison_column(Table& table) {
-    strip_hidden_column(table, ir::kRowPoisonColumn);
-    strip_hidden_column(table, ir::kUnplacedColumn);
+void clear_row_state(Table& table) {
+    table.row_state = {};
 }
 
 auto order_unplacing_poisoned_keys(const Table& input, const std::vector<ir::OrderKey>& keys,
@@ -274,7 +265,7 @@ auto order_unplacing_poisoned_keys(const Table& input, const std::vector<ir::Ord
     // No row unplaced (and none unplaced below): an ordinary sort, which
     // also records the table's ordering.
     if (std::ranges::none_of(sites, [](const auto& site) { return site.has_value(); }) &&
-        input.find_entry(ir::kUnplacedColumn) == nullptr) {
+        input.row_state.unplaced == nullptr) {
         return order_table(input, keys, exec);
     }
     std::vector<std::uint64_t> placed;
@@ -325,9 +316,7 @@ auto order_unplacing_poisoned_keys(const Table& input, const std::vector<ir::Ord
         permutation.push_back(static_cast<std::uint64_t>(number));
     }
     // A row unplaced by a sort below stays unplaced (its earlier site wins).
-    const auto* before = input.find_entry(ir::kUnplacedColumn);
-    const PoisonSet* earlier =
-        before != nullptr && before->validity.poisoned() ? before->validity.poison.get() : nullptr;
+    const PoisonSet* earlier = input.row_state.unplaced.get();
     PoisonSet marks;
     for (std::size_t at = 0; at < permutation.size(); ++at) {
         const auto row = static_cast<std::size_t>(permutation[at]);
@@ -341,13 +330,7 @@ auto order_unplacing_poisoned_keys(const Table& input, const std::vector<ir::Ord
         }
     }
     Table out = gather_rows(input, permutation);
-    strip_hidden_column(out, ir::kUnplacedColumn);
-    ValidityBitmap bits(rows, true);
-    for (const auto row : marks.rows) {
-        bits.set(static_cast<std::size_t>(row), false);
-    }
-    out.add_column(ir::kUnplacedColumn, Column<bool>(rows, false));
-    out.columns.back().validity = Nullness(std::move(bits), poison::make(std::move(marks)));
+    out.row_state.unplaced = poison::make(std::move(marks));
     return out;
 }
 

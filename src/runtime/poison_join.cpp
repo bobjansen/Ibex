@@ -54,6 +54,12 @@ namespace {
 constexpr const char* kLeftRow = "\x1fpoison_left_row";
 constexpr const char* kRightRow = "\x1fpoison_right_row";
 
+/// `join_carrying_poison` over tables whose row state is in working columns.
+auto join_carrying_poison_columns(const Table& left, const Table& right, ir::JoinKind kind,
+                                  const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
+                                  const ir::JoinSuffixPolicy& suffix, bool expand_keys,
+                                  const JoinRunner& join) -> std::expected<Table, std::string>;
+
 auto has_poison(const Table& table) -> bool {
     return std::ranges::any_of(table.columns,
                                [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
@@ -65,7 +71,9 @@ auto set_poison_aside(const Table& table, const char* row_name, std::vector<Pois
     -> Table {
     Table out = table;
     poison.assign(out.columns.size(), nullptr);
-    bool any = false;
+    // The rows' own state is set aside too; the caller gathers it back.
+    bool any = !out.row_state.empty();
+    out.row_state = {};
     for (std::size_t c = 0; c < out.columns.size(); ++c) {
         if (out.columns[c].validity.poisoned()) {
             poison[c] = std::move(out.columns[c].validity.poison);
@@ -574,7 +582,8 @@ auto poisoned_pairs(const Table& left, const Table& right, const std::vector<ir:
                 one_left = std::move(*l_keyed);
                 one_right = std::move(*r_keyed);
             }
-            auto pair = join_carrying_poison(one_left, one_right, ir::JoinKind::Inner, keys,
+            auto pair =
+                join_carrying_poison_columns(one_left, one_right, ir::JoinKind::Inner, keys,
                                              predicate, suffix, /*expand_keys=*/false, join);
             if (!pair.has_value()) {
                 return std::unexpected(std::move(pair.error()));
@@ -690,8 +699,8 @@ auto join_expanding_keys(const Table& left, const Table& right, ir::JoinKind kin
         }
         new_left.add_column(kExpandedRow, std::move(ids));
     }
-    auto joined = join_carrying_poison(new_left, new_right, kind, keys, predicate, suffix,
-                                       /*expand_keys=*/false, join);
+    auto joined = join_carrying_poison_columns(new_left, new_right, kind, keys, predicate, suffix,
+                                               /*expand_keys=*/false, join);
     if (!joined.has_value()) {
         return std::unexpected(std::move(joined.error()));
     }
@@ -748,12 +757,72 @@ auto join_expanding_keys(const Table& left, const Table& right, ir::JoinKind kin
     return with_pairs(std::move(pairs), std::move(out));
 }
 
+/// A Bool working column named `name`, null and poisoned at `set`'s rows.
+void add_state_column(Table& table, const char* name, const PoisonPtr& set) {
+    const std::size_t rows = table.rows();
+    ValidityBitmap bits(rows, true);
+    for (const auto row : set->rows) {
+        bits.set(static_cast<std::size_t>(row), false);
+    }
+    table.add_column(name, Column<bool>(rows, false));
+    table.columns.back().validity = Nullness(std::move(bits), set);
+}
+
+/// `table` with its row state as working columns (`ir::kRowPoisonColumn`,
+/// `ir::kUnplacedColumn`) instead.
+auto row_state_as_columns(const Table& table) -> Table {
+    if (table.row_state.empty()) {
+        return table;
+    }
+    Table out = table;
+    out.row_state = {};
+    if (table.row_state.poisoned != nullptr) {
+        add_state_column(out, ir::kRowPoisonColumn, table.row_state.poisoned);
+    }
+    if (table.row_state.unplaced != nullptr) {
+        add_state_column(out, ir::kUnplacedColumn, table.row_state.unplaced);
+    }
+    return out;
+}
+
+/// The inverse: the working columns' poison back as `table`'s row state.
+void row_state_from_columns(Table& table) {
+    RowState state;
+    for (const auto& entry : table.columns) {
+        if (entry.name == ir::kRowPoisonColumn) {
+            state.poisoned = entry.validity.poison;
+        } else if (entry.name == ir::kUnplacedColumn) {
+            state.unplaced = entry.validity.poison;
+        }
+    }
+    strip_hidden_column(table, ir::kRowPoisonColumn);
+    strip_hidden_column(table, ir::kUnplacedColumn);
+    table.row_state = std::move(state);
+}
+
 }  // namespace
 
 auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind kind,
                           const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
                           const ir::JoinSuffixPolicy& suffix, bool expand_keys,
                           const JoinRunner& join) -> std::expected<Table, std::string> {
+    // The join moves row state as working columns, which its kernels gather
+    // like any other: in for each side, out for the result.
+    auto joined =
+        join_carrying_poison_columns(row_state_as_columns(left), row_state_as_columns(right), kind,
+                                     keys, predicate, suffix, expand_keys, join);
+    if (joined.has_value()) {
+        row_state_from_columns(*joined);
+    }
+    return joined;
+}
+
+namespace {
+
+auto join_carrying_poison_columns(const Table& left, const Table& right, ir::JoinKind kind,
+                                  const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
+                                  const ir::JoinSuffixPolicy& suffix, bool expand_keys,
+                                  const JoinRunner& join) -> std::expected<Table, std::string> {
     if (expand_keys) {
         auto expanded = join_expanding_keys(left, right, kind, keys, predicate, suffix, join);
         if (!expanded.has_value()) {
@@ -767,9 +836,9 @@ auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind ki
     // only for an inner or cross join) under names that do not collide.
     if (left.find_entry(ir::kRowPoisonColumn) != nullptr &&
         right.find_entry(ir::kRowPoisonColumn) != nullptr) {
-        auto joined =
-            join_carrying_poison(left, renamed(right, ir::kRowPoisonColumn, kRightRowPoison), kind,
-                                 keys, predicate, suffix, /*expand_keys=*/false, join);
+        auto joined = join_carrying_poison_columns(
+            left, renamed(right, ir::kRowPoisonColumn, kRightRowPoison), kind, keys, predicate,
+            suffix, /*expand_keys=*/false, join);
         if (!joined.has_value()) {
             return joined;
         }
@@ -869,6 +938,8 @@ auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind ki
     return out;
 }
 
+}  // namespace
+
 auto select_rows_carrying_poison(const Table& input, const RowSelectionRunner& select)
     -> std::expected<Table, std::string> {
     constexpr const char* kRow = "\x1fpoison_row";
@@ -900,6 +971,7 @@ auto select_rows_carrying_poison(const Table& input, const RowSelectionRunner& s
         }
         out.add_column_shared(entry.name, entry.column, std::move(validity));
     }
+    out.row_state = row_state::gather(input.row_state, std::span<const std::size_t>(rows));
     return out;
 }
 

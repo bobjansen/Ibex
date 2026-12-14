@@ -86,6 +86,7 @@ auto drain_operator_chunks(OperatorPtr op, const TableChunkSink& sink)
             table.index[table.columns[i].name] = i;
         }
         table.set_properties(chunk.properties());
+        table.row_state = std::move(chunk.row_state);
         if (table.columns.empty()) {
             table.logical_rows = chunk.logical_rows;
         }
@@ -1314,8 +1315,8 @@ class PoisonRecordingOperator final : public Operator {
             const PoisonSet& poison = *entry.validity.poison;
             for (std::size_t i = 0; i < poison.rows.size(); ++i) {
                 const auto row = static_cast<std::size_t>(poison.rows[i]);
-                RecordedAggregatePoison record{.key = {}, .column = entry.name,
-                                               .site = poison.sites[i]};
+                RecordedAggregatePoison record{
+                    .key = {}, .column = entry.name, .site = poison.sites[i]};
                 record.key.reserve(keys.size());
                 for (const auto* key : keys) {
                     record.key.push_back(cell(*key, row));
@@ -1373,7 +1374,8 @@ auto build_streaming_poison_aggregate(const ir::AggregateNode& agg, const TableR
         !plan.hash_aggregate.has_value()) {
         return std::nullopt;
     }
-    auto parallelism = physical_executor_detail::resolved_aggregate_parallelism(*plan.hash_aggregate, exec);
+    auto parallelism =
+        physical_executor_detail::resolved_aggregate_parallelism(*plan.hash_aggregate, exec);
     if (!parallelism.has_value()) {
         return std::unexpected(std::move(parallelism.error()));
     }
@@ -1390,8 +1392,8 @@ auto build_streaming_poison_aggregate(const ir::AggregateNode& agg, const TableR
         return std::unexpected(std::move(output.error()));
     }
     if (!recorded->empty()) {
-        if (auto ok = poison_aggregate_recorded(*recorded, agg.group_by(), agg.aggregations(),
-                                                *output);
+        if (auto ok =
+                poison_aggregate_recorded(*recorded, agg.group_by(), agg.aggregations(), *output);
             !ok) {
             return std::unexpected(std::move(ok.error()));
         }
@@ -1467,12 +1469,10 @@ auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
         return std::unexpected(std::move(output.error()));
     }
     if (join.collect_row_poison()) {
-        if (const auto* rows = output->find_entry(ir::kRowPoisonColumn)) {
-            if (auto error = collect_poison(rows->validity)) {
-                return std::unexpected(std::move(*error));
-            }
+        if (auto error = collect_columns_poison(*output, {ir::kRowPoisonColumn}, false)) {
+            return std::unexpected(std::move(*error));
         }
-        strip_row_poison_column(*output);
+        clear_row_state(*output);
     }
     return make_table_source(std::move(*output));
 }

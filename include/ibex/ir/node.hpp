@@ -891,7 +891,7 @@ class FilterNode final : public Node {
 
     /// Set by `mark_poison_carrying` when the predicate may be poisoned and
     /// the consumers carry row poison: a row whose predicate is poisoned is
-    /// then kept as a poisoned row (`ir::kRowPoisonColumn`) instead of
+    /// then kept as a row that may not exist (`ir::kRowPoisonColumn`) instead of
     /// failing the query. The runtime runs such a filter whole-table.
     [[nodiscard]] auto carry_row_poison() const noexcept -> bool { return carry_row_poison_; }
     void set_carry_row_poison(bool carry) noexcept { carry_row_poison_ = carry; }
@@ -1286,7 +1286,8 @@ class JoinNode final : public Node {
     void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
 
     /// Set by `mark_poison_carrying` when an input may hold row poison
-    /// (`kRowPoisonColumn`) that the join's consumers do not carry: it is
+    /// (`kRowPoisonColumn`, its row state) that the join's consumers do not
+    /// carry: it is
     /// collected at the join's output, so only the rows the join keeps can
     /// fail the query.
     [[nodiscard]] auto collect_row_poison() const noexcept -> bool { return collect_row_poison_; }

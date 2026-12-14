@@ -391,6 +391,8 @@ class ChunkedOrderOperator final : public Operator {
         // (keeping the index, appending it as an implicit tiebreaker).
         out.set_properties(first.properties());
         out.columns = std::move(first.columns);
+        std::vector<row_state::Part> state_parts;
+        state_parts.push_back({.offset = 0, .state = std::move(first.row_state)});
         for (std::size_t i = 0; i < out.columns.size(); ++i) {
             out.index[out.columns[i].name] = i;
         }
@@ -410,6 +412,7 @@ class ChunkedOrderOperator final : public Operator {
             // Before any column is appended — see the matching note above.
             const std::size_t dst_rows = out.rows();
             const std::size_t src_rows = chunk.rows();
+            state_parts.push_back({.offset = dst_rows, .state = std::move(chunk.row_state)});
             for (std::size_t i = 0; i < n_cols; ++i) {
                 if (chunk.columns[i].name != out.columns[i].name) {
                     return std::unexpected("order: chunk schema mismatch (column name)");
@@ -425,6 +428,7 @@ class ChunkedOrderOperator final : public Operator {
         for (std::size_t i = 0; i < n_cols; ++i) {
             out.columns[i].validity.poison = poison::concat(poison_parts[i]);
         }
+        out.row_state = row_state::concat(state_parts);
         return {};
     }
 

@@ -145,6 +145,7 @@ class ChunkView {
         return chunk_->columns.at(pos).validity;
     }
     [[nodiscard]] auto row_offset() const noexcept -> std::size_t { return chunk_->row_offset; }
+    [[nodiscard]] auto row_state() const noexcept -> const RowState& { return chunk_->row_state; }
     [[nodiscard]] auto sequence() const noexcept -> std::uint64_t { return chunk_->sequence; }
     [[nodiscard]] auto properties() const noexcept -> const TableProperties& {
         return chunk_->properties();
@@ -190,6 +191,7 @@ struct MappedChunkColumn {
     output.set_properties(properties);
     output.sequence = input.sequence();
     output.row_offset = input.row_offset();
+    output.row_state = input.row_state();  // the same rows
     if (output.columns.empty() && input.columns() == 0) {
         output.logical_rows = input.rows();
     }

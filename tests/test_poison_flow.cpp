@@ -292,6 +292,44 @@ TEST_CASE("a filter keeps a row whose predicate is poisoned, as a poisoned row",
     CHECK(counted.error() == "panic: x is 4");
 }
 
+TEST_CASE("a kept row's poison moves with it across morsels and chunks", "[poison][flow][filter]") {
+    // Rows far from the first morsel, so a slice, gather or concatenation
+    // that loses or misplaces the row state changes the answer.
+    const std::size_t n = 300'000;
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    const std::string a = std::to_string(n / 2 + 1);
+    const std::string b = std::to_string(n - 3);
+    const std::string filtered = "t[filter case { x == " + a + " => panic(\"at " + a +
+                                 "\"), x == " + b + " => panic(\"at " + b + "\"), else => x > 2 }]";
+
+    auto dropped = run(filtered + "[update { w = x + 1 }][filter x != " + a + " && x != " + b +
+                           "][select { s = sum(w) }];",
+                       registry);
+    REQUIRE(dropped.has_value());
+
+    // The first kept poisoned row, in row order, is the one collected.
+    auto both = run(filtered + "[update { w = x + 1 }];", registry);
+    REQUIRE_FALSE(both.has_value());
+    CHECK(both.error() == "panic: at " + a);
+    auto later = run(filtered + "[filter x != " + a + "][select { x }];", registry);
+    REQUIRE_FALSE(later.has_value());
+    CHECK(later.error() == "panic: at " + b);
+
+    // A tail keeps only the last rows: the earlier poisoned row is gone.
+    auto tail = run(filtered + "[tail 5];", registry);
+    REQUIRE_FALSE(tail.has_value());
+    CHECK(tail.error() == "panic: at " + b);
+    auto past = run(filtered + "[tail 2];", registry);
+    REQUIRE(past.has_value());
+    CHECK(past->rows() == 2);
+
+    // A sort moves them with their rows: descending, the later one comes first.
+    auto sorted = run(filtered + "[order { x desc }][select { x, y = x }];", registry);
+    REQUIRE_FALSE(sorted.has_value());
+    CHECK(sorted.error() == "panic: at " + b);
+}
+
 TEST_CASE("a panic nested in a field poisons only where it is reached", "[poison][flow][panic]") {
     const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
     runtime::TableRegistry registry;

@@ -14,6 +14,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>

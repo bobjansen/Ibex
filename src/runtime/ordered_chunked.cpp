@@ -19,6 +19,7 @@
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>

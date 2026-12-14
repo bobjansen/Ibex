@@ -71,6 +71,18 @@ the interpreter marks it when the hook is on. For each injection
 CI runs it with three seeds. To run one case: `PARITY_INJECT_SEEDS=3
 PARITY_CASE=<name> BUILD_DIR=build tests/parity/run_parity.sh`.
 
+## Plan independence — `PARITY_NO_REWRITES=1`
+
+A query's outcome, its table or its failure, must not depend on which plan
+rewrites ran (SPEC.md, "Plan rewrites"). With `PARITY_NO_REWRITES=1` every case
+is compiled with `IBEX_PLAN_REWRITES=0` (`include/ibex/ir/optimizer.hpp`): the
+rewrites that move filters, limits and keys leave the plan as lowered, while
+`structured_runner`'s interpreter keeps them. A case whose outcome depends on
+the plan then fails as a parity mismatch. Two plans may build a column with
+kernels that differ only in keeping an all-valid bitmap, so this mode compares
+values, not bitmap backing. Combine it with `PARITY_INJECT_SEEDS` to check
+poisoned inputs too.
+
 ## `../effect_cases/` — scripts whose statement order is the point
 
 Scripts with effects (`csv::write(...)` between two reads) cannot be compared by

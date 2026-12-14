@@ -3,6 +3,7 @@
 
 #include <ibex/ir/cardinality.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/probed_key_restriction.hpp>
 #include <ibex/ir/replayable.hpp>
 
@@ -226,7 +227,7 @@ void rewrite(Node& node, const SourceStats& stats, std::uint64_t& next) {
 }  // namespace
 
 auto restrict_aggregates_to_probed_keys(NodePtr root, const SourceStats& stats) -> NodePtr {
-    if (root == nullptr) {
+    if (root == nullptr || !plan_rewrites_enabled()) {
         return root;
     }
     std::uint64_t next = max_node_id(*root) + 1;

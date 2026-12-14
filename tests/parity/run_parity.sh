@@ -118,6 +118,17 @@ trap cleanup EXIT
 # PARITY_INJECT_SEEDS=N also runs every case with its Table literals
 # poisoned (the runner's `@inject`); the cases are then compiled marking their
 # literals as possible poison sources, as the interpreter marks them.
+# PARITY_NO_REWRITES=1 compiles every case without the plan rewrites that move
+# filters, limits and keys (IBEX_PLAN_REWRITES=0, see ir/optimizer.hpp), while
+# the runner's interpreter keeps them: a case whose outcome -- its table, or
+# its failure -- depends on the plan then fails as a parity mismatch. Combine
+# with PARITY_INJECT_SEEDS to check that for poisoned inputs too.
+COMPILE_ENV=()
+if [[ "${PARITY_NO_REWRITES:-0}" == 1 ]]; then
+    COMPILE_ENV=(env IBEX_PLAN_REWRITES=0)
+    # Two plans may differ in which columns carry an all-valid bitmap.
+    export IBEX_PARITY_VALUES_ONLY=1
+fi
 INJECT_SPECS=()
 INJECT_COMPILE_FLAGS=()
 if ((${PARITY_INJECT_SEEDS:-0} > 0)); then
@@ -161,7 +172,8 @@ run_case() {
             else
                 echo "parity skip: $name (unsupported: $reason)"
             fi
-        elif ! "$IBEX_COMPILE" "$case_file" --table-entry-point ${INJECT_COMPILE_FLAGS[@]+"${INJECT_COMPILE_FLAGS[@]}"} \
+        elif ! ${COMPILE_ENV[@]+"${COMPILE_ENV[@]}"} "$IBEX_COMPILE" "$case_file" --table-entry-point \
+            ${INJECT_COMPILE_FLAGS[@]+"${INJECT_COMPILE_FLAGS[@]}"} \
             -o "$cpp_file" 2>"$compile_err"; then
             echo "parity: $name does not transpile —" >&2
             sed 's/^/    /' "$compile_err" >&2
@@ -263,7 +275,7 @@ if [[ -d "$EFFECT_CASES_DIR" ]]; then
             sed "s#@SQLITE_DRIVER@#$SQLITE_DRIVER#g" "$case_file" >"$TMPDIR_WORK/effect_$name.ibex"
             case_file="$TMPDIR_WORK/effect_$name.ibex"
         fi
-        if ! "$IBEX_COMPILE" "$case_file" --import-path "$BUILD_DIR/tools" -o "$cpp_file" \
+        if ! ${COMPILE_ENV[@]+"${COMPILE_ENV[@]}"} "$IBEX_COMPILE" "$case_file" --import-path "$BUILD_DIR/tools" -o "$cpp_file" \
             2>"$TMPDIR_WORK/effect_$name.compile.err"; then
             echo "parity: effect case $name does not transpile —" >&2
             sed 's/^/    /' "$TMPDIR_WORK/effect_$name.compile.err" >&2

@@ -1079,6 +1079,9 @@ auto canon(NodePtr node) -> NodePtr {
 }  // namespace
 
 auto canonicalize(NodePtr root) -> NodePtr {
+    if (!plan_rewrites_enabled()) {
+        return root;
+    }
     if (root) {
         std::uint64_t max_id = 0;
         collect_max_id(*root, max_id);

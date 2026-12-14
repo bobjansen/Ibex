@@ -5,6 +5,7 @@
 #include <ibex/ir/group_key_reduction.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/schema.hpp>
 
 #include <algorithm>
@@ -862,6 +863,9 @@ void collect_proof_candidates(const Node& node, const SourceSchemas& sources,
 
 auto reduce_functionally_dependent_group_keys(NodePtr root, const SourceSchemas& sources)
     -> NodePtr {
+    if (!plan_rewrites_enabled()) {
+        return root;
+    }
     root = walk(std::move(root), sources);
     if (root == nullptr) {
         return root;

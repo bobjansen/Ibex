@@ -6,6 +6,7 @@
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/join_semi_reduction.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/required_columns.hpp>
 #include <ibex/ir/schema.hpp>
 
@@ -354,7 +355,7 @@ auto walk(NodePtr node, const SourceSchemas& sources,
 }  // namespace
 
 auto reduce_inner_joins_to_semi(NodePtr root, const SourceSchemas& sources) -> NodePtr {
-    if (!root) {
+    if (!root || !plan_rewrites_enabled()) {
         return root;
     }
     // Computed once, against the untouched tree: `join_output_demand` keys on

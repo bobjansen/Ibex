@@ -6,6 +6,7 @@
 #include <ibex/ir/join_pushdown.hpp>
 #include <ibex/ir/mapped_join_keys.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 
@@ -639,10 +640,17 @@ auto push_filters_into_joins(NodePtr root, const SourceSchemas& sources) -> Node
         collect_max_id(*root, max_id);
         next_id_counter() = max_id + 1;
     }
+    // The key normalization above stays: it moves no filter.
+    if (!plan_rewrites_enabled()) {
+        return root;
+    }
     return walk(std::move(root), sources);
 }
 
 auto push_semi_joins_down(NodePtr root, const SourceSchemas& sources) -> NodePtr {
+    if (!plan_rewrites_enabled()) {
+        return root;
+    }
     return semi_walk(std::move(root), sources);
 }
 

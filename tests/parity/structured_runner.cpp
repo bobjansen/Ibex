@@ -9,6 +9,7 @@
 #include <ibex/runtime/table_compare.hpp>
 
 #include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <expected>
 #include <fstream>
@@ -51,6 +52,21 @@ auto without_empty_bitmaps(ibex::runtime::Table table) -> ibex::runtime::Table {
         }
     }
     return table;
+}
+
+/// The interpreted and transpiled results compared. They run the same plan,
+/// so they must match to the bitmap -- unless the transpiled program was
+/// compiled without the plan rewrites (`PARITY_NO_REWRITES=1` sets
+/// `IBEX_PARITY_VALUES_ONLY`): another plan may build a column with a kernel
+/// that keeps an all-valid bitmap, so then only the values are compared.
+auto compare_results(const ibex::runtime::Table& expected, const ibex::runtime::Table& actual)
+    -> std::optional<ibex::runtime::TableMismatch> {
+    static const bool values_only = std::getenv("IBEX_PARITY_VALUES_ONLY") != nullptr;
+    if (values_only) {
+        return ibex::runtime::compare_tables(without_empty_bitmaps(expected),
+                                             without_empty_bitmaps(actual));
+    }
+    return ibex::runtime::compare_tables(expected, actual);
 }
 
 /// Poison injection (`@inject <seed,scope>...`, SPEC.md 7.1
@@ -103,7 +119,7 @@ auto check_injection(const std::string& spec, const std::function<Run()>& interp
                   << ") where the interpreter succeeded\n";
         return false;
     }
-    if (auto mismatch = ibex::runtime::compare_tables(*poisoned, *transpiled)) {
+    if (auto mismatch = compare_results(*poisoned, *transpiled)) {
         std::cerr << where << "transpiled differs: " << mismatch->message() << '\n';
         return false;
     }
@@ -221,7 +237,13 @@ auto main(int argc, char* const* argv) -> int {
         std::cerr << interpreted.error() << '\n';
         return 1;
     }
-    if (auto mismatch = ibex::runtime::compare_tables(*interpreted, ibex_generated_execute())) {
+    const Run transpiled = run_transpiled();
+    if (!transpiled) {
+        std::cerr << "transpiled: failed (" << transpiled.error()
+                  << ") where the interpreter succeeded\n";
+        return 1;
+    }
+    if (auto mismatch = compare_results(*interpreted, *transpiled)) {
         std::cerr << mismatch->message() << '\n';
         return 1;
     }

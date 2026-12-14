@@ -15,6 +15,7 @@
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/operator.hpp>
@@ -2712,6 +2713,15 @@ auto build_physical_topk(const ir::Node& node, const TableRegistry& registry,
             });
         if (!kept.has_value()) {
             return std::unexpected(std::move(kept.error()));
+        }
+        // Row poison the consumers do not carry: the kept rows' only.
+        if (topk.collect_row_poison()) {
+            if (const auto* rows = kept->find_entry(ir::kRowPoisonColumn)) {
+                if (auto error = collect_poison(rows->validity)) {
+                    return std::unexpected(std::move(*error));
+                }
+            }
+            strip_row_poison_column(*kept);
         }
         return make_table_source(std::move(*kept));
     }

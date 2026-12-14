@@ -15,10 +15,13 @@
 
 #include <ibex/ir/node.hpp>
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace ibex::ir {
 
@@ -121,6 +124,20 @@ enum class FieldPoisonRule : std::uint8_t {
 [[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
 
 [[nodiscard]] auto field_poison_rule(const Expr& top) -> FieldPoisonRule;
+
+/// An aggregate's argument that holds a `panic` and is row-local, by a rule
+/// that carries poison (not `Collects`). A grouped update computes it first,
+/// as a hidden row-local field that carries its poison, so the aggregate then
+/// reads a poisoned column (P5): `sum(case { x == 2 => panic(..), else => x })`
+/// means what naming the `case` in an earlier `update` does.
+[[nodiscard]] auto is_hoistable_aggregate_argument(const Expr& arg) -> bool;
+
+/// `expr` with each hoistable argument of an aggregate call replaced by the
+/// column `name(i)`, `i` its position in `hoisted`, to which the argument is
+/// appended. `expr` itself when it has none.
+[[nodiscard]] auto hoist_aggregate_arguments(Expr expr,
+                                             const std::function<std::string(std::size_t)>& name,
+                                             std::vector<Expr>& hoisted) -> Expr;
 
 /// `expr` without the one-argument null-propagating calls around it (casts,
 /// `abs`, ...): what `Inspecting` applies its rule to. Such a wrapper is P1,

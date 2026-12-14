@@ -814,6 +814,13 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << '"' << escape_string(key.name) << '"';
             }
             *out_ << "});\n";
+            // Row poison the consumers do not carry: the kept rows' only.
+            if (head.collect_row_poison()) {
+                auto collected = fresh_var();
+                *out_ << "    auto " << collected << " = ibex::ops::collect_row_poison(" << var
+                      << ");\n";
+                return collected;
+            }
             return var;
         }
 
@@ -831,6 +838,13 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << '"' << escape_string(key.name) << '"';
             }
             *out_ << "});\n";
+            // Row poison the consumers do not carry: the kept rows' only.
+            if (tail.collect_row_poison()) {
+                auto collected = fresh_var();
+                *out_ << "    auto " << collected << " = ibex::ops::collect_row_poison(" << var
+                      << ");\n";
+                return collected;
+            }
             return var;
         }
 
@@ -857,6 +871,13 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             }
             *out_ << "}, " << (topk.keep_mode() == ir::TopKNode::KeepMode::First ? "true" : "false")
                   << ");\n";
+            // Row poison the consumers do not carry: the kept rows' only.
+            if (topk.collect_row_poison()) {
+                auto collected = fresh_var();
+                *out_ << "    auto " << collected << " = ibex::ops::collect_row_poison(" << var
+                      << ");\n";
+                return collected;
+            }
             return var;
         }
 

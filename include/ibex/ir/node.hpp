@@ -955,9 +955,17 @@ class HeadNode final : public Node {
         return group_by_;
     }
 
+    /// Set by `mark_poison_carrying` when the input may hold row poison
+    /// (`kRowPoisonColumn`, a filter's poisoned decision) that the consumers
+    /// do not carry: it is collected at the output, so only the rows kept can
+    /// fail the query (SPEC.md 7.1, "Row movers").
+    [[nodiscard]] auto collect_row_poison() const noexcept -> bool { return collect_row_poison_; }
+    void set_collect_row_poison(bool collect) noexcept { collect_row_poison_ = collect; }
+
    private:
     Expr count_;
     std::vector<ColumnRef> group_by_;
+    bool collect_row_poison_ = false;
 };
 
 /// Tail node: keep the last N rows, optionally per group.
@@ -984,9 +992,17 @@ class TailNode final : public Node {
         return group_by_;
     }
 
+    /// Set by `mark_poison_carrying` when the input may hold row poison
+    /// (`kRowPoisonColumn`, a filter's poisoned decision) that the consumers
+    /// do not carry: it is collected at the output, so only the rows kept can
+    /// fail the query (SPEC.md 7.1, "Row movers").
+    [[nodiscard]] auto collect_row_poison() const noexcept -> bool { return collect_row_poison_; }
+    void set_collect_row_poison(bool collect) noexcept { collect_row_poison_ = collect; }
+
    private:
     Expr count_;
     std::vector<ColumnRef> group_by_;
+    bool collect_row_poison_ = false;
 };
 
 /// Aggregate node: groups and aggregates.
@@ -1664,6 +1680,10 @@ class TopKNode final : public Node {
     /// then runs it with the poison set aside (`select_rows_carrying_poison`).
     [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
     void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+    /// As `HeadNode::collect_row_poison`: row poison the consumers do not
+    /// carry is collected at the output, for the rows kept only.
+    [[nodiscard]] auto collect_row_poison() const noexcept -> bool { return collect_row_poison_; }
+    void set_collect_row_poison(bool collect) noexcept { collect_row_poison_ = collect; }
 
    private:
     std::vector<OrderKey> keys_;
@@ -1671,6 +1691,7 @@ class TopKNode final : public Node {
     std::vector<ColumnRef> group_by_;
     KeepMode keep_mode_;
     bool carry_poison_ = false;
+    bool collect_row_poison_ = false;
 };
 
 /// The `NodeKind` tag a concrete node type carries. Specialized for every type

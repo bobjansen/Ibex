@@ -511,14 +511,41 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
     // those columns as a row-local call (rule P3). A poisoned argument reaches
     // the result only where it matters -- an unused fallback adds nothing, and
     // a `panic` fallback fires only for the groups whose arguments are all null.
+    //
+    // An aggregate's argument that holds a `panic` and is row-local is
+    // hoisted the same way (`ir::hoist_aggregate_arguments`): computed first,
+    // as a hidden row-local field that carries its poison, so the aggregate
+    // reads a poisoned column and rule P5 poisons only its row's group.
     std::vector<ir::FieldSpec> fields;
     std::vector<std::string> hidden;
-    for (const auto& field : update.fields()) {
+    for (const auto& original : update.fields()) {
+        ir::FieldSpec field = original;
+        if (field.carry_poison && ir::contains_aggregate_call(field.expr)) {
+            std::vector<ir::Expr> arguments;
+            const std::size_t first = hidden.size();
+            field.expr = ir::hoist_aggregate_arguments(
+                std::move(field.expr),
+                [&](std::size_t index) {
+                    return "\x1f"
+                           "aggregate_arg_" +
+                           std::to_string(first + index);
+                },
+                arguments);
+            for (std::size_t index = 0; index < arguments.size(); ++index) {
+                std::string name =
+                    "\x1f"
+                    "aggregate_arg_" +
+                    std::to_string(first + index);
+                fields.push_back(ir::FieldSpec{
+                    .alias = name, .expr = std::move(arguments[index]), .carry_poison = true});
+                hidden.push_back(std::move(name));
+            }
+        }
         const auto* call = std::get_if<ir::CallExpr>(&field.expr.node);
         if (!field.carry_poison || call == nullptr || call->callee != "coalesce" ||
             !call->named_args.empty() || call->args.size() < 2 ||
             !ir::contains_aggregate_call(field.expr)) {
-            fields.push_back(field);
+            fields.push_back(std::move(field));
             continue;
         }
         ir::FieldSpec outer = field;

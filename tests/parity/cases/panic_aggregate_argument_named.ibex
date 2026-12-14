@@ -1,0 +1,8 @@
+// panic_aggregate_argument with the `case` named in an update first: the
+// panic poisons r at x == 2, sum(r) poisons group 1, and the filter keeps only
+// group 2. The two spellings must agree.
+let t = Table { x = [1, 2, 3], g = [1, 1, 2] };
+
+t[update { r = case { x == 2 => panic("x is 2"), else => x } }]
+ [update { s = sum(r) }, by g]
+ [filter g == 2];

@@ -11,6 +11,7 @@
 
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
@@ -558,6 +559,37 @@ class ChunkedUpdateOperator final : public Operator {
     const ExecutionContext* exec_;
 };
 
+/// Collects the row poison (`ir::kRowPoisonColumn`) of each chunk its child
+/// passes on, then drops the hidden column: the rows a `head` keeps, when its
+/// consumers do not carry row poison (`ir::HeadNode::collect_row_poison`).
+class ChunkedCollectRowPoisonOperator final : public Operator {
+   public:
+    explicit ChunkedCollectRowPoisonOperator(OperatorPtr child) : child_(std::move(child)) {}
+
+    [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+        auto chunk_res = child_->next();
+        if (!chunk_res.has_value()) {
+            return std::unexpected(std::move(chunk_res.error()));
+        }
+        if (!chunk_res.value().has_value()) {
+            return std::optional<Chunk>{};
+        }
+        Chunk chunk = std::move(*chunk_res.value());
+        const auto identity = chunk_identity_of(chunk);
+        Table table = chunk_to_table(std::move(chunk));
+        if (const auto* rows = table.find_entry(ir::kRowPoisonColumn)) {
+            if (auto error = collect_poison(rows->validity)) {
+                return std::unexpected(std::move(*error));
+            }
+            strip_row_poison_column(table);
+        }
+        return std::optional<Chunk>{table_to_chunk(std::move(table), identity)};
+    }
+
+   private:
+    OperatorPtr child_;
+};
+
 class ChunkedHeadOperator final : public Operator {
    public:
     ChunkedHeadOperator(OperatorPtr child, std::size_t count,
@@ -977,8 +1009,12 @@ auto build_physical_head(const ir::Node& node, const TableRegistry& registry,
     if (!child_op.has_value()) {
         return std::unexpected(std::move(child_op.error()));
     }
-    return std::make_unique<ChunkedHeadOperator>(std::move(child_op.value()), *count,
-                                                 &head.group_by());
+    OperatorPtr op = std::make_unique<ChunkedHeadOperator>(std::move(child_op.value()), *count,
+                                                           &head.group_by());
+    if (head.collect_row_poison()) {
+        op = std::make_unique<ChunkedCollectRowPoisonOperator>(std::move(op));
+    }
+    return op;
 }
 
 /// Build a `FilterHead` / `FilterTail` breaker (fused `Head(Filter(x))` /

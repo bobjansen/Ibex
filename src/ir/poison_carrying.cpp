@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -388,6 +389,60 @@ auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
     return FieldPoisonRule::Collects;
 }
 
+auto is_hoistable_aggregate_argument(const Expr& arg) -> bool {
+    return contains_panic(arg) && is_row_local_update_expr(arg) && !contains_aggregate_call(arg) &&
+           field_poison_rule(arg) != FieldPoisonRule::Collects;
+}
+
+namespace {
+
+// NOLINTNEXTLINE(misc-no-recursion)
+void hoist_in_place(Expr& expr, const std::function<std::string(std::size_t)>& name,
+                    std::vector<Expr>& hoisted) {
+    const auto visit = [&](ExprPtr& child) {
+        if (child != nullptr) {
+            hoist_in_place(*child, name, hoisted);
+        }
+    };
+    std::visit(
+        [&](auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                if (is_aggregate_callee(node.callee)) {
+                    for (auto& arg : node.args) {
+                        if (arg != nullptr && is_hoistable_aggregate_argument(*arg)) {
+                            std::string column = name(hoisted.size());
+                            hoisted.push_back(std::move(*arg));
+                            arg = make_expr_ptr(Expr{.node = ColumnRef{.name = std::move(column)}});
+                        }
+                    }
+                    return;  // an aggregate's arguments hold no aggregate
+                }
+                for (auto& arg : node.args) {
+                    visit(arg);
+                }
+                for (auto& named : node.named_args) {
+                    visit(named.value);
+                }
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                visit(node.left);
+                visit(node.right);
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                visit(node.operand);
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+auto hoist_aggregate_arguments(Expr expr, const std::function<std::string(std::size_t)>& name,
+                               std::vector<Expr>& hoisted) -> Expr {
+    hoist_in_place(expr, name, hoisted);
+    return expr;
+}
+
 namespace {
 
 /// The columns of a node's output that may hold poison: those its consumers
@@ -460,11 +515,21 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
         // A field that carries poison may read poisoned columns when its
         // expression passes their poison on (P1-P5). Whether it actually
         // reads one is decided bottom-up (`settle`).
-        const auto rule = field_poison_rule(field.expr);
+        // A grouped field's hoistable aggregate arguments are computed first,
+        // as row-local fields that carry their poison
+        // (`grouped_update_carrying_poison`), so the field is classified as if
+        // they were columns, and a `panic` left in it is one not hoisted.
+        std::vector<Expr> hoisted;
+        const Expr classified =
+            grouped && !windowed
+                ? hoist_aggregate_arguments(
+                      field.expr, [](std::size_t index) { return std::to_string(index); }, hoisted)
+                : field.expr;
+        const auto rule = field_poison_rule(classified);
         const bool row_local =
             is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
         bool passes_on = rule != FieldPoisonRule::Collects;
-        bool makes_poison = contains_panic(field.expr);
+        bool makes_poison = contains_panic(classified);
         if (windowed) {
             passes_on = !makes_poison &&
                         (rule == FieldPoisonRule::Transparent || rule == FieldPoisonRule::Spread ||
@@ -476,8 +541,8 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
             // rolling call with its own window and an order-dependent call
             // need none. A `panic` inside it is collected where it is
             // computed, except as `lag`/`lead`'s `default`, whose kernel
-            // poisons the edge rows itself.
-            const auto* call = std::get_if<CallExpr>(&field.expr.node);
+            // poisons the edge rows itself, or in a hoisted argument.
+            const auto* call = std::get_if<CallExpr>(&classified.node);
             const bool panic_default = rule == FieldPoisonRule::Ordered && call != nullptr &&
                                        std::ranges::none_of(call->args, [](const ExprPtr& arg) {
                                            return arg != nullptr && contains_panic(*arg);
@@ -644,7 +709,26 @@ void mark(Node& node, const Allowed& allowed) {
             for (const auto& key : group_by) {
                 below.forbid(key.name);
             }
-            break;
+            // Row poison passes through: a row the limit drops takes its
+            // poison with it. When the consumers do not carry it, it is
+            // collected at the output, for the rows kept only -- as a
+            // `head`/`tail` fused with the filter below (canonicalize R7/R8)
+            // decides only the rows it keeps.
+            {
+                const bool collect = !allowed.allows(kRowPoisonColumn);
+                if (head) {
+                    node_cast<HeadNode>(node).set_collect_row_poison(collect);
+                } else {
+                    node_cast<TailNode>(node).set_collect_row_poison(collect);
+                }
+            }
+            below.permit(kRowPoisonColumn);
+            for (auto& child : node.mutable_children()) {
+                if (child != nullptr) {
+                    mark(*child, below);
+                }
+            }
+            return;
         }
         case NodeKind::FilterHead:
         case NodeKind::FilterTail: {
@@ -669,7 +753,16 @@ void mark(Node& node, const Allowed& allowed) {
             for (const auto& key : topk.group_by()) {
                 below.forbid(key.name);
             }
-            break;
+            // Row poison passes through, as for `head` (an `order` then a
+            // `head`, fused by canonicalize R16).
+            node_cast<TopKNode>(node).set_collect_row_poison(!allowed.allows(kRowPoisonColumn));
+            below.permit(kRowPoisonColumn);
+            for (auto& child : node.mutable_children()) {
+                if (child != nullptr) {
+                    mark(*child, below);
+                }
+            }
+            return;
         }
         case NodeKind::Update: {
             auto& update = node_cast<UpdateNode>(node);
@@ -891,15 +984,37 @@ auto settle(Node& node, const SourcePoison* sources) -> std::set<std::string> {
             }
             return out;
         }
-        case NodeKind::Order:
         case NodeKind::Head:
-        case NodeKind::Tail:
+        case NodeKind::Tail: {
+            const auto settle_collect = [&](auto& limit) {
+                if (!input.contains(kRowPoisonColumn)) {
+                    limit.set_collect_row_poison(false);
+                }
+                std::set<std::string> out = input;
+                if (limit.collect_row_poison()) {
+                    out.erase(kRowPoisonColumn);
+                }
+                return out;
+            };
+            return node.kind() == NodeKind::Head ? settle_collect(node_cast<HeadNode>(node))
+                                                 : settle_collect(node_cast<TailNode>(node));
+        }
+        case NodeKind::Order:
         case NodeKind::FilterHead:
         case NodeKind::FilterTail:
             return input;
-        case NodeKind::TopK:
-            node_cast<TopKNode>(node).set_carry_poison(!input.empty());
-            return input;
+        case NodeKind::TopK: {
+            auto& topk = node_cast<TopKNode>(node);
+            topk.set_carry_poison(!input.empty());
+            if (!input.contains(kRowPoisonColumn)) {
+                topk.set_collect_row_poison(false);
+            }
+            std::set<std::string> out = input;
+            if (topk.collect_row_poison()) {
+                out.erase(kRowPoisonColumn);
+            }
+            return out;
+        }
         case NodeKind::Window: {
             // The update below settled its fields; what may be poisoned
             // above is what it passes on.

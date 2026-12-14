@@ -1084,7 +1084,19 @@ auto build_physical_tail(const ir::Node& node, const TableRegistry& registry,
     }
     return build_unary_materializing_operator(
         *tail.children().front(), registry, scalars, externs, exec, model_out,
-        [&](const Table& input) { return tail_table(input, *count, tail.group_by()); });
+        [&](const Table& input) -> std::expected<Table, std::string> {
+            auto out = tail_table(input, *count, tail.group_by());
+            // Row poison the consumers do not carry: the kept rows' only.
+            if (out.has_value() && tail.collect_row_poison()) {
+                if (const auto* rows = out->find_entry(ir::kRowPoisonColumn)) {
+                    if (auto error = collect_poison(rows->validity)) {
+                        return std::unexpected(std::move(*error));
+                    }
+                }
+                strip_row_poison_column(*out);
+            }
+            return out;
+        });
 }
 
 }  // namespace physical_executor_detail

@@ -4,9 +4,12 @@
 #include <ibex/runtime/poison.hpp>
 
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <mutex>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -48,6 +51,20 @@ auto panic_site(PanicSiteId id) -> const PanicSite& {
     auto& table = site_table();
     const std::scoped_lock lock(table.mutex);
     return table.sites.at(id);
+}
+
+auto operator_panic(PanicSiteId site, std::source_location caller) -> std::string {
+    auto error = panic_error(panic_site(site).message);
+    static const char* const strict =
+        std::getenv("IBEX_POISON_STRICT");  // NOLINT(concurrency-mt-unsafe)
+    if (strict != nullptr) {
+        (void)std::fprintf(stderr, "IBEX_POISON_STRICT: %s:%u raised \"%s\" outside a collector\n",
+                           caller.file_name(), static_cast<unsigned>(caller.line()), error.c_str());
+        if (std::string_view(strict) != "log") {
+            std::abort();
+        }
+    }
+    return error;
 }
 
 }  // namespace ibex::runtime

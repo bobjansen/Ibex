@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <source_location>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -389,5 +390,15 @@ struct PanicSite {
 [[nodiscard]] inline auto panic_error(std::string_view message) -> std::string {
     return "panic: " + std::string(message);
 }
+
+/// The error an operator raises when it collects a poisoned value itself
+/// instead of producing it for a collector (`CollectPoisonNode` or the
+/// result boundary). Every such site goes through here. With the test-only
+/// `IBEX_POISON_STRICT` set, it aborts the process instead, naming the
+/// caller, so that a run shows which operators still raise outside a
+/// collector; `IBEX_POISON_STRICT=log` names it on stderr and goes on.
+[[nodiscard]] auto operator_panic(PanicSiteId site,
+                                  std::source_location caller = std::source_location::current())
+    -> std::string;
 
 }  // namespace ibex::runtime

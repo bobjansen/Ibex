@@ -101,7 +101,7 @@ auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
     const PoisonPtr& unknown = validity.poison;
     if (!keep && unknown != nullptr && !unknown->empty()) {
         // Not carried: the first row the filter cannot decide is collected.
-        return std::unexpected(panic_error(panic_site(unknown->sites.front()).message));
+        return std::unexpected(operator_panic(unknown->sites.front()));
     }
     // Kept: a true row, and a row whose predicate is poisoned (its fate is
     // unknown). A null or false row is dropped, its poison with it.
@@ -147,25 +147,41 @@ auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicat
         return std::unexpected("filter: predicate must be Bool");
     }
     const auto& validity = decided->validity;
-    // In order (from the end for a tail), a row whose predicate is poisoned
-    // may be one of the `count` rows, which shifts the rest: it is collected
-    // when it comes before the last row taken, and ignored after it.
-    std::vector<std::uint64_t> kept;
-    for (std::size_t i = 0; i < rows && kept.size() < count; ++i) {
+    // In order (from the end for a tail), the first `count` rows that are
+    // true or whose predicate is poisoned. A poisoned one may not exist, and
+    // were it missing the next row would take its place: it is kept as a
+    // row-poisoned row, which is collected right above (as for `head`).
+    std::vector<std::pair<std::uint64_t, std::optional<PanicSiteId>>> taken;
+    for (std::size_t i = 0; i < rows && taken.size() < count; ++i) {
         const std::size_t row = from_end ? rows - 1 - i : i;
+        std::optional<PanicSiteId> site;
         if (validity.poison != nullptr) {
-            if (const auto site = validity.poison->site_of(row)) {
-                return std::unexpected(panic_error(panic_site(*site).message));
-            }
+            site = validity.poison->site_of(row);
         }
-        if ((!validity.has_value() || (*validity)[row]) && (*values)[row]) {
-            kept.push_back(static_cast<std::uint64_t>(row));
+        if (site.has_value() || ((!validity.has_value() || (*validity)[row]) && (*values)[row])) {
+            taken.emplace_back(static_cast<std::uint64_t>(row), site);
         }
     }
     if (from_end) {
-        std::ranges::reverse(kept);
+        std::ranges::reverse(taken);
     }
-    return gather_rows(input, kept);
+    std::vector<std::uint64_t> kept;
+    kept.reserve(taken.size());
+    PoisonSet row_poison;
+    for (const auto& [row, site] : taken) {
+        if (site.has_value()) {
+            row_poison.rows.push_back(static_cast<runtime::PoisonRow>(kept.size()));
+            row_poison.sites.push_back(*site);
+        }
+        kept.push_back(row);
+    }
+    Table out = gather_rows(input, kept);
+    if (!row_poison.rows.empty()) {
+        const std::array<PoisonPtr, 2> both{out.row_state.poisoned,
+                                            poison::make(std::move(row_poison))};
+        out.row_state.poisoned = poison::merge(both);
+    }
+    return out;
 }
 
 auto collect_poison_node(Table& table, const std::vector<std::string>& columns, bool all)

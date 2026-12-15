@@ -494,14 +494,16 @@ class Nullness : public std::optional<ValidityBitmap> {
     }
 };
 
-/// Collection (SPEC.md 7.1, "Collection"): the error a
-/// poisoned column raises where its values are needed, naming the panic of
-/// its first poisoned row; nullopt when it holds no poison.
-[[nodiscard]] inline auto collect_poison(const Nullness& nullness) -> std::optional<std::string> {
+/// The error an operator that cannot carry a poisoned column raises where it
+/// needs its values, naming the panic of its first poisoned row
+/// (`operator_panic`); nullopt when it holds no poison.
+[[nodiscard]] inline auto collect_poison(
+    const Nullness& nullness, std::source_location caller = std::source_location::current())
+    -> std::optional<std::string> {
     if (nullness.poison == nullptr || nullness.poison->empty()) {
         return std::nullopt;
     }
-    return panic_error(panic_site(nullness.poison->sites.front()).message);
+    return operator_panic(nullness.poison->sites.front(), caller);
 }
 
 struct ColumnEntry {

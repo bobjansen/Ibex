@@ -1662,8 +1662,8 @@ class FilterHeadNode final : public Node {
     [[nodiscard]] auto count() const noexcept -> std::size_t { return count_; }
 
     /// Set by `mark_poison_carrying` when the predicate reads a column that
-    /// may be poisoned: a row whose decision is poisoned is collected when
-    /// it comes before the last row taken (`filter_limit_evaluating_poison`).
+    /// may be poisoned: a row whose decision is poisoned is kept as a row
+    /// that may not exist, collected right above (`filter_limit_evaluating_poison`).
     [[nodiscard]] auto reads_poison() const noexcept -> bool { return reads_poison_; }
     void set_reads_poison(bool reads) noexcept { reads_poison_ = reads; }
 
@@ -1684,8 +1684,8 @@ class FilterTailNode final : public Node {
     [[nodiscard]] auto count() const noexcept -> std::size_t { return count_; }
 
     /// Set by `mark_poison_carrying` when the predicate reads a column that
-    /// may be poisoned: a row whose decision is poisoned is collected when
-    /// it comes before the last row taken (`filter_limit_evaluating_poison`).
+    /// may be poisoned: a row whose decision is poisoned is kept as a row
+    /// that may not exist, collected right above (`filter_limit_evaluating_poison`).
     [[nodiscard]] auto reads_poison() const noexcept -> bool { return reads_poison_; }
     void set_reads_poison(bool reads) noexcept { reads_poison_ = reads; }
 

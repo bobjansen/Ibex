@@ -14,7 +14,6 @@
 #include <memory>
 #include <set>
 #include <string>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -533,9 +532,9 @@ auto classify_update_field(const UpdateNode& update, const FieldSpec& field, boo
     bool passes_on = rule != FieldPoisonRule::Collects;
     bool makes_poison = contains_panic(classified);
     if (windowed) {
-        passes_on = !makes_poison &&
-                    (rule == FieldPoisonRule::Transparent || rule == FieldPoisonRule::Spread ||
-                     rule == FieldPoisonRule::Ordered);
+        passes_on =
+            !makes_poison && (rule == FieldPoisonRule::Transparent ||
+                              rule == FieldPoisonRule::Spread || rule == FieldPoisonRule::Ordered);
         makes_poison = false;
     } else if (!row_local) {
         // A field that reads its row's group or neighbours: rule P5. An
@@ -568,10 +567,6 @@ auto classify_update_field(const UpdateNode& update, const FieldSpec& field, boo
                 hoisted, [](const Expr& argument) { return contains_panic(argument); })};
 }
 
-/// The marks of an update's fields, given what its consumers allow; returns
-/// what it allows its input. `windowed`: the fields run over each row's
-/// window (a `window` clause), where only a field passing poison on by rule
-/// P1, P2 or P5 carries it, and a `panic` is collected where it is computed.
 /// Whether the forward pass decides `update`'s poison policy: any update
 /// without a guard or tuple fields (row-local, grouped, with order-dependent
 /// calls, or under a `window` clause).
@@ -579,6 +574,29 @@ auto forward_update(const UpdateNode& update, bool /*windowed*/) -> bool {
     return update.guard() == nullptr && update.tuple_fields().empty();
 }
 
+/// The fields of `update` that carry the poison of a `panic` no carrying rule
+/// covers (`FieldPoisonRule::Collects`, row-local): collected right above the
+/// update, so that it fails for every row that reaches it (SPEC.md 7.1,
+/// "Plan rewrites"), as when the update collected it itself.
+auto collected_above(const Node& node) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    if (node.kind() != NodeKind::Update) {
+        return out;
+    }
+    for (const auto& field : node_cast<UpdateNode>(node).fields()) {
+        if (field.carry_poison && contains_panic(field.expr) &&
+            is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr) &&
+            field_poison_rule(field.expr) == FieldPoisonRule::Collects) {
+            out.push_back(field.alias);
+        }
+    }
+    return out;
+}
+
+/// The marks of an update's fields, given what its consumers allow; returns
+/// what it allows its input. `windowed`: the fields run over each row's
+/// window (a `window` clause), where only a field passing poison on by rule
+/// P1, P2 or P5 carries it, and a `panic` is collected where it is computed.
 auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowed) -> Allowed {
     // A field read by a field beside it cannot carry: that reader would see
     // it before the clause's rules apply. A field reading its own name reads
@@ -784,9 +802,9 @@ void mark(Node& node, const Allowed& allowed) {
         }
         case NodeKind::FilterHead:
         case NodeKind::FilterTail: {
-            // A predicate poisoned by a column it reads is decided as one
-            // whose own `panic` fired: collected when the row comes before
-            // the last row taken, as the unfused filter and limit do.
+            // A row whose predicate is poisoned, by a column it reads or its
+            // own `panic`, is kept as a row that may not exist and collected
+            // right above, as the unfused filter and limit do.
             below = allowed;
             break;
         }
@@ -1084,11 +1102,13 @@ auto takes_row_poison(const Node& node, const Node& child) -> bool {
     }
 }
 
-/// A `head`, `tail` or top-k: which rows it keeps depends on every row before
-/// them, so a kept row that may not exist is collected right above it.
+/// A `head`, `tail`, top-k or a filter fused with a `head`/`tail`: which
+/// rows it keeps depends on every row before them, so a kept row that may not
+/// exist is collected right above it.
 auto keeps_rows_by_position(const Node& node) -> bool {
     return node.kind() == NodeKind::Head || node.kind() == NodeKind::Tail ||
-           node.kind() == NodeKind::TopK;
+           node.kind() == NodeKind::TopK || node.kind() == NodeKind::FilterHead ||
+           node.kind() == NodeKind::FilterTail;
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
@@ -1358,6 +1378,14 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             std::ranges::find(poisoned, kRowPoisonColumn) == poisoned.end()) {
             poisoned.emplace_back(kRowPoisonColumn);
         }
+        if (slot != nullptr) {
+            for (auto& alias : collected_above(*slot)) {
+                if (inputs[index].contains(alias) &&
+                    std::ranges::find(poisoned, alias) == poisoned.end()) {
+                    poisoned.push_back(std::move(alias));
+                }
+            }
+        }
         if (slot == nullptr) {
             continue;
         }
@@ -1462,7 +1490,13 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             } else {
                 node_cast<FilterTailNode>(node).set_reads_poison(reads);
             }
-            return input;
+            // A kept row whose predicate is poisoned may not exist: collected
+            // right above it (`keeps_rows_by_position`).
+            std::set<std::string> out = input;
+            if (reads || contains_panic(predicate)) {
+                out.insert(kRowPoisonColumn);
+            }
+            return out;
         }
         case NodeKind::TopK: {
             node_cast<TopKNode>(node).set_carry_poison(!input.empty());
@@ -1548,10 +1582,9 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                 // A poisoned key (not collected under it): every result, the
                 // keys and the group that may not exist (SPEC.md 7.1, "Keys").
                 auto& aggregate = node_cast<AggregateNode>(node);
-                const bool keyed_poison =
-                    std::ranges::any_of(aggregate.group_by(), [&](const ColumnRef& key) {
-                        return input.contains(key.name);
-                    });
+                const bool keyed_poison = std::ranges::any_of(
+                    aggregate.group_by(),
+                    [&](const ColumnRef& key) { return input.contains(key.name); });
                 aggregate.set_keys_may_hold_poison(keyed_poison);
                 if (keyed_poison) {
                     for (const auto& key : aggregate.group_by()) {

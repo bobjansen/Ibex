@@ -3428,9 +3428,10 @@ auto assemble_case_direct(const ColumnValue& typed, std::size_t n,
                 }
                 return ComputedColumn{
                     .column = std::move(out),
-                    .validity = Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)}
-                                                  : std::nullopt,
-                                         poison::make(std::move(poisoned)))};
+                    .validity =
+                        Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)}
+                                          : std::nullopt,
+                                 poison::make(std::move(poisoned)))};
             }
         },
         typed);
@@ -4159,7 +4160,7 @@ auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange ran
             const auto* lit = std::get_if<ir::Literal>(&call.args[1]->node);
             const auto* offset = lit != nullptr ? std::get_if<std::int64_t>(&lit->value) : nullptr;
             if (offset == nullptr || *offset < 0) {
-                return std::unexpected(panic_error(panic_site(poison->sites.front()).message));
+                return std::unexpected(operator_panic(poison->sites.front()));
             }
             k = static_cast<std::size_t>(*offset);
         }
@@ -4460,6 +4461,21 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
 
 /// A `FieldPoisonRule::Nested` field: its value with each `panic` read as a
 /// NULL, and its poison bottom-up, overwriting those rows with poisoned nulls.
+/// `field` with exactly the rows of `poisoned` a poisoned null.
+void poison_field_rows(ComputedColumn& field, PoisonPtr poisoned, RowRange range) {
+    auto& validity = field.validity;
+    validity.poison = nullptr;
+    if (poisoned != nullptr && !poisoned->empty()) {
+        if (!validity.has_value()) {
+            validity.emplace(range.count, true);
+        }
+        for (const PoisonRow row : poisoned->rows) {
+            validity->set(row, false);
+        }
+        validity.poison = std::move(poisoned);
+    }
+}
+
 auto evaluate_nested_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                               const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string> {
@@ -4471,18 +4487,76 @@ auto evaluate_nested_carrying(const ir::Expr& expr, const Table& input, RowRange
     if (!poisoned) {
         return std::unexpected(std::move(poisoned.error()));
     }
-    auto& validity = field->validity;
-    validity.poison = nullptr;
-    if (*poisoned != nullptr) {
-        if (!validity.has_value()) {
-            validity.emplace(range.count, true);
-        }
-        for (const PoisonRow row : (*poisoned)->rows) {
-            validity->set(row, false);
-        }
-        validity.poison = std::move(*poisoned);
-    }
+    poison_field_rows(*field, std::move(*poisoned), range);
     return field;
+}
+
+/// The poison the `panic`s in `expr` make, for an expression no carrying
+/// rule covers (`FieldPoisonRule::Collects`): the union, row by row, of the
+/// poison of its largest subexpressions that hold a `panic` and that a rule
+/// covers. Nullopt when a `panic` stands directly in an expression no rule
+/// covers, whose rows only its kernel knows.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto panic_poison(const ir::Expr& expr, const Table& input, RowRange range,
+                  const ColumnEvalCtx& ctx)
+    -> std::expected<std::optional<PoisonPtr>, std::string> {
+    if (!ir::contains_panic(expr)) {
+        return PoisonPtr{};
+    }
+    const auto* call = std::get_if<ir::CallExpr>(&expr.node);
+    if (call != nullptr && ir::is_panic_call(expr)) {
+        return std::nullopt;
+    }
+    if ((call != nullptr && ir::cast_default(*call) != nullptr) ||
+        ir::field_poison_rule(expr) != ir::FieldPoisonRule::Collects) {
+        auto carried = evaluate_field_carrying(expr, input, range, ctx);
+        if (!carried) {
+            return std::unexpected(std::move(carried.error()));
+        }
+        return std::move(carried->validity.poison);
+    }
+    std::vector<PoisonPtr> parts;
+    std::optional<std::string> error;
+    bool opaque = false;
+    const auto add = [&](const ir::ExprPtr& sub) {
+        if (sub == nullptr || error.has_value() || opaque) {
+            return;
+        }
+        auto part = panic_poison(*sub, input, range, ctx);
+        if (!part) {
+            error = std::move(part.error());
+        } else if (!part->has_value()) {
+            opaque = true;
+        } else {
+            parts.push_back(std::move(**part));
+        }
+    };
+    std::visit(
+        [&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ir::BinaryExpr> || std::is_same_v<T, ir::CompareExpr> ||
+                          std::is_same_v<T, ir::LogicalExpr>) {
+                add(node.left);
+                add(node.right);
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                add(node.operand);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                for (const auto& arg : node.args) {
+                    add(arg);
+                }
+                for (const auto& named : node.named_args) {
+                    add(named.value);
+                }
+            }
+        },
+        expr.node);
+    if (error.has_value()) {
+        return std::unexpected(std::move(*error));
+    }
+    if (opaque) {
+        return std::nullopt;
+    }
+    return poison::merge(parts);
 }
 
 }  // namespace
@@ -4499,6 +4573,24 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
         (ir::contains_panic(expr) || input_poison(expr, input, range) != nullptr)) {
         return evaluate_nested_carrying(expr, input, range, ctx);
     }
+    if (ir::field_poison_rule(expr) == ir::FieldPoisonRule::Collects && ir::contains_panic(expr) &&
+        input_poison(expr, input, range) == nullptr) {
+        // Its kernels would collect the poison of a `panic` below them: its
+        // value is computed with each `panic` read as a NULL, and its poison
+        // is that of the `panic`s, which the plan collects right above the
+        // update (SPEC.md 7.1, "Plan rewrites").
+        auto made = panic_poison(expr, input, range, ctx);
+        if (!made) {
+            return std::unexpected(std::move(made.error()));
+        }
+        if (made->has_value()) {
+            auto field = evaluate_field_kernels(ir::without_panics(expr), input, range, ctx);
+            if (field) {
+                poison_field_rows(*field, std::move(**made), range);
+            }
+            return field;
+        }
+    }
     auto field = evaluate_field_kernels(expr, input, range, ctx);
     if (!field) {
         return field;
@@ -4512,7 +4604,7 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
         // Its kernels would read the poisoned cells as nulls and lose the
         // poison, so they are collected here instead. The poison-carrying
         // marks keep poison away from such an expression; this is the net.
-        return std::unexpected(panic_error(panic_site(inputs->sites.front()).message));
+        return std::unexpected(operator_panic(inputs->sites.front()));
     }
     if (rule == ir::FieldPoisonRule::Ordered) {
         if (auto applied = apply_ordered_poison(expr, input, range, ctx, *field); !applied) {
@@ -4524,7 +4616,7 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
         // Rolling calls with their own windows (an aggregate needs a group,
         // which an ungrouped update has not: it is the whole range).
         if (range.begin != 0 || range.count != input.rows()) {
-            return std::unexpected(panic_error(panic_site(inputs->sites.front()).message));
+            return std::unexpected(operator_panic(inputs->sites.front()));
         }
         std::vector<std::size_t> all(range.count);
         for (std::size_t r = 0; r < all.size(); ++r) {

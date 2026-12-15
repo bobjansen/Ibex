@@ -1853,8 +1853,8 @@ void strip_hidden_column(Table& table, const std::string& name);
     -> std::expected<ComputedColumn, std::string>;
 /// A fused filter and `head`/`tail` whose predicate holds a `panic`
 /// (`ir::predicate_evaluates_poison`): the first (last) `count` rows the
-/// predicate keeps, collecting a row whose predicate is poisoned when it
-/// comes before the last row taken (it might be one of them).
+/// predicate keeps or whose predicate is poisoned. Such a row may not
+/// exist: it is row-poisoned, and the plan collects it right above.
 [[nodiscard]] auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicate,
                                                   std::size_t count, bool from_end,
                                                   const ColumnEvalCtx& ctx)

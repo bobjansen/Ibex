@@ -343,4 +343,17 @@ if(TARGET ibex_eval_bin AND TARGET ibex_compile_bin AND NOT WIN32)
     # (`ctest -LE slow`) while CI's Release legs and pre-push runs still include
     # it via a plain `ctest`.
     set_tests_properties(ibex_parity_interpreter_vs_transpiled PROPERTIES LABELS "slow")
+    # Every deferred panic is raised by a collector, never by an operator that
+    # collects it itself (`operator_panic` aborts under IBEX_POISON_STRICT):
+    # over the parity corpus with and without plan rewrites (seconds), and
+    # over the poison unit tests but those that call the non-carrying
+    # evaluator directly ([collects]).
+    add_test(
+        NAME ibex_poison_strict_parity_cases
+        COMMAND "${CMAKE_COMMAND}" -E env
+            "BUILD_DIR=${PROJECT_BINARY_DIR}"
+            "${PROJECT_SOURCE_DIR}/tests/parity/run_poison_strict.sh"
+    )
+    add_test(NAME ibex_poison_strict_unit COMMAND ibex_tests "[poison]~[collects]")
+    set_tests_properties(ibex_poison_strict_unit PROPERTIES ENVIRONMENT "IBEX_POISON_STRICT=1")
 endif()

@@ -34,6 +34,7 @@
 #include <robin_hood.h>
 #include <set>
 #include <span>
+#include <source_location>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -105,8 +106,9 @@ auto row_ids(const ColumnEntry& entry) -> std::vector<std::size_t> {
     return out;
 }
 
-auto first_panic(const PoisonPtr& poison) -> std::string {
-    return panic_error(panic_site(poison->sites.front()).message);
+auto first_panic(const PoisonPtr& poison,
+                 std::source_location caller = std::source_location::current()) -> std::string {
+    return operator_panic(poison->sites.front(), caller);
 }
 
 /// The right side's row poison, while both sides hold it.
@@ -378,7 +380,7 @@ auto expand_poisoned_keys(const Table& side, const Table& other,
         }
         if (column_size(values) != emits.size()) {
             // A key type `append_scalar` cannot write: collected instead.
-            return std::unexpected(panic_error(panic_site(poisoned.begin()->second).message));
+            return std::unexpected(operator_panic(poisoned.begin()->second));
         }
         out.table.add_column(entry.name, std::move(values));
         out.table.columns.back().validity = Nullness(std::move(validity), nullptr);
@@ -557,7 +559,7 @@ auto poisoned_pairs(const Table& left, const Table& right, const std::vector<ir:
                     const auto null = std::get<NullScalar>(cell(*lk[k], l));
                     auto zero = zero_of(null.kind);
                     if (!zero.has_value()) {
-                        return std::unexpected(panic_error(panic_site(site).message));
+                        return std::unexpected(operator_panic(site));
                     }
                     values.push_back(std::move(*zero));
                     unknown.push_back(k);
@@ -577,7 +579,7 @@ auto poisoned_pairs(const Table& left, const Table& right, const std::vector<ir:
                 auto l_keyed = with_key(one_left, keys[k].left, values[k]);
                 auto r_keyed = with_key(one_right, keys[k].right, values[k]);
                 if (!l_keyed.has_value() || !r_keyed.has_value()) {
-                    return std::unexpected(panic_error(panic_site(site).message));
+                    return std::unexpected(operator_panic(site));
                 }
                 one_left = std::move(*l_keyed);
                 one_right = std::move(*r_keyed);

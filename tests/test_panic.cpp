@@ -147,7 +147,7 @@ TEST_CASE("the panic reported is the first poisoned row's", "[panic][poison]") {
     CHECK(nested.error() == "panic: inner");
 }
 
-TEST_CASE("a panic evaluates to poison until it is collected", "[panic][poison]") {
+TEST_CASE("a panic evaluates to poison until it is collected", "[panic][poison][collects]") {
     runtime::Table t;
     t.add_column("x", Column<std::int64_t>{1, 2, 3});
     t.add_column("y", Column<std::int64_t>{10, 0, 5});

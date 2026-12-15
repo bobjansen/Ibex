@@ -35,6 +35,7 @@
 #include <optional>
 #include <robin_hood.h>
 #include <span>
+#include <source_location>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -47,8 +48,9 @@ namespace ibex::runtime {
 
 namespace {
 
-auto first_panic(const PoisonPtr& poison) -> std::string {
-    return panic_error(panic_site(poison->sites.front()).message);
+auto first_panic(const PoisonPtr& poison,
+                 std::source_location caller = std::source_location::current()) -> std::string {
+    return operator_panic(poison->sites.front(), caller);
 }
 
 /// The group-reading calls of `expr` (aggregates and rolling calls), which
@@ -640,7 +642,7 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
         if (edge_panic.has_value() && edge_offset > 0) {
             if (!field.carry_poison) {
                 if (updated->rows() > 0) {
-                    return std::unexpected(panic_error(panic_site(*edge_panic).message));
+                    return std::unexpected(operator_panic(*edge_panic));
                 }
             } else {
                 std::vector<PoisonRow> edge;

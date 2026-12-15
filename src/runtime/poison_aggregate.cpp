@@ -22,6 +22,7 @@
 #include <expected>
 #include <map>
 #include <optional>
+#include <source_location>
 #include <string>
 #include <utility>
 #include <variant>
@@ -46,8 +47,9 @@ auto cell(const ColumnEntry& entry, std::size_t row) -> ScalarValue {
 template <typename V>
 using GroupIndex = robin_hood::unordered_map<Key, V, KeyHash, KeyEq>;
 
-auto first_panic(const PoisonPtr& poison) -> std::string {
-    return panic_error(panic_site(poison->sites.front()).message);
+auto first_panic(const PoisonPtr& poison,
+                 std::source_location caller = std::source_location::current()) -> std::string {
+    return operator_panic(poison->sites.front(), caller);
 }
 
 /// Overwrites each listed group's result (alias -> group -> panic) with a
@@ -241,7 +243,7 @@ auto poison_aggregate_recorded(const std::vector<RecordedAggregatePoison>& recor
                 }
                 const auto group = find_group(row.key);
                 if (!group.has_value()) {
-                    return std::unexpected(panic_error(panic_site(*first).message));
+                    return std::unexpected(operator_panic(*first));
                 }
                 poisoned[spec.alias].emplace(*group, row.site);
             }

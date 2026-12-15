@@ -478,7 +478,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     predicate decides is not (`x != 2 && y > 0` drops the row with x == 2
     whether or not its `y` is poisoned), whatever operator comes next.
     `select`, `rename`,
-    `order`, an ungrouped row-local `update`, a later `filter` (one that is
+    `order`, `rbind`, an ungrouped row-local `update`, a later `filter` (one that is
     false or null for the row drops it, its poison with it) and joins carry
     a poisoned row: an inner join's either side, the preserved side of a
     left, right, semi, anti or asof join (a row without a match is dropped
@@ -503,7 +503,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   - *Sort keys.* A row whose `order` key is poisoned has no known place: it
     is *unplaced*, put before the other rows (in their input order), which
     are sorted. `select`,
-    `rename`, `filter` (which may drop it), an ungrouped row-local `update`
+    `rename`, `filter` (which may drop it), `rbind`, an ungrouped row-local `update`
     and a later `order` (its place among the rows its new keys tie with is
     still unknown) keep it unplaced. An aggregate whose results do not
     depend on the rows' order takes it like any other row; one with

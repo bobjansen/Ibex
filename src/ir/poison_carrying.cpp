@@ -616,13 +616,14 @@ auto mark_aggregations(const std::vector<AggSpec>& aggregations, const Allowed& 
     return below;
 }
 
-/// Whether `node` keeps the row-poison column with its row and reads no
+/// Whether `node` keeps each row's row poison with the row and reads no
 /// other row, so that a row-poisoned row below it stays row-poisoned above.
 auto carries_row_poison(const Node& node) -> bool {
     switch (node.kind()) {
         case NodeKind::Filter:
         case NodeKind::Project:
         case NodeKind::Rename:
+        case NodeKind::Rbind:
             return true;
         case NodeKind::Order:
             return !node_cast<OrderNode>(node).keys().empty();
@@ -741,19 +742,16 @@ void mark(Node& node, const Allowed& allowed) {
             // is collected under it (`settle`).
             below = Allowed::everything();
             break;
-        case NodeKind::Rbind: {
-            // Each output row keeps its source row's poison. A TimeFrame
-            // merge orders rows by the time index, which cannot be updated
-            // and so holds no poison.
-            Allowed inputs = allowed;
-            inputs.forbid(kRowPoisonColumn);  // operands must have one schema
+        case NodeKind::Rbind:
+            // Each output row keeps its source row's poison and row state. A
+            // TimeFrame merge orders rows by the time index, which cannot be
+            // updated and so holds no poison.
             for (auto& child : node.mutable_children()) {
                 if (child != nullptr) {
-                    mark(*child, inputs);
+                    mark(*child, allowed);
                 }
             }
             return;
-        }
         case NodeKind::Head:
         case NodeKind::Tail: {
             // Rows kept by position keep their poison. Group keys decide
@@ -1049,6 +1047,8 @@ auto takes_unplaced(const Node& node) -> bool {
         case NodeKind::Filter:
         case NodeKind::Project:
         case NodeKind::Rename:
+        case NodeKind::Rbind:
+            // An unplaced row stays unplaced among the rows of its operand.
             return true;
         case NodeKind::Order:
             // Sorted again, an unplaced row stays unplaced: its place among
@@ -1157,8 +1157,9 @@ auto node_holds_panic(const Node& plan) -> bool {
 }
 
 /// Whether the forward pass decides `node`'s poison policy from its inputs
-/// alone (plan step 1a): the row-local operators and the limits. Every
-/// other operator keeps the marks `mark` gave it, behind an adapter.
+/// alone: the row-local operators, the limits, `distinct` (which collects
+/// every column it compares) and `rbind`. Every other operator keeps the
+/// marks `mark` gave it, behind an adapter.
 auto forward_migrated(const Node& node, bool windowed) -> bool {
     switch (node.kind()) {
         case NodeKind::Filter:
@@ -1168,6 +1169,8 @@ auto forward_migrated(const Node& node, bool windowed) -> bool {
         case NodeKind::Tail:
         case NodeKind::FilterHead:
         case NodeKind::FilterTail:
+        case NodeKind::Distinct:
+        case NodeKind::Rbind:
             return true;
         case NodeKind::Order:
             return !node_cast<OrderNode>(node).keys().empty();

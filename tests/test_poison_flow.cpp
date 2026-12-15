@@ -298,7 +298,7 @@ TEST_CASE("a kept row's poison moves with it across morsels and chunks", "[poiso
     const std::size_t n = 300'000;
     runtime::TableRegistry registry;
     registry.emplace("t", poisoned_table(n, {}));
-    const std::string a = std::to_string(n / 2 + 1);
+    const std::string a = std::to_string((n / 2) + 1);
     const std::string b = std::to_string(n - 3);
     const std::string filtered = "t[filter case { x == " + a + " => panic(\"at " + a +
                                  "\"), x == " + b + " => panic(\"at " + b + "\"), else => x > 2 }]";
@@ -773,6 +773,36 @@ TEST_CASE("head, tail and top-k keep each kept row's poison", "[poison][flow]") 
     CHECK(ok("rbind(t[head 2], t[tail 2]);"));
     CHECK(fails("rbind(t[head 2], t[head 6]);"));
     CHECK(ok("rbind(t[head 2], t[head 6])[select { x }];"));
+}
+
+TEST_CASE("rbind keeps each row's row poison and unplaced mark", "[poison][flow][rbind]") {
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{300'000});
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {}));
+    registry.emplace("u", poisoned_table(n, {5}));
+    INFO("rows: " << n);
+    // A row whose filter decision is poisoned, in the second operand.
+    const std::string guarded = "t[filter case { x == 4 => panic(\"x is 4\"), else => true }]";
+    auto dropped = run("rbind(t[head 2], " + guarded + ")[filter x != 4];", registry);
+    REQUIRE(dropped.has_value());
+    CHECK(dropped->rows() == n + 1);
+    auto kept = run("rbind(t[head 2], " + guarded + ")[filter x != 3];", registry);
+    REQUIRE_FALSE(kept.has_value());
+    CHECK(kept.error() == "panic: x is 4");
+    // The rows of operand 1 come first, so a limit short of the poisoned
+    // row does not read it.
+    auto limited = run("rbind(t[head 2], " + guarded + ")[head 3];", registry);
+    REQUIRE(limited.has_value());
+    CHECK(limited->rows() == 3);
+
+    // A row unplaced by a sort on a poisoned column, in the first operand.
+    const std::string sorted = "u[order { p }][select { x }]";
+    auto unplaced_dropped = run("rbind(" + sorted + ", t[select { x }])[filter x != 5];", registry);
+    REQUIRE(unplaced_dropped.has_value());
+    CHECK(unplaced_dropped->rows() == (2 * n) - 2);
+    auto unplaced_read = run("rbind(" + sorted + ", t[select { x }])[head 1];", registry);
+    REQUIRE_FALSE(unplaced_read.has_value());
+    CHECK(unplaced_read.error() == "panic: p at 5");
 }
 
 TEST_CASE("the injection hook poisons table literals", "[poison][inject]") {

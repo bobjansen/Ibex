@@ -271,7 +271,7 @@ jobs:
       - name: Build parity tools and plugins
         run: >-
           cmake --build build --parallel --target
-          ibex_compile ibex_eval ibex_csv_plugin ibex_csv_stub ibex_parity_scalar_plugin
+          ibex_compile ibex_eval ibex_csv_plugin ibex_csv_stub ibex_fs_plugin ibex_parity_scalar_plugin
 
       - name: Parity without plan rewrites
         env:

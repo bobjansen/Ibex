@@ -502,8 +502,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (!child.has_value()) {
                 return child;
             }
-            if (auto error = collect_poison_node(*child, collect.columns(), collect.all(),
-                                                 collect.when_any())) {
+            if (auto error = collect_poison_node(*child, collect.columns(), collect.all())) {
                 return std::unexpected(std::move(*error));
             }
             return child;

@@ -1817,6 +1817,19 @@ void strip_hidden_column(Table& table, const std::string& name);
                                                 const std::vector<ir::AggSpec>& aggregations,
                                                 const ExecutionContext& exec)
     -> std::expected<std::optional<Table>, std::string>;
+/// The rows of `input` some key of which is poisoned, ascending.
+[[nodiscard]] auto rows_with_poisoned_keys(const Table& input,
+                                           const std::vector<ir::ColumnRef>& group_by)
+    -> std::vector<std::uint64_t>;
+/// The second half of `aggregate_with_poisoned_keys`: `output` aggregates the
+/// rows whose keys are known (rule P5 applied), and `unknown` holds the rows
+/// with a poisoned key, in input order. Poisons the results of each group a
+/// row of `unknown` may belong to and puts the rows' own groups first.
+[[nodiscard]] auto expand_poisoned_keys(Table output, const Table& unknown,
+                                        const std::vector<ir::ColumnRef>& group_by,
+                                        const std::vector<ir::AggSpec>& aggregations,
+                                        const ExecutionContext& exec)
+    -> std::expected<Table, std::string>;
 /// A sort whose keys may be poisoned: the rows with a poisoned key are put
 /// before the others, in input order, as unplaced rows (`RowState::unplaced`,
 /// with the key's panic); the others are sorted.

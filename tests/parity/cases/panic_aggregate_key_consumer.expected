@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give, sorted by y as the case is.
+Table { y = [30, 40], g = [2, 2], n = [1, 1], k = [1, 2] }[order y];

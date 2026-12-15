@@ -168,14 +168,8 @@ auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicat
     return gather_rows(input, kept);
 }
 
-auto collect_poison_node(Table& table, const std::vector<std::string>& columns, bool all,
-                         const std::vector<std::string>& when_any) -> std::optional<std::string> {
-    if (!when_any.empty() && std::ranges::none_of(when_any, [&](const std::string& name) {
-            const auto* entry = table.find_entry(name);
-            return entry != nullptr && entry->validity.poisoned();
-        })) {
-        return std::nullopt;
-    }
+auto collect_poison_node(Table& table, const std::vector<std::string>& columns, bool all)
+    -> std::optional<std::string> {
     if (auto error = collect_columns_poison(table, columns, all)) {
         return error;
     }

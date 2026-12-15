@@ -1403,12 +1403,10 @@ class ExternArgs;
 /// two parts of its row state.
 [[nodiscard]] auto collect_columns_poison(const Table& table, const std::vector<std::string>& names,
                                           bool all) -> std::optional<std::string>;
-/// What an `ir::CollectPoisonNode` does: unless `when_any` is given and none
-/// of its columns of `table` is poisoned, collects `columns` (all when `all`)
-/// and clears the row state it collected.
+/// What an `ir::CollectPoisonNode` does: collects `columns` (all when `all`)
+/// of `table` and clears the row state it collected.
 [[nodiscard]] auto collect_poison_node(Table& table, const std::vector<std::string>& columns,
-                                       bool all, const std::vector<std::string>& when_any)
-    -> std::optional<std::string>;
+                                       bool all) -> std::optional<std::string>;
 /// `table` without its row state, once that has been collected: the result
 /// a caller sees never has it.
 void clear_row_state(Table& table);

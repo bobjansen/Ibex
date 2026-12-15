@@ -933,29 +933,17 @@ class DistinctNode final : public Node {
 /// key is computed. Lowering never writes one.
 class CollectPoisonNode final : public Node {
    public:
-    CollectPoisonNode(NodeId id, std::vector<std::string> columns, bool all,
-                      std::vector<std::string> when_any = {})
-        : Node(NodeKind::CollectPoison, id),
-          columns_(std::move(columns)),
-          all_(all),
-          when_any_(std::move(when_any)) {}
+    CollectPoisonNode(NodeId id, std::vector<std::string> columns, bool all)
+        : Node(NodeKind::CollectPoison, id), columns_(std::move(columns)), all_(all) {}
 
     [[nodiscard]] auto columns() const noexcept -> const std::vector<std::string>& {
         return columns_;
     }
     [[nodiscard]] auto all() const noexcept -> bool { return all_; }
-    /// When not empty, the columns are collected only if one of these is
-    /// poisoned, and otherwise passed on: an aggregate carries its poisoned
-    /// keys unless one its consumers cannot carry is poisoned, and which are
-    /// is known only when the query runs.
-    [[nodiscard]] auto when_any() const noexcept -> const std::vector<std::string>& {
-        return when_any_;
-    }
 
    private:
     std::vector<std::string> columns_;
     bool all_ = false;
-    std::vector<std::string> when_any_;
 };
 
 /// Order node: sorts rows by one or more keys.

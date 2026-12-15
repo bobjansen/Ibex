@@ -584,7 +584,7 @@ class ChunkedCollectPoisonOperator final : public Operator {
         Chunk chunk = std::move(*chunk_res.value());
         const auto identity = chunk_identity_of(chunk);
         Table table = chunk_to_table(std::move(chunk));
-        if (auto error = collect_poison_node(table, *columns_, all_, {})) {
+        if (auto error = collect_poison_node(table, *columns_, all_)) {
             return std::unexpected(std::move(*error));
         }
         return std::optional<Chunk>{table_to_chunk(std::move(table), identity)};

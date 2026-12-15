@@ -272,11 +272,9 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 /// (the plan's `JoinNode::collect_row_poison`).
 [[nodiscard]] auto collect_row_poison(runtime::Table t) -> runtime::Table;
 /// The poison of `columns` of `t` (all of them when `all`), collected where
-/// an operator reads them as keys (the plan's `ir::CollectPoisonNode`), only
-/// when one of `when_any` is poisoned if it is not empty.
+/// an operator reads them as keys (the plan's `ir::CollectPoisonNode`).
 [[nodiscard]] auto collect_poison(runtime::Table t, const std::vector<std::string>& columns,
-                                  bool all, const std::vector<std::string>& when_any = {})
-    -> runtime::Table;
+                                  bool all) -> runtime::Table;
 [[nodiscard]] auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count)
     -> runtime::Table;
 [[nodiscard]] auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count)

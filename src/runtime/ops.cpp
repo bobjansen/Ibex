@@ -247,9 +247,9 @@ auto collect_row_poison(runtime::Table t) -> runtime::Table {
     return t;
 }
 
-auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, bool all,
-                    const std::vector<std::string>& when_any) -> runtime::Table {
-    if (auto error = runtime::collect_poison_node(t, columns, all, when_any)) {
+auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, bool all)
+    -> runtime::Table {
+    if (auto error = runtime::collect_poison_node(t, columns, all)) {
         throw std::runtime_error(*error);
     }
     return t;

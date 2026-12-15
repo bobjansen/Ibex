@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "aggregate_prefilter.hpp"
+#include "chunk_conversion_internal.hpp"
 #include "physical_plan.hpp"
 #include "runtime_internal.hpp"
 #include "scan_worker_sink_internal.hpp"
@@ -53,6 +54,7 @@
 #include "join_internal.hpp"
 #include "physical_executor_internal.hpp"
 #include "pipeline_executor_internal.hpp"
+#include "reshape_internal.hpp"
 
 namespace ibex::runtime {
 
@@ -1265,12 +1267,17 @@ auto build_poison_filter_limit(const ir::Node& node, const TableRegistry& regist
 /// a column an aggregate reads with its row's keys, in row order: the
 /// aggregate above runs its ordinary streaming kernels, and rule P5 is
 /// applied to its output from the record (`poison_aggregate_recorded`). A
-/// poisoned key is collected, as `poison_aggregate_groups` collects it.
+/// row with a poisoned key is taken out of its chunk and kept, whole, in
+/// `unknown`, for `expand_poisoned_keys` once the aggregate is done.
 class PoisonRecordingOperator final : public Operator {
    public:
     PoisonRecordingOperator(OperatorPtr child, const ir::AggregateNode& agg,
-                            std::shared_ptr<std::vector<RecordedAggregatePoison>> recorded)
-        : child_(std::move(child)), agg_(&agg), recorded_(std::move(recorded)) {
+                            std::shared_ptr<std::vector<RecordedAggregatePoison>> recorded,
+                            std::shared_ptr<std::vector<Chunk>> unknown)
+        : child_(std::move(child)),
+          agg_(&agg),
+          recorded_(std::move(recorded)),
+          unknown_(std::move(unknown)) {
         for (const auto& spec : agg.aggregations()) {
             for (const auto* column : {&spec.column, &spec.paired}) {
                 if (!column->name.empty() && !column->lexical) {
@@ -1285,21 +1292,23 @@ class PoisonRecordingOperator final : public Operator {
         if (!next.has_value() || !next->has_value()) {
             return next;
         }
-        Chunk& chunk = **next;
-        if (std::ranges::none_of(chunk.columns, [](const ColumnEntry& entry) {
+        if (std::ranges::none_of((**next).columns, [](const ColumnEntry& entry) {
                 return entry.validity.poisoned();
             })) {
             return next;  // the common case: nothing to record or strip
         }
+        if (std::ranges::any_of(agg_->group_by(), [&](const ir::ColumnRef& key) {
+                const auto* entry = find_chunk_entry(**next, key.name);
+                return entry != nullptr && entry->validity.poisoned();
+            })) {
+            set_aside_unknown_keys(**next);
+        }
+        Chunk& chunk = **next;
         std::vector<const ColumnEntry*> keys;
         for (const auto& key : agg_->group_by()) {
             const auto* entry = find_chunk_entry(chunk, key.name);
             if (entry == nullptr) {
                 return std::unexpected("aggregate: key column '" + key.name + "' not found");
-            }
-            if (entry->validity.poisoned()) {
-                return std::unexpected(
-                    panic_error(panic_site(entry->validity.poison->sites.front()).message));
             }
             keys.push_back(entry);
         }
@@ -1337,9 +1346,29 @@ class PoisonRecordingOperator final : public Operator {
         return it == chunk.columns.end() ? nullptr : &*it;
     }
 
+    /// Moves the rows of `chunk` with a poisoned key to `unknown_`, leaving
+    /// the others. Rare: only a chunk holding such a row pays for it.
+    void set_aside_unknown_keys(Chunk& chunk) {
+        const ChunkIdentity identity = chunk_identity_of(chunk);
+        Table table = chunk_to_table(std::move(chunk));
+        const std::vector<std::uint64_t> unknown = rows_with_poisoned_keys(table, agg_->group_by());
+        std::vector<std::uint64_t> known;
+        known.reserve(table.rows() - unknown.size());
+        for (std::size_t row = 0, next = 0; row < table.rows(); ++row) {
+            if (next < unknown.size() && unknown[next] == row) {
+                ++next;
+            } else {
+                known.push_back(row);
+            }
+        }
+        unknown_->push_back(table_to_chunk(gather_rows(table, unknown), identity));
+        chunk = table_to_chunk(gather_rows(table, known), identity);
+    }
+
     OperatorPtr child_;
     const ir::AggregateNode* agg_;
     std::shared_ptr<std::vector<RecordedAggregatePoison>> recorded_;
+    std::shared_ptr<std::vector<Chunk>> unknown_;
     std::set<std::string> read_;
 };
 
@@ -1363,8 +1392,7 @@ auto build_streaming_poison_aggregate(const ir::AggregateNode& agg, const TableR
                                       const ScalarRegistry* scalars, const ExternRegistry* externs,
                                       const ExecutionContext& exec)
     -> std::optional<std::expected<OperatorPtr, std::string>> {
-    if (agg.keys_may_hold_poison() || !reads_every_row(agg.aggregations()) ||
-        agg.children().size() != 1) {
+    if (!reads_every_row(agg.aggregations()) || agg.children().size() != 1) {
         return std::nullopt;
     }
     const physical::Plan plan = physical::plan_physical(
@@ -1384,8 +1412,9 @@ auto build_streaming_poison_aggregate(const ir::AggregateNode& agg, const TableR
         return std::unexpected(std::move(child.error()));
     }
     auto recorded = std::make_shared<std::vector<RecordedAggregatePoison>>();
+    auto unknown = std::make_shared<std::vector<Chunk>>();
     auto output = materialize_operator(make_chunked_aggregate_operator(
-        std::make_unique<PoisonRecordingOperator>(std::move(*child), agg, recorded),
+        std::make_unique<PoisonRecordingOperator>(std::move(*child), agg, recorded, unknown),
         &agg.group_by(), &agg.aggregations(), exec, *parallelism, plan.aggregate.columns,
         AggregatePrefilter{}, nullptr));
     if (!output.has_value()) {
@@ -1398,12 +1427,39 @@ auto build_streaming_poison_aggregate(const ir::AggregateNode& agg, const TableR
             return std::unexpected(std::move(ok.error()));
         }
     }
+    if (!unknown->empty()) {
+        // In input order, whatever order the chunks were pulled in.
+        std::ranges::stable_sort(*unknown, [](const Chunk& a, const Chunk& b) {
+            return std::pair{a.sequence, a.row_offset} < std::pair{b.sequence, b.row_offset};
+        });
+        std::vector<Table> parts;
+        parts.reserve(unknown->size());
+        for (auto& chunk : *unknown) {
+            parts.push_back(chunk_to_table(std::move(chunk)));
+        }
+        std::vector<const Table*> pointers;
+        pointers.reserve(parts.size());
+        for (const auto& part : parts) {
+            pointers.push_back(&part);
+        }
+        auto rows = parts.size() == 1 ? std::expected<Table, std::string>{std::move(parts.front())}
+                                      : rbind_table(pointers);
+        if (!rows.has_value()) {
+            return std::unexpected(std::move(rows.error()));
+        }
+        auto expanded = expand_poisoned_keys(std::move(*output), *rows, agg.group_by(),
+                                             agg.aggregations(), exec);
+        if (!expanded.has_value()) {
+            return std::unexpected(std::move(expanded.error()));
+        }
+        return make_table_source(std::move(*expanded));
+    }
     return make_table_source(std::move(*output));
 }
 
-/// An aggregate whose inputs may be poisoned: streamed when its keys are
-/// known (`build_streaming_poison_aggregate`); otherwise the whole-table
-/// kernel, then rule P5 over the poisoned rows.
+/// An aggregate whose inputs may be poisoned: streamed when every
+/// aggregation reads every row of its group (`build_streaming_poison_aggregate`);
+/// otherwise the whole-table kernel, then rule P5 over the poisoned rows.
 auto build_poison_aggregate(const ir::AggregateNode& agg, const TableRegistry& registry,
                             const ScalarRegistry* scalars, const ExternRegistry* externs,
                             const ExecutionContext& exec)
@@ -1415,8 +1471,6 @@ auto build_poison_aggregate(const ir::AggregateNode& agg, const TableRegistry& r
     if (!input.has_value()) {
         return std::unexpected(std::move(input.error()));
     }
-    // A key that may be poisoned reaches here only when the aggregate's
-    // consumers carry what it makes of it (`mark_poison_carrying`).
     if (!agg.group_by().empty()) {
         auto keyed = aggregate_with_poisoned_keys(*input, agg.group_by(), agg.aggregations(), exec);
         if (!keyed.has_value()) {
@@ -1541,19 +1595,15 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
         return build_poison_filter_limit(node, registry, scalars, externs, exec);
     }
     if (node.kind() == ir::NodeKind::CollectPoison && node.children().size() == 1) {
-        // Collected chunk by chunk, so the operators below still stream. Only
-        // a conditional collector (an aggregate's keys, `when_any`) needs to
-        // see the whole table first.
+        // Collected chunk by chunk, so the operators below still stream.
         const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
-        if (collect.when_any().empty()) {
-            auto child = build_operator(*node.children().front(), registry, scalars, externs, exec,
-                                        model_out);
-            if (!child.has_value()) {
-                return std::unexpected(std::move(child.error()));
-            }
-            return physical_executor_detail::make_collect_poison_operator(
-                std::move(*child), &collect.columns(), collect.all());
+        auto child = build_operator(*node.children().front(), registry, scalars, externs, exec,
+                                    model_out);
+        if (!child.has_value()) {
+            return std::unexpected(std::move(child.error()));
         }
+        return physical_executor_detail::make_collect_poison_operator(
+            std::move(*child), &collect.columns(), collect.all());
     }
     if (node.kind() == ir::NodeKind::Order &&
         ir::node_cast<ir::OrderNode>(node).unplaces_poisoned_keys() &&

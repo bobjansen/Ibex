@@ -648,13 +648,9 @@ auto join_expands(const JoinNode& join) -> bool {
 
 /// What `mark` decided that `settle` reads, for one marking pass.
 struct MarkState {
-    /// What each aggregate's and join's consumers carry, read by `settle` to
-    /// decide whether it carries what it makes of a poisoned key.
+    /// What each join's consumers carry, read by `settle` to decide whether
+    /// it carries what it makes of a poisoned key.
     std::map<const Node*, Allowed> consumer_allowed;
-    /// The aggregates whose consumers carry what they make of a poisoned key
-    /// (`aggregate_with_poisoned_keys`); every other aggregate's poisoned keys
-    /// are collected under it.
-    std::set<const Node*> aggregates_carrying_keys;
     /// The nodes whose consumers take row poison: a row-poisoned row reaching
     /// any other node is collected above it.
     std::set<const Node*> row_poison_allowed;
@@ -856,14 +852,11 @@ void mark(Node& node, const Allowed& allowed) {
             }
             return;
         }
-        case NodeKind::Aggregate: {
-            const auto& aggregate = node_cast<AggregateNode>(node);
-            below = mark_aggregations(aggregate.aggregations(), allowed);
-            // Whether a poisoned key is carried is decided by `settle`, which
-            // knows which keys may be poisoned.
-            mark_state().consumer_allowed.insert_or_assign(&node, allowed);
+        case NodeKind::Aggregate:
+            // A poisoned argument poisons its group's results, and a poisoned
+            // key is carried (`settle`), whatever the consumers read.
+            below = Allowed::everything();
             break;
-        }
         case NodeKind::Resample: {
             // An aggregate with the bucket start as one more key. The time
             // index cannot be updated, so it holds no poison to forbid.
@@ -1025,10 +1018,6 @@ auto key_columns(const Node& node, bool windowed) -> KeyColumns {
         case NodeKind::Distinct:
             keys.all = true;
             break;
-        case NodeKind::Aggregate:
-            // A carrying aggregate's keys get a conditional collector (`settle`).
-            add(node_cast<AggregateNode>(node).group_by());
-            break;
         case NodeKind::Resample:
             add(node_cast<ResampleNode>(node).group_by());
             break;
@@ -1171,6 +1160,7 @@ auto forward_migrated(const Node& node, bool windowed) -> bool {
         case NodeKind::FilterTail:
         case NodeKind::Distinct:
         case NodeKind::Rbind:
+        case NodeKind::Aggregate:
             return true;
         case NodeKind::Order:
             return !node_cast<OrderNode>(node).keys().empty();
@@ -1305,31 +1295,6 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             }
         }
     }
-    // An aggregate carries its poisoned keys when its consumers carry every
-    // result (each may be a candidate group's) and the cells of the keys
-    // that are poisoned; the group that may not exist is collected above it
-    // where it must be. Which keys are poisoned is known only when the query
-    // runs, so the keys whose cells the consumers cannot carry are the
-    // collector's condition (`CollectPoisonNode::when_any`): the keys are
-    // collected only if one of those is poisoned.
-    std::vector<std::string> collect_when_any;
-    if (node.kind() == NodeKind::Aggregate && inputs.size() == 1) {
-        const auto& aggregate = node_cast<AggregateNode>(node);
-        const auto allowed = mark_state().consumer_allowed.find(&node);
-        const bool results =
-            !aggregate.group_by().empty() && allowed != mark_state().consumer_allowed.end() &&
-            std::ranges::all_of(aggregate.aggregations(), [&](const AggSpec& spec) {
-                return allowed->second.allows(spec.alias);
-            });
-        if (results) {
-            for (const auto& key : aggregate.group_by()) {
-                if (inputs.front().contains(key.name) && !allowed->second.allows(key.name)) {
-                    collect_when_any.push_back(key.name);
-                }
-            }
-            mark_state().aggregates_carrying_keys.insert(&node);
-        }
-    }
     // A join that carries a poisoned key on its left side leaves the key
     // cell of a left, semi or anti join's row unknown: collected under the
     // join when its consumers cannot carry that.
@@ -1351,7 +1316,6 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
     for (std::size_t index = 0; index < inputs.size(); ++index) {
         auto& slot = node.mutable_children()[index];
         const KeyColumns keys = key_columns(node, windowed);
-        const std::vector<std::string> before_names = before[index];
         std::vector<std::string> poisoned = std::move(before[index]);
         if (keys.all) {
             poisoned.insert(poisoned.end(), inputs[index].begin(), inputs[index].end());
@@ -1365,24 +1329,6 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                     std::ranges::find(poisoned, name) == poisoned.end()) {
                     poisoned.push_back(name);
                 }
-            }
-        }
-        // A carrying aggregate's keys: collected only if one it cannot carry
-        // is poisoned, or not at all. (The forward pass's adapter columns
-        // stay unconditional.)
-        std::vector<std::string> conditional;
-        if (mark_state().aggregates_carrying_keys.contains(&node)) {
-            std::vector<std::string> keyed;
-            for (const auto& name : poisoned) {
-                if (std::ranges::find(before_names, name) == before_names.end()) {
-                    keyed.push_back(name);
-                }
-            }
-            std::erase_if(poisoned, [&](const std::string& name) {
-                return std::ranges::find(before_names, name) == before_names.end();
-            });
-            if (!collect_when_any.empty()) {
-                conditional = std::move(keyed);
             }
         }
         if (index == 0) {
@@ -1414,13 +1360,6 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             }
             auto collector = std::make_unique<CollectPoisonNode>(NodeId{next_id++},
                                                                  std::move(poisoned), keys.all);
-            collector->add_child(std::move(slot));
-            slot = std::move(collector);
-        }
-        if (!conditional.empty()) {
-            // Passes its columns on when it does not collect them.
-            auto collector = std::make_unique<CollectPoisonNode>(
-                NodeId{next_id++}, std::move(conditional), false, collect_when_any);
             collector->add_child(std::move(slot));
             slot = std::move(collector);
         }

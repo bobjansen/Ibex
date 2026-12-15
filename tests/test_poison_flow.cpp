@@ -401,6 +401,41 @@ TEST_CASE("a poisoned row poisons its group's aggregate", "[poison][flow][aggreg
     CHECK(keyed.error() == "panic: x is 4");
 }
 
+TEST_CASE("a poisoned group key is carried, whatever reads the results",
+          "[poison][flow][aggregate]") {
+    // The poisoned key is near the end, far from the first chunk, so a
+    // streamed aggregate must set its row aside and expand it afterwards.
+    const std::size_t n = GENERATE(std::size_t{10}, std::size_t{3'000'000});
+    const auto row = static_cast<std::uint32_t>(n - 5);  // odd: g == 1
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {row}));
+    INFO("rows: " << n);
+    const std::string message = "panic: p at " + std::to_string(row);
+    // k = p % 4 is unknown for the poisoned row; g = x % 2 is known.
+    const std::string grouped =
+        "t[update { k = p % 4, g = x % 2 }][select { c = count(), s = sum(x) }, by { k, g }]";
+
+    // The groups that disagree with the row on g, and its own group, are
+    // dropped by a filter on g: no key is read before then.
+    auto even = run(grouped + "[filter g == 0][update { d = lag(c, 1, default = 0) }];", registry);
+    REQUIRE(even.has_value());
+    CHECK(even->rows() == 2);
+    // The groups that agree on g may count the row: their results are
+    // poisoned.
+    auto odd = run(grouped + "[filter g == 1][select { c }];", registry);
+    REQUIRE_FALSE(odd.has_value());
+    CHECK(odd.error() == message);
+    // Its own group may not exist: kept, it is collected with the result,
+    // even when only known columns are kept.
+    auto own = run(grouped + "[filter g == 1][select { g }];", registry);
+    REQUIRE_FALSE(own.has_value());
+    CHECK(own.error() == message);
+    // An operator that reads the key collects it where it reads it.
+    auto regrouped = run(grouped + "[select { m = sum(c) }, by k];", registry);
+    REQUIRE_FALSE(regrouped.has_value());
+    CHECK(regrouped.error() == message);
+}
+
 TEST_CASE("first and last are poisoned only by rows up to the one they return",
           "[poison][flow][aggregate]") {
     runtime::TableRegistry registry;

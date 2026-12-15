@@ -522,9 +522,8 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     its results poisoned; it is unplaced, put before the other groups. So
     `t[select { n = count() }, by { y, g }][filter g == 2]` succeeds when
     the row with a poisoned `y` has `g == 1`, and fails when it has
-    `g == 2`. The keys of `select ... by` are collected under it instead
-    when a key a later operator cannot carry (such as one a `filter`
-    collects) is poisoned, or a result is. The keys of `resample` are
+    `g == 2`, whatever a later operator reads: each poisoned value is
+    collected where that operator reads it. The keys of `resample` are
     collected where it reads them; join keys, see *Joins*.
   - *Joins.* An output row takes the poison of the input rows it is built
     from. A row whose key is poisoned, on a side whose rows an inner, left,

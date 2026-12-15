@@ -14,6 +14,9 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 
+#include <robin_hood.h>
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -37,6 +40,11 @@ auto cell(const ColumnEntry& entry, std::size_t row) -> ScalarValue {
     column.validity = entry.validity.has_value() ? &*entry.validity : nullptr;
     return cell_value(column, row);
 }
+
+/// Groups by their key, as the aggregate groups them (a poisoned cell is the
+/// null it is stored as).
+template <typename V>
+using GroupIndex = robin_hood::unordered_map<Key, V, KeyHash, KeyEq>;
 
 auto first_panic(const PoisonPtr& poison) -> std::string {
     return panic_error(panic_site(poison->sites.front()).message);
@@ -288,14 +296,68 @@ auto aggregate_with_poisoned_keys(const Table& input, const std::vector<ir::Colu
                                   const std::vector<ir::AggSpec>& aggregations,
                                   const ExecutionContext& exec)
     -> std::expected<std::optional<Table>, std::string> {
-    const std::size_t rows = input.rows();
-    // Each row's first poisoned key (the leftmost), if any.
-    std::vector<std::optional<PanicSiteId>> sites(rows);
-    std::vector<const ColumnEntry*> keys;
-    keys.reserve(group_by.size());
-    bool any = false;
+    const std::vector<std::uint64_t> unknown = rows_with_poisoned_keys(input, group_by);
+    if (unknown.empty()) {
+        return std::nullopt;
+    }
+    std::vector<std::uint64_t> known;
+    known.reserve(input.rows() - unknown.size());
+    for (std::size_t row = 0, next = 0; row < input.rows(); ++row) {
+        if (next < unknown.size() && unknown[next] == row) {
+            ++next;
+        } else {
+            known.push_back(row);
+        }
+    }
+    // The groups of the rows whose keys are known, with rule P5.
+    const Table clean = gather_rows(input, known);
+    auto output = aggregate_table(clean, group_by, aggregations, &exec);
+    if (!output.has_value()) {
+        return std::unexpected(std::move(output.error()));
+    }
+    if (auto poisoned = poison_aggregate_groups(clean, group_by, aggregations, *output);
+        !poisoned.has_value()) {
+        return std::unexpected(std::move(poisoned.error()));
+    }
+    auto expanded = expand_poisoned_keys(std::move(*output), gather_rows(input, unknown), group_by,
+                                         aggregations, exec);
+    if (!expanded.has_value()) {
+        return std::unexpected(std::move(expanded.error()));
+    }
+    return std::optional<Table>{std::move(*expanded)};
+}
+
+auto rows_with_poisoned_keys(const Table& input, const std::vector<ir::ColumnRef>& group_by)
+    -> std::vector<std::uint64_t> {
+    std::vector<std::uint64_t> rows;
     for (const auto& key : group_by) {
         const auto* entry = input.find_entry(key.name);
+        if (entry == nullptr || !entry->validity.poisoned()) {
+            continue;
+        }
+        for (const auto row : entry->validity.poison->rows) {
+            rows.push_back(static_cast<std::uint64_t>(row));
+        }
+    }
+    std::ranges::sort(rows);
+    const auto [first, last] = std::ranges::unique(rows);
+    rows.erase(first, last);
+    return rows;
+}
+
+auto expand_poisoned_keys(Table output, const Table& unknown,
+                          const std::vector<ir::ColumnRef>& group_by,
+                          const std::vector<ir::AggSpec>& aggregations,
+                          const ExecutionContext& exec) -> std::expected<Table, std::string> {
+    if (unknown.rows() == 0) {
+        return output;
+    }
+    // Each row's first poisoned key (the leftmost).
+    std::vector<std::optional<PanicSiteId>> sites(unknown.rows());
+    std::vector<const ColumnEntry*> keys;
+    keys.reserve(group_by.size());
+    for (const auto& key : group_by) {
+        const auto* entry = unknown.find_entry(key.name);
         if (entry == nullptr) {
             return std::unexpected("aggregate: key column '" + key.name + "' not found");
         }
@@ -308,60 +370,73 @@ auto aggregate_with_poisoned_keys(const Table& input, const std::vector<ir::Colu
             auto& site = sites[static_cast<std::size_t>(poison.rows[at])];
             if (!site.has_value()) {
                 site = poison.sites[at];
-                any = true;
             }
         }
-    }
-    if (!any) {
-        return std::nullopt;
     }
     const auto key_poisoned = [&](std::size_t k, std::size_t row) {
         return keys[k]->validity.poisoned() && keys[k]->validity.poison->site_of(row).has_value();
     };
-    std::vector<std::uint64_t> known;
-    std::vector<std::uint64_t> unknown;
-    for (std::size_t row = 0; row < rows; ++row) {
-        (sites[row].has_value() ? unknown : known).push_back(row);
-    }
-    // The groups of the rows whose keys are known, with rule P5.
-    const Table clean = gather_rows(input, known);
-    auto output = aggregate_table(clean, group_by, aggregations, &exec);
-    if (!output.has_value()) {
-        return std::unexpected(std::move(output.error()));
-    }
-    if (auto poisoned = poison_aggregate_groups(clean, group_by, aggregations, *output);
-        !poisoned.has_value()) {
-        return std::unexpected(std::move(poisoned.error()));
-    }
     // A row whose key is poisoned may belong to any group that agrees with it
     // on its known keys: every result of such a group is poisoned.
     std::vector<const ColumnEntry*> out_keys;
     out_keys.reserve(group_by.size());
     for (const auto& key : group_by) {
-        out_keys.push_back(output->find_entry(key.name));
+        out_keys.push_back(output.find_entry(key.name));
     }
-    std::map<std::size_t, PanicSiteId> candidates;
-    for (const auto row : unknown) {
-        for (std::size_t g = 0; g < output->rows(); ++g) {
-            bool agrees = true;
-            for (std::size_t k = 0; k < keys.size() && agrees; ++k) {
-                agrees = key_poisoned(k, row) || cell(*out_keys[k], g) == cell(*keys[k], row);
+    // Rows that agree on which keys are poisoned and on the others match the
+    // same groups, so only the first of them is looked up: the work is
+    // bounded by the groups times the distinct patterns, not by the rows.
+    std::map<std::vector<bool>, GroupIndex<std::size_t>> firsts;
+    for (std::size_t row = 0; row < unknown.rows(); ++row) {
+        std::vector<bool> mask(keys.size());
+        Key known;
+        for (std::size_t k = 0; k < keys.size(); ++k) {
+            mask[k] = key_poisoned(k, row);
+            if (!mask[k]) {
+                push_key_value(known, *keys[k], row);
             }
-            if (agrees) {
-                candidates.try_emplace(g, *sites[row]);
+        }
+        firsts[mask].try_emplace(std::move(known), row);
+    }
+    std::map<std::size_t, std::size_t> candidate_rows;  // group -> its first row
+    for (const auto& [mask, rows_by_known] : firsts) {
+        GroupIndex<std::vector<std::size_t>> groups;
+        for (std::size_t g = 0; g < output.rows(); ++g) {
+            Key known;
+            for (std::size_t k = 0; k < keys.size(); ++k) {
+                if (!mask[k]) {
+                    push_key_value(known, *out_keys[k], g);
+                }
+            }
+            groups[std::move(known)].push_back(g);
+        }
+        for (const auto& [known, row] : rows_by_known) {
+            const auto found = groups.find(known);
+            if (found == groups.end()) {
+                continue;
+            }
+            for (const auto g : found->second) {
+                auto [at, inserted] = candidate_rows.try_emplace(g, row);
+                if (!inserted && row < at->second) {
+                    at->second = row;
+                }
             }
         }
     }
+    std::map<std::size_t, PanicSiteId> candidates;
+    for (const auto& [g, row] : candidate_rows) {
+        candidates.emplace(g, *sites[row]);
+    }
     for (const auto& spec : aggregations) {
-        if (const auto idx = output->index.find(spec.alias); idx != output->index.end()) {
-            poison_cells(output->columns[idx->second], candidates, output->rows());
+        if (const auto idx = output.index.find(spec.alias); idx != output.index.end()) {
+            poison_cells(output.columns[idx->second], candidates, output.rows());
         }
     }
     // Or to a group of its own, which may or may not exist: one row per such
     // group, its unknown keys and its results poisoned, kept as a row that
     // may not exist and whose place is unknown (its `RowState`). The
     // poisoned keys compare as nulls here.
-    Table stripped = gather_rows(input, unknown);
+    Table stripped = unknown;
     for (auto& entry : stripped.columns) {
         entry.validity.poison = nullptr;
     }
@@ -377,24 +452,33 @@ auto aggregate_with_poisoned_keys(const Table& input, const std::vector<ir::Colu
     for (const auto& key : group_by) {
         own_keys.push_back(own->find_entry(key.name));
     }
+    GroupIndex<std::size_t> own_group_of;
+    for (std::size_t g = 0; g < own->rows(); ++g) {
+        Key key;
+        key.values.reserve(keys.size());
+        for (const auto* entry : own_keys) {
+            push_key_value(key, *entry, g);
+        }
+        own_group_of.try_emplace(std::move(key), g);
+    }
     std::map<std::size_t, PanicSiteId> own_rows;
     std::vector<std::map<std::size_t, PanicSiteId>> own_key_cells(keys.size());
-    for (const auto row : unknown) {
-        for (std::size_t g = 0; g < own->rows(); ++g) {
-            bool same = true;
-            for (std::size_t k = 0; k < keys.size() && same; ++k) {
-                same = cell(*own_keys[k], g) == cell(*keys[k], row);
+    for (std::size_t row = 0; row < unknown.rows(); ++row) {
+        Key key;
+        key.values.reserve(keys.size());
+        for (const auto* entry : keys) {
+            push_key_value(key, *entry, row);
+        }
+        const auto found = own_group_of.find(key);
+        if (found == own_group_of.end()) {
+            continue;
+        }
+        const std::size_t g = found->second;
+        own_rows.try_emplace(g, *sites[row]);
+        for (std::size_t k = 0; k < keys.size(); ++k) {
+            if (key_poisoned(k, row)) {
+                own_key_cells[k].try_emplace(g, *keys[k]->validity.poison->site_of(row));
             }
-            if (!same) {
-                continue;
-            }
-            own_rows.try_emplace(g, *sites[row]);
-            for (std::size_t k = 0; k < keys.size(); ++k) {
-                if (key_poisoned(k, row)) {
-                    own_key_cells[k].try_emplace(g, *keys[k]->validity.poison->site_of(row));
-                }
-            }
-            break;
         }
     }
     for (std::size_t k = 0; k < group_by.size(); ++k) {
@@ -410,12 +494,12 @@ auto aggregate_with_poisoned_keys(const Table& input, const std::vector<ir::Colu
     // A group of its own may not exist, and where it is is unknown.
     own->row_state = {.poisoned = marks(own_rows), .unplaced = marks(own_rows)};
     // Their own groups first, as a sort puts its unplaced rows.
-    const std::vector<const Table*> parts{&*own, &*output};
+    const std::vector<const Table*> parts{&*own, &output};
     auto joined = rbind_table(parts);
     if (!joined.has_value()) {
         return std::unexpected(std::move(joined.error()));
     }
-    return std::optional<Table>{std::move(*joined)};
+    return std::move(*joined);
 }
 
 }  // namespace ibex::runtime

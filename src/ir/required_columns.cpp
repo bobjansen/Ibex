@@ -343,9 +343,6 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             for (const auto& name : collect.columns()) {
                 below.add(name);
             }
-            for (const auto& name : collect.when_any()) {
-                below.add(name);
-            }
             visit_children(node, below, out);
             return;
         }

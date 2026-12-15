@@ -3149,7 +3149,11 @@ auto expr_calls_extern(const ir::Expr& expr, const ExternRegistry* externs) -> b
                     return true;
                 }
                 return std::ranges::any_of(
-                    node.args, [&](const auto& arg) { return expr_calls_extern(*arg, externs); });
+                           node.args,
+                           [&](const auto& arg) { return expr_calls_extern(*arg, externs); }) ||
+                       std::ranges::any_of(node.named_args, [&](const auto& named) {
+                           return expr_calls_extern(*named.value, externs);
+                       });
             } else {
                 return false;
             }

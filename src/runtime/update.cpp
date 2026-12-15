@@ -5167,8 +5167,16 @@ auto lay_guarded_poison(Table& output, const ir::FieldSpec& field, const PoisonP
 
 }  // namespace
 
-auto apply_guarded_update(Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
-                          const ExternRegistry* externs, const ExecutionContext& exec)
+namespace {
+
+/// `apply_guarded_update`, which runs it `optimistic` first when that may
+/// pay: the guard by the plain mask (parallel), the fused paths open. A field
+/// holding a `panic` still evaluates carrying poison, so one that reaches it
+/// comes back poisoned, not collected; the optimistic run then gives up (an
+/// error) and the update runs again carrying poison.
+auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
+                             const ScalarRegistry* scalars, const ExternRegistry* externs,
+                             const ExecutionContext& exec, bool optimistic)
     -> std::expected<Table, std::string> {
     if (!update.group_by().empty()) {
         return std::unexpected("guarded update (where ... update) does not support `by` yet");
@@ -5186,10 +5194,11 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     // it rejects the row. The fused paths and speculation, which cannot
     // carry poison, are skipped. Every other column, and the row state, is
     // the input's.
-    const bool carrying = !input.row_state.empty() ||
-                          std::ranges::any_of(update.fields(), [](const ir::FieldSpec& field) {
-                              return field.carry_poison;
-                          });
+    const bool carrying =
+        !optimistic && (!input.row_state.empty() ||
+                        std::ranges::any_of(update.fields(), [](const ir::FieldSpec& field) {
+                            return field.carry_poison;
+                        }));
     const std::size_t n = input.rows();
 
     // Whether this update fans out. When it does not, every step below takes
@@ -5623,6 +5632,8 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
             new_vals = e->column;
             if (carrying) {
                 made = e->validity.poison;
+            } else if (optimistic && e->validity.poisoned()) {
+                return std::unexpected("guarded update: a field reached a panic");
             } else {
                 e->validity.expect_unpoisoned();
             }
@@ -5980,6 +5991,42 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         }
     }
     return output;
+}
+
+}  // namespace
+
+auto apply_guarded_update(Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
+                          const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<Table, std::string> {
+    // A field marks the update carrying only because it holds a `panic`.
+    // When nothing else can bring poison (no row state, no poison in what the
+    // guard and fields read or in the old cells a rejected row keeps, no
+    // `panic` in the guard) and running a field twice is unobservable (no
+    // extern call), a run that reaches no `panic` is the plain update: it is
+    // tried first.
+    const auto reads_poison = [&](const ir::Expr& expr) {
+        return input_poison(expr, input, RowRange::whole(input.rows())) != nullptr;
+    };
+    const auto keeps_poison = [&](const ir::FieldSpec& field) {
+        const ColumnEntry* old = input.find_entry(field.alias);
+        return old != nullptr && old->validity.poisoned();
+    };
+    const bool optimistic =
+        input.row_state.empty() && update.guard() != nullptr &&
+        !ir::contains_panic(*update.guard()) && !expr_calls_extern(*update.guard(), externs) &&
+        !reads_poison(*update.guard()) &&
+        std::ranges::any_of(update.fields(),
+                            [](const ir::FieldSpec& field) { return field.carry_poison; }) &&
+        std::ranges::none_of(update.fields(), [&](const ir::FieldSpec& field) {
+            return reads_poison(field.expr) || keeps_poison(field) ||
+                   expr_calls_extern(field.expr, externs);
+        });
+    if (optimistic) {
+        if (auto plain = apply_guarded_update_as(input, update, scalars, externs, exec, true)) {
+            return plain;
+        }
+    }
+    return apply_guarded_update_as(std::move(input), update, scalars, externs, exec, false);
 }
 
 namespace {

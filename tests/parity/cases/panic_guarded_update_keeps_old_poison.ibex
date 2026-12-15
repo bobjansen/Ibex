@@ -1,0 +1,6 @@
+// A guarded update keeps the old cell of a row its guard rejects, poison
+// included, also when its field holds a `panic` no row reaches.
+let t = Table { x = [1, 2, 3] };
+let s = t[update { y = case { x == 1 => panic("old y"), else => x } }];
+
+s[where x > 1 update { y = case { x < 0 => panic("never"), else => x * 10 } }][select { y }];

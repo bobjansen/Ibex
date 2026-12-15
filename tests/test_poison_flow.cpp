@@ -12,15 +12,18 @@
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
 #include <ibex/runtime/env.hpp>
+#include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/table_compare.hpp>
+#include <ibex/runtime/worker_pool.hpp>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -355,6 +358,94 @@ TEST_CASE("a kept row's poison moves with it across morsels and chunks", "[poiso
     auto sorted = run(filtered + "[order { x desc }][select { x, y = x }];", registry);
     REQUIRE_FALSE(sorted.has_value());
     CHECK(sorted.error() == "panic: at " + b);
+}
+
+TEST_CASE("a poison filter streams every morsel of clean chunks", "[poison][flow][filter]") {
+    // Filtering out row zero makes the first output chunk shorter. Filtering
+    // the whole table then rechunking it would give a full first chunk.
+    const ChunkGrainGuard grain("8192");
+    const runtime::TableRegistry registry{{"t", poisoned_table(16387, {16385})}};
+    auto parsed = parser::parse("t[filter p > 0 && x != 16385];");
+    REQUIRE(parsed.has_value());
+    auto plan = parser::lower(*parsed);
+    REQUIRE(plan.has_value());
+    runtime::ParallelPipelineStats stats;
+    runtime::ExecutionContext exec;
+    exec.parallel_threads = 3;
+    exec.parallel_min_rows = 1;
+    exec.parallel_grain = 64;  // 128 morsels per clean chunk
+    exec.parallel_stats = &stats;
+    std::vector<std::size_t> sizes;
+    std::int64_t next = 1;
+    auto result = runtime::interpret_chunks(
+        **plan, registry, nullptr, nullptr, exec,
+        [&](runtime::Table table) -> std::expected<void, std::string> {
+            sizes.push_back(table.rows());
+            for (const auto value : std::get<Column<std::int64_t>>(*table.columns.front().column)) {
+                if (next == 16385) {
+                    ++next;
+                }
+                if (value != next++) {
+                    return std::unexpected("missing or reordered row");
+                }
+            }
+            return {};
+        });
+    if (!result) {
+        FAIL(result.error());
+    }
+    CHECK(next == 16387);
+    CHECK(sizes == std::vector<std::size_t>{8191, 8192, 2});
+    if (runtime::process_worker_pool().size() >= 3) {
+        CHECK(stats.two_phase_filters.load() == 2);
+    }
+}
+
+TEST_CASE("a poison path calls a whole-column extern once", "[poison][flow][extern]") {
+    const runtime::TableRegistry registry{{"t", poisoned_table(12, {})}};
+    std::atomic<std::size_t> calls{0};
+    runtime::ExternRegistry externs;
+    externs.register_column(
+        "position", runtime::ScalarKind::Int,
+        [&](const runtime::ExternArgs&,
+            std::size_t rows) -> std::expected<runtime::ExternColumn, std::string> {
+            ++calls;
+            Column<std::int64_t> out;
+            for (std::size_t i = 0; i < rows; ++i) {
+                out.push_back(static_cast<std::int64_t>(i));
+            }
+            return runtime::ExternColumn{.column = std::move(out), .validity = {}};
+        });
+    const auto lower = [&](const std::string& query) {
+        auto parsed = parser::parse(
+            R"(extern fn position(x: Series<Int>) -> Series<Int> from "test.hpp";)" + query);
+        REQUIRE(parsed.has_value());
+        auto plan = parser::lower(*parsed);
+        REQUIRE(plan.has_value());
+        return std::move(*plan);
+    };
+    SECTION("a filter must not restart positions at chunk boundaries") {
+        const ChunkGrainGuard grain("3");
+        const auto plan =
+            lower(R"(t[filter position(x) == 0 && coalesce(p, panic("missing")) >= 0];)");
+        auto result = runtime::interpret(*plan, registry, nullptr, &externs, nullptr);
+        if (!result) {
+            FAIL(result.error());
+        }
+        CHECK(result->rows() == 1);
+    }
+    SECTION("a reached field panic must not replay the guard") {
+        auto plan = lower(
+            R"(t[where position(x) == 0 update { y = case { x == 0 => panic("first"), else => x } }];)");
+        // The planner currently collects for an unknown guard. Exercise the
+        // runtime contract directly with a carrying field so a retry is possible.
+        REQUIRE(plan->kind() == ir::NodeKind::Update);
+        ir::node_cast<ir::UpdateNode>(*plan).mutable_fields().front().carry_poison = true;
+        auto result = runtime::interpret(*plan, registry, nullptr, &externs, nullptr);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == "panic: first");
+    }
+    CHECK(calls.load() == 1);
 }
 
 TEST_CASE("a streamed poison filter finds poison in a late chunk", "[poison][flow][filter]") {

@@ -1,0 +1,8 @@
+// panic_guarded_update_keeps_old_poison with the row whose old cell is
+// poisoned filtered away.
+let t = Table { x = [1, 2, 3] };
+let s = t[update { y = case { x == 1 => panic("old y"), else => x } }];
+
+s[where x > 1 update { y = case { x < 0 => panic("never"), else => x * 10 } }]
+ [filter x != 1]
+ [select { y }];

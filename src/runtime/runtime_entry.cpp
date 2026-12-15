@@ -1270,6 +1270,16 @@ class ChunkedPoisonFilterOperator final : public Operator {
                     return std::unexpected(std::move(kept.error()));
                 }
                 filtered = table_to_chunk(std::move(*kept), identity);
+            } else if (input.rows() >= exec_.parallel_min_rows && exec_.can_fan_out()) {
+                // A large clean chunk (a breaker below hands over its whole
+                // output as one) is filtered across the pool.
+                auto kept = pipeline_executor_detail::filter_clean_chunk(
+                    chunk_to_table(std::move(input)), filter_.predicate(), scalars_, externs_,
+                    exec_);
+                if (!kept) {
+                    return std::unexpected(std::move(kept.error()));
+                }
+                filtered = table_to_chunk(std::move(*kept), identity);
             } else {
                 filtered = kernel::filter_chunk(std::move(input), filter_.predicate(), scalars_,
                                                 externs_, kernel::FilterChunkRoute::Auto);
@@ -1314,7 +1324,8 @@ class ChunkedPoisonFilterOperator final : public Operator {
 auto build_poison_filter(const ir::FilterNode& filter, const TableRegistry& registry,
                          const ScalarRegistry* scalars, const ExternRegistry* externs,
                          const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
-    if (is_row_local(filter.predicate())) {
+    // A column extern may need all rows of the clause (SPEC 11.3).
+    if (is_row_local(filter.predicate()) && !expr_calls_extern(filter.predicate(), externs)) {
         auto child =
             build_operator(*filter.children().front(), registry, scalars, externs, exec, nullptr);
         if (!child.has_value()) {

@@ -20,6 +20,11 @@
 
 namespace ibex::runtime::pipeline_executor_detail {
 
+[[nodiscard]] auto filter_clean_chunk(Table input, const ir::Expr& predicate,
+                                      const ScalarRegistry* scalars, const ExternRegistry* externs,
+                                      const ExecutionContext& exec)
+    -> std::expected<Table, std::string>;
+
 [[nodiscard]] auto build_row_local_map_operator(const ir::Node& node, OperatorPtr child,
                                                 const ScalarRegistry* scalars,
                                                 const ExternRegistry* externs,

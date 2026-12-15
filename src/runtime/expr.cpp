@@ -3647,28 +3647,38 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
 
     // Every row takes the else arm (no condition matched): the case is that
     // arm, over the whole range.
-    if (!carry && open.size() == n && n > 0 && !is_null_call(*call.args.back()) &&
+    if (open.size() == n && n > 0 && !is_null_call(*call.args.back()) &&
         !ir::is_panic_call(*call.args.back())) {
-        auto evaluated = eval_over_rows(*call.args.back(), input, range, open, ctx);
+        auto evaluated = over_rows(*call.args.back(), open);
         if (!evaluated) {
-            return std::unexpected(evaluated.error());
+            return std::unexpected(std::move(evaluated.error()));
+        }
+        // Every row takes it, so its poison (by row) is the case's.
+        if (evaluated->second != nullptr) {
+            carried.push_back(std::move(evaluated->second));
         }
         auto column = typed_column_for(type, expr, input, ctx.scalars);
         if (!column) {
             return std::unexpected(column.error());
         }
-        if (auto* owned = std::get_if<ColumnValue>(&evaluated->column.data);
-            owned != nullptr && evaluated->column.offset == 0 &&
-            owned->index() == column->index() && evaluated->column.validity == nullptr) {
+        RowsValue& arm = evaluated->first;
+        if (auto* owned = std::get_if<ColumnValue>(&arm.column.data);
+            owned != nullptr && arm.column.offset == 0 && owned->index() == column->index() &&
+            arm.column.validity == nullptr) {
             // Computed for this range alone, of the case's own type: taken as
             // is. Its nulls only, as the general assembly reads them.
-            Nullness validity = std::move(evaluated->column.owned_validity);
-            validity.poison = nullptr;
+            Nullness validity = std::move(arm.column.owned_validity);
+            validity.poison = poison::merge(carried);
             return ComputedColumn{.column = std::move(*owned), .validity = std::move(validity)};
         }
-        std::vector<std::optional<RowsValue>> values(arms + 1);
-        values[arms] = std::move(*evaluated);
-        const std::vector<std::optional<PanicSiteId>> no_panics(arms + 1);
+        std::vector<std::optional<RowsValue>> values(arms + 2);
+        values[arms] = std::move(arm);
+        const std::vector<std::optional<PanicSiteId>> no_panics(arms + 2);
+        if (carry) {
+            // Assembled from this evaluation: an arm runs once on a row.
+            return assemble_selected(type, expr, input, ctx, n, arm_of, {}, values, no_panics,
+                                     std::move(carried));
+        }
         if (auto direct = assemble_case_direct(*column, n, arm_of, {}, values, no_panics)) {
             return std::move(*direct);
         }

@@ -636,6 +636,21 @@ TEST_CASE("a grouped update poisons by group", "[poison][flow][grouped]") {
     REQUIRE_FALSE(lag_kept.has_value());
     CHECK(lag_kept.error() == "panic: x is 4");
 
+    // The field carries whatever reads it later: an ordered call nested in
+    // an expression reads only the rows the filter keeps.
+    auto nested = run(update +
+                          "[update { s = sum(r) }, by g][filter g == 1]"
+                          "[update { k = lag(s, 1, default = 0) + 1 }];",
+                      registry);
+    REQUIRE(nested.has_value());
+    CHECK(nested->rows() == n / 2);
+    auto nested_kept = run(update +
+                               "[update { s = sum(r) }, by g][filter g == 0]"
+                               "[update { k = lag(s, 1, default = 0) + 1 }][select { k }];",
+                           registry);
+    REQUIRE_FALSE(nested_kept.has_value());
+    CHECK(nested_kept.error() == "panic: x is 4");
+
     // A poisoned key decides the groups: collected.
     auto keyed = run(update + "[update { s = sum(x) }, by r][select { x }];", registry);
     REQUIRE_FALSE(keyed.has_value());
@@ -665,6 +680,15 @@ TEST_CASE("order-dependent functions poison the rows that read a poisoned one",
     // fill_forward fills nothing here (no nulls after row 3), so only row 3.
     CHECK(run_x("fill_forward(r)", "x != 3").has_value());
     CHECK_FALSE(run_x("fill_forward(r)", "x == 3").has_value());
+    // The field carries whatever reads it later: an ordered call nested in an
+    // expression reads only the rows the filter keeps.
+    const std::string nested = "[update { k = lag(s, 1, default = 0) + 1 }][select { k }];";
+    auto before = run(update + "[update { s = cumsum(r) }][filter x < 3]" + nested, registry);
+    REQUIRE(before.has_value());
+    CHECK(before->rows() == 3);
+    auto after = run(update + "[update { s = cumsum(r) }][filter x > 4]" + nested, registry);
+    REQUIRE_FALSE(after.has_value());
+    CHECK(after.error() == "panic: x is 3");
 }
 
 TEST_CASE("rolling and time windows poison the rows whose window holds a poisoned row",

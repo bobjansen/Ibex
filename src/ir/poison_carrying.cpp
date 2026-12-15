@@ -501,12 +501,85 @@ void forbid_reads(const Expr& expr, Allowed& allowed) {
 void mark(Node& node, const Allowed& allowed);
 auto carries_row_poison(const Node& node) -> bool;
 
+/// How an update's field treats poison: whether it passes on the poison of
+/// the columns it reads (P1-P5), whether it makes poison of its own (a
+/// `panic` it carries rather than collects where it is computed), and
+/// whether a grouped field's hoisted aggregate argument holds a `panic`:
+/// computed first as a row-local field, its poison reaches the field as an
+/// input's would, whatever the columns it reads hold.
+struct UpdateFieldPoison {
+    bool passes_on = false;
+    bool makes_poison = false;
+    bool hoisted_panic = false;
+};
+
+/// `windowed`: the field runs over each row's window (a `window` clause).
+auto classify_update_field(const UpdateNode& update, const FieldSpec& field, bool windowed)
+    -> UpdateFieldPoison {
+    const bool grouped = !update.group_by().empty();
+    // A grouped field's hoistable aggregate arguments are computed first,
+    // as row-local fields that carry their poison
+    // (`grouped_update_carrying_poison`), so the field is classified as if
+    // they were columns, and a `panic` left in it is one not hoisted.
+    std::vector<Expr> hoisted;
+    const Expr classified =
+        grouped && !windowed
+            ? hoist_aggregate_arguments(
+                  field.expr, [](std::size_t index) { return std::to_string(index); }, hoisted)
+            : field.expr;
+    const auto rule = field_poison_rule(classified);
+    const bool row_local =
+        is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
+    bool passes_on = rule != FieldPoisonRule::Collects;
+    bool makes_poison = contains_panic(classified);
+    if (windowed) {
+        passes_on = !makes_poison &&
+                    (rule == FieldPoisonRule::Transparent || rule == FieldPoisonRule::Spread ||
+                     rule == FieldPoisonRule::Ordered);
+        makes_poison = false;
+    } else if (!row_local) {
+        // A field that reads its row's group or neighbours: rule P5. An
+        // aggregate needs a group (`grouped_update_carrying_poison`); a
+        // rolling call with its own window and an order-dependent call
+        // need none. A `panic` inside it is collected where it is
+        // computed, except as `lag`/`lead`'s `default`, whose kernel
+        // poisons the edge rows itself, or in a hoisted argument.
+        const auto* call = std::get_if<CallExpr>(&classified.node);
+        const bool panic_default = rule == FieldPoisonRule::Ordered && call != nullptr &&
+                                   std::ranges::none_of(call->args, [](const ExprPtr& arg) {
+                                       return arg != nullptr && contains_panic(*arg);
+                                   });
+        // A coalesce's own `panic` fallback is made where the coalesce runs
+        // (row-locally, after its aggregates), which carries it.
+        const bool coalesce_panic =
+            rule == FieldPoisonRule::Spread && call != nullptr && call->callee == "coalesce" &&
+            std::ranges::all_of(call->args, [](const ExprPtr& arg) {
+                return arg != nullptr && (is_panic_call(*arg) || !contains_panic(*arg));
+            });
+        passes_on = (!makes_poison || panic_default || coalesce_panic) &&
+                    (rule == FieldPoisonRule::Ordered ||
+                     (rule == FieldPoisonRule::Spread &&
+                      (grouped || !contains_aggregate_call(field.expr))));
+        makes_poison = makes_poison && (panic_default || coalesce_panic);
+    }
+    return {.passes_on = passes_on,
+            .makes_poison = makes_poison,
+            .hoisted_panic = std::ranges::any_of(
+                hoisted, [](const Expr& argument) { return contains_panic(argument); })};
+}
+
 /// The marks of an update's fields, given what its consumers allow; returns
 /// what it allows its input. `windowed`: the fields run over each row's
 /// window (a `window` clause), where only a field passing poison on by rule
 /// P1, P2 or P5 carries it, and a `panic` is collected where it is computed.
+/// Whether the forward pass decides `update`'s poison policy: any update
+/// not under a `window` clause, without a guard or tuple fields (row-local,
+/// grouped, or with order-dependent calls).
+auto forward_update(const UpdateNode& update, bool windowed) -> bool {
+    return !windowed && update.guard() == nullptr && update.tuple_fields().empty();
+}
+
 auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowed) -> Allowed {
-    const bool grouped = !update.group_by().empty();
     // A field read by a field beside it cannot carry: that reader would see
     // it before the clause's rules apply. A field reading its own name reads
     // the input column, not itself.
@@ -524,60 +597,17 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
     for (const auto& field : update.fields()) {
         below.permit(field.alias);  // overwritten, so never read
     }
-    const bool row_local_update = !windowed && carries_row_poison(update);
+    const bool forward = forward_update(update, windowed);
     for (auto& field : update.mutable_fields()) {
         // A field that carries poison may read poisoned columns when its
         // expression passes their poison on (P1-P5). Whether it actually
         // reads one is decided bottom-up (`settle`).
-        // A grouped field's hoistable aggregate arguments are computed first,
-        // as row-local fields that carry their poison
-        // (`grouped_update_carrying_poison`), so the field is classified as if
-        // they were columns, and a `panic` left in it is one not hoisted.
-        std::vector<Expr> hoisted;
-        const Expr classified =
-            grouped && !windowed
-                ? hoist_aggregate_arguments(
-                      field.expr, [](std::size_t index) { return std::to_string(index); }, hoisted)
-                : field.expr;
-        const auto rule = field_poison_rule(classified);
-        const bool row_local =
-            is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
-        bool passes_on = rule != FieldPoisonRule::Collects;
-        bool makes_poison = contains_panic(classified);
-        if (windowed) {
-            passes_on = !makes_poison &&
-                        (rule == FieldPoisonRule::Transparent || rule == FieldPoisonRule::Spread ||
-                         rule == FieldPoisonRule::Ordered);
-            makes_poison = false;
-        } else if (!row_local) {
-            // A field that reads its row's group or neighbours: rule P5. An
-            // aggregate needs a group (`grouped_update_carrying_poison`); a
-            // rolling call with its own window and an order-dependent call
-            // need none. A `panic` inside it is collected where it is
-            // computed, except as `lag`/`lead`'s `default`, whose kernel
-            // poisons the edge rows itself, or in a hoisted argument.
-            const auto* call = std::get_if<CallExpr>(&classified.node);
-            const bool panic_default = rule == FieldPoisonRule::Ordered && call != nullptr &&
-                                       std::ranges::none_of(call->args, [](const ExprPtr& arg) {
-                                           return arg != nullptr && contains_panic(*arg);
-                                       });
-            // A coalesce's own `panic` fallback is made where the coalesce runs
-            // (row-locally, after its aggregates), which carries it.
-            const bool coalesce_panic =
-                rule == FieldPoisonRule::Spread && call != nullptr && call->callee == "coalesce" &&
-                std::ranges::all_of(call->args, [](const ExprPtr& arg) {
-                    return arg != nullptr && (is_panic_call(*arg) || !contains_panic(*arg));
-                });
-            passes_on = (!makes_poison || panic_default || coalesce_panic) &&
-                        (rule == FieldPoisonRule::Ordered ||
-                         (rule == FieldPoisonRule::Spread &&
-                          (grouped || !contains_aggregate_call(field.expr))));
-            makes_poison = makes_poison && (panic_default || coalesce_panic);
-        }
-        // A row-local update's field carries whatever its consumers do
-        // (`forward_reads_before` settles it); only a field that reads its
-        // row's group or neighbours still asks them.
-        const bool carries = (row_local_update || allowed.allows(field.alias)) &&
+        const auto [passes_on, makes_poison, hoisted_panic] =
+            classify_update_field(update, field, windowed);
+        // A field of an update the forward pass decides carries whatever its
+        // consumers do (`forward_reads_before` settles it); only a field
+        // under a `window` clause still asks them.
+        const bool carries = (forward || allowed.allows(field.alias)) &&
                              reads.allows(field.alias) && (makes_poison || passes_on);
         field.carry_poison = carries;
         if (!(carries && passes_on)) {
@@ -1167,7 +1197,7 @@ auto forward_migrated(const Node& node, bool windowed) -> bool {
         case NodeKind::TopK:
             return !node_cast<TopKNode>(node).keys().empty();
         case NodeKind::Update:
-            return !windowed && carries_row_poison(node);
+            return forward_update(node_cast<UpdateNode>(node), windowed);
         default:
             return false;
     }
@@ -1206,15 +1236,16 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input)
                 }
             }
             for (auto& field : update.mutable_fields()) {
-                const bool passes_on = field_poison_rule(field.expr) != FieldPoisonRule::Collects;
-                const bool makes_poison = contains_panic(field.expr);
+                const auto [passes_on, makes_poison, hoisted_panic] =
+                    classify_update_field(update, field, /*windowed=*/false);
                 std::vector<ColumnRef> refs;
                 collect_expr_columns(field.expr, refs);
                 const bool reads_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
                     return !ref.lexical && input.contains(ref.name);
                 });
                 field.carry_poison =
-                    reads.allows(field.alias) && (makes_poison || (passes_on && reads_poison));
+                    reads.allows(field.alias) &&
+                    (makes_poison || (passes_on && (reads_poison || hoisted_panic)));
                 if (!(field.carry_poison && passes_on)) {
                     poisoned_reads(refs, input, before);
                 }

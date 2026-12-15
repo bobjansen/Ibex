@@ -1183,8 +1183,8 @@ auto poison_filter_limit(const ir::Node& node) -> bool {
     return false;
 }
 
-/// True when `node` is an aggregate or join marked to carry poison, or a chain of
-/// row-local operators over one. Such a plan skips the physical planner,
+/// True when `node` is an aggregate, join or window marked to carry poison,
+/// or a chain of row-local operators over one. Such a plan skips the physical planner,
 /// whose fused aggregates do not apply rule P5: the aggregate is built by
 /// `build_operator` itself (below), and the operators above it over that.
 auto feeds_poison_breaker(const ir::Node& node) -> bool {
@@ -1196,10 +1196,9 @@ auto feeds_poison_breaker(const ir::Node& node) -> bool {
         if (at->kind() == ir::NodeKind::Join) {
             return ir::node_cast<ir::JoinNode>(*at).carry_poison();
         }
-        if (at->kind() == ir::NodeKind::Update &&
-            ir::node_cast<ir::UpdateNode>(*at).carry_poison()) {
-            return true;
-        }
+        // A grouped update that carries poison is not listed: the planner
+        // never fuses one, so a map run over it builds it through
+        // `build_operator`, which routes it to `build_poison_grouped_update`.
         if (at->kind() == ir::NodeKind::Window) {
             return ir::node_cast<ir::WindowNode>(*at).carry_poison();
         }

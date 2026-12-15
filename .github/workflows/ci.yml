@@ -201,19 +201,21 @@ jobs:
   # LLVM Clang with -Werror — the regular legs use g++ (Linux), AppleClang
   # (macOS) and MSVC (Windows), so clang-specific -Werror issues used to
   # surface only in the release build (clang-18). This mirrors that toolchain
-  # and config so they're caught on PRs instead. Build-only (incl. tests):
-  # compiling under -Werror is the point; runtime is covered by the other legs.
+  # and config so they're caught on PRs instead. Fusion and production parity
+  # also gate this job.
   clang-werror:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install dependencies
+      - &clang-dependencies
+        name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-18 cmake ninja-build libcurl4-openssl-dev
 
-      - name: Configure (mirrors the release toolchain)
+      - &clang-configure
+        name: Configure (mirrors the release toolchain)
         run: |
           cmake -B build \
             -G Ninja \
@@ -231,7 +233,7 @@ jobs:
       - name: Build (everything incl. tests, under -Werror)
         run: cmake --build build --parallel
 
-      # Structural fusion guard. This is the only Release build on a PR, and the
+      # Structural fusion guard. This job uses a Release build because the
       # invariant only holds with optimization on (in Debug the per-element
       # overhead swamps the O(n log k) vs O(n log n) gap), so it lives here. The
       # check asserts ratios between related cases (fused vs un-fused baseline),
@@ -255,6 +257,35 @@ jobs:
           CXX: clang++-18
           PARITY_INJECT_SEEDS: 3
         run: ./tests/parity/run_parity.sh
+
+  # Compare unrewritten generated plans with the production interpreter.
+  # Run independently so the blocking checks never wait for this diagnostic.
+  parity-no-rewrites:
+    name: Parity without plan rewrites (advisory)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+      - *clang-dependencies
+      - *clang-configure
+      - name: Build parity tools and plugins
+        run: >-
+          cmake --build build --parallel --target
+          ibex_compile ibex_eval ibex_csv_plugin ibex_csv_stub ibex_parity_scalar_plugin
+
+      - name: Parity without plan rewrites
+        env:
+          BUILD_DIR: build
+          CXX: clang++-18
+          PARITY_INJECT_SEEDS: 3
+          PARITY_NO_REWRITES: 1
+        run: ./tests/parity/run_parity.sh
+
+      - name: Report advisory failure
+        if: failure()
+        run: |
+          echo "::warning::Rewrite-disabled parity failed. Check the job log for setup errors or plan-dependent results."
+          echo 'Advisory parity failed. See the failed step above. Reproduce locally with `PARITY_NO_REWRITES=1 PARITY_INJECT_SEEDS=3 tests/parity/run_parity.sh`.' >> "$GITHUB_STEP_SUMMARY"
 
   clang-tidy:
     runs-on: ubuntu-24.04

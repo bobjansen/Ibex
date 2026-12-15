@@ -103,7 +103,8 @@ with kernels that differ only in keeping an all-valid bitmap, so a mixed mode
 compares values, not bitmap backing. With both off, the sides run the same
 unrewritten plan and are compared strictly. Combine either with
 `PARITY_INJECT_SEEDS` to check poisoned inputs too; CI runs
-`PARITY_NO_REWRITES=1` with three seeds, after the plain parity run. An
+`PARITY_NO_REWRITES=1` with three seeds in a separate advisory job. The
+production parity run with both sides optimized remains blocking. An
 `IBEX_PLAN_REWRITES` in the caller's environment is ignored.
 
 ## `../effect_cases/` — scripts whose statement order is the point

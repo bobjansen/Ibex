@@ -3437,28 +3437,172 @@ auto assemble_case_direct(const ColumnValue& typed, std::size_t n,
         typed);
 }
 
+/// `sub` over the `rows` (relative to `range`) a `case` arm or `coalesce`
+/// argument is evaluated on (`eval_over_rows`), and with `carry` its poison,
+/// numbered by row.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto selected_rows_value(const ir::Expr& sub, const Table& input, RowRange range,
+                         const std::vector<std::size_t>& rows, const ColumnEvalCtx& ctx, bool carry)
+    -> std::expected<std::pair<RowsValue, PoisonPtr>, std::string> {
+    if (!carry) {
+        auto value = eval_over_rows(sub, input, range, rows, ctx);
+        if (!value) {
+            return std::unexpected(std::move(value.error()));
+        }
+        return std::pair{std::move(*value), PoisonPtr{}};
+    }
+    const bool by_row = rows.size() == range.count || !is_row_local(sub);
+    auto value = [&] {
+        if (by_row) {
+            return evaluate_field_carrying(sub, input, range, ctx);
+        }
+        const Table subset = gather_expr_rows(sub, input, range, rows);
+        return evaluate_field_carrying(sub, subset, RowRange::whole(rows.size()), ctx);
+    }();
+    if (!value) {
+        return std::unexpected(std::move(value.error()));
+    }
+    const PoisonPtr poison = std::move(value->validity.poison);
+    PoisonSet by_rows;
+    if (poison != nullptr) {
+        for (std::size_t i = 0; i < poison->rows.size(); ++i) {
+            by_rows.rows.push_back(by_row ? poison->rows[i]
+                                          : static_cast<PoisonRow>(rows[poison->rows[i]]));
+            by_rows.sites.push_back(poison->sites[i]);
+        }
+    }
+    std::optional<ValidityBitmap> nulls;
+    if (value->validity.has_value()) {
+        nulls = std::move(*value->validity);
+    }
+    return std::pair{RowsValue{.column = ColResult{std::move(value->column), std::move(nulls)},
+                               .by_row = by_row},
+                     poison::make(std::move(by_rows))};
+}
+
+/// The column of a selection (`case`, lazy `coalesce`): row `row` takes
+/// `values[arm_of[row]]` at `position[row]` (or at `row` for a value read by
+/// row), a null where that is empty, poisoned where `panic_arms` names a
+/// site; `carried` is the poison the selection read beside them.
+auto assemble_selected(ExprType type, const ir::Expr& expr, const Table& input,
+                       const ColumnEvalCtx& ctx, std::size_t n,
+                       const std::vector<std::size_t>& arm_of,
+                       const std::vector<std::size_t>& position,
+                       const std::vector<std::optional<RowsValue>>& values,
+                       const std::vector<std::optional<PanicSiteId>>& panic_arms,
+                       std::vector<PoisonPtr> carried)
+    -> std::expected<ComputedColumn, std::string> {
+    // The poison of the conditions and values beside the panic arms'.
+    const auto with_carried = [&](ComputedColumn column) -> ComputedColumn {
+        if (!carried.empty()) {
+            carried.push_back(std::move(column.validity.poison));
+            column.validity.poison = poison::merge(carried);
+        }
+        return column;
+    };
+    auto column = typed_column_for(type, expr, input, ctx.scalars);
+    if (!column) {
+        return std::unexpected(column.error());
+    }
+    if (auto direct = assemble_case_direct(*column, n, arm_of, position, values, panic_arms)) {
+        return with_carried(std::move(*direct));
+    }
+    std::visit([&](auto& col) { col.reserve(n); }, *column);
+    ValidityBitmap validity(n, true);
+    bool any_null = false;
+    PoisonSet poisoned;
+    // A NULL arm, or an arm no row took: a null of the case's type.
+    const ScalarValue case_null{null_of_column(*column)};
+    for (std::size_t row = 0; row < n; ++row) {
+        if (const auto site = panic_arms[arm_of[row]]) {
+            poisoned.rows.push_back(static_cast<runtime::PoisonRow>(row));
+            poisoned.sites.push_back(*site);
+        }
+        const auto& taken = values[arm_of[row]];
+        const ScalarValue value =
+            taken.has_value() ? cell_value(taken->column, taken->by_row ? row : position[row])
+                              : case_null;
+        if (std::holds_alternative<NullScalar>(value)) {
+            append_null(*column);
+            validity.set(row, false);
+            any_null = true;
+        } else if (auto appended = append_value(*column, value); !appended) {
+            return std::unexpected(appended.error());
+        }
+    }
+    return with_carried(ComputedColumn{
+        .column = std::move(*column),
+        .validity =
+            Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt,
+                     poison::make(std::move(poisoned)))});
+}
+
+/// Whether `expr`, as a later `coalesce` or `fill_null` argument, is evaluated
+/// on every row by the kernels: a column, a literal, NULL or a `panic`, which
+/// cannot fail. Any other is evaluated only on the rows left null before it.
+auto eager_fallback(const ir::Expr& expr) -> bool {
+    return std::holds_alternative<ir::ColumnRef>(expr.node) ||
+           std::holds_alternative<ir::Literal>(expr.node) || is_null_call(expr) ||
+           ir::is_panic_call(expr);
+}
+
 // `case` over columns. Arms are tried in order, and a row's later conditions
 // and untaken values are never evaluated -- each condition runs over the rows
 // no earlier arm took, each value over the rows that take it -- so an arm a
 // row does not take cannot fail it or call an extern for it.
+//
+// `carry`: the conditions and values are evaluated with their poison
+// (SPEC.md 2.7), in the same selection. A row whose condition is poisoned
+// takes no arm, neither this one nor a later one: it is a poisoned null. A
+// row's value carries the poison of the arm it takes.
+// NOLINTNEXTLINE(misc-no-recursion)
 auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Table& input,
-                       RowRange range, const ColumnEvalCtx& ctx, ExprType type)
+                       RowRange range, const ColumnEvalCtx& ctx, ExprType type, bool carry)
     -> std::expected<ComputedColumn, std::string> {
     if (call.args.empty() || call.args.size() % 2 == 0) {
         return std::unexpected("case: expected condition/value arm pairs followed by else");
     }
     const std::size_t n = range.count;
     const std::size_t arms = call.args.size() / 2;  // the else arm is index `arms`
+    const std::size_t no_arm = arms + 1;            // carry: a poisoned condition's rows
     std::vector<std::size_t> arm_of(n, arms);
     std::vector<std::size_t> open(n);
     // NOLINTNEXTLINE(modernize-use-ranges): Apple libc++ does not provide ranges::iota.
     std::iota(open.begin(), open.end(), std::size_t{0});
+    std::vector<PoisonPtr> carried;  // carry: the poison of the conditions and values
+    const auto over_rows = [&](const ir::Expr& sub, const std::vector<std::size_t>& rows) {
+        return selected_rows_value(sub, input, range, rows, ctx, carry);
+    };
     for (std::size_t arm = 0; arm < arms && !open.empty(); ++arm) {
-        auto condition = eval_over_rows(*call.args[2 * arm], input, range, open, ctx);
-        if (!condition) {
-            return std::unexpected(condition.error());
+        auto evaluated = over_rows(*call.args[2 * arm], open);
+        if (!evaluated) {
+            return std::unexpected(std::move(evaluated.error()));
         }
+        const RowsValue* condition = &evaluated->first;
         std::vector<std::size_t> still_open;
+        if (const auto& poisoned = evaluated->second; poisoned != nullptr && !poisoned->empty()) {
+            // Its poisoned rows take no arm; the rest are tried as below.
+            carried.push_back(poisoned);
+            for (std::size_t p = 0; p < open.size(); ++p) {
+                const std::size_t row = open[p];
+                if (poisoned->site_of(static_cast<PoisonRow>(row)).has_value()) {
+                    arm_of[row] = no_arm;
+                    continue;
+                }
+                const auto value = cell_value(condition->column, condition->by_row ? row : p);
+                if (const auto* matched = std::get_if<bool>(&value);
+                    matched != nullptr && *matched) {
+                    arm_of[row] = arm;
+                } else if (std::holds_alternative<bool>(value) ||
+                           std::holds_alternative<NullScalar>(value)) {
+                    still_open.push_back(row);
+                } else {
+                    return std::unexpected("case: each condition must evaluate to Bool");
+                }
+            }
+            open = std::move(still_open);
+            continue;
+        }
         if (const auto* bools = std::get_if<Column<bool>>(&deref_col(condition->column))) {
             // The common shape: a Bool column, read in place.
             const auto* valid = condition->column.get_validity();
@@ -3503,7 +3647,7 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
 
     // Every row takes the else arm (no condition matched): the case is that
     // arm, over the whole range.
-    if (open.size() == n && n > 0 && !is_null_call(*call.args.back()) &&
+    if (!carry && open.size() == n && n > 0 && !is_null_call(*call.args.back()) &&
         !ir::is_panic_call(*call.args.back())) {
         auto evaluated = eval_over_rows(*call.args.back(), input, range, open, ctx);
         if (!evaluated) {
@@ -3532,14 +3676,15 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     }
 
     // Each arm's rows, and each row's position among them.
-    std::vector<std::vector<std::size_t>> rows_of(arms + 1);
+    std::vector<std::vector<std::size_t>> rows_of(arms + 2);
     std::vector<std::size_t> position(n);
     for (std::size_t row = 0; row < n; ++row) {
         position[row] = rows_of[arm_of[row]].size();
         rows_of[arm_of[row]].push_back(row);
     }
-    std::vector<std::optional<RowsValue>> values(arms + 1);
-    std::vector<std::optional<PanicSiteId>> panic_arms(arms + 1);
+    // `no_arm` has no value: its rows are nulls of the case's type.
+    std::vector<std::optional<RowsValue>> values(arms + 2);
+    std::vector<std::optional<PanicSiteId>> panic_arms(arms + 2);
     for (std::size_t arm = 0; arm <= arms; ++arm) {
         const ir::Expr& value = arm < arms ? *call.args[(2 * arm) + 1] : *call.args.back();
         if (rows_of[arm].empty() || is_null_call(value)) {
@@ -3551,48 +3696,98 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
             panic_arms[arm] = intern_panic_site(ir::panic_message(value));
             continue;
         }
-        auto evaluated = eval_over_rows(value, input, range, rows_of[arm], ctx);
+        auto evaluated = over_rows(value, rows_of[arm]);
         if (!evaluated) {
-            return std::unexpected(evaluated.error());
+            return std::unexpected(std::move(evaluated.error()));
         }
-        values[arm] = std::move(*evaluated);
+        if (const auto& poisoned = evaluated->second; poisoned != nullptr) {
+            // Read by row, a value was also evaluated on rows that do not take it.
+            PoisonSet taken;
+            for (std::size_t i = 0; i < poisoned->rows.size(); ++i) {
+                if (arm_of[poisoned->rows[i]] == arm) {
+                    taken.rows.push_back(poisoned->rows[i]);
+                    taken.sites.push_back(poisoned->sites[i]);
+                }
+            }
+            carried.push_back(poison::make(std::move(taken)));
+        }
+        values[arm] = std::move(evaluated->first);
     }
+    return assemble_selected(type, expr, input, ctx, n, arm_of, position, values, panic_arms,
+                             std::move(carried));
+}
 
-    auto column = typed_column_for(type, expr, input, ctx.scalars);
-    if (!column) {
-        return std::unexpected(column.error());
-    }
-    if (auto direct = assemble_case_direct(*column, n, arm_of, position, values, panic_arms)) {
-        return std::move(*direct);
-    }
-    std::visit([&](auto& col) { col.reserve(n); }, *column);
-    ValidityBitmap validity(n, true);
-    bool any_null = false;
-    PoisonSet poisoned;
-    // A NULL arm, or an arm no row took: a null of the case's type.
-    const ScalarValue case_null{null_of_column(*column)};
-    for (std::size_t row = 0; row < n; ++row) {
-        if (const auto site = panic_arms[arm_of[row]]) {
-            poisoned.rows.push_back(static_cast<runtime::PoisonRow>(row));
-            poisoned.sites.push_back(*site);
+/// `coalesce(a, b, ...)` and `fill_null(a, b)`, each argument evaluated only
+/// on the rows every earlier one left null, as a `case` takes its arms: a
+/// later argument that would fail on a row an earlier one fills never runs
+/// there. With `carry`, an argument poisoned at a row decides it, a poisoned
+/// null (SPEC.md 2.7), and a `panic` last poisons the rows still open.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto eval_coalesce_lazy(const ir::CallExpr& call, const ir::Expr& expr, const Table& input,
+                        RowRange range, const ColumnEvalCtx& ctx, ExprType type, bool carry)
+    -> std::expected<ComputedColumn, std::string> {
+    const std::size_t n = range.count;
+    const std::size_t args = call.args.size();
+    const std::size_t none = args;  // rows no argument fills: nulls
+    std::vector<std::size_t> arm_of(n, none);
+    std::vector<std::size_t> position(n, 0);
+    std::vector<std::optional<RowsValue>> values(args + 1);
+    std::vector<std::optional<PanicSiteId>> panic_arms(args + 1);
+    std::vector<PoisonPtr> carried;
+    std::vector<std::size_t> open(n);
+    // NOLINTNEXTLINE(modernize-use-ranges): Apple libc++ does not provide ranges::iota.
+    std::iota(open.begin(), open.end(), std::size_t{0});
+    for (std::size_t a = 0; a < args && !open.empty(); ++a) {
+        const ir::Expr& arg = *call.args[a];
+        if (is_null_call(arg)) {
+            continue;
         }
-        const auto& taken = values[arm_of[row]];
-        const ScalarValue value =
-            taken.has_value() ? cell_value(taken->column, taken->by_row ? row : position[row])
-                              : case_null;
-        if (std::holds_alternative<NullScalar>(value)) {
-            append_null(*column);
-            validity.set(row, false);
-            any_null = true;
-        } else if (auto appended = append_value(*column, value); !appended) {
-            return std::unexpected(appended.error());
+        if (ir::is_panic_call(arg)) {
+            panic_arms[a] = intern_panic_site(ir::panic_message(arg));
+            for (const std::size_t row : open) {
+                arm_of[row] = a;
+            }
+            break;
         }
+        auto evaluated = selected_rows_value(arg, input, range, open, ctx, carry);
+        if (!evaluated) {
+            return std::unexpected(std::move(evaluated.error()));
+        }
+        const PoisonPtr& poisoned = evaluated->second;
+        if (poisoned != nullptr && !poisoned->empty()) {
+            carried.push_back(poisoned);
+        }
+        const RowsValue& value = evaluated->first;
+        const ValidityBitmap* valid = value.column.get_validity();
+        std::vector<std::size_t> still_open;
+        for (std::size_t p = 0; p < open.size(); ++p) {
+            const std::size_t row = open[p];
+            const std::size_t at = value.by_row ? row : p;
+            if (poisoned != nullptr && poisoned->site_of(static_cast<PoisonRow>(row)).has_value()) {
+                continue;  // decided: a poisoned null (`none` has no value)
+            }
+            if (valid == nullptr || (*valid)[value.column.offset + at]) {
+                arm_of[row] = a;
+                position[row] = p;
+            } else {
+                still_open.push_back(row);
+            }
+        }
+        values[a] = std::move(evaluated->first);
+        open = std::move(still_open);
     }
-    return ComputedColumn{
-        .column = std::move(*column),
-        .validity =
-            Nullness(any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt,
-                     poison::make(std::move(poisoned)))};
+    return assemble_selected(type, expr, input, ctx, n, arm_of, position, values, panic_arms,
+                             std::move(carried));
+}
+
+/// Whether a `coalesce` or `fill_null` call takes `eval_coalesce_lazy`: some
+/// argument after the first is not `eager_fallback`.
+auto lazy_coalesce_call(const ir::CallExpr& call) -> bool {
+    const bool shape = (call.callee == "coalesce" && call.args.size() >= 2) ||
+                       (call.callee == "fill_null" && call.args.size() == 2);
+    return shape && call.named_args.empty() &&
+           !std::all_of(std::next(call.args.begin()), call.args.end(),
+                        [](const ir::ExprPtr& arg) { return eager_fallback(*arg); });
 }
 
 // Pass all loop state by value: stores through dst must not force reloads of
@@ -3725,10 +3920,13 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
                        RowRange range, const ColumnEvalCtx& ctx, ExprType type)
     -> std::expected<ComputedColumn, std::string> {
     if (call.callee == "__case") {
-        return eval_case_columns(call, expr, input, range, ctx, type);
+        return eval_case_columns(call, expr, input, range, ctx, type, false);
     }
     if (call.callee == "__null") {
         return std::unexpected(std::string(kUntypedNullError));
+    }
+    if (lazy_coalesce_call(call)) {
+        return eval_coalesce_lazy(call, expr, input, range, ctx, type, false);
     }
     if (call.callee == "coalesce" && call.args.size() >= 2 &&
         ir::is_panic_call(*call.args.back())) {
@@ -4024,111 +4222,6 @@ auto inspect_argument(const ir::Expr& arg, const Table& input, RowRange range,
     return InspectedArgument{.column = std::move(*column)};
 }
 
-/// Rules P3 and P4 for a null-inspecting call at the top of a field
-/// (`x is null`, `coalesce`, `fill_null`, `case`) whose transparent arguments
-/// read `inputs`. Its kernel treated each poisoned cell as a null; this walks
-/// only the rows some argument is poisoned at, decides from the arguments'
-/// own poison whether the result depends on it, and overwrites those rows
-/// with a poisoned null. The arguments are evaluated again, with their
-/// poison, which only happens when one reads poison.
-auto apply_inspecting_poison(const ir::Expr& field_expr, const Table& input, RowRange range,
-                             const ColumnEvalCtx& ctx, ComputedColumn& field,
-                             const PoisonSet& inputs) -> std::expected<void, std::string> {
-    // The rule is the inspecting call's; the casts around it pass its poison on.
-    const ir::Expr& expr = ir::peel_poison_wrappers(field_expr);
-    PoisonSet overrides;
-    const auto poison_row = [&](PoisonRow row, PanicSiteId site) {
-        overrides.rows.push_back(row);
-        overrides.sites.push_back(site);
-    };
-    if (const auto* is_null = std::get_if<ir::IsNullExpr>(&expr.node)) {
-        // Whether a poisoned value is null is unknown: the test is poisoned.
-        auto operand = inspect_argument(*is_null->operand, input, range, ctx);
-        if (!operand) {
-            return std::unexpected(std::move(operand.error()));
-        }
-        if (operand->column.validity.poison != nullptr) {
-            overrides = *operand->column.validity.poison;
-        }
-    } else {
-        const auto& call = std::get<ir::CallExpr>(expr.node);
-        std::vector<std::optional<InspectedArgument>> args(call.args.size());
-        for (std::size_t i = 0; i < call.args.size(); ++i) {
-            const ir::Expr& arg = *call.args[i];
-            if (ir::is_panic_call(arg) || is_null_call(arg)) {
-                continue;  // no input of its own; a panic's poison is already in `field`
-            }
-            auto inspected = inspect_argument(arg, input, range, ctx);
-            if (!inspected) {
-                return std::unexpected(std::move(inspected.error()));
-            }
-            args[i] = std::move(*inspected);
-        }
-        for (const PoisonRow row : inputs.rows) {
-            if (call.callee == "__case") {
-                // A poisoned condition leaves the arm unknown; otherwise the
-                // taken arm's value decides, poison included.
-                const std::size_t arms = call.args.size() / 2;
-                std::optional<std::size_t> taken;
-                bool decided = false;
-                for (std::size_t arm = 0; arm < arms; ++arm) {
-                    const auto& condition = args[2 * arm];
-                    if (!condition.has_value()) {
-                        continue;
-                    }
-                    if (const auto site = condition->poisoned(row)) {
-                        poison_row(row, *site);
-                        decided = true;
-                        break;
-                    }
-                    if (condition->truthy(row)) {
-                        taken = (2 * arm) + 1;
-                        break;
-                    }
-                }
-                if (decided) {
-                    continue;
-                }
-                const std::size_t value = taken.value_or(call.args.size() - 1);
-                if (const auto& chosen = args[value]; chosen.has_value()) {
-                    if (const auto site = chosen->poisoned(row)) {
-                        poison_row(row, *site);
-                    }
-                }
-            } else {
-                // coalesce / fill_null: left to right, the first argument
-                // that is poisoned or has a value decides.
-                for (const auto& arg : args) {
-                    if (!arg.has_value()) {
-                        continue;
-                    }
-                    if (const auto site = arg->poisoned(row)) {
-                        poison_row(row, *site);
-                        break;
-                    }
-                    if (!arg->null(row)) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if (overrides.empty()) {
-        return {};
-    }
-    auto& validity = field.validity;
-    if (!validity.has_value()) {
-        validity.emplace(range.count, true);
-    }
-    for (const PoisonRow row : overrides.rows) {
-        validity->set(row, false);
-    }
-    // The rule's poison wins over a panic arm the kernel took at that row.
-    const std::array<PoisonPtr, 2> both{poison::make(std::move(overrides)), validity.poison};
-    validity.poison = poison::merge(both);
-    return {};
-}
-
 }  // namespace
 
 /// Rule P5 for an order-dependent call at the top of a field (`lag`, `lead`,
@@ -4241,28 +4334,57 @@ auto nested_value(const ir::Expr& expr, const Table& input, RowRange range,
     return evaluate_field_kernels(ir::without_panics(expr), input, range, ctx);
 }
 
-auto null_at(const ComputedColumn& column, std::size_t row) -> bool {
-    return column.validity.has_value() && !(*column.validity)[row];
+/// Whether `expr` holds a node whose result a poisoned operand need not
+/// poison (`case`, `coalesce`, `fill_null`, `&&`, `||`): the value and
+/// poison of such a node are decided together (`evaluate_nested_carrying`).
+// NOLINTNEXTLINE(misc-no-recursion)
+auto holds_decider(const ir::Expr& expr) -> bool {
+    const auto holds = [](const ir::ExprPtr& sub) { return sub != nullptr && holds_decider(*sub); };
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
+                return node.op != ir::LogicalOp::Not || holds(node.left) || holds(node.right);
+            } else if constexpr (std::is_same_v<T, ir::BinaryExpr> ||
+                                 std::is_same_v<T, ir::CompareExpr>) {
+                return holds(node.left) || holds(node.right);
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                return holds(node.operand);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                if (node.callee == "__case" || node.callee == "coalesce" ||
+                    node.callee == "fill_null") {
+                    return true;
+                }
+                return std::ranges::any_of(node.args, holds) ||
+                       std::ranges::any_of(node.named_args,
+                                           [&](const auto& named) { return holds(named.value); });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
 }
 
-auto true_at(const ComputedColumn& column, std::size_t row) -> bool {
-    const auto* bools = std::get_if<Column<bool>>(&column.column);
-    return bools != nullptr && !null_at(column, row) && (*bools)[row];
-}
-
-auto site_at(const PoisonPtr& poison, std::size_t row) -> std::optional<PanicSiteId> {
-    return poison == nullptr ? std::nullopt : poison->site_of(row);
-}
+auto evaluate_nested_carrying(const ir::Expr& expr, const Table& input, RowRange range,
+                              const ColumnEvalCtx& ctx)
+    -> std::expected<ComputedColumn, std::string>;
 
 /// The poison of a `FieldPoisonRule::Nested` expression, bottom-up: a column
 /// its own; a `case`, `coalesce`, `fill_null` or `is null` by rules P3 and P4
 /// over its arguments' poison and values; `&&` and `||` by Kleene logic
-/// (P2); any other operator its arguments' poison (P1).
+/// (P2); any other operator or pure row-local call the poison of all its
+/// arguments, named ones included (P1).
 // NOLINTNEXTLINE(misc-no-recursion)
 auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
                    const ColumnEvalCtx& ctx) -> std::expected<PoisonPtr, std::string> {
     using Result = std::expected<PoisonPtr, std::string>;
-    const std::size_t rows = range.count;
+    if (holds_decider(expr)) {
+        auto carried = evaluate_nested_carrying(expr, input, range, ctx);
+        if (!carried) {
+            return std::unexpected(std::move(carried.error()));
+        }
+        return std::move(carried->validity.poison);
+    }
     // Rule P1 over `children`: a null-propagating operator is null, so
     // poisoned, wherever an operand is poisoned. (Its value cannot decide
     // that: it reads the poisoned operand as a plain null, which a nested
@@ -4282,52 +4404,6 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
             }
         }
         return poison::merge(parts);
-    };
-    // Rule P2: `a && b` is false where either side is a false value, and
-    // `a || b` true where either is a true one; elsewhere a poisoned side
-    // poisons it.
-    const auto kleene = [&](const ir::LogicalExpr& node) -> Result {
-        struct Side {
-            ComputedColumn value;
-            PoisonPtr poison;
-        };
-        std::vector<Side> sides;
-        for (const auto* child : {node.left.get(), node.right.get()}) {
-            if (child == nullptr) {
-                continue;
-            }
-            auto value = nested_value(*child, input, range, ctx);
-            if (!value) {
-                return std::unexpected(std::move(value.error()));
-            }
-            auto part = nested_poison(*child, input, range, ctx);
-            if (!part) {
-                return part;
-            }
-            sides.push_back(Side{.value = std::move(*value), .poison = std::move(*part)});
-        }
-        const bool decider = node.op == ir::LogicalOp::Or;
-        PoisonSet out;
-        for (std::size_t row = 0; row < rows; ++row) {
-            std::optional<PanicSiteId> site;
-            bool decided = false;
-            for (const Side& side : sides) {
-                if (const auto at = site_at(side.poison, row)) {
-                    site = site.has_value() ? site : at;
-                    continue;
-                }
-                const auto* bools = std::get_if<Column<bool>>(&side.value.column);
-                if (node.op != ir::LogicalOp::Not && bools != nullptr &&
-                    !null_at(side.value, row) && (*bools)[row] == decider) {
-                    decided = true;
-                }
-            }
-            if (site.has_value() && !decided) {
-                out.rows.push_back(static_cast<runtime::PoisonRow>(row));
-                out.sites.push_back(*site);
-            }
-        }
-        return poison::make(std::move(out));
     };
     return std::visit(
         [&](const auto& node) -> Result {
@@ -4350,7 +4426,7 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
                                  std::is_same_v<T, ir::CompareExpr>) {
                 return merged_children({node.left.get(), node.right.get()});
             } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
-                return kleene(node);
+                return merged_children({node.left.get(), node.right.get()});  // `not`
             } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
                 if (node.callee == "__null") {
                     return PoisonPtr{};
@@ -4362,96 +4438,15 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
                     }
                     return std::move(converted->validity.poison);
                 }
-                if (node.callee == "fill_null" && !node.args.empty()) {
-                    return nested_poison(*node.args.front(), input, range, ctx);
+                std::vector<const ir::Expr*> children;
+                children.reserve(node.args.size() + node.named_args.size());
+                for (const auto& arg : node.args) {
+                    children.push_back(arg.get());
                 }
-                if (node.callee != "__case" && node.callee != "coalesce") {
-                    std::vector<const ir::Expr*> children;
-                    children.reserve(node.args.size());
-                    for (const auto& arg : node.args) {
-                        children.push_back(arg.get());
-                    }
-                    return merged_children(children);
+                for (const auto& named : node.named_args) {
+                    children.push_back(named.value.get());
                 }
-                // Each argument's value and poison; a panic its site.
-                struct Arg {
-                    std::optional<ComputedColumn> value;
-                    PoisonPtr poison;
-                    std::optional<PanicSiteId> panic;
-                    bool null_literal = false;
-                };
-                std::vector<Arg> args(node.args.size());
-                for (std::size_t i = 0; i < node.args.size(); ++i) {
-                    const ir::Expr& arg = *node.args[i];
-                    if (ir::is_panic_call(arg)) {
-                        args[i].panic = intern_panic_site(ir::panic_message(arg));
-                        continue;
-                    }
-                    if (const auto* call = std::get_if<ir::CallExpr>(&arg.node);
-                        call != nullptr && call->callee == "__null") {
-                        args[i].null_literal = true;
-                        continue;
-                    }
-                    auto value = nested_value(arg, input, range, ctx);
-                    if (!value) {
-                        return std::unexpected(std::move(value.error()));
-                    }
-                    auto poisoned = nested_poison(arg, input, range, ctx);
-                    if (!poisoned) {
-                        return poisoned;
-                    }
-                    args[i].value = std::move(*value);
-                    args[i].poison = std::move(*poisoned);
-                }
-                PoisonSet out;
-                for (std::size_t row = 0; row < rows; ++row) {
-                    std::optional<PanicSiteId> site;
-                    if (node.callee == "__case") {
-                        // A poisoned condition leaves the arm unknown;
-                        // otherwise the taken arm's value decides.
-                        const std::size_t arms = node.args.size() / 2;
-                        std::size_t taken = node.args.size() - 1;
-                        bool decided = false;
-                        for (std::size_t arm = 0; arm < arms && !decided; ++arm) {
-                            const Arg& condition = args[2 * arm];
-                            if (const auto at = site_at(condition.poison, row)) {
-                                site = at;
-                                decided = true;
-                            } else if (condition.value.has_value() &&
-                                       true_at(*condition.value, row)) {
-                                taken = (2 * arm) + 1;
-                                break;
-                            }
-                        }
-                        if (!decided) {
-                            const Arg& value = args[taken];
-                            site =
-                                value.panic.has_value() ? value.panic : site_at(value.poison, row);
-                        }
-                    } else {
-                        // coalesce: left to right, the first argument that is
-                        // poisoned or has a value decides; a panic last
-                        // poisons the rows every other argument left null.
-                        for (const Arg& arg : args) {
-                            if (arg.panic.has_value()) {
-                                site = arg.panic;
-                                break;
-                            }
-                            if (const auto at = site_at(arg.poison, row)) {
-                                site = at;
-                                break;
-                            }
-                            if (arg.value.has_value() && !null_at(*arg.value, row)) {
-                                break;
-                            }
-                        }
-                    }
-                    if (site.has_value()) {
-                        out.rows.push_back(static_cast<runtime::PoisonRow>(row));
-                        out.sites.push_back(*site);
-                    }
-                }
-                return poison::make(std::move(out));
+                return merged_children(children);
             } else {
                 return std::unexpected(std::string("poison: an operator that does not carry it"));
             }
@@ -4459,8 +4454,6 @@ auto nested_poison(const ir::Expr& expr, const Table& input, RowRange range,
         expr.node);
 }
 
-/// A `FieldPoisonRule::Nested` field: its value with each `panic` read as a
-/// NULL, and its poison bottom-up, overwriting those rows with poisoned nulls.
 /// `field` with exactly the rows of `poisoned` a poisoned null.
 void poison_field_rows(ComputedColumn& field, PoisonPtr poisoned, RowRange range) {
     auto& validity = field.validity;
@@ -4476,18 +4469,185 @@ void poison_field_rows(ComputedColumn& field, PoisonPtr poisoned, RowRange range
     }
 }
 
+/// A field the nested or inspecting rule covers: its value and its poison
+/// (SPEC.md 2.7), node by node and each node once. A subtree without a node
+/// that can decide past a poisoned operand (`holds_decider`) is evaluated by
+/// its kernels with each `panic` read as a NULL, and is poisoned wherever an
+/// operand is (rule P1). A `case`, `coalesce` or `fill_null` is its lazy
+/// kernel with `carry`: one selection for value and poison, a poisoned
+/// condition or argument deciding its row. Any other node evaluates its
+/// operands this way, then runs over their columns, and is poisoned by its
+/// own rule: `&&` and `||` (rule P2) unless a side decides, `is null` and
+/// the rest wherever an operand is.
+// NOLINTNEXTLINE(misc-no-recursion)
 auto evaluate_nested_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                               const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string> {
-    auto field = nested_value(expr, input, range, ctx);
+    if (!holds_decider(expr)) {
+        auto field = nested_value(expr, input, range, ctx);
+        if (!field) {
+            return field;
+        }
+        auto poisoned = nested_poison(expr, input, range, ctx);
+        if (!poisoned) {
+            return std::unexpected(std::move(poisoned.error()));
+        }
+        poison_field_rows(*field, std::move(*poisoned), range);
+        return field;
+    }
+    if (const auto* call = std::get_if<ir::CallExpr>(&expr.node);
+        call != nullptr &&
+        (call->callee == "__case" ||
+         (call->named_args.empty() && ((call->callee == "coalesce" && call->args.size() >= 2) ||
+                                       (call->callee == "fill_null" && call->args.size() == 2))))) {
+        auto type = infer_expr_type(expr, input, ctx.scalars, ctx.externs);
+        if (!type) {
+            return std::unexpected(std::move(type.error()));
+        }
+        return call->callee == "__case"
+                   ? eval_case_columns(*call, expr, input, range, ctx, *type, true)
+                   : eval_coalesce_lazy(*call, expr, input, range, ctx, *type, true);
+    }
+
+    // Each operand once, with its poison, as a column of `operands`, which
+    // `over` (this node) reads in its place. A literal stays; a `panic` is a
+    // NULL that is poisoned on every row.
+    struct Operand {
+        std::optional<std::string> column;  // evaluated: its name in `operands`
+        PoisonPtr poison;
+        std::optional<PanicSiteId> panic;
+        const ir::Literal* literal = nullptr;
+        bool null = false;  // a NULL literal
+    };
+    const std::size_t n = range.count;
+    Table operands;
+    operands.logical_rows = n;
+    std::vector<Operand> ops;
+    ir::Expr over = expr;
+    std::optional<std::string> error;
+    const auto take = [&](ir::ExprPtr& slot) {
+        if (slot == nullptr || error.has_value()) {
+            return;
+        }
+        Operand op;
+        if (ir::is_panic_call(*slot)) {
+            op.panic = intern_panic_site(ir::panic_message(*slot));
+            slot = ir::ExprPtr(ir::without_panics(*slot));
+        } else if (is_null_call(*slot)) {
+            op.null = true;
+        } else if (const auto* literal = std::get_if<ir::Literal>(&slot->node)) {
+            op.literal = literal;
+        } else {
+            auto value = evaluate_field_carrying(*slot, input, range, ctx);
+            if (!value) {
+                error = std::move(value.error());
+                return;
+            }
+            std::string name = "\x1fnested" + std::to_string(ops.size());
+            op.poison = std::move(value->validity.poison);
+            if (value->validity.has_value()) {
+                operands.add_column(name, std::move(value->column), std::move(*value->validity));
+            } else {
+                operands.add_column(name, std::move(value->column));
+            }
+            op.column = name;
+            slot = ir::ExprPtr(ir::Expr{ir::ColumnRef{.name = std::move(name)}});
+        }
+        ops.push_back(std::move(op));
+    };
+    std::visit(
+        [&](auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ir::BinaryExpr> || std::is_same_v<T, ir::CompareExpr> ||
+                          std::is_same_v<T, ir::LogicalExpr>) {
+                take(node.left);
+                take(node.right);
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                take(node.operand);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                for (auto& arg : node.args) {
+                    take(arg);
+                }
+                for (auto& named : node.named_args) {
+                    take(named.value);
+                }
+            }
+        },
+        over.node);
+    if (error.has_value()) {
+        return std::unexpected(std::move(*error));
+    }
+    // Literals read from `ops` are pointers into `over`, which stays put.
+    auto field = evaluate_field_kernels(over, operands, RowRange::whole(n), ctx);
     if (!field) {
         return field;
     }
-    auto poisoned = nested_poison(expr, input, range, ctx);
-    if (!poisoned) {
-        return std::unexpected(std::move(poisoned.error()));
+
+    const auto site = [&](const Operand& op, std::size_t row) -> std::optional<PanicSiteId> {
+        if (op.panic.has_value()) {
+            return op.panic;
+        }
+        return op.poison == nullptr ? std::nullopt
+                                    : op.poison->site_of(static_cast<PoisonRow>(row));
+    };
+    const auto entry_of = [&](const Operand& op) -> const ColumnEntry* {
+        return op.column.has_value() ? operands.find_entry(*op.column) : nullptr;
+    };
+    const auto null_in = [](const ColumnEntry* entry, std::size_t row) {
+        return entry->validity.has_value() && !(*entry->validity)[row];
+    };
+    PoisonSet out;
+    const auto poison_row = [&](std::size_t row, PanicSiteId at) {
+        out.rows.push_back(static_cast<PoisonRow>(row));
+        out.sites.push_back(at);
+    };
+    const auto* logical = std::get_if<ir::LogicalExpr>(&expr.node);
+    if (logical != nullptr && logical->op != ir::LogicalOp::Not) {
+        // Rule P2: `a && b` is false where either side is a false value, and
+        // `a || b` true where either is a true one; elsewhere a poisoned side
+        // poisons it.
+        const bool decider = logical->op == ir::LogicalOp::Or;
+        const auto decides = [&](const Operand& op, std::size_t row) {
+            if (op.literal != nullptr) {
+                const auto* value = std::get_if<bool>(&op.literal->value);
+                return value != nullptr && *value == decider;
+            }
+            const ColumnEntry* entry = entry_of(op);
+            if (entry == nullptr || null_in(entry, row)) {
+                return false;
+            }
+            const auto* bools = std::get_if<Column<bool>>(entry->column.get());
+            return bools != nullptr && (*bools)[row] == decider;
+        };
+        for (std::size_t row = 0; row < n; ++row) {
+            std::optional<PanicSiteId> at;
+            bool decided = false;
+            for (const Operand& op : ops) {
+                if (const auto poisoned = site(op, row)) {
+                    at = at.has_value() ? at : poisoned;
+                } else if (decides(op, row)) {
+                    decided = true;
+                }
+            }
+            if (at.has_value() && !decided) {
+                poison_row(row, *at);
+            }
+        }
+    } else {
+        // Any operand's poison (`is null`: whether a poisoned value is null is
+        // unknown), and what the node's own kernel made.
+        for (std::size_t row = 0; row < n; ++row) {
+            for (const Operand& op : ops) {
+                if (const auto at = site(op, row)) {
+                    poison_row(row, *at);
+                    break;
+                }
+            }
+        }
     }
-    poison_field_rows(*field, std::move(*poisoned), range);
+    const std::array<PoisonPtr, 2> both{poison::make(std::move(out)),
+                                        std::move(field->validity.poison)};
+    poison_field_rows(*field, poison::merge(both), range);
     return field;
 }
 
@@ -4569,7 +4729,10 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
     if (const auto* call = std::get_if<ir::CallExpr>(&expr.node); call && ir::cast_default(*call)) {
         return evaluate_field_kernels(expr, input, range, ctx);
     }
-    if (ir::field_poison_rule(expr) == ir::FieldPoisonRule::Nested &&
+    // Value and poison together, node by node: a `case` takes its arms by one
+    // selection, so a poisoned condition runs no arm (SPEC.md 5.3).
+    const auto top_rule = ir::field_poison_rule(expr);
+    if ((top_rule == ir::FieldPoisonRule::Nested || top_rule == ir::FieldPoisonRule::Inspecting) &&
         (ir::contains_panic(expr) || input_poison(expr, input, range) != nullptr)) {
         return evaluate_nested_carrying(expr, input, range, ctx);
     }
@@ -4643,13 +4806,6 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
                 set.sites.push_back(site);
             }
             poison::add(validity.poison, poison::make(std::move(set)));
-        }
-        return field;
-    }
-    if (rule == ir::FieldPoisonRule::Inspecting) {
-        if (auto applied = apply_inspecting_poison(expr, input, range, ctx, *field, *inputs);
-            !applied) {
-            return std::unexpected(std::move(applied.error()));
         }
         return field;
     }

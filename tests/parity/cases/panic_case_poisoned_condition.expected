@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { x = [2, 3], z = [2, 3], c = [2, 3], w = [4, 6] };

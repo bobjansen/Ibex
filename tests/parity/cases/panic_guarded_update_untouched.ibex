@@ -1,0 +1,7 @@
+// A guarded update leaves the columns it does not write as they were,
+// poison and all: `y`'s poisoned row reaches `coalesce`, which cannot read
+// a poisoned value as a null.
+let t = Table { x = [1, 2, 3] };
+let s = t[update { y = case { x == 2 => panic("bad"), else => x } }];
+
+s[where x > 0 update { z = y }][select { a = coalesce(y, 99) }];

@@ -66,11 +66,12 @@ auto is_null_literal_call(const Expr& expr) -> bool {
 
 namespace {
 
+/// A call that reads its arguments' nulls (rules P3 and P4): `case`,
+/// `coalesce`, and `fill_null`, whose fallback it reads only where its value
+/// is null, as `coalesce`'s second argument.
 auto is_inspecting_callee(const CallExpr& call) -> bool {
-    const bool fill_literal = call.callee == "fill_null" && call.args.size() == 2 &&
-                              call.args[1] != nullptr &&
-                              std::holds_alternative<Literal>(call.args[1]->node);
-    return call.callee == "coalesce" || call.callee == "__case" || fill_literal;
+    return call.callee == "coalesce" || call.callee == "__case" ||
+           (call.callee == "fill_null" && call.args.size() == 2);
 }
 
 }  // namespace
@@ -97,10 +98,7 @@ auto is_nested_transparent(const Expr& expr) -> bool {
                                return arg != nullptr && is_nested_transparent(*arg);
                            });
                 }
-                if (!node.named_args.empty()) {
-                    return false;
-                }
-                if (is_inspecting_callee(node)) {
+                if (is_inspecting_callee(node) && node.named_args.empty()) {
                     // A `panic` or NULL alternative stands where a value would:
                     // a case arm, or coalesce's last argument.
                     for (std::size_t i = 0; i < node.args.size(); ++i) {
@@ -121,14 +119,20 @@ auto is_nested_transparent(const Expr& expr) -> bool {
                     }
                     return true;
                 }
+                // Any other pure row-local built-in depends on all its
+                // arguments, named ones included (rule P1).
                 const auto behavior = scalar_null_behavior(node.callee);
                 if (node.callee == "panic" || !behavior.has_value() ||
                     *behavior == NullBehavior::Absorbs) {
                     return false;
                 }
-                return std::ranges::all_of(node.args, [](const ExprPtr& arg) {
+                const auto nested = [](const ExprPtr& arg) {
                     return arg != nullptr && is_nested_transparent(*arg);
-                });
+                };
+                return std::ranges::all_of(node.args, nested) &&
+                       std::ranges::all_of(node.named_args, [&](const NamedArg& named) {
+                           return nested(named.value);
+                       });
             } else {
                 return false;
             }
@@ -392,12 +396,6 @@ auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
     return FieldPoisonRule::Collects;
 }
 
-auto update_holds_panic(const UpdateNode& update) -> bool {
-    return (update.guard() != nullptr && contains_panic(*update.guard())) ||
-           std::ranges::any_of(update.fields(),
-                               [](const FieldSpec& field) { return contains_panic(field.expr); });
-}
-
 auto is_hoistable_aggregate_argument(const Expr& arg) -> bool {
     return contains_panic(arg) && is_row_local_update_expr(arg) && !contains_aggregate_call(arg) &&
            field_poison_rule(arg) != FieldPoisonRule::Collects;
@@ -500,6 +498,23 @@ void forbid_reads(const Expr& expr, Allowed& allowed) {
 void mark(Node& node, const Allowed& allowed);
 auto carries_row_poison(const Node& node) -> bool;
 
+}  // namespace
+
+auto guarded_field_expr(const UpdateNode& update, const FieldSpec& field, bool old_column) -> Expr {
+    if (update.guard() == nullptr) {
+        return field.expr;
+    }
+    std::vector<ExprPtr> args;
+    args.push_back(make_expr_ptr(*update.guard()));
+    args.push_back(make_expr_ptr(field.expr));
+    args.push_back(make_expr_ptr(
+        old_column ? Expr{ColumnRef{.name = field.alias}}
+                   : Expr{CallExpr{.callee = "__null", .args = {}, .named_args = {}}}));
+    return Expr{CallExpr{.callee = "__case", .args = std::move(args), .named_args = {}}};
+}
+
+namespace {
+
 /// How an update's field treats poison: whether it passes on the poison of
 /// the columns it reads (P1-P5), whether it makes poison of its own (a
 /// `panic` it carries rather than collects where it is computed), and
@@ -510,6 +525,9 @@ struct UpdateFieldPoison {
     bool passes_on = false;
     bool makes_poison = false;
     bool hoisted_panic = false;
+    /// A `panic` in the field is collected where it is computed, or right
+    /// above the update (`collected_above`), rather than carried.
+    bool collects_panic = false;
 };
 
 /// `windowed`: the field runs over each row's window (a `window` clause).
@@ -520,15 +538,16 @@ auto classify_update_field(const UpdateNode& update, const FieldSpec& field, boo
     // as row-local fields that carry their poison
     // (`grouped_update_carrying_poison`), so the field is classified as if
     // they were columns, and a `panic` left in it is one not hoisted.
+    // A guarded field is `case { guard => expr, else => alias }`.
+    const Expr expr = guarded_field_expr(update, field);
     std::vector<Expr> hoisted;
     const Expr classified =
         grouped && !windowed
             ? hoist_aggregate_arguments(
-                  field.expr, [](std::size_t index) { return std::to_string(index); }, hoisted)
-            : field.expr;
+                  expr, [](std::size_t index) { return std::to_string(index); }, hoisted)
+            : expr;
     const auto rule = field_poison_rule(classified);
-    const bool row_local =
-        is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr);
+    const bool row_local = is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
     bool passes_on = rule != FieldPoisonRule::Collects;
     bool makes_poison = contains_panic(classified);
     if (windowed) {
@@ -561,18 +580,83 @@ auto classify_update_field(const UpdateNode& update, const FieldSpec& field, boo
                       (grouped || !contains_aggregate_call(field.expr))));
         makes_poison = makes_poison && (panic_default || coalesce_panic);
     }
+    // Row-locally a `Collects` field's `panic` poison is collected right
+    // above the update; elsewhere one it does not make is collected where
+    // it is computed (a hoisted argument's `panic` is no longer in it).
+    const bool collects_panic =
+        contains_panic(classified) && (rule == FieldPoisonRule::Collects || !makes_poison);
     return {.passes_on = passes_on,
             .makes_poison = makes_poison,
             .hoisted_panic = std::ranges::any_of(
-                hoisted, [](const Expr& argument) { return contains_panic(argument); })};
+                hoisted, [](const Expr& argument) { return contains_panic(argument); }),
+            .collects_panic = collects_panic};
 }
 
-/// Whether the forward pass decides `update`'s poison policy: any update
-/// without a guard or tuple fields (row-local, grouped, with order-dependent
-/// calls, or under a `window` clause).
+/// Whether the forward pass decides `update`'s poison policy: any unguarded
+/// update (row-local, grouped, with order-dependent calls or tuple fields,
+/// or under a `window` clause), and a guarded one whose guard and fields
+/// run on any subset of rows: each field is its `case` form
+/// (`guarded_field_expr`) over the snapshot the guard reads, and the runtime
+/// runs it on the matched rows alone (`guarded_update_carrying_poison`).
 auto forward_update(const UpdateNode& update, bool /*windowed*/) -> bool {
-    return update.guard() == nullptr && update.tuple_fields().empty();
+    if (update.guard() == nullptr) {
+        return true;
+    }
+    return update.group_by().empty() && update.tuple_fields().empty() &&
+           is_subset_evaluable_expr(*update.guard()) &&
+           std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
+               return is_subset_evaluable_expr(field.expr);
+           });
 }
+
+/// The fields of `update` that may carry: in an unguarded update, a field
+/// read by a field beside it cannot, as that reader sees it (fields run in
+/// order) before the clause's rules apply; a field reading its own name
+/// reads the input column. A guarded update's fields all read the input as
+/// it stood (its snapshot), so any may.
+auto sibling_reads(const UpdateNode& update) -> Allowed {
+    Allowed reads = Allowed::everything();
+    if (update.guard() != nullptr) {
+        return reads;
+    }
+    for (const auto& field : update.fields()) {
+        Allowed by_field = Allowed::everything();
+        forbid_reads(field.expr, by_field);
+        for (const auto& name : by_field.names) {
+            if (name != field.alias) {
+                reads.forbid(name);
+            }
+        }
+    }
+    return reads;
+}
+
+}  // namespace
+
+auto update_collects_panic(const UpdateNode& update) -> bool {
+    const bool holds = (update.guard() != nullptr && contains_panic(*update.guard())) ||
+                       std::ranges::any_of(update.fields(), [](const FieldSpec& field) {
+                           return contains_panic(field.expr);
+                       });
+    if (!holds) {
+        return false;
+    }
+    // The legacy pass decides a guarded update over a field or guard that
+    // reads other rows: kept a barrier. A tuple source's `panic` sees no row of the update's
+    // input, so no rewrite below the update changes which rows reach it.
+    if (!forward_update(update, false)) {
+        return true;
+    }
+    // A field a sibling reads cannot carry, so its `panic` is collected
+    // where it is computed.
+    const Allowed reads = sibling_reads(update);
+    return std::ranges::any_of(update.fields(), [&](const FieldSpec& field) {
+        return classify_update_field(update, field, false).collects_panic ||
+               (contains_panic(field.expr) && !reads.allows(field.alias));
+    });
+}
+
+namespace {
 
 /// The fields of `update` that carry the poison of a `panic` no carrying rule
 /// covers (`FieldPoisonRule::Collects`, row-local): collected right above the
@@ -583,10 +667,12 @@ auto collected_above(const Node& node) -> std::vector<std::string> {
     if (node.kind() != NodeKind::Update) {
         return out;
     }
-    for (const auto& field : node_cast<UpdateNode>(node).fields()) {
-        if (field.carry_poison && contains_panic(field.expr) &&
-            is_row_local_update_expr(field.expr) && !contains_aggregate_call(field.expr) &&
-            field_poison_rule(field.expr) == FieldPoisonRule::Collects) {
+    const auto& update = node_cast<UpdateNode>(node);
+    for (const auto& field : update.fields()) {
+        const Expr expr = guarded_field_expr(update, field);
+        if (field.carry_poison && contains_panic(expr) && is_row_local_update_expr(expr) &&
+            !contains_aggregate_call(expr) &&
+            field_poison_rule(expr) == FieldPoisonRule::Collects) {
             out.push_back(field.alias);
         }
     }
@@ -601,16 +687,7 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
     // A field read by a field beside it cannot carry: that reader would see
     // it before the clause's rules apply. A field reading its own name reads
     // the input column, not itself.
-    Allowed reads = Allowed::everything();
-    for (const auto& field : update.fields()) {
-        Allowed by_field = Allowed::everything();
-        forbid_reads(field.expr, by_field);
-        for (const auto& name : by_field.names) {
-            if (name != field.alias) {
-                reads.forbid(name);
-            }
-        }
-    }
+    const Allowed reads = sibling_reads(update);
     Allowed below = allowed;
     for (const auto& field : update.fields()) {
         below.permit(field.alias);  // overwritten, so never read
@@ -620,7 +697,7 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
         // A field that carries poison may read poisoned columns when its
         // expression passes their poison on (P1-P5). Whether it actually
         // reads one is decided bottom-up (`settle`).
-        const auto [passes_on, makes_poison, hoisted_panic] =
+        const auto [passes_on, makes_poison, hoisted_panic, collects_panic] =
             classify_update_field(update, field, windowed);
         // A field of an update the forward pass decides carries whatever its
         // consumers do (`forward_reads_before` settles it).
@@ -628,7 +705,7 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
                              reads.allows(field.alias) && (makes_poison || passes_on);
         field.carry_poison = carries;
         if (!(carries && passes_on)) {
-            forbid_reads(field.expr, below);
+            forbid_reads(guarded_field_expr(update, field), below);
         }
     }
     for (const auto& key : update.group_by()) {
@@ -652,11 +729,14 @@ auto carries_row_poison(const Node& node) -> bool {
             return !node_cast<OrderNode>(node).keys().empty();
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            return update.group_by().empty() && update.guard() == nullptr &&
+            // A guarded one too, as its fields' `case` forms (the runtime
+            // runs those when its input carries row state).
+            return update.group_by().empty() &&
+                   (update.guard() == nullptr || forward_update(update, false)) &&
                    update.tuple_fields().empty() &&
-                   std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
-                       return is_row_local_update_expr(field.expr) &&
-                              !contains_aggregate_call(field.expr);
+                   std::ranges::all_of(update.fields(), [&](const FieldSpec& field) {
+                       const Expr expr = guarded_field_expr(update, field);
+                       return is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
                    });
         }
         default:
@@ -836,10 +916,21 @@ void mark(Node& node, const Allowed& allowed) {
         }
         case NodeKind::Update: {
             auto& update = node_cast<UpdateNode>(node);
-            if (!update.tuple_fields().empty() || update.guard() != nullptr) {
-                break;  // tuple and guarded updates do not carry poison yet
+            if (!forward_update(update, /*windowed=*/false)) {
+                break;  // the legacy pass collects what it reads
             }
             below = mark_update_fields(update, allowed, /*windowed=*/false);
+            for (auto& tuple : update.mutable_tuple_fields()) {
+                // A tuple source is a plan of its own whose columns the
+                // update binds by position: each carries what it can, and
+                // the update's consumers decide (`settle`).
+                if (tuple.source != nullptr) {
+                    mark(*tuple.source, Allowed::everything());
+                }
+                for (const auto& alias : tuple.aliases) {
+                    below.permit(alias);  // overwritten, so never read
+                }
+            }
             break;
         }
         case NodeKind::Window: {
@@ -1067,11 +1158,14 @@ auto takes_unplaced(const Node& node) -> bool {
             return !node_cast<OrderNode>(node).keys().empty();
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            return update.group_by().empty() && update.guard() == nullptr &&
+            // A guarded one too, as its fields' `case` forms (the runtime
+            // runs those when its input carries row state).
+            return update.group_by().empty() &&
+                   (update.guard() == nullptr || forward_update(update, false)) &&
                    update.tuple_fields().empty() &&
-                   std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
-                       return is_row_local_update_expr(field.expr) &&
-                              !contains_aggregate_call(field.expr);
+                   std::ranges::all_of(update.fields(), [&](const FieldSpec& field) {
+                       const Expr expr = guarded_field_expr(update, field);
+                       return is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
                    });
         }
         case NodeKind::Aggregate:
@@ -1221,21 +1315,12 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
             auto& update = node_cast<UpdateNode>(node);
             // As `mark_update_fields`: a field read by a field beside it
             // cannot carry.
-            Allowed reads = Allowed::everything();
-            for (const auto& field : update.fields()) {
-                Allowed by_field = Allowed::everything();
-                forbid_reads(field.expr, by_field);
-                for (const auto& name : by_field.names) {
-                    if (name != field.alias) {
-                        reads.forbid(name);
-                    }
-                }
-            }
+            const Allowed reads = sibling_reads(update);
             for (auto& field : update.mutable_fields()) {
-                const auto [passes_on, makes_poison, hoisted_panic] =
+                const auto [passes_on, makes_poison, hoisted_panic, collects_panic] =
                     classify_update_field(update, field, windowed);
                 std::vector<ColumnRef> refs;
-                collect_expr_columns(field.expr, refs);
+                collect_expr_columns(guarded_field_expr(update, field), refs);
                 const bool reads_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
                     return !ref.lexical && input.contains(ref.name);
                 });
@@ -1273,6 +1358,51 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
             break;
     }
     return before;
+}
+
+auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, bool windowed)
+    -> std::set<std::string>;
+
+/// The tuple sources of `update`, settled as plans of their own, and what
+/// their columns bring into `out`. A tuple binds the source's columns by
+/// position, so a source row that may not exist or whose place is unknown
+/// is collected at the source's root; a column that may hold poison makes
+/// each alias of its tuple one that may (the IR does not know which column
+/// is which), and the merge form (`update = expr`) passes the source's own
+/// column names on.
+void settle_tuple_sources(UpdateNode& update, const SourcePoison* sources, std::uint64_t& next_id,
+                          std::set<std::string>& out) {
+    for (auto& tuple : update.mutable_tuple_fields()) {
+        if (tuple.source == nullptr) {
+            continue;
+        }
+        auto from = settle(*tuple.source, sources, next_id, /*windowed=*/false);
+        std::vector<std::string> positional;
+        for (const char* name : {kRowPoisonColumn, kUnplacedColumn}) {
+            if (from.erase(name) != 0) {
+                positional.emplace_back(name);
+            }
+        }
+        if (!positional.empty()) {
+            auto collector = std::make_unique<CollectPoisonNode>(NodeId{next_id++},
+                                                                 std::move(positional), false);
+            collector->add_child(std::move(tuple.source));
+            tuple.source = std::move(collector);
+        }
+        std::erase_if(from,
+                      [](const std::string& name) { return is_optional_hidden_column(name); });
+        if (tuple.aliases.empty()) {
+            out.insert(from.begin(), from.end());
+            continue;
+        }
+        for (const auto& alias : tuple.aliases) {
+            if (from.empty()) {
+                out.erase(alias);
+            } else {
+                out.insert(alias);
+            }
+        }
+    }
 }
 
 /// Bottom-up: the output columns of `node` that may hold poison, given the
@@ -1545,9 +1675,10 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             auto& update = node_cast<UpdateNode>(node);
             std::set<std::string> out = input;
             for (auto& field : update.mutable_fields()) {
-                if (field.carry_poison && !contains_panic(field.expr)) {
+                const Expr expr = guarded_field_expr(update, field);
+                if (field.carry_poison && !contains_panic(expr)) {
                     std::vector<ColumnRef> refs;
-                    collect_expr_columns(field.expr, refs);
+                    collect_expr_columns(expr, refs);
                     field.carry_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
                         return !ref.lexical && input.contains(ref.name);
                     });
@@ -1564,6 +1695,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                     out.erase(field.alias);
                 }
             }
+            settle_tuple_sources(update, sources, next_id, out);
             update.set_carry_poison(!update.group_by().empty() && carried);
             return out;
         }

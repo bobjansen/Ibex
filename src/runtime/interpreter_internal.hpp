@@ -2137,14 +2137,19 @@ enum class FloatCleanMode : std::uint8_t {
 // Should this call go to the entry's whole-column kernel? Column-only entries
 // (Transform/Generator) always do. Hybrid Scalar entries (fill_null/null_if_*/
 // coalesce keep their kernels as fast paths) use the kernel only for the
-// kernel-shaped call — every positional argument a bare column or literal;
-// computed arguments evaluate per-row via the NullPolicy::Handles eval.
+// kernel-shaped call — every positional argument a bare column or literal,
+// and fill_null's fallback a literal (its kernel fills with a constant);
+// other arguments evaluate per-row via the NullPolicy::Handles eval.
 [[nodiscard]] inline auto use_column_kernel(const BuiltinFn& fn, const ir::CallExpr& call) -> bool {
     if (is_column_only(fn)) {
         return true;
     }
     if (!std::holds_alternative<ScalarExec>(fn.exec) || fn.scalar_kernel == ScalarKernel::None) {
         return false;
+    }
+    if (fn.scalar_kernel == ScalarKernel::FillNull) {
+        return call.args.size() == 2 && std::holds_alternative<ir::ColumnRef>(call.args[0]->node) &&
+               std::holds_alternative<ir::Literal>(call.args[1]->node);
     }
     return std::ranges::all_of(call.args, [](const auto& a) {
         return std::holds_alternative<ir::ColumnRef>(a->node) ||

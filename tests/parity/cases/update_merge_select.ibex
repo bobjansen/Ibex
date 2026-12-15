@@ -1,0 +1,6 @@
+// `update = expr` merges its source's columns under their own names, so a
+// later clause may read them.
+let t = Table { x = [1, 2, 3] };
+let u = Table { p = [10, 20, 30], q = [1, 2, 3] };
+
+t[update = u][select { x, q }];

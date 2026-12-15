@@ -1,0 +1,8 @@
+// A tuple update binds its source's columns by position and carries their
+// poison (SPEC.md 2.7, "Propagation"): `a` is poisoned at row 2, and the
+// filter drops that row; `b` is clean.
+let t = Table { x = [1, 2, 3] };
+let u = Table { p = [10, 20, 30], q = [1, 2, 3] };
+
+t[update { (a, b) = u[update { p = case { q == 2 => panic("q is 2"), else => p } }][select { p, q }] }]
+ [filter x != 2];

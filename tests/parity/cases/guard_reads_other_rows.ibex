@@ -1,0 +1,5 @@
+// A guard that reads other rows (`lag`) keeps the filter above its update:
+// moved below, the filter would change which row `lag` reads.
+let t = Table { x = [1, 2, 3] };
+
+t[where lag(x, 1, default = 0) == 1 update { z = x }][filter x != 1];

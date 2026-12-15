@@ -1,0 +1,11 @@
+// A guarded update runs its fields on the rows the guard takes alone
+// (SPEC.md 5.3), also when a field may carry poison: `Int64(v)` never sees
+// "bad", and the unreachable `panic` changes nothing. The guard reads the
+// column it writes (`n is null`), and `m` reads `n` as it stood (the
+// update's snapshot), while `n`'s poison at x == 2 is carried to the filter
+// that drops it.
+let t = Table { x = [1, 2, 3], v = ["bad", "2", "3"], n = [null, null, 3] };
+
+t[where x > 1 update { a = case { x == 4 => panic("unreachable"), else => Int64(v) } }]
+ [where n is null update { n = case { x == 2 => panic("x is 2"), else => x * 10 }, m = n }]
+ [filter x != 2];

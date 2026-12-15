@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/ir/cardinality.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -80,10 +81,22 @@ auto aggregate_below(Node& node, const std::vector<std::string>& key_names) -> A
                             return std::ranges::find(key_names, alias) != key_names.end();
                         });
                     });
-                // A `panic` above the aggregate is a barrier
-                // (`update_holds_panic`): the restriction would spare it the
-                // groups the join drops.
-                if (writes_a_key || update_holds_panic(update)) {
+                // The restriction drops groups below it, so the update must
+                // read only its own row: no `lag`, cumulative call, aggregate,
+                // such a guard, or tuple bound by position.
+                const auto own_row = [](const Expr& expr) {
+                    return is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
+                };
+                const bool row_local =
+                    update.group_by().empty() && update.tuple_fields().empty() &&
+                    (update.guard() == nullptr || own_row(*update.guard())) &&
+                    std::ranges::all_of(update.fields(), [&](const FieldSpec& field) {
+                        return own_row(field.expr);
+                    });
+                // A `panic` collected above the aggregate is a barrier
+                // (`update_collects_panic`): the restriction would spare it
+                // the groups the join drops.
+                if (writes_a_key || !row_local || update_collects_panic(update)) {
                     return nullptr;
                 }
                 break;

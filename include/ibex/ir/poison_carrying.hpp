@@ -173,15 +173,23 @@ enum class FieldPoisonRule : std::uint8_t {
 
 [[nodiscard]] auto field_poison_rule(const Expr& top) -> FieldPoisonRule;
 
-/// True when a field or the guard of `update` holds a `panic`: a rewrite
-/// barrier. Such a `panic` may be collected where it is computed (its field
-/// is `Collects`, or a consumer above cannot take its poison, such as a group
-/// or order key), so it fails for every row that reaches it, and which rows
-/// reach it must not depend on the plan: no rewrite drops rows below it that
-/// the query drops above it (SPEC.md 7.1, "Plan rewrites"). Where its poison
-/// is carried instead, the rows are dropped with their poison above it, so
-/// leaving them in changes nothing.
-[[nodiscard]] auto update_holds_panic(const UpdateNode& update) -> bool;
+/// A field as its poison rules read it: in a guarded update,
+/// `case { guard => expr, else => alias }` (the old column, or NULL where
+/// `old_column` is false because the update adds it); otherwise its own
+/// expression.
+[[nodiscard]] auto guarded_field_expr(const UpdateNode& update, const FieldSpec& field,
+                                      bool old_column = true) -> Expr;
+
+/// True when `update` holds a `panic` whose poison is collected where it is
+/// computed rather than carried: a rewrite barrier. Such a `panic` fails for
+/// every row that reaches it, so which rows reach it must not depend on the
+/// plan: no rewrite drops rows below it that the query drops above it
+/// (SPEC.md 2.7, "Plan rewrites"). A carried `panic` is no barrier: the rows
+/// a filter drops take their poison with them, below the update or above.
+/// Kept for a guarded update whose guard or a field reads other rows (the
+/// legacy pass decides it). Not
+/// for an update under a `window` clause, which no such rewrite reaches.
+[[nodiscard]] auto update_collects_panic(const UpdateNode& update) -> bool;
 
 /// An aggregate's argument that holds a `panic` and is row-local, by a rule
 /// that carries poison (not `Collects`). A grouped update computes it first,

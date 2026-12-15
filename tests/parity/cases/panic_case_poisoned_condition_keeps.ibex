@@ -1,0 +1,6 @@
+// panic_case_poisoned_condition with the poisoned row kept: it reaches the
+// result through the `case`.
+let t = Table { x = [1, 2, 3], v = ["bad", "2", "3"] };
+let s = t[update { p = case { x == 1 => panic("bad p"), else => x } }];
+
+s[update { z = case { p > 0 => x, else => Int64(v) } }];

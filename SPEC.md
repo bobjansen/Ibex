@@ -415,7 +415,10 @@ case { side == "BUY" => 1, side == "SELL" => -1, else => NULL }
 ```
 
 `else` is required. Arms are evaluated in order and evaluation stops after the
-first true condition; a null condition does not match. `NULL` is a typed null
+first true condition; a null condition does not match. A row's later
+conditions and the values of arms it does not take are not evaluated for it,
+so they cannot fail on it; nor can the arguments of `coalesce` after the first
+non-null one, or the fallback of `fill_null(x, v)` where `x` is not null. `NULL` is a typed null
 value and may be used for a value arm when another arm establishes the result
 type. All non-`NULL` value arms must have the same type, apart from the usual
 `Int`/`Float` widening.
@@ -453,8 +456,10 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   never-null column).
 - **Propagation.** A value computed from a poisoned value is poisoned, unless
   the computation does not depend on it: `false && p` is `false` and
-  `true || p` is `true`; an untaken `case` arm and a `coalesce` argument after
-  the first non-null one are not used. A filter keeps a row whose predicate is
+  `true || p` is `true`; an untaken `case` arm, a `coalesce` argument after
+  the first non-null one and the fallback of `fill_null(x, v)` where `x` is
+  not null are not used. Every pure row-local function propagates poison this
+  way; only the exceptions under *Collection* collect it. A filter keeps a row whose predicate is
   poisoned, as a poisoned row.
 - **Collection.** The query fails when a poisoned value (or a poisoned row)
   reaches the result, a sink, an extern call, an export, a place a value must
@@ -468,11 +473,17 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
 - **Where poison travels.** A poisoned value is carried, not collected, by the
   operators below; every other use of one is a collection point.
   - *Row-local expressions* (`update` fields, and `filter` predicates). A
-    field may read a poisoned column through arithmetic, comparisons,
-    `&&` / `||` / `!`, null-propagating scalar functions, `is null`,
-    `coalesce`, `case` and `fill_null`, nested in one another and holding
-    `panic` at any depth; and, at the top of the field, `lag`, `lead`,
-    `cumsum`, `cumprod`, `fill_forward` and `fill_backward`.
+    field may read a poisoned column through any pure row-local expression:
+    arithmetic, comparisons, `&&` / `||` / `!`, `is null`, `coalesce`,
+    `case`, `fill_null` and every built-in scalar function, nested in one
+    another and holding `panic` at any depth; and, at the top of the field,
+    `lag`, `lead`, `cumsum`, `cumprod`, `fill_forward` and `fill_backward`.
+    A guarded update's field is `case { guard => value, else => old }`: a
+    poisoned guard poisons the cell, and a row the guard rejects keeps its
+    old cell, poison and all. A tuple field (`(a, b) = expr`, and
+    `update = expr`) binds its source's columns with their poison; since it
+    binds them by position, a source row that may not exist or whose place
+    is unknown is collected.
   - *`filter`.* The predicate may read poison or hold a `panic`. A row whose
     predicate is poisoned is kept, as a poisoned row; one the rest of the
     predicate decides is not (`x != 2 && y > 0` drops the row with x == 2
@@ -547,8 +558,8 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
 - **Consequences.** A poisoned row that such a `filter` drops, a column
   `select` drops, or a group a later `filter` drops does not fail the query,
   and `filter y != 0 && case { y == 0 => panic("..."), else => x / y > 1 }`
-  keeps exactly the rows where `y != 0`. Collection points include a
-  function not listed above, a grouping, top-k or join key (see *Keys*), `distinct` (it
+  keeps exactly the rows where `y != 0`. Collection points include an
+  extern call's argument, a grouping, top-k or join key (see *Keys*), `distinct` (it
   compares every column it keeps), an unplaced row reaching an operator that
   depends on where rows are, and a poisoned row reaching an operator not
   listed above. A `filter` followed by `head n` (`tail n`) collects a row
@@ -556,10 +567,12 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   taken, fused or not, even when a later operator would drop it.
 - **Plan rewrites.** Merging filters, moving a filter below an `update` or a
   join, and fusing it with `head`/`tail` never change whether a query fails.
-  A `panic` placed where its poison is collected at once (an argument of a
-  function not listed above) fails for every row that reaches it, and the
-  same rows reach it in every plan: no filter and no key restriction is
-  moved below an `update` that holds a `panic`. Where an operator collects
+  A `panic` whose poison is collected where it is computed (an extern
+  call's argument) fails for every row that reaches it, and the same rows
+  reach it in every plan: no filter and no key restriction is moved below
+  an `update` that collects one. A `panic` whose poison is carried needs no
+  such care: the rows a filter drops take their poison with them, below the
+  `update` or above it. Where an operator collects
   a column is decided by that operator alone, never by what consumes its
   result: a column a later operator reads (a key, a join predicate's
   column, a `filter`'s) is collected where that operator reads it, so a

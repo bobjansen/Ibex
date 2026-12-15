@@ -4,7 +4,9 @@
 #include <ibex/ir/canonicalize.hpp>
 #include <ibex/ir/node.hpp>
 
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -298,25 +300,97 @@ TEST_CASE("canonicalize R12: Filter(Update(x)) sinks when predicate is independe
     REQUIRE(out->children().front()->children().front()->kind() == ir::NodeKind::Scan);
 }
 
-TEST_CASE("canonicalize R12: an update that holds a panic is a barrier", "[ir][canonicalize]") {
-    // `b = fill_null(raw_b, panic("p"))`: the filter reads only "a", but a
-    // `panic` may be collected where the update computes it, so the rows the
-    // filter drops must still reach it (SPEC.md 7.1, "Plan rewrites").
+namespace {
+
+/// `case { raw_b == 0 => panic("p"), else => raw_b }`.
+auto panic_case() -> ir::Expr {
     std::vector<ir::ExprPtr> panic_args;
     panic_args.push_back(ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::string{"p"}}}));
     std::vector<ir::ExprPtr> args;
-    args.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "raw_b"}}));
+    args.push_back(ir::make_expr_ptr(ir::Expr{ir::CompareExpr{
+        .op = ir::CompareOp::Eq,
+        .left = ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "raw_b"}}),
+        .right = ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::int64_t{0}}})}}));
     args.push_back(ir::make_expr_ptr(ir::Expr{
         ir::CallExpr{.callee = "panic", .args = std::move(panic_args), .named_args = {}}}));
+    args.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "raw_b"}}));
+    return ir::Expr{ir::CallExpr{.callee = "__case", .args = std::move(args), .named_args = {}}};
+}
+
+/// Filter(a > 500) over Update{ b = <callee>(raw_b, <panic_case>) }, guarded
+/// by `a > 0` when `guarded`.
+auto filter_over_panic_update(const std::string& callee, bool guarded) -> ir::NodePtr {
+    std::vector<ir::ExprPtr> args;
+    args.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "raw_b"}}));
+    args.push_back(ir::make_expr_ptr(panic_case()));
     std::vector<ir::FieldSpec> fields;
     fields.push_back({.alias = "b",
                       .expr = ir::Expr{ir::CallExpr{
-                          .callee = "fill_null", .args = std::move(args), .named_args = {}}}});
-    auto tree =
+                          .callee = callee, .args = std::move(args), .named_args = {}}}});
+    auto update = std::make_unique<ir::UpdateNode>(ir::NodeId{2}, std::move(fields));
+    if (guarded) {
+        update->set_guard(ir::Expr{ir::CompareExpr{
+            .op = ir::CompareOp::Gt,
+            .left = ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "a"}}),
+            .right = ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::int64_t{0}}})}});
+    }
+    return with_child(make_filter_cmp_col({1}, "a", 500),
+                      with_child(std::move(update), make_scan({3}, "t")));
+}
+
+}  // namespace
+
+TEST_CASE("canonicalize R12: a filter sinks below an update whose panic is carried",
+          "[ir][canonicalize]") {
+    // The fill_null fallback's `panic` poisons only the rows that reach it,
+    // and the rows the filter drops take that poison with them wherever the
+    // filter runs (SPEC.md 2.7, "Plan rewrites"). A guard changes nothing:
+    // the field is `case { a > 0 => fill_null(..), else => b }`.
+    const bool guarded = GENERATE(false, true);
+    CAPTURE(guarded);
+    auto out = ir::canonicalize(filter_over_panic_update("fill_null", guarded));
+    REQUIRE(out->kind() == ir::NodeKind::Update);
+    REQUIRE(out->children().front()->kind() == ir::NodeKind::Filter);
+}
+
+TEST_CASE("canonicalize R12: an update that collects a panic is a barrier", "[ir][canonicalize]") {
+    // An extern call collects the poison it reads, so the rows the filter
+    // drops must still reach its `panic` (an extern is not row-local either,
+    // which R12 also requires).
+    auto out = ir::canonicalize(filter_over_panic_update("ext::f", false));
+    REQUIRE(out->kind() == ir::NodeKind::Filter);
+    REQUIRE(out->children().front()->kind() == ir::NodeKind::Update);
+}
+
+TEST_CASE("canonicalize R12: a guard that reads other rows is a barrier", "[ir][canonicalize]") {
+    // `where lag(a, 1) == 1`: below the update, the filter would change which
+    // row `lag` reads.
+    std::vector<ir::ExprPtr> lag_args;
+    lag_args.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "a"}}));
+    lag_args.push_back(ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::int64_t{1}}}));
+    auto update = make_update_row_local({2}, "b", "raw_b");
+    static_cast<ir::UpdateNode&>(*update).set_guard(ir::Expr{ir::CompareExpr{
+        .op = ir::CompareOp::Eq,
+        .left = ir::make_expr_ptr(
+            ir::Expr{ir::CallExpr{.callee = "lag", .args = std::move(lag_args), .named_args = {}}}),
+        .right = ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::int64_t{1}}})}});
+    auto out = ir::canonicalize(with_child(make_filter_cmp_col({1}, "a", 500),
+                                           with_child(std::move(update), make_scan({3}, "t"))));
+    REQUIRE(out->kind() == ir::NodeKind::Filter);
+    REQUIRE(out->children().front()->kind() == ir::NodeKind::Update);
+}
+
+TEST_CASE("canonicalize R12: a panic a sibling field reads is a barrier", "[ir][canonicalize]") {
+    // `update { b = case { raw_b == 0 => panic("p"), else => raw_b }, c = b }`:
+    // `c` reads `b` as computed, so `b` cannot carry, and its `panic` is
+    // collected where it is computed.
+    std::vector<ir::FieldSpec> fields;
+    fields.push_back({.alias = "b", .expr = panic_case()});
+    fields.push_back({.alias = "c", .expr = ir::Expr{ir::ColumnRef{.name = "b"}}});
+    auto out = ir::canonicalize(
         with_child(make_filter_cmp_col({1}, "a", 500),
                    with_child(std::make_unique<ir::UpdateNode>(ir::NodeId{2}, std::move(fields)),
-                              make_scan({3}, "t")));
-    auto out = ir::canonicalize(std::move(tree));
+                              make_scan({3}, "t"))));
     REQUIRE(out->kind() == ir::NodeKind::Filter);
     REQUIRE(out->children().front()->kind() == ir::NodeKind::Update);
 }

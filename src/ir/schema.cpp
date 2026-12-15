@@ -1107,8 +1107,43 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
 
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            return update_schema(update.fields(), update.tuple_fields(),
-                                 child_schema(node, sources), update.guard() != nullptr);
+            SchemaInfo result =
+                update_schema(update.fields(), update.tuple_fields(), child_schema(node, sources),
+                              update.guard() != nullptr);
+            // `update = expr` merges every column of its source, under the
+            // source's own names: known only when the source's schema is.
+            for (const auto& tuple : update.tuple_fields()) {
+                if (!tuple.aliases.empty() || !result.is_known()) {
+                    continue;
+                }
+                const SchemaInfo merged = tuple.source != nullptr
+                                              ? infer_schema(*tuple.source, sources)
+                                              : SchemaInfo::unknown();
+                if (!merged.is_known()) {
+                    return SchemaInfo::unknown();
+                }
+                std::vector<SchemaField> out = result.fields();
+                for (const auto& field : merged.fields()) {
+                    const auto same = std::ranges::find_if(
+                        out, [&](const SchemaField& f) { return f.name == field.name; });
+                    if (same != out.end()) {
+                        *same = field;
+                    } else {
+                        out.push_back(field);
+                    }
+                }
+                SchemaInfo with = SchemaInfo::known(
+                    std::move(out), result.is_open() || merged.is_open(), result.time_index());
+                for (const auto& key : result.unique_keys()) {
+                    if (std::ranges::none_of(key, [&](const std::string& name) {
+                            return merged.find(name) != nullptr;
+                        })) {
+                        with.add_unique_key(key);
+                    }
+                }
+                result = std::move(with);
+            }
+            return result;
         }
 
         case NodeKind::Map: {

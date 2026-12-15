@@ -1,0 +1,10 @@
+// A fill_null fallback the value evaluator once could not run: stripping the
+// inner coalesce's `panic` left a bare column, which only a literal-fallback
+// kernel took. Here the coalesce never reaches its `panic`, and `p` is
+// poisoned only at x == 2, where n is not null, so neither fallback's poison
+// is used (SPEC.md 2.7, "Propagation").
+let t = Table { x = [1, 2, 3], n = [null, 2, 3] };
+
+t[update { p = case { x == 2 => panic("p at 2"), else => x } }]
+ [update { y = fill_null(n, coalesce(x, panic("bad"))), z = fill_null(n, p) }]
+ [select { x, n, y, z }];

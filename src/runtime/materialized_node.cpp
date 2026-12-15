@@ -203,12 +203,9 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 }
                 if (tspec.aliases.empty()) {
                     // `update = expr`: merge all columns from the source table.
+                    // Whole entries: a column's poison comes with it.
                     for (const auto& entry : src->columns) {
-                        if (entry.validity) {
-                            result->add_column(entry.name, *entry.column, *entry.validity);
-                        } else {
-                            result->add_column(entry.name, *entry.column);
-                        }
+                        result->add_column_from(entry.name, entry);
                     }
                 } else {
                     if (src->columns.size() != tspec.aliases.size()) {
@@ -217,12 +214,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                             " column(s), got " + std::to_string(src->columns.size()));
                     }
                     for (std::size_t i = 0; i < tspec.aliases.size(); ++i) {
-                        const auto& entry = src->columns[i];
-                        if (entry.validity) {
-                            result->add_column(tspec.aliases[i], *entry.column, *entry.validity);
-                        } else {
-                            result->add_column(tspec.aliases[i], *entry.column);
-                        }
+                        result->add_column_from(tspec.aliases[i], src->columns[i]);
                     }
                 }
             }

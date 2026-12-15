@@ -657,12 +657,15 @@ auto try_filter_past_update(NodePtr node) -> TryResult {
     }
     auto& filter = node_cast<FilterNode>(*node);
     const auto& upd = node_cast<UpdateNode>(*node->children().front());
-    // An update that holds a `panic` is a barrier (`update_holds_panic`): a
-    // `panic` collected where it is computed must see the same rows in every
+    // An update that collects a `panic` where it computes it is a barrier
+    // (`update_collects_panic`): that `panic` must see the same rows in every
     // plan.
     const bool update_eligible =
         !upd.children().empty() && upd.group_by().empty() && upd.tuple_fields().empty() &&
-        !update_holds_panic(upd) &&
+        !update_collects_panic(upd) &&
+        // A guard reads rows too: `where lag(x, 1) == 1` sees other rows
+        // once the filter has dropped some.
+        (upd.guard() == nullptr || is_row_local_update_expr(*upd.guard())) &&
         std::all_of(upd.fields().begin(), upd.fields().end(),
                     [](const FieldSpec& f) { return is_row_local_update_expr(f.expr); });
     if (!update_eligible) {

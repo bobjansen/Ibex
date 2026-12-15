@@ -1,8 +1,7 @@
-// A `panic` collected where it is computed fails for every row that reaches
-// it, and no rewrite spares it rows (SPEC.md 7.1, "Plan rewrites"): the
-// filter on x is not moved below the update, so row x == 2 reaches the
-// `fill_null` fallback, whose `panic` is collected (its kernel cannot carry
-// poison). Without the barrier this failed only without plan rewrites.
+// A `panic` in a `fill_null` fallback the rows never use: x is never null,
+// so the fallback's poison reaches no row, and the filter drops x == 2
+// besides. The query succeeds in every plan, whether or not the filter is
+// moved below the update (SPEC.md 2.7, "Propagation" and "Plan rewrites").
 let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };
 
 t[update { y = fill_null(x, case { x == 2 => panic("x is 2"), else => x }) }][filter x != 2];

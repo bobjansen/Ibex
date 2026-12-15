@@ -15,6 +15,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/table_format.hpp>
 #include <ibex/runtime/table_properties.hpp>
@@ -5096,6 +5097,76 @@ auto try_fused_guarded_tree(const Table& input, const ir::UpdateNode& update,
 /// matching rows (gather/scatter); non-row-local fields (lag/rolling/rank/...)
 /// over the full table, then selected by the mask. Both produce the same result;
 /// row-locality only decides where the work happens.
+namespace {
+
+/// A carrying guarded update's poison over `field`'s written column
+/// (`apply_guarded_update`): the field's own (`made`, numbered by `matched`
+/// when it ran on the matched rows alone) on the rows the guard takes, the
+/// guard's on the rows it leaves unknown, the old cell's on the rows it
+/// rejects. A field that does not carry collects what reaches it.
+auto lay_guarded_poison(Table& output, const ir::FieldSpec& field, const PoisonPtr& made,
+                        const std::vector<std::size_t>* matched, const std::uint8_t* matched_bytes,
+                        const PoisonPtr& guard_poison, const PoisonPtr& old_poison)
+    -> std::expected<void, std::string> {
+    std::vector<std::pair<PoisonRow, PanicSiteId>> rows;
+    if (made != nullptr) {
+        for (std::size_t i = 0; i < made->rows.size(); ++i) {
+            const std::size_t row = matched != nullptr ? (*matched)[made->rows[i]] : made->rows[i];
+            if (matched_bytes[row] != 0) {
+                rows.emplace_back(static_cast<PoisonRow>(row), made->sites[i]);
+            }
+        }
+    }
+    if (guard_poison != nullptr) {
+        for (std::size_t i = 0; i < guard_poison->rows.size(); ++i) {
+            rows.emplace_back(guard_poison->rows[i], guard_poison->sites[i]);
+        }
+    }
+    if (!field.carry_poison) {
+        if (!rows.empty()) {
+            std::ranges::sort(rows);
+            return std::unexpected(operator_panic(rows.front().second));
+        }
+        return {};
+    }
+    if (old_poison != nullptr) {
+        for (std::size_t i = 0; i < old_poison->rows.size(); ++i) {
+            const PoisonRow row = old_poison->rows[i];
+            const bool unknown = guard_poison != nullptr && guard_poison->site_of(row).has_value();
+            if (matched_bytes[row] == 0 && !unknown) {
+                rows.emplace_back(row, old_poison->sites[i]);
+            }
+        }
+    }
+    if (rows.empty()) {
+        return {};
+    }
+    std::ranges::sort(rows);
+    PoisonSet set;
+    for (const auto& [row, site] : rows) {
+        if (set.rows.empty() || set.rows.back() != row) {
+            set.rows.push_back(row);
+            set.sites.push_back(site);
+        }
+    }
+    const auto entry = std::ranges::find_if(
+        output.columns, [&](const ColumnEntry& e) { return e.name == field.alias; });
+    if (entry == output.columns.end()) {
+        return std::unexpected("guarded update: field '" + field.alias + "' missing");
+    }
+    auto& validity = entry->validity;
+    if (!validity.has_value()) {
+        validity.emplace(output.rows(), true);
+    }
+    for (const PoisonRow row : set.rows) {
+        validity->set(row, false);
+    }
+    validity.poison = poison::make(std::move(set));
+    return {};
+}
+
+}  // namespace
+
 auto apply_guarded_update(Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
                           const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
@@ -5106,6 +5177,19 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         return std::unexpected(
             "guarded update (where ... update) does not support tuple-bound fields yet");
     }
+    // A field that carries poison is `case { guard => value, else => old }`
+    // (SPEC.md 2.7), still run on the rows the guard takes alone (SPEC.md
+    // 5.3): the guard is computed with its poison, a row it takes is one
+    // where it is true and not poisoned, each field runs on those rows by
+    // the subset route below, and its poison is laid over its column with
+    // the guard's poison where the guard is unknown and the old cell's where
+    // it rejects the row. The fused paths and speculation, which cannot
+    // carry poison, are skipped. Every other column, and the row state, is
+    // the input's.
+    const bool carrying = !input.row_state.empty() ||
+                          std::ranges::any_of(update.fields(), [](const ir::FieldSpec& field) {
+                              return field.carry_poison;
+                          });
     const std::size_t n = input.rows();
 
     // Whether this update fans out. When it does not, every step below takes
@@ -5122,12 +5206,15 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     // mask at all, one select per row (`y = x <op> c ? v : y`). The mask path
     // computes, copies and reads a mask, then merges validity, in four passes.
     // NaN compares false, as in the mask, so it keeps the old value.
-    if (auto fused = try_fused_literal_guard(input, update, exec, parallel); fused.has_value()) {
-        return std::move(*fused);
-    }
-    if (auto fused = try_fused_guarded_tree(input, update, scalars, exec, parallel);
-        fused.has_value()) {
-        return std::move(*fused);
+    if (!carrying) {
+        if (auto fused = try_fused_literal_guard(input, update, exec, parallel);
+            fused.has_value()) {
+            return std::move(*fused);
+        }
+        if (auto fused = try_fused_guarded_tree(input, update, scalars, exec, parallel);
+            fused.has_value()) {
+            return std::move(*fused);
+        }
     }
 
     // Mask: a row matches iff the predicate is true AND not null. The 3VL
@@ -5139,7 +5226,27 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     Mask whole_mask;
     ::ibex::detail::NoInitVector<std::uint8_t> range_mask;
     const std::uint8_t* matched_bytes = nullptr;
-    if (parallel && is_range_native_expr(*update.guard())) {
+    PoisonPtr guard_poison;
+    if (carrying) {
+        const ColumnEvalCtx ctx{
+            .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
+        auto guard = evaluate_field_carrying(*update.guard(), input, RowRange::whole(n), ctx);
+        if (!guard) {
+            return std::unexpected(std::move(guard.error()));
+        }
+        const auto* truth = std::get_if<Column<bool>>(&guard->column);
+        if (truth == nullptr) {
+            return std::unexpected("guarded update: the `where` predicate must be Bool");
+        }
+        guard_poison = guard->validity.poison;
+        range_mask.resize(n);
+        for (std::size_t row = 0; row < n; ++row) {
+            // A poisoned row is null in the guard, so it is not taken.
+            range_mask[row] = static_cast<std::uint8_t>(
+                (!guard->validity.has_value() || (*guard->validity)[row]) && (*truth)[row]);
+        }
+        matched_bytes = range_mask.data();
+    } else if (parallel && is_range_native_expr(*update.guard())) {
         range_mask.resize(n);
         std::mutex error_mutex;
         std::optional<std::string> error;
@@ -5197,7 +5304,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     // column. Copy the required output column once and apply the mask directly.
     // Restrict this to a single assignment so the snapshot semantics of a
     // multi-field guarded update remain unchanged.
-    if (update.fields().size() == 1) {
+    if (!carrying && update.fields().size() == 1) {
         const auto& field = update.fields().front();
         const auto* literal = std::get_if<ir::Literal>(&field.expr.node);
         const ColumnEntry* old_entry = input.find_entry(field.alias);
@@ -5393,6 +5500,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         const ValidityBitmap* old_valid = old_entry != nullptr && old_entry->validity.has_value()
                                               ? &*old_entry->validity
                                               : nullptr;
+        const PoisonPtr old_poison = old_entry != nullptr ? old_entry->validity.poison : nullptr;
 
         // Evaluate the field. Subset-evaluable fields run on the matching rows
         // only, unless they are speculation-safe, in which case they run on
@@ -5415,7 +5523,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
             snapshot = std::move(subset_source);
         }
         const bool speculative =
-            parallel && subset_evaluable && is_speculation_safe(field.expr, *snapshot);
+            !carrying && parallel && subset_evaluable && is_speculation_safe(field.expr, *snapshot);
         const bool subset = subset_evaluable && !speculative;
 
         // Fused: plain Float64 arithmetic (speculation-safe, so it cannot fail
@@ -5425,7 +5533,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         // to the old value (or 0 and null for a new column) while the block is
         // in cache: one pass, where the subset path builds a row index, gathers,
         // evaluates, copies the old column and scatters.
-        if (subset_evaluable && is_speculation_safe(field.expr, *snapshot) &&
+        if (!carrying && subset_evaluable && is_speculation_safe(field.expr, *snapshot) &&
             std::ranges::none_of(snapshot->columns,
                                  [](const ColumnEntry& e) { return e.validity.has_value(); }) &&
             (old_col == nullptr ||
@@ -5495,6 +5603,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
 
         std::shared_ptr<ColumnValue> new_vals;
         std::optional<ValidityBitmap> new_valid;
+        PoisonPtr made;  // carrying: the field's poison, by its rows' positions
         {
             if (subset && !sub.has_value()) {
                 if (snapshot->columns.empty()) {
@@ -5512,7 +5621,11 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
             }
             const ColumnEntry* e = upd->find_entry(field.alias);
             new_vals = e->column;
-            e->validity.expect_unpoisoned();
+            if (carrying) {
+                made = e->validity.poison;
+            } else {
+                e->validity.expect_unpoisoned();
+            }
             new_valid = e->validity.validity();
         }
 
@@ -5857,6 +5970,14 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
 
         write_guarded_update(output, field.alias, *target, std::move(result_col),
                              std::move(result_valid));
+        if (carrying) {
+            if (auto laid =
+                    lay_guarded_poison(output, field, made, subset ? &need_matched_idx() : nullptr,
+                                       matched_bytes, guard_poison, old_poison);
+                !laid) {
+                return std::unexpected(std::move(laid.error()));
+            }
+        }
     }
     return output;
 }

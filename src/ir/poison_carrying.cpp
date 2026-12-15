@@ -573,10 +573,10 @@ auto classify_update_field(const UpdateNode& update, const FieldSpec& field, boo
 /// window (a `window` clause), where only a field passing poison on by rule
 /// P1, P2 or P5 carries it, and a `panic` is collected where it is computed.
 /// Whether the forward pass decides `update`'s poison policy: any update
-/// not under a `window` clause, without a guard or tuple fields (row-local,
-/// grouped, or with order-dependent calls).
-auto forward_update(const UpdateNode& update, bool windowed) -> bool {
-    return !windowed && update.guard() == nullptr && update.tuple_fields().empty();
+/// without a guard or tuple fields (row-local, grouped, with order-dependent
+/// calls, or under a `window` clause).
+auto forward_update(const UpdateNode& update, bool /*windowed*/) -> bool {
+    return update.guard() == nullptr && update.tuple_fields().empty();
 }
 
 auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowed) -> Allowed {
@@ -605,8 +605,7 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
         const auto [passes_on, makes_poison, hoisted_panic] =
             classify_update_field(update, field, windowed);
         // A field of an update the forward pass decides carries whatever its
-        // consumers do (`forward_reads_before` settles it); only a field
-        // under a `window` clause still asks them.
+        // consumers do (`forward_reads_before` settles it).
         const bool carries = (forward || allowed.allows(field.alias)) &&
                              reads.allows(field.alias) && (makes_poison || passes_on);
         field.carry_poison = carries;
@@ -616,32 +615,8 @@ auto mark_update_fields(UpdateNode& update, const Allowed& allowed, bool windowe
     }
     for (const auto& key : update.group_by()) {
         // A key decides the groups: its poison is collected under the update
-        // (`settle`), which a `window` clause's update does not do.
-        if (windowed) {
-            below.forbid(key.name);
-        } else {
-            below.permit(key.name);
-        }
-    }
-    return below;
-}
-
-/// Rule P5: a poisoned row poisons its group's result of each aggregation
-/// that reads it. An input may be poisoned when every aggregation reading it
-/// has a result its consumers carry, or when none reads it (it is dropped). A
-/// key may be poisoned too: see the `Aggregate` and `Resample` cases.
-auto mark_aggregations(const std::vector<AggSpec>& aggregations, const Allowed& allowed)
-    -> Allowed {
-    Allowed below = Allowed::everything();
-    for (const auto& spec : aggregations) {
-        if (allowed.allows(spec.alias)) {
-            continue;
-        }
-        for (const auto* column : {&spec.column, &spec.paired}) {
-            if (!column->name.empty() && !column->lexical) {
-                below.forbid(column->name);
-            }
-        }
+        // (`settle`), where it is read.
+        below.permit(key.name);
     }
     return below;
 }
@@ -887,13 +862,12 @@ void mark(Node& node, const Allowed& allowed) {
             // key is carried (`settle`), whatever the consumers read.
             below = Allowed::everything();
             break;
-        case NodeKind::Resample: {
-            // An aggregate with the bucket start as one more key. The time
-            // index cannot be updated, so it holds no poison to forbid.
-            const auto& resample = node_cast<ResampleNode>(node);
-            below = mark_aggregations(resample.aggregations(), allowed);
+        case NodeKind::Resample:
+            // An aggregate with the bucket start as one more key: a poisoned
+            // argument poisons its bucket's results, whatever the consumers
+            // read. The time index cannot be updated, so it holds no poison.
+            below = Allowed::everything();
             break;
-        }
         case NodeKind::Join: {
             // An output row takes the poison of the input rows it is built
             // from. A column the predicate reads decides the matches, so it
@@ -1004,16 +978,16 @@ void mark(Node& node, const Allowed& allowed) {
 }
 
 /// The columns of child `index` of `node` that `node` reads as keys, whose
-/// poison is collected under it (`CollectPoisonNode`): grouped-update,
-/// `head`/`tail` group, top-k and distinct keys. `all` for a distinct (every column is a key). An
-/// update under a `window` clause collects its keys where they are computed. A sort collects none:
-/// it unplaces the rows (`kUnplacedColumn`).
+/// poison is collected under it (`CollectPoisonNode`): grouped-update
+/// (under a `window` clause too), `head`/`tail` group, top-k, distinct and
+/// `resample` keys. `all` for a distinct (every column is a key). A sort
+/// collects none: it unplaces the rows (`kUnplacedColumn`).
 struct KeyColumns {
     std::vector<std::string> names;
     bool all = false;
 };
 
-auto key_columns(const Node& node, bool windowed) -> KeyColumns {
+auto key_columns(const Node& node) -> KeyColumns {
     KeyColumns keys;
     const auto add = [&](const std::vector<ColumnRef>& refs) {
         for (const auto& ref : refs) {
@@ -1040,7 +1014,7 @@ auto key_columns(const Node& node, bool windowed) -> KeyColumns {
             break;
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            if (!windowed && update.tuple_fields().empty() && update.guard() == nullptr) {
+            if (update.tuple_fields().empty() && update.guard() == nullptr) {
                 add(update.group_by());
             }
             break;
@@ -1191,6 +1165,8 @@ auto forward_migrated(const Node& node, bool windowed) -> bool {
         case NodeKind::Distinct:
         case NodeKind::Rbind:
         case NodeKind::Aggregate:
+        case NodeKind::Resample:
+        case NodeKind::Window:
             return true;
         case NodeKind::Order:
             return !node_cast<OrderNode>(node).keys().empty();
@@ -1217,7 +1193,7 @@ auto poisoned_reads(const std::vector<ColumnRef>& refs, const std::set<std::stri
 /// The forward transfer of a migrated operator's own reads: what it needs
 /// present, collected just before it, given only what its input may hold.
 /// A row-local update's fields are marked here, without asking consumers.
-auto forward_reads_before(Node& node, const std::set<std::string>& input)
+auto forward_reads_before(Node& node, const std::set<std::string>& input, bool windowed)
     -> std::vector<std::string> {
     std::vector<std::string> before;
     switch (node.kind()) {
@@ -1237,7 +1213,7 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input)
             }
             for (auto& field : update.mutable_fields()) {
                 const auto [passes_on, makes_poison, hoisted_panic] =
-                    classify_update_field(update, field, /*windowed=*/false);
+                    classify_update_field(update, field, windowed);
                 std::vector<ColumnRef> refs;
                 collect_expr_columns(field.expr, refs);
                 const bool reads_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
@@ -1304,7 +1280,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             ++(migrated ? mark_state().stats.forward : mark_state().stats.legacy);
         }
         if (migrated && inputs.size() == 1) {
-            before.front() = forward_reads_before(node, inputs.front());
+            before.front() = forward_reads_before(node, inputs.front(), windowed);
         } else if (!migrated) {
             for (std::size_t index = 0; index < inputs.size(); ++index) {
                 const auto& child = node.children()[index];
@@ -1346,7 +1322,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
     // rows dropped below it are gone (`mark` lets it be poisoned there).
     for (std::size_t index = 0; index < inputs.size(); ++index) {
         auto& slot = node.mutable_children()[index];
-        const KeyColumns keys = key_columns(node, windowed);
+        const KeyColumns keys = key_columns(node);
         std::vector<std::string> poisoned = std::move(before[index]);
         if (keys.all) {
             poisoned.insert(poisoned.end(), inputs[index].begin(), inputs[index].end());

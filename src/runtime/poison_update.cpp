@@ -327,6 +327,37 @@ void poison_source_rows(ColumnEntry& entry, const std::map<PoisonRow, PanicSiteI
     poison_rows(entry, set);
 }
 
+/// The columns a `window` clause's update outputs: without the row ids, and
+/// with `select` only the time index, the keys and the fields.
+auto window_output(const Table& windowed, const ir::WindowNode& window,
+                   const ir::UpdateNode& update) -> std::expected<Table, std::string> {
+    std::vector<ir::ColumnRef> keep;
+    robin_hood::unordered_set<std::string> seen;
+    const auto keep_col = [&](const std::string& name) {
+        if (seen.insert(name).second) {
+            keep.push_back(ir::ColumnRef{.name = name});
+        }
+    };
+    if (window.select_only()) {
+        if (windowed.time_index().has_value()) {
+            keep_col(*windowed.time_index());
+        }
+        for (const auto& key : update.group_by()) {
+            keep_col(key.name);
+        }
+        for (const auto& field : update.fields()) {
+            keep_col(field.alias);
+        }
+    } else {
+        for (const auto& entry : windowed.columns) {
+            if (entry.name != kSourceRow) {
+                keep_col(entry.name);
+            }
+        }
+    }
+    return project_table(windowed, keep);
+}
+
 }  // namespace
 
 auto window_update_carrying_poison(const Table& source, const ir::WindowNode& window,
@@ -354,6 +385,24 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
             entry.validity.poison = nullptr;
         }
     }
+    std::vector<ir::FieldSpec> plain = update.fields();
+    for (auto& field : plain) {
+        field.carry_poison = false;
+    }
+    if (set_aside.empty() && clean.row_state.empty()) {
+        // Nothing to carry (a guard that never fired): no rows to track.
+        auto windowed =
+            update.group_by().empty()
+                ? windowed_update_table(std::move(clean), plain, window.duration(), scalars,
+                                        externs, exec, window.aligned())
+                : grouped_windowed_update_table(std::move(clean), plain, window.duration(),
+                                                update.group_by(), scalars, externs, exec,
+                                                window.aligned(), nullptr);
+        if (!windowed.has_value()) {
+            return windowed;
+        }
+        return window_output(*windowed, window, update);
+    }
     {
         Column<std::int64_t> ids;
         ids.reserve(rows);
@@ -361,10 +410,6 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
             ids.push_back(static_cast<std::int64_t>(r));
         }
         clean.add_column(kSourceRow, std::move(ids));
-    }
-    std::vector<ir::FieldSpec> plain = update.fields();
-    for (auto& field : plain) {
-        field.carry_poison = false;
     }
     GroupMembership groups;
     auto windowed = update.group_by().empty()
@@ -463,33 +508,7 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         poison_source_rows(out, poisoned, out_row);
     }
 
-    // Drop the row ids; `window` + `select` keeps only the time index, the
-    // keys and the fields.
-    std::vector<ir::ColumnRef> keep;
-    robin_hood::unordered_set<std::string> seen;
-    const auto keep_col = [&](const std::string& name) {
-        if (seen.insert(name).second) {
-            keep.push_back(ir::ColumnRef{.name = name});
-        }
-    };
-    if (window.select_only()) {
-        if (windowed->time_index().has_value()) {
-            keep_col(*windowed->time_index());
-        }
-        for (const auto& key : update.group_by()) {
-            keep_col(key.name);
-        }
-        for (const auto& field : update.fields()) {
-            keep_col(field.alias);
-        }
-    } else {
-        for (const auto& entry : windowed->columns) {
-            if (entry.name != kSourceRow) {
-                keep_col(entry.name);
-            }
-        }
-    }
-    return project_table(*windowed, keep);
+    return window_output(*windowed, window, update);
 }
 
 auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,

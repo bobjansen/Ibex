@@ -743,6 +743,11 @@ TEST_CASE("rolling and time windows poison the rows whose window holds a poisone
     CHECK_FALSE(ok("[window 10s aligned, update { m = sum(r) }]", "x == 5"));
     // A field that does not read r carries nothing.
     CHECK(ok("[window 2s, update { m = sum(x) }]", "x != 2"));
+    // The field carries whatever reads it later: an ordered call nested in
+    // an expression reads only the rows the filter keeps.
+    const std::string nested = "[update { k = lag(m, 1, default = 0) + 1 }][select { k }]";
+    CHECK(ok("[window 2s, update { m = sum(r) }][filter x >= 4]" + nested, "k > 0"));
+    CHECK_FALSE(ok("[window 2s, update { m = sum(r) }][filter x == 3]" + nested, "k > 0"));
 }
 
 TEST_CASE("resample poisons the buckets that hold a poisoned row", "[poison][flow][window]") {
@@ -784,6 +789,15 @@ TEST_CASE("resample poisons the buckets that hold a poisoned row", "[poison][flo
         "[select { s }];");
     REQUIRE(other.has_value());
     CHECK(other->rows() == 5);
+    // A result carries whatever reads it later: an ordered call nested in an
+    // expression reads only the buckets the filter keeps.
+    const std::string nested = "[update { k = lag(s, 1, default = 0) + 1 }][select { k }];";
+    auto dropped = run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m != 2]" + nested);
+    REQUIRE(dropped.has_value());
+    CHECK(dropped->rows() == 3);
+    auto read = run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m == 2]" + nested);
+    REQUIRE_FALSE(read.has_value());
+    CHECK(read.error() == "panic: x is 2");
     // A poisoned group key decides the groups: collected.
     auto keyed = run_base("[resample 2s, select { m = max(x) }, by r][select { m }];");
     REQUIRE_FALSE(keyed.has_value());

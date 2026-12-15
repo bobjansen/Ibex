@@ -91,8 +91,8 @@ TEST_CASE("floordiv and floormod by zero are null", "[zero_divisor]") {
     CHECK(values(*result, "q") == std::vector{kNull, std::optional<std::int64_t>{-4}, {1}});
     CHECK(values(*result, "r") == std::vector{kNull, std::optional<std::int64_t>{1}, {2}});
     // Inside arithmetic, where the numeric tree splices the kernel's column.
-    auto nested = run(std::string(kTable) +
-                      "t[update { q = floordiv(x, d) + 1, r = floormod(x, d) * 2 }];");
+    auto nested =
+        run(std::string(kTable) + "t[update { q = floordiv(x, d) + 1, r = floormod(x, d) * 2 }];");
     REQUIRE(nested.has_value());
     CHECK(values(*nested, "q") == std::vector{kNull, std::optional<std::int64_t>{-3}, {2}});
     CHECK(values(*nested, "r") == std::vector{kNull, std::optional<std::int64_t>{2}, {4}});
@@ -152,14 +152,13 @@ TEST_CASE("zero divisors are null on the parallel and grouped paths", "[zero_div
         "let t = Table(300000)[update { i = seq(0, 1) }]"
         "[update { x = i % 3 + 5, d = (i % 3) * 2, g = i % 2 }];\n";
     const std::string count_nulls = "[select { n = sum(Int64(is_null(m))), s = sum(m) }];";
-    for (const char* update :
-         {"t[update { m = x % d }]", "t[update { m = floormod(x, d) }]",
-          "t[update { m = x % d + i - i }]", "t[update { m = x % d }, by g]",
-          // A computed divisor, and a call as the dividend: both evaluated.
-          "t[update { m = (x * 1) % (d + 0) }]", "t[update { m = abs(x) % d }]",
-          "t[update { m = x % abs(d) }]",
-          // Spliced into a numeric tree as a precomputed column.
-          "t[update { m = floormod(x, d) + i - i }]"}) {
+    for (const char* update : {"t[update { m = x % d }]", "t[update { m = floormod(x, d) }]",
+                               "t[update { m = x % d + i - i }]", "t[update { m = x % d }, by g]",
+                               // A computed divisor, and a call as the dividend: both evaluated.
+                               "t[update { m = (x * 1) % (d + 0) }]",
+                               "t[update { m = abs(x) % d }]", "t[update { m = x % abs(d) }]",
+                               // Spliced into a numeric tree as a precomputed column.
+                               "t[update { m = floormod(x, d) + i - i }]"}) {
         INFO(update);
         std::string source = big;
         source += update;
@@ -180,9 +179,9 @@ TEST_CASE("a float modulo by zero stays NaN, not null", "[zero_divisor]") {
 }
 
 TEST_CASE("a float dividend over an integer zero divisor is fmod, not null", "[zero_divisor]") {
-    auto result = run(
-        "Table(3)[update { i = seq(0, 1) }][update { f = Float64(i) + 0.5, d = i * 0 }]"
-        "[update { m = f % d, k = (f * 2.0) % d }];");
+    auto result =
+        run("Table(3)[update { i = seq(0, 1) }][update { f = Float64(i) + 0.5, d = i * 0 }]"
+            "[update { m = f % d, k = (f * 2.0) % d }];");
     REQUIRE(result.has_value());
     for (const char* name : {"m", "k"}) {
         INFO(name);

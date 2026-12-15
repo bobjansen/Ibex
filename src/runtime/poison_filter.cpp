@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "interpreter_internal.hpp"
-#include "runtime_internal.hpp"
 
 namespace ibex::runtime {
 

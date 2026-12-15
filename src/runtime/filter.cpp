@@ -3273,9 +3273,8 @@ auto filter_table_selection(const Table& input, const FilterSelection& selection
     count_selected_chars(input, layout->src_of_dst, selection, rows, chars);
     presize_filter_output(layout->output, input, layout->src_of_dst, selection.kept, chars);
     gather_selection_into(layout->output, input, layout->src_of_dst, selection, rows, GatherDest{});
-    layout->output.row_state =
-        row_state::select_words(input.row_state, selection.keep_words.data(),
-                                selection.keep_words.size(), rows.begin, 0);
+    layout->output.row_state = row_state::select_words(input.row_state, selection.keep_words.data(),
+                                                       selection.keep_words.size(), rows.begin, 0);
 
     // A row-local filter preserves order and time index; a fused projection
     // keeps each only when its column survives the selection.

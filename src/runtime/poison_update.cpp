@@ -34,8 +34,8 @@
 #include <map>
 #include <optional>
 #include <robin_hood.h>
-#include <span>
 #include <source_location>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -393,13 +393,12 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
     }
     if (set_aside.empty() && clean.row_state.empty()) {
         // Nothing to carry (a guard that never fired): no rows to track.
-        auto windowed =
-            update.group_by().empty()
-                ? windowed_update_table(std::move(clean), plain, window.duration(), scalars,
-                                        externs, exec, window.aligned())
-                : grouped_windowed_update_table(std::move(clean), plain, window.duration(),
-                                                update.group_by(), scalars, externs, exec,
-                                                window.aligned(), nullptr);
+        auto windowed = update.group_by().empty()
+                            ? windowed_update_table(std::move(clean), plain, window.duration(),
+                                                    scalars, externs, exec, window.aligned())
+                            : grouped_windowed_update_table(
+                                  std::move(clean), plain, window.duration(), update.group_by(),
+                                  scalars, externs, exec, window.aligned(), nullptr);
         if (!windowed.has_value()) {
             return windowed;
         }

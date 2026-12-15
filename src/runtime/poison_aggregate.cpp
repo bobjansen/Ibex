@@ -8,13 +8,9 @@
 // rows, finds each one's group, and overwrites that group's result with a
 // poisoned null.
 
-#include <ibex/core/column.hpp>
 #include <ibex/ir/node.hpp>
-#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
-
-#include <robin_hood.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -22,6 +18,7 @@
 #include <expected>
 #include <map>
 #include <optional>
+#include <robin_hood.h>
 #include <source_location>
 #include <string>
 #include <utility>
@@ -31,6 +28,7 @@
 #include "ibex/core/scalar_value.hpp"
 #include "interpreter_internal.hpp"
 #include "reshape_internal.hpp"
+#include "runtime_internal.hpp"
 
 namespace ibex::runtime {
 
@@ -378,6 +376,20 @@ auto expand_poisoned_keys(Table output, const Table& unknown,
     const auto key_poisoned = [&](std::size_t k, std::size_t row) {
         return keys[k]->validity.poisoned() && keys[k]->validity.poison->site_of(row).has_value();
     };
+    // Every row of `unknown` has a poisoned key, so each has a site.
+    const auto site_at = [&](std::size_t row) -> PanicSiteId {
+        if (!sites[row].has_value()) {
+            invariant_violation("aggregate: a row with an unknown key has no panic site");
+        }
+        return *sites[row];
+    };
+    const auto key_site = [&](std::size_t k, std::size_t row) -> PanicSiteId {
+        const auto site = keys[k]->validity.poison->site_of(row);
+        if (!site.has_value()) {
+            invariant_violation("aggregate: a poisoned key cell has no panic site");
+        }
+        return *site;
+    };
     // A row whose key is poisoned may belong to any group that agrees with it
     // on its known keys: every result of such a group is poisoned.
     std::vector<const ColumnEntry*> out_keys;
@@ -427,7 +439,7 @@ auto expand_poisoned_keys(Table output, const Table& unknown,
     }
     std::map<std::size_t, PanicSiteId> candidates;
     for (const auto& [g, row] : candidate_rows) {
-        candidates.emplace(g, *sites[row]);
+        candidates.emplace(g, site_at(row));
     }
     for (const auto& spec : aggregations) {
         if (const auto idx = output.index.find(spec.alias); idx != output.index.end()) {
@@ -476,10 +488,10 @@ auto expand_poisoned_keys(Table output, const Table& unknown,
             continue;
         }
         const std::size_t g = found->second;
-        own_rows.try_emplace(g, *sites[row]);
+        own_rows.try_emplace(g, site_at(row));
         for (std::size_t k = 0; k < keys.size(); ++k) {
             if (key_poisoned(k, row)) {
-                own_key_cells[k].try_emplace(g, *keys[k]->validity.poison->site_of(row));
+                own_key_cells[k].try_emplace(g, key_site(k, row));
             }
         }
     }

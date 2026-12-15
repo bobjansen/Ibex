@@ -21,11 +21,13 @@
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +36,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1458,7 +1461,7 @@ class PoisonRecordingOperator final : public Operator {
     /// the others. Rare: only a chunk holding such a row pays for it.
     void set_aside_unknown_keys(Chunk& chunk) {
         const ChunkIdentity identity = chunk_identity_of(chunk);
-        Table table = chunk_to_table(std::move(chunk));
+        const Table table = chunk_to_table(std::move(chunk));
         const std::vector<std::uint64_t> unknown = rows_with_poisoned_keys(table, agg_->group_by());
         std::vector<std::uint64_t> known;
         known.reserve(table.rows() - unknown.size());
@@ -1519,8 +1522,8 @@ auto build_streaming_poison_aggregate(const ir::AggregateNode& agg, const TableR
     if (!child.has_value()) {
         return std::unexpected(std::move(child.error()));
     }
-    auto recorded = std::make_shared<std::vector<RecordedAggregatePoison>>();
-    auto unknown = std::make_shared<std::vector<Chunk>>();
+    const auto recorded = std::make_shared<std::vector<RecordedAggregatePoison>>();
+    const auto unknown = std::make_shared<std::vector<Chunk>>();
     auto output = materialize_operator(make_chunked_aggregate_operator(
         std::make_unique<PoisonRecordingOperator>(std::move(*child), agg, recorded, unknown),
         &agg.group_by(), &agg.aggregations(), exec, *parallelism, plan.aggregate.columns,

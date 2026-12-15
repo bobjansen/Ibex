@@ -23,8 +23,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <span>
 #include <source_location>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>

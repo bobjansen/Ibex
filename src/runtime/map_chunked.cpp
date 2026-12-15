@@ -11,7 +11,6 @@
 
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/node.hpp>
-#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>

@@ -33,8 +33,8 @@
 #include <optional>
 #include <robin_hood.h>
 #include <set>
-#include <span>
 #include <source_location>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>

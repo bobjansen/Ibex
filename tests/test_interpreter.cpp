@@ -3694,8 +3694,7 @@ TEST_CASE("A case evaluates an arm only for the rows that take it", "[interprete
     CHECK(std::vector<std::int64_t>(v.begin(), v.end()) == std::vector<std::int64_t>{0, 7, 0});
 }
 
-TEST_CASE("A case over columns keeps the nulls of its arms and conditions",
-          "[interpreter][case]") {
+TEST_CASE("A case over columns keeps the nulls of its arms and conditions", "[interpreter][case]") {
     // Computed arms, so the case is assembled from evaluated columns: a null
     // in a taken arm is a null result, a null condition does not match, and
     // a case every row of which takes `else` is that arm, nulls included.
@@ -3709,14 +3708,14 @@ TEST_CASE("A case over columns keeps the nulls of its arms and conditions",
                      runtime::ValidityBitmap{true, true, false, true});
     registry.emplace("t", table);
 
-    auto result = runtime::interpret(
-        *require_ir("t[update { i = case { c => x + 0, else => x * 10 },"
-                    " d = case { c => y * 2.0, else => y + 0.0 },"
-                    " b = case { c => x > 1, else => y > 1.0 },"
-                    " ei = case { x > 100 => 0, else => x + 1 },"
-                    " eb = case { x > 100 => false, else => y > 1.0 },"
-                    " nc = case { x > 1 => y + 0.0, else => y * 10.0 } }];"),
-        registry);
+    auto result =
+        runtime::interpret(*require_ir("t[update { i = case { c => x + 0, else => x * 10 },"
+                                       " d = case { c => y * 2.0, else => y + 0.0 },"
+                                       " b = case { c => x > 1, else => y > 1.0 },"
+                                       " ei = case { x > 100 => 0, else => x + 1 },"
+                                       " eb = case { x > 100 => false, else => y > 1.0 },"
+                                       " nc = case { x > 1 => y + 0.0, else => y * 10.0 } }];"),
+                           registry);
     REQUIRE(result.has_value());
     const auto valid = [&](const char* name) {
         const auto* entry = result->find_entry(name);

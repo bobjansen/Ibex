@@ -11,6 +11,7 @@
 // declarations live in interpreter_internal.hpp.
 
 #include <ibex/format.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
@@ -52,6 +53,7 @@
 #include "interpreter_internal.hpp"
 #include "join_chunked_internal.hpp"
 #include "join_internal.hpp"
+#include "kernel_filter.hpp"
 #include "physical_executor_internal.hpp"
 #include "pipeline_executor_internal.hpp"
 #include "reshape_internal.hpp"
@@ -1218,11 +1220,109 @@ auto feeds_poison_breaker(const ir::Node& node) -> bool {
     return false;
 }
 
+/// A poison filter over a row-local predicate, chunk by chunk: a chunk in
+/// which nothing the predicate reads can be poisoned (no row state, no poison
+/// in the columns it reads, no `panic` in it) takes the ordinary chunk filter;
+/// any other goes through `filter_keeping_row_poison`. Chunks arrive in row
+/// order, so the first undecidable row an uncarried filter collects is the one
+/// a whole-table filter would.
+class ChunkedPoisonFilterOperator final : public Operator {
+   public:
+    ChunkedPoisonFilterOperator(OperatorPtr child, const ir::FilterNode& filter,
+                                const ScalarRegistry* scalars, const ExternRegistry* externs,
+                                const ExecutionContext& exec)
+        : child_(std::move(child)),
+          filter_(filter),
+          scalars_(scalars),
+          externs_(externs),
+          exec_(exec),
+          panics_(ir::contains_panic(filter.predicate())) {
+        std::vector<ir::ColumnRef> refs;
+        ir::collect_expr_columns(filter.predicate(), refs);
+        for (const auto& ref : refs) {
+            if (!ref.lexical) {
+                reads_.push_back(ref.name);
+            }
+        }
+    }
+
+    [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+        while (true) {
+            auto chunk_res = child_->next();
+            if (!chunk_res.has_value()) {
+                return std::unexpected(std::move(chunk_res.error()));
+            }
+            if (!chunk_res.value().has_value()) {
+                return schema_.release();
+            }
+            Chunk input = std::move(*chunk_res.value());
+            const auto identity = chunk_identity_of(input);
+            std::expected<Chunk, std::string> filtered;
+            if (may_be_poisoned(input)) {
+                const Table table = chunk_to_table(std::move(input));
+                const ColumnEvalCtx ctx{.scalars = scalars_,
+                                        .externs = externs_,
+                                        .window = std::nullopt,
+                                        .exec = &exec_};
+                auto kept = filter_keeping_row_poison(table, filter_.predicate(), ctx,
+                                                      filter_.carry_row_poison());
+                if (!kept.has_value()) {
+                    return std::unexpected(std::move(kept.error()));
+                }
+                filtered = table_to_chunk(std::move(*kept), identity);
+            } else {
+                filtered = kernel::filter_chunk(std::move(input), filter_.predicate(), scalars_,
+                                                externs_, kernel::FilterChunkRoute::Auto);
+            }
+            if (!filtered.has_value()) {
+                return std::unexpected(std::move(filtered.error()));
+            }
+            if (!filtered->columns.empty() && filtered->rows() == 0) {
+                schema_.hold(chunk_to_table(std::move(filtered.value())), identity);
+                continue;
+            }
+            schema_.emitted();
+            return std::optional<Chunk>{std::move(filtered.value())};
+        }
+    }
+
+   private:
+    [[nodiscard]] auto may_be_poisoned(const Chunk& chunk) const -> bool {
+        if (panics_ || !chunk.row_state.empty()) {
+            return true;
+        }
+        return std::ranges::any_of(chunk.columns, [&](const ColumnEntry& entry) {
+            return entry.validity.poisoned() &&
+                   std::ranges::find(reads_, entry.name) != reads_.end();
+        });
+    }
+
+    OperatorPtr child_;
+    const ir::FilterNode& filter_;
+    const ScalarRegistry* scalars_;
+    const ExternRegistry* externs_;
+    const ExecutionContext& exec_;
+    bool panics_;
+    std::vector<std::string> reads_;
+    SchemaCarrier schema_;
+};
+
 /// A filter that keeps the rows whose predicate is poisoned as row-poisoned
-/// rows: its input materialized, then `filter_keeping_row_poison`.
+/// rows. A row-local predicate streams (`ChunkedPoisonFilterOperator`); any
+/// other needs every row at once: its input materialized, then
+/// `filter_keeping_row_poison`.
 auto build_poison_filter(const ir::FilterNode& filter, const TableRegistry& registry,
                          const ScalarRegistry* scalars, const ExternRegistry* externs,
                          const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
+    if (is_row_local(filter.predicate())) {
+        auto child =
+            build_operator(*filter.children().front(), registry, scalars, externs, exec, nullptr);
+        if (!child.has_value()) {
+            return std::unexpected(std::move(child.error()));
+        }
+        return std::make_unique<ChunkedPoisonFilterOperator>(std::move(*child), filter, scalars,
+                                                             externs, exec);
+    }
     auto input = materialize_plan(*filter.children().front(), registry, scalars, externs, exec);
     if (!input.has_value()) {
         return std::unexpected(std::move(input.error()));
@@ -1594,8 +1694,8 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
     if (node.kind() == ir::NodeKind::CollectPoison && node.children().size() == 1) {
         // Collected chunk by chunk, so the operators below still stream.
         const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
-        auto child = build_operator(*node.children().front(), registry, scalars, externs, exec,
-                                    model_out);
+        auto child =
+            build_operator(*node.children().front(), registry, scalars, externs, exec, model_out);
         if (!child.has_value()) {
             return std::unexpected(std::move(child.error()));
         }

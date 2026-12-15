@@ -11,6 +11,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
+#include <ibex/runtime/env.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/poison_inject.hpp>
@@ -22,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <optional>
 #include <string>
@@ -69,6 +71,31 @@ auto poisoned_table(std::size_t n, const std::vector<std::uint32_t>& rows) -> ru
         runtime::Nullness(std::move(valid), runtime::poison::make(std::move(set)));
     return t;
 }
+
+/// Sets `IBEX_CHUNK_ROWS` for a scope and restores whatever was there.
+class ChunkGrainGuard {
+   public:
+    explicit ChunkGrainGuard(const std::string& grain) {
+        if (const char* value = std::getenv("IBEX_CHUNK_ROWS"); value != nullptr) {
+            saved_ = value;
+        }
+        runtime::set_env("IBEX_CHUNK_ROWS", grain);
+    }
+    ~ChunkGrainGuard() {
+        if (saved_.has_value()) {
+            runtime::set_env("IBEX_CHUNK_ROWS", *saved_);
+        } else {
+            runtime::unset_env("IBEX_CHUNK_ROWS");
+        }
+    }
+    ChunkGrainGuard(const ChunkGrainGuard&) = delete;
+    auto operator=(const ChunkGrainGuard&) -> ChunkGrainGuard& = delete;
+    ChunkGrainGuard(ChunkGrainGuard&&) = delete;
+    auto operator=(ChunkGrainGuard&&) -> ChunkGrainGuard& = delete;
+
+   private:
+    std::optional<std::string> saved_;
+};
 
 }  // namespace
 
@@ -328,6 +355,33 @@ TEST_CASE("a kept row's poison moves with it across morsels and chunks", "[poiso
     auto sorted = run(filtered + "[order { x desc }][select { x, y = x }];", registry);
     REQUIRE_FALSE(sorted.has_value());
     CHECK(sorted.error() == "panic: at " + b);
+}
+
+TEST_CASE("a streamed poison filter finds poison in a late chunk", "[poison][flow][filter]") {
+    // Small source chunks: the poison filter streams them, filtering each with
+    // the ordinary kernel until one carries poison or row state.
+    const ChunkGrainGuard grain("1000");
+
+    const std::size_t n = 50'000;
+    runtime::TableRegistry registry;
+    registry.emplace("t", poisoned_table(n, {40'000}));
+
+    // A poisoned column: the row is kept, poisoned, and reaches the result.
+    auto kept = run("t[filter p > 10][select { x }];", registry);
+    REQUIRE_FALSE(kept.has_value());
+    CHECK(kept.error() == "panic: p at 40000");
+    auto dropped = run("t[filter p > 10][filter x != 40000][select { x }];", registry);
+    REQUIRE(dropped.has_value());
+    CHECK(dropped->rows() == n - 12);
+
+    // Row state from a filter below reaches a filter that reads no poison.
+    const std::string late = "t[filter case { x == 40000 => panic(\"late\"), else => x > 2 }]";
+    auto carried = run(late + "[filter x > 5][select { x }];", registry);
+    REQUIRE_FALSE(carried.has_value());
+    CHECK(carried.error() == "panic: late");
+    auto gone = run(late + "[filter x > 5][filter x != 40000][select { x }];", registry);
+    REQUIRE(gone.has_value());
+    CHECK(gone->rows() == n - 7);
 }
 
 TEST_CASE("a panic nested in a field poisons only where it is reached", "[poison][flow][panic]") {
@@ -792,10 +846,12 @@ TEST_CASE("resample poisons the buckets that hold a poisoned row", "[poison][flo
     // A result carries whatever reads it later: an ordered call nested in an
     // expression reads only the buckets the filter keeps.
     const std::string nested = "[update { k = lag(s, 1, default = 0) + 1 }][select { k }];";
-    auto dropped = run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m != 2]" + nested);
+    auto dropped =
+        run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m != 2]" + nested);
     REQUIRE(dropped.has_value());
     CHECK(dropped->rows() == 3);
-    auto read = run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m == 2]" + nested);
+    auto read =
+        run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m == 2]" + nested);
     REQUIRE_FALSE(read.has_value());
     CHECK(read.error() == "panic: x is 2");
     // A poisoned group key decides the groups: collected.

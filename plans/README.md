@@ -66,6 +66,7 @@ in [correlation-and-duckdb-refresh.md](correlation-and-duckdb-refresh.md).
 
 | Plan | Notes |
 |---|---|
+| [poison-propagation-plan.md](poison-propagation-plan.md) | Proposed, 2026-12-14. Derive collection from local operator contracts (forward pass first, then typed row state) and verify the streaming paths assuming panics are rare. |
 | [streaming-pipelines-plan.md](streaming-pipelines-plan.md) | Proposal (2026-10-20): one worker takes one decode unit through the whole pipeline (probes, maps, per-worker sinks), for the 8-core idle and miss-cost gap measured on AWS. Records the q09 deadlock diagnosis of the (since deleted) `IBEX_PROBE_MORSELS` path. |
 | [in-subquery-plan.md](in-subquery-plan.md) | Proposal: `x in (table_expr)` / `!(x in …)` as semi / null-aware anti join — a sibling of `exists`; readability, not new queries |
 | [extern-series-arguments-plan.md](extern-series-arguments-plan.md) | Proposal: `Series<T>` as a first-class extern argument, starting with CSV null tokens |
@@ -95,13 +96,71 @@ in active plans to `plans/done/...` paths refer to that history.
   declared non-null column); `T?` in schemas, where an unmarked column is
   checked non-null; `sum` of no values is `0`; a call with no fallback and no
   proof is an error. Read it at
-  `git show e28d337f:plans/total-functions-plan.md`; the rules are SPEC.md
+  `git show 9293858b:plans/total-functions-plan.md`; the rules are SPEC.md
   §3.6 (nullability), §7.1 (defaults and proofs) and the `panic` section, the
   tests `test_no_answer.cpp`, `test_default.cpp`, `test_poison*.cpp` and
-  `tests/parity/cases/`. Left for their own work: `list_first` and the other
+  `tests/parity/cases/`.
+  **Retired with its main guarantee unmet.** The plan chose poison so that
+  success or failure would be a property of the query, not of the plan. What
+  landed carries poison only through the expression shapes
+  `ir::field_poison_rule` classifies; a `panic` anywhere else is collected
+  where it is computed (phase 1's eager rule): a field classed `Collects`, a
+  `panic` inside a non-row-local field's argument (except a `lag`/`lead`
+  default, an aggregate `coalesce` fallback and, since 2026-12-14, a
+  row-local argument of an aggregate in a grouped `update`, which is hoisted
+  into a hidden field: `ir::hoist_aggregate_arguments`), a `panic` beside an
+  aggregate in a grouped field (`sum(x) + case { .. panic .. }`), and a
+  `panic` in a `window`-clause field. Since 2026-12-14 these fail the same
+  way in every plan: an `update` that holds a `panic` is a rewrite barrier
+  (`ir::update_holds_panic`; R12 and probed-key restriction stop at it), so
+  the rows that reach an eagerly collected `panic` do not depend on the plan.
+  Since 2026-12-15 every pure row-local built-in carries poison (SPEC.md 2.7,
+  "Propagation"; `fill_null` reads its fallback only where its value is
+  null), and the barrier is `ir::update_collects_panic`: only an update
+  whose `panic` is collected where it is computed stops a rewrite.
+  The barrier is coarser than needed: it also stops R12 above a `panic` whose
+  poison would be carried (where moving the filter changes nothing), since
+  whether a consumer collects it is decided above the filter. Before the
+  barrier, R12 spared such a `panic` the rows a later filter drops, so a
+  query could succeed with rewrites and fail without them; those queries now
+  fail in both. Keys then started to be collected where their operator reads
+  them rather than where they are computed (`ir::CollectPoisonNode`, put
+  under the operator by `mark_poison_carrying`): grouped-update, `head`/`tail`
+  group, top-k and distinct keys, so a filter between the `panic` and the key
+  saves the query; and a sort leaves a row with a poisoned key unplaced
+  (`ir::kUnplacedColumn`, SPEC.md 7.1 "Sort keys"), so a filter after the
+  sort does too, in every plan (R1 moves it below the sort). A `select ... by`
+  key is carried (`aggregate_with_poisoned_keys`): the candidate groups'
+  results are poisoned and the row's own group is a row-poisoned, unplaced
+  row, so a filter on another key saves the query whether or not R18 moves it
+  below the aggregate; the key collector under it is conditional
+  (`CollectPoisonNode::when_any`), because whether a consumer can carry a
+  key depends on which keys turn out poisoned. Join keys are carried on a
+  side whose rows an inner, left, semi or anti equijoin keeps
+  (`join_expanding_keys` in runtime/poison_join.cpp turns such a row into
+  rows that may not exist, one per key of the other side it may equal; an
+  inner join's pair of poisoned keys is one unplaced row), so a filter after
+  the join saves the query whether or not pushdown moves it; other joins
+  collect the key where they read it. A join passes row poison on rather than
+  collecting it at its output. Still collected where computed: `resample`
+  keys and join predicate columns. `PARITY_NO_REWRITES` compares whether a
+  query fails, not which panic it reports.
+  A new expression shape falls back to `Collects` without notice. Since
+  2026-12-14 `PARITY_NO_REWRITES=1` (tests/parity/cases/README.md) checks that
+  each parity case has the same outcome without the rewrites that move
+  filters, limits and keys; it found head/tail/top-k collecting a filter's
+  poisoned rows eagerly (fixed), and it covers only the shapes the cases hold.
+  Also left: the invariant that poisoned rows only shrink through an
+  operator (the boundary check sees only poison that survives, not poison
+  that was lost); the panic error's context (column, operator, group key;
+  it is `panic: <message>` only); poison injection over files (the hook
+  poisons `Table { }` literals only, so not the e2e corpus, `examples/` or
+  the PDS-H/h2o queries); `corr_or_nan`'s removal, decided but not done (SPEC,
+  `ir::AggFunc::CorrOrNan`, `python/ibex/_lower.py`); `default =` on
+  `first_null`/`last_null`; `list_first` and the other
   list accessors (the list-columns plan, branch
-  `claude/confident-fermi-5du1wq`), poisoned join/group keys (a poisoned key
-  fails the query), and a word-wise null scan for the `T?` check.
+  `claude/confident-fermi-5du1wq`); poisoned join/group keys (a poisoned key
+  fails the query); and a word-wise null scan for the `T?` check.
 - **Retired 2026-11-10**: **native-int32-storage.md** — compact Int32
   backing for logically Int64 columns, opt-in through `IBEX_COMPACT_INT32=1`
   until 2026-11-12, when it became the only behaviour and the switch went.

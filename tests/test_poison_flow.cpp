@@ -14,6 +14,7 @@
 #include <ibex/runtime/env.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/ops.hpp>
 #include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/table_compare.hpp>
@@ -22,6 +23,7 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -1113,4 +1115,85 @@ TEST_CASE("a grouped coalesce is poisoned only by the argument that supplies it"
     // A panic fallback fires only where every argument before it is null.
     CHECK(query("8", "first(r, default = panic(\"no value\"))").has_value());
     CHECK_FALSE(query("0", "first(r, default = panic(\"no value\"))").has_value());
+}
+
+namespace {
+
+/// `{x, y}` and `{y, v}`, `right`'s `y` poisoned at its row 1 ("right key")
+/// or, with `poison_v`, its `v` instead ("right v").
+auto join_sides(bool poison_v) -> std::pair<runtime::Table, runtime::Table> {
+    runtime::Table left;
+    left.add_column("x", Column<std::int64_t>{1, 2, 3});
+    left.add_column("y", Column<std::int64_t>{1, 2, 3});
+    runtime::Table right;
+    right.add_column("y", Column<std::int64_t>{1, 2, 3});
+    right.add_column("v", Column<std::int64_t>{10, 20, 30});
+    runtime::ValidityBitmap valid(3, true);
+    valid.set(1, false);
+    runtime::PoisonSet set;
+    set.rows.push_back(1);
+    set.sites.push_back(runtime::intern_panic_site(poison_v ? "right v" : "right key"));
+    right.columns[poison_v ? 1 : 0].validity =
+        runtime::Nullness(std::move(valid), runtime::poison::make(std::move(set)));
+    return {std::move(left), std::move(right)};
+}
+
+}  // namespace
+
+TEST_CASE("a direct join collects what it does not carry", "[poison][join][entry]") {
+    // `join_tables` has no pass below it: the keys the join does not carry
+    // and a predicate's inputs are collected at the entry, by a collector,
+    // so strict mode (ibex_poison_strict_unit) passes and the user's panic is
+    // the error.
+    const std::vector<ir::JoinKey> on_y{ir::JoinKey{"y"}};
+    const auto [left, right] = join_sides(false);
+    for (const auto kind : {ir::JoinKind::Left, ir::JoinKind::Semi, ir::JoinKind::Anti}) {
+        INFO("kind " << static_cast<int>(kind));
+        auto result = runtime::join_tables(left, right, kind, on_y);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == "panic: right key");
+    }
+    SECTION("a match selection carries neither side's key") {
+        auto result = runtime::join_tables(left, right, ir::JoinKind::Inner, on_y, nullptr, nullptr,
+                                           {}, ir::NullMatch::Never, {}, ir::MatchSelection::First);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == "panic: right key");
+    }
+    SECTION("a predicate's input") {
+        const auto [l, r] = join_sides(true);
+        ir::Expr predicate{
+            .node = ir::CompareExpr{
+                .op = ir::CompareOp::Lt,
+                .left = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "x"}}),
+                .right = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = "v"}}),
+            }};
+        auto result = runtime::join_tables(l, r, ir::JoinKind::Inner, on_y, &predicate);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == "panic: right v");
+    }
+    SECTION("a predicate reads only the side it names") {
+        // Both sides hold `v`; the predicate reads `left(v)`, so the right
+        // side's poisoned `v` is carried, not collected.
+        auto [l, r] = join_sides(true);
+        l.add_column("v", Column<std::int64_t>{0, 0, 0});
+        const auto side_ref = [](const char* name, ir::JoinSide side) {
+            return ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = name, .side = side}});
+        };
+        ir::Expr predicate{.node = ir::CompareExpr{
+                               .op = ir::CompareOp::Lt,
+                               .left = side_ref("v", ir::JoinSide::Left),
+                               .right = side_ref("y", ir::JoinSide::Right),
+                           }};
+        const ir::JoinSuffixPolicy suffix{.present = true, .left = "", .right = "_r"};
+        auto result =
+            runtime::join_tables(l, r, ir::JoinKind::Inner, {}, &predicate, nullptr, suffix);
+        REQUIRE(result.has_value());
+        CHECK(result->rows() == 9);
+        const auto* v_r = result->find_entry("v_r");
+        REQUIRE(v_r != nullptr);
+        CHECK(v_r->validity.poisoned());
+    }
+    SECTION("through ops") {
+        CHECK_THROWS_WITH(ibex::ops::left_join(left, right, on_y), "panic: right key");
+    }
 }

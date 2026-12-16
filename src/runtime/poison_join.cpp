@@ -18,7 +18,6 @@
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
-#include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 
@@ -858,11 +857,11 @@ auto join_carrying_poison_columns(const Table& left, const Table& right, ir::Joi
         right_read.insert(key.right);
     }
     if (predicate != nullptr) {
-        std::vector<ir::ColumnRef> refs;
-        ir::collect_expr_columns(*predicate, refs);
-        for (const auto& ref : refs) {
-            left_read.insert(ref.name);
-            right_read.insert(ref.name);
+        for (auto& name : ir::join_predicate_reads(*predicate, 0)) {
+            left_read.insert(std::move(name));
+        }
+        for (auto& name : ir::join_predicate_reads(*predicate, 1)) {
+            right_read.insert(std::move(name));
         }
     }
     const bool right_out = kind != ir::JoinKind::Semi && kind != ir::JoinKind::Anti;

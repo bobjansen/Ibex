@@ -1,0 +1,6 @@
+// A left join does not carry a poisoned right key: it is collected where
+// the join reads it, below the join.
+let s = Table { x = [1, 2, 3], y = [1, 2, 3] };
+let k = Table { y = [1, 2, 3], v = [10, 20, 30] }[update { y = case { v == 20 => panic("right key"), else => y } }];
+
+(s left join k on y)[select { x }];

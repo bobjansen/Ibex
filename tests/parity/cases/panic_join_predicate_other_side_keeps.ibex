@@ -1,0 +1,8 @@
+// panic_join_predicate_other_side with the predicate reading the poisoned
+// right `v`: collected where the join reads it.
+let s = Table { x = [1, 2, 3], y = [1, 2, 3], v = [5, 5, 5] };
+let k = Table { y = [1, 2, 3], w = [10, 20, 30] }[update { v = case { w == 20 => panic("right v"), else => 0 } }];
+
+(s join k on left(y) == right(y) && left(v) > right(v) suffix { "", "_r" })
+ [select { x }]
+ [order { x asc }];

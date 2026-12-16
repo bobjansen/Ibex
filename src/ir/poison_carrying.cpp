@@ -500,6 +500,20 @@ auto carries_row_poison(const Node& node) -> bool;
 
 }  // namespace
 
+auto join_predicate_reads(const Expr& predicate, std::size_t side) -> std::vector<std::string> {
+    std::vector<ColumnRef> refs;
+    collect_expr_columns(predicate, refs);
+    const JoinSide own = side == 0 ? JoinSide::Left : JoinSide::Right;
+    std::vector<std::string> names;
+    for (const auto& ref : refs) {
+        if (!ref.lexical && (ref.side == JoinSide::Any || ref.side == own) &&
+            std::ranges::find(names, ref.name) == names.end()) {
+            names.push_back(ref.name);
+        }
+    }
+    return names;
+}
+
 auto guarded_field_expr(const UpdateNode& update, const FieldSpec& field, bool old_column) -> Expr {
     if (update.guard() == nullptr) {
         return field.expr;
@@ -747,6 +761,13 @@ auto carries_row_poison(const Node& node) -> bool {
 auto join_expands(const JoinNode& join) -> bool {
     return join_expands_poisoned_keys(join.kind(), join.predicate().has_value(), join.keys().size(),
                                       join.null_match(), join.expect(), join.take(), join.suffix());
+}
+
+/// The keys of child `index` that `join` does not carry, collected under it
+/// (SPEC.md 2.7, *Joins*).
+auto join_uncarried_keys(const JoinNode& join, std::size_t index) -> std::vector<std::string> {
+    return join_uncarried_keys(join.kind(), join.predicate().has_value(), join.keys(),
+                               join.null_match(), join.expect(), join.take(), join.suffix(), index);
 }
 
 /// What `mark` decided that `settle` reads, for one marking pass.
@@ -1014,8 +1035,12 @@ void mark(Node& node, const Allowed& allowed) {
             // or carries them (`settle`, `ir::join_expands_poisoned_keys`).
             mark_state().consumer_allowed.insert_or_assign(&node, allowed);
             if (join.predicate().has_value()) {
-                forbid_reads(*join.predicate(), left);
-                forbid_reads(*join.predicate(), right);
+                for (const auto& name : join_predicate_reads(*join.predicate(), 0)) {
+                    left.forbid(name);
+                }
+                for (const auto& name : join_predicate_reads(*join.predicate(), 1)) {
+                    right.forbid(name);
+                }
             }
             auto& children = node.mutable_children();
             if (children.size() == 2 && children[0] != nullptr && children[1] != nullptr) {
@@ -1491,6 +1516,14 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
         if (index == 0) {
             for (const auto& name : join_left_keys) {
                 poisoned.push_back(name);
+            }
+        }
+        if (node.kind() == NodeKind::Join) {
+            for (auto& name : join_uncarried_keys(node_cast<JoinNode>(node), index)) {
+                if (inputs[index].contains(name) &&
+                    std::ranges::find(poisoned, name) == poisoned.end()) {
+                    poisoned.push_back(std::move(name));
+                }
             }
         }
         // Unplaced rows reaching an operator that depends on where rows are.

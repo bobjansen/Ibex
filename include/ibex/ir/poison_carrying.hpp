@@ -95,6 +95,38 @@ struct PoisonPassStats {
            !expect.asserts_anything() && take == MatchSelection::All && !suffix.present;
 }
 
+/// The columns of input `side` (0 left, 1 right) that a join `predicate`
+/// reads, collected where the join reads them: each `left(name)` on the left,
+/// each `right(name)` on the right, and an unqualified name on both (only one
+/// side can hold it; a name both hold is an ambiguity the join rejects). A
+/// lexical `^name` is no column. Shared by the pass and `runtime::join_tables`.
+[[nodiscard]] auto join_predicate_reads(const Expr& predicate, std::size_t side)
+    -> std::vector<std::string>;
+
+/// The keys of input `side` (0 left, 1 right) that a join does not carry and
+/// so collects where it reads them: every key of a join that does not expand
+/// poisoned keys (`join_expands_poisoned_keys`), and the right keys of a
+/// left, semi or anti join that does. An inner join that expands carries
+/// both sides'. The pass collects them under the join; `runtime::join_tables`
+/// collects them for a caller that has no pass below it.
+[[nodiscard]] inline auto join_uncarried_keys(JoinKind kind, bool has_predicate,
+                                              const std::vector<JoinKey>& keys,
+                                              NullMatch null_match, const JoinExpect& expect,
+                                              MatchSelection take, const JoinSuffixPolicy& suffix,
+                                              std::size_t side) -> std::vector<std::string> {
+    if (join_expands_poisoned_keys(kind, has_predicate, keys.size(), null_match, expect, take,
+                                   suffix) &&
+        (side == 0 || kind == JoinKind::Inner)) {
+        return {};
+    }
+    std::vector<std::string> names;
+    names.reserve(keys.size());
+    for (const auto& key : keys) {
+        names.push_back(side == 0 ? key.left : key.right);
+    }
+    return names;
+}
+
 /// True when a predicate holds a `panic` whose poison its rule passes on
 /// (`FieldPoisonRule::Nested` or `Inspecting`): the filter evaluates it with
 /// its poison and decides each row by Kleene logic, so a row that a guard

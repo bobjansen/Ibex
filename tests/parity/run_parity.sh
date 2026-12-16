@@ -25,6 +25,10 @@ detect_cxx_std_flag() {
 
 CXX_STD_FLAG="$(detect_cxx_std_flag)"
 
+cxx_is_clang() {
+    "$CXX" --version 2>/dev/null | grep -qi clang
+}
+
 # Some upstream Clang + libstdc++ combinations (e.g. clang-18 in the
 # clang-werror CI job) reject <expected> unless __cpp_concepts is forced to
 # 202002L. CMake's ibex_compiler_options target carries this workaround (see
@@ -172,6 +176,51 @@ RUNNER_OBJ="$TMPDIR_WORK/structured_runner.o"
 "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" "${IBEX_INCS[@]}" \
     -c "$STRUCTURED_RUNNER" -o "$RUNNER_OBJ"
 
+# lld when one is installed: every case links the whole runtime statically,
+# which lld does about 8x faster than GNU ld (2.3 s -> 0.3 s a case, with
+# the sanitizers, measured 2026-12-16). Clang finds a versioned one
+# (`ld.lld-23`) only by path; g++ only a plain `ld.lld` on PATH. A probe
+# link with this run's flags picks the first that works; otherwise the
+# toolchain's own linker. PARITY_LINKER=default skips the search.
+LINKER_FLAGS=()
+linker_works() {
+    printf 'int main() { return 0; }\n' |
+        "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -x c++ - "$@" \
+            ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} -o "$TMPDIR_WORK/linker_probe" >/dev/null 2>&1
+}
+if [[ "${PARITY_LINKER:-}" != default ]]; then
+    if cxx_is_clang; then
+        while IFS= read -r lld; do
+            lld_path="$(command -v "$lld" || true)"
+            if [[ -n "$lld_path" ]] && linker_works --ld-path="$lld_path"; then
+                LINKER_FLAGS=(--ld-path="$lld_path")
+                break
+            fi
+        done < <(compgen -c ld.lld | sort -u | sort -rV)
+    elif command -v ld.lld >/dev/null 2>&1 && linker_works -fuse-ld=lld; then
+        LINKER_FLAGS=(-fuse-ld=lld)
+    fi
+fi
+rm -f "$TMPDIR_WORK/linker_probe"
+
+# A precompiled header of what every transpiled case includes, with clang:
+# a case is a few dozen lines, so its compile is almost all header parsing
+# (3.9 s -> 1.35 s a case; the header itself is built once, 3.7 s). The list
+# follows the emitter's includes; a header it misses is still parsed, only
+# slower. A header that fails to build leaves the plain compile.
+# PARITY_PCH=0 skips it. The effect cases compile with other include paths
+# and plugin headers, so they do not use it.
+PCH_FLAGS=()
+if [[ "${PARITY_PCH:-1}" != 0 ]] && cxx_is_clang; then
+    PCH_HEADER="$TMPDIR_WORK/parity_pch.hpp"
+    printf '%s\n' '#include <ibex/runtime/ops.hpp>' '#include <ibex/runtime/env.hpp>' \
+        '#include <ibex/runtime/extern_registry.hpp>' >"$PCH_HEADER"
+    if "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" "${IBEX_INCS[@]}" \
+        -x c++-header "$PCH_HEADER" -o "$PCH_HEADER.pch" >/dev/null 2>&1; then
+        PCH_FLAGS=(-include-pch "$PCH_HEADER.pch")
+    fi
+fi
+
 # One case: its messages go to $name.out / $name.err and its verdict to
 # $name.status (0 or 1), so cases can run side by side and be reported in order.
 run_case() {
@@ -208,9 +257,10 @@ run_case() {
             echo "    with a one-line reason (see cases/README.md)" >&2
             status=1
         elif ! "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" \
-            "${IBEX_INCS[@]}" -c "$cpp_file" -o "$TMPDIR_WORK/$name.o" ||
+            "${IBEX_INCS[@]}" ${PCH_FLAGS[@]+"${PCH_FLAGS[@]}"} -c "$cpp_file" -o "$TMPDIR_WORK/$name.o" ||
             ! "$CXX" "$TMPDIR_WORK/$name.o" "$RUNNER_OBJ" "${IBEX_LIBS[@]}" \
-                ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} -o "$bin_file"; then
+                ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} ${LINKER_FLAGS[@]+"${LINKER_FLAGS[@]}"} \
+                -o "$bin_file"; then
             echo "parity: $name failed to build" >&2
             status=1
         else
@@ -251,7 +301,17 @@ run_case() {
 
 # Cases run PARITY_JOBS at a time (each is a compile and a link, so it is the
 # build that decides the speed); their messages are printed in case order.
-PARITY_JOBS="${PARITY_JOBS:-4}"
+# Default: half the CPUs, at least 4 and at most 8. A case peaks under 1 GB
+# (0.4 GB compiling, 0.7 GB linking, with the sanitizers), so 8 stay well
+# inside a 16 GB box.
+cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)"
+default_jobs=$((cpus / 2))
+if ((default_jobs < 4)); then
+    default_jobs=4
+elif ((default_jobs > 8)); then
+    default_jobs=8
+fi
+PARITY_JOBS="${PARITY_JOBS:-$default_jobs}"
 case_names=()
 for case_file in "$CASES_DIR"/*.ibex; do
     name="$(basename "${case_file%.ibex}")"
@@ -287,22 +347,52 @@ EFFECT_INCS=("${IBEX_INCS[@]}" "-I$SCRIPT_DIR/plugins")
 if [[ -d "$FAST_FLOAT_INC" ]]; then
     EFFECT_INCS+=("-isystem" "$FAST_FLOAT_INC")
 fi
+# The files a case leaves in /tmp, by its name; a case whose name is a longer
+# one's prefix (`adbc_read`, `adbc_read_sink`) must not take the longer one's,
+# as the cases run side by side.
+EFFECT_NAMES=()
 if [[ -d "$EFFECT_CASES_DIR" ]]; then
     for case_file in "$EFFECT_CASES_DIR"/*.ibex; do
         [[ -e "$case_file" ]] || break
-        name="$(basename "${case_file%.ibex}")"
-        if [[ -n "${PARITY_CASE:-}" && "$name" != "$PARITY_CASE" ]]; then
-            continue
+        EFFECT_NAMES+=("$(basename "${case_file%.ibex}")")
+    done
+fi
+clean_effect_files() {
+    local name="$1" file other owned
+    for file in /tmp/ibex_parity_"$name"*; do
+        [[ -e "$file" ]] || continue
+        owned=1
+        for other in ${EFFECT_NAMES[@]+"${EFFECT_NAMES[@]}"}; do
+            if [[ "$other" != "$name" && "$other" == "$name"* &&
+                "$file" == /tmp/ibex_parity_"$other"* ]]; then
+                owned=0
+                break
+            fi
+        done
+        if ((owned)); then
+            rm -f "$file"
         fi
-        cpp_file="$TMPDIR_WORK/effect_$name.cpp"
-        bin_file="$TMPDIR_WORK/effect_$name.bin"
+    done
+}
+
+# One effect case: its messages go to effect_$name.out / .err and its verdict
+# to effect_$name.status, so cases run side by side, reported in order.
+run_effect_case() {
+    local case_file="$1"
+    local name
+    name="$(basename "${case_file%.ibex}")"
+    local cpp_file="$TMPDIR_WORK/effect_$name.cpp"
+    local bin_file="$TMPDIR_WORK/effect_$name.bin"
+    local status=0
+    {
         # A case that reads a database names the SQLite ADBC driver by placeholder:
         # the driver is wherever this build found it, and a build without it skips
         # the case rather than failing.
         if grep -q '@SQLITE_DRIVER@' "$case_file"; then
             if [[ -z "$SQLITE_DRIVER" || ! -f "$SQLITE_DRIVER" ]]; then
                 echo "parity skip: effect case $name (ADBC SQLite driver not found)"
-                continue
+                echo 0 >"$TMPDIR_WORK/effect_$name.status"
+                return
             fi
             sed "s#@SQLITE_DRIVER@#$SQLITE_DRIVER#g" "$case_file" >"$TMPDIR_WORK/effect_$name.ibex"
             case_file="$TMPDIR_WORK/effect_$name.ibex"
@@ -311,50 +401,83 @@ if [[ -d "$EFFECT_CASES_DIR" ]]; then
             2>"$TMPDIR_WORK/effect_$name.compile.err"; then
             echo "parity: effect case $name does not transpile —" >&2
             sed 's/^/    /' "$TMPDIR_WORK/effect_$name.compile.err" >&2
-            fail=1
-            continue
-        fi
-        # A program that includes adbc.hpp links the ADBC client library, the Arrow
-        # bridge and the driver manager (see scripts/ibex-build.sh).
-        EFFECT_LIBS=("${IBEX_LIBS[@]}")
-        if grep -q '#include "adbc.hpp"' "$cpp_file"; then
-            EFFECT_LIBS=("$BUILD_DIR/libs/adbc/libibex_adbc.a" "$BUILD_DIR/src/interop/libibex_interop.a"
-                "$BUILD_DIR/libs/adbc/libibex_adbc_driver_manager.a" "${IBEX_LIBS[@]}" -ldl)
-        fi
-        "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" "${EFFECT_INCS[@]}" "$cpp_file" \
-            "${EFFECT_LIBS[@]}" ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} -o "$bin_file"
-        rm -f /tmp/ibex_parity_"$name"*
-        if ! "$bin_file" >"$TMPDIR_WORK/effect_$name.compiled.out" 2>&1; then
-            echo "parity mismatch: effect case $name — the transpiled program failed:" >&2
-            sed 's/^/    /' "$TMPDIR_WORK/effect_$name.compiled.out" >&2
-            fail=1
-            rm -f /tmp/ibex_parity_"$name"* "$bin_file"
-            continue
-        fi
-        rm -f /tmp/ibex_parity_"$name"* "$bin_file"
-        if ! "${INTERPRET_ENV[@]}" "$IBEX_EVAL" "$case_file" --plugin-path "$BUILD_DIR/tools" \
-            >"$TMPDIR_WORK/effect_$name.interp.out" 2>&1; then
-            echo "parity: effect case $name — the interpreter failed:" >&2
-            sed 's/^/    /' "$TMPDIR_WORK/effect_$name.interp.out" >&2
-            fail=1
-            rm -f /tmp/ibex_parity_"$name"*
-            continue
-        fi
-        rm -f /tmp/ibex_parity_"$name"*
-        # The interpreter also prints each effect statement's own value (a sink's
-        # row count); the final table, from its `rows:` line on, is the result.
-        for side in interp compiled; do
-            sed -n '/^rows: /,$p' "$TMPDIR_WORK/effect_$name.$side.out" \
-                >"$TMPDIR_WORK/effect_$name.$side.table"
-        done
-        if ! diff -u "$TMPDIR_WORK/effect_$name.interp.table" "$TMPDIR_WORK/effect_$name.compiled.table"; then
-            echo "parity mismatch: effect case $name (interpreted vs transpiled)" >&2
-            fail=1
+            status=1
         else
-            echo "parity ok: effect case $name"
+            # A program that includes adbc.hpp links the ADBC client library, the
+            # Arrow bridge and the driver manager (see scripts/ibex-build.sh).
+            local effect_libs=("${IBEX_LIBS[@]}")
+            if grep -q '#include "adbc.hpp"' "$cpp_file"; then
+                effect_libs=("$BUILD_DIR/libs/adbc/libibex_adbc.a" "$BUILD_DIR/src/interop/libibex_interop.a"
+                    "$BUILD_DIR/libs/adbc/libibex_adbc_driver_manager.a" "${IBEX_LIBS[@]}" -ldl)
+            fi
+            if ! "$CXX" ${EXTRA_CXXFLAGS[@]+"${EXTRA_CXXFLAGS[@]}"} -std="$CXX_STD_FLAG" "${EFFECT_INCS[@]}" \
+                "$cpp_file" "${effect_libs[@]}" ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} \
+                ${LINKER_FLAGS[@]+"${LINKER_FLAGS[@]}"} -o "$bin_file"; then
+                echo "parity: effect case $name failed to build" >&2
+                status=1
+            else
+                clean_effect_files "$name"
+                if ! "$bin_file" >"$TMPDIR_WORK/effect_$name.compiled.out" 2>&1; then
+                    echo "parity mismatch: effect case $name — the transpiled program failed:" >&2
+                    sed 's/^/    /' "$TMPDIR_WORK/effect_$name.compiled.out" >&2
+                    status=1
+                    clean_effect_files "$name"
+                else
+                    clean_effect_files "$name"
+                    if ! "${INTERPRET_ENV[@]}" "$IBEX_EVAL" "$case_file" --plugin-path "$BUILD_DIR/tools" \
+                        >"$TMPDIR_WORK/effect_$name.interp.out" 2>&1; then
+                        echo "parity: effect case $name — the interpreter failed:" >&2
+                        sed 's/^/    /' "$TMPDIR_WORK/effect_$name.interp.out" >&2
+                        status=1
+                    else
+                        # The interpreter also prints each effect statement's own
+                        # value (a sink's row count); the final table, from its
+                        # `rows:` line on, is the result.
+                        local side
+                        for side in interp compiled; do
+                            sed -n '/^rows: /,$p' "$TMPDIR_WORK/effect_$name.$side.out" \
+                                >"$TMPDIR_WORK/effect_$name.$side.table"
+                        done
+                        if ! diff -u "$TMPDIR_WORK/effect_$name.interp.table" \
+                            "$TMPDIR_WORK/effect_$name.compiled.table"; then
+                            echo "parity mismatch: effect case $name (interpreted vs transpiled)" >&2
+                            status=1
+                        else
+                            echo "parity ok: effect case $name"
+                        fi
+                    fi
+                    clean_effect_files "$name"
+                fi
+            fi
+            rm -f "$bin_file"
         fi
+    } >"$TMPDIR_WORK/effect_$name.out" 2>"$TMPDIR_WORK/effect_$name.err"
+    echo "$status" >"$TMPDIR_WORK/effect_$name.status"
+}
+
+effect_names=()
+if [[ -d "$EFFECT_CASES_DIR" ]]; then
+    for case_file in "$EFFECT_CASES_DIR"/*.ibex; do
+        [[ -e "$case_file" ]] || break
+        name="$(basename "${case_file%.ibex}")"
+        if [[ -n "${PARITY_CASE:-}" && "$name" != "$PARITY_CASE" ]]; then
+            continue
+        fi
+        effect_names+=("$name")
+        while (($(jobs -rp | wc -l) >= PARITY_JOBS)); do
+            wait -n || true
+        done
+        run_effect_case "$case_file" &
     done
+    wait || true
 fi
+for name in ${effect_names[@]+"${effect_names[@]}"}; do
+    cat "$TMPDIR_WORK/effect_$name.out"
+    cat "$TMPDIR_WORK/effect_$name.err" >&2
+    if [[ "$(cat "$TMPDIR_WORK/effect_$name.status" 2>/dev/null || echo 1)" != 0 ]]; then
+        fail=1
+    fi
+done
 
 # Orphan markers (no matching case) are almost always a rename left half-done.
 for marker in "$CASES_DIR"/*.unsupported "$CASES_DIR"/*.fails "$CASES_DIR"/*.expected; do

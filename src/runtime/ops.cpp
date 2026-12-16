@@ -798,6 +798,10 @@ void print(const runtime::Table& t, std::ostream& out) {
     runtime::format_table(t, out);
 }
 
+void print(const runtime::ScalarValue& value, std::ostream& out) {
+    out << runtime::format_scalar(value) << '\n';
+}
+
 // ─── Expression builders ──────────────────────────────────────────────────────
 
 auto col_ref(std::string name) -> ir::Expr {

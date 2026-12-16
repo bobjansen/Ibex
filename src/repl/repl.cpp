@@ -812,24 +812,7 @@ auto bind_call_arguments(const std::string& callee, parser::CallExpr& call,
 }
 
 auto format_scalar(const runtime::ScalarValue& value) -> std::string {
-    return std::visit(
-        [](const auto& v) -> std::string {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, ibex::NullScalar>) {
-                return "null";
-            } else if constexpr (std::is_same_v<T, Date>) {
-                return runtime::format_date(v);
-            } else if constexpr (std::is_same_v<T, Timestamp>) {
-                return runtime::format_timestamp(v);
-            } else if constexpr (std::is_same_v<T, double>) {
-                return runtime::format_float_mixed(v);
-            } else if constexpr (std::is_same_v<T, DecimalValue>) {
-                return decimal::to_string(v);
-            } else {
-                return ibex::formatting::format("{}", v);
-            }
-        },
-        value);
+    return runtime::format_scalar(value);
 }
 
 auto build_builtin_tables() -> runtime::TableRegistry {
@@ -2674,18 +2657,6 @@ auto make_temp_table_name() -> std::string {
     return "_fn_tmp" + std::to_string(counter++);
 }
 
-auto column_name_from_expr(const parser::Expr& expr) -> std::optional<std::string> {
-    if (const auto* ident = std::get_if<parser::IdentifierExpr>(&expr.node)) {
-        return ident->name;
-    }
-    if (const auto* literal = std::get_if<parser::LiteralExpr>(&expr.node)) {
-        if (const auto* str_value = std::get_if<std::string>(&literal->value)) {
-            return *str_value;
-        }
-    }
-    return std::nullopt;
-}
-
 auto has_model_result(const runtime::ModelResult& model) -> bool {
     return !model.method.empty();
 }
@@ -3289,6 +3260,53 @@ auto eval_scalar_operator(const parser::Expr& node, const runtime::ScalarRegistr
     return runtime::evaluate_scalar_expr(*lowered, &operands, &externs);
 }
 
+/// Whether `expr` reads tables with `scalar(...)` and holds nothing else only
+/// the REPL can evaluate (a user function, an extern, a model accessor, a
+/// series): it is then lowered and run as a scalar `let`'s value is, with each
+/// read evaluated only where the expression reaches it
+/// (`eval_scalar_reads`). A read's table is the read's own business.
+auto is_shared_scalar_read_expr(const parser::Expr& expr, const FunctionRegistry& functions,
+                                const ExternDeclRegistry& extern_decls,
+                                const ColumnRegistry& columns) -> bool {
+    bool reads = false;
+    const auto eligible = [&](const auto& self, const parser::Expr& e) -> bool {
+        const auto child = [&](const parser::ExprPtr& c) { return c == nullptr || self(self, *c); };
+        return std::visit(
+            [&](const auto& node) -> bool {
+                using N = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<N, parser::LiteralExpr>) {
+                    return true;
+                } else if constexpr (std::is_same_v<N, parser::IdentifierExpr>) {
+                    return !columns.contains(node.name);
+                } else if constexpr (std::is_same_v<N, parser::CallExpr>) {
+                    if (node.callee == "scalar") {
+                        reads = true;
+                        return true;
+                    }
+                    return !is_repl_call(node, functions, extern_decls) &&
+                           std::ranges::all_of(node.args, child) &&
+                           std::ranges::all_of(node.named_args, [&](const parser::NamedArg& arg) {
+                               return child(arg.value);
+                           });
+                } else if constexpr (std::is_same_v<N, parser::CaseExpr>) {
+                    return child(node.selector) && child(node.else_value) &&
+                           std::ranges::all_of(node.arms, [&](const parser::CaseArm& arm) {
+                               return child(arm.condition) && child(arm.value);
+                           });
+                } else if constexpr (std::is_same_v<N, parser::UnaryExpr> ||
+                                     std::is_same_v<N, parser::GroupExpr>) {
+                    return child(node.expr);
+                } else if constexpr (std::is_same_v<N, parser::BinaryExpr>) {
+                    return child(node.left) && child(node.right);
+                } else {
+                    return false;
+                }
+            },
+            e.node);
+    };
+    return eligible(eligible, expr) && reads;
+}
+
 /// An expression on the runtime's engine, the one that evaluates cells and
 /// columns, so a statement means what the same expression means in a table.
 /// The parts only the REPL can evaluate (`is_repl_call`, or a `case` holding
@@ -3345,11 +3363,15 @@ auto eval_on_runtime(parser::Expr& expr, bool allow_series, runtime::TableRegist
         // only it can evaluate.
         const auto* call = std::get_if<parser::CallExpr>(&e.node);
         const bool series_literal = std::holds_alternative<parser::ArrayLiteralExpr>(e.node);
-        if (series_literal || (call != nullptr && is_repl_call(*call, functions, extern_decls)) ||
+        // Reads of tables, with nothing else the REPL alone evaluates, are
+        // one operand: its reads run only where it reaches them.
+        const bool shared = is_shared_scalar_read_expr(e, functions, extern_decls, columns);
+        if (shared || series_literal ||
+            (call != nullptr && is_repl_call(*call, functions, extern_decls)) ||
             (std::holds_alternative<parser::CaseExpr>(e.node) &&
              contains_repl_call(e, functions, extern_decls))) {
             std::string name = "__repl_operand_" + std::to_string(swapped.size());
-            if (allow_series && (call != nullptr || series_literal)) {
+            if (allow_series && !shared && (call != nullptr || series_literal)) {
                 auto value = eval_expr_value(e, tables, lazy_tables, scalars, columns, models,
                                              functions, compile_time_lists, extern_decls, externs);
                 if (!value) {
@@ -3485,6 +3507,83 @@ auto eval_scalar_on_runtime(parser::Expr& expr, runtime::TableRegistry& tables,
     return std::get<runtime::ScalarValue>(std::move(*value));
 }
 
+auto build_lower_context(const runtime::TableRegistry& tables, const LazyTableRegistry& lazy_tables,
+                         const runtime::ScalarRegistry& scalars, const ColumnRegistry& columns,
+                         const ModelRegistry& models, const FunctionRegistry& functions,
+                         const CompileTimeListRegistry& compile_time_lists,
+                         const ExternDeclRegistry& extern_decls) -> parser::LowerContext;
+
+/// A scalar expression over `scalar(...)` reads (`is_shared_scalar_read_expr`),
+/// lowered as a scalar `let`'s value is (`parser::lower_scalar_reads`) and run
+/// by the runtime (`runtime::evaluate_with_scalar_sources`): a read is
+/// evaluated only where the expression reaches it. Its table is the REPL's to
+/// evaluate, lazy bindings and all, and keeps its poison: the extraction
+/// collects only what it reads (SPEC.md 7.1, "Bindings").
+auto eval_scalar_reads(parser::Expr& expr, runtime::TableRegistry& tables,
+                       LazyTableRegistry& lazy_tables, runtime::ScalarRegistry& scalars,
+                       ColumnRegistry& columns, ModelRegistry& models,
+                       const FunctionRegistry& functions,
+                       CompileTimeListRegistry& compile_time_lists,
+                       const ExternDeclRegistry& extern_decls,
+                       const runtime::ExternRegistry& externs)
+    -> std::expected<runtime::ScalarValue, std::string> {
+    parser::LowerContext context = build_lower_context(
+        tables, lazy_tables, scalars, columns, models, functions, compile_time_lists, extern_decls);
+    int counter = 0;
+    auto lowered = parser::lower_scalar_reads(expr, context, counter);
+    if (!lowered.has_value()) {
+        return std::unexpected("internal: no scalar() read to lower");
+    }
+    if (!*lowered) {
+        return std::unexpected(std::move(lowered->error()));
+    }
+    const ir::DeferredScalarBinding& binding = **lowered;
+    // The tables read, in the order lowering made the sources, each
+    // evaluated in place.
+    const auto read_tables = parser::scalar_read_tables(expr);
+    std::vector<runtime::LazyScalarSource> sources;
+    sources.reserve(read_tables.size());
+    for (std::size_t i = 0; i < read_tables.size(); ++i) {
+        const auto& source = binding.sources[i];
+        parser::Expr& table_expr = *read_tables[i];
+        sources.push_back(runtime::LazyScalarSource{
+            .name = source.tmp_name,
+            .null = source.null,
+            .evaluate = [&] -> std::expected<runtime::ScalarValue, std::string> {
+                auto table = [&] {
+                    const KeepPoisonOf keep_poison(table_expr);
+                    return eval_table_expr(table_expr, tables, lazy_tables, scalars, columns,
+                                           models, functions, compile_time_lists, extern_decls,
+                                           externs);
+                }();
+                if (!table) {
+                    return std::unexpected(table.error());
+                }
+                // A row that may not exist, or whose place is unknown, decides
+                // which row is read.
+                if (auto error = runtime::collect_columns_poison(
+                        *table, {ir::kRowPoisonColumn, ir::kUnplacedColumn}, false)) {
+                    return std::unexpected(std::move(*error));
+                }
+                runtime::clear_row_state(*table);
+                // One-argument form: the table has exactly one column, and an
+                // empty one is null (SPEC 5.7 / 12.2).
+                if (!source.column.has_value() && table->columns.size() != 1) {
+                    return std::unexpected("scalar(<table>): table must have exactly one column");
+                }
+                const std::string column =
+                    source.column.value_or(source.column ? "" : table->columns.front().name);
+                if (auto error = runtime::collect_columns_poison(*table, {column}, false)) {
+                    return std::unexpected(std::move(*error));
+                }
+                return runtime::extract_scalar_or(
+                    *table, column, /*zero_rows_is_null=*/!source.column.has_value(),
+                    source.fallback ? &*source.fallback : nullptr, &scalars, &externs);
+            }});
+    }
+    return runtime::evaluate_with_scalar_sources(binding.value, sources, &scalars, &externs);
+}
+
 auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                       LazyTableRegistry& lazy_tables, runtime::ScalarRegistry& scalars,
                       ColumnRegistry& columns, ModelRegistry& models,
@@ -3493,6 +3592,12 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                       const ExternDeclRegistry& extern_decls,
                       const runtime::ExternRegistry& externs)
     -> std::expected<runtime::ScalarValue, std::string> {
+    // Reads of tables go where a scalar `let`'s go: lowered as one, run on
+    // the runtime, each read only where the expression reaches it.
+    if (is_shared_scalar_read_expr(expr, functions, extern_decls, columns)) {
+        return eval_scalar_reads(expr, tables, lazy_tables, scalars, columns, models, functions,
+                                 compile_time_lists, extern_decls, externs);
+    }
     // Only a call that needs the REPL, or a `case` holding one (its arms stay
     // lazy, so an extern in an arm not taken never runs), is evaluated here;
     // anything else goes to the runtime whole.
@@ -3580,119 +3685,6 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
         call != nullptr && is_repl_call(*call, functions, extern_decls)) {
         if (is_model_scalar_accessor(call->callee)) {
             return eval_model_scalar_accessor(*call, models);
-        }
-        if (call->callee == "scalar") {
-            if (call->args.size() != 1 && call->args.size() != 2) {
-                return std::unexpected("scalar() expects (table) or (table, column)");
-            }
-            // `default =` takes what lowering takes, checked before anything is
-            // evaluated: a literal (a negated number too), `null` or
-            // `panic("..")` (parser::try_build_deferred_scalar_binding).
-            for (const auto& named : call->named_args) {
-                if (named.name != "default" || named.value == nullptr) {
-                    return std::unexpected("scalar() takes no '" + named.name + " =' argument");
-                }
-                const parser::Expr& given = *named.value;
-                const auto* given_call = std::get_if<parser::CallExpr>(&given.node);
-                const bool is_null = given_call != nullptr && given_call->callee == "__null" &&
-                                     given_call->args.empty() && given_call->named_args.empty();
-                if (!parser::ir_literal_from_ast(given).has_value() &&
-                    !parser::negated_literal_from_ast(given).has_value() && !is_null &&
-                    !parser::panic_message_from_ast(given).has_value()) {
-                    return std::unexpected(
-                        "scalar()'s 'default =' must be a literal, null or panic(\"..\")");
-                }
-            }
-            // The table keeps its poison: the extraction collects only what it
-            // reads (SPEC.md 7.1, "Bindings").
-            auto table = [&] {
-                const KeepPoisonOf keep_poison(*call->args[0]);
-                return eval_table_expr(*call->args[0], tables, lazy_tables, scalars, columns,
-                                       models, functions, compile_time_lists, extern_decls,
-                                       externs);
-            }();
-            if (!table) {
-                return std::unexpected(table.error());
-            }
-            // A row that may not exist, or whose place is unknown, decides
-            // which row is read.
-            if (auto error = runtime::collect_columns_poison(
-                    *table, {ir::kRowPoisonColumn, ir::kUnplacedColumn}, false)) {
-                return std::unexpected(std::move(*error));
-            }
-            runtime::clear_row_state(*table);
-            // One-argument form: the table must have exactly one column, and an
-            // empty result yields null (SPEC 5.7 / 12.2) rather than erroring.
-            std::string column_name;
-            const bool one_arg = call->args.size() == 1;
-            if (one_arg) {
-                if (table->columns.size() != 1) {
-                    return std::unexpected("scalar(<table>): table must have exactly one column");
-                }
-                column_name = table->columns.front().name;
-            } else {
-                auto named = column_name_from_expr(*call->args[1]);
-                if (!named.has_value()) {
-                    return std::unexpected("scalar() column must be identifier or string");
-                }
-                column_name = std::move(*named);
-            }
-            if (auto error = runtime::collect_columns_poison(*table, {column_name}, false)) {
-                return std::unexpected(std::move(*error));
-            }
-            // `default = d`: the value for a table with no row.
-            const auto defaulted = std::ranges::find_if(
-                call->named_args,
-                [](const parser::NamedArg& named) { return named.name == "default"; });
-            // A default of the wrong type is an error whether or not the
-            // table has a row: the data must not decide that.
-            if (defaulted != call->named_args.end() && table->rows() != 0) {
-                const auto* given = std::get_if<parser::CallExpr>(&defaulted->value->node);
-                const bool panics = given != nullptr && given->callee == "panic";
-                const bool null_default = given != nullptr && given->callee == "__null";
-                if (!panics && !null_default) {
-                    auto value = eval_scalar_expr(*defaulted->value, tables, lazy_tables, scalars,
-                                                  columns, models, functions, compile_time_lists,
-                                                  extern_decls, externs);
-                    if (!value) {
-                        return std::unexpected(value.error());
-                    }
-                    if (auto fit = runtime::fit_scalar_default(table.value(), column_name,
-                                                               std::move(*value));
-                        !fit) {
-                        return std::unexpected(fit.error());
-                    }
-                }
-            }
-            if (defaulted != call->named_args.end() && table->rows() == 0) {
-                const auto* given = std::get_if<parser::CallExpr>(&defaulted->value->node);
-                if (given != nullptr && given->callee == "panic" && given->args.size() == 1) {
-                    const auto* lit = std::get_if<parser::LiteralExpr>(&given->args[0]->node);
-                    const auto* message =
-                        lit != nullptr ? std::get_if<std::string>(&lit->value) : nullptr;
-                    return std::unexpected(
-                        runtime::panic_error(message != nullptr ? *message : ""));
-                }
-                if (given != nullptr && given->callee == "__null" && given->args.empty()) {
-                    // `default = null`: the column's null.
-                    return runtime::fit_scalar_default(
-                        table.value(), column_name,
-                        runtime::ScalarValue{NullScalar{ScalarKind::Int}});
-                }
-                auto value =
-                    eval_scalar_expr(*defaulted->value, tables, lazy_tables, scalars, columns,
-                                     models, functions, compile_time_lists, extern_decls, externs);
-                if (!value) {
-                    return std::unexpected(value.error());
-                }
-                return runtime::fit_scalar_default(table.value(), column_name, std::move(*value));
-            }
-            auto scalar = runtime::extract_scalar(table.value(), column_name,
-                                                  /*zero_rows_is_null=*/one_arg);
-            if (!scalar) {
-                return std::unexpected(scalar.error());
-            }
-            return scalar.value();
         }
         if (functions.contains(call->callee)) {
             auto value = eval_function_call(*call, tables, lazy_tables, scalars, columns, models,

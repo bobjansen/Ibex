@@ -1378,6 +1378,37 @@ TEST_CASE("emitter: a deferred scalar step runs where it is, not before the othe
                    "_ibex_scalars.insert_or_assign(\"k\", ibex::ops::eval_scalar_with_sources("));
 }
 
+TEST_CASE("emitter: a program whose value is a scalar prints that scalar", "[codegen]") {
+    ir::Builder b;
+    auto table = make_source(b, "earlier.csv");
+    ir::DeferredScalarBinding binding;
+    binding.name = "__ibex_statement_1";
+    binding.value = ir::Expr{.node = ir::Literal{.value = std::int64_t{42}}};
+
+    codegen::Emitter::Script script;
+    codegen::Emitter::Script::Step step;
+    step.kind = codegen::Emitter::Script::Step::Kind::DeferredScalar;
+    step.deferred = &binding;
+    script.steps.push_back(std::move(step));
+    // A table statement before the scalar is not the program's value.
+    script.result = table.get();
+    script.result_scalar = binding.name;
+
+    codegen::Emitter::Config config;
+    config.runtime_scalar_names = {binding.name};
+    std::ostringstream oss;
+    codegen::Emitter emitter;
+    emitter.emit(oss, script, config);
+    const auto out = oss.str();
+    CHECK(contains(out, "ibex::ops::print(_ibex_scalars.at(\"__ibex_statement_1\"));"));
+    CHECK_FALSE(contains(out, "ibex::ops::print(ibex::ops::checked_result("));
+
+    // A table entry point has a table to return, and a scalar is not one.
+    config.table_entry_point = true;
+    std::ostringstream entry;
+    CHECK_THROWS(codegen::Emitter{}.emit(entry, script, config));
+}
+
 TEST_CASE("emitter: a resource is a variable, aliased, passed to calls and released", "[codegen]") {
     ir::Builder b;
     auto open = b.extern_call("open", {ir::Expr{ir::Literal{std::string("file:x")}}});

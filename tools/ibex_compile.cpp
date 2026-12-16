@@ -164,9 +164,10 @@ using EmitterScript = ibex::codegen::Emitter::Script;
 /// statement index, so merge them back by that index (each statement has three
 /// slots: the bindings its expression needs, the statement itself, and the release
 /// of a name it rebinds). `scalars` carries the deferred `scalar(<table>)` lets,
-/// which run at their own statement; a function body has none.
-auto build_script(ibex::parser::ScriptPlan& plan, ibex::parser::ScalarBindingSet* scalars)
-    -> EmitterScript {
+/// which run at their own statement, and a last statement's scalar value (of
+/// `statement_count` statements); a function body has none.
+auto build_script(ibex::parser::ScriptPlan& plan, ibex::parser::ScalarBindingSet* scalars,
+                  std::size_t statement_count = 0) -> EmitterScript {
     using Step = EmitterScript::Step;
     std::vector<std::pair<std::size_t, Step>> ordered;
     for (std::size_t i = 0; i < plan.preamble.size(); ++i) {
@@ -217,6 +218,17 @@ auto build_script(ibex::parser::ScriptPlan& plan, ibex::parser::ScalarBindingSet
                 (resource.kind == ibex::parser::ResourceStep::Kind::Unbind ? 2U : 1U),
             std::move(step));
     }
+    // The last statement's scalar is the program's value; one before it is
+    // checked, not run, as a table statement before the last is.
+    std::optional<std::string> result_scalar;
+    if (scalars != nullptr && !scalars->statement_positions.empty() &&
+        scalars->statement_positions.back() + 1 == statement_count) {
+        Step step;
+        step.kind = Step::Kind::DeferredScalar;
+        step.deferred = &scalars->statements.back();
+        result_scalar = scalars->statements.back().name;
+        ordered.emplace_back((scalars->statement_positions.back() * 4) + 1, std::move(step));
+    }
     if (scalars != nullptr) {
         for (std::size_t i = 0; i < scalars->deferred.size(); ++i) {
             Step step;
@@ -232,7 +244,8 @@ auto build_script(ibex::parser::ScriptPlan& plan, ibex::parser::ScalarBindingSet
         script.steps.push_back(std::move(entry.second));
     }
     script.result = plan.result.get();
-    script.result_binding = plan.result_binding;
+    script.result_binding = result_scalar.has_value() ? std::nullopt : plan.result_binding;
+    script.result_scalar = std::move(result_scalar);
     script.return_call = plan.return_call.get();
     script.return_expr = plan.return_expr.has_value() ? &*plan.return_expr : nullptr;
     return script;
@@ -405,13 +418,18 @@ auto run(int argc, char** argv) -> int {
     // cannot be one query plus constants: it is lowered as a whole script and
     // emitted in statement order. Everything else keeps the single-plan path.
     std::optional<ibex::parser::ScriptPlan> script_plan;
-    auto scripted = ibex::parser::lower_script(*program);
+    // A statement whose value is a scalar is a scalar binding's to run, and
+    // the program's last one is its value.
+    const auto& scalar_positions = scalar_bindings->statement_positions;
+    const bool scalar_value =
+        !scalar_positions.empty() && scalar_positions.back() + 1 == program->statements.size();
+    auto scripted = ibex::parser::lower_script(*program, {}, {}, false, scalar_positions);
     if (!scripted.has_value() && scripted.error().no_answer) {
         std::cerr << "ibex_compile: " << scripted.error().message << "\n";
         return 1;
     }
     if (scripted.has_value() &&
-        (!scripted->sinks.empty() ||
+        (!scalar_positions.empty() || !scripted->sinks.empty() ||
          std::ranges::any_of(scripted->preamble_binds,
                              [](const auto& bind) { return bind.has_value(); }) ||
          std::ranges::any_of(scripted->shared_bindings, [](const auto& binding) {
@@ -446,6 +464,9 @@ auto run(int argc, char** argv) -> int {
         // The script orders its deferred scalars itself, among its other steps.
         for (const auto& binding : scalar_bindings->deferred) {
             config.runtime_scalar_names.push_back(binding.name);
+        }
+        if (scalar_value) {
+            config.runtime_scalar_names.push_back(scalar_bindings->statements.back().name);
         }
     } else {
         if (poison_literals) {
@@ -505,7 +526,7 @@ auto run(int argc, char** argv) -> int {
         return 0;
     }
 
-    auto script = build_script(*script_plan, &*scalar_bindings);
+    auto script = build_script(*script_plan, &*scalar_bindings, program->statements.size());
     for (auto& fn : script_plan->functions) {
         auto built = build_function(*fn);
         if (!built) {

@@ -2381,6 +2381,21 @@ class Lowerer {
             }
             if (std::holds_alternative<ExprStmt>(stmt)) {
                 const auto& expr_stmt = std::get<ExprStmt>(stmt);
+                // A statement whose value is a scalar is the caller's to run
+                // (`ScalarBindingSet::statements`). Its reads' tables are
+                // lowered for the no-answer check, as a scalar `let`'s are.
+                if (kProgram && scalar_statements_.contains(position)) {
+                    for (const auto& read : scalar_reads(*expr_stmt.expr)) {
+                        if (read.call->args.empty()) {
+                            continue;
+                        }
+                        if (auto plan = lower_expr(*read.call->args.front()); plan.has_value()) {
+                            discarded_exprs_.push_back(std::move(plan.value()));
+                        }
+                    }
+                    scalar_value_ = position + 1 == statements.size();
+                    continue;
+                }
                 // The last statement of a function that does not return a table
                 // is its value: a connection, or a scalar.
                 if (function_ != nullptr && position + 1 == statements.size() &&
@@ -2479,8 +2494,14 @@ class Lowerer {
         }
         // A program that ends in an effect (`adbc::close(db);`) has no table to
         // give: that is fine when it did something, and an error when it did not.
+        // A program whose last statement is a scalar gives that, not the
+        // table of a statement before it.
+        if (scalar_value_ && last_expr) {
+            discarded_exprs_.push_back(std::move(last_expr));
+        }
         const bool did_something = !sinks.empty() || !preamble_calls_.empty() ||
-                                   !shared_bindings_.empty() || !resource_steps_.empty();
+                                   !shared_bindings_.empty() || !resource_steps_.empty() ||
+                                   scalar_value_;
         if (!last_expr && return_call_ == nullptr && !return_expr_.has_value() &&
             (function_ != nullptr || !did_something)) {
             return std::unexpected(LowerError{.message = "no expression to lower"});
@@ -2507,6 +2528,10 @@ class Lowerer {
             .return_expr = std::move(return_expr_),
             .functions = {},
             .discarded = std::move(discarded_exprs_)};
+    }
+
+    void set_scalar_statements(std::span<const std::size_t> positions) {
+        scalar_statements_ = {positions.begin(), positions.end()};
     }
 
     auto lower_script(const Program& program) -> ScriptPlanResult {
@@ -7428,6 +7453,10 @@ class Lowerer {
     std::vector<std::optional<CallBind>> preamble_binds_;
     /// Table expressions a later statement replaced as the script's value.
     std::vector<ir::NodePtr> discarded_exprs_;
+    /// The program's statements whose value is a scalar (`lower_script`'s
+    /// `scalar_statements`), and whether the last one is.
+    robin_hood::unordered_set<std::size_t> scalar_statements_;
+    bool scalar_value_ = false;
     std::size_t synthetic_counter_ = 0;
     std::optional<ResourceFunctions> resource_functions_;
     /// Names bound to a fitted model (`let m = df[model { ... }]`), as of the
@@ -7511,8 +7540,8 @@ auto lower(const Program& program) -> LowerResult {
 }
 
 auto lower_script(const Program& program, const ir::SourceSchemas& reader_schemas,
-                  std::span<const Program* const> prelude, bool assume_unknown_present)
-    -> ScriptPlanResult {
+                  std::span<const Program* const> prelude, bool assume_unknown_present,
+                  std::span<const std::size_t> scalar_statements) -> ScriptPlanResult {
     auto effects = analyze_effects(program);
     if (!effects.has_value()) {
         return std::unexpected(LowerError{.message = effects.error().format()});
@@ -7533,6 +7562,7 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
             lowerer.collect_declaration(stmt);
         }
     }
+    lowerer.set_scalar_statements(scalar_statements);
     auto lowered = lowerer.lower_script(program);
     if (!lowered.has_value()) {
         return lowered;
@@ -7728,6 +7758,15 @@ auto scalar_reads(const Expr& value) -> std::vector<ScalarRead> {
             ScalarRead{.call = &std::get<CallExpr>(at.node), .conditional = conditional});
     });
     return reads;
+}
+
+auto scalar_read_tables(Expr& value) -> std::vector<Expr*> {
+    std::vector<Expr*> tables;
+    walk_scalar_reads(value, false, [&](Expr& at, bool) {
+        auto& call = std::get<CallExpr>(at.node);
+        tables.push_back(call.args.empty() ? nullptr : call.args.front().get());
+    });
+    return tables;
 }
 
 auto replace_scalar_reads(const Expr& value, std::span<const std::string> names) -> ExprPtr {

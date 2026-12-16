@@ -543,6 +543,8 @@ struct ChainStep {
     -> runtime::Table;
 
 void print(const runtime::Table& t, std::ostream& out = std::cout);
+/// A program's scalar value, as the REPL prints a statement's.
+void print(const runtime::ScalarValue& value, std::ostream& out = std::cout);
 /// Collection of a statement's result: throws `panic: <message>` when a
 /// poisoned value reaches it, and returns the table otherwise.
 auto checked_result(runtime::Table t) -> runtime::Table;

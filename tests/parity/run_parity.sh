@@ -432,11 +432,17 @@ run_effect_case() {
                     else
                         # The interpreter also prints each effect statement's own
                         # value (a sink's row count); the final table, from its
-                        # `rows:` line on, is the result.
+                        # `rows:` line on, is the result. A program whose value
+                        # is a scalar prints it as its last line.
                         local side
                         for side in interp compiled; do
-                            sed -n '/^rows: /,$p' "$TMPDIR_WORK/effect_$name.$side.out" \
-                                >"$TMPDIR_WORK/effect_$name.$side.table"
+                            if grep -q '^rows: ' "$TMPDIR_WORK/effect_$name.compiled.out"; then
+                                sed -n '/^rows: /,$p' "$TMPDIR_WORK/effect_$name.$side.out" \
+                                    >"$TMPDIR_WORK/effect_$name.$side.table"
+                            else
+                                tail -n 1 "$TMPDIR_WORK/effect_$name.$side.out" \
+                                    >"$TMPDIR_WORK/effect_$name.$side.table"
+                            fi
                         done
                         if ! diff -u "$TMPDIR_WORK/effect_$name.interp.table" \
                             "$TMPDIR_WORK/effect_$name.compiled.table"; then

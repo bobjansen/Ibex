@@ -1,0 +1,4 @@
+// A statement naming a scalar `let` gives the scalar, not a table of that name.
+let t = Table { x = [1, 2, 3] };
+let n = scalar(t[filter x == 2], x) + 40;
+n;

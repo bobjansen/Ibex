@@ -8,11 +8,14 @@
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
+#include <ibex/runtime/table_format.hpp>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -2899,6 +2902,30 @@ auto capture_script_stderr(std::string_view source, ibex::runtime::ExternRegistr
     return text;
 }
 
+/// Runs `source` with planner reporting on; returns what it wrote to stdout,
+/// and in `planner` its `planner:` line.
+auto capture_script_stdout(std::string_view source, ibex::runtime::ExternRegistry& registry,
+                           std::string& planner) -> std::string {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("ibex_stdout_capture_" + std::to_string(current_process_id()) + ".txt");
+    planner = capture_planner_line(source, registry);
+    ibex::repl::ReplConfig config;
+    config.persistent_history = false;
+    std::fflush(stdout);
+    const int saved = duplicate_file_descriptor(file_descriptor(stdout));
+    REQUIRE(std::freopen(path.string().c_str(), "w", stdout) != nullptr);
+    const bool ok = ibex::repl::execute_script(source, registry, config);
+    std::fflush(stdout);
+    REQUIRE(replace_file_descriptor(saved, file_descriptor(stdout)) != -1);
+    static_cast<void>(close_file_descriptor(saved));
+    std::ifstream in{path};
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::filesystem::remove(path);
+    INFO(text);
+    REQUIRE(ok);
+    return text;
+}
+
 /// A lazy `customer`-like source of `rows` rows: `c_custkey` = 1..rows (unique,
 /// with footer min/max as a Parquet reader reports them) and `c_group`, which
 /// the key determines.
@@ -3257,6 +3284,50 @@ let threshold = scalar(t[filter x == 3], x) - scalar(t[filter x == 2], x);
 read_path("chosen")[filter a > threshold, select { n = count() }];
 )";
         CHECK(capture_planner_line(source, registry) == "planner: whole-script");
+    }
+
+    SECTION("conditional scalar reads give what the statement path gives") {
+        // Each read below that is not reached would fail on its default; a
+        // `case` has its arms' common type. The whole-script planner and a
+        // session running one statement at a time agree.
+        const std::vector<std::string> statements = {
+            "extern fn read_path(path: String) -> DataFrame from \"fake.hpp\";",
+            "let t = Table { x = [1, 2, 3], f = [1.0, 2.0, 3.0] };",
+            "let ka = case { scalar(t[filter x == 3], x) == 3 => 10, "
+            "else => scalar(t[filter x > 5], x, default = panic(\"unreached\")) };",
+            "let kb = true || scalar(t[filter x > 5], x, default = panic(\"unreached\")) == 1;",
+            "let kc = coalesce(scalar(t[filter x == 1], x), "
+            "scalar(t[filter x > 5], x, default = panic(\"unreached\")));",
+            "let kd = case { true => scalar(t[filter x == 1], x), "
+            "else => scalar(t[filter x == 2], f) };",
+            "read_path(\"chosen\")[filter a == 1, "
+            "update { pa = ^ka, pb = ^kb, pc = ^kc, pd = ^kd }];",
+        };
+        std::string source;
+        for (const auto& statement : statements) {
+            source += statement + "\n";
+        }
+        ibex::runtime::ExternRegistry registry;
+        std::vector<std::string> paths;
+        register_sources(registry, paths);
+        std::string planner;
+        const auto whole = capture_script_stdout(source, registry, planner);
+        CHECK(planner == "planner: whole-script");
+
+        ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+        ibex::repl::ExecutionResult last;
+        for (const auto& statement : statements) {
+            last = session.execute(statement);
+            INFO(statement << " -> " << last.error);
+            REQUIRE(last.ok);
+        }
+        REQUIRE(last.table.has_value());
+        const auto* pd = std::get_if<ibex::Column<double>>(last.table->find("pd"));
+        REQUIRE(pd != nullptr);
+        CHECK((*pd)[0] == 1.0);
+        std::ostringstream rendered;
+        ibex::runtime::format_table(*last.table, rendered);
+        CHECK(whole == rendered.str());
     }
 
     SECTION("deferred scalar expression") {
@@ -4493,6 +4564,47 @@ TEST_CASE("ReplSession: REPL-only parts of a scalar compose with the runtime's o
     CHECK(ticks == 0);
     CHECK(std::get<std::int64_t>(value("case { 1 < 2 => tick() + 1, else => 7 };")) == 2);
     CHECK(ticks == 1);
+}
+
+TEST_CASE("ReplSession: a scalar() read runs only where its expression reaches it",
+          "[repl][session][scalar]") {
+    // A statement or `let` reading tables is lowered and run as a script's
+    // scalar `let` is: each `default = panic(..)` below fails its read if it
+    // runs, and a `case` has its arms' common type, whichever arm is taken.
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    REQUIRE(session.execute("let t = Table { x = [1, 2, 3], f = [1.0, 2.0, 3.0] };").ok);
+    const std::string never = "scalar(t[filter x > 5], x, default = panic(\"reached\"))";
+    const auto value = [&](const std::string& src) -> ibex::runtime::ScalarValue {
+        auto r = session.execute(src);
+        INFO(src << " -> " << r.error);
+        REQUIRE(r.ok);
+        REQUIRE(r.scalar.has_value());
+        return *r.scalar;
+    };
+    for (const std::string& lead : {std::string{}, std::string{"let v = "}}) {
+        const auto run = [&](const std::string& expr) {
+            if (lead.empty()) {
+                return value(expr + ";");
+            }
+            REQUIRE(session.execute(lead + expr + ";").ok);
+            return value("v;");
+        };
+        CHECK(std::get<std::int64_t>(run("case { scalar(t[filter x == 3], x) == 3 => 10, "
+                                         "else => " +
+                                         never + " }")) == 10);
+        CHECK(std::get<bool>(run("false && " + never + " == 1")) == false);
+        CHECK(std::get<bool>(run("true || " + never + " == 1")) == true);
+        CHECK(std::get<std::int64_t>(run("coalesce(scalar(t[filter x == 1], x), " + never + ")")) ==
+              1);
+        CHECK(std::get<std::int64_t>(
+                  run("fill_null(scalar(t[filter x == 2], x), " + never + ")")) == 2);
+        CHECK(std::get<double>(run("case { true => scalar(t[filter x == 1], x), else => "
+                                   "scalar(t[filter x == 2], f) }")) == 1.0);
+    }
+    const auto reached = session.execute("case { true => " + never + ", else => 0 };");
+    REQUIRE_FALSE(reached.ok);
+    CHECK_THAT(reached.error, Catch::Matchers::ContainsSubstring("reached"));
 }
 
 TEST_CASE("ReplSession: a null scalar records the type it was made with",

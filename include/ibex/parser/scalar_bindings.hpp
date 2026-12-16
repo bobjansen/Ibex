@@ -49,6 +49,12 @@ struct ScalarBindingSet {
     /// -- `lower_script` lowers the call -- so only the names are recorded, for a
     /// consumer to know they are runtime scalars.
     std::vector<std::string> extern_calls;
+    /// Expression statements whose value is a scalar (`n;`, `scalar(t, x) + 1;`),
+    /// each a binding named `__ibex_statement_<position>`, and their statement
+    /// indexes, parallel. A compiled program gives its last statement's value,
+    /// so it runs only one that is last; `lower_script` skips them all.
+    std::vector<ir::DeferredScalarBinding> statements;
+    std::vector<std::size_t> statement_positions;
 };
 
 [[nodiscard]] inline auto is_scalar_cast_name(std::string_view callee) -> bool {
@@ -165,28 +171,25 @@ struct ScalarBindingSet {
     return std::nullopt;
 }
 
-/// The source a `scalar(...)` read of binding `name` evaluates, its value
-/// landing under `tmp`: the table's plan (kept to the column read), the column,
-/// and the `default =` fallback, whose syntax and type are checked here.
-[[nodiscard]] inline auto build_scalar_source(const std::string& name, const CallExpr& read,
-                                              LowerContext& ctx, std::string tmp)
+/// The source a `scalar(...)` read evaluates, its value landing under `tmp`: the table's plan (kept
+/// to the column read), the column, and the `default =` fallback, whose syntax and type are checked
+/// here.
+[[nodiscard]] inline auto build_scalar_source(const CallExpr& read, LowerContext& ctx,
+                                              std::string tmp)
     -> std::expected<ir::DeferredScalarSource, std::string> {
     const CallExpr* scalar_call = &read;
     if (scalar_call->args.empty() || scalar_call->args.size() > 2) {
-        return std::unexpected("scalar let '" + name +
-                               "': scalar() expects (table) or (table, column)");
+        return std::unexpected("scalar() expects (table) or (table, column)");
     }
     auto plan = lower_expr(*scalar_call->args[0], ctx);
     if (!plan.has_value()) {
-        return std::unexpected("scalar let '" + name +
-                               "': scalar() argument is not a table: " + plan.error().message);
+        return std::unexpected("scalar() argument is not a table: " + plan.error().message);
     }
     std::optional<std::string> column;
     if (scalar_call->args.size() == 2) {
         column = ast_column_name(*scalar_call->args[1]);
         if (!column.has_value()) {
-            return std::unexpected("scalar let '" + name +
-                                   "': scalar() column must be an identifier or string");
+            return std::unexpected("scalar() column must be an identifier or string");
         }
     }
 
@@ -195,8 +198,7 @@ struct ScalarBindingSet {
     std::optional<ir::Expr> fallback;
     for (const auto& named : scalar_call->named_args) {
         if (named.name != "default" || named.value == nullptr) {
-            return std::unexpected("scalar let '" + name + "': scalar() takes no '" + named.name +
-                                   " =' argument");
+            return std::unexpected("scalar() takes no '" + named.name + " =' argument");
         }
         const Expr& given = *named.value;
         if (auto lit = ir_literal_from_ast(given); lit.has_value()) {
@@ -209,8 +211,7 @@ struct ScalarBindingSet {
             } else if (auto* d = std::get_if<double>(&magnitude.value)) {
                 *d = -*d;
             } else {
-                return std::unexpected("scalar let '" + name +
-                                       "': only a number can be negated in 'default ='");
+                return std::unexpected("only a number can be negated in 'default ='");
             }
             fallback = ir::Expr{.node = std::move(magnitude)};
         } else if (const auto* call = std::get_if<CallExpr>(&given.node);
@@ -224,8 +225,7 @@ struct ScalarBindingSet {
             fallback = ir::Expr{.node = std::move(lowered)};
         } else {
             return std::unexpected(
-                "scalar let '" + name +
-                "': scalar()'s 'default =' must be a literal, null or panic(\"..\")");
+                "scalar()'s 'default =' must be a literal, null or panic(\"..\")");
         }
     }
 
@@ -243,10 +243,9 @@ struct ScalarBindingSet {
             fallback.has_value() ? std::get_if<ir::Literal>(&fallback->node) : nullptr;
         literal != nullptr && field != nullptr && field->type.has_value() &&
         !default_fits_column(*literal, *field->type)) {
-        return std::unexpected("scalar let '" + name +
-                               "': scalar(): the default must have the column's type");
+        return std::unexpected("scalar(): the default must have the column's type");
     }
-    std::optional<NullScalar> null = field != nullptr ? null_of_field(*field) : std::nullopt;
+    const std::optional<NullScalar> null = field != nullptr ? null_of_field(*field) : std::nullopt;
 
     // `scalar(t, c)` reads only `c`: the plan keeps only it, so the other
     // columns' poison is not collected (SPEC.md 7.1, "Bindings").
@@ -277,13 +276,12 @@ struct ScalarBindingSet {
                                     .null = null};
 }
 
-/// A `let name = <value>` whose value reads tables with `scalar(...)`
-/// (`scalar_reads`), anywhere in a scalar expression: each read becomes a
-/// source, and the rest of the expression the binding's residual over their
-/// values. Nullopt when `value` reads none; an error when a read is malformed.
-[[nodiscard]] inline auto try_build_deferred_scalar_binding(const std::string& name,
-                                                            const Expr& value, LowerContext& ctx,
-                                                            int& counter)
+/// A scalar expression that reads tables with `scalar(...)` (`scalar_reads`),
+/// anywhere in it: each read becomes a source, and the rest of the expression
+/// the binding's residual over their values (`name` left empty). Nullopt when
+/// `value` reads none; an error when a read is malformed. The REPL evaluates a
+/// scalar statement through this too, so it reads tables as a `let` does.
+[[nodiscard]] inline auto lower_scalar_reads(const Expr& value, LowerContext& ctx, int& counter)
     -> std::optional<std::expected<ir::DeferredScalarBinding, std::string>> {
     using Ret = std::expected<ir::DeferredScalarBinding, std::string>;
     const auto reads = scalar_reads(value);
@@ -291,12 +289,12 @@ struct ScalarBindingSet {
         return std::nullopt;
     }
     ir::DeferredScalarBinding binding;
-    binding.name = name;
     std::vector<std::string> names;
     names.reserve(reads.size());
+    binding.sources.reserve(reads.size());
     for (const auto& read : reads) {
         names.push_back("__ibex_scalar_src_" + std::to_string(counter++));
-        auto source = build_scalar_source(name, *read.call, ctx, names.back());
+        auto source = build_scalar_source(*read.call, ctx, names.back());
         if (!source) {
             return Ret{std::unexpected(std::move(source.error()))};
         }
@@ -304,10 +302,26 @@ struct ScalarBindingSet {
     }
     auto residual = lower_value_expr(*replace_scalar_reads(value, names), ctx);
     if (!residual) {
-        return Ret{std::unexpected("scalar let '" + name + "': " + residual.error().message)};
+        return Ret{std::unexpected(std::move(residual.error().message))};
     }
     binding.value = std::move(*residual);
     return Ret{std::move(binding)};
+}
+
+/// `let name = <value>` over `scalar(...)` reads (`lower_scalar_reads`).
+[[nodiscard]] inline auto try_build_deferred_scalar_binding(const std::string& name,
+                                                            const Expr& value, LowerContext& ctx,
+                                                            int& counter)
+    -> std::optional<std::expected<ir::DeferredScalarBinding, std::string>> {
+    auto binding = lower_scalar_reads(value, ctx, counter);
+    if (binding.has_value()) {
+        if (*binding) {
+            (*binding)->name = name;
+        } else {
+            binding->error() = "scalar let '" + name + "': " + binding->error();
+        }
+    }
+    return binding;
 }
 
 // Walk a program's top-level statements and classify every scalar `let`.
@@ -358,6 +372,61 @@ struct ScalarBindingSet {
         }
     }
 
+    // The names bound to a scalar so far: a statement naming one is a scalar.
+    robin_hood::unordered_set<std::string> scalar_names;
+    // An expression statement whose value is a scalar. Not one that is an
+    // effect (a sink, an extern or resource `fn` call, a model accessor) or a
+    // table: `lower_script` runs or lowers those.
+    const auto scalar_statement = [&](const Expr& value, std::size_t position)
+        -> std::expected<std::optional<ir::DeferredScalarBinding>, std::string> {
+        const std::string name = "__ibex_statement_" + std::to_string(position);
+        if (const auto* ident = std::get_if<IdentifierExpr>(&value.node)) {
+            if (!scalar_names.contains(ident->name)) {
+                return std::nullopt;
+            }
+            auto lowered = lower_value_expr(value, lower_ctx);
+            if (!lowered) {
+                return std::unexpected(lowered.error().message);
+            }
+            ir::DeferredScalarBinding binding;
+            binding.name = name;
+            binding.value = std::move(*lowered);
+            return binding;
+        }
+        if (const auto* call = std::get_if<CallExpr>(&value.node);
+            call != nullptr &&
+            (scalar_externs.contains(call->callee) || lower_ctx.functions.contains(call->callee) ||
+             lower_ctx.table_externs.contains(call->callee) ||
+             lower_ctx.sink_externs.contains(call->callee) ||
+             ir::is_model_table_accessor(call->callee) ||
+             ir::is_model_scalar_accessor(call->callee))) {
+            return std::nullopt;
+        }
+        if (std::holds_alternative<ArrayLiteralExpr>(value.node) ||
+            std::holds_alternative<StreamExpr>(value.node) ||
+            resource_functions.first_call(value).has_value() ||
+            lower_expr(value, lower_ctx).has_value()) {
+            return std::nullopt;
+        }
+        if (auto deferred =
+                try_build_deferred_scalar_binding(name, value, lower_ctx, deferred_counter);
+            deferred.has_value()) {
+            if (!deferred->has_value()) {
+                return std::unexpected(std::move(deferred->error()));
+            }
+            return std::move(deferred->value());
+        }
+        auto lowered = lower_value_expr(value, lower_ctx);
+        if (!lowered) {
+            // Not a scalar either: `lower_script` says what it is not.
+            return std::nullopt;
+        }
+        ir::DeferredScalarBinding binding;
+        binding.name = name;
+        binding.value = std::move(*lowered);
+        return binding;
+    };
+
     for (std::size_t position = 0; position < program.statements.size(); ++position) {
         const auto& stmt = program.statements[position];
         if (std::holds_alternative<ExternDecl>(stmt)) {
@@ -368,11 +437,24 @@ struct ScalarBindingSet {
             collect_declaration(stmt);
             continue;
         }
+        if (const auto* expr_stmt = std::get_if<ExprStmt>(&stmt)) {
+            auto binding = scalar_statement(*expr_stmt->expr, position);
+            if (!binding) {
+                return std::unexpected(std::move(binding.error()));
+            }
+            if (binding->has_value()) {
+                out.statements.push_back(std::move(**binding));
+                out.statement_positions.push_back(position);
+            }
+            continue;
+        }
 
         const auto* let_stmt = std::get_if<LetStmt>(&stmt);
         if (let_stmt == nullptr) {
             continue;
         }
+        // Rebound: a scalar again only if classified one below.
+        scalar_names.erase(let_stmt->name);
 
         // Stream lets are never scalar; let the full lowering phase validate them.
         if (std::holds_alternative<StreamExpr>(let_stmt->value->node)) {
@@ -388,6 +470,7 @@ struct ScalarBindingSet {
             const auto kind = lower_ctx.functions.at(fn_call->callee)->return_type.kind;
             if (kind != Type::Kind::DataFrame && kind != Type::Kind::TimeFrame) {
                 out.extern_calls.push_back(let_stmt->name);
+                scalar_names.insert(let_stmt->name);
             }
             lower_ctx.lexical_names.insert(let_stmt->name);
             continue;
@@ -400,6 +483,7 @@ struct ScalarBindingSet {
                                     ir::is_model_scalar_accessor(accessor->callee))) {
             if (ir::is_model_scalar_accessor(accessor->callee)) {
                 out.extern_calls.push_back(let_stmt->name);
+                scalar_names.insert(let_stmt->name);
             }
             lower_ctx.lexical_names.insert(let_stmt->name);
             continue;
@@ -432,6 +516,7 @@ struct ScalarBindingSet {
             }
             out.deferred.push_back(std::move(deferred->value()));
             out.deferred_positions.push_back(position);
+            scalar_names.insert(let_stmt->name);
             lower_ctx.lexical_names.insert(let_stmt->name);
             continue;
         }
@@ -442,6 +527,7 @@ struct ScalarBindingSet {
             call != nullptr && scalar_externs.contains(call->callee) &&
             !lower_ctx.functions.contains(call->callee)) {
             out.extern_calls.push_back(let_stmt->name);
+            scalar_names.insert(let_stmt->name);
             lower_ctx.lexical_names.insert(let_stmt->name);
             continue;
         }
@@ -485,6 +571,7 @@ struct ScalarBindingSet {
         binding.value = std::move(*value);
         out.deferred.push_back(std::move(binding));
         out.deferred_positions.push_back(position);
+        scalar_names.insert(let_stmt->name);
         lower_ctx.lexical_names.insert(let_stmt->name);
     }
 

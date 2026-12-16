@@ -153,7 +153,16 @@ void Emitter::emit(std::ostream& out, const Script& script, const Config& config
     resource_vars_.clear();
     model_vars_.clear();
     const std::string result_var = emit_script_steps(script);
-    if (result_var.empty()) {
+    if (script.result_scalar.has_value()) {
+        if (config.table_entry_point) {
+            throw std::runtime_error("ibex_compile: the program's value is a scalar, not a table");
+        }
+        const std::string value =
+            "_ibex_scalars.at(\"" + escape_string(*script.result_scalar) + "\")";
+        if (config.print_result) {
+            out << "    ibex::ops::print(" << value << ");\n";
+        }
+    } else if (result_var.empty()) {
         // The script ends in an effect (`adbc::close(db);`): there is no table to
         // print or return.
         if (config.table_entry_point) {

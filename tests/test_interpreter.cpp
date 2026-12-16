@@ -3576,6 +3576,30 @@ TEST_CASE("a scalar let evaluates a scalar() read only where its expression reac
     CHECK_THAT(undecided.error(), Catch::Matchers::ContainsSubstring("reached"));
 }
 
+TEST_CASE("an expression statement is a scalar where its value is one", "[interpreter][scalar]") {
+    // Statement 2 names a scalar, 4 reads a table, 6 names `n` once it is a
+    // table again; 3, 5 and 6 are tables.
+    const auto program = require_program(
+        "let t = Table { x = [1, 2, 3] };\n"
+        "let n = scalar(t[filter x == 2], x);\n"
+        "n;\n"
+        "t[filter x > 1];\n"
+        "scalar(t[filter x == 3], x) + n;\n"
+        "let n = t[filter x > 2];\n"
+        "n;");
+    auto set = parser::collect_scalar_binding_set(program);
+    REQUIRE(set.has_value());
+    CHECK(set->statement_positions == std::vector<std::size_t>{2, 4});
+    REQUIRE(set->statements.size() == 2);
+    runtime::ScalarRegistry scalars;
+    REQUIRE(runtime::materialize_deferred_scalar_bindings(set->deferred, {}, scalars, nullptr)
+                .has_value());
+    REQUIRE(runtime::materialize_deferred_scalar_bindings(set->statements, {}, scalars, nullptr)
+                .has_value());
+    CHECK(std::get<std::int64_t>(scalars.at("__ibex_statement_2")) == 2);
+    CHECK(std::get<std::int64_t>(scalars.at("__ibex_statement_4")) == 5);
+}
+
 TEST_CASE("a condition that decides which scalar() read runs is evaluated once",
           "[interpreter][scalar]") {
     // The condition is evaluated to decide the branch, then stands as its

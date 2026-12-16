@@ -227,10 +227,17 @@ using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 /// sources' schemas (a preflight): the no-answer check then takes a column no
 /// schema describes to be never null, so it reports only what cannot depend on
 /// data it has not read.
+///
+/// `scalar_statements` are the indexes of the program's expression statements
+/// whose value is a scalar (`ScalarBindingSet::statement_positions`), which the
+/// caller runs: they are skipped, and when the last statement is one the plan
+/// has no `result`.
 [[nodiscard]] auto lower_script(const Program& program,
                                 const ir::SourceSchemas& reader_schemas = {},
                                 std::span<const Program* const> prelude = {},
-                                bool assume_unknown_present = false) -> ScriptPlanResult;
+                                bool assume_unknown_present = false,
+                                std::span<const std::size_t> scalar_statements = {})
+    -> ScriptPlanResult;
 
 /// Lower a single expression with an external context.
 [[nodiscard]] auto lower_expr(const Expr& expr, LowerContext& context) -> LowerResult;
@@ -272,6 +279,9 @@ struct ScalarRead {
 
 /// The reads of `value`, in evaluation order.
 [[nodiscard]] auto scalar_reads(const Expr& value) -> std::vector<ScalarRead>;
+/// The table each of `value`'s `scalar_reads` reads (its first argument), in
+/// the same order, to evaluate in place.
+[[nodiscard]] auto scalar_read_tables(Expr& value) -> std::vector<Expr*>;
 
 /// A copy of `value` with its `scalar_reads` replaced, in order, by the
 /// lexical names `names` (one each).

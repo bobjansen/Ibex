@@ -146,6 +146,9 @@ class Emitter {
         std::vector<Step> steps;
         const ir::Node* result = nullptr;
         std::optional<std::string> result_binding;
+        /// A program whose last statement is a scalar (`scalar(t, x) + 1;`): the
+        /// scalar its DeferredScalar step binds, printed in place of a table.
+        std::optional<std::string> result_scalar;
         /// A function whose value is not a table: the call that is its value, or
         /// the expression (a name, a literal). Otherwise `result` is the value.
         const ir::Node* return_call = nullptr;

@@ -13,6 +13,7 @@
 #include <ibex/parser/parser.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/ops.hpp>
 #include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_compare.hpp>
@@ -27,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -714,4 +716,165 @@ TEST_CASE("a poisoned row's index is built for a repeated pattern, within its bu
         // Its chain (4 bytes a row) fits; its ten hashes do not.
         CHECK(drain_with(left_with(5), right, ir::JoinKind::Inner, keys, 4000 + 60).tried == 5000);
     }
+}
+
+namespace {
+
+/// `p`, a lazy source: `x` = 0..299 999, decoded in units of 50 000 rows,
+/// so the probe side reaches the join as six chunks. Decoding unit
+/// `fail_unit` fails.
+class ProbeUnitReader final : public runtime::LazySourceReader {
+   public:
+    static constexpr std::size_t kRows = 50000;
+    static constexpr std::size_t kUnits = 6;
+
+    explicit ProbeUnitReader(std::size_t fail_unit) : fail_unit_(fail_unit) {}
+
+    auto decode_units() -> std::vector<runtime::SourceUnit> override {
+        std::vector<runtime::SourceUnit> units;
+        units.reserve(kUnits);
+        for (std::size_t u = 0; u < kUnits; ++u) {
+            units.push_back({.start = u * kRows, .rows = kRows});
+        }
+        return units;
+    }
+
+    auto decode(const std::vector<std::string>& /*names*/, const runtime::Selection* selection,
+                const runtime::SourceUnit* unit, const runtime::ExecutionContext& /*exec*/)
+        -> std::expected<runtime::Table, std::string> override {
+        const runtime::SourceUnit whole{.start = 0, .rows = kRows * kUnits};
+        if (unit == nullptr) {
+            unit = &whole;
+        }
+        if (unit->start / kRows == fail_unit_) {
+            return std::unexpected("unit " + std::to_string(fail_unit_) + " failed");
+        }
+        Column<std::int64_t> x;
+        x.reserve(unit->rows);
+        for (std::size_t row = unit->start; row < unit->start + unit->rows; ++row) {
+            if (selection == nullptr || std::ranges::find(*selection, row) != selection->end()) {
+                x.push_back(static_cast<std::int64_t>(row));
+            }
+        }
+        runtime::Table out;
+        out.logical_rows = x.size();
+        out.add_column("x", std::move(x));
+        return out;
+    }
+
+   private:
+    std::size_t fail_unit_;
+};
+
+struct ProbeSources {
+    runtime::TableRegistry registry;
+    runtime::DeferredScanRegistry deferred;
+};
+
+/// `p` (`ProbeUnitReader`), and `d`, the build side: `y` 0 and 1.
+auto probe_sources(std::size_t fail_unit = ProbeUnitReader::kUnits) -> ProbeSources {
+    ProbeSources out;
+    runtime::Table schema;
+    schema.add_column("x", Column<std::int64_t>{});
+    auto lazy = std::make_shared<runtime::LazyTable>(
+        std::move(schema), ProbeUnitReader::kRows * ProbeUnitReader::kUnits,
+        [fail_unit] -> std::expected<runtime::LazySourceReaderPtr, std::string> {
+            return runtime::LazySourceReaderPtr{std::make_unique<ProbeUnitReader>(fail_unit)};
+        });
+    out.deferred.emplace("p", runtime::DeferredScan{.lazy = std::move(lazy),
+                                                    .conjuncts = {},
+                                                    .demand = {"x"},
+                                                    .demand_all = false,
+                                                    .key_column = {},
+                                                    .filter = nullptr});
+    runtime::Table d;
+    d.add_column("y", Column<std::int64_t>{0, 1});
+    d.add_column("v", Column<std::int64_t>{10, 20});
+    out.registry.emplace("d", std::move(d));
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("a join streams a probe side whose last rows hold poisoned keys",
+          "[poison][join][probe]") {
+    // `q`'s last row has a poisoned key; its other rows' keys are `x % 3`,
+    // and the build side has keys 0 and 1. The probe chunks without poison
+    // take the ordinary streaming join and reach the result one by one; the
+    // poisoned one comes last and fails it. Gathering the probe side first
+    // delivers every clean row as one chunk.
+    const auto sources = probe_sources();
+    std::string kind;
+    std::size_t clean_rows = 0;
+    SECTION("inner") {
+        kind = "join";
+        clean_rows = 200000;
+    }
+    SECTION("left") {
+        kind = "left join";
+        clean_rows = 299999;
+    }
+    SECTION("semi") {
+        kind = "semi join";
+        clean_rows = 200000;
+    }
+    SECTION("anti") {
+        kind = "anti join";
+        clean_rows = 99999;
+    }
+    const auto plan = lower_query(
+        "let q = p[update { y = case { x == 299999 => panic(\"last row\"), else => x % 3 } }];\n"
+        "(q " +
+        kind + " d on y);");
+    const runtime::ExecutionContext exec{.deferred_scans = &sources.deferred,
+                                         .execution_profile = nullptr};
+    std::vector<std::size_t> sizes;
+    auto result = runtime::interpret_chunks(
+        *plan, sources.registry, nullptr, nullptr, exec,
+        [&](const runtime::Table& chunk) -> std::expected<void, std::string> {
+            sizes.push_back(chunk.rows());
+            return {};
+        });
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == "panic: last row");
+    CHECK(sizes.size() == ProbeUnitReader::kUnits);
+    CHECK(std::ranges::fold_left(sizes, std::size_t{0}, std::plus{}) == clean_rows);
+}
+
+TEST_CASE("a streamed probe side's poisoned rows still join every build row",
+          "[poison][join][probe]") {
+    // The chunk kept for the poison path is joined against the whole build
+    // side: a filter that drops the poisoned row's matches leaves the result
+    // the clean rows' alone.
+    const auto sources = probe_sources();
+    const auto plan = lower_query(
+        "let q = p[update { y = case { x == 299999 => panic(\"last row\"), else => x % 3 } }];\n"
+        "(q join d on y)[filter x + v != 299999 + v][select { n = count(), s = sum(v) }];");
+    const runtime::ExecutionContext exec{.deferred_scans = &sources.deferred,
+                                         .execution_profile = nullptr};
+    auto result = runtime::interpret(*plan, sources.registry, nullptr, nullptr, nullptr, exec);
+    REQUIRE(result.has_value());
+    CHECK(int_at(*result, "n", 0) == 200000);
+    CHECK(int_at(*result, "s", 0) == (100000 * 10) + (100000 * 20));
+}
+
+TEST_CASE("a join whose sides both fail reports the probe side's error", "[poison][join][probe]") {
+    // As when the probe side is gathered first: its error, raised after its
+    // first chunk, wins over the build side's.
+    const auto sources = probe_sources(3);
+    runtime::ExternRegistry externs;
+    externs.register_column("boom", runtime::ScalarKind::Int,
+                            [](const runtime::ExternArgs&,
+                               std::size_t) -> std::expected<runtime::ExternColumn, std::string> {
+                                return std::unexpected("build side failed");
+                            });
+    const auto plan = lower_query(
+        "extern fn boom(v: Series<Int>) -> Series<Int> from \"test.hpp\";\n"
+        "let q = p[update { y = case { x == 0 => panic(\"first row\"), else => x % 3 } }];\n"
+        "(q join d[update { z = boom(v) }] on y);");
+    const runtime::ExecutionContext exec{.deferred_scans = &sources.deferred,
+                                         .execution_profile = nullptr};
+    auto result = runtime::interpret(*plan, sources.registry, nullptr, &externs, nullptr, exec);
+    REQUIRE_FALSE(result.has_value());
+    CHECK_THAT(result.error(), Catch::Matchers::ContainsSubstring("unit 3 failed"));
 }

@@ -34,6 +34,7 @@
 #include <ctime>
 #include <expected>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -1681,21 +1682,13 @@ class PoisonJoinOperator final : public Operator {
     std::uint64_t sequence_ = 0;
 };
 
-/// A join whose inputs may be poisoned: both inputs materialized, then
-/// `join_tables`, which moves each input row's poison to the output rows
-/// built from it. A join that carries poisoned keys streams the rows they add
-/// (`PoisonJoinOperator`). The probe side is not streamed: poison is rare.
-auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
-                       const ScalarRegistry* scalars, const ExternRegistry* externs,
-                       const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
-    auto left = materialize_plan(*join.children()[0], registry, scalars, externs, exec);
-    if (!left.has_value()) {
-        return std::unexpected(std::move(left.error()));
-    }
-    auto right = materialize_plan(*join.children()[1], registry, scalars, externs, exec);
-    if (!right.has_value()) {
-        return std::unexpected(std::move(right.error()));
-    }
+/// A join whose inputs are materialized and may be poisoned: `join_tables`,
+/// which moves each input row's poison to the output rows built from it. A
+/// join that carries poisoned keys streams the rows they add
+/// (`PoisonJoinOperator`).
+auto poison_join_of_tables(const Table& left, const Table& right, const ir::JoinNode& join,
+                           const ScalarRegistry* scalars, const ExecutionContext& exec)
+    -> std::expected<OperatorPtr, std::string> {
     const ir::Expr* predicate = join.predicate().has_value() ? &*join.predicate() : nullptr;
     const auto run = [&](const Table& l, const Table& r) {
         return join_tables(l, r, join.kind(), join.keys(), predicate, scalars, join.suffix(),
@@ -1705,12 +1698,12 @@ auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
                                        join.null_match(), join.expect(), join.take(),
                                        join.suffix())) {
         if (auto error =
-                collect_join_inputs(*left, *right, join.kind(), join.keys(), predicate,
+                collect_join_inputs(left, right, join.kind(), join.keys(), predicate,
                                     join.null_match(), join.expect(), join.take(), join.suffix())) {
             return std::unexpected(std::move(*error));
         }
         const auto& grains = exec.operator_grain_policy;
-        auto split = split_poisoned_keys(*left, *right, join.kind(), join.keys(), join.suffix(),
+        auto split = split_poisoned_keys(left, right, join.kind(), join.keys(), join.suffix(),
                                          {.rows = grains.poison_join_slice_rows,
                                           .bytes = grains.poison_join_slice_bytes,
                                           .index_bytes = grains.poison_join_index_bytes});
@@ -1727,7 +1720,7 @@ auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
                                                         join.collect_row_poison());
         }
     }
-    auto output = run(*left, *right);
+    auto output = run(left, right);
     if (!output.has_value()) {
         return std::unexpected(std::move(output.error()));
     }
@@ -1738,6 +1731,361 @@ auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
         clear_row_state(*output);
     }
     return make_table_source(std::move(*output));
+}
+
+/// Whether `chunk` holds no poison: no row state and no poisoned cell.
+auto chunk_is_clean(const Chunk& chunk) -> bool {
+    return chunk.row_state.empty() &&
+           std::ranges::none_of(chunk.columns,
+                                [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
+}
+
+/// Whether `table` holds no poison: no row state and no poisoned cell.
+auto table_is_clean(const Table& table) -> bool {
+    return table.row_state.empty() &&
+           std::ranges::none_of(table.columns,
+                                [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
+}
+
+/// The probe chunks of a poison join that hold poison, kept for
+/// `PoisonProbeJoinOperator` while the clean ones stream past.
+struct PoisonedProbeChunks {
+    std::mutex mutex;
+    std::vector<Chunk> chunks;
+};
+
+/// A poison join's probe side, as the ordinary streaming join reads it: each
+/// chunk that holds no poison, renumbered in arrival order; every other one
+/// is kept aside. Claims no order: a kept row comes after the rest.
+class CleanProbeSource final : public Operator {
+   public:
+    CleanProbeSource(Chunk first, OperatorPtr rest, std::shared_ptr<PoisonedProbeChunks> kept)
+        : first_(std::move(first)), rest_(std::move(rest)), kept_(std::move(kept)) {}
+
+    [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+        while (true) {
+            std::optional<Chunk> chunk;
+            if (first_.has_value()) {
+                chunk = std::move(first_);
+                first_.reset();
+            } else {
+                auto pulled = rest_->next();
+                if (!pulled.has_value()) {
+                    return std::unexpected(std::move(pulled.error()));
+                }
+                chunk = std::move(*pulled);
+            }
+            if (!chunk.has_value()) {
+                return std::optional<Chunk>{};
+            }
+            if (!chunk_is_clean(*chunk)) {
+                // The join still learns the columns, once: it may index this
+                // side, and every chunk may be kept.
+                std::optional<Chunk> carrier;
+                if (!carried_schema_) {
+                    carried_schema_ = true;
+                    carrier = empty_like(*chunk);
+                }
+                {
+                    const std::scoped_lock lock(kept_->mutex);
+                    kept_->chunks.push_back(std::move(*chunk));
+                }
+                if (!carrier.has_value()) {
+                    continue;
+                }
+                chunk = std::move(carrier);
+            } else {
+                carried_schema_ = true;
+            }
+            chunk->set_properties({});
+            chunk->sequence = sequence_++;
+            chunk->row_offset = 0;
+            return chunk;
+        }
+    }
+
+   private:
+    /// `chunk`'s columns with no rows and no poison.
+    static auto empty_like(const Chunk& chunk) -> Chunk {
+        Chunk out;
+        for (const auto& entry : chunk.columns) {
+            out.add_column(entry.name, make_gather_column(*entry.column, 0));
+        }
+        return out;
+    }
+
+    std::optional<Chunk> first_;
+    OperatorPtr rest_;
+    std::shared_ptr<PoisonedProbeChunks> kept_;
+    std::uint64_t sequence_ = 0;
+    bool carried_schema_ = false;
+};
+
+/// A poison join whose build side holds no poison, its probe side streamed
+/// (`CleanProbeSource`): the ordinary streaming join's output for the clean
+/// probe chunks, then the poison path (`poison_join_of_tables`) over the
+/// kept ones, which indexes the build side once however many there are.
+class PoisonProbeJoinOperator final : public Operator {
+   public:
+    PoisonProbeJoinOperator(OperatorPtr clean_join, std::shared_ptr<PoisonedProbeChunks> kept,
+                            Table right, const ir::JoinNode& join, const ScalarRegistry* scalars,
+                            const ExecutionContext& exec)
+        : clean_join_(std::move(clean_join)),
+          kept_(std::move(kept)),
+          right_(std::move(right)),
+          join_(join),
+          scalars_(scalars),
+          exec_(exec) {}
+
+    [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+        while (clean_join_ != nullptr) {
+            auto chunk = clean_join_->next();
+            if (!chunk.has_value()) {
+                return std::unexpected(std::move(chunk.error()));
+            }
+            if (chunk->has_value()) {
+                // An empty chunk is held back: when every probe row was kept,
+                // the output is the whole-table join's, claims included.
+                if ((*chunk)->rows() == 0) {
+                    if (!carrier_.has_value()) {
+                        carrier_ = std::move(**chunk);
+                    }
+                    continue;
+                }
+                streamed_rows_ += (*chunk)->rows();
+                return emit(std::move(**chunk));
+            }
+            clean_join_.reset();
+            std::vector<Chunk> kept;
+            {
+                const std::scoped_lock lock(kept_->mutex);
+                kept = std::move(kept_->chunks);
+            }
+            if (kept.empty()) {
+                break;
+            }
+            auto left = materialize_operator(std::make_unique<KeptChunkSource>(std::move(kept)));
+            if (!left.has_value()) {
+                return std::unexpected(std::move(left.error()));
+            }
+            auto rest = poison_join_of_tables(*left, right_, join_, scalars_, exec_);
+            if (!rest.has_value()) {
+                return std::unexpected(std::move(rest.error()));
+            }
+            rest_ = std::move(*rest);
+        }
+        if (rest_ != nullptr) {
+            auto chunk = rest_->next();
+            if (!chunk.has_value()) {
+                return std::unexpected(std::move(chunk.error()));
+            }
+            if (chunk->has_value()) {
+                if (streamed_rows_ == 0) {
+                    // Every probe row was kept: the whole-table join's output.
+                    carrier_.reset();
+                    return chunk;
+                }
+                return emit(std::move(**chunk));
+            }
+            rest_.reset();
+        }
+        // Nothing but empty chunks: one of them carries the schema.
+        if (streamed_rows_ == 0 && carrier_.has_value()) {
+            auto carrier = std::move(*carrier_);
+            carrier_.reset();
+            return emit(std::move(carrier));
+        }
+        return std::optional<Chunk>{};
+    }
+
+   private:
+    /// The kept chunks, in the order they came.
+    class KeptChunkSource final : public Operator {
+       public:
+        explicit KeptChunkSource(std::vector<Chunk> chunks) : chunks_(std::move(chunks)) {}
+        [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+            if (next_ == chunks_.size()) {
+                return std::optional<Chunk>{};
+            }
+            return std::optional<Chunk>{std::move(chunks_[next_++])};
+        }
+
+       private:
+        std::vector<Chunk> chunks_;
+        std::size_t next_ = 0;
+    };
+
+    auto emit(Chunk chunk) -> std::expected<std::optional<Chunk>, std::string> {
+        chunk.set_properties({});
+        chunk.sequence = sequence_++;
+        chunk.row_offset = 0;
+        return std::optional<Chunk>{std::move(chunk)};
+    }
+
+    OperatorPtr clean_join_;
+    std::shared_ptr<PoisonedProbeChunks> kept_;
+    Table right_;
+    const ir::JoinNode& join_;
+    const ScalarRegistry* scalars_;
+    const ExecutionContext& exec_;
+    OperatorPtr rest_;
+    std::uint64_t sequence_ = 0;
+    std::size_t streamed_rows_ = 0;
+    std::optional<Chunk> carrier_;
+};
+
+/// Whether `props` claims nothing about the rows.
+auto claims_nothing(const TableProperties& props) -> bool {
+    return !props.ordering().has_value() && !props.time_index().has_value() &&
+           props.grouped_by().empty();
+}
+
+/// `first`, then the rest of `rest`'s chunks, unchanged.
+class PrependedSource final : public Operator {
+   public:
+    PrependedSource(std::optional<Chunk> first, OperatorPtr rest)
+        : first_(std::move(first)), rest_(std::move(rest)) {}
+
+    [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+        if (first_.has_value()) {
+            auto chunk = std::move(first_);
+            first_.reset();
+            return chunk;
+        }
+        if (done_) {
+            return std::optional<Chunk>{};
+        }
+        return rest_->next();
+    }
+
+    /// Set when `first` was the end of the stream.
+    void mark_done() { done_ = true; }
+
+   private:
+    std::optional<Chunk> first_;
+    OperatorPtr rest_;
+    bool done_ = false;
+};
+
+/// The ordinary streaming join `plan` describes for `join`, its probe side
+/// `left` (`CleanProbeSource`) and its build side `right` materialized.
+auto clean_streaming_join(const physical::Plan& plan, const ir::JoinNode& join, OperatorPtr left,
+                          Table right, const ExecutionContext& exec)
+    -> std::expected<OperatorPtr, std::string> {
+    const physical::JoinPlan& jp = plan.join;
+    // No streamed-left key filter: a poisoned key's row must reach the join.
+    if (jp.branch == physical::JoinBranch::SemiAnti) {
+        return make_chunked_semi_anti_join_operator(
+            std::move(left), make_table_source(std::move(right)), join.kind(), &join.keys(), &exec);
+    }
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): `streams_probe` checked it.
+    const physical::StreamingJoinNodes& nodes = *plan.streaming_join;
+    // `resolved_join_parallelism(nodes, exec)`, which this namespace cannot name.
+    const auto parallelism = physical_executor_detail::resolve_join_parallelism(
+        {.build = nodes.build.parallelism, .probe = nodes.probe.parallelism}, exec);
+    if (jp.branch == physical::JoinBranch::SingleKeyLeft) {
+        return make_scheduled_chunked_left_join_operator(
+            std::move(left), std::move(right), &join.keys(), exec, join.suffix(),
+            &join.pending_order(), parallelism, nodes.columns);
+    }
+    return make_scheduled_chunked_inner_join_operator(
+        std::move(left), std::move(right), &join.keys(), exec, join.suffix(), &join.pending_order(),
+        parallelism, nodes.columns);
+}
+
+/// Whether the planner streams `join` (`plan`) through an operator
+/// `clean_streaming_join` builds.
+auto streams_probe(const physical::Plan& plan) -> bool {
+    const physical::JoinPlan& jp = plan.join;
+    if (!plan.migrated || jp.strategy != physical::JoinStrategy::StreamingProbe) {
+        return false;
+    }
+    switch (jp.branch) {
+        case physical::JoinBranch::SemiAnti:
+            return true;
+        case physical::JoinBranch::SingleKeyInner:
+        case physical::JoinBranch::PairIntInner:
+        case physical::JoinBranch::SingleKeyLeft:
+            return plan.streaming_join.has_value();
+        default:
+            return false;
+    }
+}
+
+/// A join whose inputs may be poisoned. A join that carries poisoned keys
+/// and that the planner would stream streams its probe side as the poison
+/// filter does: its build side materialized, the probe chunks without poison
+/// take the ordinary streaming join, and the rest the poison path after them
+/// (`PoisonProbeJoinOperator`). A build side that holds poison, or a probe
+/// side that is one table already (its first chunk makes a claim) or empty,
+/// is materialized for `poison_join_of_tables`, as is every other join:
+/// left first, then right.
+auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
+                       const ScalarRegistry* scalars, const ExternRegistry* externs,
+                       const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
+    const auto whole = [&](OperatorPtr left_op,
+                           const Table& right) -> std::expected<OperatorPtr, std::string> {
+        auto left = materialize_operator(std::move(left_op));
+        if (!left.has_value()) {
+            return std::unexpected(std::move(left.error()));
+        }
+        return poison_join_of_tables(*left, right, join, scalars, exec);
+    };
+    const physical::Plan plan = physical::plan_physical(
+        join, registry, externs, physical::deferred_source_schemas(exec.deferred_scans),
+        exec.deferred_scans);
+    if (!ir::join_expands_poisoned_keys(join.kind(), join.predicate().has_value(),
+                                        join.keys().size(), join.null_match(), join.expect(),
+                                        join.take(), join.suffix()) ||
+        !streams_probe(plan)) {
+        auto left = materialize_plan(*join.children()[0], registry, scalars, externs, exec);
+        if (!left.has_value()) {
+            return std::unexpected(std::move(left.error()));
+        }
+        auto right = materialize_plan(*join.children()[1], registry, scalars, externs, exec);
+        if (!right.has_value()) {
+            return std::unexpected(std::move(right.error()));
+        }
+        return poison_join_of_tables(*left, *right, join, scalars, exec);
+    }
+    // The left's first chunk, then the right. Errors are reported as the
+    // whole-table path reports them, the left's first: a right that fails
+    // drains the left, so a panic the left collects later still wins.
+    auto left_op = build_operator(*join.children()[0], registry, scalars, externs, exec, nullptr);
+    if (!left_op.has_value()) {
+        return std::unexpected(std::move(left_op.error()));
+    }
+    auto first = (*left_op)->next();
+    if (!first.has_value()) {
+        return std::unexpected(std::move(first.error()));
+    }
+    auto right = materialize_plan(*join.children()[1], registry, scalars, externs, exec);
+    if (!right.has_value()) {
+        if (first->has_value()) {
+            auto rest = materialize_operator(std::move(*left_op));
+            if (!rest.has_value()) {
+                return std::unexpected(std::move(rest.error()));
+            }
+        }
+        return std::unexpected(std::move(right.error()));
+    }
+    if (!first->has_value() || !claims_nothing((*first)->properties()) || !table_is_clean(*right)) {
+        const bool ended = !first->has_value();
+        auto source = std::make_unique<PrependedSource>(std::move(*first), std::move(*left_op));
+        if (ended) {
+            source->mark_done();
+        }
+        return whole(std::move(source), *right);
+    }
+    auto kept = std::make_shared<PoisonedProbeChunks>();
+    auto source = std::make_unique<CleanProbeSource>(std::move(**first), std::move(*left_op), kept);
+    // The streaming join takes a copy; the poison path keeps this one.
+    auto clean = clean_streaming_join(plan, join, std::move(source), *right, exec);
+    if (!clean.has_value()) {
+        return std::unexpected(std::move(clean.error()));
+    }
+    return std::make_unique<PoisonProbeJoinOperator>(std::move(*clean), std::move(kept),
+                                                     std::move(*right), join, scalars, exec);
 }
 
 /// A grouped update whose input or fields may hold poison: its input

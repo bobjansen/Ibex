@@ -13,6 +13,8 @@
 // column is collected instead.
 
 #include <ibex/core/column.hpp>
+#include <ibex/core/decimal.hpp>
+#include <ibex/core/time.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -33,6 +36,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -497,6 +501,57 @@ auto key_equality(const ColumnValue& left, const ColumnValue& right)
         left, right);
 }
 
+/// Whether keys of these two columns hash alike when `key_equality` finds
+/// them equal (`key_cell_hash`): the same type or both text, not Decimal.
+auto key_hashable(const ColumnValue& left, const ColumnValue& right) -> bool {
+    return std::visit(
+        [](const auto& l, const auto& r) {
+            using L = std::decay_t<decltype(l)>;
+            using R = std::decay_t<decltype(r)>;
+            return (kTextColumn<L> && kTextColumn<R>) ||
+                   (std::is_same_v<L, R> && !std::is_same_v<L, Column<Decimal>>);
+        },
+        left, right);
+}
+
+/// A key cell's hash, equal for cells `key_equality` finds equal: text by
+/// its bytes, a double with -0 as 0. Nullopt for a NaN, which equals nothing.
+auto key_cell_hash(const ColumnValue& column, std::size_t row) -> std::optional<std::uint64_t> {
+    return std::visit(
+        [row](const auto& c) -> std::optional<std::uint64_t> {
+            using C = std::decay_t<decltype(c)>;
+            if constexpr (kTextColumn<C>) {
+                const std::string_view text = c[row];
+                return robin_hood::hash_bytes(text.data(), text.size());
+            } else if constexpr (std::is_same_v<C, Column<double>>) {
+                const double value = c[row];
+                if (value != value) {
+                    return std::nullopt;
+                }
+                return value == 0.0 ? 0 : std::bit_cast<std::uint64_t>(value);
+            } else if constexpr (std::is_same_v<C, Column<bool>>) {
+                return c[row] ? 1U : 0U;
+            } else if constexpr (std::is_same_v<C, Column<Date>>) {
+                return static_cast<std::uint64_t>(c[row].days);
+            } else if constexpr (std::is_same_v<C, Column<Timestamp>>) {
+                return static_cast<std::uint64_t>(c[row].nanos);
+            } else if constexpr (std::is_same_v<C, Column<std::int64_t>>) {
+                return static_cast<std::uint64_t>(c[row]);
+            } else {
+                return std::nullopt;  // not `key_hashable`
+            }
+        },
+        column);
+}
+
+/// Mix `value` into the running hash `hash` (splitmix64's finalizer).
+auto mix_hash(std::uint64_t hash, std::uint64_t value) -> std::uint64_t {
+    hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+    hash = (hash ^ (hash >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    hash = (hash ^ (hash >> 27U)) * 0x94d049bb133111ebULL;
+    return hash ^ (hash >> 31U);
+}
+
 /// Append row `row` of `src`, a key of the other side, to `out`: the same
 /// type, or text into a String or Categorical column.
 void append_key_value(ColumnValue& out, const ColumnValue& src, std::size_t row) {
@@ -641,6 +696,10 @@ auto split_poisoned_keys(const Table& left, const Table& right, ir::JoinKind kin
         rest.equal_.push_back(key_equality(*rest.left_.columns[rest.left_keys_[k]].column,
                                            *rest.right_.columns[rest.right_keys_[k]].column));
     }
+    for (std::size_t k = 0; k < keys.size(); ++k) {
+        rest.hashable_.push_back(key_hashable(*rest.left_.columns[rest.left_keys_[k]].column,
+                                              *rest.right_.columns[rest.right_keys_[k]].column));
+    }
     rest.all_known_.assign(keys.size(), true);
     rest.left_poisoned_ = std::move(left_poisoned);
     rest.right_poisoned_ = std::move(right_poisoned);
@@ -704,6 +763,102 @@ auto PoisonJoinCursor::agrees(std::size_t side, std::size_t row, const Probe& pr
     return true;
 }
 
+auto PoisonJoinCursor::pattern(const Probe& probe) const -> std::uint64_t {
+    if (left_keys_.size() > 64) {
+        return 0;
+    }
+    std::uint64_t bits = 0;
+    for (std::size_t k = 0; k < left_keys_.size(); ++k) {
+        if (probe.known[k] && hashable_[k]) {
+            bits |= std::uint64_t{1} << k;
+        }
+    }
+    return bits;
+}
+
+auto PoisonJoinCursor::pattern_hash(std::size_t side, std::size_t row, std::uint64_t pattern) const
+    -> std::optional<std::uint64_t> {
+    std::uint64_t hash = 0;
+    for (std::size_t k = 0; k < left_keys_.size(); ++k) {
+        if ((pattern & (std::uint64_t{1} << k)) == 0) {
+            continue;
+        }
+        const ColumnEntry& entry = key(side, k);
+        if (is_null(entry, row)) {
+            return std::nullopt;
+        }
+        const auto value = key_cell_hash(*entry.column, row);
+        if (!value.has_value()) {
+            return std::nullopt;
+        }
+        hash = mix_hash(hash, *value);
+    }
+    return hash;
+}
+
+auto PoisonJoinCursor::build_index(std::size_t side, std::uint64_t pattern) -> KnownKeyIndex {
+    const std::size_t other_side = 1 - side;
+    const Table& other = side == 0 ? right_ : left_;
+    const auto& other_poisoned = side == 0 ? right_is_poisoned_ : left_is_poisoned_;
+    const std::size_t rows = other.rows();
+    KnownKeyIndex index;
+    const std::size_t budget =
+        limits_.index_bytes > index_bytes_used_ ? limits_.index_bytes - index_bytes_used_ : 0;
+    const std::size_t chain_bytes = rows * sizeof(std::uint32_t);
+    constexpr std::size_t kEntryBytes = sizeof(std::uint64_t) + sizeof(std::uint32_t);
+    if (rows >= kEndOfChain || chain_bytes > budget) {
+        return index;
+    }
+    index.next.assign(rows, kEndOfChain);
+    // From the last row back, so each chain runs in row order.
+    for (std::size_t r = rows; r-- > 0;) {
+        if (other_poisoned[r]) {
+            continue;
+        }
+        const auto hash = pattern_hash(other_side, r, pattern);
+        if (!hash.has_value()) {
+            continue;
+        }
+        const auto row = static_cast<std::uint32_t>(r);
+        auto [at, inserted] = index.first.try_emplace(*hash, row);
+        if (!inserted) {
+            index.next[r] = at->second;
+            at->second = row;
+        } else if (chain_bytes + (index.first.size() * kEntryBytes) > budget) {
+            return {};
+        }
+    }
+    index_bytes_used_ += chain_bytes + (index.first.size() * kEntryBytes);
+    index.usable = true;
+    return index;
+}
+
+void PoisonJoinCursor::start_probe(std::size_t side, std::size_t row, Probe& probe) {
+    const std::size_t end = (side == 0 ? right_ : left_).rows();
+    inner_ = probe.known_null ? end : 0;
+    const std::uint64_t bits = pattern(probe);
+    if (probe.known_null || bits == 0) {
+        return;
+    }
+    const auto at = std::pair{side, bits};
+    // One row with a pattern scans: an index costs about as much as a scan.
+    if (++seen_[at] < 2) {
+        return;
+    }
+    auto found = indexes_.find(at);
+    if (found == indexes_.end()) {
+        found = indexes_.emplace(at, build_index(side, bits)).first;
+    }
+    const KnownKeyIndex& index = found->second;
+    if (!index.usable) {
+        return;
+    }
+    probe.chain = &index.next;
+    const auto hash = pattern_hash(side, row, bits);
+    const auto first = hash.has_value() ? index.first.find(*hash) : index.first.end();
+    inner_ = first == index.first.end() ? end : first->second;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 auto PoisonJoinCursor::advance() -> std::optional<Emission> {
     const bool stops_at_first = kind_ == ir::JoinKind::Semi || kind_ == ir::JoinKind::Anti;
@@ -725,11 +880,18 @@ auto PoisonJoinCursor::advance() -> std::optional<Emission> {
                 const auto& other_poisoned = side == 0 ? right_is_poisoned_ : left_is_poisoned_;
                 if (!current_.has_value()) {
                     current_ = probe(side, row);
-                    inner_ = current_->known_null ? other.rows() : 0;
                     found_ = false;
+                    start_probe(side, row, *current_);
                 }
                 while (inner_ < other.rows()) {
-                    const std::size_t candidate = inner_++;
+                    const std::size_t candidate = inner_;
+                    if (current_->chain == nullptr) {
+                        ++inner_;
+                    } else {
+                        const std::uint32_t next = (*current_->chain)[candidate];
+                        inner_ = next == kEndOfChain ? other.rows() : next;
+                    }
+                    ++tried_;
                     if (other_poisoned[candidate] ||
                         !agrees(side, row, *current_, candidate, all_known_)) {
                         continue;

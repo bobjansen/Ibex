@@ -1710,9 +1710,10 @@ auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
             return std::unexpected(std::move(*error));
         }
         const auto& grains = exec.operator_grain_policy;
-        auto split = split_poisoned_keys(
-            *left, *right, join.kind(), join.keys(), join.suffix(),
-            {.rows = grains.poison_join_slice_rows, .bytes = grains.poison_join_slice_bytes});
+        auto split = split_poisoned_keys(*left, *right, join.kind(), join.keys(), join.suffix(),
+                                         {.rows = grains.poison_join_slice_rows,
+                                          .bytes = grains.poison_join_slice_bytes,
+                                          .index_bytes = grains.poison_join_index_bytes});
         if (!split.has_value()) {
             return std::unexpected(std::move(split.error()));
         }

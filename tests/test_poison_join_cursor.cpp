@@ -15,6 +15,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/ops.hpp>
 #include <ibex/runtime/poison.hpp>
+#include <ibex/runtime/table_compare.hpp>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -549,4 +550,168 @@ TEST_CASE("a compiled join chain holds a bounded number of uncertain rows",
     const auto whole =
         peak_of([&] { return ops::filter(ops::inner_join(left, right, keys), x_is_not_2); });
     CHECK(whole > 4 * large);
+}
+
+namespace {
+
+/// The cursor's slices for `left` join `right` on `keys`, with its index
+/// budget `index_bytes` (zero: every poisoned row scans), and how many rows
+/// it compared.
+struct Drained {
+    std::vector<runtime::Table> slices;
+    std::size_t tried = 0;
+};
+auto drain_with(const runtime::Table& left, const runtime::Table& right, ir::JoinKind kind,
+                const std::vector<ir::JoinKey>& keys, std::size_t index_bytes) -> Drained {
+    auto made = runtime::split_poisoned_keys(
+        left, right, kind, keys, {},
+        {.rows = 4, .bytes = std::size_t{1} << 20U, .index_bytes = index_bytes});
+    REQUIRE(made.has_value());
+    REQUIRE(made->has_value());
+    auto& cursor = made->value().rest;  // NOLINT(bugprone-unchecked-optional-access)
+    Drained out;
+    out.slices = drain(cursor);
+    out.tried = cursor.rows_tried();
+    return out;
+}
+
+/// The index changes which rows are compared, never what is made: the same
+/// slices, row for row, with the same poison.
+void check_same(const Drained& scanned, const Drained& indexed) {
+    REQUIRE(indexed.slices.size() == scanned.slices.size());
+    for (std::size_t i = 0; i < scanned.slices.size(); ++i) {
+        INFO("slice " << i);
+        const auto mismatch = runtime::compare_tables(scanned.slices[i], indexed.slices[i]);
+        CHECK_FALSE(mismatch.has_value());
+        CHECK(poisoned_rows(indexed.slices[i].row_state.poisoned) ==
+              poisoned_rows(scanned.slices[i].row_state.poisoned));
+        CHECK(poisoned_rows(indexed.slices[i].row_state.unplaced) ==
+              poisoned_rows(scanned.slices[i].row_state.unplaced));
+    }
+}
+
+/// A key column of `T` from `values` (of `V`), nullopt a null.
+template <typename T, typename V = T>
+void add_key(runtime::Table& table, const std::string& name,
+             const std::vector<std::optional<V>>& values) {
+    Column<T> column;
+    runtime::ValidityBitmap valid(values.size(), true);
+    bool any_null = false;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (values[i].has_value()) {
+            column.push_back(*values[i]);  // NOLINT(bugprone-unchecked-optional-access)
+        } else {
+            column.push_back(V{});
+            valid.set(i, false);
+            any_null = true;
+        }
+    }
+    table.add_column(name, std::move(column));
+    if (any_null) {
+        table.columns.back().validity = runtime::Nullness(std::move(valid), nullptr);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("an index on known key components makes the rows a scan makes",
+          "[poison][join][cursor][index]") {
+    // Keys { g, y }: rows whose `y` is poisoned repeat the pattern "g known",
+    // so the second of them indexes the other side on `g`.
+    const std::vector<ir::JoinKey> keys{ir::JoinKey{"g"}, ir::JoinKey{"y"}};
+    const auto run = [&](const runtime::Table& left, const runtime::Table& right,
+                         ir::JoinKind kind) {
+        const auto scanned = drain_with(left, right, kind, keys, 0);
+        const auto indexed = drain_with(left, right, kind, keys, std::size_t{1} << 20U);
+        check_same(scanned, indexed);
+        CHECK(indexed.tried < scanned.tried);
+    };
+    SECTION("integer keys, every kind") {
+        runtime::Table left;
+        add_key<std::int64_t>(left, "g", {1, 2, 1, 3, 2, 1, std::nullopt});
+        key_column(left, "y", {kPoisoned, kPoisoned, 5, kPoisoned, kPoisoned, 7, kPoisoned},
+                   "left y");
+        runtime::Table right;
+        add_key<std::int64_t>(right, "g", {1, 1, 2, std::nullopt, 3, 1, 2, 1});
+        key_column(right, "y", {5, 6, 7, 8, 9, 5, kNull, 7}, "unused");
+        for (const auto kind :
+             {ir::JoinKind::Inner, ir::JoinKind::Left, ir::JoinKind::Semi, ir::JoinKind::Anti}) {
+            INFO("kind " << static_cast<int>(kind));
+            run(left, right, kind);
+        }
+    }
+    SECTION("poison on both sides of an inner join") {
+        runtime::Table left;
+        add_key<std::int64_t>(left, "g", {1, 2, 1, 2});
+        key_column(left, "y", {kPoisoned, kPoisoned, 5, 6}, "left y");
+        runtime::Table right;
+        add_key<std::int64_t>(right, "g", {1, 2, 1, 2, 1});
+        key_column(right, "y", {5, kPoisoned, kPoisoned, 6, 7}, "right y");
+        run(left, right, ir::JoinKind::Inner);
+    }
+    SECTION("a Categorical key against a String key") {
+        runtime::Table left;
+        add_key<Categorical, std::string>(left, "g", {"a", "b", "a", "c"});
+        key_column(left, "y", {kPoisoned, kPoisoned, kPoisoned, 1}, "left y");
+        runtime::Table right;
+        add_key<std::string>(right, "g", {"a", "b", "b", std::nullopt, "a", "c"});
+        key_column(right, "y", {1, 2, 3, 4, 5, 6}, "unused");
+        run(left, right, ir::JoinKind::Inner);
+    }
+    SECTION("double keys: -0 equals 0, NaN equals nothing") {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        runtime::Table left;
+        add_key<double>(left, "g", {0.0, -0.0, nan, 1.5, 0.0});
+        key_column(left, "y", {kPoisoned, kPoisoned, kPoisoned, kPoisoned, 3}, "left y");
+        runtime::Table right;
+        add_key<double>(right, "g", {-0.0, 0.0, nan, 1.5, 2.5, 0.0});
+        key_column(right, "y", {1, 2, 3, 4, 5, 3}, "unused");
+        run(left, right, ir::JoinKind::Inner);
+        run(left, right, ir::JoinKind::Left);
+    }
+}
+
+TEST_CASE("a poisoned row's index is built for a repeated pattern, within its budget",
+          "[poison][join][cursor][index]") {
+    // 1000 rows on the right, 10 values of `g`: each poisoned row agrees
+    // with 100 of them.
+    const std::vector<ir::JoinKey> keys{ir::JoinKey{"g"}, ir::JoinKey{"y"}};
+    runtime::Table right;
+    {
+        std::vector<std::optional<std::int64_t>> g;
+        std::vector<std::int64_t> y;
+        for (std::int64_t i = 0; i < 1000; ++i) {
+            g.emplace_back(i % 10);
+            y.push_back(i);
+        }
+        add_key<std::int64_t>(right, "g", g);
+        key_column(right, "y", y, "unused");
+    }
+    const auto left_with = [](std::size_t poisoned) {
+        runtime::Table left;
+        std::vector<std::optional<std::int64_t>> g;
+        std::vector<std::int64_t> y;
+        for (std::size_t i = 0; i < poisoned; ++i) {
+            g.emplace_back(static_cast<std::int64_t>(i % 10));
+            y.push_back(kPoisoned);
+        }
+        add_key<std::int64_t>(left, "g", g);
+        key_column(left, "y", y, "left y");
+        return left;
+    };
+    SECTION("one poisoned row scans") {
+        CHECK(drain_with(left_with(1), right, ir::JoinKind::Inner, keys, 1U << 20U).tried == 1000);
+    }
+    SECTION("the second row with the pattern reads the index") {
+        const auto indexed = drain_with(left_with(5), right, ir::JoinKind::Inner, keys, 1U << 20U);
+        CHECK(indexed.tried == 1000 + (4 * 100));
+        check_same(drain_with(left_with(5), right, ir::JoinKind::Inner, keys, 0), indexed);
+    }
+    SECTION("an index over the budget scans") {
+        CHECK(drain_with(left_with(5), right, ir::JoinKind::Inner, keys, 1000).tried == 5000);
+    }
+    SECTION("an index whose hashes exceed the budget scans") {
+        // Its chain (4 bytes a row) fits; its ten hashes do not.
+        CHECK(drain_with(left_with(5), right, ir::JoinKind::Inner, keys, 4000 + 60).tried == 5000);
+    }
 }

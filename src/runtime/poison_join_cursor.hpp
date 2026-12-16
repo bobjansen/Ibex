@@ -10,16 +10,21 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <optional>
+#include <robin_hood.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ibex::runtime {
 
-/// The most rows and bytes in one slice of a `PoisonJoinCursor`.
+/// The most rows and bytes in one slice of a `PoisonJoinCursor`, and the most
+/// bytes its indexes on known key components may take.
 struct PoisonJoinLimits {
     std::size_t rows = 65536;
     std::size_t bytes = std::size_t{16} << 20U;
+    std::size_t index_bytes = std::size_t{64} << 20U;
 };
 
 struct PoisonKeySplit;
@@ -39,7 +44,13 @@ struct PoisonKeySplit;
 ///     sides poisoned.
 /// Rows are found by a scan of the other side per poisoned row, so memory is
 /// one slice however many rows a poisoned key matches; time is O(P x N).
-/// Agreement uses the kernel's rules: a null key matches nothing.
+/// When poisoned rows of one side repeat a pattern of known key components
+/// (the same keys known, at least two rows), the second builds an index of
+/// the other side on those components, and each row after reads only the
+/// rows whose hash matches, still in row order and still checked by the
+/// scan's own comparison. An index takes at most `PoisonJoinLimits::
+/// index_bytes` between them; past that, the scan. Agreement uses the
+/// kernel's rules: a null key matches nothing.
 class PoisonJoinCursor {
    public:
     /// The next slice, at most `limits.rows` rows and `limits.bytes` bytes (a
@@ -51,6 +62,10 @@ class PoisonJoinCursor {
     /// Rows produced so far, emitted or waiting for the next slice: what a
     /// test reads to see that rows nobody asked for were never made.
     [[nodiscard]] auto rows_generated() const noexcept -> std::size_t { return generated_; }
+
+    /// Rows of the other side compared with a poisoned row so far: what a
+    /// test reads to see that an index replaced the scan.
+    [[nodiscard]] auto rows_tried() const noexcept -> std::size_t { return tried_; }
 
    private:
     friend auto split_poisoned_keys(const Table& left, const Table& right, ir::JoinKind kind,
@@ -73,7 +88,21 @@ class PoisonJoinCursor {
         std::vector<bool> known;
         bool known_null = false;  ///< a known key is null: it matches nothing
         PanicSiteId site{};       ///< its first poisoned key's
+        /// The rows to try come from an index (`KnownKeyIndex::next`), not
+        /// every row of the other side in turn.
+        const std::vector<std::uint32_t>* chain = nullptr;
     };
+    /// The rows of one side, by the hash of the key components a pattern
+    /// knows: `first` holds each hash's lowest row, `next` each row's next
+    /// with the same hash (`kEndOfChain` at the last). Rows that cannot agree
+    /// with anything (poisoned, or null or NaN in such a component) are left
+    /// out. Empty and not `usable` when it would exceed the budget.
+    struct KnownKeyIndex {
+        robin_hood::unordered_flat_map<std::uint64_t, std::uint32_t> first;
+        std::vector<std::uint32_t> next;
+        bool usable = false;
+    };
+    static constexpr std::uint32_t kEndOfChain = static_cast<std::uint32_t>(-1);
     enum class Phase : std::uint8_t { LeftPoisoned, RightPoisoned, Pairs, Done };
 
     /// Key `k`'s column on `side` (0 left, 1 right).
@@ -84,6 +113,17 @@ class PoisonJoinCursor {
     [[nodiscard]] auto agrees(std::size_t side, std::size_t row, const Probe& probe,
                               std::size_t other, const std::vector<bool>& other_known) const
         -> bool;
+    /// The pattern of `probe`'s known components an index can hash, one bit
+    /// a key; 0 when none can.
+    [[nodiscard]] auto pattern(const Probe& probe) const -> std::uint64_t;
+    /// The hash of `row` of `side` over the components in `pattern`, or
+    /// nullopt when one is null or NaN, which matches nothing.
+    [[nodiscard]] auto pattern_hash(std::size_t side, std::size_t row, std::uint64_t pattern) const
+        -> std::optional<std::uint64_t>;
+    /// Point `probe` (row `row` of `side`) at its candidates when an index
+    /// applies, and set `inner_` to the first row to try.
+    void start_probe(std::size_t side, std::size_t row, Probe& probe);
+    [[nodiscard]] auto build_index(std::size_t side, std::uint64_t pattern) -> KnownKeyIndex;
     [[nodiscard]] auto advance() -> std::optional<Emission>;
     [[nodiscard]] auto row_bytes(const Emission& emission) const -> std::size_t;
     [[nodiscard]] auto gather(const std::vector<Emission>& rows) const -> Table;
@@ -100,6 +140,9 @@ class PoisonJoinCursor {
     std::vector<bool> all_known_;  ///< a clean row's keys: every one known
     /// Per key, whether a left row's value equals a right row's.
     std::vector<std::function<bool(std::size_t, std::size_t)>> equal_;
+    /// Per key, whether both sides' columns hash so that equal values hash
+    /// alike (`pattern`).
+    std::vector<bool> hashable_;
     std::vector<std::size_t> left_poisoned_;  ///< P_L, ascending
     std::vector<std::size_t> right_poisoned_;
     std::vector<bool> left_is_poisoned_;
@@ -113,6 +156,12 @@ class PoisonJoinCursor {
     std::optional<Probe> current_;
     std::optional<Emission> pending_;  ///< made, but did not fit the last slice
     std::size_t generated_ = 0;
+    std::size_t tried_ = 0;
+    /// By (side probed, pattern): poisoned rows seen, and the index once
+    /// built.
+    std::map<std::pair<std::size_t, std::uint64_t>, std::size_t> seen_;
+    std::map<std::pair<std::size_t, std::uint64_t>, KnownKeyIndex> indexes_;
+    std::size_t index_bytes_used_ = 0;
 };
 
 /// A join split around its poisoned keys: the ordinary kernel joins `left`

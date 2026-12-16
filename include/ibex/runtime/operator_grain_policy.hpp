@@ -20,6 +20,9 @@ struct OperatorGrainPolicy {
     /// poisoned keys (`PoisonJoinCursor`); a single larger row still makes one.
     std::size_t poison_join_slice_rows = 65536;
     std::size_t poison_join_slice_bytes = std::size_t{16} << 20U;
+    /// The most bytes the indexes that join's poisoned rows build on their
+    /// known key components may take; past it they scan. Zero: always scan.
+    std::size_t poison_join_index_bytes = std::size_t{64} << 20U;
 
     [[nodiscard]] constexpr auto valid() const noexcept -> bool {
         return filter_bounds_rows != 0 && update_bucket_rows != 0 && window_split_rows != 0 &&

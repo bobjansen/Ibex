@@ -232,10 +232,8 @@ void forward_cli_args(int argc, char** argv) {  // NOLINT(misc-const-correctness
 
 auto filter(const runtime::Table& t, ir::Expr pred, bool carry_row_poison) -> runtime::Table {
     ir::Builder b;
-    auto scan_node = b.scan(kSrcKey);
-    auto filter_node = b.filter(std::move(pred));
-    ir::node_cast<ir::FilterNode>(*filter_node).set_carry_row_poison(carry_row_poison);
-    filter_node->add_child(std::move(scan_node));
+    auto filter_node = filter_step(std::move(pred), carry_row_poison).make(b);
+    filter_node->add_child(b.scan(kSrcKey));
     return delegate(std::move(filter_node), t);
 }
 
@@ -279,9 +277,8 @@ auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count) -> r
 
 auto project(const runtime::Table& t, const std::vector<std::string>& col_names) -> runtime::Table {
     ir::Builder b;
-    auto scan_node = b.scan(kSrcKey);
-    auto proj_node = b.project(to_col_refs(col_names));
-    proj_node->add_child(std::move(scan_node));
+    auto proj_node = project_step(col_names).make(b);
+    proj_node->add_child(b.scan(kSrcKey));
     return delegate(std::move(proj_node), t);
 }
 
@@ -383,9 +380,8 @@ auto resample(const runtime::Table& t, ir::Duration duration,
 
 auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields) -> runtime::Table {
     ir::Builder b;
-    auto scan_node = b.scan(kSrcKey);
-    auto upd_node = b.update(fields);
-    upd_node->add_child(std::move(scan_node));
+    auto upd_node = update_step(fields).make(b);
+    upd_node->add_child(b.scan(kSrcKey));
     return delegate(std::move(upd_node), t);
 }
 
@@ -471,9 +467,8 @@ auto window_update(const runtime::Table& t, ir::Duration duration,
 
 auto rename(const runtime::Table& t, const std::vector<ir::RenameSpec>& renames) -> runtime::Table {
     ir::Builder b;
-    auto scan_node = b.scan(kSrcKey);
-    auto rename_node = b.rename(renames);
-    rename_node->add_child(std::move(scan_node));
+    auto rename_node = rename_step(renames).make(b);
+    rename_node->add_child(b.scan(kSrcKey));
     return delegate(std::move(rename_node), t);
 }
 
@@ -726,6 +721,53 @@ auto join_with_predicate(const runtime::Table& left, const runtime::Table& right
         throw std::runtime_error(result.error());
     }
     return std::move(*result);
+}
+
+auto filter_step(ir::Expr pred, bool carry_row_poison) -> ChainStep {
+    return {[pred = std::move(pred), carry_row_poison](ir::Builder& b) {
+        auto node = b.filter(pred);
+        ir::node_cast<ir::FilterNode>(*node).set_carry_row_poison(carry_row_poison);
+        return node;
+    }};
+}
+
+auto project_step(std::vector<std::string> col_names) -> ChainStep {
+    return {[col_names = std::move(col_names)](ir::Builder& b) {
+        return b.project(to_col_refs(col_names));
+    }};
+}
+
+auto rename_step(std::vector<ir::RenameSpec> renames) -> ChainStep {
+    return {[renames = std::move(renames)](ir::Builder& b) { return b.rename(renames); }};
+}
+
+auto update_step(std::vector<ir::FieldSpec> fields) -> ChainStep {
+    return {[fields = std::move(fields)](ir::Builder& b) { return b.update(fields); }};
+}
+
+auto join_chain(const runtime::Table& left, const runtime::Table& right, ir::JoinKind kind,
+                const std::vector<ir::JoinKey>& keys, bool collect_row_poison,
+                const std::vector<ChainStep>& steps) -> runtime::Table {
+    constexpr const char* kLeftKey = "__ibex_left__";
+    constexpr const char* kRightKey = "__ibex_right__";
+    ir::Builder b;
+    runtime::TableRegistry reg;
+    reg.emplace(kLeftKey, left);
+    reg.emplace(kRightKey, right);
+    auto node = b.join(kind, keys);
+    // Carrying, whatever the inputs hold: a join that does not carry poison
+    // may stream its probe, whose kernels never see a poisoned key.
+    auto& join = ir::node_cast<ir::JoinNode>(*node);
+    join.set_carry_poison(true);
+    join.set_collect_row_poison(collect_row_poison);
+    node->add_child(b.scan(kLeftKey));
+    node->add_child(b.scan(kRightKey));
+    for (const auto& step : steps) {
+        auto above = step.make(b);
+        above->add_child(std::move(node));
+        node = std::move(above);
+    }
+    return delegate_with_registry(std::move(node), reg);
 }
 
 void print(const runtime::Table& t, std::ostream& out) {

@@ -321,6 +321,49 @@ auto filter_evaluates_poison(const FilterNode& filter) -> bool {
     return filter.carry_row_poison() || predicate_evaluates_poison(filter.predicate());
 }
 
+auto is_chunkwise_step(const Node& node) -> bool {
+    switch (node.kind()) {
+        case NodeKind::Filter:
+            return is_subset_evaluable_expr(node_cast<FilterNode>(node).predicate());
+        case NodeKind::Project:
+        case NodeKind::Rename:
+            return true;
+        case NodeKind::Update: {
+            const auto& update = node_cast<UpdateNode>(node);
+            return update.guard() == nullptr && update.group_by().empty() &&
+                   update.tuple_fields().empty() && !update.carry_poison() &&
+                   std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
+                       return is_subset_evaluable_expr(field.expr);
+                   });
+        }
+        default:
+            return false;
+    }
+}
+
+auto poison_join_below_chunkwise_chain(const Node& top) -> const JoinNode* {
+    if (!is_chunkwise_step(top)) {
+        return nullptr;
+    }
+    const Node* at = &top;
+    while (is_chunkwise_step(*at)) {
+        if (at->children().size() != 1 || at->children().front() == nullptr) {
+            return nullptr;
+        }
+        at = at->children().front().get();
+    }
+    if (at->kind() != NodeKind::Join || at->children().size() != 2) {
+        return nullptr;
+    }
+    const auto& join = node_cast<JoinNode>(*at);
+    if (!join.carry_poison() ||
+        !join_expands_poisoned_keys(join.kind(), join.predicate().has_value(), join.keys().size(),
+                                    join.null_match(), join.expect(), join.take(), join.suffix())) {
+        return nullptr;
+    }
+    return &join;
+}
+
 auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
     if (is_poison_transparent(top)) {
         return FieldPoisonRule::Transparent;

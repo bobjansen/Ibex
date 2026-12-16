@@ -1873,17 +1873,26 @@ using JoinRunner =
     std::function<std::expected<Table, std::string>(const Table& left, const Table& right)>;
 /// A join whose inputs may hold poison (SPEC.md 7.1,
 /// 1b.3): `join` runs on the inputs with their poison set aside, and each
-/// output column then takes the poison of the input rows it came from. A
-/// poisoned key, or a column `predicate` reads, is collected, unless
-/// `expand_keys` (`ir::join_expands_poisoned_keys`): then a row whose key is
-/// poisoned on a side whose rows the join keeps becomes rows that may not
-/// exist, one per key of the other side it may equal.
+/// output column then takes the poison of the input rows it came from. The
+/// keys and the columns `predicate` reads were collected below it
+/// (`collect_join_inputs`), unless `expand_keys`
+/// (`ir::join_expands_poisoned_keys`): then the rows whose keys are poisoned
+/// are joined by a `PoisonJoinCursor`, drained here, after the others.
 [[nodiscard]] auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind kind,
                                         const std::vector<ir::JoinKey>& keys,
                                         const ir::Expr* predicate,
                                         const ir::JoinSuffixPolicy& suffix, bool expand_keys,
                                         const JoinRunner& join)
     -> std::expected<Table, std::string>;
+/// What a join does not carry, collected from its inputs by the pass's rules
+/// (`ir::join_uncarried_keys`, `ir::join_predicate_reads`): for an entry point
+/// with no pass below it (`join_tables`), and the streaming poison join.
+[[nodiscard]] auto collect_join_inputs(const Table& left, const Table& right, ir::JoinKind kind,
+                                       const std::vector<ir::JoinKey>& keys,
+                                       const ir::Expr* predicate, ir::NullMatch null_match,
+                                       const ir::JoinExpect& expect, ir::MatchSelection take,
+                                       const ir::JoinSuffixPolicy& suffix)
+    -> std::optional<std::string>;
 /// Global cov/corr after aggregate_table has validated both numeric inputs.
 /// Fixed row blocks and merge order give bit-identical results at every budget.
 [[nodiscard]] auto global_paired_aggregate(const Table& input,

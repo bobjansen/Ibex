@@ -13,8 +13,6 @@
 // column is collected instead.
 
 #include <ibex/core/column.hpp>
-#include <ibex/core/scalar_value.hpp>
-#include <ibex/core/time.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -23,16 +21,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <limits>
-#include <map>
+#include <memory>
 #include <optional>
 #include <robin_hood.h>
 #include <set>
-#include <source_location>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -42,6 +40,7 @@
 
 #include "interpreter_internal.hpp"
 #include "join_internal.hpp"
+#include "poison_join_cursor.hpp"
 #include "reshape_internal.hpp"
 #include "runtime_internal.hpp"
 
@@ -57,8 +56,8 @@ constexpr const char* kRightRow = "\x1fpoison_right_row";
 /// `join_carrying_poison` over tables whose row state is in working columns.
 auto join_carrying_poison_columns(const Table& left, const Table& right, ir::JoinKind kind,
                                   const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
-                                  const ir::JoinSuffixPolicy& suffix, bool expand_keys,
-                                  const JoinRunner& join) -> std::expected<Table, std::string>;
+                                  const ir::JoinSuffixPolicy& suffix, const JoinRunner& join)
+    -> std::expected<Table, std::string>;
 
 auto has_poison(const Table& table) -> bool {
     return std::ranges::any_of(table.columns,
@@ -103,11 +102,6 @@ auto row_ids(const ColumnEntry& entry) -> std::vector<std::size_t> {
                                    : static_cast<std::size_t>(ids[i]);
     }
     return out;
-}
-
-auto first_panic(const PoisonPtr& poison,
-                 std::source_location caller = std::source_location::current()) -> std::string {
-    return operator_panic(poison->sites.front(), caller);
 }
 
 /// The right side's row poison, while both sides hold it.
@@ -164,598 +158,8 @@ auto fold_right_row_poison(Table joined) -> Table {
     return out;
 }
 
-auto cell(const ColumnEntry& entry, std::size_t row) -> ScalarValue {
-    ColResult column{entry.column.get()};
-    column.validity = entry.validity.has_value() ? &*entry.validity : nullptr;
-    return cell_value(column, row);
-}
-
 auto key_poisoned(const ColumnEntry& entry, std::size_t row) -> bool {
     return entry.validity.poisoned() && entry.validity.poison->site_of(row).has_value();
-}
-
-/// A key tuple's hash, for the distinct keys of the other side.
-struct TupleHash {
-    auto operator()(const std::vector<ScalarValue>& tuple) const -> std::size_t {
-        std::size_t seed = tuple.size();
-        for (const auto& value : tuple) {
-            const std::size_t h = std::visit(
-                []<typename T>(const T& v) -> std::size_t {
-                    if constexpr (std::is_same_v<T, NullScalar>) {
-                        return 0;
-                    } else if constexpr (std::is_same_v<T, Date>) {
-                        return std::hash<std::int32_t>{}(v.days);
-                    } else if constexpr (std::is_same_v<T, Timestamp>) {
-                        return std::hash<std::int64_t>{}(v.nanos);
-                    } else {
-                        return std::hash<T>{}(v);
-                    }
-                },
-                value);
-            seed ^= h + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U);
-        }
-        return seed;
-    }
-};
-
-/// One side of a join with its poisoned-key rows expanded.
-struct ExpandedSide {
-    Table table;
-    /// Per key, the rows of `table` whose key cell is unknown in the output
-    /// (and their sites): re-poisoned after the join, which matched on the
-    /// value the cell was given, or on none.
-    std::vector<std::map<std::size_t, PanicSiteId>> key_after;
-};
-
-/// How a row of `side` whose key is poisoned joins (SPEC.md 7.1, "Keys"): it
-/// may match any row of `other` whose key agrees with its known keys, so it
-/// becomes one row that may not exist per such distinct key, given that key
-/// (an inner or left join's matches); a left join also keeps it unmatched (it
-/// exists if no match does), a semi join keeps it once if it may match, an
-/// anti join keeps it, existing for certain only if it cannot match. Rows
-/// that may not exist are row-poisoned (`ir::kRowPoisonColumn`). nullopt when
-/// no key of `side` is poisoned.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto expand_poisoned_keys(const Table& side, const Table& other,
-                          const std::vector<std::string>& side_keys,
-                          const std::vector<std::string>& other_keys, ir::JoinKind kind)
-    -> std::expected<std::optional<ExpandedSide>, std::string> {
-    const std::size_t nkeys = side_keys.size();
-    std::vector<const ColumnEntry*> mine;
-    std::vector<const ColumnEntry*> theirs;
-    mine.reserve(nkeys);
-    theirs.reserve(nkeys);
-    for (std::size_t k = 0; k < nkeys; ++k) {
-        mine.push_back(side.find_entry(side_keys[k]));
-        theirs.push_back(other.find_entry(other_keys[k]));
-        if (mine.back() == nullptr || theirs.back() == nullptr) {
-            return std::nullopt;  // the kernel reports the missing key
-        }
-    }
-    // Each row's first poisoned key's site (in key order).
-    std::map<std::size_t, PanicSiteId> poisoned;
-    for (const auto* entry : mine) {
-        if (!entry->validity.poisoned()) {
-            continue;
-        }
-        const PoisonSet& set = *entry->validity.poison;
-        for (std::size_t i = 0; i < set.rows.size(); ++i) {
-            poisoned.try_emplace(static_cast<std::size_t>(set.rows[i]), set.sites[i]);
-        }
-    }
-    if (poisoned.empty()) {
-        return std::nullopt;
-    }
-    // The other side's distinct keys a row can match: none poisoned, none
-    // null (a null key matches nothing), in order of first appearance.
-    std::vector<std::vector<ScalarValue>> tuples;
-    {
-        robin_hood::unordered_set<std::vector<ScalarValue>, TupleHash> seen;
-        for (std::size_t j = 0; j < other.rows(); ++j) {
-            if (std::ranges::any_of(theirs,
-                                    [&](const ColumnEntry* e) { return key_poisoned(*e, j); })) {
-                continue;  // a pair of poisoned keys: `poisoned_pairs`
-            }
-            std::vector<ScalarValue> tuple;
-            tuple.reserve(nkeys);
-            for (const auto* entry : theirs) {
-                tuple.push_back(cell(*entry, j));
-            }
-            if (std::ranges::any_of(tuple, [](const ScalarValue& v) {
-                    return std::holds_alternative<NullScalar>(v);
-                })) {
-                continue;
-            }
-            if (seen.insert(tuple).second) {
-                tuples.push_back(std::move(tuple));
-            }
-        }
-    }
-    const auto agrees = [&](std::size_t row, const std::vector<ScalarValue>& tuple) {
-        for (std::size_t k = 0; k < nkeys; ++k) {
-            if (key_poisoned(*mine[k], row)) {
-                continue;
-            }
-            const ScalarValue value = cell(*mine[k], row);
-            if (std::holds_alternative<NullScalar>(value) || !(value == tuple[k])) {
-                return false;
-            }
-        }
-        return true;
-    };
-    struct Emit {
-        std::size_t row;
-        std::optional<std::size_t> tuple;  // the key it is given
-        bool may_not_exist;
-        bool key_unknown;  // its poisoned key cells stay unknown
-    };
-    std::vector<Emit> emits;
-    emits.reserve(side.rows());
-    for (std::size_t row = 0; row < side.rows(); ++row) {
-        if (!poisoned.contains(row)) {
-            emits.push_back(
-                {.row = row, .tuple = std::nullopt, .may_not_exist = false, .key_unknown = false});
-            continue;
-        }
-        std::vector<std::size_t> candidates;
-        for (std::size_t t = 0; t < tuples.size(); ++t) {
-            if (agrees(row, tuples[t])) {
-                candidates.push_back(t);
-            }
-        }
-        const bool may_match = !candidates.empty();
-        switch (kind) {
-            case ir::JoinKind::Inner:
-                for (const auto t : candidates) {
-                    emits.push_back(
-                        {.row = row, .tuple = t, .may_not_exist = true, .key_unknown = false});
-                }
-                break;
-            case ir::JoinKind::Left:
-                for (const auto t : candidates) {
-                    emits.push_back(
-                        {.row = row, .tuple = t, .may_not_exist = true, .key_unknown = false});
-                }
-                emits.push_back({.row = row,
-                                 .tuple = std::nullopt,
-                                 .may_not_exist = may_match,
-                                 .key_unknown = true});
-                break;
-            case ir::JoinKind::Semi:
-                if (may_match) {
-                    emits.push_back({.row = row,
-                                     .tuple = candidates.front(),
-                                     .may_not_exist = true,
-                                     .key_unknown = true});
-                }
-                break;
-            case ir::JoinKind::Anti:
-                emits.push_back({.row = row,
-                                 .tuple = std::nullopt,
-                                 .may_not_exist = may_match,
-                                 .key_unknown = true});
-                break;
-            default:
-                return std::unexpected("internal: a join that does not expand poisoned keys");
-        }
-    }
-
-    std::vector<std::uint64_t> rows;
-    rows.reserve(emits.size());
-    for (const auto& emit : emits) {
-        rows.push_back(emit.row);
-    }
-    Table gathered = gather_rows(side, rows);
-    ExpandedSide out;
-    out.key_after.resize(nkeys);
-    out.table.set_properties({});  // keys change: no ordering survives
-    for (auto& entry : gathered.columns) {
-        const auto key = std::ranges::find(side_keys, entry.name);
-        if (key == side_keys.end()) {
-            out.table.add_column_shared(entry.name, std::move(entry.column),
-                                        std::move(entry.validity));
-            continue;
-        }
-        // A key: a row given a key takes it, valid; a poisoned cell loses its
-        // poison (it is re-poisoned after the join when it stays unknown).
-        const auto k = static_cast<std::size_t>(key - side_keys.begin());
-        const ColumnEntry& from = *mine[k];
-        ColumnValue values = make_empty_like(*entry.column);
-        ValidityBitmap validity(emits.size(), true);
-        for (std::size_t r = 0; r < emits.size(); ++r) {
-            const auto& emit = emits[r];
-            const bool unknown = key_poisoned(from, emit.row);
-            if (emit.tuple.has_value() && unknown) {
-                append_scalar(values, tuples[*emit.tuple][k]);
-            } else {
-                append_value(values, *entry.column, r);
-                validity.set(r, !is_null(entry, r));
-            }
-            if (unknown && emit.key_unknown) {
-                if (const auto site = from.validity.poison->site_of(emit.row)) {
-                    out.key_after[k].emplace(r, *site);
-                }
-            }
-        }
-        if (column_size(values) != emits.size()) {
-            // A key type `append_scalar` cannot write: collected instead.
-            return std::unexpected(operator_panic(poisoned.begin()->second));
-        }
-        out.table.add_column(entry.name, std::move(values));
-        out.table.columns.back().validity = Nullness(std::move(validity), nullptr);
-    }
-    // Row poison: a row that may not exist, merged with any it held.
-    std::map<std::size_t, PanicSiteId> marks;
-    if (const auto* existing = out.table.find_entry(ir::kRowPoisonColumn);
-        existing != nullptr && existing->validity.poisoned()) {
-        const PoisonSet& set = *existing->validity.poison;
-        for (std::size_t i = 0; i < set.rows.size(); ++i) {
-            marks.emplace(static_cast<std::size_t>(set.rows[i]), set.sites[i]);
-        }
-    }
-    for (std::size_t r = 0; r < emits.size(); ++r) {
-        if (emits[r].may_not_exist) {
-            marks.try_emplace(r, poisoned.at(emits[r].row));
-        }
-    }
-    ValidityBitmap mark_bits(emits.size(), true);
-    PoisonSet mark_set;
-    for (const auto& [r, site] : marks) {
-        mark_bits.set(r, false);
-        mark_set.rows.push_back(static_cast<PoisonRow>(r));
-        mark_set.sites.push_back(site);
-    }
-    strip_hidden_column(out.table, ir::kRowPoisonColumn);
-    out.table.add_column(ir::kRowPoisonColumn, Column<bool>(emits.size(), false));
-    out.table.columns.back().validity =
-        Nullness(std::move(mark_bits), poison::make(std::move(mark_set)));
-    return std::optional<ExpandedSide>{std::move(out)};
-}
-
-/// Merge `cells` (row -> site) into `table`'s hidden Bool column `name`
-/// (null and poisoned at those rows), adding the column if it is missing.
-void mark_hidden(Table& table, const char* name, const std::map<std::size_t, PanicSiteId>& cells) {
-    const std::size_t rows = table.rows();
-    std::map<std::size_t, PanicSiteId> merged = cells;
-    if (const auto* existing = table.find_entry(name);
-        existing != nullptr && existing->validity.poisoned()) {
-        const PoisonSet& set = *existing->validity.poison;
-        for (std::size_t i = 0; i < set.rows.size(); ++i) {
-            merged.insert_or_assign(static_cast<std::size_t>(set.rows[i]), set.sites[i]);
-        }
-    }
-    ValidityBitmap bits(rows, true);
-    PoisonSet set;
-    for (const auto& [row, site] : merged) {
-        bits.set(row, false);
-        set.rows.push_back(static_cast<PoisonRow>(row));
-        set.sites.push_back(site);
-    }
-    strip_hidden_column(table, name);
-    table.add_column(name, Column<bool>(rows, false));
-    table.columns.back().validity = Nullness(std::move(bits), poison::make(std::move(set)));
-}
-
-/// Poison `cells` of column `name` of `table` (a cell already poisoned keeps
-/// its site).
-void poison_column_cells(Table& table, const std::string& name,
-                         const std::map<std::size_t, PanicSiteId>& cells) {
-    const auto idx = table.index.find(name);
-    if (idx == table.index.end() || cells.empty()) {
-        return;
-    }
-    Nullness& validity = table.columns[idx->second].validity;
-    std::map<std::size_t, PanicSiteId> merged = cells;
-    if (validity.poisoned()) {
-        const PoisonSet& before = *validity.poison;
-        for (std::size_t i = 0; i < before.rows.size(); ++i) {
-            merged.insert_or_assign(static_cast<std::size_t>(before.rows[i]), before.sites[i]);
-        }
-    }
-    if (!validity.has_value()) {
-        validity.emplace(table.rows(), true);
-    }
-    PoisonSet set;
-    for (const auto& [row, site] : merged) {
-        validity->set(row, false);
-        set.rows.push_back(static_cast<PoisonRow>(row));
-        set.sites.push_back(site);
-    }
-    validity.poison = poison::make(std::move(set));
-}
-
-/// A value of a key's type that both sides of a pair can take, for a key
-/// poisoned on both: its zero; nullopt for a type without one here.
-auto zero_of(ScalarKind kind) -> std::optional<ScalarValue> {
-    switch (kind) {
-        case ScalarKind::Int:
-            return ScalarValue{std::int64_t{0}};
-        case ScalarKind::Double:
-            return ScalarValue{0.0};
-        case ScalarKind::Bool:
-            return ScalarValue{false};
-        case ScalarKind::String:
-            return ScalarValue{std::string{}};
-        case ScalarKind::Date:
-            return ScalarValue{Date{}};
-        case ScalarKind::Timestamp:
-            return ScalarValue{Timestamp{}};
-        default:
-            return std::nullopt;
-    }
-}
-
-/// `table`'s key `name` rebuilt from `values`, valid.
-auto with_key(const Table& table, const std::string& name, const ScalarValue& value)
-    -> std::expected<Table, std::string> {
-    Table out;
-    for (const auto& entry : table.columns) {
-        if (entry.name != name) {
-            out.add_column_shared(entry.name, entry.column, entry.validity);
-            continue;
-        }
-        ColumnValue column = make_empty_like(*entry.column);
-        append_scalar(column, value);
-        if (column_size(column) != 1) {
-            return std::unexpected("internal: a key type a poisoned pair cannot take");
-        }
-        out.add_column(entry.name, std::move(column));
-    }
-    return out;
-}
-
-/// An inner join's pairs of rows whose keys are both poisoned and may be
-/// equal (they agree where both are known): each may match, so each is one
-/// output row that may not exist, its keys poisoned where both were, and
-/// unplaced (its place among the matches is unknown). nullopt when there is
-/// no such pair.
-auto poisoned_pairs(const Table& left, const Table& right, const std::vector<ir::JoinKey>& keys,
-                    const ir::Expr* predicate, const ir::JoinSuffixPolicy& suffix,
-                    const JoinRunner& join) -> std::expected<std::optional<Table>, std::string> {
-    std::vector<const ColumnEntry*> lk;
-    std::vector<const ColumnEntry*> rk;
-    for (const auto& key : keys) {
-        lk.push_back(left.find_entry(key.left));
-        rk.push_back(right.find_entry(key.right));
-        if (lk.back() == nullptr || rk.back() == nullptr) {
-            return std::nullopt;
-        }
-    }
-    const auto poisoned_rows = [](const std::vector<const ColumnEntry*>& entries) {
-        std::set<std::size_t> rows;
-        for (const auto* entry : entries) {
-            if (entry->validity.poisoned()) {
-                for (const auto row : entry->validity.poison->rows) {
-                    rows.insert(static_cast<std::size_t>(row));
-                }
-            }
-        }
-        return rows;
-    };
-    const std::set<std::size_t> lp = poisoned_rows(lk);
-    const std::set<std::size_t> rp = poisoned_rows(rk);
-    if (lp.empty() || rp.empty()) {
-        return std::nullopt;
-    }
-    std::vector<Table> parts;
-    for (const auto l : lp) {
-        // The row's site: its first poisoned key's.
-        PanicSiteId site{};
-        for (const auto* entry : lk) {
-            if (key_poisoned(*entry, l)) {
-                site = *entry->validity.poison->site_of(l);
-                break;
-            }
-        }
-        for (const auto r : rp) {
-            std::vector<ScalarValue> values;
-            std::vector<std::size_t> unknown;  // keys poisoned on both sides
-            bool may_match = true;
-            for (std::size_t k = 0; k < keys.size() && may_match; ++k) {
-                const bool lu = key_poisoned(*lk[k], l);
-                const bool ru = key_poisoned(*rk[k], r);
-                if (lu && ru) {
-                    const auto null = std::get<NullScalar>(cell(*lk[k], l));
-                    auto zero = zero_of(null.kind);
-                    if (!zero.has_value()) {
-                        return std::unexpected(operator_panic(site));
-                    }
-                    values.push_back(std::move(*zero));
-                    unknown.push_back(k);
-                    continue;
-                }
-                const ScalarValue value = lu ? cell(*rk[k], r) : cell(*lk[k], l);
-                may_match = !std::holds_alternative<NullScalar>(value) &&
-                            (lu || ru || value == cell(*rk[k], r));
-                values.push_back(value);
-            }
-            if (!may_match) {
-                continue;
-            }
-            Table one_left = gather_rows(left, std::vector<std::uint64_t>{l});
-            Table one_right = gather_rows(right, std::vector<std::uint64_t>{r});
-            for (std::size_t k = 0; k < keys.size(); ++k) {
-                auto l_keyed = with_key(one_left, keys[k].left, values[k]);
-                auto r_keyed = with_key(one_right, keys[k].right, values[k]);
-                if (!l_keyed.has_value() || !r_keyed.has_value()) {
-                    return std::unexpected(operator_panic(site));
-                }
-                one_left = std::move(*l_keyed);
-                one_right = std::move(*r_keyed);
-            }
-            auto pair =
-                join_carrying_poison_columns(one_left, one_right, ir::JoinKind::Inner, keys,
-                                             predicate, suffix, /*expand_keys=*/false, join);
-            if (!pair.has_value()) {
-                return std::unexpected(std::move(pair.error()));
-            }
-            std::map<std::size_t, PanicSiteId> rows;
-            for (std::size_t row = 0; row < pair->rows(); ++row) {
-                rows.emplace(row, site);
-            }
-            for (const auto k : unknown) {
-                std::map<std::size_t, PanicSiteId> cells;
-                for (std::size_t row = 0; row < pair->rows(); ++row) {
-                    cells.emplace(row, *lk[k]->validity.poison->site_of(l));
-                }
-                poison_column_cells(*pair, keys[k].left, cells);
-                poison_column_cells(*pair, keys[k].right, cells);
-            }
-            mark_hidden(*pair, ir::kRowPoisonColumn, rows);
-            mark_hidden(*pair, ir::kUnplacedColumn, rows);
-            parts.push_back(std::move(*pair));
-        }
-    }
-    if (parts.empty()) {
-        return std::nullopt;
-    }
-    std::vector<const Table*> ptrs;
-    ptrs.reserve(parts.size());
-    for (const auto& part : parts) {
-        ptrs.push_back(&part);
-    }
-    auto bound = rbind_table(ptrs);
-    if (!bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
-    }
-    return std::optional<Table>{std::move(*bound)};
-}
-
-/// `pairs` (unplaced: first) then `joined`, both with the hidden columns.
-auto with_pairs(std::optional<Table> pairs, Table joined)
-    -> std::expected<std::optional<Table>, std::string> {
-    if (!pairs.has_value()) {
-        return std::optional<Table>{std::move(joined)};
-    }
-    if (joined.find_entry(ir::kRowPoisonColumn) == nullptr) {
-        mark_hidden(joined, ir::kRowPoisonColumn, {});
-    }
-    mark_hidden(joined, ir::kUnplacedColumn, {});
-    // In the joined table's column order.
-    Table ordered;
-    for (const auto& entry : joined.columns) {
-        const auto* from = pairs->find_entry(entry.name);
-        if (from == nullptr) {
-            return std::unexpected("internal: a poisoned pair lacks column '" + entry.name + "'");
-        }
-        ordered.add_column_shared(entry.name, from->column, from->validity);
-    }
-    const std::vector<const Table*> parts{&ordered, &joined};
-    auto bound = rbind_table(parts);
-    if (!bound.has_value()) {
-        return std::unexpected(std::move(bound.error()));
-    }
-    return std::optional<Table>{std::move(*bound)};
-}
-
-/// The join of `left` and `right` with their poisoned-key rows expanded
-/// (`expand_poisoned_keys`), or nullopt when no kept side's key is poisoned.
-auto join_expanding_keys(const Table& left, const Table& right, ir::JoinKind kind,
-                         const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
-                         const ir::JoinSuffixPolicy& suffix, const JoinRunner& join)
-    -> std::expected<std::optional<Table>, std::string> {
-    std::vector<std::string> left_keys;
-    std::vector<std::string> right_keys;
-    for (const auto& key : keys) {
-        left_keys.push_back(key.left);
-        right_keys.push_back(key.right);
-    }
-    const bool inner = kind == ir::JoinKind::Inner;
-    auto expanded_left = expand_poisoned_keys(left, right, left_keys, right_keys, kind);
-    if (!expanded_left.has_value()) {
-        return std::unexpected(std::move(expanded_left.error()));
-    }
-    std::optional<ExpandedSide> expanded_right;
-    if (inner) {
-        // Against the left side as it was: an expanded left row matches
-        // only rows whose keys are known, so no pair is built twice.
-        auto expanded = expand_poisoned_keys(right, left, right_keys, left_keys, kind);
-        if (!expanded.has_value()) {
-            return std::unexpected(std::move(expanded.error()));
-        }
-        expanded_right = std::move(*expanded);
-    }
-    if (!expanded_left->has_value() && !expanded_right.has_value()) {
-        return std::nullopt;
-    }
-    std::optional<Table> pairs;
-    if (inner) {
-        auto made = poisoned_pairs(left, right, keys, predicate, suffix, join);
-        if (!made.has_value()) {
-            return std::unexpected(std::move(made.error()));
-        }
-        pairs = std::move(*made);
-    }
-    constexpr const char* kExpandedRow = "\x1fpoison_expanded_row";
-    Table new_left = expanded_left->has_value() ? (*expanded_left)->table : left;
-    const Table new_right = expanded_right.has_value() ? expanded_right->table : right;
-    const bool key_after =
-        expanded_left->has_value() &&
-        std::ranges::any_of((*expanded_left)->key_after, [](const auto& m) { return !m.empty(); });
-    if (key_after) {
-        Column<std::int64_t> ids;
-        ids.reserve(new_left.rows());
-        for (std::size_t r = 0; r < new_left.rows(); ++r) {
-            ids.push_back(static_cast<std::int64_t>(r));
-        }
-        new_left.add_column(kExpandedRow, std::move(ids));
-    }
-    auto joined = join_carrying_poison_columns(new_left, new_right, kind, keys, predicate, suffix,
-                                               /*expand_keys=*/false, join);
-    if (!joined.has_value()) {
-        return std::unexpected(std::move(joined.error()));
-    }
-    if (!key_after) {
-        return with_pairs(std::move(pairs), std::move(*joined));
-    }
-    // The key cells still unknown: null and poisoned in the output.
-    const auto* ids_entry = joined->find_entry(kExpandedRow);
-    if (ids_entry == nullptr) {
-        return std::unexpected("internal: a join dropped its expanded row ids");
-    }
-    const std::vector<std::size_t> ids = row_ids(*ids_entry);
-    Table out;
-    out.set_properties(joined->properties());
-    for (const auto& entry : joined->columns) {
-        if (entry.name == kExpandedRow) {
-            continue;
-        }
-        const auto key = std::ranges::find(left_keys, entry.name);
-        if (key == left_keys.end()) {
-            out.add_column_shared(entry.name, entry.column, entry.validity);
-            continue;
-        }
-        const auto& after =
-            (*expanded_left)->key_after[static_cast<std::size_t>(key - left_keys.begin())];
-        std::map<std::size_t, PanicSiteId> cells;
-        for (std::size_t r = 0; r < ids.size(); ++r) {
-            if (const auto it = after.find(ids[r]); it != after.end()) {
-                cells.emplace(r, it->second);
-            }
-        }
-        Nullness validity = entry.validity;
-        if (!cells.empty()) {
-            if (!validity.has_value()) {
-                validity.emplace(ids.size(), true);
-            }
-            std::map<std::size_t, PanicSiteId> merged = cells;
-            if (validity.poisoned()) {
-                const PoisonSet& before = *validity.poison;
-                for (std::size_t i = 0; i < before.rows.size(); ++i) {
-                    merged.try_emplace(static_cast<std::size_t>(before.rows[i]), before.sites[i]);
-                }
-            }
-            PoisonSet set;
-            for (const auto& [r, site] : merged) {
-                validity->set(r, false);
-                set.rows.push_back(static_cast<PoisonRow>(r));
-                set.sites.push_back(site);
-            }
-            validity.poison = poison::make(std::move(set));
-        }
-        out.add_column_shared(entry.name, entry.column, std::move(validity));
-    }
-    return with_pairs(std::move(pairs), std::move(out));
 }
 
 /// A Bool working column named `name`, null and poisoned at `set`'s rows.
@@ -801,17 +205,120 @@ void row_state_from_columns(Table& table) {
     table.row_state = std::move(state);
 }
 
+/// `poison_join_drains`.
+std::atomic<std::uint64_t> drains{0};
+
+/// `poison_join_storage`.
+std::atomic<std::uint64_t> storage_live{0};
+std::atomic<std::uint64_t> storage_peak{0};
+
+/// Charges `bytes` to the live storage while it exists.
+class SliceCharge {
+   public:
+    explicit SliceCharge(std::uint64_t bytes) : bytes_(bytes) {
+        const auto live = storage_live.fetch_add(bytes_, std::memory_order_relaxed) + bytes_;
+        auto peak = storage_peak.load(std::memory_order_relaxed);
+        while (live > peak &&
+               !storage_peak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {
+        }
+    }
+    ~SliceCharge() { storage_live.fetch_sub(bytes_, std::memory_order_relaxed); }
+    SliceCharge(const SliceCharge&) = delete;
+    auto operator=(const SliceCharge&) -> SliceCharge& = delete;
+    SliceCharge(SliceCharge&&) = delete;
+    auto operator=(SliceCharge&&) -> SliceCharge& = delete;
+
+   private:
+    std::uint64_t bytes_;
+};
+
+/// `slice`'s columns, each holding one shared charge of `bytes`: the charge
+/// ends when the last of them is freed.
+void charge_slice(Table& slice, std::uint64_t bytes) {
+    const auto charge = std::make_shared<const SliceCharge>(bytes);
+    for (auto& entry : slice.columns) {
+        auto column = std::move(entry.column);
+        auto* raw = column.get();
+        entry.column = std::shared_ptr<ColumnValue>(
+            raw, [column = std::move(column), charge](ColumnValue*) mutable {
+                column.reset();  // the values first, then the charge
+            });
+    }
+}
+
+/// `clean`, then every slice of `rest`: the whole result, for a caller that
+/// wants a table. Rows follow the clean ones, so their ordering claim goes.
+
+auto drain_poison_join(Table clean, PoisonJoinCursor& rest) -> std::expected<Table, std::string> {
+    drains.fetch_add(1, std::memory_order_relaxed);
+    std::vector<Table> parts;
+    parts.push_back(std::move(clean));
+    while (true) {
+        auto slice = rest.next();
+        if (!slice.has_value()) {
+            return std::unexpected(std::move(slice.error()));
+        }
+        if (!slice->has_value()) {
+            break;
+        }
+        parts.push_back(std::move(**slice));
+    }
+    if (parts.size() == 1) {
+        return std::move(parts.front());
+    }
+    std::vector<const Table*> ptrs;
+    ptrs.reserve(parts.size());
+    for (const auto& part : parts) {
+        ptrs.push_back(&part);
+    }
+    auto bound = rbind_table(ptrs);
+    if (bound.has_value()) {
+        bound->set_properties({});
+    }
+    return bound;
+}
+
 }  // namespace
+
+auto poison_join_drains() noexcept -> std::uint64_t {
+    return drains.load(std::memory_order_relaxed);
+}
+
+auto poison_join_storage() noexcept -> PoisonJoinStorage {
+    return {.live = storage_live.load(std::memory_order_relaxed),
+            .peak = storage_peak.load(std::memory_order_relaxed)};
+}
+
+void reset_poison_join_storage_peak() noexcept {
+    storage_peak.store(storage_live.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
 
 auto join_carrying_poison(const Table& left, const Table& right, ir::JoinKind kind,
                           const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
                           const ir::JoinSuffixPolicy& suffix, bool expand_keys,
                           const JoinRunner& join) -> std::expected<Table, std::string> {
+    if (expand_keys) {
+        // The kernel joins the rows whose keys are known; the cursor adds
+        // the rest, all of it here for a caller that wants the whole table.
+        auto split = split_poisoned_keys(left, right, kind, keys, suffix, PoisonJoinLimits{});
+        if (!split.has_value()) {
+            return std::unexpected(std::move(split.error()));
+        }
+        if (split->has_value()) {
+            auto& parts = **split;
+            auto clean = join_carrying_poison(parts.left, parts.right, kind, keys, predicate,
+                                              suffix, /*expand_keys=*/false, join);
+            if (!clean.has_value()) {
+                return clean;
+            }
+            return drain_poison_join(std::move(*clean), parts.rest);
+        }
+    }
     // The join moves row state as working columns, which its kernels gather
     // like any other: in for each side, out for the result.
     auto joined =
         join_carrying_poison_columns(row_state_as_columns(left), row_state_as_columns(right), kind,
-                                     keys, predicate, suffix, expand_keys, join);
+                                     keys, predicate, suffix, join);
     if (joined.has_value()) {
         row_state_from_columns(*joined);
     }
@@ -822,24 +329,15 @@ namespace {
 
 auto join_carrying_poison_columns(const Table& left, const Table& right, ir::JoinKind kind,
                                   const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
-                                  const ir::JoinSuffixPolicy& suffix, bool expand_keys,
-                                  const JoinRunner& join) -> std::expected<Table, std::string> {
-    if (expand_keys) {
-        auto expanded = join_expanding_keys(left, right, kind, keys, predicate, suffix, join);
-        if (!expanded.has_value()) {
-            return std::unexpected(std::move(expanded.error()));
-        }
-        if (expanded->has_value()) {
-            return std::move(**expanded);
-        }
-    }
+                                  const ir::JoinSuffixPolicy& suffix, const JoinRunner& join)
+    -> std::expected<Table, std::string> {
     // Both sides' row poison (`ir::mark_poison_carrying` allows it on both
     // only for an inner or cross join) under names that do not collide.
     if (left.find_entry(ir::kRowPoisonColumn) != nullptr &&
         right.find_entry(ir::kRowPoisonColumn) != nullptr) {
         auto joined = join_carrying_poison_columns(
             left, renamed(right, ir::kRowPoisonColumn, kRightRowPoison), kind, keys, predicate,
-            suffix, /*expand_keys=*/false, join);
+            suffix, join);
         if (!joined.has_value()) {
             return joined;
         }
@@ -849,7 +347,9 @@ auto join_carrying_poison_columns(const Table& left, const Table& right, ir::Joi
         return join(left, right);
     }
 
-    // The columns that decide the matches are collected.
+    // The columns that decide the matches were collected below the join (the
+    // pass's `settle`, or `join_tables` for a direct call): a poisoned one
+    // here is a caller that skipped it.
     std::set<std::string> left_read;
     std::set<std::string> right_read;
     for (const auto& key : keys) {
@@ -865,23 +365,18 @@ auto join_carrying_poison_columns(const Table& left, const Table& right, ir::Joi
         }
     }
     const bool right_out = kind != ir::JoinKind::Semi && kind != ir::JoinKind::Anti;
-    const auto check = [](const Table& table, const std::set<std::string>& read,
-                          bool all) -> std::optional<std::string> {
+    const auto check = [](const Table& table, const std::set<std::string>& read) {
         for (const auto& entry : table.columns) {
-            if (entry.validity.poisoned() && (all || read.contains(entry.name))) {
-                return first_panic(entry.validity.poison);
+            if (entry.validity.poisoned() && read.contains(entry.name)) {
+                invariant_violation("join: column '" + entry.name +
+                                    "' decides the matches but holds poison nothing collected");
             }
         }
-        return std::nullopt;
     };
-    if (auto error = check(left, left_read, false)) {
-        return std::unexpected(std::move(*error));
-    }
+    check(left, left_read);
     // A semi or anti join emits no right column, so the right side's poison
     // that it does not read is dropped with it.
-    if (auto error = check(right, right_read, false)) {
-        return std::unexpected(std::move(*error));
-    }
+    check(right, right_read);
 
     std::vector<PoisonPtr> left_poison;
     std::vector<PoisonPtr> right_poison;
@@ -973,6 +468,485 @@ auto select_rows_carrying_poison(const Table& input, const RowSelectionRunner& s
         out.add_column_shared(entry.name, entry.column, std::move(validity));
     }
     out.row_state = row_state::gather(input.row_state, std::span<const std::size_t>(rows));
+    return out;
+}
+
+// ── The rows a join adds for its poisoned keys ───────────────────────────────
+
+namespace {
+
+template <typename C>
+constexpr bool kTextColumn =
+    std::is_same_v<C, Column<std::string>> || std::is_same_v<C, Column<Categorical>>;
+
+/// Whether a left row's key equals a right row's, by the kernel's equality:
+/// the same type, or String and Categorical compared as text.
+auto key_equality(const ColumnValue& left, const ColumnValue& right)
+    -> std::function<bool(std::size_t, std::size_t)> {
+    return std::visit(
+        [](const auto& l, const auto& r) -> std::function<bool(std::size_t, std::size_t)> {
+            using L = std::decay_t<decltype(l)>;
+            using R = std::decay_t<decltype(r)>;
+            if constexpr (std::is_same_v<L, R> || (kTextColumn<L> && kTextColumn<R>)) {
+                return [&l, &r](std::size_t i, std::size_t j) { return l[i] == r[j]; };
+            } else {
+                // Types the kernel rejects before this cursor is read.
+                return [](std::size_t /*i*/, std::size_t /*j*/) { return false; };
+            }
+        },
+        left, right);
+}
+
+/// Append row `row` of `src`, a key of the other side, to `out`: the same
+/// type, or text into a String or Categorical column.
+void append_key_value(ColumnValue& out, const ColumnValue& src, std::size_t row) {
+    if (out.index() == src.index()) {
+        append_value(out, src, row);
+        return;
+    }
+    std::visit(
+        [&](auto& dst, const auto& from) {
+            using D = std::decay_t<decltype(dst)>;
+            using F = std::decay_t<decltype(from)>;
+            if constexpr (kTextColumn<D> && kTextColumn<F>) {
+                dst.push_back(from[row]);
+            } else {
+                invariant_violation("poison join: key types the kernel joins differ");
+            }
+        },
+        out, src);
+}
+
+/// Append a placeholder under a null.
+void append_placeholder(ColumnValue& out) {
+    std::visit(
+        [](auto& column) {
+            using C = std::decay_t<decltype(column)>;
+            if constexpr (kTextColumn<C>) {
+                column.push_back(std::string_view{});
+            } else {
+                column.push_back(typename C::value_type{});
+            }
+        },
+        out);
+}
+
+/// Bytes a cell of `column` takes, row `row` (`kNone`: a null with no row).
+auto cell_bytes(const ColumnValue& column, std::size_t row, std::size_t none) -> std::size_t {
+    return std::visit(
+        [&](const auto& c) -> std::size_t {
+            using C = std::decay_t<decltype(c)>;
+            if constexpr (std::is_same_v<C, Column<std::string>>) {
+                return sizeof(std::uint64_t) + (row == none ? 0 : c[row].size());
+            } else if constexpr (std::is_same_v<C, Column<Categorical>>) {
+                return sizeof(Column<Categorical>::code_type);
+            } else {
+                return sizeof(typename C::value_type);
+            }
+        },
+        column);
+}
+
+/// The rows of `table` whose key `keys` holds poison at, ascending, and a flag
+/// per row.
+auto poisoned_key_rows(const Table& table, const std::vector<std::size_t>& keys,
+                       std::vector<bool>& flags) -> std::vector<std::size_t> {
+    flags.assign(table.rows(), false);
+    for (const auto k : keys) {
+        const auto& validity = table.columns[k].validity;
+        if (validity.poisoned()) {
+            for (const auto row : validity.poison->rows) {
+                flags[static_cast<std::size_t>(row)] = true;
+            }
+        }
+    }
+    std::vector<std::size_t> rows;
+    for (std::size_t row = 0; row < flags.size(); ++row) {
+        if (flags[row]) {
+            rows.push_back(row);
+        }
+    }
+    return rows;
+}
+
+/// `table` without the rows `flags` marks.
+auto without_rows(const Table& table, const std::vector<bool>& flags, std::size_t marked) -> Table {
+    if (marked == 0) {
+        return table;
+    }
+    std::vector<std::uint64_t> kept;
+    kept.reserve(flags.size() - marked);
+    for (std::size_t row = 0; row < flags.size(); ++row) {
+        if (!flags[row]) {
+            kept.push_back(row);
+        }
+    }
+    return gather_rows(table, kept);
+}
+
+}  // namespace
+
+auto split_poisoned_keys(const Table& left, const Table& right, ir::JoinKind kind,
+                         const std::vector<ir::JoinKey>& keys, const ir::JoinSuffixPolicy& suffix,
+                         PoisonJoinLimits limits)
+    -> std::expected<std::optional<PoisonKeySplit>, std::string> {
+    std::vector<std::size_t> left_keys;
+    std::vector<std::size_t> right_keys;
+    for (const auto& key : keys) {
+        const auto l = left.index.find(key.left);
+        const auto r = right.index.find(key.right);
+        if (l == left.index.end() || r == right.index.end()) {
+            return std::nullopt;  // the kernel reports the missing key
+        }
+        left_keys.push_back(l->second);
+        right_keys.push_back(r->second);
+    }
+    const auto any_poisoned = [](const Table& table, const std::vector<std::size_t>& ids) {
+        return std::ranges::any_of(
+            ids, [&](std::size_t k) { return table.columns[k].validity.poisoned(); });
+    };
+    if (!any_poisoned(left, left_keys) && !any_poisoned(right, right_keys)) {
+        return std::nullopt;  // every join without poison passes here: no per-row work
+    }
+    std::vector<bool> left_flags;
+    std::vector<bool> right_flags;
+    auto left_poisoned = poisoned_key_rows(left, left_keys, left_flags);
+    auto right_poisoned = poisoned_key_rows(right, right_keys, right_flags);
+    if (kind != ir::JoinKind::Inner && !right_poisoned.empty()) {
+        invariant_violation(
+            "join: a left, semi or anti join's right key holds poison nothing collected");
+    }
+    if (left_poisoned.empty() && right_poisoned.empty()) {
+        return std::nullopt;
+    }
+    auto plan = ir::plan_join_output(kind, keys, table_column_names(left),
+                                     table_column_names(right), suffix);
+    if (!plan.has_value()) {
+        return std::unexpected(std::move(plan.error()));
+    }
+
+    PoisonKeySplit split{
+        .left = without_rows(left, left_flags, left_poisoned.size()),
+        .right = without_rows(right, right_flags, right_poisoned.size()),
+        .rest = PoisonJoinCursor{},
+    };
+    PoisonJoinCursor& rest = split.rest;
+    rest.left_ = left;
+    rest.right_ = right;
+    rest.kind_ = kind;
+    rest.limits_ = limits;
+    rest.left_keys_ = std::move(left_keys);
+    rest.right_keys_ = std::move(right_keys);
+    for (std::size_t k = 0; k < keys.size(); ++k) {
+        rest.equal_.push_back(key_equality(*rest.left_.columns[rest.left_keys_[k]].column,
+                                           *rest.right_.columns[rest.right_keys_[k]].column));
+    }
+    rest.all_known_.assign(keys.size(), true);
+    rest.left_poisoned_ = std::move(left_poisoned);
+    rest.right_poisoned_ = std::move(right_poisoned);
+    rest.left_is_poisoned_ = std::move(left_flags);
+    rest.right_is_poisoned_ = std::move(right_flags);
+    rest.output_ = std::move(*plan);
+    for (const auto& column : rest.output_) {
+        std::optional<std::size_t> key;
+        if (column.is_key) {
+            const bool from_left = column.side == ir::JoinOutputSide::Left;
+            const auto& ids = from_left ? rest.left_keys_ : rest.right_keys_;
+            const auto it = std::ranges::find(ids, column.source_index);
+            if (it != ids.end()) {
+                key = static_cast<std::size_t>(it - ids.begin());
+            }
+        }
+        rest.output_key_.push_back(key);
+    }
+    return std::optional<PoisonKeySplit>{std::move(split)};
+}
+
+auto PoisonJoinCursor::key(std::size_t side, std::size_t k) const -> const ColumnEntry& {
+    return side == 0 ? left_.columns[left_keys_[k]] : right_.columns[right_keys_[k]];
+}
+
+auto PoisonJoinCursor::probe(std::size_t side, std::size_t row) const -> Probe {
+    Probe out;
+    out.known.assign(left_keys_.size(), true);
+    bool sited = false;
+    for (std::size_t k = 0; k < left_keys_.size(); ++k) {
+        const ColumnEntry& entry = key(side, k);
+        const auto site =
+            entry.validity.poisoned() ? entry.validity.poison->site_of(row) : std::nullopt;
+        if (site.has_value()) {
+            out.known[k] = false;
+            if (!sited) {
+                out.site = *site;
+                sited = true;
+            }
+        } else if (is_null(entry, row)) {
+            out.known_null = true;
+        }
+    }
+    return out;
+}
+
+auto PoisonJoinCursor::agrees(std::size_t side, std::size_t row, const Probe& probe,
+                              std::size_t other, const std::vector<bool>& other_known) const
+    -> bool {
+    for (std::size_t k = 0; k < left_keys_.size(); ++k) {
+        if (!other_known[k]) {
+            continue;  // unknown on both sides, or known on this one only
+        }
+        if (is_null(key(1 - side, k), other)) {
+            return false;  // a null key matches nothing
+        }
+        if (probe.known[k] && !(side == 0 ? equal_[k](row, other) : equal_[k](other, row))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+auto PoisonJoinCursor::advance() -> std::optional<Emission> {
+    const bool stops_at_first = kind_ == ir::JoinKind::Semi || kind_ == ir::JoinKind::Anti;
+    while (true) {
+        switch (phase_) {
+            case Phase::LeftPoisoned:
+            case Phase::RightPoisoned: {
+                const std::size_t side = phase_ == Phase::LeftPoisoned ? 0 : 1;
+                const auto& poisoned = side == 0 ? left_poisoned_ : right_poisoned_;
+                if (outer_ == poisoned.size()) {
+                    phase_ = kind_ != ir::JoinKind::Inner ? Phase::Done
+                             : side == 0                  ? Phase::RightPoisoned
+                                                          : Phase::Pairs;
+                    outer_ = 0;
+                    continue;
+                }
+                const std::size_t row = poisoned[outer_];
+                const Table& other = side == 0 ? right_ : left_;
+                const auto& other_poisoned = side == 0 ? right_is_poisoned_ : left_is_poisoned_;
+                if (!current_.has_value()) {
+                    current_ = probe(side, row);
+                    inner_ = current_->known_null ? other.rows() : 0;
+                    found_ = false;
+                }
+                while (inner_ < other.rows()) {
+                    const std::size_t candidate = inner_++;
+                    if (other_poisoned[candidate] ||
+                        !agrees(side, row, *current_, candidate, all_known_)) {
+                        continue;
+                    }
+                    found_ = true;
+                    if (stops_at_first) {
+                        inner_ = other.rows();
+                        break;
+                    }
+                    ++generated_;
+                    return side == 0 ? Emission{.left = row,
+                                                .right = candidate,
+                                                .site = current_->site,
+                                                .may_not_exist = true}
+                                     : Emission{.left = candidate,
+                                                .right = row,
+                                                .site = current_->site,
+                                                .may_not_exist = true};
+                }
+                // The scan is done: the row itself, by the join's kind.
+                const PanicSiteId site = current_->site;
+                current_.reset();
+                ++outer_;
+                if (kind_ == ir::JoinKind::Inner || (kind_ == ir::JoinKind::Semi && !found_)) {
+                    continue;
+                }
+                ++generated_;
+                return Emission{.left = row,
+                                .right = kNone,
+                                .site = site,
+                                .may_not_exist = kind_ == ir::JoinKind::Semi || found_};
+            }
+            case Phase::Pairs: {
+                if (outer_ == left_poisoned_.size()) {
+                    phase_ = Phase::Done;
+                    continue;
+                }
+                const std::size_t row = left_poisoned_[outer_];
+                if (!current_.has_value()) {
+                    current_ = probe(0, row);
+                    inner_ = current_->known_null ? right_poisoned_.size() : 0;
+                }
+                while (inner_ < right_poisoned_.size()) {
+                    const std::size_t other = right_poisoned_[inner_++];
+                    const Probe theirs = probe(1, other);
+                    if (theirs.known_null || !agrees(0, row, *current_, other, theirs.known)) {
+                        continue;
+                    }
+                    ++generated_;
+                    return Emission{.left = row,
+                                    .right = other,
+                                    .site = current_->site,
+                                    .may_not_exist = true,
+                                    .unplaced = true};
+                }
+                current_.reset();
+                ++outer_;
+                continue;
+            }
+            case Phase::Done:
+                return std::nullopt;
+        }
+    }
+}
+
+auto PoisonJoinCursor::row_bytes(const Emission& emission) const -> std::size_t {
+    std::size_t bytes = sizeof(Emission);
+    for (const auto& column : output_) {
+        const bool from_left = column.side == ir::JoinOutputSide::Left;
+        const Table& table = from_left ? left_ : right_;
+        const std::size_t row = from_left ? emission.left : emission.right;
+        bytes += cell_bytes(*table.columns[column.source_index].column, row, kNone);
+    }
+    return bytes;
+}
+
+auto PoisonJoinCursor::next() -> std::expected<std::optional<Table>, std::string> {
+    std::vector<Emission> rows;
+    std::size_t bytes = 0;
+    while (rows.size() < limits_.rows) {
+        if (!pending_.has_value()) {
+            pending_ = advance();
+            if (!pending_.has_value()) {
+                break;
+            }
+        }
+        const std::size_t cost = row_bytes(*pending_);
+        if (!rows.empty() && bytes + cost > limits_.bytes) {
+            break;  // the row waits for the next slice
+        }
+        rows.push_back(*pending_);
+        pending_.reset();
+        bytes += cost;
+    }
+    if (rows.empty()) {
+        return std::optional<Table>{};
+    }
+    auto slice = gather(rows);
+    charge_slice(slice, bytes);
+    return std::optional<Table>{std::move(slice)};
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+auto PoisonJoinCursor::gather(const std::vector<Emission>& rows) const -> Table {
+    const std::size_t n = rows.size();
+    std::vector<std::size_t> left_rows;
+    std::vector<std::size_t> right_rows;
+    left_rows.reserve(n);
+    right_rows.reserve(n);
+    bool right_missing = false;
+    for (const auto& emission : rows) {
+        left_rows.push_back(emission.left);
+        right_rows.push_back(emission.right);
+        right_missing = right_missing || emission.right == kNone;
+    }
+    Table out;
+    for (std::size_t c = 0; c < output_.size(); ++c) {
+        const auto& column = output_[c];
+        const bool from_left = column.side == ir::JoinOutputSide::Left;
+        const std::size_t side = from_left ? 0 : 1;
+        const ColumnEntry& entry = (from_left ? left_ : right_).columns[column.source_index];
+        const auto& own = from_left ? left_rows : right_rows;
+        if (!output_key_[c].has_value()) {
+            auto [values, validity] = gather_entry_with_nulls(
+                entry, own.data(), n,
+                !from_left && right_missing ? std::optional<std::size_t>{kNone} : std::nullopt);
+            PoisonPtr poison =
+                poison::gather(entry.validity.poison, std::span<const std::size_t>(own));
+            if (poison != nullptr && !validity.has_value()) {
+                invariant_violation("poison join: a poisoned cell that is not null");
+            }
+            out.add_column(column.name, std::move(values));
+            if (validity.has_value()) {
+                out.columns.back().validity = Nullness(std::move(validity), std::move(poison));
+            }
+            continue;
+        }
+        // A key: its own row's value when known there, else the other
+        // side's, which the row agreed with; unknown on both, poisoned.
+        const std::size_t k = *output_key_[c];
+        const ColumnEntry& peer = key(1 - side, k);
+        const auto& theirs = from_left ? right_rows : left_rows;
+        ColumnValue values = make_empty_like(*entry.column);
+        ValidityBitmap validity(n, true);
+        bool any_null = false;
+        PoisonSet poisoned;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t row = own[i];
+            const auto site = row != kNone && entry.validity.poisoned()
+                                  ? entry.validity.poison->site_of(row)
+                                  : std::nullopt;
+            if (row != kNone && !site.has_value()) {
+                append_value(values, *entry.column, row);
+                if (is_null(entry, row)) {
+                    validity.set(i, false);
+                    any_null = true;
+                }
+                continue;
+            }
+            if (const std::size_t other = theirs[i]; other != kNone && !key_poisoned(peer, other)) {
+                append_key_value(values, *peer.column, other);
+                continue;  // it agreed, so it is not null
+            }
+            append_placeholder(values);
+            validity.set(i, false);
+            any_null = true;
+            if (site.has_value()) {
+                poisoned.rows.push_back(static_cast<PoisonRow>(i));
+                poisoned.sites.push_back(*site);
+            }
+        }
+        out.add_column(column.name, std::move(values));
+        if (any_null) {
+            out.columns.back().validity =
+                Nullness(std::move(validity), poison::make(std::move(poisoned)));
+        }
+    }
+    if (out.columns.empty()) {
+        out.logical_rows = n;
+    }
+    // Each row's state: its input rows' (the left one's site first), and
+    // may not exist or unplaced where the cursor says so.
+    PoisonSet row_poison;
+    PoisonSet unplaced;
+    const auto site_in = [](const PoisonPtr& set, std::size_t row) -> std::optional<PanicSiteId> {
+        if (set == nullptr || row == kNone) {
+            return std::nullopt;
+        }
+        return set->site_of(row);
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& emission = rows[i];
+        auto poisoned = site_in(left_.row_state.poisoned, emission.left);
+        if (!poisoned.has_value()) {
+            poisoned = site_in(right_.row_state.poisoned, emission.right);
+        }
+        if (!poisoned.has_value() && emission.may_not_exist) {
+            poisoned = emission.site;
+        }
+        if (poisoned.has_value()) {
+            row_poison.rows.push_back(static_cast<PoisonRow>(i));
+            row_poison.sites.push_back(*poisoned);
+        }
+        auto placed = site_in(left_.row_state.unplaced, emission.left);
+        if (!placed.has_value()) {
+            placed = site_in(right_.row_state.unplaced, emission.right);
+        }
+        if (!placed.has_value() && emission.unplaced) {
+            placed = emission.site;
+        }
+        if (placed.has_value()) {
+            unplaced.rows.push_back(static_cast<PoisonRow>(i));
+            unplaced.sites.push_back(*placed);
+        }
+    }
+    out.row_state = {.poisoned = poison::make(std::move(row_poison)),
+                     .unplaced = poison::make(std::move(unplaced))};
     return out;
 }
 

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <optional>
 #include <ostream>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -735,6 +736,10 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
         return *parent.children().front();
     };
 
+    if (const auto* join = ir::poison_join_below_chunkwise_chain(node); join != nullptr) {
+        return emit_join_chain(node, *join);
+    }
+
     switch (node.kind()) {
         case ir::NodeKind::Scan: {
             const auto& scan = ir::node_cast<ir::ScanNode>(node);
@@ -755,8 +760,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             const auto child = emit_node(require_single_child(filter, "FilterNode"));
             auto var = fresh_var();
             *out_ << "    auto " << var << " = ibex::ops::filter(" << child << ", "
-                  << emit_filter_expr(filter.predicate())
-                  << (filter.carry_row_poison() ? ", true" : "") << ");\n";
+                  << emit_step_args(filter) << ");\n";
             return var;
         }
 
@@ -764,15 +768,8 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             const auto& proj = ir::node_cast<ir::ProjectNode>(node);
             const auto child = emit_node(require_single_child(proj, "ProjectNode"));
             auto var = fresh_var();
-            *out_ << "    auto " << var << " = ibex::ops::project(" << child << ", {";
-            bool first = true;
-            for (const auto& col : proj.columns()) {
-                if (!first)
-                    *out_ << ", ";
-                first = false;
-                *out_ << '"' << escape_string(col.name) << '"';
-            }
-            *out_ << "});\n";
+            *out_ << "    auto " << var << " = ibex::ops::project(" << child << ", "
+                  << emit_step_args(proj) << ");\n";
             return var;
         }
 
@@ -913,16 +910,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
 
             *out_ << "    auto " << var
                   << " = ibex::ops::" << (upd.guard() != nullptr ? "update_where" : "update") << "("
-                  << child << ", {\n";
-            bool first = true;
-            for (const auto& f : upd.fields()) {
-                if (!first)
-                    *out_ << ",\n";
-                first = false;
-                *out_ << "        ibex::ops::make_field(\"" << escape_string(f.alias) << "\", "
-                      << emit_expr(f.expr) << (f.carry_poison ? ", true" : "") << ")";
-            }
-            *out_ << "\n    }, {";
+                  << child << ", " << emit_step_args(upd) << ", {";
 
             bool first_tuple = true;
             for (const auto& tf : tuple_sources) {
@@ -977,16 +965,8 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             const auto& ren = ir::node_cast<ir::RenameNode>(node);
             const auto child = emit_node(require_single_child(ren, "RenameNode"));
             auto var = fresh_var();
-            *out_ << "    auto " << var << " = ibex::ops::rename(" << child << ", {";
-            bool first = true;
-            for (const auto& spec : ren.renames()) {
-                if (!first)
-                    *out_ << ", ";
-                first = false;
-                *out_ << "ibex::ir::RenameSpec{\"" << escape_string(spec.new_name) << "\", \""
-                      << escape_string(spec.old_name) << "\"}";
-            }
-            *out_ << "});\n";
+            *out_ << "    auto " << var << " = ibex::ops::rename(" << child << ", "
+                  << emit_step_args(ren) << ");\n";
             return var;
         }
 
@@ -1242,23 +1222,8 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             }
             if (join.predicate().has_value()) {
                 *out_ << "    auto " << var << " = ibex::ops::join_with_predicate(" << left << ", "
-                      << right << ", ibex::ir::JoinKind::" << kind << ", {";
-                bool first = true;
-                for (const auto& key : join.keys()) {
-                    if (!first)
-                        *out_ << ", ";
-                    first = false;
-                    *out_ << "{\"" << escape_string(key.left) << "\", \""
-                          << escape_string(key.right) << "\"";
-                    if (key.fold_output) {
-                        *out_ << ", true";
-                        if (!key.output_name_override.empty()) {
-                            *out_ << ", \"" << escape_string(key.output_name_override) << "\"";
-                        }
-                    }
-                    *out_ << "}";
-                }
-                *out_ << "}, " << emit_filter_expr(*join.predicate())
+                      << right << ", ibex::ir::JoinKind::" << kind << ", "
+                      << emit_join_keys(join.keys()) << ", " << emit_filter_expr(*join.predicate())
                       << emit_join_suffix(join.suffix(), join.null_match(), join.expect(),
                                           join.take())
                       << ");\n";
@@ -1266,23 +1231,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             }
             *out_ << "    auto " << var << " = ibex::ops::" << fn << "(" << left << ", " << right;
             if (join.kind() != ir::JoinKind::Cross) {
-                *out_ << ", {";
-                bool first = true;
-                for (const auto& key : join.keys()) {
-                    if (!first)
-                        *out_ << ", ";
-                    first = false;
-                    *out_ << "{\"" << escape_string(key.left) << "\", \""
-                          << escape_string(key.right) << "\"";
-                    if (key.fold_output) {
-                        *out_ << ", true";
-                        if (!key.output_name_override.empty()) {
-                            *out_ << ", \"" << escape_string(key.output_name_override) << "\"";
-                        }
-                    }
-                    *out_ << "}";
-                }
-                *out_ << "}";
+                *out_ << ", " << emit_join_keys(join.keys());
             }
             *out_ << emit_join_suffix(join.suffix(), join.null_match(), join.expect(), join.take(),
                                       join.asof())
@@ -1796,6 +1745,124 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
         }
     }
     throw std::runtime_error("ibex_compile: unknown IR node kind");
+}
+
+auto Emitter::emit_step_args(const ir::Node& step) -> std::string {
+    std::string out;
+    switch (step.kind()) {
+        case ir::NodeKind::Filter: {
+            const auto& filter = ir::node_cast<ir::FilterNode>(step);
+            out = emit_filter_expr(filter.predicate());
+            if (filter.carry_row_poison()) {
+                out += ", true";
+            }
+            return out;
+        }
+        case ir::NodeKind::Project: {
+            out = "{";
+            for (const auto& col : ir::node_cast<ir::ProjectNode>(step).columns()) {
+                out += (out.size() > 1 ? ", \"" : "\"") + escape_string(col.name) + "\"";
+            }
+            return out + "}";
+        }
+        case ir::NodeKind::Rename: {
+            out = "{";
+            for (const auto& spec : ir::node_cast<ir::RenameNode>(step).renames()) {
+                out += (out.size() > 1 ? ", " : "") + std::string("ibex::ir::RenameSpec{\"") +
+                       escape_string(spec.new_name) + "\", \"" + escape_string(spec.old_name) +
+                       "\"}";
+            }
+            return out + "}";
+        }
+        case ir::NodeKind::Update: {
+            out = "{\n";
+            bool first = true;
+            for (const auto& f : ir::node_cast<ir::UpdateNode>(step).fields()) {
+                if (!first) {
+                    out += ",\n";
+                }
+                first = false;
+                out += "        ibex::ops::make_field(\"" + escape_string(f.alias) + "\", " +
+                       emit_expr(f.expr) + (f.carry_poison ? ", true" : "") + ")";
+            }
+            return out + "\n    }";
+        }
+        default:
+            throw std::runtime_error("ibex_compile: no step arguments for this node kind");
+    }
+}
+
+auto Emitter::emit_join_keys(const std::vector<ir::JoinKey>& keys) -> std::string {
+    std::string out = "{";
+    bool first = true;
+    for (const auto& key : keys) {
+        if (!first) {
+            out += ", ";
+        }
+        first = false;
+        out += "{\"" + escape_string(key.left) + "\", \"" + escape_string(key.right) + "\"";
+        if (key.fold_output) {
+            out += ", true";
+            if (!key.output_name_override.empty()) {
+                out += ", \"" + escape_string(key.output_name_override) + "\"";
+            }
+        }
+        out += '}';
+    }
+    return out + "}";
+}
+
+auto Emitter::emit_join_chain(const ir::Node& top, const ir::JoinNode& join) -> std::string {
+    std::vector<const ir::Node*> steps;
+    for (const ir::Node* at = &top; at != &join; at = at->children().front().get()) {
+        steps.push_back(at);
+    }
+    const auto left = emit_node(*join.children()[0]);
+    const auto right = emit_node(*join.children()[1]);
+    const char* kind = nullptr;
+    switch (join.kind()) {
+        case ir::JoinKind::Inner:
+            kind = "Inner";
+            break;
+        case ir::JoinKind::Left:
+            kind = "Left";
+            break;
+        case ir::JoinKind::Semi:
+            kind = "Semi";
+            break;
+        case ir::JoinKind::Anti:
+            kind = "Anti";
+            break;
+        default:
+            throw std::runtime_error(
+                "ibex_compile: a join chain needs an inner, left, semi or "
+                "anti join");
+    }
+    std::string chain;
+    for (const ir::Node* step : std::views::reverse(steps)) {
+        const char* fn = nullptr;
+        switch (step->kind()) {
+            case ir::NodeKind::Filter:
+                fn = "filter_step";
+                break;
+            case ir::NodeKind::Project:
+                fn = "project_step";
+                break;
+            case ir::NodeKind::Rename:
+                fn = "rename_step";
+                break;
+            default:
+                fn = "update_step";
+                break;
+        }
+        chain += std::string(chain.empty() ? "\n        " : ",\n        ") + "ibex::ops::" + fn +
+                 "(" + emit_step_args(*step) + ")";
+    }
+    auto var = fresh_var();
+    *out_ << "    auto " << var << " = ibex::ops::join_chain(" << left << ", " << right
+          << ", ibex::ir::JoinKind::" << kind << ", " << emit_join_keys(join.keys()) << ", "
+          << (join.collect_row_poison() ? "true" : "false") << ", {" << chain << "});\n";
+    return var;
 }
 
 auto Emitter::emit_join_suffix(const ir::JoinSuffixPolicy& suffix, ir::NullMatch null_match,

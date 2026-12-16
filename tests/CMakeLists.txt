@@ -78,6 +78,7 @@ set(IBEX_TEST_SOURCES
     test_no_answer.cpp
     test_poison.cpp
     test_poison_flow.cpp
+    test_poison_join_cursor.cpp
     test_interpreter.cpp
     test_interrupt.cpp
     test_codegen.cpp

@@ -150,6 +150,23 @@ struct PoisonPassStats {
 [[nodiscard]] auto may_hold_poison(const Node& plan, const std::set<std::string>& poisoned,
                                    bool literals) -> bool;
 
+/// Whether `node` runs on each chunk of its input on its own, so it can
+/// stream over an operator that emits its rows a slice at a time: a filter, a
+/// projection, a rename, or an update with no `by`, guard or tuple fields,
+/// whose expressions call only classified scalar built-ins
+/// (`is_subset_evaluable_expr`). An extern or plugin call is refused: a column
+/// function is called once over all the rows of its clause (SPEC.md 11.3).
+/// The runtime's operator building and the code generator both decide with
+/// this, so the two backends stream the same operators.
+[[nodiscard]] auto is_chunkwise_step(const Node& node) -> bool;
+
+/// The join at the bottom of a chain of `is_chunkwise_step` operators that
+/// starts at `top`, when it carries poison and expands poisoned keys
+/// (`join_expands_poisoned_keys`): the rows those keys add then reach the
+/// chain a slice at a time, and only the rows it keeps accumulate. Null when
+/// `top` is not such a step or the chain ends anywhere else.
+[[nodiscard]] auto poison_join_below_chunkwise_chain(const Node& top) -> const JoinNode*;
+
 /// True when `expr` passes poison on by rules P1 and P2 alone: column
 /// references, literals, arithmetic, comparisons and `&&` / `||` / `!`. Its
 /// value is null wherever an input's poison could matter, so the poison of

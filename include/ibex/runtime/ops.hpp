@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <exception>
 #include <expected>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -511,6 +512,28 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
                                        const ir::JoinExpect& expect = {},
 
                                        ir::MatchSelection take = ir::MatchSelection::All)
+    -> runtime::Table;
+
+/// One operator of the chain `join_chain` runs over a join's output, built
+/// as `filter`, `project`, `rename` and `update` (no `by`, guard or tuple
+/// sources) build theirs over a whole table.
+struct ChainStep {
+    std::function<ir::NodePtr(ir::Builder&)> make;
+};
+[[nodiscard]] auto filter_step(ir::Expr pred, bool carry_row_poison = false) -> ChainStep;
+[[nodiscard]] auto project_step(std::vector<std::string> col_names) -> ChainStep;
+[[nodiscard]] auto rename_step(std::vector<ir::RenameSpec> renames) -> ChainStep;
+[[nodiscard]] auto update_step(std::vector<ir::FieldSpec> fields) -> ChainStep;
+
+/// A join that carries poisoned keys and the chunkwise operators above it
+/// (`ir::poison_join_below_chunkwise_chain`), `steps` bottom first, run as one
+/// plan: the rows the poisoned keys add pass through the chain a slice at a
+/// time, so only the rows it keeps accumulate. Such a join has no predicate,
+/// suffix, `expect`, `take` or `nulls equal`. `collect_row_poison` is the
+/// join's `ir::JoinNode::collect_row_poison`.
+[[nodiscard]] auto join_chain(const runtime::Table& left, const runtime::Table& right,
+                              ir::JoinKind kind, const std::vector<ir::JoinKey>& keys,
+                              bool collect_row_poison, const std::vector<ChainStep>& steps)
     -> runtime::Table;
 
 void print(const runtime::Table& t, std::ostream& out = std::cout);

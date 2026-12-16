@@ -895,15 +895,11 @@ auto invoke_table_consumer(const ExternRegistry& externs, const std::string& cal
     return {};
 }
 
-auto join_tables(const Table& left, const Table& right, ir::JoinKind kind,
-                 const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
-                 const ScalarRegistry* scalars, const ir::JoinSuffixPolicy& suffix,
-                 ir::NullMatch null_match, const ir::JoinExpect& expect, ir::MatchSelection take,
-                 AsofOptions asof) -> std::expected<Table, std::string> {
-    // A caller of this API (each `ops::*_join`) has no pass below it to
-    // collect what the join does not carry, so it is collected here, by the
-    // pass's rules: the uncarried keys and the columns the predicate reads on
-    // each side.
+auto collect_join_inputs(const Table& left, const Table& right, ir::JoinKind kind,
+                         const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
+                         ir::NullMatch null_match, const ir::JoinExpect& expect,
+                         ir::MatchSelection take, const ir::JoinSuffixPolicy& suffix)
+    -> std::optional<std::string> {
     for (std::size_t side = 0; side < 2; ++side) {
         const Table& input = side == 0 ? left : right;
         auto names = ir::join_uncarried_keys(kind, predicate != nullptr, keys, null_match, expect,
@@ -914,8 +910,22 @@ auto join_tables(const Table& left, const Table& right, ir::JoinKind kind,
             }
         }
         if (auto error = collect_columns_poison(input, names, false)) {
-            return std::unexpected(std::move(*error));
+            return error;
         }
+    }
+    return std::nullopt;
+}
+
+auto join_tables(const Table& left, const Table& right, ir::JoinKind kind,
+                 const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
+                 const ScalarRegistry* scalars, const ir::JoinSuffixPolicy& suffix,
+                 ir::NullMatch null_match, const ir::JoinExpect& expect, ir::MatchSelection take,
+                 AsofOptions asof) -> std::expected<Table, std::string> {
+    // A caller of this API (each `ops::*_join`) has no pass below it to
+    // collect what the join does not carry, so it is collected here.
+    if (auto error = collect_join_inputs(left, right, kind, keys, predicate, null_match, expect,
+                                         take, suffix)) {
+        return std::unexpected(std::move(*error));
     }
     return join_table_impl(left, right, kind, keys, predicate, scalars, join_predicate_mask, suffix,
                            {}, null_match, expect, take, nullptr, asof);

@@ -1618,3 +1618,35 @@ TEST_CASE("emitter: --no-print still collects the result's panics", "[codegen][p
     CHECK_FALSE(contains(silent, "ibex::ops::print("));
     CHECK(contains(silent, "ibex::ops::checked_result("));
 }
+
+TEST_CASE("lower/codegen: a join's poisoned keys and the chunkwise steps above it are one call",
+          "[codegen][poison]") {
+    // `ir::poison_join_below_chunkwise_chain` decides for the emitter as for
+    // the runtime: a scalar filter streams in the chain, a column extern
+    // filters the whole join's output.
+    const std::string prefix = R"(
+extern fn csv::read(path: String) -> DataFrame from "csv.hpp";
+extern fn position(x: Series<Int>) -> Series<Int> from "test.hpp";
+let k = csv::read("k.csv") as DataFrame<{ y: Int64, w: Int64 }>;
+let s = Table { x = [1, 2] }[update { y = case { x == 2 => panic("x is 2"), else => x } }];
+)";
+    const auto emit = [&](const std::string& query) {
+        auto parsed = parser::parse(prefix + query);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE(lowered.has_value());
+        return emit_to_string(**lowered);
+    };
+    const auto chained = emit("(s join k on y)[filter x + w != 7][select { x, w }];");
+    INFO(chained);
+    CHECK(contains(chained, "ibex::ops::join_chain("));
+    CHECK(contains(chained, "ibex::ops::filter_step("));
+    CHECK(contains(chained, "ibex::ops::project_step("));
+    CHECK_FALSE(contains(chained, "ibex::ops::inner_join("));
+
+    const auto whole = emit("(s join k on y)[filter position(w) != 7];");
+    INFO(whole);
+    CHECK_FALSE(contains(whole, "ibex::ops::join_chain("));
+    CHECK(contains(whole, "ibex::ops::inner_join("));
+    CHECK(contains(whole, "ibex::ops::filter("));
+}

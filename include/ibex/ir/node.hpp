@@ -241,6 +241,10 @@ struct DeferredScalarSource {
     /// `scalar(.., default = d)`: the value when the plan has no row (a
     /// constant, or a `panic`); nullopt keeps the form's own rule.
     std::optional<Expr> fallback;
+    /// The column's null, when lowering knows its type: what types the read
+    /// while it is not evaluated (a `case` arm not taken). Nullopt: the
+    /// source is evaluated whether or not the binding reaches it.
+    std::optional<NullScalar> null;
 };
 
 struct DeferredScalarBinding {

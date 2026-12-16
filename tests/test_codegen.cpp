@@ -11,6 +11,7 @@
 #include <ibex/parser/parser.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/ops.hpp>
+#include <ibex/runtime/poison.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
@@ -1344,7 +1345,8 @@ TEST_CASE("emitter: a deferred scalar step runs where it is, not before the othe
     binding.sources.push_back(ir::DeferredScalarSource{.tmp_name = "__ibex_scalar_src_0",
                                                        .plan = std::move(deferred_plan),
                                                        .column = "v",
-                                                       .fallback = std::nullopt});
+                                                       .fallback = std::nullopt,
+                                                       .null = std::nullopt});
     binding.value = ir::Expr{.node = ir::ColumnRef{.name = "__ibex_scalar_src_0", .lexical = true}};
 
     codegen::Emitter::Script script;
@@ -1372,7 +1374,8 @@ TEST_CASE("emitter: a deferred scalar step runs where it is, not before the othe
     REQUIRE(write != std::string::npos);
     REQUIRE(scalar_read != std::string::npos);
     CHECK(write < scalar_read);
-    CHECK(contains(out, "_ibex_scalars.insert_or_assign(\"k\", ibex::ops::eval_scalar("));
+    CHECK(contains(out,
+                   "_ibex_scalars.insert_or_assign(\"k\", ibex::ops::eval_scalar_with_sources("));
 }
 
 TEST_CASE("emitter: a resource is a variable, aliased, passed to calls and released", "[codegen]") {
@@ -1617,6 +1620,24 @@ TEST_CASE("emitter: --no-print still collects the result's panics", "[codegen][p
     const auto silent = emit_to_string(*source, config);
     CHECK_FALSE(contains(silent, "ibex::ops::print("));
     CHECK(contains(silent, "ibex::ops::checked_result("));
+}
+
+TEST_CASE("ops: a scalar read collects the poison of the cell it reads", "[codegen][poison]") {
+    // As the interpreter collects a scalar's subplan at its result: a
+    // poisoned cell fails the read, with or without a default, rather than
+    // reading as null.
+    runtime::Table table;
+    table.add_column("f", Column<double>{0.0});
+    runtime::PoisonSet set;
+    set.rows.push_back(runtime::PoisonRow{0});
+    set.sites.push_back(runtime::intern_panic_site("f is poisoned"));
+    table.columns.back().validity =
+        runtime::Nullness(runtime::ValidityBitmap(1, false), runtime::poison::make(std::move(set)));
+    CHECK_THROWS_WITH(ops::scalar_of_table(table, "f", false),
+                      Catch::Matchers::ContainsSubstring("f is poisoned"));
+    const ir::Expr fallback{.node = ir::Literal{.value = 1.0}};
+    CHECK_THROWS_WITH(ops::scalar_of_table(table, "f", false, fallback),
+                      Catch::Matchers::ContainsSubstring("f is poisoned"));
 }
 
 TEST_CASE("lower/codegen: a join's poisoned keys and the chunkwise steps above it are one call",

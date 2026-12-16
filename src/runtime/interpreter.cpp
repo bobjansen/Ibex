@@ -1015,34 +1015,222 @@ auto fit_scalar_default(const Table& table, const std::string& column, ScalarVal
     return value;
 }
 
+namespace {
+
+/// Calls `visit` on each direct operand of `expr` (`E`: `ir::Expr`, const or not).
+template <typename E, typename Visit>
+void for_each_child_expr(E& expr, const Visit& visit) {
+    const auto child = [&](auto& ptr) {
+        if (ptr) {
+            visit(*ptr);
+        }
+    };
+    std::visit(
+        [&](auto& node) {
+            using N = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<N, ir::BinaryExpr> || std::is_same_v<N, ir::CompareExpr> ||
+                          std::is_same_v<N, ir::LogicalExpr>) {
+                child(node.left);
+                child(node.right);
+            } else if constexpr (std::is_same_v<N, ir::IsNullExpr>) {
+                child(node.operand);
+            } else if constexpr (std::is_same_v<N, ir::CallExpr>) {
+                for (auto& arg : node.args) {
+                    child(arg);
+                }
+                for (auto& named : node.named_args) {
+                    child(named.value);
+                }
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+auto evaluate_with_scalar_sources(const ir::Expr& value, std::span<const LazyScalarSource> sources,
+                                  const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<ScalarValue, std::string> {
+    if (sources.empty()) {
+        return evaluate_scalar_expr(value, scalars, externs);
+    }
+    ScalarRegistry local = scalars != nullptr ? *scalars : ScalarRegistry{};
+    robin_hood::unordered_map<std::string, std::size_t> index;
+    std::vector<bool> evaluated(sources.size(), false);
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        index.emplace(sources[i].name, i);
+    }
+    const auto evaluate_source = [&](std::size_t i) -> std::optional<std::string> {
+        if (evaluated[i]) {
+            return std::nullopt;
+        }
+        auto result = sources[i].evaluate();
+        if (!result) {
+            return std::move(result.error());
+        }
+        local.insert_or_assign(sources[i].name, std::move(*result));
+        evaluated[i] = true;
+        return std::nullopt;
+    };
+    // A source of unknown type is evaluated now; the rest stand as their
+    // type's null until reached, which only types them.
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (const auto& null = sources[i].null; null.has_value()) {
+            local.insert_or_assign(sources[i].name, ScalarValue{*null});
+        } else if (auto error = evaluate_source(i)) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    // Whether `expr` reads a source not yet evaluated.
+    const auto pending = [&](const auto& self, const ir::Expr& expr) -> bool {
+        if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {
+            const auto it = index.find(ref->name);
+            return it != index.end() && !evaluated[it->second];
+        }
+        bool found = false;
+        for_each_child_expr(expr,
+                            [&](const ir::Expr& child) { found = found || self(self, child); });
+        return found;
+    };
+    // `expr`, evaluated now and put back as its value: what decides a branch
+    // is evaluated once.
+    std::size_t decided = 0;
+    const auto decide = [&](ir::Expr& expr) -> std::expected<ScalarValue, std::string> {
+        auto result = evaluate_scalar_expr(expr, &local, externs);
+        if (!result) {
+            return result;
+        }
+        std::string name = "__ibex_decided_" + std::to_string(decided++);
+        local.insert_or_assign(name, *result);
+        expr.node = ir::ColumnRef{.name = std::move(name), .lexical = true};
+        return result;
+    };
+    const auto is_bool = [](const ScalarValue& v, bool want) {
+        const auto* b = std::get_if<bool>(&v);
+        return b != nullptr && *b == want;
+    };
+    // Evaluates the sources `expr` reaches.
+    const auto reach = [&](const auto& self, ir::Expr& expr) -> std::optional<std::string> {
+        if (!pending(pending, expr)) {
+            return std::nullopt;
+        }
+        if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {
+            return evaluate_source(index.at(ref->name));
+        }
+        if (auto* logical = std::get_if<ir::LogicalExpr>(&expr.node);
+            logical != nullptr && logical->right) {
+            if (auto error = self(self, *logical->left)) {
+                return error;
+            }
+            if (!pending(pending, *logical->right)) {
+                return std::nullopt;
+            }
+            auto left = decide(*logical->left);
+            if (!left) {
+                return std::move(left.error());
+            }
+            // `false && _` and `true || _` do not read their right side.
+            if (is_bool(*left, logical->op == ir::LogicalOp::Or)) {
+                return std::nullopt;
+            }
+            return self(self, *logical->right);
+        }
+        if (auto* call = std::get_if<ir::CallExpr>(&expr.node);
+            call != nullptr && (call->callee == "__case" || call->callee == "coalesce" ||
+                                (call->callee == "fill_null" && call->args.size() == 2))) {
+            auto& args = call->args;
+            const auto rest_pending = [&](std::size_t from) {
+                for (std::size_t k = from; k < args.size(); ++k) {
+                    if (args[k] && pending(pending, *args[k])) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            // `fill_null(x, v)` reads `v` only where `x` is null, as `coalesce`
+            // reads its later arguments.
+            if (call->callee != "__case") {
+                for (std::size_t k = 0; k < args.size(); ++k) {
+                    if (auto error = self(self, *args[k])) {
+                        return error;
+                    }
+                    if (!rest_pending(k + 1)) {
+                        return std::nullopt;
+                    }
+                    auto arg = decide(*args[k]);
+                    if (!arg) {
+                        return std::move(arg.error());
+                    }
+                    if (!std::holds_alternative<NullScalar>(*arg)) {
+                        return std::nullopt;
+                    }
+                }
+                return std::nullopt;
+            }
+            // `__case(condition, value, ..., else)`: a null condition is not taken.
+            for (std::size_t k = 0; k + 1 < args.size(); k += 2) {
+                if (auto error = self(self, *args[k])) {
+                    return error;
+                }
+                if (!rest_pending(k + 1)) {
+                    return std::nullopt;
+                }
+                auto condition = decide(*args[k]);
+                if (!condition) {
+                    return std::move(condition.error());
+                }
+                if (is_bool(*condition, true)) {
+                    return self(self, *args[k + 1]);
+                }
+            }
+            return args.empty() ? std::nullopt : self(self, *args.back());
+        }
+        std::optional<std::string> error;
+        for_each_child_expr(expr, [&](ir::Expr& child) {
+            if (!error) {
+                error = self(self, child);
+            }
+        });
+        return error;
+    };
+    ir::Expr working = value;
+    if (auto error = reach(reach, working)) {
+        return std::unexpected(std::move(*error));
+    }
+    return evaluate_scalar_expr(working, &local, externs);
+}
+
 auto materialize_deferred_scalar_bindings(std::span<const ir::DeferredScalarBinding> bindings,
                                           const TableRegistry& tables, ScalarRegistry& scalars,
                                           const ExternRegistry* externs)
     -> std::expected<void, std::string> {
     for (const auto& binding : bindings) {
+        std::vector<LazyScalarSource> sources;
+        sources.reserve(binding.sources.size());
         for (const auto& source : binding.sources) {
-            if (source.plan == nullptr) {
-                return std::unexpected("deferred scalar '" + binding.name + "': missing subplan");
-            }
-            auto table = interpret(*source.plan, tables, &scalars, externs);
-            if (!table) {
-                return std::unexpected("deferred scalar '" + binding.name + "': " + table.error());
-            }
-            const std::string column = source.column.value_or(
-                table->columns.empty() ? std::string{} : table->columns.front().name);
-            if (!source.column.has_value() && table->columns.size() != 1) {
-                return std::unexpected("scalar(<table>): '" + binding.name +
-                                       "' subquery must have exactly one column");
-            }
-            auto value =
-                extract_scalar_or(*table, column, /*zero_rows_is_null=*/!source.column,
-                                  source.fallback ? &*source.fallback : nullptr, &scalars, externs);
-            if (!value) {
-                return std::unexpected("deferred scalar '" + binding.name + "': " + value.error());
-            }
-            scalars.insert_or_assign(source.tmp_name, std::move(*value));
+            sources.push_back(LazyScalarSource{
+                .name = source.tmp_name,
+                .null = source.null,
+                .evaluate = [&] -> std::expected<ScalarValue, std::string> {
+                    if (source.plan == nullptr) {
+                        return std::unexpected("missing subplan");
+                    }
+                    auto table = interpret(*source.plan, tables, &scalars, externs);
+                    if (!table) {
+                        return std::unexpected(table.error());
+                    }
+                    const std::string column = source.column.value_or(
+                        table->columns.empty() ? std::string{} : table->columns.front().name);
+                    if (!source.column.has_value() && table->columns.size() != 1) {
+                        return std::unexpected("scalar(<table>): '" + binding.name +
+                                               "' subquery must have exactly one column");
+                    }
+                    return extract_scalar_or(*table, column, /*zero_rows_is_null=*/!source.column,
+                                             source.fallback ? &*source.fallback : nullptr,
+                                             &scalars, externs);
+                }});
         }
-        auto result = evaluate_scalar_expr(binding.value, &scalars, externs);
+        auto result = evaluate_with_scalar_sources(binding.value, sources, &scalars, externs);
         if (!result) {
             return std::unexpected("deferred scalar '" + binding.name + "': " + result.error());
         }

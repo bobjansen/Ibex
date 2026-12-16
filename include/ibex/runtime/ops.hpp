@@ -84,9 +84,15 @@ class ScalarScope {
     -> runtime::ScalarValue;
 
 /// Evaluate a scalar expression against the current scalar registry
-/// (set via set_scalars). Used by deferred scalar `let`s for the residual
-/// expression (a cast / coalesce over the extracted value).
+/// (set via set_scalars).
 [[nodiscard]] auto eval_scalar(const ir::Expr& expr) -> runtime::ScalarValue;
+
+/// A deferred scalar `let`'s expression over its `scalar(...)` reads, each
+/// evaluated only where the expression reaches it
+/// (`runtime::evaluate_with_scalar_sources`), against the current registry.
+[[nodiscard]] auto eval_scalar_with_sources(const ir::Expr& expr,
+                                            const std::vector<runtime::LazyScalarSource>& sources)
+    -> runtime::ScalarValue;
 
 /// A non-literal extern-call / row-count argument, resolved at run time from the
 /// scalar registry (a `scalar(...)` deferred `let`, or a `let` bound to a
@@ -561,6 +567,7 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
 /// the scalar registry and never against a column of the same name.
 [[nodiscard]] auto lexical_ref(std::string name) -> ir::Expr;
 [[nodiscard]] auto int_lit(std::int64_t v) -> ir::Expr;
+[[nodiscard]] auto bool_lit(bool v) -> ir::Expr;
 [[nodiscard]] auto dbl_lit(double v) -> ir::Expr;
 [[nodiscard]] auto str_lit(std::string v) -> ir::Expr;
 [[nodiscard]] auto date_lit(Date v) -> ir::Expr;

@@ -24,6 +24,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
@@ -3513,6 +3514,92 @@ TEST_CASE("a compiled program's scalar lets have the REPL's values",
                 .has_value());
     CHECK(std::get<NullScalar>(typed_scalars.at("x")).kind == runtime::ScalarKind::Int);
     CHECK(std::get<NullScalar>(typed_scalars.at("y")).kind == runtime::ScalarKind::Double);
+}
+
+TEST_CASE("a scalar let evaluates a scalar() read only where its expression reaches it",
+          "[interpreter][scalar]") {
+    // Each `default = panic(..)` below fails its read if it runs. A read in
+    // an arm not taken, right of a decided `&&` / `||`, or past a `coalesce`
+    // argument that is not null does not.
+    const std::string prefix = "let t = Table { x = [1, 2, 3], f = [1.0, 2.0, 3.0] };\n";
+    const auto value_of = [&](const std::string& let) -> std::expected<ScalarValue, std::string> {
+        auto set = parser::collect_scalar_binding_set(require_program((prefix + let).c_str()));
+        if (!set) {
+            return std::unexpected(set.error());
+        }
+        runtime::ScalarRegistry scalars;
+        if (auto ok =
+                runtime::materialize_deferred_scalar_bindings(set->deferred, {}, scalars, nullptr);
+            !ok) {
+            return std::unexpected(ok.error());
+        }
+        return scalars.at("n");
+    };
+    const std::string never = "scalar(t[filter x > 5], x, default = panic(\"reached\"))";
+    const auto check = [&](const std::string& let, const ScalarValue& expected) {
+        INFO(let);
+        const auto got = value_of(let);
+        REQUIRE(got.has_value());
+        CHECK(*got == expected);
+    };
+    check("let n = scalar(t[filter x == 3], x) * 2 + scalar(t[filter x == 1], x);",
+          ScalarValue{std::int64_t{7}});
+    check("let n = case { scalar(t[filter x == 3], x) == 3 => 10, else => " + never + " };",
+          ScalarValue{std::int64_t{10}});
+    check("let n = case { false => " + never + ", else => scalar(t[filter x == 2], x) };",
+          ScalarValue{std::int64_t{2}});
+    check("let n = case { false => 1, scalar(t[filter x == 3], x) == 3 => 2, else => " + never +
+              " };",
+          ScalarValue{std::int64_t{2}});
+    check("let n = false && " + never + " == 1;", ScalarValue{false});
+    check("let n = true || " + never + " == 1;", ScalarValue{true});
+    check("let n = coalesce(scalar(t[filter x == 1], x), " + never + ");",
+          ScalarValue{std::int64_t{1}});
+    check("let n = fill_null(scalar(t[filter x == 1], x), " + never + ");",
+          ScalarValue{std::int64_t{1}});
+    check(
+        "let n = coalesce(scalar(t[filter x > 5], x, default = null), scalar(t[filter x == 2], "
+        "x));",
+        ScalarValue{std::int64_t{2}});
+    // The arm not taken still types the `case`: Int and Float64 arms are a
+    // Float64, whichever is taken.
+    check(
+        "let n = case { true => scalar(t[filter x == 1], x), else => "
+        "scalar(t[filter x > 5], f, default = panic(\"reached\")) };",
+        ScalarValue{1.0});
+    // A read that is reached runs, and so does its default.
+    const auto reached = value_of("let n = case { true => " + never + ", else => 0 };");
+    REQUIRE_FALSE(reached.has_value());
+    CHECK_THAT(reached.error(), Catch::Matchers::ContainsSubstring("reached"));
+    const auto undecided = value_of("let n = true && " + never + " == 1;");
+    REQUIRE_FALSE(undecided.has_value());
+    CHECK_THAT(undecided.error(), Catch::Matchers::ContainsSubstring("reached"));
+}
+
+TEST_CASE("a condition that decides which scalar() read runs is evaluated once",
+          "[interpreter][scalar]") {
+    // The condition is evaluated to decide the branch, then stands as its
+    // value: an extern in it is called once, not again for the result.
+    int calls = 0;
+    runtime::ExternRegistry externs;
+    externs.register_scalar(
+        "counted", runtime::ScalarKind::Int,
+        [&](const runtime::ExternArgs&) -> std::expected<runtime::ExternValue, std::string> {
+            ++calls;
+            return runtime::ExternValue{runtime::ScalarValue{std::int64_t{1}}};
+        });
+    const auto program = require_program(
+        "extern fn counted() -> Int from \"test.hpp\";\n"
+        "let t = Table { x = [1, 2, 3] };\n"
+        "let n = case { counted() == 1 => scalar(t[filter x == 2], x), "
+        "else => scalar(t[filter x > 5], x, default = panic(\"reached\")) };");
+    auto set = parser::collect_scalar_binding_set(program);
+    REQUIRE(set.has_value());
+    runtime::ScalarRegistry scalars;
+    REQUIRE(runtime::materialize_deferred_scalar_bindings(set->deferred, {}, scalars, &externs)
+                .has_value());
+    CHECK(std::get<std::int64_t>(scalars.at("n")) == 2);
+    CHECK(calls == 1);
 }
 
 TEST_CASE("coalesce takes later arguments only where earlier ones are null",

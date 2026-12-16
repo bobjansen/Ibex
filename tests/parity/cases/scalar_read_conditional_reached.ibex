@@ -1,0 +1,6 @@
+// The arm a `case` takes runs its read, and its `default = panic` with it.
+let t = Table { x = [1, 2, 3] };
+let a = case { scalar(t[filter x == 1], x) == 1 => scalar(t[filter x > 5], x, default = panic("reached arm")),
+               else => 0 };
+
+t[update { a = ^a }];

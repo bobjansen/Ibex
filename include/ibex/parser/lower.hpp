@@ -258,4 +258,24 @@ using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 [[nodiscard]] auto lower_value_expr(const Expr& expr, LowerContext& context)
     -> std::expected<ir::Expr, LowerError>;
 
+/// A `scalar(...)` call a scalar expression reads: one reachable from the
+/// expression's top through operators, groups, `case` and call arguments, not
+/// one inside a table expression or another read's arguments (those are
+/// subqueries of a plan).
+struct ScalarRead {
+    const CallExpr* call = nullptr;
+    /// Evaluated only on some paths: in a `case` past its selector and first
+    /// condition, right of `&&` or `||`, or past the first argument of
+    /// `coalesce` or `fill_null`.
+    bool conditional = false;
+};
+
+/// The reads of `value`, in evaluation order.
+[[nodiscard]] auto scalar_reads(const Expr& value) -> std::vector<ScalarRead>;
+
+/// A copy of `value` with its `scalar_reads` replaced, in order, by the
+/// lexical names `names` (one each).
+[[nodiscard]] auto replace_scalar_reads(const Expr& value, std::span<const std::string> names)
+    -> ExprPtr;
+
 }  // namespace ibex::parser

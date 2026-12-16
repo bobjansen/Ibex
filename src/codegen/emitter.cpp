@@ -596,19 +596,36 @@ void Emitter::emit_extern_registration(std::ostream& out) const {
 
 void Emitter::emit_deferred_scalar(const ir::DeferredScalarBinding& binding) {
     auto& out = *out_;
-    for (const auto& source : binding.sources) {
-        out << "    {\n";
-        const auto src_var = emit_root(*source.plan);
-        emit_scalar_store(
-            source.tmp_name,
-            "ibex::ops::scalar_of_table(" + src_var + ", \"" +
-                escape_string(source.column.value_or("")) + "\", " +
-                (source.column.has_value() ? "false" : "true") +
-                (source.fallback.has_value() ? ", " + emit_expr(*source.fallback) : std::string{}) +
-                ")");
-        out << "    }\n";
+    if (binding.sources.empty()) {
+        emit_scalar_store(binding.name, "ibex::ops::eval_scalar(" + emit_expr(binding.value) + ")");
+        return;
     }
-    emit_scalar_store(binding.name, "ibex::ops::eval_scalar(" + emit_expr(binding.value) + ")");
+    // Each read is a lambda, run only where the expression reaches it, as
+    // runtime::materialize_deferred_scalar_bindings runs it.
+    out << "    {\n";
+    out << "    std::vector<ibex::runtime::LazyScalarSource> _ibex_sources;\n";
+    for (const auto& source : binding.sources) {
+        out << "    _ibex_sources.push_back(ibex::runtime::LazyScalarSource{\n";
+        out << "        .name = \"" << escape_string(source.tmp_name) << "\",\n";
+        if (source.null.has_value()) {
+            out << "        .null = std::get<ibex::NullScalar>(ibex::ops::eval_scalar("
+                << emit_expr(ir::Expr{.node = ir::Literal{.value = *source.null}}) << ")),\n";
+        } else {
+            out << "        .null = std::nullopt,\n";
+        }
+        out << "        .evaluate = [&]() -> std::expected<ibex::runtime::ScalarValue, "
+               "std::string> {\n";
+        const auto src_var = emit_root(*source.plan);
+        out << "        return ibex::ops::scalar_of_table(" << src_var << ", \""
+            << escape_string(source.column.value_or("")) << "\", "
+            << (source.column.has_value() ? "false" : "true")
+            << (source.fallback.has_value() ? ", " + emit_expr(*source.fallback) : std::string{})
+            << ");\n";
+        out << "    }});\n";
+    }
+    emit_scalar_store(binding.name, "ibex::ops::eval_scalar_with_sources(" +
+                                        emit_expr(binding.value) + ", _ibex_sources)");
+    out << "    }\n";
 }
 
 void Emitter::emit_query(std::ostream& out, const ir::Node& root, const Config& config) {
@@ -2019,8 +2036,8 @@ auto Emitter::emit_expr(const ir::Expr& expr) -> std::string {
                         } else if constexpr (std::is_same_v<V, double>) {
                             return "ibex::ops::dbl_lit(" + format_double(v) + ")";
                         } else if constexpr (std::is_same_v<V, bool>) {
-                            return "ibex::ops::int_lit(std::int64_t{" + std::string(v ? "1" : "0") +
-                                   "})";
+                            return std::string("ibex::ops::bool_lit(") + (v ? "true" : "false") +
+                                   ")";
                         } else if constexpr (std::is_same_v<V, std::string>) {
                             return "ibex::ops::str_lit(\"" + escape_string(v) + "\")";
                         } else if constexpr (std::is_same_v<V, Date>) {

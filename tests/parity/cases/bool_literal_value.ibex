@@ -1,0 +1,5 @@
+// A Boolean literal is a Bool where it is a value: a field, and a scalar
+// `let` read into one.
+let t = Table { x = [1, 2] };
+let k = true;
+t[update { b = true, c = ^k, d = x > 1 && false }];

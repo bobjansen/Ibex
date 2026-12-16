@@ -3244,6 +3244,21 @@ read_path(`${prefix}sen`)[filter a > threshold, select { n = count() }];
         CHECK(std::ranges::all_of(paths, [](const auto& path) { return path == "chosen"; }));
     }
 
+    SECTION("scalar reads inside a scalar expression") {
+        // Lowered by the shared scalar bindings, as a bare read is: the
+        // whole-script planner takes the script rather than declining it.
+        ibex::runtime::ExternRegistry registry;
+        std::vector<std::string> paths;
+        register_sources(registry, paths);
+        const std::string source = R"(
+extern fn read_path(path: String) -> DataFrame from "fake.hpp";
+let t = Table { x = [1, 2, 3] };
+let threshold = scalar(t[filter x == 3], x) - scalar(t[filter x == 2], x);
+read_path("chosen")[filter a > threshold, select { n = count() }];
+)";
+        CHECK(capture_planner_line(source, registry) == "planner: whole-script");
+    }
+
     SECTION("deferred scalar expression") {
         ibex::runtime::ExternRegistry registry;
         std::vector<std::string> paths;

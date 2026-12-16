@@ -22,7 +22,6 @@
 #include <expected>
 #include <memory>
 #include <optional>
-#include <ranges>
 #include <robin_hood.h>
 #include <span>
 #include <string>
@@ -104,17 +103,6 @@ struct ScalarBindingSet {
     return std::nullopt;
 }
 
-// One layer of scalar-expression wrapper around the `scalar(<table>)` call:
-// a cast `Int64(_)`, or `coalesce(_, <literal>)`.
-struct DeferredWrap {
-    std::string callee;                    // cast name, or "coalesce"
-    std::optional<ir::Literal> extra_arg;  // the coalesce default (nullopt for a cast)
-};
-
-// Recognize a `let name = <value>` whose RHS is a `scalar(<table>)` subquery,
-// wrapped in any number of scalar casts and `coalesce(_, <literal>)` layers.
-// Returns nullopt when `value` is not one of those shapes (the caller then
-// treats it as a plain scalar let). A recognized-but-malformed shape errors.
 /// Whether a `scalar(.., default = d)` literal can stand for a value of a
 /// column of `type`, as `runtime::fit_scalar_default` takes it: a whole number
 /// for a floating column too, a string for a categorical one, null for any.
@@ -145,56 +133,60 @@ struct DeferredWrap {
         literal.value);
 }
 
-[[nodiscard]] inline auto try_build_deferred_scalar_binding(const std::string& name,
-                                                            const Expr& value, LowerContext& ctx,
-                                                            int& counter)
-    -> std::optional<std::expected<ir::DeferredScalarBinding, std::string>> {
-    using Ret = std::expected<ir::DeferredScalarBinding, std::string>;
-
-    // Peel wrapper layers, outermost first, until we reach `scalar(...)`.
-    std::vector<DeferredWrap> wraps;
-    const Expr* cur = &value;
-    const CallExpr* scalar_call = nullptr;
-    while (true) {
-        const auto* call = std::get_if<CallExpr>(&cur->node);
-        if (call == nullptr) {
-            return std::nullopt;
-        }
-        if (call->callee == "scalar") {
-            scalar_call = call;
-            break;
-        }
-        if (is_scalar_cast_name(call->callee) && call->args.size() == 1) {
-            wraps.push_back(DeferredWrap{.callee = call->callee, .extra_arg = std::nullopt});
-            cur = call->args[0].get();
-            continue;
-        }
-        if (call->callee == "coalesce" && call->args.size() == 2) {
-            auto lit = ir_literal_from_ast(*call->args[1]);
-            if (!lit.has_value()) {
-                return std::nullopt;  // non-literal default is not a deferred shape
+/// The null of a column of `field`'s type, when its type is known (a
+/// Decimal's with its precision and scale).
+[[nodiscard]] inline auto null_of_field(const ir::SchemaField& field) -> std::optional<NullScalar> {
+    if (!field.type.has_value()) {
+        return std::nullopt;
+    }
+    using CT = ir::ColumnType;
+    switch (*field.type) {
+        case CT::Int32:
+        case CT::Int64:
+            return NullScalar{ScalarKind::Int};
+        case CT::Float32:
+        case CT::Float64:
+            return NullScalar{ScalarKind::Double};
+        case CT::Bool:
+            return NullScalar{ScalarKind::Bool};
+        case CT::String:
+        case CT::Categorical:
+            return NullScalar{ScalarKind::String};
+        case CT::Date:
+            return NullScalar{ScalarKind::Date};
+        case CT::Timestamp:
+            return NullScalar{ScalarKind::Timestamp};
+        case CT::Decimal:
+            if (!field.decimal.has_value()) {
+                return std::nullopt;
             }
-            wraps.push_back(DeferredWrap{.callee = "coalesce", .extra_arg = std::move(lit)});
-            cur = call->args[0].get();
-            continue;
-        }
-        return std::nullopt;
+            return NullScalar{ScalarKind::Decimal, *field.decimal};
     }
-    if (scalar_call->args.empty() || scalar_call->args.size() > 2) {
-        return std::nullopt;
-    }
+    return std::nullopt;
+}
 
+/// The source a `scalar(...)` read of binding `name` evaluates, its value
+/// landing under `tmp`: the table's plan (kept to the column read), the column,
+/// and the `default =` fallback, whose syntax and type are checked here.
+[[nodiscard]] inline auto build_scalar_source(const std::string& name, const CallExpr& read,
+                                              LowerContext& ctx, std::string tmp)
+    -> std::expected<ir::DeferredScalarSource, std::string> {
+    const CallExpr* scalar_call = &read;
+    if (scalar_call->args.empty() || scalar_call->args.size() > 2) {
+        return std::unexpected("scalar let '" + name +
+                               "': scalar() expects (table) or (table, column)");
+    }
     auto plan = lower_expr(*scalar_call->args[0], ctx);
     if (!plan.has_value()) {
-        return Ret{std::unexpected("scalar let '" + name +
-                                   "': scalar() argument is not a table: " + plan.error().message)};
+        return std::unexpected("scalar let '" + name +
+                               "': scalar() argument is not a table: " + plan.error().message);
     }
     std::optional<std::string> column;
     if (scalar_call->args.size() == 2) {
         column = ast_column_name(*scalar_call->args[1]);
         if (!column.has_value()) {
-            return Ret{std::unexpected("scalar let '" + name +
-                                       "': scalar() column must be an identifier or string")};
+            return std::unexpected("scalar let '" + name +
+                                   "': scalar() column must be an identifier or string");
         }
     }
 
@@ -203,8 +195,8 @@ struct DeferredWrap {
     std::optional<ir::Expr> fallback;
     for (const auto& named : scalar_call->named_args) {
         if (named.name != "default" || named.value == nullptr) {
-            return Ret{std::unexpected("scalar let '" + name + "': scalar() takes no '" +
-                                       named.name + " =' argument")};
+            return std::unexpected("scalar let '" + name + "': scalar() takes no '" + named.name +
+                                   " =' argument");
         }
         const Expr& given = *named.value;
         if (auto lit = ir_literal_from_ast(given); lit.has_value()) {
@@ -217,8 +209,8 @@ struct DeferredWrap {
             } else if (auto* d = std::get_if<double>(&magnitude.value)) {
                 *d = -*d;
             } else {
-                return Ret{std::unexpected("scalar let '" + name +
-                                           "': only a number can be negated in 'default ='")};
+                return std::unexpected("scalar let '" + name +
+                                       "': only a number can be negated in 'default ='");
             }
             fallback = ir::Expr{.node = std::move(magnitude)};
         } else if (const auto* call = std::get_if<CallExpr>(&given.node);
@@ -231,43 +223,30 @@ struct DeferredWrap {
             lowered.args.emplace_back(ir::Expr{.node = std::move(*message)});
             fallback = ir::Expr{.node = std::move(lowered)};
         } else {
-            return Ret{std::unexpected(
+            return std::unexpected(
                 "scalar let '" + name +
-                "': scalar()'s 'default =' must be a literal, null or panic(\"..\")")};
+                "': scalar()'s 'default =' must be a literal, null or panic(\"..\")");
         }
     }
 
+    // The column read, as lowering knows it.
+    const ir::SchemaInfo schema = ir::infer_schema(*plan.value(), ctx.source_schemas);
+    const ir::SchemaField* field = nullptr;
+    if (column.has_value()) {
+        field = schema.find(*column);
+    } else if (schema.is_known() && schema.fields().size() == 1) {
+        field = &schema.fields().front();
+    }
     // The default's type is checked against the column's, statically: whether
     // the table has a row must not decide whether the program is accepted.
     if (const auto* literal =
             fallback.has_value() ? std::get_if<ir::Literal>(&fallback->node) : nullptr;
-        literal != nullptr) {
-        const ir::SchemaInfo schema = ir::infer_schema(*plan.value(), ctx.source_schemas);
-        const ir::SchemaField* field = nullptr;
-        if (column.has_value()) {
-            field = schema.find(*column);
-        } else if (schema.is_known() && schema.fields().size() == 1) {
-            field = &schema.fields().front();
-        }
-        if (field != nullptr && field->type.has_value() &&
-            !default_fits_column(*literal, *field->type)) {
-            return Ret{std::unexpected("scalar let '" + name +
-                                       "': scalar(): the default must have the column's type")};
-        }
+        literal != nullptr && field != nullptr && field->type.has_value() &&
+        !default_fits_column(*literal, *field->type)) {
+        return std::unexpected("scalar let '" + name +
+                               "': scalar(): the default must have the column's type");
     }
-
-    std::string tmp = "__ibex_scalar_src_" + std::to_string(counter++);
-    ir::Expr residual{.node = ir::ColumnRef{.name = tmp, .lexical = true}};
-    // Rebuild the wrapper layers inside-out.
-    for (auto& wrap : wraps | std::views::reverse) {
-        ir::CallExpr call;
-        call.callee = wrap.callee;
-        call.args.emplace_back(std::move(residual));
-        if (wrap.extra_arg.has_value()) {
-            call.args.emplace_back(ir::Expr{.node = std::move(*wrap.extra_arg)});
-        }
-        residual = ir::Expr{.node = std::move(call)};
-    }
+    std::optional<NullScalar> null = field != nullptr ? null_of_field(*field) : std::nullopt;
 
     // `scalar(t, c)` reads only `c`: the plan keeps only it, so the other
     // columns' poison is not collected (SPEC.md 7.1, "Bindings").
@@ -291,13 +270,43 @@ struct DeferredWrap {
     // Marked as a statement's plan is: its fields keep the poison the
     // extraction does not read.
     ir::mark_poison_carrying(*source_plan);
+    return ir::DeferredScalarSource{.tmp_name = std::move(tmp),
+                                    .plan = std::move(source_plan),
+                                    .column = std::move(column),
+                                    .fallback = std::move(fallback),
+                                    .null = null};
+}
+
+/// A `let name = <value>` whose value reads tables with `scalar(...)`
+/// (`scalar_reads`), anywhere in a scalar expression: each read becomes a
+/// source, and the rest of the expression the binding's residual over their
+/// values. Nullopt when `value` reads none; an error when a read is malformed.
+[[nodiscard]] inline auto try_build_deferred_scalar_binding(const std::string& name,
+                                                            const Expr& value, LowerContext& ctx,
+                                                            int& counter)
+    -> std::optional<std::expected<ir::DeferredScalarBinding, std::string>> {
+    using Ret = std::expected<ir::DeferredScalarBinding, std::string>;
+    const auto reads = scalar_reads(value);
+    if (reads.empty()) {
+        return std::nullopt;
+    }
     ir::DeferredScalarBinding binding;
     binding.name = name;
-    binding.sources.push_back(ir::DeferredScalarSource{.tmp_name = std::move(tmp),
-                                                       .plan = std::move(source_plan),
-                                                       .column = std::move(column),
-                                                       .fallback = std::move(fallback)});
-    binding.value = std::move(residual);
+    std::vector<std::string> names;
+    names.reserve(reads.size());
+    for (const auto& read : reads) {
+        names.push_back("__ibex_scalar_src_" + std::to_string(counter++));
+        auto source = build_scalar_source(name, *read.call, ctx, names.back());
+        if (!source) {
+            return Ret{std::unexpected(std::move(source.error()))};
+        }
+        binding.sources.push_back(std::move(*source));
+    }
+    auto residual = lower_value_expr(*replace_scalar_reads(value, names), ctx);
+    if (!residual) {
+        return Ret{std::unexpected("scalar let '" + name + "': " + residual.error().message)};
+    }
+    binding.value = std::move(*residual);
     return Ret{std::move(binding)};
 }
 

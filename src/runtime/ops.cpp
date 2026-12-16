@@ -158,10 +158,22 @@ auto eval_row_count(const ir::Expr& expr) -> std::size_t {
     return *count;
 }
 
+namespace {
+
+/// Whether `table` holds no poison: no row state and no poisoned cell.
+auto table_is_clean(const runtime::Table& table) -> bool {
+    return table.row_state.empty() &&
+           std::ranges::none_of(table.columns, [](const runtime::ColumnEntry& entry) {
+               return entry.validity.poisoned();
+           });
+}
+
+}  // namespace
+
 auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null)
     -> runtime::ScalarValue {
     // As at a result: the subquery's poison, and its row poison, are collected.
-    if (!table.row_state.empty()) {
+    if (!table_is_clean(table)) {
         return scalar_of_table(checked_result(table), column, zero_rows_is_null);
     }
     std::string col = column;
@@ -182,7 +194,7 @@ auto scalar_of_table(const runtime::Table& table, const std::string& column, boo
 
 auto scalar_of_table(const runtime::Table& table, const std::string& column, bool zero_rows_is_null,
                      const ir::Expr& fallback) -> runtime::ScalarValue {
-    if (!table.row_state.empty()) {
+    if (!table_is_clean(table)) {
         return scalar_of_table(checked_result(table), column, zero_rows_is_null, fallback);
     }
     if (table.rows() != 0) {
@@ -202,6 +214,16 @@ auto scalar_of_table(const runtime::Table& table, const std::string& column, boo
 
 auto eval_scalar(const ir::Expr& expr) -> runtime::ScalarValue {
     auto value = runtime::evaluate_scalar_expr(expr, scalars_ptr(), externs_ptr());
+    if (!value) {
+        throw std::runtime_error(value.error());
+    }
+    return std::move(*value);
+}
+
+auto eval_scalar_with_sources(const ir::Expr& expr,
+                              const std::vector<runtime::LazyScalarSource>& sources)
+    -> runtime::ScalarValue {
+    auto value = runtime::evaluate_with_scalar_sources(expr, sources, scalars_ptr(), externs_ptr());
     if (!value) {
         throw std::runtime_error(value.error());
     }
@@ -787,6 +809,10 @@ auto lexical_ref(std::string name) -> ir::Expr {
 }
 
 auto int_lit(std::int64_t v) -> ir::Expr {
+    return ir::Expr{ir::Literal{v}};
+}
+
+auto bool_lit(bool v) -> ir::Expr {
     return ir::Expr{ir::Literal{v}};
 }
 

@@ -624,8 +624,32 @@ struct Table {
 using TableRegistry = robin_hood::unordered_map<std::string, Table>;
 using ScalarRegistry = robin_hood::unordered_map<std::string, ScalarValue>;
 
+/// One `scalar(...)` read of a deferred binding (ir::DeferredScalarSource):
+/// its value lands under `name`, evaluated only when the binding's
+/// expression reaches it.
+struct LazyScalarSource {
+    std::string name;
+    /// Types the read while it is not evaluated; nullopt: the source is
+    /// evaluated before anything else.
+    std::optional<NullScalar> null;
+    std::function<std::expected<ScalarValue, std::string>()> evaluate;
+};
+
+/// `value`, a binding's expression over `sources`, against `scalars`. A source
+/// is evaluated only where the expression reaches it: past the condition a
+/// `case` takes, where `&&` / `||` is not decided by its left side, and up to
+/// the first `coalesce` argument that is not null (`fill_null(x, v)`: `v`
+/// only where `x` is null). A condition or argument
+/// evaluated to decide that is not evaluated again.
+[[nodiscard]] auto evaluate_with_scalar_sources(const ir::Expr& value,
+                                                std::span<const LazyScalarSource> sources,
+                                                const ScalarRegistry* scalars,
+                                                const ExternRegistry* externs)
+    -> std::expected<ScalarValue, std::string>;
+
 /// Evaluate `bindings` in order against `tables` / `scalars`, inserting each
-/// result (including null) into `scalars`. See ir::DeferredScalarBinding.
+/// result (including null) into `scalars`. See ir::DeferredScalarBinding; a
+/// source is evaluated as `evaluate_with_scalar_sources` says.
 [[nodiscard]] auto materialize_deferred_scalar_bindings(
     std::span<const ir::DeferredScalarBinding> bindings, const TableRegistry& tables,
     ScalarRegistry& scalars, const ExternRegistry* externs) -> std::expected<void, std::string>;

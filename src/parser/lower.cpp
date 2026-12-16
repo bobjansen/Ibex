@@ -106,52 +106,13 @@ namespace ibex::parser {
 
 namespace {
 
-// A `let` whose RHS is a `scalar(<table>)` subquery -- optionally wrapped in one
-// scalar cast, or `coalesce(_, <literal>)`. These are runtime scalar bindings:
+// A `let` whose value reads a table with `scalar(...)` anywhere in a scalar
+// expression (`scalar_reads`). These are runtime scalar bindings:
 // `collect_scalar_binding_set` turns them into ir::DeferredScalarBinding, and
 // the whole-program lowerer must skip them the same way it skips a plain scalar
 // `let` (they have no place in the relational result tree).
-[[nodiscard]] auto is_deferred_scalar_let_shape(const Expr& value) -> bool {
-    const auto is_cast = [](std::string_view c) {
-        return c == "Int64" || c == "Int32" || c == "Int" || c == "Float64" || c == "Float32" ||
-               c == "Date" || c == "Timestamp" || c == "Decimal";
-    };
-    const Expr* cur = &value;
-    while (true) {
-        const auto* call = std::get_if<CallExpr>(&cur->node);
-        if (call == nullptr) {
-            return false;
-        }
-        if (call->callee == "scalar") {
-            return !call->args.empty() && call->args.size() <= 2;
-        }
-        if (is_cast(call->callee) && call->args.size() == 1) {
-            cur = call->args[0].get();
-            continue;
-        }
-        if (call->callee == "coalesce" && call->args.size() == 2 &&
-            std::holds_alternative<LiteralExpr>(call->args[1]->node)) {
-            cur = call->args[0].get();
-            continue;
-        }
-        return false;
-    }
-}
-
-/// The table a deferred scalar `let` reads: the argument of its `scalar(..)`
-/// under any casts and literal `coalesce`s (see `is_deferred_scalar_let_shape`).
-[[nodiscard]] auto deferred_scalar_table(const Expr& value) -> const Expr* {
-    const Expr* cur = &value;
-    while (const auto* call = std::get_if<CallExpr>(&cur->node)) {
-        if (call->callee == "scalar") {
-            return call->args.empty() ? nullptr : call->args.front().get();
-        }
-        if (call->args.empty()) {
-            return nullptr;
-        }
-        cur = call->args.front().get();
-    }
-    return nullptr;
+[[nodiscard]] auto reads_table_scalars(const Expr& value) -> bool {
+    return !scalar_reads(value).empty();
 }
 
 struct LoweredAggList {
@@ -990,7 +951,7 @@ auto table_function_needs_statements(const FunctionDecl& fn, const FunctionLooku
     };
     for (const auto& stmt : fn.body) {
         if (const auto* let = std::get_if<LetStmt>(&stmt); let != nullptr && let->value) {
-            if (is_deferred_scalar_let_shape(*let->value) || calls_one(*let->value)) {
+            if (reads_table_scalars(*let->value) || calls_one(*let->value)) {
                 return true;
             }
         } else if (const auto* expr = std::get_if<ExprStmt>(&stmt);
@@ -2292,18 +2253,21 @@ class Lowerer {
                                        "programs do not support yet; compute it in the program, "
                                        "or call a function for it"});
                     };
-                    if (is_deferred_scalar_let_shape(*let_stmt.value)) {
+                    if (reads_table_scalars(*let_stmt.value)) {
                         if (function_ != nullptr) {
                             return scalar_let_in_function();
                         }
                         // A runtime scalar(<table>) binding: collected separately
                         // into ir::DeferredScalarBinding; nothing to run here.
-                        // Its table is lowered for the no-answer check only (a
-                        // call in it is as much the program's as any other's);
+                        // Its tables are lowered for the no-answer check only (a
+                        // call in one is as much the program's as any other's);
                         // one that does not lower is the runtime layer's error.
-                        if (const auto* table = deferred_scalar_table(*let_stmt.value);
-                            table != nullptr) {
-                            if (auto plan = lower_expr(*table); plan.has_value()) {
+                        for (const auto& read : scalar_reads(*let_stmt.value)) {
+                            if (read.call->args.empty()) {
+                                continue;
+                            }
+                            if (auto plan = lower_expr(*read.call->args.front());
+                                plan.has_value()) {
                                 discarded_exprs_.push_back(std::move(plan.value()));
                             }
                         }
@@ -4676,7 +4640,7 @@ class Lowerer {
             // when the binding is made; a plan has no step for that, so the
             // call cannot be inlined. The REPL runs such a call statement by
             // statement instead (`table_function_needs_statements`).
-            if (is_deferred_scalar_let_shape(*let->value)) {
+            if (reads_table_scalars(*let->value)) {
                 cleanup();
                 return std::unexpected(LowerError{
                     .message = "table function '" + fn.name + "' cannot be inlined: `let " +
@@ -7701,6 +7665,78 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     // fields may keep their poison up to there when nothing between reads it.
     ir::mark_poison_carrying(*lowered->result);
     return lowered;
+}
+
+namespace {
+
+/// Calls `on_read(at, conditional)` for each `scalar(...)` read of `expr`, in
+/// evaluation order (`scalar_reads`). `E` is `Expr` or `const Expr`.
+template <typename E, typename OnRead>
+void walk_scalar_reads(E& expr, bool conditional, const OnRead& on_read) {
+    const auto walk = [&](auto& ptr, bool cond) {
+        if (ptr != nullptr) {
+            walk_scalar_reads(*ptr, cond, on_read);
+        }
+    };
+    // Before the visit: a read may replace the node it is.
+    if (const auto* call = std::get_if<CallExpr>(&expr.node);
+        call != nullptr && call->callee == "scalar") {
+        on_read(expr, conditional);
+        return;
+    }
+    std::visit(
+        [&](auto& node) {
+            using N = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<N, CallExpr>) {
+                // `fill_null(x, v)` reads `v` only where `x` is null, as
+                // `coalesce` reads its later arguments.
+                const bool lazy_tail = node.callee == "coalesce" ||
+                                       (node.callee == "fill_null" && node.args.size() == 2);
+                for (std::size_t i = 0; i < node.args.size(); ++i) {
+                    walk(node.args[i], conditional || (lazy_tail && i > 0));
+                }
+                for (auto& named : node.named_args) {
+                    walk(named.value, conditional);
+                }
+            } else if constexpr (std::is_same_v<N, BinaryExpr>) {
+                walk(node.left, conditional);
+                walk(node.right,
+                     conditional || node.op == BinaryOp::And || node.op == BinaryOp::Or);
+            } else if constexpr (std::is_same_v<N, UnaryExpr> || std::is_same_v<N, GroupExpr>) {
+                walk(node.expr, conditional);
+            } else if constexpr (std::is_same_v<N, CaseExpr>) {
+                walk(node.selector, conditional);
+                bool reached = conditional;
+                for (auto& arm : node.arms) {
+                    walk(arm.condition, reached);
+                    // Every arm after the first condition may not be reached.
+                    reached = true;
+                    walk(arm.value, true);
+                }
+                walk(node.else_value, true);
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+auto scalar_reads(const Expr& value) -> std::vector<ScalarRead> {
+    std::vector<ScalarRead> reads;
+    walk_scalar_reads(value, false, [&](const Expr& at, bool conditional) {
+        reads.push_back(
+            ScalarRead{.call = &std::get<CallExpr>(at.node), .conditional = conditional});
+    });
+    return reads;
+}
+
+auto replace_scalar_reads(const Expr& value, std::span<const std::string> names) -> ExprPtr {
+    auto copy = clone_expr(value);
+    std::size_t next = 0;
+    walk_scalar_reads(*copy, false, [&](Expr& at, bool) {
+        at.node = IdentifierExpr{.name = names[next++], .lexical = true};
+    });
+    return copy;
 }
 
 auto is_builtin_enum_parameter(std::string_view callee, std::size_t index) -> bool {

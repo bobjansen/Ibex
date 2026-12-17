@@ -880,7 +880,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << '"' << escape_string(key.name) << '"';
             }
             *out_ << "}, " << (topk.keep_mode() == ir::TopKNode::KeepMode::First ? "true" : "false")
-                  << ");\n";
+                  << (topk.carry_poison() ? ", true" : "") << ");\n";
             return var;
         }
 
@@ -916,7 +916,11 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 }
                 *out_ << ")";
             }
-            *out_ << "});\n";
+            *out_ << "}";
+            if (agg.carry_poison()) {
+                *out_ << ", true, " << (agg.keys_may_hold_poison() ? "true" : "false");
+            }
+            *out_ << ");\n";
             return var;
         }
 
@@ -965,6 +969,8 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             *out_ << "}";
             if (upd.guard() != nullptr) {
                 *out_ << ", " << emit_expr(*upd.guard());
+            } else if (upd.carry_poison()) {
+                *out_ << ", true";
             }
             *out_ << ");\n";
             return var;
@@ -1040,6 +1046,9 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             if (full) {
                 *out_ << ", " << (win.select_only() ? "true" : "false") << ", "
                       << (win.aligned() ? "true" : "false");
+            }
+            if (win.carry_poison()) {
+                *out_ << ", true";
             }
             *out_ << ");\n";
             return var;

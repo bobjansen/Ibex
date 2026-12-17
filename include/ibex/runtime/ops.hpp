@@ -335,12 +335,16 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 /// Fused order + head/tail. `keep_first=true` keeps the first `count` rows
 /// after sorting (Head(Order)); `keep_first=false` keeps the last (Tail(Order)).
 /// Runs a partial heap-select internally — O(n log count) vs. O(n log n).
+/// `carry_poison` is the plan's mark (`ir::TopKNode::carry_poison`).
 [[nodiscard]] auto top_k(const runtime::Table& t, const std::vector<ir::OrderKey>& keys,
                          std::size_t count, const std::vector<std::string>& group_by = {},
-                         bool keep_first = true) -> runtime::Table;
+                         bool keep_first = true, bool carry_poison = false) -> runtime::Table;
 
+/// `carry_poison` and `keys_may_hold_poison` are the plan's marks
+/// (`ir::AggregateNode`).
 [[nodiscard]] auto aggregate(const runtime::Table& t, const std::vector<std::string>& group_by,
-                             const std::vector<ir::AggSpec>& aggs) -> runtime::Table;
+                             const std::vector<ir::AggSpec>& aggs, bool carry_poison = false,
+                             bool keys_may_hold_poison = false) -> runtime::Table;
 
 [[nodiscard]] auto resample(const runtime::Table& t, ir::Duration duration,
                             const std::vector<std::string>& group_by,
@@ -349,9 +353,12 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 [[nodiscard]] auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields)
     -> runtime::Table;
 
+/// `carry_poison` is the plan's mark (`ir::UpdateNode::carry_poison`, a
+/// grouped update's).
 [[nodiscard]] auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields,
                           const std::vector<TupleSource>& tuple_sources,
-                          const std::vector<std::string>& group_by) -> runtime::Table;
+                          const std::vector<std::string>& group_by, bool carry_poison = false)
+    -> runtime::Table;
 
 /// `where <guard> update { ... }`: the update applies only to rows where `guard`
 /// is true; the others keep their values. `tuple_sources` and `group_by` are as
@@ -378,9 +385,12 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 
 [[nodiscard]] auto columns(const runtime::Table& t) -> runtime::Table;
 
+/// `carry_poison` is the plan's mark (`ir::WindowNode::carry_poison`), as
+/// for `window_update`.
 [[nodiscard]] auto windowed_update(const runtime::Table& t, ir::Duration duration,
                                    const std::vector<ir::FieldSpec>& fields,
-                                   const std::vector<std::string>& group_by = {}) -> runtime::Table;
+                                   const std::vector<std::string>& group_by = {},
+                                   bool carry_poison = false) -> runtime::Table;
 
 /// A `window` clause with its `select` form (rolling aggregates projected to the
 /// time index, keys and the fields) and `aligned` grid windows. `windowed_update`
@@ -388,7 +398,7 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 [[nodiscard]] auto window_update(const runtime::Table& t, ir::Duration duration,
                                  const std::vector<ir::FieldSpec>& fields,
                                  const std::vector<std::string>& group_by, bool select_only,
-                                 bool aligned) -> runtime::Table;
+                                 bool aligned, bool carry_poison = false) -> runtime::Table;
 
 [[nodiscard]] auto melt(const runtime::Table& t, const std::vector<std::string>& id_cols,
                         const std::vector<std::string>& measure_cols) -> runtime::Table;

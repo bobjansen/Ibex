@@ -64,15 +64,6 @@ auto step_context() -> runtime::ExecutionContext {
     return exec;
 }
 
-// As for an aggregate, read off the step's input and the program's marks: a
-// grouped or windowed update that may see poison applies rule P5.
-auto step_may_see_poison(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields)
-    -> bool {
-    return std::ranges::any_of(
-               t.columns, [](const runtime::ColumnEntry& e) { return e.validity.poisoned(); }) ||
-           std::ranges::any_of(fields, [](const ir::FieldSpec& f) { return f.carry_poison; });
-}
-
 /// Whether `predicate` reads a column of `t` that holds poison.
 auto predicate_reads_poison(const ir::Expr& predicate, const runtime::Table& t) -> bool {
     std::vector<ir::ColumnRef> refs;
@@ -341,42 +332,26 @@ auto tail(const runtime::Table& t, std::size_t count, const std::vector<std::str
 }
 
 auto top_k(const runtime::Table& t, const std::vector<ir::OrderKey>& keys, std::size_t count,
-           const std::vector<std::string>& group_by, bool keep_first) -> runtime::Table {
+           const std::vector<std::string>& group_by, bool keep_first, bool carry_poison)
+    -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     const auto keep = keep_first ? ir::TopKNode::KeepMode::First : ir::TopKNode::KeepMode::Last;
     auto topk_node = b.top_k(keys, count, to_col_refs(group_by), keep);
-    // The interpreter reads this off the plan's mark.
-    ir::node_cast<ir::TopKNode>(*topk_node)
-        .set_carry_poison(std::ranges::any_of(t.columns, [](const runtime::ColumnEntry& entry) {
-            return entry.validity.poisoned();
-        }));
+    ir::node_cast<ir::TopKNode>(*topk_node).set_carry_poison(carry_poison);
     topk_node->add_child(std::move(scan_node));
     return delegate(std::move(topk_node), t);
 }
 
 auto aggregate(const runtime::Table& t, const std::vector<std::string>& group_by,
-               const std::vector<ir::AggSpec>& aggs) -> runtime::Table {
+               const std::vector<ir::AggSpec>& aggs, bool carry_poison, bool keys_may_hold_poison)
+    -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto agg_node = b.aggregate(to_col_refs(group_by), aggs);
-    // The step's input is at hand, so whether rule P5 applies is read off it
-    // (the interpreter reads it off the plan's mark).
-    const auto poisoned_column = [&](const std::string& name) {
-        const auto* entry = name.empty() ? nullptr : t.find_entry(name);
-        return entry != nullptr && entry->validity.poisoned();
-    };
-    // A poisoned key reaches the step only when the plan carries it (an
-    // `ir::CollectPoisonNode` under the aggregate collects it otherwise).
-    const bool poisoned = std::ranges::any_of(aggs,
-                                              [&](const ir::AggSpec& spec) {
-                                                  return poisoned_column(spec.column.name) ||
-                                                         poisoned_column(spec.paired.name);
-                                              }) ||
-                          std::ranges::any_of(group_by, poisoned_column);
-    ir::node_cast<ir::AggregateNode>(*agg_node).set_carry_poison(poisoned);
-    ir::node_cast<ir::AggregateNode>(*agg_node).set_keys_may_hold_poison(
-        std::ranges::any_of(group_by, poisoned_column));
+    auto& aggregate = ir::node_cast<ir::AggregateNode>(*agg_node);
+    aggregate.set_carry_poison(carry_poison);
+    aggregate.set_keys_may_hold_poison(keys_may_hold_poison);
     agg_node->add_child(std::move(scan_node));
     return delegate(std::move(agg_node), t);
 }
@@ -441,17 +416,15 @@ auto make_update_node(ir::Builder& b, const runtime::Table& t,
 }  // namespace
 
 auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields,
-            const std::vector<TupleSource>& tuple_sources, const std::vector<std::string>& group_by)
-    -> runtime::Table {
+            const std::vector<TupleSource>& tuple_sources, const std::vector<std::string>& group_by,
+            bool carry_poison) -> runtime::Table {
     if (tuple_sources.empty() && group_by.empty()) {
         return update(t, fields);
     }
     ir::Builder b;
     runtime::TableRegistry reg;
     auto upd_node = make_update_node(b, t, fields, tuple_sources, group_by, std::nullopt, reg);
-    if (tuple_sources.empty()) {
-        ir::node_cast<ir::UpdateNode>(*upd_node).set_carry_poison(step_may_see_poison(t, fields));
-    }
+    ir::node_cast<ir::UpdateNode>(*upd_node).set_carry_poison(carry_poison);
     return delegate_with_registry(std::move(upd_node), reg);
 }
 
@@ -466,14 +439,14 @@ auto update_where(const runtime::Table& t, const std::vector<ir::FieldSpec>& fie
 
 auto window_update(const runtime::Table& t, ir::Duration duration,
                    const std::vector<ir::FieldSpec>& fields,
-                   const std::vector<std::string>& group_by, bool select_only, bool aligned)
-    -> runtime::Table {
+                   const std::vector<std::string>& group_by, bool select_only, bool aligned,
+                   bool carry_poison) -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto upd_node = b.update(fields, {}, to_col_refs(group_by));
     upd_node->add_child(std::move(scan_node));
     auto win_node = b.window(duration, select_only, aligned);
-    ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(step_may_see_poison(t, fields));
+    ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(carry_poison);
     win_node->add_child(std::move(upd_node));
     return delegate(std::move(win_node), t);
 }
@@ -512,13 +485,14 @@ auto columns(const runtime::Table& t) -> runtime::Table {
 
 auto windowed_update(const runtime::Table& t, ir::Duration duration,
                      const std::vector<ir::FieldSpec>& fields,
-                     const std::vector<std::string>& group_by) -> runtime::Table {
+                     const std::vector<std::string>& group_by, bool carry_poison)
+    -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto upd_node = b.update(fields, {}, to_col_refs(group_by));
     upd_node->add_child(std::move(scan_node));
     auto win_node = b.window(duration);
-    ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(step_may_see_poison(t, fields));
+    ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(carry_poison);
     win_node->add_child(std::move(upd_node));
     return delegate(std::move(win_node), t);
 }

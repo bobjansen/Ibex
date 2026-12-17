@@ -1,0 +1,5 @@
+// As panic_top_k_row_poison_dropped, but the top-k keeps the row that may
+// not exist, so the query fails. Compiled code once decided the top-k's
+// carry mark from poisoned cells alone, missed the row poison, and succeeded.
+let t = Table { x = [1, 2, 3, 4], v = [40, 30, 20, 10] };
+t[filter case { x == 1 => panic("row p"), else => true }][order { v desc }][head 2];

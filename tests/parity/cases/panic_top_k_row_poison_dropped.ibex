@@ -1,0 +1,5 @@
+// A filter whose predicate may panic keeps the row as one that may not exist
+// (row poison, no poisoned cell). The top-k above does not keep it, so
+// nothing fails.
+let t = Table { x = [1, 2, 3, 4], v = [40, 30, 20, 10] };
+t[filter case { x == 4 => panic("row p"), else => true }][order { v desc }][head 2];

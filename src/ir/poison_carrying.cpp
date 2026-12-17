@@ -9,11 +9,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -1473,6 +1475,15 @@ void mark_poison_carrying(Node& root, const SourcePoison* sources) {
     max_node_id(root, next_id);
     ++next_id;
     (void)settle(root, sources, next_id, /*windowed=*/false);
+}
+
+auto poison_optimizations() -> bool {
+    static const bool enabled = [] {
+        const char* value =
+            std::getenv("IBEX_POISON_OPTIMIZATIONS");  // NOLINT(concurrency-mt-unsafe)
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return enabled;
 }
 
 }  // namespace ibex::ir

@@ -157,7 +157,30 @@ composition, including collector placement.
   [the parity harness](../tests/parity/cases/README.md) to toggle each side's
   plan rewrites. The pass selector served the old-versus-forward comparison
   and was removed with the old pass for the migrated operators.
-- [ ] Toggle poison optimizations (test-only), for the matrix below.
+- [x] Toggle poison optimizations (test-only), for the matrix below.
+  - [x] Kernel choices: `IBEX_POISON_OPTIMIZATIONS=0`
+    (`runtime::poison_optimizations`) sends every runtime fast path to the
+    general path kept beside it: streaming poison filter, aggregate and
+    collector, a join's streamed probe side, the known-key index and the
+    poisoned-key scan skip, the optimistic plain guarded update, the
+    carrying `case` else-arm shortcut. The forward reference (no rewrites
+    on either side, switch off, three injection seeds) passes over the
+    whole corpus and runs in the advisory CI job. With the switch off only
+    the unit assertions that a fast path fired fail; a collector removed
+    from the general path fails the reference run and not the default one.
+    Not covered: the emitter's compile-time join-chain streaming
+    (`ops::join_chain`).
+  - [x] Metadata: treat every source column as possibly poisoned, so the
+    plan's marks are exercised where nothing is poisoned. Done: under the
+    same switch (now `ir::poison_optimizations`) the interpreter marks
+    every plan as if every column of every scanned table and every literal
+    may hold poison; that covers the compiled script path, which the
+    interpreter marks at run time. `ibex_compile` marks a single-plan
+    program as for `--poison-literals`: 180 of 208 cases' compiled code
+    changes. A carrying aggregate's general path made to fail is reached
+    by 30 panic-free cases in the reference run and none by default.
+    Not covered: a compiled single-plan program's scanned tables, whose
+    columns the compiler does not know.
 Step 1 is split so the experiment does not pay for the runtime refactor:
 the forward pass does not depend on how row state is stored.
 
@@ -348,24 +371,324 @@ the forward pass does not depend on how row state is stored.
     in a `window` clause's field or in a non-row-local field outside a
     hoisted argument, keys the pass collects below their operator, and the
     join sites (next item).
-- [ ] Migrate joins with bounded expansion. Before allocating, use checked
-  arithmetic to bound candidate rows and bytes from actual poisoned rows,
-  compatible keys, duplicate fanout and two-sided pairs. Bound intermediate
-  work too. A single poisoned key can match millions of rows.
-- [ ] Process oversized expansions in bounded batches or defer materialization
-  while preserving order and multiplicity. If resources are exhausted,
-  report a distinct resource-limit error. Do not synthesize a user panic
-  because a physical allocation exceeded a budget. Test just below and above
-  the bound, including a later filter that removes every uncertain match.
-  The dense and high-fanout performance gate below applies to this step and
-  to grouped aggregate keys, not only at the end.
-- [ ] Route REPL scalar reads, defaults, binding reads and related AST
+- [x] Migrate joins to a separate streaming path for poisoned keys. Rows
+  with a poisoned key are rare, so the clean rows keep the ordinary join and
+  the poisoned ones get a path of their own. Generate uncertain matches on
+  demand. Fanout never decides whether a user panic is collected. Slice
+  limits govern working memory only. Keep checked arithmetic and report
+  genuine allocation or representation failures separately from user panics.
+  - [x] First, collect every key the join does not carry below it. Today
+    the pass leaves such keys to the join (`poison_carrying.cpp`, "Keys
+    reach the join, which collects them where it reads them"), which raises
+    them itself (`check()` -> `first_panic` -> `operator_panic`). Checked
+    2026-12-16: a left join whose right key is poisoned,
+    `(s left join k on y)` with `k`'s `y` a reached `panic`, fails under
+    `IBEX_POISON_STRICT=1` with "raised ... outside a collector", rewrites
+    on and off. No parity fixture covers a poisoned right key of a left,
+    semi or anti join. Have the pass put a collector on that child, directly
+    below the join and reading only the key columns, and keep plan rewrites
+    from moving anything between the two. Add that query (and its semi and
+    anti forms) as fixtures, run in strict mode as well.
+    Done: `join_uncarried_keys` names them per side for `settle`'s
+    collector; the pass runs after the optimizer on every path, so no
+    rewrite lands between. `panic_join_{left,semi,anti}_right_key` and
+    `panic_join_take_key` (a match selection carries neither side) failed
+    strict mode before.
+  - [x] Establish the same precondition at every entry point, not only in
+    the planner. `join_tables` is public (`runtime/interpreter.hpp`) and
+    every `ops::join*` calls it directly, bypassing the pass. Each such
+    entry collects the keys it does not carry and the columns a predicate
+    reads as an explicit collector before the split, so the split's
+    assertion can only fire on an internal error, never on a user `panic`.
+    Test direct `join_tables` and `ops::join*` calls with a poisoned
+    non-carried key (left, semi, anti) and with a poisoned predicate input:
+    each fails with the user's panic message, not an assertion, and passes
+    strict mode.
+    Done: `join_tables` collects by the pass's own rules
+    (`ir::join_uncarried_keys`, `ir::join_predicate_reads`). A predicate's
+    reads now respect `left(..)`/`right(..)` in the pass, at the entry and
+    in the wrapper's `check()`: before, every predicate name was collected
+    on both sides, so poison in a same-named column the predicate does not
+    read failed the query (`panic_join_predicate_other_side{,_keeps}`).
+  - Apply this split only to joins eligible under
+    `ir::join_expands_poisoned_keys`. For left, semi and anti joins the
+    collector below the join (previous item) has already resolved poisoned
+    right keys. Assert that invariant at the split, in place of
+    `first_panic`. Silently removing those rows could turn a possible match
+    into a certain nonmatch.
+  - Let P_L and P_R be the rows whose keys are poisoned on each side.
+    Run the ordinary kernel on `join(L \ P_L, R \ P_R)`, then emit the
+    additional rows of SPEC §2.7 *Joins*:
+    - each row of P_L with each clean row of R that agrees with it on its
+      known keys: the left row with that row's key, may not exist (the
+      matches). A left join also emits the row unmatched, its key poisoned,
+      may not exist when anything agrees. A semi join emits it once if
+      anything agrees, an anti join always, both with the key poisoned and
+      may not exist when anything agrees;
+    - inner only: each clean row of L with each row of P_R that agrees, the
+      symmetric case;
+    - inner only: each pair from P_L x P_R that agrees where both keys are
+      known: may not exist, unplaced, unknown keys poisoned.
+    SPEC leaves a join's row order unspecified, so the uncertain rows may
+    follow the clean ones. SPEC is unchanged.
+  - Implement one resumable `PoisonJoinCursor` in `poison_join.cpp`.
+    Start with a scan of the opposite side for each rare poisoned row.
+    Compare known components using the kernel's equality and null rules.
+    Preserve duplicate matches. Stop at the first compatible row for semi
+    and anti joins. Only add an index on known components if measurements
+    justify it for repeated patterns. Bound index memory and fall back to
+    scanning. With no known components, enumerate eligible rows directly.
+    A scan per poisoned row bounds memory, not time: O(P x N) for P poisoned
+    rows against N on the other side. Rare poison does not notice; the
+    dense gate will show it as time, and that is where an index earns its
+    place.
+  - Resume even within one row's matches. Buffer only the current slice of
+    row-ID pairs and gather its columns according to `ir::plan_join_output`.
+    Take each resolved key component from the side that supplies it, using
+    the kernel's output type and conversions. Carry payload poison and row
+    state through the same gather. Test mixed widths and categorical keys.
+  - Limit each uncertain slice by both `chunk_rows` and bytes, including
+    variable-width payloads and scratch space. Flush before the next row
+    would exceed either limit. Allow a single representable oversized row
+    to make progress. Never build a list of all matches before slicing.
+  - [x] Have `build_poison_join` emit the clean result followed by lazy
+    cursor slices. Drop any carried left ordering claim before emitting
+    the first chunk if more rows may follow. Both inputs and the clean
+    result may remain materialized initially.
+  - [x] Share that cursor with `join_carrying_poison`. A caller requesting
+    a complete table can drain it. Concatenating all slices before a
+    downstream filter is an interim implementation only.
+    Done: `split_poisoned_keys` and `PoisonJoinCursor`
+    (`src/runtime/poison_join_cursor.hpp`); slice limits are
+    `OperatorGrainPolicy::poison_join_slice_{rows,bytes}`.
+    `PoisonJoinOperator` looks one slice ahead, so the clean rows keep their
+    ordering claim when nothing follows. The split and the wrapper's
+    `check()` assert what used to raise through `first_panic`. One change in
+    behaviour: an inner join with both keys poisoned used to make a P_L x
+    P_R pair twice when a value appeared on both clean sides (once by the
+    kernel over two expanded rows, once in `poisoned_pairs`); it is now made
+    once. Eager and compiled execution still drain the cursor
+    (`join_carrying_poison`) until the next item.
+  - [x] **Finish the migration in eager and compiled execution.** Pass
+    chunks through streamable consumers in all backends. Materialize only
+    at a consumer requiring the whole input or an API returning a complete
+    result. For a join followed by a row-local filter, gather and filter
+    each slice before requesting another. Only surviving rows accumulate
+    in the result. Keep collection at the same logical boundaries.
+    - Compiled: the emitter writes one `auto tN = ibex::ops::<op>(...)` per
+      IR node, each a whole `Table`, so a join then a filter is
+      `ops::join` materialized, then `ops::filter` over it. Emit a join and
+      the row-local chain above it as one `ops` call that runs the operator
+      pipeline, so there is one streaming implementation. Do not add a lazy
+      table type flowing between `ops` calls.
+    - One decision of what belongs to the chain, shared by the runtime and
+      the emitter. The emitter must not discover pipelines itself: two
+      implementations deciding independently which execution
+      transformations are legal is the problem this refactor removes. Put
+      the rule in one IR-level function both call, and have the runtime's
+      operator building use it too, not a copy. Whole-column externs stay
+      barriers (SPEC 11.3; the poison filter's fix keeps an extern predicate
+      materialized). Base the rule on `ir::is_subset_evaluable_expr`, which
+      is conservative today: it refuses an unknown callee (an extern or a
+      plugin), aggregates, transforms, generators and ranks, and walks named
+      arguments. Do not add an extern flag to `CallExpr`: it would have to
+      be kept through lowering, cloning, rewriting, serialization and code
+      generation, the kind of dependency this refactor removes. First
+      establish that the existing predicate suffices: the guarded and
+      `panic` pipelines the earlier gates measured must still stream under
+      it. Replace the runtime's own checks with it too (the poison filter
+      uses `is_row_local` plus `expr_calls_extern`; `is_row_local` admits
+      any callee that is not a column-only built-in). A built-in the IR
+      registry does not classify then costs streaming, never correctness.
+      Explicit extern metadata becomes worthwhile only to admit externs
+      proven elementwise. Test a join followed by a filter with an extern
+      call in both backends: same chain, the extern called once.
+    - Eager: `materialized_node.cpp` (the materialized-node join) and
+      `runtime_entry.cpp` (a join built outside `build_poison_join`) call
+      `join_table_impl` directly. Route them through the operator, or drain
+      the cursor only where a complete table is the API.
+    Done (a7fe855c): the rule is `ir::is_chunkwise_step`, and
+    `ir::poison_join_below_chunkwise_chain` finds a chain. The emitter writes
+    such a join and its chain as one `ops::join_chain`, which runs the plan
+    through `interpret`; the poison filter streams by the same rule. Over a
+    poison breaker, a filter that is not chunkwise runs whole (it ran per
+    slice before, calling a column extern once per slice), and a chunkwise
+    update streams instead of taking the whole-table fallback. The existing
+    predicate sufficed: every parity case, with injection, and the guarded
+    and `panic` predicates measured earlier stream under it. The eager sites
+    stay: a temporary probe in the drain found no interpreted query, parity
+    case or test that reaches them with a poisoned key, since every join
+    that carries poison is built by `build_poison_join` first. The cursor is
+    drained only where `ops::*_join` returns a whole table.
+  - [x] Delete `expand_poisoned_keys`, `poisoned_pairs`, `zero_of` and the
+    three `operator_panic` sites needed only for rewriting key cells, and
+    `first_panic` once the collector below the join makes it the assertion:
+    no join site then raises a panic itself.
+  - [x] Prove laziness and bounded memory alongside the existing join
+    fixtures. Partly done (`tests/test_poison_join_cursor.cpp`): a pulled
+    slice makes only its rows (`rows_generated`), row and byte limits with
+    a wide string row, duplicates across slice boundaries, two-sided poison,
+    known null keys on either side, Categorical against String keys, semi
+    and anti, and a 200 000-match join whose filter drops every uncertain
+    row (its companion keeps one and panics). Since a7fe855c also: the
+    same through `ops::join_chain` without draining
+    (`poison_join_drains`), a column extern over the join called once
+    (ordinary and poison filters), and a chunkwise update delivering the
+    clean rows before the first uncertain slice fails. Done for peak live
+    candidate storage too: `poison_join_storage` charges each slice its
+    byte budget until the last of its columns is freed, which counts the
+    uncertain rows apart from inputs, the clean result and output. A filter
+    dropping every match holds one slice at a time, the same peak at 4x the
+    fanout: 65 520 bytes against a 64 KiB budget interpreted (20 000 and
+    80 000 matches), 3 MiB with the default slices through `ops::join_chain`
+    (200 000 and 800 000); the whole-table `ops::inner_join` holds 38 MiB at
+    800 000. The charge sees slices, not copies of their rows: a consumer
+    that gathered them into one table is caught by the streaming tests
+    (clean rows delivered before the first uncertain slice fails, for a
+    filter and an update). Mutations caught: no charge, an operator that
+    keeps a slice alive, a filter that materializes its input. As planned,
+    alongside the parity matrix with injection; each new test fails first:
+    - Give one poisoned row more matches than a slice. Pull one slice,
+      then stop. Count generated pairs to prove the remainder was never
+      produced. Check row and byte limits, including a wide string row.
+    - In interpreted, eager and compiled queries, filter away every
+      uncertain match after a high-fanout join. Require success and measure
+      peak live candidate storage as fanout grows, separately from inputs,
+      the clean result and final output. It must stay bounded by the slice
+      workspace plus the largest single row. Keep one uncertain match in
+      a companion case and require the original panic at collection.
+    - Cover duplicate keys across slice boundaries, two-sided poison,
+      known null components and right-key collection on non-inner joins.
+  - Measure in release builds against the commit before: a poison-free join
+    (unchanged), a join with a `panic` it never reaches, and rare actual
+    poison (one key per query). The dense and high-fanout gate below applies
+    here and to grouped aggregate keys; report its time separately from its
+    memory (see the scan's O(P x N) above).
+    Done for the cursor (98ddd719, 920f9b59; 2M x 1M rows, 8 cores, medians):
+    poison-free 7.5 -> 7.6 ms and an unreached `panic` 82 -> 81 ms (noise);
+    one poisoned key 1219 -> 363 ms (peak RSS 460 -> 251 MB); ten keys,
+    10M uncertain rows dropped by a filter, 7922 -> 703 ms (1834 -> 251 MB).
+    Compiled, a7fe855c against d0c3402b (same queries, whole-program wall
+    time including data generation, 8 cores, medians of 5): poison-free 120
+    -> 120 ms and unreached 110 -> 120 ms (10 ms timer resolution); one key
+    580 -> 500 ms (340 -> 235 MB), left join 550 -> 470 ms (333 -> 189 MB);
+    ten keys 2150 -> 830 ms (1210 -> 235 MB).
+    Dense gate (548b24bc, 200k x 1M rows, 8 cores, join time, medians):
+    memory stays flat (59 -> 71 MB peak RSS from 1 to 1000 poisoned rows).
+    On one key, time follows the output: 1M uncertain rows a poisoned row,
+    ~40 ms each (88 / 426 / 3962 ms for 1 / 10 / 100 rows). On { y, g } with
+    g known (~1000 matches a row) the scan dominated: 137 / 975 / 9384 ms for
+    10 / 100 / 1000 rows. So an index on known components (9ea067ee): built
+    by the second row with a pattern, within `poison_join_index_bytes`,
+    candidates checked by the scan's comparison, same rows in the same
+    order. After: 68 / 77 / 178 ms (same RSS); two poisoned rows 56 -> 67
+    ms, the build costing about one scan more than it saves; poison-free,
+    unreached and one-key queries unchanged.
+  - [x] Stream the probe side as the poison filter streams, so a clean
+    probe chunk takes the ordinary streaming join.
+    Done (7adc9f38): when the planner would stream the join and the
+    materialized build side holds no poison, probe chunks without poison
+    take the ordinary streaming join; a chunk holding any poison is kept
+    whole and joined after them by the whole-table poison path, against the
+    whole build side. A probe that arrives as one chunk (every in-memory
+    pipeline today), or whose every chunk is kept, gives the whole-table
+    path's output, claims included. A build side that fails drains the probe
+    first, so the probe's error is still reported first: the injection
+    parity run with rewrites off caught a later probe panic losing to the
+    build side's. Measured (4abcc339 -> 7adc9f38, 10M-row Parquet probe
+    joined to 1M, 8 cores, medians of 5): poison-free 170 -> 170 ms; one
+    poisoned key in the last or the first row 1800 -> 310 ms and 1790 -> 320
+    ms (982 -> 243 MB), a poisoned first chunk kept like any other; ten poisoned keys
+    spread one per million rows 2240 -> 1100 ms (967 -> 467 MB), ten chunks
+    kept whole. Splitting a kept chunk by row, so only rows with a poisoned
+    key take the poison path, would close that gap; left for a workload
+    that needs it.
+- [x] Route REPL scalar reads, defaults, binding reads and related AST
   shortcuts through shared lowering and IR execution. Share fallback syntax
   and type validation. Evaluate only the chosen fallback. Test statement
   execution, whole-script planning and generated code against each other.
-- [ ] Remove legacy adapters, hidden columns, policy flags, backwards
+  - Every `scalar()` read in a scalar expression is a source of one
+    `DeferredScalarBinding` (`parser::lower_scalar_reads`), wherever it sits.
+  - `runtime::evaluate_with_scalar_sources` evaluates a read only where the
+    expression reaches it (`case` arms, `&&` / `||`, `coalesce`,
+    `fill_null`); an unreached read stands as its column's typed null.
+    Interpreter, REPL and compiled code all call it.
+  - The REPL's own `scalar()` evaluation is gone. An expression that also
+    calls a user function, an extern or a model accessor still runs on the
+    REPL's walker, and its `case` returns the chosen arm's value without the
+    arms' common type: moving those calls onto the shared path is open.
+  - Compiled programs give a final scalar statement's value
+    (`ScalarBindingSet::statements`).
+  - Tests: parity `scalar_read_*` cases with injection, effect cases
+    `scalar_statement_*`, the REPL statement path against whole-script, and
+    emitter tests.
+- [x] Remove legacy adapters, hidden columns, policy flags, backwards
   correctness logic and redundant backend decisions. Keep the forward
   reference configuration and differential tests in CI.
+  Inventory 2026-12-16 (`ibex_compile --poison-literals` over the parity
+  corpus, the pass's legacy branch traced): 110 join decisions, AsTimeframe
+  18, Ascribe 3, Melt, Map and one guarded update reading other rows. The
+  backwards `mark` (`Allowed`, `MarkState`) still decides three things:
+  - [x] Operators without a forward rule (AsTimeframe, Ascribe, Melt, Dcast,
+    Map, Columns, the matrix operators, Model, ExternCall, Stream, a keyless
+    order or top-k, a guarded update reading other rows, a guarded or tuple
+    `window` update) take `allowed_of`, which for them is "nothing": give
+    them that as their forward rule (every column their input may hold
+    poisoned is collected just before them), with no consumer lookup.
+    Same outcomes: the generated code of every parity case, with and
+    without `--poison-literals`, is byte-identical.
+  - [x] Scans and literals: `mark`'s allowance was already overwritten by
+    `settle` ("pass everything"), so it only told a marked source from an
+    unmarked one, and `interpret` collected an unmarked scan's poisoned
+    columns before running. Gone: `interpret` marks a copy of the plan with
+    every poisoned bound column as a source, so a column is collected where
+    it is read, marked plan or not; a literal keeps one flag, whether a pass
+    marked it (`ConstructNode::passes_poison`). Generated code unchanged.
+  - [x] Joins read their consumers (`consumer_allowed`,
+    `row_poison_allowed`, `set_collect_row_poison`): whether a left, semi
+    or anti join's carried left key is collected under it, and whether row
+    poison is collected at its output. Decide both from the join's kind
+    alone, and let consumers' own reads collect above it.
+    Done: below a join only its predicate's reads (per side) and its
+    uncarried keys are collected; everything else, carried left keys
+    included, goes through and is collected where it is read. The sides
+    that take row poison are the join's kind's (`join_takes_row_poison`);
+    `settle` already cleared `collect_row_poison`. The corpus's generated
+    code is unchanged except one collector's name order, so the common
+    workloads are not touched; the difference shows under a consumer with
+    no rule of its own (`panic_join_payload_{unmatched,matched}`,
+    `panic_join_semi_left_key_unmatched`: the committed pass failed the
+    unmatched ones).
+  - [x] Delete `mark`, `Allowed`, `MarkState`, `PoisonAllowance`,
+    `PoisonPassStats::legacy` and the join's `collect_row_poison`.
+    Done: `settle` is the whole pass; a filter's row poison is decided
+    there too. With no legacy decision left, the pass statistics went as
+    well. The join's `collect_row_poison` was always false after the pass,
+    so its runtime and emitter branches, `ops::collect_row_poison` and
+    `join_chain`'s flag are gone. Generated code changes only by that flag.
+  - [x] Inventory the hidden-column names (`kRowPoisonColumn`,
+    `kUnplacedColumn`) and any poison policy in the emitter or `ops::`
+    that the plan's collectors make redundant.
+    Done. The hidden names are representation, not policy: the row state
+    as working columns through a poisoned-key join (`poison_join.cpp`),
+    the collectors' names for it (`poison_filter.cpp`), a projection's
+    optional names (`required_columns.cpp`), and a statement result's
+    final collection (interpreter, REPL). Nothing to remove.
+    Policy outside the pass: the `ops::` wrappers that rebuild a node from
+    the emitter's arguments decide its carry marks again at run time from
+    the table they get (`step_may_see_poison` for grouped/windowed updates
+    and windows, `aggregate`'s `carry_poison`/`keys_may_hold_poison`,
+    `top_k`'s `carry_poison`) instead of taking the plan's marks.
+  - [x] Make the `ops::` wrappers take the plan's carry marks, or show
+    that their run-time decision cannot differ from the plan's.
+    Done: it could differ. The wrappers looked at poisoned cells only, so
+    a top-k over row poison alone (a filter's poisoned decision) did not
+    carry it and a kept row that may not exist succeeded in compiled code
+    (`panic_top_k_row_poison_kept`). The emitter now passes each node's
+    marks; `step_may_see_poison` is gone. Only panic cases' generated code
+    changes. Taking the plan's mark over an empty input also exposed a
+    carrying global aggregate that gave no row
+    (`panic_aggregate_global_empty`), fixed on its own.
 - [ ] When finished, state the operator contracts in SPEC §2.7 (and
   `docs/index.html`), delete this plan and leave its entry in the plans
   README. The plan is not the lasting description of poison.

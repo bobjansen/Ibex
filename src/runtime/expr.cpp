@@ -3651,8 +3651,8 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
 
     // Every row takes the else arm (no condition matched): the case is that
     // arm, over the whole range.
-    if (open.size() == n && n > 0 && !is_null_call(*call.args.back()) &&
-        !ir::is_panic_call(*call.args.back())) {
+    if ((!carry || poison_optimizations()) && open.size() == n && n > 0 &&
+        !is_null_call(*call.args.back()) && !ir::is_panic_call(*call.args.back())) {
         auto evaluated = over_rows(*call.args.back(), open);
         if (!evaluated) {
             return std::unexpected(std::move(evaluated.error()));

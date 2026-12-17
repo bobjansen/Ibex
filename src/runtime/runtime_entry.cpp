@@ -1330,7 +1330,7 @@ auto build_poison_filter(const ir::FilterNode& filter, const TableRegistry& regi
                          const ScalarRegistry* scalars, const ExternRegistry* externs,
                          const ExecutionContext& exec) -> std::expected<OperatorPtr, std::string> {
     // A column extern may need all rows of the clause (SPEC 11.3).
-    if (ir::is_chunkwise_step(filter)) {
+    if (poison_optimizations() && ir::is_chunkwise_step(filter)) {
         auto child =
             build_operator(*filter.children().front(), registry, scalars, externs, exec, nullptr);
         if (!child.has_value()) {
@@ -1586,8 +1586,11 @@ auto build_poison_aggregate(const ir::AggregateNode& agg, const TableRegistry& r
                             const ScalarRegistry* scalars, const ExternRegistry* externs,
                             const ExecutionContext& exec)
     -> std::expected<OperatorPtr, std::string> {
-    if (auto streamed = build_streaming_poison_aggregate(agg, registry, scalars, externs, exec)) {
-        return std::move(*streamed);
+    if (poison_optimizations()) {
+        if (auto streamed =
+                build_streaming_poison_aggregate(agg, registry, scalars, externs, exec)) {
+            return std::move(*streamed);
+        }
     }
     auto input = materialize_plan(*agg.children().front(), registry, scalars, externs, exec);
     if (!input.has_value()) {
@@ -2030,7 +2033,7 @@ auto build_poison_join(const ir::JoinNode& join, const TableRegistry& registry,
     if (!ir::join_expands_poisoned_keys(join.kind(), join.predicate().has_value(),
                                         join.keys().size(), join.null_match(), join.expect(),
                                         join.take(), join.suffix()) ||
-        !streams_probe(plan)) {
+        !streams_probe(plan) || !poison_optimizations()) {
         auto left = materialize_plan(*join.children()[0], registry, scalars, externs, exec);
         if (!left.has_value()) {
             return std::unexpected(std::move(left.error()));
@@ -2147,6 +2150,17 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
     if (node.kind() == ir::NodeKind::CollectPoison && node.children().size() == 1) {
         // Collected chunk by chunk, so the operators below still stream.
         const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
+        if (!poison_optimizations()) {
+            auto input =
+                materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+            if (!input.has_value()) {
+                return std::unexpected(std::move(input.error()));
+            }
+            if (auto error = collect_poison_node(*input, collect.columns(), collect.all())) {
+                return std::unexpected(std::move(*error));
+            }
+            return make_table_source(std::move(*input));
+        }
         auto child =
             build_operator(*node.children().front(), registry, scalars, externs, exec, model_out);
         if (!child.has_value()) {

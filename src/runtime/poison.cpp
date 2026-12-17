@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/poison.hpp>
 
 #include <cstddef>
@@ -65,6 +66,10 @@ auto operator_panic(PanicSiteId site, std::source_location caller) -> std::strin
         }
     }
     return error;
+}
+
+auto poison_optimizations() -> bool {
+    return ir::poison_optimizations();
 }
 
 }  // namespace ibex::runtime

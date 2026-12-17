@@ -401,4 +401,13 @@ struct PanicSite {
                                   std::source_location caller = std::source_location::current())
     -> std::string;
 
+/// Whether the runtime takes its poison fast paths: each is a faster way to
+/// the result of a general path that is kept beside it (streaming a poison
+/// filter or aggregate or a collector, a join's probe side, the known-key
+/// index and the poisoned-key scan skip, the optimistic plain guarded update,
+/// the `case` kernel's else-arm shortcut when carrying). The test-only
+/// `IBEX_POISON_OPTIMIZATIONS=0` turns them all off, for the verification
+/// matrix's reference configuration (tests/parity/cases/README.md).
+[[nodiscard]] auto poison_optimizations() -> bool;
+
 }  // namespace ibex::runtime

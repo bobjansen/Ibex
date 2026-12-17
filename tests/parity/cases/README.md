@@ -107,6 +107,26 @@ unrewritten plan and are compared strictly. Combine either with
 production parity run with both sides optimized remains blocking. An
 `IBEX_PLAN_REWRITES` in the caller's environment is ignored.
 
+## Poison fast paths — `IBEX_POISON_OPTIMIZATIONS=0`
+
+The runtime reaches a result some faster way than its general path in
+several places where poison may arrive: it streams a poison filter, aggregate
+or collector, streams a join's probe side, indexes and skips a join's
+poisoned-key scan, tries a guarded update plainly, and takes the `case`
+kernel's else-arm shortcut while carrying (`runtime::poison_optimizations`).
+With `IBEX_POISON_OPTIMIZATIONS=0` in the environment both backends take the
+general path everywhere, and plans are marked as if every source column might
+hold poison (every literal, and every column of a table the interpreter
+scans), so the carrying paths run over clean data too. With both rewrite settings off as well, that is the
+forward reference configuration, which CI runs in the advisory job:
+
+    IBEX_POISON_OPTIMIZATIONS=0 PARITY_COMPILED_REWRITES=0 \
+        PARITY_INTERPRETER_REWRITES=0 PARITY_INJECT_SEEDS=3 \
+        tests/parity/run_parity.sh
+
+A difference from the default run is a fast path's bug. Unit tests that
+assert a fast path fires fail under the switch; that is expected.
+
 ## `../effect_cases/` — scripts whose statement order is the point
 
 Scripts with effects (`csv::write(...)` between two reads) cannot be compared by

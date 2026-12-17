@@ -648,14 +648,16 @@ auto Table::find(const std::string& name) const -> const ColumnValue* {
 
 namespace {
 
-/// The poisoned columns of each registered table `node` scans.
+/// The poisoned columns of each registered table `node` scans; with
+/// `every`, all of its columns (`poison_optimizations` off: the plan's marks
+/// are made as if any might be).
 void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
-                        ir::SourcePoison& found) {
+                        ir::SourcePoison& found, bool every) {
     if (node.kind() == ir::NodeKind::Scan) {
         const auto& scan = ir::node_cast<ir::ScanNode>(node);
         if (const auto it = registry.find(scan.source_name()); it != registry.end()) {
             for (const auto& entry : it->second.columns) {
-                if (entry.validity.poisoned()) {
+                if (every || entry.validity.poisoned()) {
                     found[scan.source_name()].insert(entry.name);
                 }
             }
@@ -664,20 +666,20 @@ void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
     if (node.kind() == ir::NodeKind::Update) {
         for (const auto& tuple : ir::node_cast<ir::UpdateNode>(node).tuple_fields()) {
             if (tuple.source != nullptr) {
-                find_passed_poison(*tuple.source, registry, found);
+                find_passed_poison(*tuple.source, registry, found, every);
             }
         }
     }
     if (node.kind() == ir::NodeKind::Construct) {
         for (const auto& column : ir::node_cast<ir::ConstructNode>(node).columns()) {
             if (column.expr_node != nullptr) {
-                find_passed_poison(*column.expr_node, registry, found);
+                find_passed_poison(*column.expr_node, registry, found, every);
             }
         }
     }
     for (const auto& child : node.children()) {
         if (child != nullptr) {
-            find_passed_poison(*child, registry, found);
+            find_passed_poison(*child, registry, found, every);
         }
     }
 }
@@ -689,8 +691,9 @@ void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
 void prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry,
                             ir::NodePtr& execution_plan) {
     ir::SourcePoison passed;
-    find_passed_poison(node, registry, passed);
-    if (poison_injection().has_value()) {
+    const bool every = !poison_optimizations();
+    find_passed_poison(node, registry, passed, every);
+    if (poison_injection().has_value() || every) {
         passed[ir::kLiteralSources];  // the testing hook poisons literals
     }
     if (!passed.empty()) {

@@ -6012,7 +6012,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         return old != nullptr && old->validity.poisoned();
     };
     const bool optimistic =
-        input.row_state.empty() && update.guard() != nullptr &&
+        poison_optimizations() && input.row_state.empty() && update.guard() != nullptr &&
         !ir::contains_panic(*update.guard()) && !expr_calls_extern(*update.guard(), externs) &&
         !reads_poison(*update.guard()) &&
         std::ranges::any_of(update.fields(),

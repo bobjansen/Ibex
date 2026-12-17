@@ -444,7 +444,7 @@ auto run(int argc, char** argv) -> int {
             std::cerr << "ibex_compile: " << ir.error().message << "\n";
             return 1;
         }
-        if (poison_literals) {
+        if (poison_literals || !ibex::ir::poison_optimizations()) {
             // As the interpreter marks a plan when the hook is on: the
             // fields and operators over a literal's columns carry its poison.
             const ibex::ir::SourcePoison literals{{ibex::ir::kLiteralSources, {}}};
@@ -469,7 +469,7 @@ auto run(int argc, char** argv) -> int {
             config.runtime_scalar_names.push_back(scalar_bindings->statements.back().name);
         }
     } else {
-        if (poison_literals) {
+        if (poison_literals || !ibex::ir::poison_optimizations()) {
             const ibex::ir::SourcePoison literals{{ibex::ir::kLiteralSources, {}}};
             for (auto& binding : scalar_bindings->deferred) {
                 for (auto& deferred_source : binding.sources) {

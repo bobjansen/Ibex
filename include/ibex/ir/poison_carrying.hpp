@@ -60,6 +60,12 @@ inline constexpr const char* kUnplacedColumn = "\x1funplaced";
 }
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
 
+/// False under the test-only `IBEX_POISON_OPTIMIZATIONS=0`: the reference
+/// configuration (tests/parity/cases/README.md). Plans are then marked as if
+/// every source column might hold poison, and the runtime takes no poison
+/// fast path (`runtime::poison_optimizations`).
+[[nodiscard]] auto poison_optimizations() -> bool;
+
 /// Whether a join carries a poisoned key on the side whose rows it keeps
 /// (SPEC.md 7.1, "Keys"): an inner, left, semi or anti equijoin with no
 /// predicate, match selection, assertion or suffix clause, whose null keys

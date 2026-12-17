@@ -660,7 +660,8 @@ auto split_poisoned_keys(const Table& left, const Table& right, ir::JoinKind kin
         return std::ranges::any_of(
             ids, [&](std::size_t k) { return table.columns[k].validity.poisoned(); });
     };
-    if (!any_poisoned(left, left_keys) && !any_poisoned(right, right_keys)) {
+    if (poison_optimizations() && !any_poisoned(left, left_keys) &&
+        !any_poisoned(right, right_keys)) {
         return std::nullopt;  // every join without poison passes here: no per-row work
     }
     std::vector<bool> left_flags;
@@ -842,7 +843,7 @@ void PoisonJoinCursor::start_probe(std::size_t side, std::size_t row, Probe& pro
     }
     const auto at = std::pair{side, bits};
     // One row with a pattern scans: an index costs about as much as a scan.
-    if (++seen_[at] < 2) {
+    if (!poison_optimizations() || ++seen_[at] < 2) {
         return;
     }
     auto found = indexes_.find(at);

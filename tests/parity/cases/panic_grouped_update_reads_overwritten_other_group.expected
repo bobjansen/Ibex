@@ -1,0 +1,2 @@
+// Group 2 contains only x == 3, whose updated y is 30.
+Table { x = [3], s = [30] }[order { x asc }];

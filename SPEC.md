@@ -498,13 +498,20 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     then: `t[filter p][head 2][filter x == 3]` fails when a row with a
     poisoned `p` is among the two taken. Any other operator collects it
     where it reads it.
-  - *Aggregates* (`select`, grouped `update`, `resample` buckets). A poisoned
-    row poisons its group's result of each aggregation that reads it:
-    `count()` does not read it; `first` and `last` read only rows up to the
-    one they return; `first_null` and `last_null` only the group's first and
-    last row. In a grouped `update` it poisons every row of the group (an
-    order-dependent call there poisons the rows of the group after the
-    poisoned one).
+  - *Aggregates* (`select`, grouped `update`, `resample` buckets). An
+    aggregate that reads a poisoned value produces a poisoned result; in an
+    `update`, that result is broadcast to every row of its group. A
+    poisoned row likewise poisons its group's result of each aggregation
+    that reads it: `count()` does not read it; `first` and `last` read only
+    rows up to the one they return; `first_null` and `last_null` only the
+    group's first and last row. An order-dependent call in a grouped
+    `update` poisons the rows of the group after the poisoned one. This
+    holds when the poisoned column is written by an earlier field of the
+    same `update`: in `update { y = case { x == 2 => panic(".."), else => x },
+    s = sum(y) }, by g`, `s` is poisoned on every row of the group holding
+    `x == 2`. Dropping both `y` and `s` or keeping only other groups succeeds.
+    Dropping only `s` leaves the poisoned cell in `y`. Filtering out the row
+    with `x == 2` leaves `s` poisoned on the remaining rows of its group.
   - *Windows.* Rolling calls (`rolling_sum(r, 3)`, `rolling_mean(r, 5s)`) and
     `window` clauses poison a row when its window holds a poisoned row (an
     aligned window: its bucket; a call with no window of its own in a

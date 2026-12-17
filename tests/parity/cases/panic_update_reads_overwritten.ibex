@@ -1,0 +1,6 @@
+// A field reads a column an earlier field of the same update overwrites:
+// `b` reads the new `y`, poison and all (SPEC.md 2.7, Propagation). The
+// filter drops the only row whose `y` is poisoned, so nothing fails. (The
+// update once collected `y`'s poison itself, because a later field read it.)
+let t = Table { x = [1, 2, 3], y = [1, 2, 3] };
+t[update { y = case { x == 2 => panic("overwritten y"), else => x * 10 }, b = y + 1 }][filter x != 2][select { x, y, b }][order { x asc }];

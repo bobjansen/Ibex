@@ -380,13 +380,36 @@ TEST_CASE("canonicalize R12: a guard that reads other rows is a barrier", "[ir][
     REQUIRE(out->children().front()->kind() == ir::NodeKind::Update);
 }
 
-TEST_CASE("canonicalize R12: a panic a sibling field reads is a barrier", "[ir][canonicalize]") {
+TEST_CASE("canonicalize R12: a panic a later field carries on is no barrier",
+          "[ir][canonicalize]") {
     // `update { b = case { raw_b == 0 => panic("p"), else => raw_b }, c = b }`:
-    // `c` reads `b` as computed, so `b` cannot carry, and its `panic` is
-    // collected where it is computed.
+    // `c` reads `b` as computed and carries its poison on (SPEC.md 2.7,
+    // "Propagation"), so `b` carries too, and a filter on `a` may move below
+    // the update: the rows it drops take their poison with them.
     std::vector<ir::FieldSpec> fields;
     fields.push_back({.alias = "b", .expr = panic_case()});
     fields.push_back({.alias = "c", .expr = ir::Expr{ir::ColumnRef{.name = "b"}}});
+    auto out = ir::canonicalize(
+        with_child(make_filter_cmp_col({1}, "a", 500),
+                   with_child(std::make_unique<ir::UpdateNode>(ir::NodeId{2}, std::move(fields)),
+                              make_scan({3}, "t"))));
+    REQUIRE(out->kind() == ir::NodeKind::Update);
+    REQUIRE(out->children().front()->kind() == ir::NodeKind::Filter);
+}
+
+TEST_CASE("canonicalize R12: a panic a later field cannot carry on is a barrier",
+          "[ir][canonicalize]") {
+    // `update { b = case { .. => panic("p"), else => raw_b }, c = sum(b) }`:
+    // the ungrouped `sum` reads every row's `b` and does not carry its poison
+    // on, so `b`'s `panic` is collected where it is computed, for every row
+    // that reaches it: the filter stays above the update.
+    std::vector<ir::FieldSpec> fields;
+    fields.push_back({.alias = "b", .expr = panic_case()});
+    std::vector<ir::ExprPtr> sum_args;
+    sum_args.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "b"}}));
+    fields.push_back({.alias = "c",
+                      .expr = ir::Expr{ir::CallExpr{
+                          .callee = "sum", .args = std::move(sum_args), .named_args = {}}}});
     auto out = ir::canonicalize(
         with_child(make_filter_cmp_col({1}, "a", 500),
                    with_child(std::make_unique<ir::UpdateNode>(ir::NodeId{2}, std::move(fields)),

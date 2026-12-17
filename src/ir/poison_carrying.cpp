@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -624,26 +625,51 @@ auto forward_update(const UpdateNode& update, bool /*windowed*/) -> bool {
            });
 }
 
-/// The fields of `update` that may not carry: in an unguarded update, a
-/// field read by a field beside it, as that reader sees it (fields run in
-/// order) before the clause's rules apply; a field reading its own name reads
-/// the input column. A guarded update's fields all read the input as it stood
-/// (its snapshot), so any may carry.
-auto read_by_sibling(const UpdateNode& update) -> std::set<std::string> {
-    std::set<std::string> read;
+/// The field of `update` before field `index` whose value a read of `name`
+/// in that field sees: in an unguarded update fields run in order, so a read
+/// of a column an earlier field wrote sees that field's value. None when it
+/// reads the input (a guarded update's fields all read the input as it
+/// stood, its snapshot).
+auto earlier_writer(const UpdateNode& update, std::size_t index, const std::string& name)
+    -> std::optional<std::size_t> {
     if (update.guard() != nullptr) {
-        return read;
+        return std::nullopt;
     }
-    for (const auto& field : update.fields()) {
+    for (std::size_t at = index; at-- > 0;) {
+        if (update.fields()[at].alias == name) {
+            return at;
+        }
+    }
+    return std::nullopt;
+}
+
+/// The fields of `update` that may not carry: those a later field reads
+/// without carrying their poison on (its expression collects what it reads,
+/// or it cannot carry itself). Such a reader needs the value present inside
+/// the update, where no collector can go, so its `panic` is collected where
+/// it is computed. A later field that carries the poison on takes it along
+/// (SPEC.md 2.7, "Propagation").
+auto blocked_by_readers(const UpdateNode& update, bool windowed) -> std::vector<bool> {
+    const auto& fields = update.fields();
+    std::vector<bool> blocked(fields.size(), false);
+    for (std::size_t index = fields.size(); index-- > 0;) {
+        const bool passes_on =
+            !blocked[index] && classify_update_field(update, fields[index], windowed).passes_on;
+        if (passes_on) {
+            continue;
+        }
         std::vector<ColumnRef> refs;
-        collect_expr_columns(field.expr, refs);
+        collect_expr_columns(fields[index].expr, refs);
         for (const auto& ref : refs) {
-            if (!ref.lexical && ref.name != field.alias) {
-                read.insert(ref.name);
+            if (ref.lexical) {
+                continue;
+            }
+            if (const auto writer = earlier_writer(update, index, ref.name)) {
+                blocked[*writer] = true;
             }
         }
     }
-    return read;
+    return blocked;
 }
 
 }  // namespace
@@ -662,13 +688,17 @@ auto update_collects_panic(const UpdateNode& update) -> bool {
     if (!forward_update(update, false)) {
         return true;
     }
-    // A field a sibling reads cannot carry, so its `panic` is collected
-    // where it is computed.
-    const auto read = read_by_sibling(update);
-    return std::ranges::any_of(update.fields(), [&](const FieldSpec& field) {
-        return classify_update_field(update, field, false).collects_panic ||
-               (contains_panic(field.expr) && read.contains(field.alias));
-    });
+    // A field a later field reads without carrying it on cannot carry, so
+    // its `panic` is collected where it is computed.
+    const auto blocked = blocked_by_readers(update, false);
+    for (std::size_t index = 0; index < update.fields().size(); ++index) {
+        const auto& field = update.fields()[index];
+        if (classify_update_field(update, field, false).collects_panic ||
+            (contains_panic(field.expr) && blocked[index])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 namespace {
@@ -984,21 +1014,37 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
     switch (node.kind()) {
         case NodeKind::Update: {
             auto& update = node_cast<UpdateNode>(node);
-            // A field read by a field beside it cannot carry.
-            const auto read = read_by_sibling(update);
-            for (auto& field : update.mutable_fields()) {
+            const auto blocked = blocked_by_readers(update, windowed);
+            // What each field sees may hold poison: the input, with the
+            // fields before it written over it.
+            std::set<std::string> seen = input;
+            for (std::size_t index = 0; index < update.fields().size(); ++index) {
+                auto& field = update.mutable_fields()[index];
                 const auto [passes_on, makes_poison, hoisted_panic, collects_panic] =
                     classify_update_field(update, field, windowed);
                 std::vector<ColumnRef> refs;
                 collect_expr_columns(guarded_field_expr(update, field), refs);
                 const bool reads_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
-                    return !ref.lexical && input.contains(ref.name);
+                    return !ref.lexical && seen.contains(ref.name);
                 });
                 field.carry_poison =
-                    !read.contains(field.alias) &&
+                    !blocked[index] &&
                     (makes_poison || (passes_on && (reads_poison || hoisted_panic)));
                 if (!(field.carry_poison && passes_on)) {
+                    // Only the input's columns can be collected below the
+                    // update; an earlier field's value that may hold poison
+                    // carries (that field is not blocked by this reader).
+                    std::erase_if(refs, [&](const ColumnRef& ref) {
+                        return earlier_writer(update, index, ref.name).has_value();
+                    });
                     poisoned_reads(refs, input, before);
+                }
+                if (update.guard() == nullptr) {
+                    if (field.carry_poison) {
+                        seen.insert(field.alias);
+                    } else {
+                        seen.erase(field.alias);
+                    }
                 }
             }
             break;
@@ -1333,14 +1379,24 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
         case NodeKind::Update: {
             auto& update = node_cast<UpdateNode>(node);
             std::set<std::string> out = input;
+            // As `forward_reads_before`: a field sees the input with the
+            // fields before it written over it.
+            std::set<std::string> seen = input;
             for (auto& field : update.mutable_fields()) {
                 const Expr expr = guarded_field_expr(update, field);
                 if (field.carry_poison && !contains_panic(expr)) {
                     std::vector<ColumnRef> refs;
                     collect_expr_columns(expr, refs);
                     field.carry_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
-                        return !ref.lexical && input.contains(ref.name);
+                        return !ref.lexical && seen.contains(ref.name);
                     });
+                }
+                if (update.guard() == nullptr) {
+                    if (field.carry_poison) {
+                        seen.insert(field.alias);
+                    } else {
+                        seen.erase(field.alias);
+                    }
                 }
             }
             const bool carried =

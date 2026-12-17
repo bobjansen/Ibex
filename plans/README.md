@@ -101,11 +101,6 @@ in active plans to `plans/done/...` paths refer to that history.
   the reference configuration (`IBEX_POISON_OPTIMIZATIONS=0` with both
   sides' rewrites off) is in `tests/parity/cases/README.md` and the advisory
   CI parity job. Leftovers:
-  - An `update` field that reads a column a field before it overwrites
-    (`update { y = case { .. => panic(..), .. }, b = y + 1 }`) does not
-    carry: `y`'s poison is collected in the update, so a later `filter`
-    dropping the row does not save the query, against SPEC §2.7
-    *Propagation*.
   - A REPL expression that also calls a user function, an extern or a model
     accessor runs on the REPL's own walker, where `case` does not give its
     arms' common type.

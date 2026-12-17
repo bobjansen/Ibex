@@ -8,7 +8,6 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
-#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/ops.hpp>
@@ -60,7 +59,7 @@ auto step_context() -> runtime::ExecutionContext {
     runtime::ExecutionContext exec;
     runtime::configure_parallel_from_env(exec);
     exec.collect_poison = false;
-    exec.collect_scanned_poison = false;
+    exec.mark_scanned_poison = false;
     exec.keep_row_poison = true;
     return exec;
 }
@@ -257,14 +256,6 @@ auto filter(const runtime::Table& t, ir::Expr pred, bool carry_row_poison) -> ru
     auto filter_node = filter_step(std::move(pred), carry_row_poison).make(b);
     filter_node->add_child(b.scan(kSrcKey));
     return delegate(std::move(filter_node), t);
-}
-
-auto collect_row_poison(runtime::Table t) -> runtime::Table {
-    if (auto error = runtime::collect_columns_poison(t, {ir::kRowPoisonColumn}, false)) {
-        throw std::runtime_error(*error);
-    }
-    runtime::clear_row_state(t);
-    return t;
 }
 
 auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, bool all)
@@ -768,8 +759,8 @@ auto update_step(std::vector<ir::FieldSpec> fields) -> ChainStep {
 }
 
 auto join_chain(const runtime::Table& left, const runtime::Table& right, ir::JoinKind kind,
-                const std::vector<ir::JoinKey>& keys, bool collect_row_poison,
-                const std::vector<ChainStep>& steps) -> runtime::Table {
+                const std::vector<ir::JoinKey>& keys, const std::vector<ChainStep>& steps)
+    -> runtime::Table {
     constexpr const char* kLeftKey = "__ibex_left__";
     constexpr const char* kRightKey = "__ibex_right__";
     ir::Builder b;
@@ -781,7 +772,6 @@ auto join_chain(const runtime::Table& left, const runtime::Table& right, ir::Joi
     // may stream its probe, whose kernels never see a poisoned key.
     auto& join = ir::node_cast<ir::JoinNode>(*node);
     join.set_carry_poison(true);
-    join.set_collect_row_poison(collect_row_poison);
     node->add_child(b.scan(kLeftKey));
     node->add_child(b.scan(kRightKey));
     for (const auto& step : steps) {

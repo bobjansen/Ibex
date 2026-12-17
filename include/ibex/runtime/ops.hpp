@@ -275,9 +275,6 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 /// keeps. Emitted for a predicate that holds a `panic`
 /// (`ir::predicate_evaluates_poison`), whose rows after the last one taken
 /// are never decided.
-/// The row poison a join's consumers do not carry, collected at its output
-/// (the plan's `JoinNode::collect_row_poison`).
-[[nodiscard]] auto collect_row_poison(runtime::Table t) -> runtime::Table;
 /// The poison of `columns` of `t` (all of them when `all`), collected where
 /// an operator reads them as keys (the plan's `ir::CollectPoisonNode`).
 [[nodiscard]] auto collect_poison(runtime::Table t, const std::vector<std::string>& columns,
@@ -535,12 +532,10 @@ struct ChainStep {
 /// (`ir::poison_join_below_chunkwise_chain`), `steps` bottom first, run as one
 /// plan: the rows the poisoned keys add pass through the chain a slice at a
 /// time, so only the rows it keeps accumulate. Such a join has no predicate,
-/// suffix, `expect`, `take` or `nulls equal`. `collect_row_poison` is the
-/// join's `ir::JoinNode::collect_row_poison`.
+/// suffix, `expect`, `take` or `nulls equal`.
 [[nodiscard]] auto join_chain(const runtime::Table& left, const runtime::Table& right,
                               ir::JoinKind kind, const std::vector<ir::JoinKey>& keys,
-                              bool collect_row_poison, const std::vector<ChainStep>& steps)
-    -> runtime::Table;
+                              const std::vector<ChainStep>& steps) -> runtime::Table;
 
 void print(const runtime::Table& t, std::ostream& out = std::cout);
 /// A program's scalar value, as the REPL prints a statement's.

@@ -1122,11 +1122,11 @@ struct ExecutionContext {
     /// intermediate table the caller passes on, such as each `ibex::ops` step
     /// of a compiled program, which collects at its own result instead.
     bool collect_poison = true;
-    /// Whether `interpret()` collects, before it runs, the poisoned columns
-    /// of a scanned table that the scan does not pass on
-    /// (`ir::ScanNode::poison_allowance`). False only where the caller
-    /// marked the program as a whole, as compiled programs do.
-    bool collect_scanned_poison = true;
+    /// Whether `interpret()` marks a copy of the plan for the poisoned
+    /// columns of the tables it scans (`ir::mark_poison_carrying` with them
+    /// as sources). False only where the caller marked the program as a
+    /// whole, as compiled programs do.
+    bool mark_scanned_poison = true;
     /// Whether `interpret()` keeps its result's row state (`RowState`) for
     /// the next step. True only for each
     /// `ibex::ops` step of a compiled program, whose plan the compiler marked

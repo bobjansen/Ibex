@@ -648,54 +648,14 @@ auto Table::find(const std::string& name) const -> const ColumnValue* {
 
 namespace {
 
-/// Collection at the scans: a poisoned column of a scanned table that the
-/// scan does not pass on (`ir::ScanNode::poison_allowance`, set by
-/// `ir::mark_poison_carrying`; a scan no pass marked passes none on). The
-/// first such panic, by row, is the error.
-void find_scanned_poison(const ir::Node& node, const TableRegistry& registry,
-                         const PoisonSet*& first) {
-    if (node.kind() == ir::NodeKind::Scan) {
-        const auto& scan = ir::node_cast<ir::ScanNode>(node);
-        if (const auto it = registry.find(scan.source_name()); it != registry.end()) {
-            for (const auto& entry : it->second.columns) {
-                const auto& poison = entry.validity.poison;
-                if (poison != nullptr && !poison->empty() &&
-                    !scan.poison_allowance().allows(entry.name) &&
-                    (first == nullptr || poison->rows.front() < first->rows.front())) {
-                    first = poison.get();
-                }
-            }
-        }
-    }
-    if (node.kind() == ir::NodeKind::Update) {
-        for (const auto& tuple : ir::node_cast<ir::UpdateNode>(node).tuple_fields()) {
-            if (tuple.source != nullptr) {
-                find_scanned_poison(*tuple.source, registry, first);
-            }
-        }
-    }
-    if (node.kind() == ir::NodeKind::Construct) {
-        for (const auto& column : ir::node_cast<ir::ConstructNode>(node).columns()) {
-            if (column.expr_node != nullptr) {
-                find_scanned_poison(*column.expr_node, registry, first);
-            }
-        }
-    }
-    for (const auto& child : node.children()) {
-        if (child != nullptr) {
-            find_scanned_poison(*child, registry, first);
-        }
-    }
-}
-
-/// The poisoned columns of each registered table `node` scans and passes on.
+/// The poisoned columns of each registered table `node` scans.
 void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
                         ir::SourcePoison& found) {
     if (node.kind() == ir::NodeKind::Scan) {
         const auto& scan = ir::node_cast<ir::ScanNode>(node);
         if (const auto it = registry.find(scan.source_name()); it != registry.end()) {
             for (const auto& entry : it->second.columns) {
-                if (entry.validity.poisoned() && scan.poison_allowance().allows(entry.name)) {
+                if (entry.validity.poisoned()) {
                     found[scan.source_name()].insert(entry.name);
                 }
             }
@@ -722,23 +682,12 @@ void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
     }
 }
 
-auto collect_scanned_poison(const ir::Node& node, const TableRegistry& registry)
-    -> std::optional<std::string> {
-    const PoisonSet* first = nullptr;
-    find_scanned_poison(node, registry, first);
-    if (first == nullptr) {
-        return std::nullopt;
-    }
-    return panic_error(panic_site(first->sites.front()).message);
-}
-
-/// Keep query-specific marks and hidden projection columns off the caller's
-/// plan. The common clean-source path uses the original plan directly.
-auto prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry,
-                            ir::NodePtr& execution_plan) -> std::optional<std::string> {
-    if (auto error = collect_scanned_poison(node, registry)) {
-        return error;
-    }
+/// A copy of `node` marked for the poison of the tables it scans, each
+/// poisoned column a source the pass places collectors for, so that a column
+/// is collected where it is read (SPEC.md 7.1). Kept off the caller's plan;
+/// the common clean-source path uses the original plan directly.
+void prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry,
+                            ir::NodePtr& execution_plan) {
     ir::SourcePoison passed;
     find_passed_poison(node, registry, passed);
     if (poison_injection().has_value()) {
@@ -749,7 +698,6 @@ auto prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry,
         execution_plan = builder.clone_node(node);
         ir::mark_poison_carrying(*execution_plan, &passed);
     }
-    return std::nullopt;
 }
 
 }  // namespace
@@ -769,10 +717,8 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
         return std::unexpected(tuned.error());
     }
     ir::NodePtr execution_plan;
-    if (exec.collect_scanned_poison) {
-        if (auto error = prepare_scanned_poison(node, registry, execution_plan)) {
-            return std::unexpected(std::move(*error));
-        }
+    if (exec.mark_scanned_poison) {
+        prepare_scanned_poison(node, registry, execution_plan);
     }
     auto op = build_operator(execution_plan ? *execution_plan : node, registry, scalars, externs,
                              exec, model_out);
@@ -835,10 +781,8 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
         return std::unexpected(tuned.error());
     }
     ir::NodePtr execution_plan;
-    if (exec.collect_scanned_poison) {
-        if (auto error = prepare_scanned_poison(node, registry, execution_plan)) {
-            return std::unexpected(std::move(*error));
-        }
+    if (exec.mark_scanned_poison) {
+        prepare_scanned_poison(node, registry, execution_plan);
     }
     auto op = build_operator(execution_plan ? *execution_plan : node, registry, scalars, externs,
                              exec, nullptr);

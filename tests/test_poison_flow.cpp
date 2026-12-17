@@ -8,6 +8,7 @@
 // those are different gathers and each must carry the poison.
 
 #include <ibex/core/column.hpp>
+#include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
@@ -120,6 +121,32 @@ TEST_CASE("a source's poison marks are local to one execution", "[poison][flow]"
         CHECK(result->rows() == 3);
         CHECK(result->columns.size() == 1);
     }
+}
+
+TEST_CASE("a bound table's poison is collected where a plan reads it even when unmarked",
+          "[poison][flow]") {
+    // A plan no pass marked (built here directly) is marked for the poison of
+    // the tables it scans when it runs: `p` is read by the `distinct`, after
+    // the filter has dropped its poisoned row, so nothing fails. Before, an
+    // unmarked plan collected every poisoned column of a scan up front.
+    ir::Builder builder;
+    auto filter = builder.filter(ir::Expr{
+        .node = ir::CompareExpr{
+            .op = ir::CompareOp::Gt,
+            .left = ir::ExprPtr(ir::Expr{.node = ir::ColumnRef{.name = "x"}}),
+            .right = ir::ExprPtr(ir::Expr{.node = ir::Literal{.value = std::int64_t{2}}})}});
+    filter->add_child(builder.scan("t"));
+    auto distinct = builder.distinct();
+    distinct->add_child(std::move(filter));
+    const runtime::TableRegistry poisoned{{"t", poisoned_table(4, {2})}};
+    auto result = runtime::interpret(*distinct, poisoned);
+    REQUIRE(result.has_value());
+    CHECK(result->rows() == 1);
+    // A row the filter keeps fails at the `distinct`, which reads it.
+    const runtime::TableRegistry kept{{"t", poisoned_table(4, {3})}};
+    auto failed = runtime::interpret(*distinct, kept);
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error() == "panic: p at 3");
 }
 
 TEST_CASE("poison is carried through filter, select, rename and update", "[poison][flow]") {

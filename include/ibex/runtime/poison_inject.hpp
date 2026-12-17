@@ -40,8 +40,8 @@ void set_poison_injection(std::optional<PoisonInjection> injection);
 /// Applies the injection in force to `column` of a freshly built table
 /// literal. Which cells it picks depends only on the seed, the column's name
 /// and the row, so the interpreter and a compiled program pick the same.
-/// Poison that no consumer carries (`may_carry` false: the literal's
-/// `ir::ConstructNode::poison_allowance`) is collected here: the error.
+/// Poison in a literal no poison pass marked (`may_carry` false:
+/// `ir::ConstructNode::passes_poison`) is collected here: the error.
 [[nodiscard]] auto inject_source_poison(Table& table, std::string_view column, bool may_carry)
     -> std::optional<std::string>;
 

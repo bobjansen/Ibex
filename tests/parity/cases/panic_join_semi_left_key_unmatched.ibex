@@ -1,0 +1,9 @@
+// A semi join carries a poisoned left key: the row is kept, key poisoned, as
+// a row that may not exist when anything on the right agrees with it, and
+// dropped when nothing does. Here the right side is empty, so it is dropped
+// and the ascription that reads every column above the join sees nothing.
+// (When a join's consumers decided this, it was collected under the join.)
+let s = Table { x = [1, 2, 3], y = [1, 2, 3] }[update { y = case { x == 2 => panic("left key"), else => y } }];
+let k = Table { y = [1, 2, 3] }[filter y > 5];
+
+(s semi join k on y) as DataFrame<{ x: Int64, y: Int64 }>;

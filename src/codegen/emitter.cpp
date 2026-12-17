@@ -1200,16 +1200,6 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             const auto left = emit_node(*join.children()[0]);
             const auto right = emit_node(*join.children()[1]);
             const auto var = fresh_var();
-            // Row poison the consumers do not carry is collected here.
-            const auto finish = [&](std::string joined) -> std::string {
-                if (!join.collect_row_poison()) {
-                    return joined;
-                }
-                auto collected = fresh_var();
-                *out_ << "    auto " << collected << " = ibex::ops::collect_row_poison(" << joined
-                      << ");\n";
-                return collected;
-            };
             const char* fn = nullptr;
             const char* kind = nullptr;
             switch (join.kind()) {
@@ -1253,7 +1243,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                       << emit_join_suffix(join.suffix(), join.null_match(), join.expect(),
                                           join.take())
                       << ");\n";
-                return finish(var);
+                return var;
             }
             *out_ << "    auto " << var << " = ibex::ops::" << fn << "(" << left << ", " << right;
             if (join.kind() != ir::JoinKind::Cross) {
@@ -1262,7 +1252,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             *out_ << emit_join_suffix(join.suffix(), join.null_match(), join.expect(), join.take(),
                                       join.asof())
                   << ");\n";
-            return finish(var);
+            return var;
         }
 
         case ir::NodeKind::Melt: {
@@ -1568,7 +1558,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 if (!col.expr_node && !col.elements.empty()) {
                     *out_ << "    if (auto __panic = ibex::runtime::inject_source_poison(" << var
                           << ", \"" << escape_string(col.name) << "\", "
-                          << (cn.poison_allowance().allows(col.name) ? "true" : "false")
+                          << (cn.passes_poison() ? "true" : "false")
                           << ")) {\n        throw std::runtime_error(*__panic);\n    }\n";
                 }
             }
@@ -1886,8 +1876,8 @@ auto Emitter::emit_join_chain(const ir::Node& top, const ir::JoinNode& join) -> 
     }
     auto var = fresh_var();
     *out_ << "    auto " << var << " = ibex::ops::join_chain(" << left << ", " << right
-          << ", ibex::ir::JoinKind::" << kind << ", " << emit_join_keys(join.keys()) << ", "
-          << (join.collect_row_poison() ? "true" : "false") << ", {" << chain << "});\n";
+          << ", ibex::ir::JoinKind::" << kind << ", " << emit_join_keys(join.keys()) << ", {"
+          << chain << "});\n";
     return var;
 }
 

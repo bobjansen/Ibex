@@ -1615,13 +1615,11 @@ auto build_poison_aggregate(const ir::AggregateNode& agg, const TableRegistry& r
 
 /// A join's output in chunks: the kernel's result over the rows whose keys
 /// are known, then the rows its poisoned keys add, a `PoisonJoinCursor` slice
-/// at a time, each made only when the consumer asks for it. With
-/// `collect_row_poison`, each chunk's rows that may not exist are collected
-/// as it leaves.
+/// at a time, each made only when the consumer asks for it.
 class PoisonJoinOperator final : public Operator {
    public:
-    PoisonJoinOperator(Table clean, PoisonJoinCursor rest, bool collect_row_poison)
-        : clean_(std::move(clean)), rest_(std::move(rest)), collect_(collect_row_poison) {}
+    PoisonJoinOperator(Table clean, PoisonJoinCursor rest)
+        : clean_(std::move(clean)), rest_(std::move(rest)) {}
 
     [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
         if (clean_.has_value()) {
@@ -1658,12 +1656,6 @@ class PoisonJoinOperator final : public Operator {
 
    private:
     auto emit(Table table) -> std::expected<std::optional<Chunk>, std::string> {
-        if (collect_) {
-            if (auto error = collect_columns_poison(table, {ir::kRowPoisonColumn}, false)) {
-                return std::unexpected(std::move(*error));
-            }
-            clear_row_state(table);
-        }
         Chunk chunk;
         chunk.columns = std::move(table.columns);
         chunk.set_properties(table.properties());
@@ -1677,7 +1669,6 @@ class PoisonJoinOperator final : public Operator {
 
     std::optional<Table> clean_;
     PoisonJoinCursor rest_;
-    bool collect_;
     std::optional<Table> ahead_;
     std::uint64_t sequence_ = 0;
 };
@@ -1716,19 +1707,12 @@ auto poison_join_of_tables(const Table& left, const Table& right, const ir::Join
             if (!clean.has_value()) {
                 return std::unexpected(std::move(clean.error()));
             }
-            return std::make_unique<PoisonJoinOperator>(std::move(*clean), std::move(parts.rest),
-                                                        join.collect_row_poison());
+            return std::make_unique<PoisonJoinOperator>(std::move(*clean), std::move(parts.rest));
         }
     }
     auto output = run(left, right);
     if (!output.has_value()) {
         return std::unexpected(std::move(output.error()));
-    }
-    if (join.collect_row_poison()) {
-        if (auto error = collect_columns_poison(*output, {ir::kRowPoisonColumn}, false)) {
-            return std::unexpected(std::move(*error));
-        }
-        clear_row_state(*output);
     }
     return make_table_source(std::move(*output));
 }

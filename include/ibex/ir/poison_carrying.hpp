@@ -26,16 +26,14 @@
 
 namespace ibex::ir {
 
-/// Mark `FieldSpec::carry_poison` on the `update` fields under `root` whose
-/// column reaches only carrying consumers. `root` must be a statement's result
-/// plan: its output is collected as a whole, so every column it returns may
-/// carry poison up to that point. Only fields that contain a `panic` are
-/// marked; the rest cannot be poisoned yet.
-///
-/// Each scan passes every poisoned column of its source on
-/// (`ScanNode::poison_allowance`). `sources`, when given, names each
-/// source's poisoned columns (a `let` that bound a poisoned table), so that
-/// the fields reading them keep their marks.
+/// The forward poison pass over `root`, a statement's result plan (its output
+/// is collected as a whole). Bottom up, each operator decides from what its
+/// inputs may hold, never from its consumers, what it carries (the marks:
+/// `FieldSpec::carry_poison`, a filter's row poison, a join's) and what it
+/// needs present, which a `CollectPoisonNode` collects just below it; an
+/// operator with no rule of its own needs every column present. Sources pass
+/// every poisoned column on. `sources`, when given, names each source's
+/// poisoned columns (a `let` that bound a poisoned table).
 using SourcePoison = std::map<std::string, std::set<std::string>>;
 /// A `SourcePoison` key: the literal columns of every `Table { }` may hold
 /// poison (the testing hook `runtime::inject_source_poison` is on).
@@ -62,23 +60,6 @@ inline constexpr const char* kUnplacedColumn = "\x1funplaced";
 }
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
 
-/// The pass is forward for the row-local operators and the limits
-/// (plans/poison-propagation-plan.md, step 1a): filter, project, rename,
-/// keyed order and top-k, head, tail, the fused filter-limits and row-local
-/// updates decide what they carry from what their inputs may hold, never from
-/// their consumers, and collect just before themselves only what they need
-/// present. Scans pass every poisoned column on. Every other operator keeps
-/// the marks its consumers' allowances give it, behind an adapter that
-/// collects before it what those would not have let it receive.
-///
-/// How many operators that may see poison (an input that may hold it, or a
-/// `panic` of their own) the last pass on this thread decided forward, and
-/// how many it left to the legacy marks.
-struct PoisonPassStats {
-    std::size_t forward = 0;
-    std::size_t legacy = 0;
-};
-[[nodiscard]] auto last_poison_pass_stats() -> PoisonPassStats;
 /// Whether a join carries a poisoned key on the side whose rows it keeps
 /// (SPEC.md 7.1, "Keys"): an inner, left, semi or anti equijoin with no
 /// predicate, match selection, assertion or suffix clause, whose null keys
@@ -235,8 +216,8 @@ enum class FieldPoisonRule : std::uint8_t {
 /// plan: no rewrite drops rows below it that the query drops above it
 /// (SPEC.md 2.7, "Plan rewrites"). A carried `panic` is no barrier: the rows
 /// a filter drops take their poison with them, below the update or above.
-/// Kept for a guarded update whose guard or a field reads other rows (the
-/// legacy pass decides it). Not
+/// Kept for a guarded update whose guard or a field reads other rows (no
+/// forward rule of its own: it collects all it reads). Not
 /// for an update under a `window` clause, which no such rewrite reaches.
 [[nodiscard]] auto update_collects_panic(const UpdateNode& update) -> bool;
 

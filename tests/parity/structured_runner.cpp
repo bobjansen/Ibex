@@ -208,13 +208,6 @@ auto main(int argc, char* const* argv) -> int {
         std::cerr << lowered.error().message << '\n';
         return 1;
     }
-    {
-        // How many operators that may see poison the forward poison pass
-        // decided, and how many it left to the legacy marks.
-        const auto stats = ibex::ir::last_poison_pass_stats();
-        std::cout << "poison pass: " << stats.forward << " forward, " << stats.legacy
-                  << " legacy operators\n";
-    }
     // Scalar `let` bindings are not lowered into IR — reconstruct the registry
     // the same way ibex_compile does so the interpreter reference resolves them.
     auto scalar_bindings = ibex::parser::collect_scalar_binding_set(*parsed);

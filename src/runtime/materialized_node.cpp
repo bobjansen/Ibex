@@ -1069,8 +1069,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             // its cells when an injection is set.
             for (const auto& col : cn.columns()) {
                 if (!col.expr_node) {
-                    if (auto panic = inject_source_poison(result, col.name,
-                                                          cn.poison_allowance().allows(col.name))) {
+                    if (auto panic = inject_source_poison(result, col.name, cn.passes_poison())) {
                         return std::unexpected(std::move(*panic));
                     }
                 }

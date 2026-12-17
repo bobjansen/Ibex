@@ -430,8 +430,8 @@ TEST_CASE("a compiled join chain filters a poisoned key's matches slice by slice
         ops::filter_cmp(ir::CompareOp::Ne, ops::filter_col("x"), ops::filter_int(2));
 
     const auto drains = runtime::poison_join_drains();
-    auto chained = ops::join_chain(left, right, ir::JoinKind::Inner, keys, false,
-                                   {ops::filter_step(x_is_not_2)});
+    auto chained =
+        ops::join_chain(left, right, ir::JoinKind::Inner, keys, {ops::filter_step(x_is_not_2)});
     CHECK(runtime::poison_join_drains() == drains);
     REQUIRE(chained.rows() == 1);
     CHECK(int_at(chained, "w", 0) == 200000);
@@ -439,7 +439,7 @@ TEST_CASE("a compiled join chain filters a poisoned key's matches slice by slice
 
     // Keeping one of them keeps a row that may not exist: it fails when the
     // result is collected.
-    auto kept = ops::join_chain(left, right, ir::JoinKind::Inner, keys, false,
+    auto kept = ops::join_chain(left, right, ir::JoinKind::Inner, keys,
                                 {ops::filter_step(ops::filter_cmp(
                                      ir::CompareOp::Eq, ops::filter_col("w"), ops::filter_int(7))),
                                  ops::project_step({"x", "w", ir::kRowPoisonColumn})});
@@ -538,7 +538,7 @@ TEST_CASE("a compiled join chain holds a bounded number of uncertain rows",
     const auto chained = [&](std::int64_t fanout) {
         const runtime::Table right = high_fanout_side(fanout);
         return peak_of([&] {
-            return ops::join_chain(left, right, ir::JoinKind::Inner, keys, false,
+            return ops::join_chain(left, right, ir::JoinKind::Inner, keys,
                                    {ops::filter_step(x_is_not_2)});
         });
     };

@@ -856,29 +856,9 @@ class ScanNode final : public Node {
         ascribed_schema_ = AscribedSchema{.fields = std::move(fields), .open = open};
     }
 
-    /// The source columns this scan may pass on poisoned: those its
-    /// consumers carry poison through (`mark_poison_carrying`). Either every
-    /// column except `names`, or only `names`. A scan no pass marked allows
-    /// none, so a poisoned source column is collected where it is scanned.
-    struct PoisonAllowance {
-        bool all_except = false;
-        std::vector<std::string> names;
-
-        [[nodiscard]] auto allows(const std::string& name) const -> bool {
-            return all_except != (std::ranges::find(names, name) != names.end());
-        }
-    };
-    [[nodiscard]] auto poison_allowance() const noexcept -> const PoisonAllowance& {
-        return poison_allowance_;
-    }
-    void set_poison_allowance(PoisonAllowance allowance) {
-        poison_allowance_ = std::move(allowance);
-    }
-
    private:
     std::string source_name_;
     std::optional<AscribedSchema> ascribed_schema_;
-    PoisonAllowance poison_allowance_;
 };
 
 /// Filter node: applies a predicate to its child.
@@ -1277,14 +1257,6 @@ class JoinNode final : public Node {
     [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
     void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
 
-    /// Set by `mark_poison_carrying` when an input may hold row poison
-    /// (`kRowPoisonColumn`, its row state) that the join's consumers do not
-    /// carry: it is
-    /// collected at the join's output, so only the rows the join keeps can
-    /// fail the query.
-    [[nodiscard]] auto collect_row_poison() const noexcept -> bool { return collect_row_poison_; }
-    void set_collect_row_poison(bool collect) noexcept { collect_row_poison_ = collect; }
-
    private:
     JoinKind kind_;
     std::vector<JoinKey> keys_;
@@ -1296,7 +1268,6 @@ class JoinNode final : public Node {
     AsofOptions asof_;
     std::vector<OrderKey> pending_order_;
     bool carry_poison_ = false;
-    bool collect_row_poison_ = false;
 };
 
 /// ResampleNode: time-bucket aggregation on a TimeFrame.
@@ -1460,20 +1431,17 @@ class ConstructNode final : public Node {
         return row_count_;
     }
 
-    /// Which literal columns the consumers carry poison through, as for a
-    /// scan. A literal holds poison only under the testing hook
-    /// (`runtime::inject_source_poison`), which collects any other.
-    [[nodiscard]] auto poison_allowance() const noexcept -> const ScanNode::PoisonAllowance& {
-        return poison_allowance_;
-    }
-    void set_poison_allowance(ScanNode::PoisonAllowance allowance) {
-        poison_allowance_ = std::move(allowance);
-    }
+    /// Whether the poison pass (`ir::mark_poison_carrying`) marked this
+    /// literal, so that its collectors are in the plan: then a cell the
+    /// testing hook poisons (`runtime::inject_source_poison`) stays poisoned,
+    /// and otherwise it is collected as the literal is built.
+    [[nodiscard]] auto passes_poison() const noexcept -> bool { return passes_poison_; }
+    void set_passes_poison(bool passes) noexcept { passes_poison_ = passes; }
 
    private:
     std::vector<ConstructColumn> columns_;
     std::optional<Expr> row_count_;
-    ScanNode::PoisonAllowance poison_allowance_;
+    bool passes_poison_ = false;
 };
 
 /// Stream node: wires a source extern, an anonymous transform, and a sink extern into a

@@ -173,11 +173,15 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
             }
         }
         const auto read = poison::merge(parts);
-        if (read == nullptr) {
+        const bool rolling = ir::is_rolling_func(call->callee);
+        // A row that may not exist is in the frames of the rows after it.
+        const PoisonPtr& maybe = input.row_state.poisoned;
+        const bool frames_maybe = rolling && maybe != nullptr && !maybe->empty();
+        if (read == nullptr && !frames_maybe) {
             continue;
         }
         std::optional<RollingBounds> bounds;
-        if (ir::is_rolling_func(call->callee)) {
+        if (rolling) {
             std::optional<ir::Duration> duration;
             if (clause != nullptr) {
                 duration = ir::Duration{clause->nanos};
@@ -225,6 +229,30 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
                     }
                 }
             }
+            continue;
+        }
+        if (frames_maybe) {
+            // Without a row in its frame, a row's frame loses it (a time
+            // frame) or reaches one row further back (a count frame): the
+            // rows whose frame holds a row that may not exist, other than
+            // that row itself, are unknown. As below, with the row itself
+            // skipped: the frame ends at it, so it is the frame's last.
+            for (const auto& group : groups) {
+                std::size_t first = 0;
+                for (std::size_t i = 0; i < group.size(); ++i) {
+                    while (first < i && (bounds->expired(group[first], group[i], i - first) ||
+                                         !maybe->site_of(group[first]))) {
+                        ++first;
+                    }
+                    if (first < i) {
+                        if (const auto site = maybe->site_of(group[first])) {
+                            out.emplace(static_cast<PoisonRow>(group[i]), *site);
+                        }
+                    }
+                }
+            }
+        }
+        if (read == nullptr) {
             continue;
         }
         for (const auto& group : groups) {
@@ -550,6 +578,40 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
     return window_output(*windowed, window, update);
 }
 
+/// Group membership is decided once, as an update is entered: a field reads
+/// the values the fields before it produced, but cannot move a row to
+/// another group. The update's grouping, with each key some field
+/// overwrites (`written`) replaced by a hidden copy of it as it arrived,
+/// added to `table` and to `hidden`; run field by field or in passes, the
+/// update groups by that.
+auto freeze_group_keys(Table& table, const std::vector<ir::ColumnRef>& group_by,
+                       const std::function<bool(const std::string&)>& written,
+                       std::vector<std::string>& hidden, const ScalarRegistry* scalars,
+                       const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<std::vector<ir::ColumnRef>, std::string> {
+    std::vector<ir::ColumnRef> frozen = group_by;
+    for (auto& key : frozen) {
+        if (!written(key.name)) {
+            continue;
+        }
+        std::string copy =
+            "\x1f"
+            "group_key_" +
+            key.name;
+        auto copied = update_table(
+            std::move(table),
+            {ir::FieldSpec{.alias = copy, .expr = ir::Expr{ir::ColumnRef{.name = key.name}}}},
+            scalars, externs, exec);
+        if (!copied.has_value()) {
+            return std::unexpected(std::move(copied.error()));
+        }
+        table = std::move(*copied);
+        key.name = copy;
+        hidden.push_back(std::move(copy));
+    }
+    return frozen;
+}
+
 }  // namespace
 
 auto window_update_carrying_poison(const Table& source, const ir::WindowNode& window,
@@ -577,8 +639,28 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         return run_window_pass(source, window, update, scalars, externs, exec);
     }
     Table current = source;
+    // A pass that overwrites a key does not regroup the passes after it.
+    std::vector<ir::ColumnRef> group_by = update.group_by();
+    if (!group_by.empty()) {
+        const auto writes = [&](const std::string& name) {
+            const auto in = [&](const std::vector<ir::FieldSpec>& fields) {
+                return std::ranges::any_of(fields,
+                                           [&](const ir::FieldSpec& f) { return f.alias == name; });
+            };
+            return in(placed.ahead) || std::ranges::any_of(placed.passes, [&](const auto& pass) {
+                       return in(pass.window) || in(pass.after);
+                   });
+        };
+        auto frozen =
+            freeze_group_keys(current, group_by, writes, placed.hidden, scalars, externs, exec);
+        if (!frozen) {
+            return std::unexpected(std::move(frozen.error()));
+        }
+        group_by = std::move(*frozen);
+    }
     if (!placed.ahead.empty()) {
-        auto staged = run_stages(source, update, std::move(placed.ahead), scalars, externs, exec);
+        const ir::UpdateNode ahead(update.id(), {}, {}, group_by);
+        auto staged = run_stages(current, ahead, std::move(placed.ahead), scalars, externs, exec);
         if (!staged) {
             return std::unexpected(std::move(staged.error()));
         }
@@ -588,7 +670,7 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
     ir::WindowNode keep_all(window.id(), window.duration());
     keep_all.set_aligned(window.aligned());
     for (auto& pass : placed.passes) {
-        ir::UpdateNode fields(update.id(), std::move(pass.window), {}, update.group_by());
+        ir::UpdateNode fields(update.id(), std::move(pass.window), {}, group_by);
         if (update.guard() != nullptr) {
             fields.set_guard(*update.guard());
         }
@@ -863,32 +945,17 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
         }
         fields.push_back(std::move(field));
     }
-    // Group membership is decided once, as the update is entered: a field
-    // reads the values the fields before it produced, but cannot move a row
-    // to another group. A field that overwrites a key would regroup every
-    // later field below, so those group by a hidden copy of the key as it
-    // arrived.
-    std::vector<ir::ColumnRef> group_by = update.group_by();
-    for (auto& key : group_by) {
-        if (std::ranges::none_of(fields,
-                                 [&](const ir::FieldSpec& f) { return f.alias == key.name; })) {
-            continue;
-        }
-        std::string frozen =
-            "\x1f"
-            "group_key_" +
-            key.name;
-        auto copied = update_table(
-            std::move(table),
-            {ir::FieldSpec{.alias = frozen, .expr = ir::Expr{ir::ColumnRef{.name = key.name}}}},
-            scalars, externs, exec);
-        if (!copied.has_value()) {
-            return copied;
-        }
-        table = std::move(*copied);
-        key.name = frozen;
-        hidden.push_back(std::move(frozen));
+    auto frozen = freeze_group_keys(
+        table, update.group_by(),
+        [&](const std::string& name) {
+            return std::ranges::any_of(fields,
+                                       [&](const ir::FieldSpec& f) { return f.alias == name; });
+        },
+        hidden, scalars, externs, exec);
+    if (!frozen) {
+        return std::unexpected(std::move(frozen.error()));
     }
+    const std::vector<ir::ColumnRef> group_by = std::move(*frozen);
     for (const auto& field : fields) {
         const bool row_local =
             ir::is_row_local_update_expr(field.expr) && !ir::contains_aggregate_call(field.expr);

@@ -2245,6 +2245,22 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
         if (filter.children().empty()) {
             return std::unexpected("filter node missing child");
         }
+        // A predicate that reads other rows (`cumsum(x) == 7`) reads them all:
+        // the filter runs over its input whole, not a chunk at a time, which
+        // would start each chunk afresh (`map_kernel_capability` makes it a
+        // breaker).
+        if (!map_kernel_capability(node).has_value()) {
+            auto input =
+                materialize_plan(*filter.children().front(), registry, scalars, externs, exec);
+            if (!input.has_value()) {
+                return std::unexpected(std::move(input.error()));
+            }
+            auto kept = filter_table(*input, filter.predicate(), scalars, externs);
+            if (!kept.has_value()) {
+                return std::unexpected(std::move(kept.error()));
+            }
+            return make_table_source(std::move(*kept));
+        }
         // Over a poison breaker, whose rows may come a slice at a time, a
         // filter that is not chunkwise (a column extern sees all rows of its
         // clause, SPEC 11.3) runs over its input whole.

@@ -584,9 +584,12 @@ TEST_CASE("A parallel pipeline rejects lowered non-row-local expressions", "[run
     auto result = parser::lower(program);
     REQUIRE(result.has_value());
 
+    // Not a map step at all: a chunk at a time, even serially, the lag would
+    // start afresh in each chunk. The filter runs over its input whole.
     const auto plan = pipeline_of(**result);
     CHECK_FALSE(runs_over_morsels(plan));
-    CHECK(plan.serial_reason == runtime::physical::SerialOnlyReason::UnsupportedExpression);
+    CHECK(std::ranges::none_of(
+        plan.steps, [](const auto& step) { return step.node->kind() == ir::NodeKind::Filter; }));
 }
 
 TEST_CASE("Lowering optimizer elides dead pure preamble calls") {

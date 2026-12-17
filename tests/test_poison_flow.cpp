@@ -1231,3 +1231,29 @@ TEST_CASE("a direct join collects what it does not carry", "[poison][join][entry
         CHECK_THROWS_WITH(ibex::ops::left_join(left, right, on_y), "panic: right key");
     }
 }
+
+TEST_CASE("a filter that reads other rows reads them all, whatever the chunk size",
+          "[poison][flow][filter]") {
+    // One-row chunks: a predicate run a chunk at a time would start its
+    // running total, its lag and its frame afresh in each, and a fused
+    // filter-limit would stop before reading the rows the predicate needs.
+    const ChunkGrainGuard grain("1");
+    Column<std::int64_t> x{1, 2, 4};
+    runtime::Table t;
+    t.add_column("x", std::move(x));
+    const runtime::TableRegistry registry{{"t", std::move(t)}};
+    const std::vector<std::pair<std::string, std::vector<std::int64_t>>> cases = {
+        {"t[filter cumsum(x) == 7];", {4}},
+        {"t[filter lag(x, 1, default = 0) > 0];", {2, 4}},
+        {"t[filter rolling_sum(x, 2) == 6];", {4}},
+        {"t[filter cumsum(x) > 2][head 1];", {2}},
+        {"t[filter cumsum(x) < 7][tail 1];", {2}},
+    };
+    for (const auto& [source, expected] : cases) {
+        INFO(source);
+        auto result = run(source, registry);
+        REQUIRE(result.has_value());
+        const auto& got = std::get<Column<std::int64_t>>(*result->columns.front().column);
+        CHECK(std::vector<std::int64_t>(got.begin(), got.end()) == expected);
+    }
+}

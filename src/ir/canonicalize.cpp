@@ -843,6 +843,12 @@ auto try_filter_past_aggregate(NodePtr node) -> TryResult {
     }
     auto& filter = node_cast<FilterNode>(*node);
     const auto& agg = node_cast<AggregateNode>(*node->children().front());
+    // Above the aggregate the predicate reads one row per group; below it,
+    // every input row. Only a predicate that reads its own row alone keeps
+    // its answer: `cumsum(g) > 2` or `lag(g) > 0` would read the raw rows.
+    if (!evaluation_needs(filter.predicate()).row_local()) {
+        return {.changed = false, .node = std::move(node)};
+    }
     if (agg.children().empty() || agg.group_by().empty()) {
         // No group_by ⇒ exactly one output row; predicate either keeps it or
         // drops it, but that's a HAVING-style filter — not pushable.
@@ -907,6 +913,12 @@ auto try_fuse_filter_limit(NodePtr node) -> TryResult {
     // them apart.
     if (const auto& predicate = node_cast<FilterNode>(*node->children().front()).predicate();
         contains_panic(predicate) && !predicate_evaluates_poison(predicate)) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    // Nor can it stop early on a predicate that reads other rows
+    // (`cumsum(x) > 2`): those run over every row, then the limit.
+    if (!evaluation_needs(node_cast<FilterNode>(*node->children().front()).predicate())
+             .row_local()) {
         return {.changed = false, .node = std::move(node)};
     }
     const auto fused_id = node->id();

@@ -1,0 +1,6 @@
+// A filter that cannot decide x == 2 keeps it as a row that may not exist.
+// A lag after it reads that row: x = 4 passes lag(x) == 2 only if it exists,
+// so the query fails (SPEC.md 2.7: an offset carries the rows it reads).
+let t = Table { x = [3, 1, 2, 4] };
+t[filter case { x == 2 => panic("p"), else => true }]
+    [filter lag(x, 1, default = 0) == 2][select { x }];

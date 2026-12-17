@@ -861,6 +861,9 @@ auto key_columns(const Node& node) -> KeyColumns {
 auto takes_unplaced(const Node& node) -> bool {
     switch (node.kind()) {
         case NodeKind::Filter:
+            // A predicate that reads its rows in order reads where an
+            // unplaced row is: collected below it.
+            return evaluation_needs(node_cast<FilterNode>(node).predicate()).order_independent();
         case NodeKind::Project:
         case NodeKind::Rename:
         case NodeKind::Rbind:
@@ -1307,8 +1310,15 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             const bool passes_on = filter_predicate_passes_on(filter.predicate());
             std::vector<ColumnRef> refs;
             collect_expr_columns(filter.predicate(), refs);
+            // A predicate that reads its rows in order reads the rows below
+            // that may not exist, too: its ordered and rolling calls carry
+            // them into the rows whose offset, prefix or frame spans them
+            // (`apply_ordered_poison`, `spread_rows`). Unplaced rows are
+            // collected below it (`takes_unplaced`).
+            const bool reads_row_state = input.contains(kRowPoisonColumn) &&
+                                         !evaluation_needs(filter.predicate()).order_independent();
             filter.set_carry_row_poison(
-                contains_panic(filter.predicate()) ||
+                contains_panic(filter.predicate()) || reads_row_state ||
                 (passes_on && std::ranges::any_of(refs, [&](const ColumnRef& ref) {
                      return !ref.lexical && input.contains(ref.name);
                  })));

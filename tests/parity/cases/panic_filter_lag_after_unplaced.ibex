@@ -1,0 +1,6 @@
+// A grouping whose keys are all poisoned gives one group that may not
+// exist and whose place is unknown. A lag over it depends on where it is,
+// so the query fails, though its own lag reads the default and drops it.
+let t = Table { g = [2, 1, 2, 3], x = [3, 1, 2, 4] };
+t[update { g = case { g > -100 => panic("p"), else => g } }]
+    [select { s = sum(x) }, by g][filter lag(g, 1, default = 0) > 0];

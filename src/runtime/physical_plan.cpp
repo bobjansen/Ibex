@@ -9,7 +9,6 @@
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
-#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/aggregate_discovery_policy.hpp>
 #include <ibex/runtime/aggregate_phase_policy.hpp>
@@ -428,9 +427,15 @@ auto fusible_chain_below(const ir::Node& node) -> FusibleChain {
     if (below == nullptr) {
         return {};
     }
-    if (below->kind() == ir::NodeKind::Filter && below->children().size() == 1 &&
-        below->children().front() != nullptr &&
-        !ir::filter_evaluates_poison(ir::node_cast<ir::FilterNode>(*below))) {
+    // A filter fuses only where it is a map step of its own:
+    // `map_kernel_capability` decides which (not a poison-evaluating or
+    // non-row-local one).
+    const auto is_gather_filter = [](const ir::Node& candidate) {
+        return candidate.kind() == ir::NodeKind::Filter && candidate.children().size() == 1 &&
+               candidate.children().front() != nullptr &&
+               map_kernel_capability(candidate) == MapKernelCapability::FilterGather;
+    };
+    if (is_gather_filter(*below)) {
         return {.filter = ir::node_cast<ir::FilterNode>(below)};
     }
     // The update must be one the row-local kernel owns; a guarded or grouped
@@ -442,9 +447,7 @@ auto fusible_chain_below(const ir::Node& node) -> FusibleChain {
         return {};
     }
     const ir::Node* filter = single_child(*below, ir::NodeKind::Update);
-    if (filter == nullptr || filter->kind() != ir::NodeKind::Filter ||
-        filter->children().size() != 1 || filter->children().front() == nullptr ||
-        ir::filter_evaluates_poison(ir::node_cast<ir::FilterNode>(*filter))) {
+    if (filter == nullptr || !is_gather_filter(*filter)) {
         return {};
     }
     return {.filter = ir::node_cast<ir::FilterNode>(filter),

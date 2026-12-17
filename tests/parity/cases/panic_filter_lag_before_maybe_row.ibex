@@ -1,0 +1,6 @@
+// As panic_filter_lag_after_maybe_row with the row that may not exist
+// last: no lag reads it, and its own lag (4) fails the predicate, so the
+// query succeeds.
+let t = Table { x = [3, 1, 4, 2] };
+t[filter case { x == 2 => panic("p"), else => true }]
+    [filter lag(x, 1, default = 0) == 1][select { x }];

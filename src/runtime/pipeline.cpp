@@ -3,6 +3,7 @@
 
 #include <ibex/core/column.hpp>
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -31,6 +32,12 @@ auto map_kernel_capability(const ir::Node& node) noexcept -> std::optional<MapKe
     if (node.kind() == ir::NodeKind::Filter &&
         ir::filter_evaluates_poison(ir::node_cast<ir::FilterNode>(node))) {
         return std::nullopt;  // a breaker: it runs whole-table (`build_poison_filter`)
+    }
+    if (node.kind() == ir::NodeKind::Filter &&
+        !ir::evaluation_needs(ir::node_cast<ir::FilterNode>(node).predicate()).row_local()) {
+        // A predicate that reads other rows (`cumsum(x) == 7`) reads them all:
+        // a chunk at a time, each chunk would start it afresh. A breaker.
+        return std::nullopt;
     }
     for (const auto& entry : kTable) {
         if (entry.kind == node.kind()) {

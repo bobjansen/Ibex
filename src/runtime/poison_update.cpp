@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "interpreter_internal.hpp"
+#include "row_reads.hpp"
 
 namespace ibex::runtime {
 
@@ -176,7 +177,7 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
         const auto read = poison::merge(parts);
         const bool rolling = ir::is_rolling_func(call->callee);
         // A row that may not exist is read by the other rows of its frame
-        // (a rolling call) or its group (an aggregate).
+        // (a rolling call) or its group (an aggregate): `propagate_reads`.
         const PoisonPtr& maybe = input.row_state.poisoned;
         const bool reads_maybe = maybe != nullptr && !maybe->empty();
         if (read == nullptr && !reads_maybe) {
@@ -199,133 +200,38 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
             }
             bounds.emplace(std::move(*resolved));
         }
-        // `first`/`last` read only up to the row they return, `first_null`/
-        // `last_null` only the group's end row: a poisoned row beyond that
-        // does not poison the group (the rule `poison_aggregate_groups` applies
-        // to a `select`). A named argument is read by the whole group.
+        // What each row reads among its group's rows. `first`/`last` read
+        // only up to the row they return, `first_null`/`last_null` only the
+        // group's end row: a poisoned row beyond that does not poison the
+        // group (the rule `poison_aggregate_groups` applies to a `select`).
+        // A named argument is read by the whole group. The first argument as
+        // a literal (`first(1)`, `first(Int64(NULL))`) is evaluated by no
+        // column: present in every row, or null in every row.
         const bool from_front = call->callee == "first" || call->callee == "first_null";
         const bool from_back = call->callee == "last" || call->callee == "last_null";
-        const bool skips_nulls = call->callee == "first" || call->callee == "last";
-        // The first argument as a literal (`first(1)`, `first(Int64(NULL))`)
-        // is evaluated by no column: present in every row, or null in every
-        // row.
         const ir::Literal* literal =
             call->args.empty() ? nullptr : std::get_if<ir::Literal>(&call->args.front()->node);
-        if (!bounds && (from_front || from_back) && (value.has_value() || literal != nullptr) &&
-            parts.size() == positional) {
-            const auto present = [&](std::size_t row) {
+        RowReads reads;
+        std::function<bool(std::size_t)> null;
+        if (bounds) {
+            reads.kind = RowReads::Kind::Frame;
+            reads.frame = &*bounds;
+        } else if ((from_front || from_back) && (value.has_value() || literal != nullptr) &&
+                   parts.size() == positional) {
+            reads.kind = RowReads::Kind::Endpoint;
+            reads.from_front = from_front;
+            reads.skips_nulls = call->callee == "first" || call->callee == "last";
+            null = [&](std::size_t row) {
                 if (literal != nullptr) {
-                    return !std::holds_alternative<NullScalar>(literal->value);
+                    return std::holds_alternative<NullScalar>(literal->value);
                 }
-                return !value->validity.has_value() || (*value->validity)[row];
+                return value->validity.has_value() && !(*value->validity)[row];
             };
-            for (const auto& group : groups) {
-                // Walk from the endpoint inwards: the first row that would be
-                // returned decides. A poisoned row is null, so it is reached
-                // before any value only when it comes first, and poisons the
-                // whole group. A row that may not exist reached where it would
-                // be returned decides the rest of the group: without it, a
-                // row further in is. Its own result is itself (if it exists,
-                // it is returned), so it stays. One that would be skipped (a
-                // null, for `first`/`last`) decides nothing.
-                std::optional<PanicSiteId> site;
-                std::optional<std::size_t> itself;
-                for (std::size_t k = 0; k < group.size(); ++k) {
-                    const auto row = from_front ? group[k] : group[group.size() - 1 - k];
-                    if (read != nullptr) {
-                        if (const auto poisoned = read->site_of(row)) {
-                            site = poisoned;
-                            break;
-                        }
-                    }
-                    const bool returned = !skips_nulls || present(row);
-                    if (reads_maybe && returned) {
-                        if (const auto uncertain = maybe->site_of(row)) {
-                            site = uncertain;
-                            itself = row;
-                            break;
-                        }
-                    }
-                    if (returned) {
-                        break;
-                    }
-                }
-                if (site.has_value()) {
-                    for (const auto row : group) {
-                        if (row != itself) {
-                            out.emplace(static_cast<PoisonRow>(row), *site);
-                        }
-                    }
-                }
-            }
-            continue;
         }
-        if (reads_maybe && !bounds) {
-            // Every other row of its group reads it (`first`/`last` are
-            // walked above, as only the rows up to the one returned decide).
-            for (const auto& group : groups) {
-                std::optional<std::size_t> first;
-                std::optional<std::size_t> second;
-                for (const auto row : group) {
-                    if (maybe->site_of(row).has_value()) {
-                        (first ? second : first) = row;
-                        if (second) {
-                            break;
-                        }
-                    }
-                }
-                if (!first) {
-                    continue;
-                }
-                for (const auto row : group) {
-                    const auto from = row != *first ? first : second;
-                    if (from) {
-                        out.emplace(static_cast<PoisonRow>(row), *maybe->site_of(*from));
-                    }
-                }
-            }
-        }
-        if (reads_maybe && bounds) {
-            // Without a row in its frame, a row's frame loses it (a time
-            // frame) or reaches one row further back (a count frame): the
-            // rows whose frame holds a row that may not exist, other than
-            // that row itself, are unknown. As below, with the row itself
-            // skipped: the frame ends at it, so it is the frame's last.
-            for (const auto& group : groups) {
-                std::size_t first = 0;
-                for (std::size_t i = 0; i < group.size(); ++i) {
-                    while (first < i && (bounds->expired(group[first], group[i], i - first) ||
-                                         !maybe->site_of(group[first]))) {
-                        ++first;
-                    }
-                    if (first < i) {
-                        if (const auto site = maybe->site_of(group[first])) {
-                            out.emplace(static_cast<PoisonRow>(group[i]), *site);
-                        }
-                    }
-                }
-            }
-        }
-        if (read == nullptr) {
-            continue;
-        }
+        const ReadUncertainty uncertainty{
+            .cells = read.get(), .maybe = reads_maybe ? maybe.get() : nullptr, .null = null};
         for (const auto& group : groups) {
-            // Track the earliest poisoned position still in the window. Both
-            // edges move forward, so even overlapping windows take one pass.
-            std::size_t first = 0;
-            for (std::size_t i = 0; i < group.size(); ++i) {
-                const auto end = bounds ? i + 1 : group.size();
-                while (first < end &&
-                       ((bounds && bounds->expired(group[first], group[i], i - first)) ||
-                        !read->site_of(group[first]))) {
-                    ++first;
-                }
-                if (first < end) {
-                    if (const auto site = read->site_of(group[first])) {
-                        out.emplace(static_cast<PoisonRow>(group[i]), *site);
-                    }
-                }
-            }
+            propagate_reads(reads, group, uncertainty, out);
         }
     }
     // Elsewhere, as a transparent expression: the poison of the columns it

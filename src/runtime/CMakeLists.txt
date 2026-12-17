@@ -28,6 +28,7 @@ add_library(ibex_runtime STATIC
     poison_aggregate.cpp
     poison_join.cpp
     poison_update.cpp
+    row_reads.cpp
     ordered_diff.cpp
     ordered_endpoints.cpp
     materialized_node.cpp

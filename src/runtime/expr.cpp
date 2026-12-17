@@ -52,7 +52,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -69,6 +68,7 @@
 #include "ordered_endpoints.hpp"
 #include "polars_quantile.hpp"
 #include "polars_rolling.hpp"
+#include "row_reads.hpp"
 #include "runtime_internal.hpp"
 
 namespace ibex::runtime {
@@ -4338,129 +4338,41 @@ auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange ran
     if (poison == nullptr && maybe.empty()) {
         return {};
     }
-    const PoisonSet none;
-    const PoisonSet& cells = poison == nullptr ? none : *poison;
-    PoisonSet out;
-    const auto add = [&](std::size_t row, PanicSiteId site) {
-        out.rows.push_back(static_cast<runtime::PoisonRow>(row));
-        out.sites.push_back(site);
-    };
-    // `add` in any order, then sorted with the leftmost site per row.
-    const auto settle = [&] {
-        std::vector<std::pair<std::size_t, PanicSiteId>> rows;
-        rows.reserve(out.rows.size());
-        for (std::size_t i = 0; i < out.rows.size(); ++i) {
-            rows.emplace_back(out.rows[i], out.sites[i]);
-        }
-        std::ranges::stable_sort(rows, {}, [](const auto& entry) { return entry.first; });
-        out = {};
-        for (const auto& [row, site] : rows) {
-            if (out.rows.empty() || out.rows.back() != row) {
-                add(row, site);
-            }
-        }
-    };
     const auto rule = ir::builtin_function_info(call.callee)->ordered_poison;
+
+    RowReads reads;
     if (rule == ir::OrderedPoison::Shift) {
-        std::size_t k = 1;
+        reads.kind = RowReads::Kind::Offset;
+        reads.backward = call.callee == "lag";
         if (call.args.size() > 1) {
             const auto* lit = std::get_if<ir::Literal>(&call.args[1]->node);
             const auto* offset = lit != nullptr ? std::get_if<std::int64_t>(&lit->value) : nullptr;
             if (offset == nullptr || *offset < 0) {
-                const auto& any = cells.empty() ? maybe : cells;
+                const auto& any = poison != nullptr ? *poison : maybe;
                 return std::unexpected(operator_panic(any.sites.front()));
             }
-            k = static_cast<std::size_t>(*offset);
+            reads.offset = static_cast<std::size_t>(*offset);
         }
-        const bool is_lag = call.callee == "lag";
-        const ShiftMapping shift(n, k, is_lag);
-        for (std::size_t i = 0; i < cells.rows.size(); ++i) {
-            const std::size_t row = cells.rows[i];
-            if (row >= shift.source && row - shift.source < shift.length) {
-                add(shift.destination + (row - shift.source), cells.sites[i]);
-            }
-        }
-        // Without row r, the rows within k after it (before it, for `lead`)
-        // read one row further back (on) -- those that read a row at all:
-        // `lag` at j reads row j - k, so only j >= k can change. Each row
-        // takes the first such r; the spans ascend, so one sweep.
-        std::size_t next = 0;  // the first row no span has claimed
-        for (std::size_t i = 0; i < maybe.rows.size(); ++i) {
-            const std::size_t row = maybe.rows[i];
-            std::size_t lo = 0;
-            std::size_t hi = 0;  // [lo, hi)
-            if (is_lag) {
-                lo = std::max(row + 1, k);
-                hi = row >= n - 1 ? 0 : row + 1 + std::min(k, n - 1 - row);
-            } else {
-                lo = row >= k ? row - k : 0;
-                hi = std::min(row, k >= n ? 0 : n - k);
-            }
-            for (std::size_t j = std::max(lo, next); j < hi; ++j) {
-                add(j, maybe.sites[i]);
-            }
-            next = std::max(next, hi);
-        }
-        settle();
     } else if (rule == ir::OrderedPoison::Cumulative) {
-        // Every running total from the first poisoned row on depends on it,
-        // and every one after a row that may not exist.
-        std::size_t first = n;
-        PanicSiteId site{};
-        if (!cells.empty()) {
-            first = cells.rows.front();
-            site = cells.sites.front();
-        }
-        if (!maybe.empty() && maybe.rows.front() + 1 < first) {
-            first = maybe.rows.front() + 1;
-            site = maybe.sites.front();
-        }
-        for (std::size_t row = first; row < n; ++row) {
-            add(row, site);
-        }
+        reads.kind = RowReads::Kind::Prefix;
     } else {
-        // fill_forward / fill_backward: the poisoned row is unknown, and so
-        // is every null it would fill, up to the next row with a value.
-        const bool forward = call.callee == "fill_forward";
-        std::vector<std::pair<std::size_t, PanicSiteId>> rows;
-        // A row that may not exist decides only the nulls it would fill, and
-        // only if it holds a value.
-        std::vector<std::tuple<std::size_t, PanicSiteId, bool>> sources;
-        sources.reserve(cells.rows.size() + maybe.rows.size());
-        for (std::size_t i = 0; i < cells.rows.size(); ++i) {
-            sources.emplace_back(cells.rows[i], cells.sites[i], true);
-        }
-        for (std::size_t i = 0; i < maybe.rows.size(); ++i) {
-            const std::size_t row = maybe.rows[i];
-            if (!arg->null(row) && !arg->poisoned(row)) {
-                sources.emplace_back(row, maybe.sites[i], false);
-            }
-        }
-        for (const auto& [start, site, itself] : sources) {
-            if (itself) {
-                rows.emplace_back(start, site);
-            }
-            if (forward) {
-                for (std::size_t row = start + 1; row < n && arg->null(row) && !arg->poisoned(row);
-                     ++row) {
-                    rows.emplace_back(row, site);
-                }
-            } else {
-                for (std::size_t row = start; row > 0;) {
-                    --row;
-                    if (!arg->null(row) || arg->poisoned(row)) {
-                        break;
-                    }
-                    rows.emplace_back(row, site);
-                }
-            }
-        }
-        std::ranges::sort(rows);
-        for (const auto& [row, site] : rows) {
-            if (out.rows.empty() || out.rows.back() != row) {
-                add(row, site);
-            }
-        }
+        reads.kind = RowReads::Kind::Fill;
+        reads.from_front = call.callee == "fill_forward";
+    }
+    std::vector<std::size_t> rows(n);
+    for (std::size_t r = 0; r < n; ++r) {
+        rows[r] = r;
+    }
+    std::map<PoisonRow, PanicSiteId> marked;
+    propagate_reads(reads, rows,
+                    ReadUncertainty{.cells = poison.get(),
+                                    .maybe = &maybe,
+                                    .null = [&](std::size_t row) { return arg->null(row); }},
+                    marked);
+    PoisonSet out;
+    for (const auto& [row, site] : marked) {
+        out.rows.push_back(row);
+        out.sites.push_back(site);
     }
     if (out.empty()) {
         return {};

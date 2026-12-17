@@ -553,9 +553,14 @@ auto mix_hash(std::uint64_t hash, std::uint64_t value) -> std::uint64_t {
 }
 
 /// Append row `row` of `src`, a key of the other side, to `out`: the same
-/// type, or text into a String or Categorical column.
+/// type, or text into a String or Categorical column. A Categorical code is
+/// copied only within one dictionary: the two sides' dictionaries differ.
 void append_key_value(ColumnValue& out, const ColumnValue& src, std::size_t row) {
-    if (out.index() == src.index()) {
+    const auto* dst_cat = std::get_if<Column<Categorical>>(&out);
+    const auto* src_cat = std::get_if<Column<Categorical>>(&src);
+    const bool other_dictionary = dst_cat != nullptr && src_cat != nullptr &&
+                                  dst_cat->dictionary_identity() != src_cat->dictionary_identity();
+    if (out.index() == src.index() && !other_dictionary) {
         append_value(out, src, row);
         return;
     }

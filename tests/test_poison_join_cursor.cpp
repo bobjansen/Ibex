@@ -271,6 +271,56 @@ TEST_CASE("a poisoned Categorical key takes a String key it may match", "[poison
     CHECK(poisoned_rows(joined->row_state.poisoned) == 3);
 }
 
+TEST_CASE("a poisoned Categorical key takes the text of another dictionary's key",
+          "[poison][join][cursor]") {
+    // The two sides' dictionaries differ: codes do not carry across.
+    runtime::Table left;
+    Column<Categorical> k;
+    k.push_back("a");
+    k.push_back("a");  // poisoned below
+    left.add_column("k", std::move(k));
+    runtime::ValidityBitmap valid(2, true);
+    valid.set(1, false);
+    runtime::PoisonSet set;
+    set.rows.push_back(1);
+    set.sites.push_back(runtime::intern_panic_site("left key"));
+    left.columns[0].validity =
+        runtime::Nullness(std::move(valid), runtime::poison::make(std::move(set)));
+
+    const auto values_of = [](const runtime::Table& joined) {
+        const auto& column = std::get<Column<Categorical>>(*joined.find_entry("k")->column);
+        std::vector<std::string> values;
+        values.reserve(joined.rows());
+        for (std::size_t row = 0; row < joined.rows(); ++row) {
+            values.emplace_back(column[row]);
+        }
+        std::ranges::sort(values);
+        return values;
+    };
+    SECTION("dictionaries in another order") {
+        runtime::Table right;
+        Column<Categorical> r;
+        r.push_back("b");  // code 0 here, "a" is code 0 on the left
+        r.push_back("a");
+        r.push_back("a");
+        right.add_column("k", std::move(r));
+        auto joined = runtime::join_tables(left, right, ir::JoinKind::Inner, {ir::JoinKey{"k"}});
+        REQUIRE(joined.has_value());
+        CHECK(values_of(*joined) == std::vector<std::string>{"a", "a", "a", "a", "b"});
+    }
+    SECTION("a larger dictionary on the other side") {
+        runtime::Table right;
+        Column<Categorical> r;
+        r.push_back("a");
+        r.push_back("b");
+        r.push_back("c");  // code 2, past the left dictionary
+        right.add_column("k", std::move(r));
+        auto joined = runtime::join_tables(left, right, ir::JoinKind::Inner, {ir::JoinKey{"k"}});
+        REQUIRE(joined.has_value());
+        CHECK(values_of(*joined) == std::vector<std::string>{"a", "a", "b", "c"});
+    }
+}
+
 TEST_CASE("semi and anti joins keep a poisoned-key row once", "[poison][join][cursor]") {
     const auto left = side({kPoisoned, 5}, "a", "left key");
     const auto right = side({1, 1}, "b", "unused");

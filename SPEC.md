@@ -3407,6 +3407,12 @@ Each row receives the `mean(price)` of its group. The aggregation
 well-formedness rule (Section 7.2) applies identically: all column references
 must be group keys or inside aggregate functions.
 
+The groups are decided once, from the rows as the update receives them. Its
+fields still run in order (Section 5.3), so a field reads the values the
+fields before it produced, a new key value included, but no field moves a row
+to another group: in `update { g = 1, s = sum(x) }, by g` each row's `s` is
+the sum over its original group `g`, not over the whole table.
+
 ### 7.5 Ungrouped Aggregation
 
 Aggregate functions may appear in `select` **without** a `by` clause. In this

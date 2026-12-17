@@ -863,6 +863,32 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
         }
         fields.push_back(std::move(field));
     }
+    // Group membership is decided once, as the update is entered: a field
+    // reads the values the fields before it produced, but cannot move a row
+    // to another group. A field that overwrites a key would regroup every
+    // later field below, so those group by a hidden copy of the key as it
+    // arrived.
+    std::vector<ir::ColumnRef> group_by = update.group_by();
+    for (auto& key : group_by) {
+        if (std::ranges::none_of(fields,
+                                 [&](const ir::FieldSpec& f) { return f.alias == key.name; })) {
+            continue;
+        }
+        std::string frozen =
+            "\x1f"
+            "group_key_" +
+            key.name;
+        auto copied = update_table(
+            std::move(table),
+            {ir::FieldSpec{.alias = frozen, .expr = ir::Expr{ir::ColumnRef{.name = key.name}}}},
+            scalars, externs, exec);
+        if (!copied.has_value()) {
+            return copied;
+        }
+        table = std::move(*copied);
+        key.name = frozen;
+        hidden.push_back(std::move(frozen));
+    }
     for (const auto& field : fields) {
         const bool row_local =
             ir::is_row_local_update_expr(field.expr) && !ir::contains_aggregate_call(field.expr);
@@ -911,9 +937,8 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
         const bool reads_poison =
             input_poison(field.expr, table, RowRange::whole(table.rows())) != nullptr;
         GroupMembership groups;
-        auto updated =
-            grouped_update_table(std::move(clean), {plain}, update.group_by(), scalars, externs,
-                                 exec, reads_poison || edge_panic ? &groups : nullptr);
+        auto updated = grouped_update_table(std::move(clean), {plain}, group_by, scalars, externs,
+                                            exec, reads_poison || edge_panic ? &groups : nullptr);
         if (!updated.has_value()) {
             return updated;
         }

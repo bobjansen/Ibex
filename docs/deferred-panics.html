@@ -41,7 +41,7 @@
       <header class="docs-header">
         <p class="eyebrow">Engine design</p>
 <h1 id="deferred-panics-in-ibex">Deferred panics in Ibex</h1>
-<p><strong>Target engine design.</strong> This document describes the intended semantics and architecture independently of the migration. <a href="https://github.com/bobjansen/Ibex/blob/main/SPEC.md#27-panic">SPEC §2.7</a> is the language reference. The examples below are also acceptance criteria for a new operator, backend or optimization.</p>
+<p><strong>Engine design.</strong> This document describes the semantics and architecture the engine implements. <a href="https://github.com/bobjansen/Ibex/blob/main/SPEC.md#27-panic">SPEC §2.7</a> is the language reference, and its <em>Operator contracts</em> table summarizes what each operator carries and collects. The examples below are also acceptance criteria for a new operator, backend or optimization.</p>
 <p>A call to <code>panic("bad price")</code> records a failed assertion at the point where a value would have been produced. The query fails when an operation requires that value or a decision that depends on it. We call the recorded failure <strong>poison</strong> and the check that raises it <strong>collection</strong>.</p>
 <p>A null is a legitimate answer. A poisoned value has no usable answer. A fallback can replace a null. It cannot turn a failed assertion into a value.</p>
       </header>
@@ -236,7 +236,7 @@ let s = t[update {
 </section>
 <section>
 <h2 id="how-to-check-an-implementation">How to check an implementation</h2>
-<p>Compare each backend with the forward reference with both plan rewrites and optional poison optimizations disabled. Toggle each independently and then together. Compare schema, order where specified, values, nulls, effects and failure kind. Keep independent expected outcomes like the ones above. Agreement between two implementations alone cannot establish the rule.</p>
+<p>Compare each backend with the forward reference with both plan rewrites and optional poison optimizations disabled. Toggle each independently and then together. In this repository the reference is <code>IBEX_POISON_OPTIMIZATIONS=0</code> (no runtime fast paths, and every source treated as possibly poisoned) with <code>PARITY_COMPILED_REWRITES=0 PARITY_INTERPRETER_REWRITES=0</code> (<code>tests/parity/cases/README.md</code>). Compare schema, order where specified, values, nulls, effects and failure kind. Keep independent expected outcomes like the ones above. Agreement between two implementations alone cannot establish the rule.</p>
 <p>Exercise injected poison as well as literal panics. Move the affected row across a limit and a chunk boundary, vary consumers, and check single-site diagnostics. Measure streaming queries with no possible panic and with unreached guards separately. Measure rare propagated failures separately from terminal failures. Stress dense poison and large join fanout for bounded resource use. See <a href="https://github.com/bobjansen/Ibex/blob/main/MEASURING.md">the measurement guide</a>.</p>
 </section>
     </article>

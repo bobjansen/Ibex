@@ -578,6 +578,28 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   column, a `filter`'s) is collected where that operator reads it, so a
   `filter` between them that drops the poisoned rows lets the query
   succeed.
+- **Operator contracts.** Each operator decides from its inputs and its own
+  arguments alone, never from what reads its result, what it *carries* (cell
+  poison by column, poisoned rows, unplaced rows), what it needs *present
+  before* it (collected over the rows that reach it) and what it collects
+  *after* itself. Adding an operator above another never changes how the
+  one below treats its input.
+
+  | Operator | Carries | Collects before it | Collects after it |
+  |---|---|---|---|
+  | Row-local `update`, `filter` | Cells through its expressions; a `filter`'s undecided rows as poisoned rows; all three kinds through | An extern call's arguments, at the call, on the rows that reach it | — |
+  | `select`, `rename`, `rbind`, `order` | All three kinds, each with its row; `order` makes a row with a poisoned key unplaced | — | — |
+  | `head`, `tail`, top-k | Cells of the rows kept | Unplaced rows; group keys; top-k's sort keys | Poisoned rows it keeps |
+  | `distinct` | — | Every column it keeps (it compares them all); poisoned and unplaced rows | — |
+  | `select ... by` | Cells into the results that read them; poisoned rows into their group's results; a poisoned key as candidate groups (see *Keys*) | Unplaced rows, for an order-dependent result | — |
+  | Grouped `update`, `window`, rolling calls, `resample` | Cells and poisoned rows into the rows whose group, prefix, offset or frame reads them | Group keys; `resample`'s keys; unplaced rows, where order matters | — |
+  | Joins | Payload cells and poisoned rows of the kept sides; a carried key as candidate matches (see *Joins*) | Its predicate's columns, each on its side; keys it does not carry | — |
+  | Any other operator (`as`, `melt`, `dcast`, `map`, a guarded update reading other rows, table functions, models, streams) | — | Every cell its input may hold poisoned; poisoned and unplaced rows | — |
+  | Result, sink, export, extern argument, `scalar`, row count, window size | — | What it reads | — |
+
+  A poisoned value the table does not list as collected travels on; this
+  is why a `filter` placed anywhere between it and the operator that reads
+  it can save the query.
 
 ---
 

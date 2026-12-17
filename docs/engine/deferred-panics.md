@@ -1,9 +1,10 @@
 # Deferred panics in Ibex
 
-**Target engine design.** This document describes the intended semantics and
-architecture independently of the migration. [SPEC §2.7](../../SPEC.md#27-panic)
-is the language reference. The examples below are also acceptance criteria
-for a new operator, backend or optimization.
+**Engine design.** This document describes the semantics and architecture
+the engine implements. [SPEC §2.7](../../SPEC.md#27-panic) is the language
+reference, and its *Operator contracts* table summarizes what each operator
+carries and collects. The examples below are also acceptance criteria for a
+new operator, backend or optimization.
 
 A call to `panic("bad price")` records a failed assertion at the point where
 a value would have been produced. The query fails when an operation requires
@@ -222,7 +223,10 @@ rules wherever a placeholder would change that mapping.
 
 Compare each backend with the forward reference with both plan rewrites
 and optional poison optimizations disabled. Toggle each independently and
-then together. Compare schema, order where specified, values, nulls,
+then together. In this repository the reference is
+`IBEX_POISON_OPTIMIZATIONS=0` (no runtime fast paths, and every source
+treated as possibly poisoned) with `PARITY_COMPILED_REWRITES=0
+PARITY_INTERPRETER_REWRITES=0` (`tests/parity/cases/README.md`). Compare schema, order where specified, values, nulls,
 effects and failure kind. Keep independent expected outcomes like the ones
 above. Agreement between two implementations alone cannot establish the rule.
 

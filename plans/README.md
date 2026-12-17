@@ -66,7 +66,6 @@ in [correlation-and-duckdb-refresh.md](correlation-and-duckdb-refresh.md).
 
 | Plan | Notes |
 |---|---|
-| [poison-propagation-plan.md](poison-propagation-plan.md) | Proposed, 2026-12-14. Derive collection from local operator contracts (forward pass first, then typed row state) and verify the streaming paths assuming panics are rare. |
 | [streaming-pipelines-plan.md](streaming-pipelines-plan.md) | Proposal (2026-10-20): one worker takes one decode unit through the whole pipeline (probes, maps, per-worker sinks), for the 8-core idle and miss-cost gap measured on AWS. Records the q09 deadlock diagnosis of the (since deleted) `IBEX_PROBE_MORSELS` path. |
 | [in-subquery-plan.md](in-subquery-plan.md) | Proposal: `x in (table_expr)` / `!(x in …)` as semi / null-aware anti join — a sibling of `exists`; readability, not new queries |
 | [extern-series-arguments-plan.md](extern-series-arguments-plan.md) | Proposal: `Series<T>` as a first-class extern argument, starting with CSV null tokens |
@@ -86,6 +85,34 @@ focus; the last set lived under `plans/done/`). They are fully recoverable
 from git history — `git log --diff-filter=D --name-only -- plans/done/`
 lists them, and the removal commit's parent still has every file. Citations
 in active plans to `plans/done/...` paths refer to that history.
+
+- **Retired 2026-12-17**: **poison-propagation-plan.md** — where poison is
+  collected follows from each operator alone. A forward pass
+  (`ir::mark_poison_carrying`, `settle` in src/ir/poison_carrying.cpp)
+  decides bottom up what each operator carries and places a
+  `CollectPoisonNode` just below it for what it needs present; the
+  backwards, consumer-driven `mark` is gone, as are the hidden policy flags
+  and the `ops::` wrappers' own decisions (they take the plan's marks).
+  Row state is typed (`RowState`); poisoned join keys stream through a
+  resumable cursor; scalar `let`s and the REPL read `scalar()` only where an
+  expression reaches it. Read it at
+  `git show 629009a8:plans/poison-propagation-plan.md`; the rules are SPEC.md
+  §2.7 (its *Operator contracts* table) and `docs/engine/deferred-panics.md`;
+  the reference configuration (`IBEX_POISON_OPTIMIZATIONS=0` with both
+  sides' rewrites off) is in `tests/parity/cases/README.md` and the advisory
+  CI parity job. Leftovers:
+  - An `update` field that reads a column a field before it overwrites
+    (`update { y = case { .. => panic(..), .. }, b = y + 1 }`) does not
+    carry: `y`'s poison is collected in the update, so a later `filter`
+    dropping the row does not save the query, against SPEC §2.7
+    *Propagation*.
+  - A REPL expression that also calls a user function, an extern or a model
+    accessor runs on the REPL's own walker, where `case` does not give its
+    arms' common type.
+  - The reference configuration does not reach a compiled single-plan
+    program's scanned tables (the compiler does not know their columns) or
+    the compiler's choice to stream a join through the chain above it
+    (`ops::join_chain`).
 
 - **Retired 2026-12-13**: **total-functions-plan.md** — partial functions
   are total or state a fallback. `default = <value> | null | panic("...")` on

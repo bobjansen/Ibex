@@ -1,0 +1,6 @@
+// As panic_window_field_poison_keeps: the rows whose windows of y hold no
+// poisoned row keep their b (y is poisoned at 2s and 3s).
+let t = Table { x = [1, 2, 3, 4], y = [0, 0, 0, 0], ts = [1000000000, 2000000000, 3000000000, 9000000000] };
+as_timeframe(t, "ts")[update { x = case { x == 2 => panic("p"), else => x } }]
+    [window 2s, update { y = sum(x), b = sum(y) }]
+    [filter ts != 2000000000 && ts != 3000000000][select { b }][order { b asc }];

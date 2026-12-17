@@ -1,0 +1,6 @@
+// A windowed update's fields run in order: b reads the y the field before
+// it wrote, whether or not an unreachable panic makes the update carry
+// poison (y's residue runs after the window, so b runs in a pass after it).
+let t = Table { x = [1, 2, 3], y = [10, 20, 30], ts = [1000000000, 2000000000, 3000000000] };
+as_timeframe(t, "ts")[update { x = case { x == 99 => panic("never"), else => x } }]
+    [window 2s, update { y = sum(x) + 1, b = sum(y) }][select { y, b }];

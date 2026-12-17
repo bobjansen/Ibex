@@ -110,6 +110,9 @@ struct BuiltinFunctionInfo {
 /// True for built-in aggregate functions.
 [[nodiscard]] auto is_aggregate_func(std::string_view name) -> bool;
 
+/// True when `expr` holds an aggregate call (`sum`, `mean`, ...).
+[[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
+
 /// True for built-ins whose result depends on the row order (see
 /// BuiltinFunctionInfo::order_dependent).
 [[nodiscard]] auto is_order_dependent_func(std::string_view name) -> bool;
@@ -149,12 +152,15 @@ struct BuiltinFunctionInfo {
 /// True if an Expr's output at row i depends only on its inputs at row i — no
 /// `Transform`/`Generator`/unknown call and no `RankExpr`. Aggregates are
 /// treated as row-local here (they are routed through the aggregate machinery
-/// before this check).
+/// before this check). `evaluation_needs(expr).row_or_group_local()`
+/// (expression_staging.hpp), which classifies every call once for the
+/// decomposition, the optimizer and the executors.
 [[nodiscard]] auto is_row_local_update_expr(const Expr& expr) -> bool;
 
 /// True if every call in `expr` is `Scalar`-kind (no Transform, Generator, or
 /// Aggregate) and there is no `RankExpr`. Such a field may be evaluated on just
 /// a subset of rows (gather/scatter) — used by the guarded `where … update`.
+/// `evaluation_needs(expr).row_local()` (expression_staging.hpp).
 [[nodiscard]] auto is_subset_evaluable_expr(const Expr& expr) -> bool;
 
 /// True if `expr` may be evaluated for several groups concurrently.

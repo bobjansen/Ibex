@@ -1893,6 +1893,13 @@ If `name` matches an existing column, it is replaced. If `name` is new, it is
 appended. The output schema is the input schema with the specified
 modifications.
 
+Fields are evaluated in order, each over the columns as the fields before it
+left them: in `update { y = x * 2, z = y + 1 }` the field `z` reads the `y` the
+first field adds, and in `update { x = Float64(x) / 2, w = x + 1 }` the field
+`w` reads the new, `Float64` `x`. This holds with `by` and `window` too. A
+guarded update (`where … update`, below) is the exception: its fields all read
+the rows as they arrived.
+
 `update` supports the same compile-time `map` form as `select`:
 
 ```

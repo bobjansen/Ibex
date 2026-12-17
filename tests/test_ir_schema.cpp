@@ -95,6 +95,29 @@ TEST_CASE("schema: update adds derived columns with inferred types", "[ir][schem
     REQUIRE(type_of(s, "e") == ColumnType::Int64);  // integer literal
 }
 
+TEST_CASE("schema: an unguarded update's fields read the fields before them", "[ir][schema]") {
+    // `z` reads the `a` the field before it wrote, a Float64, and `e` the
+    // column `d` it added.
+    auto s =
+        schema_of("t[update { a = Float64(a) / 2, z = a + 1, d = a, e = d }];", base_sources());
+    REQUIRE(s.is_known());
+    CHECK(type_of(s, "z") == ColumnType::Float64);
+    CHECK(type_of(s, "e") == ColumnType::Float64);
+    CHECK_FALSE(ibex::ir::check_column_refs(*lowered_of("t[update { d = a * 2, e = d + 1 }];"),
+                                            base_sources(), {}, true)
+                    .has_value());
+}
+
+TEST_CASE("schema: a guarded update's fields read its input", "[ir][schema]") {
+    const auto s =
+        schema_of("t[where a > 1 update { a = Float64(a) / 2, z = a + 1 }];", base_sources());
+    REQUIRE(s.is_known());
+    CHECK(type_of(s, "z") == ColumnType::Int64);
+    const auto error = ibex::ir::check_column_refs(
+        *lowered_of("t[where a > 1 update { d = a * 2, e = d + 1 }];"), base_sources(), {}, true);
+    CHECK(error.value_or("") == "update: column 'd' not found in input");
+}
+
 TEST_CASE("schema: a case takes its type from every value arm, else included", "[ir][schema]") {
     // The else arm is the last argument: a panic arm leaves it the only typed one.
     auto s = schema_of(

@@ -4534,7 +4534,9 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
     const bool carrying =
         std::ranges::any_of(fields, [](const ir::FieldSpec& field) { return field.carry_poison; });
     if (carrying) {
-        staged = stage_carrying_fields(fields, hidden, false, scalars, externs);
+        auto placed = place_update(ir::UpdateNode(ir::NodeId{0}, fields), false, scalars, externs);
+        staged = std::move(placed.fields);
+        hidden = std::move(placed.hidden);
     }
     for (const auto& field : carrying ? staged : fields) {
         if (const auto* rank = std::get_if<ir::RankExpr>(&field.expr.node)) {
@@ -6014,21 +6016,23 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
                           const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
     // Order-dependent calls are evaluated over the full table (SPEC.md 5.3):
-    // they run first, and the guarded fields read their columns.
-    {
-        auto staged = run_stages_ahead(input, update, false, scalars, externs, exec);
+    // they run first (`place_update`), and the guarded fields read their
+    // columns.
+    if (auto placed = place_update(update, false, scalars, externs); !placed.ahead.empty()) {
+        auto staged = run_stages(input, update, std::move(placed.ahead), scalars, externs, exec);
         if (!staged) {
             return std::unexpected(std::move(staged.error()));
         }
-        if (staged->has_value()) {
-            auto& [staged_input, rest, hidden] = **staged;
-            auto output =
-                apply_guarded_update(std::move(staged_input), rest, scalars, externs, exec);
-            if (!output) {
-                return output;
-            }
-            return drop_hidden_columns(*output, hidden);
+        ir::UpdateNode rest(update.id(), std::move(placed.fields), {}, update.group_by());
+        if (update.guard() != nullptr) {
+            rest.set_guard(*update.guard());
         }
+        rest.set_carry_poison(update.carry_poison());
+        auto output = apply_guarded_update(std::move(*staged), rest, scalars, externs, exec);
+        if (!output) {
+            return output;
+        }
+        return drop_hidden_columns(*output, placed.hidden);
     }
     // A field marks the update carrying only because it holds a `panic`.
     // When nothing else can bring poison (no row state, no poison in what the

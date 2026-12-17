@@ -8,6 +8,7 @@
 // predicate), so it runs whole-table.
 
 #include <ibex/core/column.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -96,22 +97,24 @@ struct StagedPredicate {
 };
 auto stage_predicate_calls(const Table& input, const ir::Expr& predicate, const ColumnEvalCtx& ctx)
     -> std::expected<std::optional<StagedPredicate>, std::string> {
-    auto stages = ir::stage_filter_predicate(predicate, [](std::size_t index) {
+    auto placed = ir::stage_filter_predicate(predicate, [](std::size_t index) {
         return "\x1f"
                "filter_call_" +
                std::to_string(index);
     });
-    if (stages.empty()) {
+    if (placed.stages.empty()) {
         return std::nullopt;
     }
     if (ctx.exec == nullptr) {
         return std::unexpected("filter: no execution context for its order-dependent calls");
     }
-    StagedPredicate out{.input = {}, .predicate = std::move(stages.back().expr), .hidden = {}};
-    stages.pop_back();
-    out.hidden.reserve(stages.size());
-    for (const auto& stage : stages) {
-        out.hidden.push_back(stage.alias);
+    StagedPredicate out{.input = {}, .predicate = std::move(placed.residue.expr), .hidden = {}};
+    std::vector<ir::FieldSpec> stages;
+    stages.reserve(placed.stages.size());
+    out.hidden.reserve(placed.stages.size());
+    for (auto& stage : placed.stages) {
+        out.hidden.push_back(stage.field.alias);
+        stages.push_back(std::move(stage.field));
     }
     auto staged = update_table(input, stages, ctx.scalars, ctx.externs, *ctx.exec);
     if (!staged) {

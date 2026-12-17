@@ -1,0 +1,6 @@
+// lag reads the y an earlier window field wrote, the row before: clean
+// at 1s, poisoned at 2s and 3s.
+let t = Table { x = [1, 2, 3, 4], y = [0, 0, 0, 0], ts = [1000000000, 2000000000, 3000000000, 9000000000] };
+as_timeframe(t, "ts")[update { x = case { x == 2 => panic("p"), else => x } }]
+    [window 2s, update { y = sum(x), c = lag(y, 1, default = 0) }]
+    [filter ts <= 2000000000][select { c }];

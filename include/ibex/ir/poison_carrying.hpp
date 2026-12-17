@@ -13,6 +13,8 @@
 // often). This pass marks the fields whose column is consumed only by
 // operators that carry poison, so their poison can stay in the table.
 
+#include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 
 #include <cstddef>
@@ -204,9 +206,6 @@ enum class FieldPoisonRule : std::uint8_t {
 /// every row a `panic` does not reach.
 [[nodiscard]] auto without_panics(const Expr& expr) -> Expr;
 
-/// True when `expr` holds an aggregate call (`sum`, `mean`, ...).
-[[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
-
 [[nodiscard]] auto field_poison_rule(const Expr& top) -> FieldPoisonRule;
 
 /// A field as its poison rules read it: in a guarded update,
@@ -241,69 +240,12 @@ enum class FieldPoisonRule : std::uint8_t {
                                              const std::function<std::string(std::size_t)>& name,
                                              std::vector<Expr>& hoisted) -> Expr;
 
-/// An update field whose order-dependent calls (`lag`, `lead`, `cumsum`,
-/// `cumprod`, `fill_forward`, `fill_backward`) run in stages, each an
-/// ordinary field of the same update, in order: a call's argument that is
-/// not a bare column, as a row-local field `name(i)`; the call over that
-/// column, as its own field when an expression encloses it; then `field`,
-/// reading the call's column. Each stage carries poison by its own rule:
-/// the argument by row-local propagation, the call by `Ordered` over a
-/// column, the enclosing expression by its rule over the call's column.
-/// `{field}` when there is nothing to stage, or when a call's argument reads
-/// an aggregate or other rows that no stage could compute row-locally.
-/// A rolling call below the top (outside a `window` clause, so it names its
-/// own window) is a stage too, a field of its own whose result the
-/// expression around it reads as a column; and with `aggregates` (a grouped
-/// update's field), each aggregate call below the top: `(sum(y) > 0) && x > 2` reads the group's
-/// poisoned sum only where `x > 2` does not decide it (SPEC.md 2.7).
-[[nodiscard]] auto stage_ordered_calls(const FieldSpec& field,
-                                       const std::function<std::string(std::size_t)>& name,
-                                       bool aggregates = false) -> std::vector<FieldSpec>;
-
-/// A guarded or windowed update's field in stages (`stage_ordered_calls`,
-/// a call at the top in a stage of its own too): order-dependent calls read
-/// neither the guard nor the window (SPEC.md 5.3), so the stages but the last
-/// run first, as an ordinary update with the same keys and no guard or
-/// window; `last`, the field over their columns, stays in the update.
-struct StagedAhead {
-    std::vector<FieldSpec> ahead;
-    FieldSpec last;
-};
-/// `update.fields()[index]` so staged, when its stages ahead read no column
-/// an earlier field of the update writes (a guarded update's fields read its
-/// input). None when there is nothing to stage, or for an unguarded update
-/// outside a `window` clause (not `windowed`), which runs its stages itself.
-/// A field of an unguarded update in a `window` clause whose rolling calls
-/// (its aggregates, read over the window) sit below the top: each such call
-/// a stage of its own, computed by the window, then `last`, the expression
-/// around them, row-local over their columns and run after the window.
-/// `{field}` when there is nothing to stage, when a stage is not a rolling
-/// call, when `last` reads other rows, or when it reads a column another
-/// field of the update writes.
-[[nodiscard]] auto stage_window_calls(const UpdateNode& update, const FieldSpec& field,
-                                      const std::function<std::string(std::size_t)>& name)
-    -> std::vector<FieldSpec>;
-
-/// A filter predicate in stages, as an ungrouped update's field: each
-/// order-dependent or rolling call in it, the one at the top too, a field
-/// `name(i)` computed over every row first (SPEC.md 9.4: such a call reads
-/// its neighbours, not the rows the filter keeps), then the predicate over
-/// their columns, the last stage's expression. `{}` when there is nothing to
-/// stage.
-[[nodiscard]] auto stage_filter_predicate(const Expr& predicate,
-                                          const std::function<std::string(std::size_t)>& name)
-    -> std::vector<FieldSpec>;
 /// Whether a filter keeps a row whose predicate reads poison as a row that
-/// may not exist, rather than collecting what it reads: its predicate's rule
-/// is `Transparent`, `Inspecting` or `Nested`, or its stages
-/// (`stage_filter_predicate`) each pass poison on and the predicate over
-/// them does by such a rule.
+/// may not exist, rather than collecting what it reads: each stage of the
+/// predicate (`stage_filter_predicate`) passes poison on, and what is left
+/// is row-local with a rule a mask carries (`Transparent`, `Inspecting` or
+/// `Nested`).
 [[nodiscard]] auto filter_predicate_passes_on(const Expr& predicate) -> bool;
-
-[[nodiscard]] auto stage_ordered_calls_ahead(const UpdateNode& update, std::size_t index,
-                                             bool windowed,
-                                             const std::function<std::string(std::size_t)>& name)
-    -> std::optional<StagedAhead>;
 
 /// `expr` without the one-argument null-propagating calls around it (casts,
 /// `abs`, ...): what `Inspecting` applies its rule to. Such a wrapper is P1,

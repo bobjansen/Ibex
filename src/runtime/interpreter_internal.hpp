@@ -2233,37 +2233,49 @@ enum class FloatCleanMode : std::uint8_t {
 [[nodiscard]] auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
                                         const ColumnEvalCtx& ctx, ComputedColumn& field)
     -> std::expected<void, std::string>;
-/// `fields` with each poison-carrying field in its stages
-/// (`ir::stage_ordered_calls`): an order-dependent call's argument, the call,
-/// then the enclosing expression, each an ordinary field; `grouped`, a nested
-/// aggregate call too. Their scalar arguments are resolved first
-/// (`resolve_ordered_scalars`). The hidden stage
-/// columns' names are appended to `hidden`, to be dropped after the update.
-[[nodiscard]] auto stage_carrying_fields(const std::vector<ir::FieldSpec>& fields,
-                                         std::vector<std::string>& hidden, bool grouped,
-                                         const ScalarRegistry* scalars,
-                                         const ExternRegistry* externs)
-    -> std::vector<ir::FieldSpec>;
 /// `expr` with each `lag`/`lead` offset and `default` (but `panic` and
 /// `null`) evaluated once to a literal: the kernel and the poison rule then
 /// read one value. An argument that does not evaluate is left for the
 /// kernel to report.
 [[nodiscard]] auto resolve_ordered_scalars(ir::Expr expr, const ScalarRegistry* scalars,
                                            const ExternRegistry* externs) -> ir::Expr;
-/// A guarded or windowed `update` whose poison-carrying fields have
-/// order-dependent calls (`ir::stage_ordered_calls_ahead`): the stages ahead
-/// run on `input` as an ordinary carrying update with the same keys, and the
-/// result holds `input` with their columns and an update of each field's
-/// last stage, under the same guard. None when no field stages ahead.
-struct StagedUpdate {
-    Table input;
-    ir::UpdateNode rest;
+/// An update's poison-carrying fields placed for running
+/// (`ir::stage_update_field`), each placed expression's `lag`/`lead` scalars
+/// resolved (`resolve_ordered_scalars`); a field that carries no poison runs
+/// as it is.
+struct PlacedUpdate {
+    /// Stages computed over every row of the update's input before it, with
+    /// its keys and no guard or window (`run_stages`).
+    std::vector<ir::FieldSpec> ahead;
+    /// An update outside a `window` clause: its own fields in order, an
+    /// unguarded field's stages right before it.
+    std::vector<ir::FieldSpec> fields;
+    /// An update in a `window` clause runs in passes, in order, each over
+    /// the one before's output: the fields the window computes (`Window`
+    /// stages and whole fields), then the residues that read `Window`
+    /// stages, row-locally. A field that reads a column an earlier field of
+    /// the pass writes, or writes one it reads or writes, starts the next
+    /// pass, so each reads the version of every column (values, validity and
+    /// poison) its expression reads in field order.
+    struct WindowPass {
+        std::vector<ir::FieldSpec> window;
+        std::vector<ir::FieldSpec> after;
+    };
+    std::vector<WindowPass> passes;
+    /// Every stage's column, dropped once the update has run.
     std::vector<std::string> hidden;
+
+    [[nodiscard]] auto staged() const -> bool { return !hidden.empty() || passes.size() > 1; }
 };
-[[nodiscard]] auto run_stages_ahead(const Table& input, const ir::UpdateNode& update, bool windowed,
-                                    const ScalarRegistry* scalars, const ExternRegistry* externs,
-                                    const ExecutionContext& exec)
-    -> std::expected<std::optional<StagedUpdate>, std::string>;
+[[nodiscard]] auto place_update(const ir::UpdateNode& update, bool windowed,
+                                const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> PlacedUpdate;
+/// `stages` computed over every row of `input`, in order, as fields that
+/// carry their poison, per group of `update`'s keys.
+[[nodiscard]] auto run_stages(const Table& input, const ir::UpdateNode& update,
+                              std::vector<ir::FieldSpec> stages, const ScalarRegistry* scalars,
+                              const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<Table, std::string>;
 /// `table` without the columns named in `hidden`.
 [[nodiscard]] auto drop_hidden_columns(const Table& table, const std::vector<std::string>& hidden)
     -> std::expected<Table, std::string>;

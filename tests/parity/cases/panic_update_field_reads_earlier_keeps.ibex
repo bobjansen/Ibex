@@ -1,0 +1,4 @@
+// As panic_update_field_reads_earlier, keeping the poisoned group.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+t[update { y = case { x == 2 => panic("p"), else => x }, s = sum(y) }, by g]
+    [filter g == 1][select { s }];

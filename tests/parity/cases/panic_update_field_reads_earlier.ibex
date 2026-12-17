@@ -1,0 +1,6 @@
+// SPEC.md 2.7: s reads the poisoned y the field before it added, so it
+// is poisoned on every row of the group holding x == 2; the other group's
+// sum is clean.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+t[update { y = case { x == 2 => panic("p"), else => x }, s = sum(y) }, by g]
+    [filter g == 2][select { s }];

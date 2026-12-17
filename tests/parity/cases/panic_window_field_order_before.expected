@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { y = [2, 4, 6], b = [10, 30, 50] };

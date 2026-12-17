@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 
 #include <algorithm>
@@ -385,12 +386,11 @@ auto contains_panic(const Expr& expr) -> bool {
 }
 
 auto is_row_local_update_expr(const Expr& expr) -> bool {
-    return no_call_of_kind(
-        expr, [](FnKind k) { return k == FnKind::Transform || k == FnKind::Generator; });
+    return evaluation_needs(expr).row_or_group_local();
 }
 
 auto is_subset_evaluable_expr(const Expr& expr) -> bool {
-    return no_call_of_kind(expr, [](FnKind k) { return k != FnKind::Scalar; });
+    return evaluation_needs(expr).row_local();
 }
 
 auto is_group_parallel_safe_expr(const Expr& expr) -> bool {
@@ -534,6 +534,34 @@ void collect_expr_column_refs(const Expr& expr, robin_hood::unordered_set<std::s
                 for (const auto& key : n.order_keys) {
                     out.insert(key.name);
                 }
+            }
+        },
+        expr.node);
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto contains_aggregate_call(const Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                return is_aggregate_func(node.callee) ||
+                       std::ranges::any_of(node.args,
+                                           [](const ExprPtr& arg) {
+                                               return arg != nullptr &&
+                                                      contains_aggregate_call(*arg);
+                                           }) ||
+                       std::ranges::any_of(node.named_args, [](const NamedArg& named) {
+                           return named.value != nullptr && contains_aggregate_call(*named.value);
+                       });
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                return (node.left != nullptr && contains_aggregate_call(*node.left)) ||
+                       (node.right != nullptr && contains_aggregate_call(*node.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return node.operand != nullptr && contains_aggregate_call(*node.operand);
+            } else {
+                return false;
             }
         },
         expr.node);

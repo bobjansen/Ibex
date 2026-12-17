@@ -425,15 +425,18 @@ auto update_schema(const std::vector<FieldSpec>& fields,
         out.push_back(SchemaField{.name = name, .type = type, .nulls = nulls});
     };
     for (const auto& field : fields) {
-        // Each field reads the *input* schema, not the running one: `update`
-        // evaluates its fields against the rows as they arrived.
-        auto nulls = expr_nullability(field.expr, input);
+        // An unguarded update's fields run in order: each reads the columns
+        // as the fields before it left them. A guarded update's fields all
+        // read the rows as they arrived (its snapshot).
+        const SchemaInfo running =
+            guarded ? input : SchemaInfo::known(out, input.is_open(), input.time_index());
+        auto nulls = expr_nullability(field.expr, running);
         if (guarded) {
             // Unmatched rows retain the original value.
             const auto* original = input.find(field.alias);
             nulls = original ? weaker(original->nulls, nulls) : Nullability::Maybe;
         }
-        upsert(field.alias, expr_type(field.expr, input), nulls);
+        upsert(field.alias, expr_type(field.expr, running), nulls);
     }
     for (const auto& tuple : tuple_fields) {
         for (const auto& alias : tuple.aliases) {
@@ -1605,12 +1608,22 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
         }
     }
     if (check_expressions && node.kind() == NodeKind::Update) {
-        std::vector<ColumnRef> refs;
-        for (const auto& field : node_cast<UpdateNode>(node).fields()) {
+        // An unguarded update's fields run in order, so a field may read a
+        // column a field before it adds; a guarded update's read its input.
+        const auto& update = node_cast<UpdateNode>(node);
+        robin_hood::unordered_set<std::string> added;
+        for (const auto& field : update.fields()) {
+            std::vector<ColumnRef> refs;
             collect_expr_columns(field.expr, refs);
-        }
-        if (auto err = check_refs("update", refs)) {
-            return err;
+            std::erase_if(refs, [&](const ColumnRef& ref) {
+                return !ref.lexical && added.contains(ref.name);
+            });
+            if (auto err = check_refs("update", refs)) {
+                return err;
+            }
+            if (update.guard() == nullptr) {
+                added.insert(field.alias);
+            }
         }
     }
     if (check_expressions && node.kind() == NodeKind::Map) {

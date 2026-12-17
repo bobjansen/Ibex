@@ -7,6 +7,7 @@ add_library(ibex_ir STATIC
     canonicalize.cpp
     column_name_map.cpp
     expr_predicates.cpp
+    expression_staging.cpp
     poison_carrying.cpp
     extern_sources.cpp
     join_pushdown.cpp

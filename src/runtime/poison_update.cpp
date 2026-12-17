@@ -416,6 +416,94 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
             return std::unexpected(first_panic(entry->validity.poison));
         }
     }
+    // Order-dependent calls read no window: they run first, and the window's
+    // fields read their columns.
+    {
+        auto staged = run_stages_ahead(source, update, true, scalars, externs, exec);
+        if (!staged) {
+            return std::unexpected(std::move(staged.error()));
+        }
+        if (staged->has_value()) {
+            auto& [input, rest, hidden] = **staged;
+            auto output =
+                window_update_carrying_poison(input, window, rest, scalars, externs, exec);
+            if (!output) {
+                return output;
+            }
+            return drop_hidden_columns(*output, hidden);
+        }
+    }
+    // Rolling calls below the top of a field run in the window, as fields of
+    // their own; the expressions around them then run after it, row-locally
+    // over their columns (`ir::stage_window_calls`).
+    {
+        std::vector<ir::FieldSpec> in_window;
+        std::vector<ir::FieldSpec> after;
+        std::vector<std::string> hidden;
+        for (const auto& field : update.fields()) {
+            auto stages = field.carry_poison ? ir::stage_window_calls(
+                                                   update, field,
+                                                   [&](std::size_t index) {
+                                                       return "\x1f"
+                                                              "window_call_" +
+                                                              std::to_string(hidden.size() + index);
+                                                   })
+                                             : std::vector<ir::FieldSpec>{field};
+            if (stages.size() < 2) {
+                in_window.push_back(field);
+                continue;
+            }
+            for (std::size_t index = 0; index + 1 < stages.size(); ++index) {
+                hidden.push_back(stages[index].alias);
+                in_window.push_back(std::move(stages[index]));
+            }
+            after.push_back(std::move(stages.back()));
+        }
+        if (!after.empty()) {
+            ir::UpdateNode first(update.id(), std::move(in_window), {}, update.group_by());
+            first.set_carry_poison(update.carry_poison());
+            // Every column stays for the fields after the window.
+            ir::WindowNode keep_all(window.id(), window.duration());
+            keep_all.set_aligned(window.aligned());
+            auto windowed =
+                window_update_carrying_poison(source, keep_all, first, scalars, externs, exec);
+            if (!windowed) {
+                return windowed;
+            }
+            auto output = update_table(std::move(*windowed), after, scalars, externs, exec);
+            if (!output) {
+                return output;
+            }
+            // The columns in the order one pass gives: the input's, then the
+            // new fields in the update's order.
+            std::vector<ir::ColumnRef> order;
+            robin_hood::unordered_set<std::string> placed;
+            order.reserve(output->columns.size());
+            const auto place = [&](const std::string& name) {
+                if (output->find_entry(name) != nullptr && placed.insert(name).second) {
+                    order.push_back(ir::ColumnRef{.name = name});
+                }
+            };
+            for (const auto& entry : source.columns) {
+                place(entry.name);
+            }
+            for (const auto& field : update.fields()) {
+                place(field.alias);
+            }
+            for (const auto& entry : output->columns) {
+                place(entry.name);
+            }
+            auto ordered = project_table(*output, order);
+            if (!ordered) {
+                return ordered;
+            }
+            auto shown = window_output(*ordered, window, update);
+            if (!shown) {
+                return shown;
+            }
+            return drop_hidden_columns(*shown, hidden);
+        }
+    }
     const std::size_t rows = source.rows();
     // The windowed kernels never see poison; the row ids say where each
     // source row went.
@@ -552,6 +640,95 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
     return window_output(*windowed, window, update);
 }
 
+auto stage_carrying_fields(const std::vector<ir::FieldSpec>& fields,
+                           std::vector<std::string>& hidden, bool grouped)
+    -> std::vector<ir::FieldSpec> {
+    std::vector<ir::FieldSpec> out;
+    out.reserve(fields.size());
+    for (const auto& field : fields) {
+        if (!field.carry_poison) {
+            out.push_back(field);
+            continue;
+        }
+        auto stages = ir::stage_ordered_calls(
+            field,
+            [&](std::size_t index) {
+                return "\x1f"
+                       "ordered_" +
+                       std::to_string(hidden.size() + index);
+            },
+            grouped);
+        for (std::size_t index = 0; index + 1 < stages.size(); ++index) {
+            hidden.push_back(stages[index].alias);
+        }
+        for (auto& stage : stages) {
+            out.push_back(std::move(stage));
+        }
+    }
+    return out;
+}
+
+auto drop_hidden_columns(const Table& table, const std::vector<std::string>& hidden)
+    -> std::expected<Table, std::string> {
+    std::vector<ir::ColumnRef> keep;
+    keep.reserve(table.columns.size());
+    for (const auto& entry : table.columns) {
+        if (std::ranges::find(hidden, entry.name) == hidden.end()) {
+            keep.push_back(ir::ColumnRef{.name = entry.name});
+        }
+    }
+    return project_table(table, keep);
+}
+
+auto run_stages_ahead(const Table& input, const ir::UpdateNode& update, bool windowed,
+                      const ScalarRegistry* scalars, const ExternRegistry* externs,
+                      const ExecutionContext& exec)
+    -> std::expected<std::optional<StagedUpdate>, std::string> {
+    std::vector<ir::FieldSpec> ahead;
+    std::vector<ir::FieldSpec> last;
+    std::vector<std::string> hidden;
+    last.reserve(update.fields().size());
+    for (std::size_t index = 0; index < update.fields().size(); ++index) {
+        const auto& field = update.fields()[index];
+        auto staged = field.carry_poison ? ir::stage_ordered_calls_ahead(
+                                               update, index, windowed,
+                                               [&](std::size_t stage) {
+                                                   return "\x1f"
+                                                          "ordered_" +
+                                                          std::to_string(hidden.size() + stage);
+                                               })
+                                         : std::nullopt;
+        if (!staged) {
+            last.push_back(field);
+            continue;
+        }
+        for (auto& stage : staged->ahead) {
+            hidden.push_back(stage.alias);
+            ahead.push_back(std::move(stage));
+        }
+        last.push_back(std::move(staged->last));
+    }
+    if (ahead.empty()) {
+        return std::nullopt;
+    }
+    ir::UpdateNode stages(update.id(), std::move(ahead), {}, update.group_by());
+    stages.set_carry_poison(true);
+    auto staged_input = update.group_by().empty()
+                            ? update_table(input, stages.fields(), scalars, externs, exec)
+                            : grouped_update_carrying_poison(input, stages, scalars, externs, exec);
+    if (!staged_input) {
+        return std::unexpected(std::move(staged_input.error()));
+    }
+    StagedUpdate out{.input = std::move(*staged_input),
+                     .rest = ir::UpdateNode(update.id(), std::move(last), {}, update.group_by()),
+                     .hidden = std::move(hidden)};
+    if (update.guard() != nullptr) {
+        out.rest.set_guard(*update.guard());
+    }
+    out.rest.set_carry_poison(update.carry_poison());
+    return out;
+}
+
 auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
                                     const ScalarRegistry* scalars, const ExternRegistry* externs,
                                     const ExecutionContext& exec)
@@ -565,12 +742,13 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
     const ColumnEvalCtx ctx{
         .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
     Table table = std::move(input);
-    // A top-level `coalesce` over aggregates (`first(r, default = 0)` is one)
-    // is split: each aggregate argument becomes a hidden field, which carries
-    // its own poison by its own rule, and the coalesce itself then runs over
-    // those columns as a row-local call (rule P3). A poisoned argument reaches
-    // the result only where it matters -- an unused fallback adds nothing, and
-    // a `panic` fallback fires only for the groups whose arguments are all null.
+    // A field runs in stages (`stage_carrying_fields`): an aggregate below
+    // the top of an expression is a field of its own, which carries its
+    // poison by its own rule, and the expression around it then runs over its
+    // column row-locally. A poisoned aggregate reaches the result only where
+    // it matters: `coalesce(sum(r), 0)` adds nothing from an unused fallback,
+    // a `panic` fallback fires only for the groups whose aggregates are all
+    // null, and `false && sum(r) > 0` is false (rule P3).
     //
     // An aggregate's argument that holds a `panic` and is row-local is
     // hoisted the same way (`ir::hoist_aggregate_arguments`): computed first,
@@ -578,7 +756,7 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
     // reads a poisoned column and rule P5 poisons only its row's group.
     std::vector<ir::FieldSpec> fields;
     std::vector<std::string> hidden;
-    for (const auto& original : update.fields()) {
+    for (const auto& original : stage_carrying_fields(update.fields(), hidden, true)) {
         ir::FieldSpec field = original;
         if (field.carry_poison && ir::contains_aggregate_call(field.expr)) {
             std::vector<ir::Expr> arguments;
@@ -601,28 +779,7 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
                 hidden.push_back(std::move(name));
             }
         }
-        const auto* call = std::get_if<ir::CallExpr>(&field.expr.node);
-        if (!field.carry_poison || call == nullptr || call->callee != "coalesce" ||
-            !call->named_args.empty() || call->args.size() < 2 ||
-            !ir::contains_aggregate_call(field.expr)) {
-            fields.push_back(std::move(field));
-            continue;
-        }
-        ir::FieldSpec outer = field;
-        auto& outer_call = std::get<ir::CallExpr>(outer.expr.node);
-        for (auto& arg : outer_call.args) {
-            if (arg == nullptr || !ir::contains_aggregate_call(*arg)) {
-                continue;
-            }
-            std::string name =
-                "\x1f"
-                "coalesce_arg_" +
-                std::to_string(hidden.size());
-            fields.push_back(ir::FieldSpec{.alias = name, .expr = *arg, .carry_poison = true});
-            arg = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = name}});
-            hidden.push_back(std::move(name));
-        }
-        fields.push_back(std::move(outer));
+        fields.push_back(std::move(field));
     }
     for (const auto& field : fields) {
         const bool row_local =
@@ -719,13 +876,7 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
         table = std::move(*updated);
     }
     if (!hidden.empty()) {
-        std::vector<ir::ColumnRef> keep;
-        for (const auto& entry : table.columns) {
-            if (std::ranges::find(hidden, entry.name) == hidden.end()) {
-                keep.push_back(ir::ColumnRef{.name = entry.name});
-            }
-        }
-        return project_table(table, keep);
+        return drop_hidden_columns(table, hidden);
     }
     return table;
 }

@@ -1,0 +1,9 @@
+// An aggregate inside an expression runs first, its group's result poisoned
+// (group 1 reads y's poisoned x == 2); the expression around it then reads
+// that result row by row (SPEC.md 2.7). On x == 1, `x > 2` is false, so
+// `&&` is false whatever the sum, and the case takes `0`. first(y) reads
+// only x == 1.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] };
+t[update { y = case { x == 2 => panic("grouped y"), else => x * 10 }, a = (sum(y) > 0) && x > 2, b = false && sum(y) > 0,
+    c = case { x > 2 => sum(y), else => 0 }, d = coalesce(first(y), 0) + 1 }, by g]
+    [filter x != 2][select { x, a, b, c, d }][order { x asc }];

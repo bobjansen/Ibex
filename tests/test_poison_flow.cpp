@@ -918,10 +918,12 @@ TEST_CASE("rolling and time windows poison the rows whose window holds a poisone
     // A field that does not read r carries nothing.
     CHECK(ok("[window 2s, update { m = sum(x) }]", "x != 2"));
     // The field carries whatever reads it later: an ordered call nested in
-    // an expression reads only the rows the filter keeps.
+    // an expression reads only the rows the filter keeps, and the expression
+    // reads only the call's result. Alone, x == 3 shifts in the default.
     const std::string nested = "[update { k = lag(m, 1, default = 0) + 1 }][select { k }]";
     CHECK(ok("[window 2s, update { m = sum(r) }][filter x >= 4]" + nested, "k > 0"));
-    CHECK_FALSE(ok("[window 2s, update { m = sum(r) }][filter x == 3]" + nested, "k > 0"));
+    CHECK(ok("[window 2s, update { m = sum(r) }][filter x == 3]" + nested, "k > 0"));
+    CHECK_FALSE(ok("[window 2s, update { m = sum(r) }][filter x >= 3]" + nested, "k > 0"));
 }
 
 TEST_CASE("resample poisons the buckets that hold a poisoned row", "[poison][flow][window]") {
@@ -970,8 +972,13 @@ TEST_CASE("resample poisons the buckets that hold a poisoned row", "[poison][flo
         run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m != 2]" + nested);
     REQUIRE(dropped.has_value());
     CHECK(dropped->rows() == 3);
-    auto read =
+    // Alone, the poisoned bucket shifts in the default and is not read.
+    auto edge =
         run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m == 2]" + nested);
+    REQUIRE(edge.has_value());
+    CHECK(edge->rows() == 1);
+    auto read =
+        run_base("[resample 2s, select { s = sum(r), m = min(x) }][filter m >= 2]" + nested);
     REQUIRE_FALSE(read.has_value());
     CHECK(read.error() == "panic: x is 2");
     // A poisoned group key decides the groups: collected.

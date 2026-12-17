@@ -500,14 +500,25 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     where it reads it.
   - *Aggregates* (`select`, grouped `update`, `resample` buckets). An
     aggregate that reads a poisoned value produces a poisoned result; in an
-    `update`, that result is broadcast to every row of its group. The
+    `update`, that result is broadcast to every row of its group, and an
+    expression around the aggregate reads it row by row with the usual
+    propagation: in `(sum(y) > 0) && x > 2` a row with `x <= 2` is `false`
+    whatever the sum. The
     values it reads are its argument's, a row expression with the usual
     propagation: in `sum(case { x == 2 => 0, else => y })` a poisoned `y`
-    on a row taking `0` is not read. A poisoned row likewise poisons its group's result of each aggregation
-    that reads it: `count()` does not read it; `first` and `last` read only
-    rows up to the one they return; `first_null` and `last_null` only the
-    group's first and last row. An order-dependent call in a grouped
-    `update` poisons the rows of the group after the poisoned one. This
+    on a row taking `0` is not read. A poisoned row likewise poisons its
+    group's result of each aggregation that reads it: `count()` does not
+    read it; `first` and `last` read only rows up to the one they return;
+    `first_null` and `last_null` only the group's first and last row. An
+    order-dependent call (`lag`, `lead`, `cumsum`, `cumprod`,
+    `fill_forward`, `fill_backward`), grouped or not, reads its argument
+    the same way, and poisons the rows of its result that read a poisoned
+    value of it: every row from it on for `cumsum` and `cumprod`, the row
+    it shifts to for `lag` and `lead`, and for the fills the poisoned row
+    and the nulls it would fill. Under `by`, only rows of its group. Under
+    `where` or a `window` clause the call still runs over every row (§5.3),
+    so a row the guard takes may read a poisoned row it does not. The
+    expression around the call then reads the call's result. This
     holds when the poisoned column is written by an earlier field of the
     same `update`: in `update { y = case { x == 2 => panic(".."), else => x },
     s = sum(y) }, by g`, `s` is poisoned on every row of the group holding
@@ -517,7 +528,9 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   - *Windows.* Rolling calls (`rolling_sum(r, 3)`, `rolling_mean(r, 5s)`) and
     `window` clauses poison a row when its window holds a poisoned row (an
     aligned window: its bucket; a call with no window of its own in a
-    `window` clause uses the clause's).
+    `window` clause uses the clause's). As with an aggregate, an expression
+    around a rolling call reads its result row by row: `false &&
+    rolling_sum(r, 3) > 0` is `false`.
   - *Row movers.* `order`, `head`, `tail`, top-k (`order` then `head`) and
     `rbind` move each row's poison with it.
   - *Sort keys.* A row whose `order` key is poisoned has no known place: it
@@ -1092,6 +1105,8 @@ clause.
 | `fill_backward(col)`     | NOCB — carry the next valid value backward; trailing nulls stay null |
 
 All three functions accept any column type and return the same type as `col`.
+`fill_forward` and `fill_backward` read neighbouring rows; their argument may
+be any row expression, evaluated first: `fill_forward(px * fx)`.
 
 **`fill_null(col, value)`** — constant fill:
 
@@ -3784,14 +3799,18 @@ duration window (`5s`) requires a `TimeFrame`. Interpreter only for now; the
 transpiler does not yet emit per-call windows.
 
 **Composition.** Rolling, shift, cumulative, and fill functions produce a
-column and compose inside arithmetic and scalar calls like any other value:
-`price - rolling_mean(price, 20)`, `(close - lag(close, 1)) / lag(close, 1)`,
-`cumsum(qty) * px`. A rolling call nested inside a larger expression inherits
+column and compose inside arithmetic, comparisons, `&&`/`||`/`!`, `case` and
+scalar calls like any other value: `price - rolling_mean(price, 20)`,
+`(close - lag(close, 1)) / lag(close, 1)`, `cumsum(qty) * px`,
+`case { sum(qty) > 0 => sum(px * qty) / sum(qty), else => null }`. A rolling call nested inside a larger expression inherits
 the enclosing `window` clause. Its column argument may itself be a row-local
 expression, such as `sum(price * volume) / sum(volume)` for a rolling VWAP.
 
-The same aggregate arithmetic is valid in `resample`: it is evaluated once per
-bucket, so `sum(price * volume) / sum(volume)` produces a bucketed VWAP.
+The same aggregate expressions are valid in `resample` and in `select` with
+`by`: evaluated once per bucket or group, `sum(price * volume) / sum(volume)`
+produces a bucketed VWAP, and `sum(qty) > 100 && min(px) > 0` a flag per
+bucket. Outside an aggregate call such an expression reads only literals,
+scalars and (with `by`) the group keys.
 
 **Positional shift (no `window` required):**
 
@@ -3800,8 +3819,9 @@ bucket, so `sum(price * volume) / sum(volume)` produces a bucketed VWAP.
 | `lag(col, n)`      | Value `n` rows before current, by index order |
 | `lead(col, n)`     | Value `n` rows after current, by index order  |
 
-`n` may be an integer literal or any scalar expression that evaluates to a
-non-negative `Int64`. Where the offset row is past the edge (of the table, or
+The shifted value may be any row expression, evaluated first and then
+shifted: `lag(px * qty, 1)`. `n` may be an integer literal or any scalar
+expression that evaluates to a non-negative `Int64`. Where the offset row is past the edge (of the table, or
 of the row's group under `by`), the result is null; so is a shifted null. In
 `filter`, a comparison with a null does not match.
 
@@ -3834,7 +3854,8 @@ For `TimeFrame`, the current row order is the time-index ordering.
 | `cumsum(col)`   | Running sum: result[i] = col[0] + col[1] + ... + col[i]           |
 | `cumprod(col)`  | Running product: result[i] = col[0] * col[1] * ... * col[i]       |
 
-`cumsum` accepts `Int`, `Float`, and Decimal columns. Decimal cumulative sums
+The argument may be any row expression, evaluated first:
+`cumsum(price * qty)`. `cumsum` accepts `Int`, `Float`, and Decimal columns. Decimal cumulative sums
 return `Decimal(38, s)` and check every prefix for overflow. `cumprod` accepts
 `Int` and `Float`; Decimal multiplication changes scale at every step, so
 Decimal `cumprod` is not defined. The functions are valid in both `select` and

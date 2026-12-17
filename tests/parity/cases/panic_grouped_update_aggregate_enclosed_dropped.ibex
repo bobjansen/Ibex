@@ -1,0 +1,4 @@
+// The poisoned results are projected away.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] };
+t[update { y = case { x == 2 => panic("grouped y"), else => x * 10 }, s = sum(y) + x, a = (sum(y) > 0) || x > 2 }, by g][filter x != 2]
+    [select { x }][order { x asc }];

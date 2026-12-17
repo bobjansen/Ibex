@@ -2289,7 +2289,7 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                 // Boolean-producing nodes used in value position: evaluate the
                 // predicate to a Mask and return it as a Column<Bool> (3VL nulls
                 // become column validity).
-                auto m = compute_mask(expr, input, scalars, rows, externs);
+                auto m = compute_mask(expr, input, scalars, rows, externs, window, window_aligned);
                 if (!m) {
                     return std::unexpected(m.error());
                 }
@@ -2697,11 +2697,11 @@ auto try_in_list_mask(const ir::Expr& expr, const PredicateInput& input,
 // Compute a boolean Mask for all n rows, with 3-valued logic (3VL) for nulls.
 // valid==nullopt means all rows are valid (common non-null path, zero overhead).
 auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const ScalarRegistry* scalars,
-                  RowRange rows, const ExternRegistry* externs)
-    -> std::expected<Mask, std::string> {
+                  RowRange rows, const ExternRegistry* externs, std::optional<ir::Duration> window,
+                  bool window_aligned) -> std::expected<Mask, std::string> {
     if (auto bound = bind_filter_constants(
             expr, scalars, [&](const std::string& name) { return input.find(name) != nullptr; })) {
-        return compute_mask(*bound, input, scalars, rows, externs);
+        return compute_mask(*bound, input, scalars, rows, externs, window, window_aligned);
     }
     const std::size_t n = rows.count;
     return std::visit(
@@ -2722,8 +2722,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 }
                 // Fast path: column/expr op literal (no broadcast needed).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.right->node)) {
-                    auto lhs = eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false,
-                                              externs);
+                    auto lhs = eval_value_vec(*node.left, input, scalars, rows, window,
+                                              window_aligned, externs);
                     if (!lhs)
                         return std::unexpected(lhs.error());
                     return compare_col_scalar(node.op, deref_col(*lhs), lhs->offset, lit->value, n,
@@ -2731,8 +2731,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 }
                 // Fast path: literal op column/expr (flip the operator).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.left->node)) {
-                    auto rhs = eval_value_vec(*node.right, input, scalars, rows, std::nullopt,
-                                              false, externs);
+                    auto rhs = eval_value_vec(*node.right, input, scalars, rows, window,
+                                              window_aligned, externs);
                     if (!rhs)
                         return std::unexpected(rhs.error());
                     return compare_col_scalar(flip_cmp(node.op), deref_col(*rhs), rhs->offset,
@@ -2740,12 +2740,12 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                                               node.float_comparison);
                 }
                 // General: both sides are column expressions.
-                auto lhs =
-                    eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false, externs);
+                auto lhs = eval_value_vec(*node.left, input, scalars, rows, window, window_aligned,
+                                          externs);
                 if (!lhs)
                     return std::unexpected(lhs.error());
-                auto rhs =
-                    eval_value_vec(*node.right, input, scalars, rows, std::nullopt, false, externs);
+                auto rhs = eval_value_vec(*node.right, input, scalars, rows, window, window_aligned,
+                                          externs);
                 if (!rhs)
                     return std::unexpected(rhs.error());
                 auto res =
@@ -2755,7 +2755,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
             } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
                 if (node.op == ir::LogicalOp::Not) {
                     // NOT null = null; NOT true = false; NOT false = true
-                    auto mask = compute_mask(*node.left, input, scalars, rows, externs);
+                    auto mask = compute_mask(*node.left, input, scalars, rows, externs, window,
+                                             window_aligned);
                     if (!mask)
                         return std::unexpected(mask.error());
                     for (auto& v : mask->value)
@@ -2808,10 +2809,12 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // 3VL AND/OR (see truth tables): combine values, then recompute
                 // validity so a known-false (AND) / known-true (OR) on either
                 // side makes the row definitively valid.
-                auto left = compute_mask(*node.left, input, scalars, rows, externs);
+                auto left =
+                    compute_mask(*node.left, input, scalars, rows, externs, window, window_aligned);
                 if (!left)
                     return std::unexpected(left.error());
-                auto right = compute_mask(*node.right, input, scalars, rows, externs);
+                auto right = compute_mask(*node.right, input, scalars, rows, externs, window,
+                                          window_aligned);
                 if (!right)
                     return std::unexpected(right.error());
                 // Raw pointers and a local count: a byte store through the
@@ -2889,8 +2892,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // Any other operand -- a scalar binding, arithmetic, a call --
                 // is evaluated as a value, with its validity, and tested on
                 // that: `(a + 1) is null`, `n is null` for a null scalar `n`.
-                auto val = eval_value_vec(*node.operand, input, scalars, rows, std::nullopt, false,
-                                          externs);
+                auto val = eval_value_vec(*node.operand, input, scalars, rows, window,
+                                          window_aligned, externs);
                 if (!val) {
                     return std::unexpected(val.error());
                 }
@@ -2913,7 +2916,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // reference (`filter is_manual`) or a Bool-returning scalar
                 // builtin (`filter is_nan(x)`). Evaluate and check the result
                 // type before giving up.
-                auto val = eval_value_vec(expr, input, scalars, rows, std::nullopt, false, externs);
+                auto val =
+                    eval_value_vec(expr, input, scalars, rows, window, window_aligned, externs);
                 if (!val)
                     return std::unexpected(val.error());
                 const auto* bcol = std::get_if<Column<bool>>(&deref_col(*val));

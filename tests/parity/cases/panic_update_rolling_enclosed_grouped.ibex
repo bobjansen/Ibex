@@ -1,0 +1,6 @@
+// As panic_update_rolling_enclosed, each window within its group: x == 3
+// starts group 2, so its window holds only itself.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }
+    [update { y = case { x == 2 => panic("rolling y"), else => x * 10 } }];
+t[update { a = false && rolling_sum(y, 2) > 0, c = case { x > 3 => rolling_sum(y, 2), else => 0 },
+    d = rolling_sum(y, 2) + 1 }, by g][filter x != 2][select { x, a, c, d }][order { x asc }];

@@ -1,0 +1,5 @@
+// Comparisons, logic and case around aggregates in a grouped select (SPEC.md
+// 9.4): sums 30 and 70, smallest x 1 and 3.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [10, 20, 30, 40] };
+t[select { gt = sum(y) > 30, both = sum(y) > 30 && min(x) > 2, neg = !(sum(y) > 30),
+    f = false && sum(y) > 0, c = case { sum(y) > 30 => 1, else => 0 } }, by g][order { g asc }];

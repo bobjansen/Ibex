@@ -1,0 +1,4 @@
+// On x == 3, `x > 2` holds, so `&&` reads the poisoned windowed sum.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }, "ts")
+    [update { y = case { x == 2 => panic("enclosed y"), else => x * 10 } }];
+t[window 2ns, update { c = sum(y) > 0 && x > 2 }][filter x == 3][select { x, c }];

@@ -1088,6 +1088,32 @@ auto string_length_kernel(const ir::CallExpr& call, const Table& input, std::siz
                           .validity = Nullness::fresh(std::move(validity))};
 }
 
+/// An order-dependent call's kernel over its argument as a column: a bare
+/// column directly, anything else evaluated once into a column, with its
+/// validity and poison, which the kernel then reads as it would that column.
+template <typename Kernel>
+auto with_argument_column(const ir::CallExpr& call, const Table& input, const ColumnEvalCtx& ctx,
+                          const Kernel& kernel) -> std::expected<ComputedColumn, std::string> {
+    if (call.args.empty() || call.args.front() == nullptr ||
+        std::holds_alternative<ir::ColumnRef>(call.args.front()->node)) {
+        return kernel(call, input);
+    }
+    auto argument =
+        evaluate_field_carrying(*call.args.front(), input, RowRange::whole(input.rows()), ctx);
+    if (!argument) {
+        return std::unexpected(std::move(argument.error()));
+    }
+    constexpr const char* kArgument =
+        "\x1f"
+        "ordered_argument";
+    Table column;
+    column.add_column(kArgument, std::move(argument->column));
+    column.columns.back().validity = std::move(argument->validity);
+    ir::CallExpr direct = call;
+    direct.args.front() = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = kArgument}});
+    return kernel(direct, column);
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(readability-function-size): the built-in scalar registry, one entry each
@@ -2076,15 +2102,21 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                                               const Table& input, std::size_t,
                                                               const ColumnEvalCtx& ctx)
                                                 -> std::expected<ComputedColumn, std::string> {
-                          auto res = eval_lag_lead_column(call, input, call.callee == "lag",
-                                                          ctx.scalars, ctx.externs);
-                          if (!res) {
-                              return std::unexpected(res.error());
-                          }
-                          Nullness validity = Nullness::fresh(std::move(res->validity));
-                          validity.poison = std::move(res->poison);
-                          return ComputedColumn{.column = std::move(res->column),
-                                                .validity = std::move(validity)};
+                          return with_argument_column(
+                              call, input, ctx,
+                              [&](const ir::CallExpr& direct, const Table& argument_table)
+                                  -> std::expected<ComputedColumn, std::string> {
+                                  auto res = eval_lag_lead_column(direct, argument_table,
+                                                                  direct.callee == "lag",
+                                                                  ctx.scalars, ctx.externs);
+                                  if (!res) {
+                                      return std::unexpected(res.error());
+                                  }
+                                  Nullness validity = Nullness::fresh(std::move(res->validity));
+                                  validity.poison = std::move(res->poison);
+                                  return ComputedColumn{.column = std::move(res->column),
+                                                        .validity = std::move(validity)};
+                              });
                       }},
                   });
         m.emplace("lead", m.at("lag"));
@@ -2139,14 +2171,14 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                       },
                       .exec = TransformExec{.column_eval = [](const ir::CallExpr& call,
                                                               const Table& input, std::size_t,
-                                                              const ColumnEvalCtx&)
+                                                              const ColumnEvalCtx& ctx)
                                                 -> std::expected<ComputedColumn, std::string> {
-                          auto col =
-                              eval_cumsum_cumprod_column(call, input, call.callee == "cumprod");
-                          if (!col) {
-                              return std::unexpected(col.error());
-                          }
-                          return std::move(*col);
+                          return with_argument_column(
+                              call, input, ctx,
+                              [](const ir::CallExpr& direct, const Table& argument_table) {
+                                  return eval_cumsum_cumprod_column(direct, argument_table,
+                                                                    direct.callee == "cumprod");
+                              });
                       }},
                   });
         m.emplace("cumprod", m.at("cumsum"));
@@ -2168,15 +2200,21 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                                               const Table& input, std::size_t,
                                                               const ColumnEvalCtx& ctx)
                                                 -> std::expected<ComputedColumn, std::string> {
-                          auto res = call.callee == "fill_forward"
-                                         ? eval_fill_forward(call, input, ctx.exec)
-                                         : eval_fill_backward(call, input, ctx.exec);
-                          if (!res) {
-                              return std::unexpected(res.error());
-                          }
-                          return ComputedColumn{
-                              .column = std::move(res->column),
-                              .validity = Nullness::fresh(std::move(res->validity))};
+                          return with_argument_column(
+                              call, input, ctx,
+                              [&](const ir::CallExpr& direct, const Table& argument_table)
+                                  -> std::expected<ComputedColumn, std::string> {
+                                  auto res =
+                                      direct.callee == "fill_forward"
+                                          ? eval_fill_forward(direct, argument_table, ctx.exec)
+                                          : eval_fill_backward(direct, argument_table, ctx.exec);
+                                  if (!res) {
+                                      return std::unexpected(res.error());
+                                  }
+                                  return ComputedColumn{
+                                      .column = std::move(res->column),
+                                      .validity = Nullness::fresh(std::move(res->validity))};
+                              });
                       }},
                   });
         m.emplace("fill_backward", m.at("fill_forward"));

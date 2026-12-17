@@ -83,6 +83,7 @@
 #include <bit>
 #include <cctype>
 #include <charconv>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -837,6 +838,45 @@ auto as_scalar_subquery(const Expr& expr) -> const CallExpr* {
         return nullptr;
     }
     return call;
+}
+
+/// Calls `fn` on each direct subexpression of a row expression: a call's
+/// positional and named arguments, an operator's operands, a parenthesised
+/// expression, and a `case`'s selector, conditions, values and fallback.
+/// Other nodes (tables, blocks, joins, ...) hold no row subexpression.
+template <typename E, typename Fn>
+    requires std::same_as<std::remove_const_t<E>, Expr>
+void for_each_row_child(E& expr, const Fn& fn) {
+    const auto visit = [&](auto& ptr) {
+        if (ptr != nullptr) {
+            fn(*ptr);
+        }
+    };
+    std::visit(
+        [&](auto& node) {
+            using T = std::remove_cvref_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                for (auto& arg : node.args) {
+                    visit(arg);
+                }
+                for (auto& named : node.named_args) {
+                    visit(named.value);
+                }
+            } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+                visit(node.left);
+                visit(node.right);
+            } else if constexpr (std::is_same_v<T, UnaryExpr> || std::is_same_v<T, GroupExpr>) {
+                visit(node.expr);
+            } else if constexpr (std::is_same_v<T, CaseExpr>) {
+                visit(node.selector);
+                for (auto& arm : node.arms) {
+                    visit(arm.condition);
+                    visit(arm.value);
+                }
+                visit(node.else_value);
+            }
+        },
+        expr.node);
 }
 
 }  // namespace
@@ -5676,26 +5716,15 @@ class Lowerer {
         return fold_conjunction(std::move(lowered));
     }
 
-    auto lower_expr_to_ir(const Expr& expr) -> std::expected<ir::Expr, LowerError> {
-        if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
-            // Inside an inlined scalar UDF body, a parameter name resolves to the
-            // (already-lowered) argument expression rather than a column.
-            if (!inline_scopes_.empty()) {
-                const auto& scope = inline_scopes_.back();
-                if (const auto it = scope.find(ident->name); it != scope.end()) {
-                    return it->second;
-                }
-            }
-            // The parser admits a qualified identifier only for an enum member,
-            // and an enum-typed parameter consumes it before this point.
-            if (const auto cut = ident->name.rfind("::"); cut != std::string::npos) {
-                return std::unexpected(LowerError{
-                    .message = "'" + ident->name + "' is a " + ident->name.substr(0, cut) +
-                               " value; it can only be passed to a " + ident->name.substr(0, cut) +
-                               " parameter"});
-            }
-            return ir::Expr{.node = ir::ColumnRef{.name = ident->name, .lexical = ident->lexical}};
-        }
+    /// Lowers the structural nodes of a row expression -- literals,
+    /// operators, `case`, parentheses -- with `child` lowering each operand:
+    /// the row lowering passes itself, and an aggregate context passes its
+    /// own, so an expression around an aggregate may take every shape a row
+    /// expression may. None for any other node.
+    static auto lower_structural(
+        const Expr& expr,
+        const std::function<std::expected<ir::Expr, LowerError>(const Expr&)>& child)
+        -> std::optional<std::expected<ir::Expr, LowerError>> {
         if (const auto* literal = std::get_if<LiteralExpr>(&expr.node)) {
             if (const auto* int_value = std::get_if<std::int64_t>(&literal->value)) {
                 return ir::Expr{.node = ir::Literal{.value = *int_value}};
@@ -5728,12 +5757,12 @@ class Lowerer {
             lowered.callee = "__case";
             lowered.args.reserve((case_expr->arms.size() * 2) + 1);
             for (const auto& arm : case_expr->arms) {
-                auto condition = lower_expr_to_ir(*arm.condition);
+                auto condition = child(*arm.condition);
                 if (!condition.has_value()) {
                     return std::unexpected(condition.error());
                 }
                 if (case_expr->selector != nullptr) {
-                    auto selector = lower_expr_to_ir(*case_expr->selector);
+                    auto selector = child(*case_expr->selector);
                     if (!selector.has_value()) {
                         return std::unexpected(selector.error());
                     }
@@ -5743,19 +5772,107 @@ class Lowerer {
                                      .left = ir::make_expr_ptr(std::move(selector.value())),
                                      .right = ir::make_expr_ptr(std::move(condition.value()))}};
                 }
-                auto value = lower_expr_to_ir(*arm.value);
+                auto value = child(*arm.value);
                 if (!value.has_value()) {
                     return std::unexpected(value.error());
                 }
                 lowered.args.push_back(ir::make_expr_ptr(std::move(condition.value())));
                 lowered.args.push_back(ir::make_expr_ptr(std::move(value.value())));
             }
-            auto fallback = lower_expr_to_ir(*case_expr->else_value);
+            auto fallback = child(*case_expr->else_value);
             if (!fallback.has_value()) {
                 return std::unexpected(fallback.error());
             }
             lowered.args.push_back(ir::make_expr_ptr(std::move(fallback.value())));
             return ir::Expr{.node = std::move(lowered)};
+        }
+        if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
+            auto left = child(*binary->left);
+            if (!left.has_value()) {
+                return std::unexpected(left.error());
+            }
+            auto right = child(*binary->right);
+            if (!right.has_value()) {
+                return std::unexpected(right.error());
+            }
+            const auto lhs = ir::make_expr_ptr(std::move(left.value()));
+            const auto rhs = ir::make_expr_ptr(std::move(right.value()));
+            if (is_compare_op(binary->op)) {
+                return ir::Expr{.node = ir::CompareExpr{
+                                    .op = to_compare_op(binary->op), .left = lhs, .right = rhs}};
+            }
+            if (binary->op == BinaryOp::And || binary->op == BinaryOp::Or) {
+                return ir::Expr{.node = ir::LogicalExpr{.op = binary->op == BinaryOp::And
+                                                                  ? ir::LogicalOp::And
+                                                                  : ir::LogicalOp::Or,
+                                                        .left = lhs,
+                                                        .right = rhs}};
+            }
+            auto op = to_arithmetic_op(binary->op);
+            if (!op.has_value()) {
+                return std::unexpected(
+                    LowerError{.message = "unsupported binary operator in expression"});
+            }
+            return ir::Expr{.node = ir::BinaryExpr{.op = op.value(), .left = lhs, .right = rhs}};
+        }
+        if (const auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
+            auto operand = child(*unary->expr);
+            if (!operand.has_value()) {
+                return std::unexpected(operand.error());
+            }
+            const auto operand_ptr = ir::make_expr_ptr(std::move(operand.value()));
+            if (unary->op == UnaryOp::Not) {
+                return ir::Expr{.node = ir::LogicalExpr{.op = ir::LogicalOp::Not,
+                                                        .left = operand_ptr,
+                                                        .right = nullptr}};
+            }
+            if (unary->op == UnaryOp::IsNull || unary->op == UnaryOp::IsNotNull) {
+                return ir::Expr{.node = ir::IsNullExpr{.operand = operand_ptr,
+                                                       .negated = unary->op == UnaryOp::IsNotNull}};
+            }
+            if (unary->op == UnaryOp::Negate) {
+                // No dedicated IR negate node: lower `-x` as `0 - x`. Negation
+                // of a numeric literal is already folded away in the parser, so
+                // this path handles columns and compound expressions, where the
+                // integer zero promotes to the operand's type as needed.
+                auto zero =
+                    ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}});
+                return ir::Expr{.node = ir::BinaryExpr{.op = ir::ArithmeticOp::Sub,
+                                                       .left = std::move(zero),
+                                                       .right = operand_ptr}};
+            }
+            return std::unexpected(
+                LowerError{.message = "unsupported unary operator in expression"});
+        }
+        if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
+            return child(*group->expr);
+        }
+        return std::nullopt;
+    }
+
+    auto lower_expr_to_ir(const Expr& expr) -> std::expected<ir::Expr, LowerError> {
+        if (auto lowered = lower_structural(
+                expr, [this](const Expr& operand) { return lower_expr_to_ir(operand); })) {
+            return std::move(*lowered);
+        }
+        if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
+            // Inside an inlined scalar UDF body, a parameter name resolves to the
+            // (already-lowered) argument expression rather than a column.
+            if (!inline_scopes_.empty()) {
+                const auto& scope = inline_scopes_.back();
+                if (const auto it = scope.find(ident->name); it != scope.end()) {
+                    return it->second;
+                }
+            }
+            // The parser admits a qualified identifier only for an enum member,
+            // and an enum-typed parameter consumes it before this point.
+            if (const auto cut = ident->name.rfind("::"); cut != std::string::npos) {
+                return std::unexpected(LowerError{
+                    .message = "'" + ident->name + "' is a " + ident->name.substr(0, cut) +
+                               " value; it can only be passed to a " + ident->name.substr(0, cut) +
+                               " parameter"});
+            }
+            return ir::Expr{.node = ir::ColumnRef{.name = ident->name, .lexical = ident->lexical}};
         }
         if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
             if (call->callee.starts_with("__ibex_nan_high_")) {
@@ -6125,67 +6242,6 @@ class Lowerer {
             }
             return ir::Expr{.node = std::move(lowered_rank)};
         }
-        if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-            auto left = lower_expr_to_ir(*binary->left);
-            if (!left.has_value()) {
-                return std::unexpected(left.error());
-            }
-            auto right = lower_expr_to_ir(*binary->right);
-            if (!right.has_value()) {
-                return std::unexpected(right.error());
-            }
-            const auto lhs = ir::make_expr_ptr(std::move(left.value()));
-            const auto rhs = ir::make_expr_ptr(std::move(right.value()));
-            if (is_compare_op(binary->op)) {
-                return ir::Expr{.node = ir::CompareExpr{
-                                    .op = to_compare_op(binary->op), .left = lhs, .right = rhs}};
-            }
-            if (binary->op == BinaryOp::And || binary->op == BinaryOp::Or) {
-                return ir::Expr{.node = ir::LogicalExpr{.op = binary->op == BinaryOp::And
-                                                                  ? ir::LogicalOp::And
-                                                                  : ir::LogicalOp::Or,
-                                                        .left = lhs,
-                                                        .right = rhs}};
-            }
-            auto op = to_arithmetic_op(binary->op);
-            if (!op.has_value()) {
-                return std::unexpected(
-                    LowerError{.message = "unsupported binary operator in expression"});
-            }
-            return ir::Expr{.node = ir::BinaryExpr{.op = op.value(), .left = lhs, .right = rhs}};
-        }
-        if (const auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
-            auto operand = lower_expr_to_ir(*unary->expr);
-            if (!operand.has_value()) {
-                return std::unexpected(operand.error());
-            }
-            const auto operand_ptr = ir::make_expr_ptr(std::move(operand.value()));
-            if (unary->op == UnaryOp::Not) {
-                return ir::Expr{.node = ir::LogicalExpr{.op = ir::LogicalOp::Not,
-                                                        .left = operand_ptr,
-                                                        .right = nullptr}};
-            }
-            if (unary->op == UnaryOp::IsNull || unary->op == UnaryOp::IsNotNull) {
-                return ir::Expr{.node = ir::IsNullExpr{.operand = operand_ptr,
-                                                       .negated = unary->op == UnaryOp::IsNotNull}};
-            }
-            if (unary->op == UnaryOp::Negate) {
-                // No dedicated IR negate node: lower `-x` as `0 - x`. Negation
-                // of a numeric literal is already folded away in the parser, so
-                // this path handles columns and compound expressions, where the
-                // integer zero promotes to the operand's type as needed.
-                auto zero =
-                    ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}});
-                return ir::Expr{.node = ir::BinaryExpr{.op = ir::ArithmeticOp::Sub,
-                                                       .left = std::move(zero),
-                                                       .right = operand_ptr}};
-            }
-            return std::unexpected(
-                LowerError{.message = "unsupported unary operator in expression"});
-        }
-        if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
-            return lower_expr_to_ir(*group->expr);
-        }
         if (std::holds_alternative<ArrayLiteralExpr>(expr.node)) {
             return std::unexpected(LowerError{
                 .message = "a list literal is only valid as a Table column, a let-bound list, or "
@@ -6279,24 +6335,6 @@ class Lowerer {
                 return std::unexpected(LowerError{
                     .message = "non-aggregate column in aggregate expression: " + ident->name,
                 });
-            }
-            if (const auto* literal = std::get_if<LiteralExpr>(&expr.node)) {
-                if (const auto* int_value = std::get_if<std::int64_t>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *int_value}};
-                }
-                if (const auto* double_value = std::get_if<double>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *double_value}};
-                }
-                if (const auto* str_value = std::get_if<std::string>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *str_value}};
-                }
-                if (const auto* dec_value = std::get_if<DecimalValue>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *dec_value}};
-                }
-                if (const auto* null_value = std::get_if<NullScalar>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *null_value}};
-                }
-                return std::unexpected(LowerError{.message = "unsupported literal in expression"});
             }
             if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
                 auto func = ir::aggregate_func(call->callee);
@@ -6490,29 +6528,8 @@ class Lowerer {
                 temp_columns[alias] = true;
                 return ir::Expr{.node = ir::ColumnRef{.name = alias}};
             }
-            if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-                auto left = lower_agg_expr(*binary->left);
-                if (!left.has_value()) {
-                    return std::unexpected(left.error());
-                }
-                auto right = lower_agg_expr(*binary->right);
-                if (!right.has_value()) {
-                    return std::unexpected(right.error());
-                }
-                auto op = to_arithmetic_op(binary->op);
-                if (!op.has_value()) {
-                    return std::unexpected(
-                        LowerError{.message = "unsupported binary operator in expression"});
-                }
-                ir::BinaryExpr bin{
-                    .op = op.value(),
-                    .left = ir::make_expr_ptr(std::move(left.value())),
-                    .right = ir::make_expr_ptr(std::move(right.value())),
-                };
-                return ir::Expr{.node = std::move(bin)};
-            }
-            if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
-                return lower_agg_expr(*group->expr);
+            if (auto structural = lower_structural(expr, lower_agg_expr)) {
+                return std::move(*structural);
             }
             return std::unexpected(LowerError{.message = "unsupported aggregate expression"});
         };
@@ -6786,20 +6803,12 @@ class Lowerer {
             if (aggregate_udf_body(call->callee) != nullptr) {
                 return true;
             }
-            return std::ranges::any_of(
-                call->args, [&](const auto& arg) { return expr_contains_builtin_aggregate(*arg); });
         }
-        if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-            return expr_contains_builtin_aggregate(*binary->left) ||
-                   expr_contains_builtin_aggregate(*binary->right);
-        }
-        if (const auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
-            return expr_contains_builtin_aggregate(*unary->expr);
-        }
-        if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
-            return expr_contains_builtin_aggregate(*group->expr);
-        }
-        return false;
+        bool found = false;
+        for_each_row_child(expr, [&](const Expr& child) {
+            found = found || expr_contains_builtin_aggregate(child);
+        });
+        return found;
     }
 
     /// Why a `select` + `by` with no aggregate field is an error: each field
@@ -6849,27 +6858,11 @@ class Lowerer {
     // place. Idempotent — a `rolling_*` callee is not itself an aggregate name —
     // so it is safe even if the same AST is lowered more than once.
     void rewrite_aggregates_to_rolling(Expr& expr) const {
-        if (auto* call = std::get_if<CallExpr>(&expr.node)) {
-            if (ir::aggregate_func(call->callee).has_value()) {
-                call->callee = "rolling_" + call->callee;
-            }
-            for (auto& arg : call->args) {
-                rewrite_aggregates_to_rolling(*arg);
-            }
-            return;
+        if (auto* call = std::get_if<CallExpr>(&expr.node);
+            call != nullptr && ir::aggregate_func(call->callee).has_value()) {
+            call->callee = "rolling_" + call->callee;
         }
-        if (auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-            rewrite_aggregates_to_rolling(*binary->left);
-            rewrite_aggregates_to_rolling(*binary->right);
-            return;
-        }
-        if (auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
-            rewrite_aggregates_to_rolling(*unary->expr);
-            return;
-        }
-        if (auto* group = std::get_if<GroupExpr>(&expr.node)) {
-            rewrite_aggregates_to_rolling(*group->expr);
-        }
+        for_each_row_child(expr, [&](Expr& child) { rewrite_aggregates_to_rolling(child); });
     }
 
     /// `group_keys`: the `by` keys. Resample emits them (after the time index)
@@ -6927,27 +6920,8 @@ class Lowerer {
 
         std::function<std::expected<ir::Expr, LowerError>(const Expr&)> lower_agg_expr;
         lower_agg_expr = [&](const Expr& expr) -> std::expected<ir::Expr, LowerError> {
-            if (std::holds_alternative<LiteralExpr>(expr.node)) {
-                return lower_expr_to_ir(expr);
-            }
-            if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
-                return lower_agg_expr(*group->expr);
-            }
-            if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-                auto left = lower_agg_expr(*binary->left);
-                if (!left)
-                    return std::unexpected(left.error());
-                auto right = lower_agg_expr(*binary->right);
-                if (!right)
-                    return std::unexpected(right.error());
-                auto op = to_arithmetic_op(binary->op);
-                if (!op)
-                    return std::unexpected(LowerError{
-                        .message = "unsupported binary operator in resample expression"});
-                return ir::Expr{.node =
-                                    ir::BinaryExpr{.op = *op,
-                                                   .left = ir::make_expr_ptr(std::move(*left)),
-                                                   .right = ir::make_expr_ptr(std::move(*right))}};
+            if (auto structural = lower_structural(expr, lower_agg_expr)) {
+                return std::move(*structural);
             }
             const auto* call = std::get_if<CallExpr>(&expr.node);
             if (call != nullptr && !ir::aggregate_func(call->callee).has_value() &&
@@ -6966,9 +6940,8 @@ class Lowerer {
             }
             if (call == nullptr || !ir::aggregate_func(call->callee).has_value()) {
                 return std::unexpected(
-                    LowerError{.message = "resample select: aggregate expressions may contain only "
-                                          "aggregate calls, scalar calls, arithmetic, and "
-                                          "literals"});
+                    LowerError{.message = "resample select: each field must be an expression over "
+                                          "aggregate calls, scalar calls and literals"});
             }
             const auto func = *ir::aggregate_func(call->callee);
             const std::string alias = make_temp();

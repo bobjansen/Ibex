@@ -1,0 +1,7 @@
+// Group 1's sum reads the poisoned y (x == 2), so it is poisoned; the
+// expression around it reads it only where the rest does not decide
+// (SPEC.md 2.7). Group 2 reads no poison.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }
+    [update { y = case { x == 2 => panic("enclosed y"), else => x * 10 } }];
+t[select { a = false && sum(y) > 0, b = sum(y) > 0 && min(x) > 2,
+    c = case { min(x) > 2 => sum(y), else => 0 } }, by g][order { g asc }];

@@ -1,0 +1,7 @@
+// The windows of x == 2 and x == 3 hold the poisoned y; each windowed sum
+// runs first, and the expression around it then reads it row by row
+// (SPEC.md 2.7), only where the rest does not decide.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }, "ts")
+    [update { y = case { x == 2 => panic("enclosed y"), else => x * 10 } }];
+t[window 2ns, update { a = false && sum(y) > 0, b = case { x > 3 => sum(y), else => 0 },
+    c = sum(y) > 0 && x > 3 }][select { x, a, b, c }][order { x asc }];

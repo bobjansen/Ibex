@@ -1453,9 +1453,13 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
 // null where none can appear (a predicate a range-native or scan-pushdown gate
 // admitted: both refuse an extern call). It is required, not defaulted: a
 // caller that dropped it made `t[filter f(x)]` fail with "unknown function".
+/// `window`: an enclosing `window` clause, for a rolling call in a boolean
+/// field (`rolling_sum(x) > 0` in value position).
 [[nodiscard]] auto compute_mask(const ir::Expr& expr, const PredicateInput& input,
                                 const ScalarRegistry* scalars, RowRange rows,
-                                const ExternRegistry* externs) -> std::expected<Mask, std::string>;
+                                const ExternRegistry* externs,
+                                std::optional<ir::Duration> window = std::nullopt,
+                                bool window_aligned = false) -> std::expected<Mask, std::string>;
 [[nodiscard]] auto compute_mask(const ir::Expr& expr, const Table& table,
                                 const ScalarRegistry* scalars, RowRange rows,
                                 const ExternRegistry* externs) -> std::expected<Mask, std::string>;
@@ -2229,6 +2233,31 @@ enum class FloatCleanMode : std::uint8_t {
 [[nodiscard]] auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
                                         const ColumnEvalCtx& ctx, ComputedColumn& field)
     -> std::expected<void, std::string>;
+/// `fields` with each poison-carrying field in its stages
+/// (`ir::stage_ordered_calls`): an order-dependent call's argument, the call,
+/// then the enclosing expression, each an ordinary field; `grouped`, a nested
+/// aggregate call too. The hidden stage
+/// columns' names are appended to `hidden`, to be dropped after the update.
+[[nodiscard]] auto stage_carrying_fields(const std::vector<ir::FieldSpec>& fields,
+                                         std::vector<std::string>& hidden, bool grouped)
+    -> std::vector<ir::FieldSpec>;
+/// A guarded or windowed `update` whose poison-carrying fields have
+/// order-dependent calls (`ir::stage_ordered_calls_ahead`): the stages ahead
+/// run on `input` as an ordinary carrying update with the same keys, and the
+/// result holds `input` with their columns and an update of each field's
+/// last stage, under the same guard. None when no field stages ahead.
+struct StagedUpdate {
+    Table input;
+    ir::UpdateNode rest;
+    std::vector<std::string> hidden;
+};
+[[nodiscard]] auto run_stages_ahead(const Table& input, const ir::UpdateNode& update, bool windowed,
+                                    const ScalarRegistry* scalars, const ExternRegistry* externs,
+                                    const ExecutionContext& exec)
+    -> std::expected<std::optional<StagedUpdate>, std::string>;
+/// `table` without the columns named in `hidden`.
+[[nodiscard]] auto drop_hidden_columns(const Table& table, const std::vector<std::string>& hidden)
+    -> std::expected<Table, std::string>;
 /// The enclosing `window` clause of a field, for `spread_rows`.
 struct WindowClause {
     std::int64_t nanos = 0;

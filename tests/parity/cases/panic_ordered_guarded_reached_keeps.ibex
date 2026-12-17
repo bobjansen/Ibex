@@ -1,0 +1,5 @@
+// The guard does not take x == 2, but cumsum on x == 3, which it takes,
+// reads it: the call runs over the full table.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }
+    [update { y = case { x == 2 => panic("ordered y"), else => x * 10 } }];
+t[where x != 2 update { cs = cumsum(case { x == 3 => 0, else => y }) }][filter x == 3][select { x, cs }];

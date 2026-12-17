@@ -1,0 +1,4 @@
+// The calls read poison, but no row keeps a poisoned value: the results are
+// projected away, and y's poisoned row is filtered out.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] };
+t[update { y = case { x == 2 => panic("ordered y"), else => x * 10 }, cs = cumsum(case { x == 3 => 0, else => y }), cp = cumprod(case { x == 3 => 0, else => y }), lg = lag(case { x == 3 => 0, else => y }, 1, default = 0), ld = lead(case { x == 3 => 0, else => y }, 1, default = 0), ff = fill_forward(case { x == 3 => 0, else => y }), fb = fill_backward(case { x == 3 => 0, else => y }), e = cumsum(case { x == 3 => 0, else => y }) * 2 }][filter x != 2][select { x }][order { x asc }];

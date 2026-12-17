@@ -4528,7 +4528,15 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
         }
     }
     const std::size_t rows = output.rows();
-    for (const auto& field : fields) {
+    // A poison-carrying field with order-dependent calls runs in stages.
+    std::vector<std::string> hidden;
+    std::vector<ir::FieldSpec> staged;
+    const bool carrying =
+        std::ranges::any_of(fields, [](const ir::FieldSpec& field) { return field.carry_poison; });
+    if (carrying) {
+        staged = stage_carrying_fields(fields, hidden, false);
+    }
+    for (const auto& field : carrying ? staged : fields) {
         if (const auto* rank = std::get_if<ir::RankExpr>(&field.expr.node)) {
             auto res = evaluate_rank_column(output, *rank, {}, exec);
             if (!res) {
@@ -4577,6 +4585,13 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
             return std::unexpected(col.error());
         }
         add_computed_column(output, field.alias, std::move(*col));
+    }
+    if (!hidden.empty()) {
+        auto dropped = drop_hidden_columns(output, hidden);
+        if (!dropped) {
+            return std::unexpected(std::move(dropped.error()));
+        }
+        output = std::move(*dropped);
     }
     // A field that writes a sort key's values in place invalidates it as a key
     // even though the column stays present (the overwrite rule); the time index
@@ -5998,6 +6013,23 @@ auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
 auto apply_guarded_update(Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
                           const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
+    // Order-dependent calls are evaluated over the full table (SPEC.md 5.3):
+    // they run first, and the guarded fields read their columns.
+    {
+        auto staged = run_stages_ahead(input, update, false, scalars, externs, exec);
+        if (!staged) {
+            return std::unexpected(std::move(staged.error()));
+        }
+        if (staged->has_value()) {
+            auto& [staged_input, rest, hidden] = **staged;
+            auto output =
+                apply_guarded_update(std::move(staged_input), rest, scalars, externs, exec);
+            if (!output) {
+                return output;
+            }
+            return drop_hidden_columns(*output, hidden);
+        }
+    }
     // A field marks the update carrying only because it holds a `panic`.
     // When nothing else can bring poison (no row state, no poison in what the
     // guard and fields read or in the old cells a rejected row keeps, no

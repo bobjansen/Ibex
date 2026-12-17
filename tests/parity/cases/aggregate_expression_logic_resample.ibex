@@ -1,0 +1,5 @@
+// As aggregate_expression_logic_by, per 2ns bucket: [0, 2) holds x 1,
+// [2, 4) x 2 and 3, [4, 6) x 4.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [10, 20, 30, 40] }, "ts");
+t[resample 2ns, select { m = min(x), gt = sum(y) > 30, both = sum(y) > 30 && min(x) > 2,
+    c = case { sum(y) > 30 => 1, else => 0 } }][select { m, gt, both, c }][order { m asc }];

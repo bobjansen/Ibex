@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <string>
 #include <string_view>
@@ -500,6 +501,105 @@ auto hoist_aggregate_arguments(Expr expr, const std::function<std::string(std::s
 
 namespace {
 
+auto is_ordered_call(const CallExpr& call) -> bool {
+    const auto* info = builtin_function_info(call.callee);
+    return info != nullptr && info->ordered_poison != OrderedPoison::Collect;
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto stage_in_place(Expr& expr, bool top, const std::function<std::string(std::size_t)>& name,
+                    std::vector<FieldSpec>& stages, bool carry, bool aggregates, bool rolling)
+    -> bool {
+    const auto stage = [&](Expr value) {
+        std::string column = name(stages.size());
+        stages.push_back(
+            FieldSpec{.alias = column, .expr = std::move(value), .carry_poison = carry});
+        return make_expr_ptr(Expr{.node = ColumnRef{.name = std::move(column)}});
+    };
+    const auto visit = [&](ExprPtr& child) {
+        return child == nullptr ||
+               stage_in_place(*child, false, name, stages, carry, aggregates, rolling);
+    };
+    return std::visit(
+        [&](auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                if (is_aggregate_callee(node.callee) || is_rolling_func(node.callee)) {
+                    // Its arguments are its own (`spread_rows`). A group's
+                    // aggregate, or a rolling call outside a `window` clause,
+                    // runs as a field of its own, and the expression around
+                    // it reads its column.
+                    if (!top && ((aggregates && is_aggregate_callee(node.callee)) ||
+                                 (rolling && is_rolling_func(node.callee)))) {
+                        expr = std::move(*stage(std::move(expr)));
+                    }
+                    return true;
+                }
+                if (!is_ordered_call(node)) {
+                    return std::ranges::all_of(node.args, visit) &&
+                           std::ranges::all_of(node.named_args,
+                                               [&](NamedArg& named) { return visit(named.value); });
+                }
+                if (node.args.empty() || node.args.front() == nullptr) {
+                    return true;
+                }
+                // Evaluate the argument; its own ordered calls first.
+                if (!visit(node.args.front())) {
+                    return false;
+                }
+                const Expr& argument = *node.args.front();
+                if (!std::holds_alternative<ColumnRef>(argument.node)) {
+                    if (!is_row_local_update_expr(argument) || contains_aggregate_call(argument)) {
+                        return false;
+                    }
+                    node.args.front() = stage(argument);
+                }
+                // Apply the call; the enclosing expression reads its column.
+                if (!top) {
+                    expr = std::move(*stage(std::move(expr)));
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                return visit(node.left) && visit(node.right);
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return visit(node.operand);
+            } else {
+                return true;
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+namespace {
+
+/// `field` in stages; `keep_top`: an order-dependent call at the top stays
+/// in the last stage rather than in a stage of its own.
+auto stage_field(const FieldSpec& field, const std::function<std::string(std::size_t)>& name,
+                 bool keep_top, bool aggregates, bool rolling) -> std::vector<FieldSpec> {
+    std::vector<FieldSpec> stages;
+    FieldSpec last = field;
+    if (!stage_in_place(last.expr, keep_top, name, stages, field.carry_poison, aggregates,
+                        rolling) ||
+        stages.empty()) {
+        return {field};
+    }
+    stages.push_back(std::move(last));
+    return stages;
+}
+
+}  // namespace
+
+auto stage_ordered_calls(const FieldSpec& field,
+                         const std::function<std::string(std::size_t)>& name, bool aggregates)
+    -> std::vector<FieldSpec> {
+    return stage_field(field, name, true, aggregates, true);
+}
+
+namespace {
+
 auto carries_row_poison(const Node& node) -> bool;
 
 }  // namespace
@@ -549,7 +649,8 @@ struct UpdateFieldPoison {
 };
 
 /// `windowed`: the field runs over each row's window (a `window` clause).
-auto classify_update_field(const UpdateNode& update, const FieldSpec& field, bool windowed)
+/// One field (or stage) of `update`, `guarded` as its `case` form.
+auto classify_field(const UpdateNode& update, const FieldSpec& field, bool windowed, bool guarded)
     -> UpdateFieldPoison {
     const bool grouped = !update.group_by().empty();
     // A grouped field's hoistable aggregate arguments are computed first,
@@ -557,7 +658,7 @@ auto classify_update_field(const UpdateNode& update, const FieldSpec& field, boo
     // (`grouped_update_carrying_poison`), so the field is classified as if
     // they were columns, and a `panic` left in it is one not hoisted.
     // A guarded field is `case { guard => expr, else => alias }`.
-    const Expr expr = guarded_field_expr(update, field);
+    const Expr expr = guarded ? guarded_field_expr(update, field) : field.expr;
     std::vector<Expr> hoisted;
     const Expr classified =
         grouped && !windowed
@@ -610,21 +711,85 @@ auto classify_update_field(const UpdateNode& update, const FieldSpec& field, boo
             .collects_panic = collects_panic};
 }
 
+auto merge_stages(UpdateFieldPoison out, const UpdateFieldPoison& part) -> UpdateFieldPoison {
+    out.passes_on = out.passes_on && part.passes_on;
+    out.makes_poison = out.makes_poison || part.makes_poison;
+    out.hoisted_panic = out.hoisted_panic || part.hoisted_panic;
+    out.collects_panic = out.collects_panic || part.collects_panic;
+    return out;
+}
+
+auto stage_name(std::size_t index) -> std::string {
+    return "\x1f"
+           "ordered_" +
+           std::to_string(index);
+}
+
+/// `field`'s classification: an order-dependent call runs in stages, each an
+/// ordinary field (`stage_ordered_calls`, as the runtime runs them), and the
+/// field passes poison on when every stage does. Under a guard or `window`
+/// clause the stages ahead are unguarded and unwindowed.
+auto classify_update_field(const UpdateNode& update, const FieldSpec& field, bool windowed)
+    -> UpdateFieldPoison {
+    const bool guarded = update.guard() != nullptr;
+    if (!windowed && !guarded) {
+        const auto stages = stage_ordered_calls(field, stage_name, !update.group_by().empty());
+        if (stages.size() > 1) {
+            UpdateFieldPoison out{.passes_on = true};
+            for (const auto& stage : stages) {
+                out = merge_stages(out, classify_field(update, stage, false, false));
+            }
+            return out;
+        }
+        return classify_field(update, field, false, false);
+    }
+    UpdateFieldPoison out{.passes_on = true};
+    const FieldSpec* current = &field;
+    std::optional<StagedAhead> ahead;
+    const auto& fields = update.fields();
+    if (!fields.empty() && &field >= fields.data() && &field < fields.data() + fields.size()) {
+        const auto index = static_cast<std::size_t>(&field - fields.data());
+        ahead = stage_ordered_calls_ahead(update, index, windowed, stage_name);
+        if (ahead) {
+            for (const auto& stage : ahead->ahead) {
+                out = merge_stages(out, classify_field(update, stage, false, false));
+            }
+            current = &ahead->last;
+        }
+    }
+    // In a window, rolling calls below the top run in the window, and the
+    // expression around them after it, row-locally.
+    if (windowed) {
+        const auto stages = stage_window_calls(update, *current, stage_name);
+        if (stages.size() > 1) {
+            for (std::size_t index = 0; index + 1 < stages.size(); ++index) {
+                out = merge_stages(out, classify_field(update, stages[index], true, false));
+            }
+            return merge_stages(out, classify_field(update, stages.back(), false, false));
+        }
+    }
+    return merge_stages(out, classify_field(update, *current, windowed, guarded));
+}
+
 /// Whether the forward pass decides `update`'s poison policy: any unguarded
 /// update (row-local, grouped, with order-dependent calls or tuple fields,
 /// or under a `window` clause), and a guarded one whose guard and fields
 /// run on any subset of rows: each field is its `case` form
 /// (`guarded_field_expr`) over the snapshot the guard reads, and the runtime
 /// runs it on the matched rows alone (`guarded_update_carrying_poison`).
-auto forward_update(const UpdateNode& update, bool /*windowed*/) -> bool {
+auto forward_update(const UpdateNode& update, bool windowed) -> bool {
     if (update.guard() == nullptr) {
         return true;
     }
     return update.group_by().empty() && update.tuple_fields().empty() &&
            is_subset_evaluable_expr(*update.guard()) &&
-           std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
-               return is_subset_evaluable_expr(field.expr);
-           });
+           std::ranges::all_of(
+               std::views::iota(std::size_t{0}, update.fields().size()), [&](std::size_t index) {
+                   const auto staged =
+                       stage_ordered_calls_ahead(update, index, windowed, stage_name);
+                   return is_subset_evaluable_expr(staged ? staged->last.expr
+                                                          : update.fields()[index].expr);
+               });
 }
 
 /// The field of `update` before field `index` whose value a read of `name`
@@ -675,6 +840,69 @@ auto blocked_by_readers(const UpdateNode& update, bool windowed) -> std::vector<
 }
 
 }  // namespace
+
+auto stage_window_calls(const UpdateNode& update, const FieldSpec& field,
+                        const std::function<std::string(std::size_t)>& name)
+    -> std::vector<FieldSpec> {
+    if (update.guard() != nullptr || !update.tuple_fields().empty()) {
+        return {field};
+    }
+    auto stages = stage_field(field, name, true, false, true);
+    if (stages.size() < 2) {
+        return {field};
+    }
+    const auto is_rolling_stage = [](const FieldSpec& stage) {
+        const auto* call = std::get_if<CallExpr>(&stage.expr.node);
+        return call != nullptr && is_rolling_func(call->callee);
+    };
+    if (!std::ranges::all_of(stages.begin(), stages.end() - 1, is_rolling_stage)) {
+        return {field};
+    }
+    const Expr& last = stages.back().expr;
+    if (!is_row_local_update_expr(last) || contains_aggregate_call(last)) {
+        return {field};
+    }
+    std::vector<ColumnRef> refs;
+    collect_expr_columns(last, refs);
+    for (const auto& ref : refs) {
+        if (!ref.lexical && ref.name != field.alias &&
+            std::ranges::any_of(update.fields(),
+                                [&](const FieldSpec& other) { return other.alias == ref.name; })) {
+            return {field};
+        }
+    }
+    return stages;
+}
+
+auto stage_ordered_calls_ahead(const UpdateNode& update, std::size_t index, bool windowed,
+                               const std::function<std::string(std::size_t)>& name)
+    -> std::optional<StagedAhead> {
+    if (update.guard() == nullptr && !windowed) {
+        return std::nullopt;
+    }
+    if (!update.tuple_fields().empty() || index >= update.fields().size()) {
+        return std::nullopt;
+    }
+    // Every order-dependent call runs ahead, the one at the top too: the
+    // update itself reads the calls' columns.
+    auto stages = stage_field(update.fields()[index], name, false, false, false);
+    if (stages.size() < 2) {
+        return std::nullopt;
+    }
+    StagedAhead out{.ahead = {}, .last = std::move(stages.back())};
+    stages.pop_back();
+    for (const auto& stage : stages) {
+        std::vector<ColumnRef> refs;
+        collect_expr_columns(stage.expr, refs);
+        for (const auto& ref : refs) {
+            if (!ref.lexical && earlier_writer(update, index, ref.name).has_value()) {
+                return std::nullopt;
+            }
+        }
+    }
+    out.ahead = std::move(stages);
+    return out;
+}
 
 auto update_collects_panic(const UpdateNode& update) -> bool {
     const bool holds = (update.guard() != nullptr && contains_panic(*update.guard())) ||

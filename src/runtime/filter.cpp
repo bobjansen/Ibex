@@ -2268,17 +2268,20 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                 }
                 // A scalar call (abs, sqrt, casts, round, pmin/pmax, date
                 // parts, case, a template, an extern): the field evaluator
-                // applies it over its argument columns, range-aware.
+                // applies it over its argument columns, range-aware. Its
+                // poison stays on its rows, as a column's does: the filter
+                // decides whether a row reads it (a predicate that does not
+                // pass poison on has it collected below by the plan).
                 const Table* table = input.table();
                 if (table == nullptr) {
                     return std::unexpected(node.callee +
                                            ": requires whole-table predicate evaluation");
                 }
-                auto col = evaluate_field(expr, *table, rows,
-                                          ColumnEvalCtx{.scalars = scalars,
-                                                        .externs = externs,
-                                                        .window = window,
-                                                        .window_aligned = window_aligned});
+                auto col = evaluate_field_carrying(expr, *table, rows,
+                                                   ColumnEvalCtx{.scalars = scalars,
+                                                                 .externs = externs,
+                                                                 .window = window,
+                                                                 .window_aligned = window_aligned});
                 if (!col) {
                     return std::unexpected(col.error());
                 }

@@ -842,6 +842,39 @@ auto blocked_by_readers(const UpdateNode& update, bool windowed) -> std::vector<
 
 }  // namespace
 
+auto stage_filter_predicate(const Expr& predicate,
+                            const std::function<std::string(std::size_t)>& name)
+    -> std::vector<FieldSpec> {
+    auto stages = stage_field(FieldSpec{.alias = {}, .expr = predicate, .carry_poison = true}, name,
+                              false, false, true);
+    if (stages.size() < 2) {
+        return {};
+    }
+    return stages;
+}
+
+auto filter_predicate_passes_on(const Expr& predicate) -> bool {
+    const auto passing = [](const Expr& expr) {
+        const auto rule = field_poison_rule(expr);
+        return rule == FieldPoisonRule::Transparent || rule == FieldPoisonRule::Inspecting ||
+               rule == FieldPoisonRule::Nested;
+    };
+    if (passing(predicate)) {
+        return true;
+    }
+    const auto stages = stage_filter_predicate(
+        predicate, [](std::size_t index) { return "\x1fordered_" + std::to_string(index); });
+    if (stages.empty() || !passing(stages.back().expr) ||
+        !is_row_local_update_expr(stages.back().expr)) {
+        return false;
+    }
+    const UpdateNode update(NodeId{0}, {});
+    return std::all_of(stages.begin(), stages.end() - 1, [&](const FieldSpec& stage) {
+        const auto part = classify_field(update, stage, false, false);
+        return part.passes_on && !part.collects_panic;
+    });
+}
+
 auto stage_window_calls(const UpdateNode& update, const FieldSpec& field,
                         const std::function<std::string(std::size_t)>& name)
     -> std::vector<FieldSpec> {
@@ -1282,9 +1315,21 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
         }
         case NodeKind::Filter: {
             const auto& predicate = node_cast<FilterNode>(node).predicate();
-            const auto rule = field_poison_rule(predicate);
-            if (rule != FieldPoisonRule::Transparent && rule != FieldPoisonRule::Inspecting &&
-                rule != FieldPoisonRule::Nested) {
+            if (!filter_predicate_passes_on(predicate)) {
+                std::vector<ColumnRef> refs;
+                collect_expr_columns(predicate, refs);
+                poisoned_reads(refs, input, before);
+            }
+            break;
+        }
+        case NodeKind::FilterHead:
+        case NodeKind::FilterTail: {
+            // As a filter: a predicate that does not pass poison on collects
+            // what it reads first.
+            const Expr& predicate = node.kind() == NodeKind::FilterHead
+                                        ? node_cast<FilterHeadNode>(node).predicate()
+                                        : node_cast<FilterTailNode>(node).predicate();
+            if (!filter_predicate_passes_on(predicate)) {
                 std::vector<ColumnRef> refs;
                 collect_expr_columns(predicate, refs);
                 poisoned_reads(refs, input, before);
@@ -1507,10 +1552,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             // does not take it: `x != 2 && y > 0` is false for a row with
             // x == 2 whether or not its y is poisoned.
             auto& filter = node_cast<FilterNode>(node);
-            const auto rule = field_poison_rule(filter.predicate());
-            const bool passes_on = rule == FieldPoisonRule::Transparent ||
-                                   rule == FieldPoisonRule::Inspecting ||
-                                   rule == FieldPoisonRule::Nested;
+            const bool passes_on = filter_predicate_passes_on(filter.predicate());
             std::vector<ColumnRef> refs;
             collect_expr_columns(filter.predicate(), refs);
             filter.set_carry_row_poison(

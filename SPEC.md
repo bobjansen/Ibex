@@ -517,7 +517,9 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     it shifts to for `lag` and `lead`, and for the fills the poisoned row
     and the nulls it would fill. Under `by`, only rows of its group. Under
     `where` or a `window` clause the call still runs over every row (§5.3),
-    so a row the guard takes may read a poisoned row it does not. The
+    so a row the guard takes may read a poisoned row it does not. In a
+    `filter` predicate it runs over every row of the filter's input, before
+    the predicate decides any. The
     expression around the call then reads the call's result. This
     holds when the poisoned column is written by an earlier field of the
     same `update`: in `update { y = case { x == 2 => panic(".."), else => x },

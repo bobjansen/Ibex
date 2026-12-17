@@ -284,6 +284,22 @@ struct StagedAhead {
                                       const std::function<std::string(std::size_t)>& name)
     -> std::vector<FieldSpec>;
 
+/// A filter predicate in stages, as an ungrouped update's field: each
+/// order-dependent or rolling call in it, the one at the top too, a field
+/// `name(i)` computed over every row first (SPEC.md 9.4: such a call reads
+/// its neighbours, not the rows the filter keeps), then the predicate over
+/// their columns, the last stage's expression. `{}` when there is nothing to
+/// stage.
+[[nodiscard]] auto stage_filter_predicate(const Expr& predicate,
+                                          const std::function<std::string(std::size_t)>& name)
+    -> std::vector<FieldSpec>;
+/// Whether a filter keeps a row whose predicate reads poison as a row that
+/// may not exist, rather than collecting what it reads: its predicate's rule
+/// is `Transparent`, `Inspecting` or `Nested`, or its stages
+/// (`stage_filter_predicate`) each pass poison on and the predicate over
+/// them does by such a rule.
+[[nodiscard]] auto filter_predicate_passes_on(const Expr& predicate) -> bool;
+
 [[nodiscard]] auto stage_ordered_calls_ahead(const UpdateNode& update, std::size_t index,
                                              bool windowed,
                                              const std::function<std::string(std::size_t)>& name)

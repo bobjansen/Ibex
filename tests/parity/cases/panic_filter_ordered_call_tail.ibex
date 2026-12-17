@@ -1,0 +1,4 @@
+// A filter fused with tail stages its calls too.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter cumsum(case { x == 2 => 0, else => y }) > 0][tail 1][select { x }];

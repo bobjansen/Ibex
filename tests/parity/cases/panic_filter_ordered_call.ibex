@@ -1,0 +1,6 @@
+// A filter's order-dependent call reads every row, then the predicate
+// reads its result row by row (SPEC.md 9.4), as an update's field would:
+// cumsum's argument never reads the poisoned y (x == 2).
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter cumsum(case { x == 2 => 0, else => y }) > 0][select { x }][order { x asc }];

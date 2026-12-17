@@ -84,9 +84,59 @@ auto evaluate_predicate_carrying(const ir::Expr& predicate, const Table& input,
     return decided;
 }
 
+namespace {
+
+/// `input` with a predicate's order-dependent and rolling calls computed
+/// over every row (`ir::stage_filter_predicate`), as an ungrouped update's
+/// fields that carry their poison, and the predicate over their columns.
+struct StagedPredicate {
+    Table input;
+    ir::Expr predicate;
+    std::vector<std::string> hidden;
+};
+auto stage_predicate_calls(const Table& input, const ir::Expr& predicate, const ColumnEvalCtx& ctx)
+    -> std::expected<std::optional<StagedPredicate>, std::string> {
+    auto stages = ir::stage_filter_predicate(predicate, [](std::size_t index) {
+        return "\x1f"
+               "filter_call_" +
+               std::to_string(index);
+    });
+    if (stages.empty()) {
+        return std::nullopt;
+    }
+    if (ctx.exec == nullptr) {
+        return std::unexpected("filter: no execution context for its order-dependent calls");
+    }
+    StagedPredicate out{.input = {}, .predicate = std::move(stages.back().expr), .hidden = {}};
+    stages.pop_back();
+    out.hidden.reserve(stages.size());
+    for (const auto& stage : stages) {
+        out.hidden.push_back(stage.alias);
+    }
+    auto staged = update_table(input, stages, ctx.scalars, ctx.externs, *ctx.exec);
+    if (!staged) {
+        return std::unexpected(std::move(staged.error()));
+    }
+    out.input = std::move(*staged);
+    return out;
+}
+
+}  // namespace
+
 auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
                                const ColumnEvalCtx& ctx, bool keep)
     -> std::expected<Table, std::string> {
+    auto staged = stage_predicate_calls(input, predicate, ctx);
+    if (!staged) {
+        return std::unexpected(std::move(staged.error()));
+    }
+    if (staged->has_value()) {
+        auto kept = filter_keeping_row_poison((*staged)->input, (*staged)->predicate, ctx, keep);
+        if (!kept) {
+            return kept;
+        }
+        return drop_hidden_columns(*kept, (*staged)->hidden);
+    }
     const std::size_t rows = input.rows();
     auto decided = evaluate_predicate_carrying(predicate, input, ctx);
     if (!decided) {
@@ -136,6 +186,18 @@ auto filter_keeping_row_poison(const Table& input, const ir::Expr& predicate,
 auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicate,
                                     std::size_t count, bool from_end, const ColumnEvalCtx& ctx)
     -> std::expected<Table, std::string> {
+    auto staged = stage_predicate_calls(input, predicate, ctx);
+    if (!staged) {
+        return std::unexpected(std::move(staged.error()));
+    }
+    if (staged->has_value()) {
+        auto kept = filter_limit_evaluating_poison((*staged)->input, (*staged)->predicate, count,
+                                                   from_end, ctx);
+        if (!kept) {
+            return kept;
+        }
+        return drop_hidden_columns(*kept, (*staged)->hidden);
+    }
     const std::size_t rows = input.rows();
     auto decided = evaluate_predicate_carrying(predicate, input, ctx);
     if (!decided) {

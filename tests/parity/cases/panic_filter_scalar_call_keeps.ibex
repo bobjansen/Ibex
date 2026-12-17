@@ -1,0 +1,4 @@
+// x == 3 is false on the row with the poisoned y: abs(y) decides it.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter abs(y) == 10 || x == 3][select { x }];

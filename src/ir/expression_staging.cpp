@@ -29,30 +29,36 @@ auto classify_call(const CallExpr& call, const ExpressionContext& context) -> Ca
     if (call.callee == "__null" && call.args.empty()) {
         return {};  // `null`: a constant
     }
-    const auto kind = fn_kind(call.callee);
-    if (!kind.has_value()) {
-        return {.kind = Kind::WholeInput};  // an extern or plugin: unclassifiable
+    const auto* info = builtin_function_info(call.callee);
+    if (info == nullptr) {
+        // An extern or plugin: unclassifiable.
+        return {.kind = Kind::WholeInput, .in_order = true};
     }
-    switch (*kind) {
+    switch (info->kind) {
         case FnKind::Scalar:
             return {};
         case FnKind::Aggregate:
+            if (context.windowed) {
+                return {.kind = Kind::Staged, .scope = EvaluationScope::Window, .in_order = true};
+            }
             return {.kind = Kind::Staged,
-                    .scope = context.windowed ? EvaluationScope::Window : EvaluationScope::Group};
+                    .scope = EvaluationScope::Group,
+                    .in_order = info->reads_in_order};
         case FnKind::Transform:
             if (is_rolling_func(call.callee)) {
                 return {
                     .kind = Kind::Staged,
-                    .scope = context.windowed ? EvaluationScope::Window : EvaluationScope::Ordered};
+                    .scope = context.windowed ? EvaluationScope::Window : EvaluationScope::Ordered,
+                    .in_order = true};
             }
             if (is_staged_ordered_call(call)) {
-                return {.kind = Kind::Staged, .scope = EvaluationScope::Ordered};
+                return {.kind = Kind::Staged, .scope = EvaluationScope::Ordered, .in_order = true};
             }
-            return {.kind = Kind::WholeInput};
+            return {.kind = Kind::WholeInput, .in_order = true};
         case FnKind::Generator:
-            return {.kind = Kind::WholeInput};
+            return {.kind = Kind::WholeInput, .in_order = true};
     }
-    return {.kind = Kind::WholeInput};
+    return {.kind = Kind::WholeInput, .in_order = true};
 }
 
 namespace {
@@ -69,6 +75,7 @@ void add_needs(const Expr& expr, const ExpressionContext& context, EvaluationNee
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto evaluation = classify_call(node, context);
+                needs.in_order = needs.in_order || evaluation.in_order;
                 if (evaluation.kind == CallEvaluation::Kind::WholeInput) {
                     needs.whole_input = true;
                 } else if (evaluation.kind == CallEvaluation::Kind::Staged) {
@@ -98,6 +105,7 @@ void add_needs(const Expr& expr, const ExpressionContext& context, EvaluationNee
                 child(node.operand);
             } else if constexpr (std::is_same_v<T, RankExpr>) {
                 needs.whole_input = true;
+                needs.in_order = true;
             }
         },
         expr.node);

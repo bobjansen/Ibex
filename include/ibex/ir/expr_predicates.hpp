@@ -85,6 +85,11 @@ struct BuiltinFunctionInfo {
     /// Such a function is only meaningful when the rows are in a meaningful
     /// order, which is what `check_row_order` (runtime/update.cpp) enforces.
     bool order_dependent = false;
+    /// True for an aggregate whose result depends on the order its rows
+    /// arrive in (`first`, `last`, `ewma`), not only on which rows they are.
+    /// Not `order_dependent`: it reads its group or table whole, so it needs
+    /// no row order to be meaningful, but reordering its rows changes it.
+    bool reads_in_order = false;
     /// OneValue and SeveralValues accept a fallback on a null result.
     /// RowAtOffset distinguishes missing rows from null source cells.
     AnswerRequirement answer = AnswerRequirement::None;

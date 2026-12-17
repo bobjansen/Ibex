@@ -78,6 +78,11 @@ struct CallEvaluation {
     enum class Kind : std::uint8_t { RowLocal, Staged, WholeInput };
     Kind kind = Kind::RowLocal;
     EvaluationScope scope = EvaluationScope::RowLocal;
+    /// Its result depends on the order of the rows it reads, not only on
+    /// which they are: an ordered or rolling call, any call in a window, an
+    /// order-reading aggregate (`first`, `last`, `ewma`), and every
+    /// `WholeInput` call, which cannot be shown not to.
+    bool in_order = false;
 };
 [[nodiscard]] auto classify_call(const CallExpr& call, const ExpressionContext& context)
     -> CallEvaluation;
@@ -90,6 +95,7 @@ struct EvaluationNeeds {
     bool group = false;        // a `Group` stage: its group's rows
     bool window = false;       // a `Window` stage: its window's rows
     bool whole_input = false;  // a call (or `rank`) no stage describes
+    bool in_order = false;     // a call whose result depends on row order
 
     /// Its own row only: evaluable over any subset of rows, in any order.
     [[nodiscard]] auto row_local() const -> bool {
@@ -100,6 +106,9 @@ struct EvaluationNeeds {
     [[nodiscard]] auto row_or_group_local() const -> bool {
         return !ordered && !window && !whole_input;
     }
+    /// Reordering its input rows reorders its result with them and changes
+    /// nothing else: it may move across an `order` (or any reordering).
+    [[nodiscard]] auto order_independent() const -> bool { return !in_order; }
 };
 [[nodiscard]] auto evaluation_needs(const Expr& expr, const ExpressionContext& context = {})
     -> EvaluationNeeds;

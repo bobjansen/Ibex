@@ -6,6 +6,7 @@
 #include <ibex/ir/canonicalize.hpp>
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -437,10 +438,13 @@ auto try_simplify_predicate(NodePtr node) -> TryResult {
     return {.changed = true, .node = std::move(rebuilt)};
 }
 
-// R1: Filter(Order(x)) → Order(Filter(x))
+// R1: Filter(Order(x)) → Order(Filter(x)), when the predicate keeps the same
+// rows whatever their order: not for `cumsum(x) > 2`, `lag(x) < x` or
+// `x == first(x)`, which read the rows in the order `Order` gives them.
 auto try_filter_past_order(NodePtr node) -> TryResult {
     if (node->kind() != NodeKind::Filter || node->children().empty() ||
-        node->children().front()->kind() != NodeKind::Order) {
+        node->children().front()->kind() != NodeKind::Order ||
+        !evaluation_needs(node_cast<FilterNode>(*node).predicate()).order_independent()) {
         return {.changed = false, .node = std::move(node)};
     }
     NodePtr filter = std::move(node);
@@ -803,6 +807,12 @@ auto try_filter_merge(NodePtr node) -> TryResult {
     }
     auto& outer = node_cast<FilterNode>(*node);
     auto& inner = node_cast<FilterNode>(*node->children().front());
+    // The outer predicate sees only the rows the inner one kept; merged, it
+    // reads every row, which changes it unless it reads its own row alone:
+    // `cumsum(x) > 5` after `x > 1` sums only the rows `x > 1` kept.
+    if (!evaluation_needs(outer.predicate()).row_local()) {
+        return {.changed = false, .node = std::move(node)};
+    }
     // The outer predicate sees only the rows the inner one kept; merged, it
     // is evaluated on every row. A `panic` in it is then reached by rows the
     // inner filter drops, which is harmless only where the merged filter

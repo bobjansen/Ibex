@@ -1,0 +1,4 @@
+// As filter_ordered_after_order, with lag: in x order each row but the
+// first follows a smaller x.
+let t = Table { x = [3, 1, 2] };
+t[order { x }][filter x > lag(x, 1, default = 99)];

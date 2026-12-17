@@ -352,3 +352,15 @@ TEST_CASE("row-locality predicates classify calls by how they are evaluated", "[
     CHECK_FALSE(ir::is_subset_evaluable_expr(generator));
     CHECK_FALSE(ir::is_row_local_update_expr(generator));
 }
+
+TEST_CASE("order independence follows the calls that read rows in order", "[ir][staging]") {
+    const std::vector<std::pair<std::string, bool>> cases = {
+        {"x * 2 > 1 && abs(x) < 9", true}, {"sum(y) > x", true},     {"x == first(y)", false},
+        {"last_null(y)", false},           {"cumsum(x) > 2", false}, {"x > lag(x, 1)", false},
+        {"rolling_sum(x, 2) > 0", false},  {"rank(x)", false},
+    };
+    for (const auto& [source, independent] : cases) {
+        INFO(source);
+        CHECK(ir::evaluation_needs(lowered(source, "")).order_independent() == independent);
+    }
+}

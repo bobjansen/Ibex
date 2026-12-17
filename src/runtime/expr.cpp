@@ -4803,7 +4803,7 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
         auto& validity = field->validity;
         std::map<PoisonRow, PanicSiteId> poisoned;
         if (auto spread = spread_rows(
-                expr, input, groups, nullptr,
+                expr, input, groups, nullptr, ctx,
                 [&](std::size_t row) { return validity.has_value() && !(*validity)[row]; },
                 poisoned);
             !spread) {

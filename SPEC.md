@@ -500,8 +500,10 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     where it reads it.
   - *Aggregates* (`select`, grouped `update`, `resample` buckets). An
     aggregate that reads a poisoned value produces a poisoned result; in an
-    `update`, that result is broadcast to every row of its group. A
-    poisoned row likewise poisons its group's result of each aggregation
+    `update`, that result is broadcast to every row of its group. The
+    values it reads are its argument's, a row expression with the usual
+    propagation: in `sum(case { x == 2 => 0, else => y })` a poisoned `y`
+    on a row taking `0` is not read. A poisoned row likewise poisons its group's result of each aggregation
     that reads it: `count()` does not read it; `first` and `last` read only
     rows up to the one they return; `first_null` and `last_null` only the
     group's first and last row. An order-dependent call in a grouped

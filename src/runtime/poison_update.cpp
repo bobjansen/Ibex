@@ -22,7 +22,6 @@
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
-#include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 
@@ -86,23 +85,88 @@ void spread_leaves(const ir::Expr& expr, std::vector<const ir::CallExpr*>& out) 
         expr.node);
 }
 
+/// The columns `expr` reads outside its group-reading calls.
+// NOLINTNEXTLINE(misc-no-recursion)
+void outside_leaves(const ir::Expr& expr, std::vector<ir::ColumnRef>& out) {
+    std::visit(
+        [&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ir::ColumnRef>) {
+                out.push_back(node);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                const auto* info = ir::builtin_function_info(node.callee);
+                if (ir::is_rolling_func(node.callee) ||
+                    (info != nullptr && info->kind == ir::FnKind::Aggregate)) {
+                    return;
+                }
+                for (const auto& arg : node.args) {
+                    if (arg != nullptr) {
+                        outside_leaves(*arg, out);
+                    }
+                }
+                for (const auto& named : node.named_args) {
+                    if (named.value != nullptr) {
+                        outside_leaves(*named.value, out);
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, ir::BinaryExpr> ||
+                                 std::is_same_v<T, ir::CompareExpr> ||
+                                 std::is_same_v<T, ir::LogicalExpr>) {
+                if (node.left != nullptr) {
+                    outside_leaves(*node.left, out);
+                }
+                if (node.right != nullptr) {
+                    outside_leaves(*node.right, out);
+                }
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                if (node.operand != nullptr) {
+                    outside_leaves(*node.operand, out);
+                }
+            }
+        },
+        expr.node);
+}
+
 }  // namespace
 
 auto spread_rows(const ir::Expr& expr, const Table& input,
                  const std::vector<std::vector<std::size_t>>& groups, const WindowClause* clause,
-                 const std::function<bool(std::size_t)>& null_at,
+                 const ColumnEvalCtx& ctx, const std::function<bool(std::size_t)>& null_at,
                  std::map<PoisonRow, PanicSiteId>& out) -> std::expected<void, std::string> {
+    const auto whole = RowRange::whole(input.rows());
     std::vector<const ir::CallExpr*> leaves;
     spread_leaves(expr, leaves);
     for (const auto* call : leaves) {
-        // The poison of the rows this call reads.
-        std::vector<ir::ColumnRef> refs;
-        ir::collect_expr_columns(ir::Expr{.node = *call}, refs);
+        // The call's arguments, each evaluated as any field with its poison:
+        // a `case` arm not taken, a `coalesce` fallback not reached, adds
+        // none. The first is kept, whose nulls decide `first`/`last`.
+        std::optional<ComputedColumn> value;
         std::vector<PoisonPtr> parts;
-        for (const auto& ref : refs) {
-            if (const auto* entry = input.find_entry(ref.name);
-                !ref.lexical && entry != nullptr && entry->validity.poisoned()) {
-                parts.push_back(entry->validity.poison);
+        const auto evaluate = [&](const ir::ExprPtr& arg) -> std::expected<void, std::string> {
+            if (arg == nullptr || std::holds_alternative<ir::Literal>(arg->node)) {
+                return {};
+            }
+            auto column = evaluate_field_carrying(*arg, input, whole, ctx);
+            if (!column) {
+                return std::unexpected(std::move(column.error()));
+            }
+            if (column->validity.poisoned()) {
+                parts.push_back(column->validity.poison);
+            }
+            if (!value.has_value() && &arg == &call->args.front()) {
+                value = std::move(*column);
+            }
+            return {};
+        };
+        for (const auto& arg : call->args) {
+            if (auto evaluated = evaluate(arg); !evaluated) {
+                return evaluated;
+            }
+        }
+        const std::size_t positional = parts.size();
+        for (const auto& named : call->named_args) {
+            if (auto evaluated = evaluate(named.value); !evaluated) {
+                return evaluated;
             }
         }
         const auto read = poison::merge(parts);
@@ -129,46 +193,17 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
         // `first`/`last` read only up to the row they return, `first_null`/
         // `last_null` only the group's end row: a poisoned row beyond that
         // does not poison the group (the rule `poison_aggregate_groups` applies
-        // to a `select`).
+        // to a `select`). A named argument is read by the whole group.
         const bool from_front = call->callee == "first" || call->callee == "first_null";
         const bool from_back = call->callee == "last" || call->callee == "last_null";
         const bool skips_nulls = call->callee == "first" || call->callee == "last";
-        // The columns whose nulls decide whether the argument is null at a
-        // row: for arithmetic over columns, any of them. A call may introduce
-        // or absorb nulls, so those keep the whole-group rule.
-        std::vector<const ColumnEntry*> endpoint_columns;
-        bool endpoint_known = !skips_nulls;
-        if (skips_nulls && !call->args.empty() && call->args.front() != nullptr) {
-            const auto arithmetic_only = [](const auto& self, const ir::Expr& e) -> bool {
-                if (std::holds_alternative<ir::ColumnRef>(e.node) ||
-                    std::holds_alternative<ir::Literal>(e.node)) {
-                    return true;
-                }
-                if (const auto* bin = std::get_if<ir::BinaryExpr>(&e.node)) {
-                    return bin->left != nullptr && bin->right != nullptr &&
-                           self(self, *bin->left) && self(self, *bin->right);
-                }
-                return false;
-            };
-            if (arithmetic_only(arithmetic_only, *call->args.front())) {
-                std::vector<ir::ColumnRef> argument_columns;
-                ir::collect_expr_columns(*call->args.front(), argument_columns);
-                endpoint_known = true;
-                for (const auto& ref : argument_columns) {
-                    const auto* entry = ref.lexical ? nullptr : input.find_entry(ref.name);
-                    if (entry == nullptr) {
-                        endpoint_known = false;
-                        break;
-                    }
-                    endpoint_columns.push_back(entry);
-                }
-            }
-        }
-        if (!bounds && (from_front || from_back) && endpoint_known) {
+        if (!bounds && (from_front || from_back) && value.has_value() &&
+            parts.size() == positional) {
+            const auto& argument = *value;
             for (const auto& group : groups) {
                 // Walk from the endpoint inwards: the first row that would be
-                // returned decides. A poisoned row is stored null, so it is
-                // reached before any value only when it comes first.
+                // returned decides. A poisoned row is null, so it is reached
+                // before any value only when it comes first.
                 std::optional<PanicSiteId> site;
                 for (std::size_t k = 0; k < group.size(); ++k) {
                     const auto row = from_front ? group[k] : group[group.size() - 1 - k];
@@ -176,10 +211,8 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
                         site = poisoned;
                         break;
                     }
-                    if (!skips_nulls ||
-                        std::ranges::none_of(endpoint_columns, [&](const ColumnEntry* column) {
-                            return is_null(*column, row);
-                        })) {
+                    if (!skips_nulls || !argument.validity.has_value() ||
+                        (*argument.validity)[row]) {
                         break;
                     }
                 }
@@ -210,12 +243,19 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
             }
         }
     }
-    // Elsewhere, as a transparent expression: its inputs' poison where it is
-    // null.
-    if (const auto inputs = input_poison(expr, input, RowRange::whole(input.rows()))) {
-        for (std::size_t i = 0; i < inputs->rows.size(); ++i) {
-            if (null_at(inputs->rows[i])) {
-                out.emplace(inputs->rows[i], inputs->sites[i]);
+    // Elsewhere, as a transparent expression: the poison of the columns it
+    // reads outside those calls, where it is null.
+    std::vector<ir::ColumnRef> refs;
+    outside_leaves(expr, refs);
+    for (const auto& ref : refs) {
+        const auto* entry = ref.lexical ? nullptr : input.find_entry(ref.name);
+        if (entry == nullptr || !entry->validity.poisoned()) {
+            continue;
+        }
+        const auto& set = *entry->validity.poison;
+        for (std::size_t i = 0; i < set.rows.size(); ++i) {
+            if (null_at(set.rows[i])) {
+                out.emplace(set.rows[i], set.sites[i]);
             }
         }
     }
@@ -266,7 +306,7 @@ auto apply_group_poison(const ir::FieldSpec& field, const Table& input, Table& o
 
     if (rule == ir::FieldPoisonRule::Spread) {
         if (auto spread = spread_rows(
-                field.expr, input, groups, nullptr,
+                field.expr, input, groups, nullptr, ctx,
                 [&](std::size_t row) { return is_null(out, row); }, poisoned);
             !spread) {
             return spread;
@@ -501,7 +541,7 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
                 }
             }
         } else if (auto spread = spread_rows(
-                       field.expr, source, groups, &clause,
+                       field.expr, source, groups, &clause, ctx,
                        [&](std::size_t row) { return is_null(out, out_row[row]); }, poisoned);
                    !spread) {
             return std::unexpected(std::move(spread.error()));

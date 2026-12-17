@@ -2239,10 +2239,11 @@ struct WindowClause {
 /// poisoned row through an aggregate (its group, one of `groups`) or a
 /// rolling call (its window: per call, else `clause`, else the group); and,
 /// where `null_at` says the result is null, the rows its other inputs
-/// poison. Added to `out`.
+/// poison. Added to `out`. A call's arguments are evaluated as any field
+/// (`evaluate_field_carrying`), and the call reads their poison.
 [[nodiscard]] auto spread_rows(const ir::Expr& expr, const Table& input,
                                const std::vector<std::vector<std::size_t>>& groups,
-                               const WindowClause* clause,
+                               const WindowClause* clause, const ColumnEvalCtx& ctx,
                                const std::function<bool(std::size_t)>& null_at,
                                std::map<PoisonRow, PanicSiteId>& out)
     -> std::expected<void, std::string>;

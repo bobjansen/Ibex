@@ -227,8 +227,10 @@ auto is_spread_transparent(const Expr& expr, bool& saw) -> bool {
     if (const auto* call = std::get_if<CallExpr>(&expr.node);
         call != nullptr && (is_aggregate_callee(call->callee) || is_rolling_func(call->callee))) {
         saw = true;
+        // An argument is evaluated as any row-local field, with its poison
+        // (`spread_rows`), so it may be anything such a field carries.
         const auto transparent = [](const ExprPtr& arg) {
-            return arg != nullptr && is_poison_transparent(*arg);
+            return arg != nullptr && is_nested_transparent(*arg);
         };
         return std::ranges::all_of(call->args, transparent) &&
                std::ranges::all_of(call->named_args,

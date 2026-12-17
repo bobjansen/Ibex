@@ -1,0 +1,6 @@
+// An aggregate's argument is evaluated as any row-local expression, with its
+// poison (SPEC.md 2.7, Aggregates): `first` returns the group's first non-null
+// value, which row x == 1 supplies, so the poisoned row x == 2 after it is
+// never read, through a call or a coalesce alike.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3], y = [1, 2, 3] };
+t[update { y = case { x == 2 => panic("grouped y"), else => x * 10 }, s = first(abs(y)), c = first(coalesce(y, 0)) }, by g][filter x != 2][select { x, s, c }][order { x asc }];

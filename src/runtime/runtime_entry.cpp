@@ -1526,10 +1526,19 @@ auto build_streaming_poison_aggregate(const ir::AggregateNode& agg, const TableR
     }
     const auto recorded = std::make_shared<std::vector<RecordedAggregatePoison>>();
     const auto unknown = std::make_shared<std::vector<Chunk>>();
-    auto output = materialize_operator(make_chunked_aggregate_operator(
-        std::make_unique<PoisonRecordingOperator>(std::move(*child), agg, recorded, unknown),
-        &agg.group_by(), &agg.aggregations(), exec, *parallelism, plan.aggregate.columns,
-        AggregatePrefilter{}, nullptr));
+    // As the ordinary aggregate: a sum over no values is 0, and an aggregate
+    // with no `by` is one group even over an empty input.
+    auto aggregated = physical_executor_detail::zero_filling_sums(
+        make_chunked_aggregate_operator(
+            std::make_unique<PoisonRecordingOperator>(std::move(*child), agg, recorded, unknown),
+            &agg.group_by(), &agg.aggregations(), exec, *parallelism, plan.aggregate.columns,
+            AggregatePrefilter{}, nullptr),
+        agg.aggregations());
+    if (agg.group_by().empty()) {
+        aggregated = std::make_unique<physical_executor_detail::OneGroupIfUngroupedOperator>(
+            std::move(aggregated), &agg.aggregations());
+    }
+    auto output = materialize_operator(std::move(aggregated));
     if (!output.has_value()) {
         return std::unexpected(std::move(output.error()));
     }

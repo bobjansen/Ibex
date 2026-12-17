@@ -640,16 +640,87 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
     return window_output(*windowed, window, update);
 }
 
+namespace {
+
+// NOLINTNEXTLINE(misc-no-recursion)
+void resolve_ordered_scalars_in(ir::Expr& expr, const ScalarRegistry* scalars,
+                                const ExternRegistry* externs) {
+    const auto resolve = [&](ir::ExprPtr& arg) {
+        if (arg == nullptr || std::holds_alternative<ir::Literal>(arg->node) ||
+            ir::is_panic_call(*arg)) {
+            return;
+        }
+        if (const auto* call = std::get_if<ir::CallExpr>(&arg->node);
+            call != nullptr && call->callee == "__null") {
+            return;
+        }
+        auto value = evaluate_scalar_expr(*arg, scalars, externs);
+        if (!value) {
+            return;
+        }
+        ir::Expr literal;
+        std::visit([&](const auto& scalar) { literal.node = ir::Literal{.value = scalar}; },
+                   *value);
+        arg = ir::make_expr_ptr(std::move(literal));
+    };
+    const auto child = [&](ir::ExprPtr& ptr) {
+        if (ptr != nullptr) {
+            resolve_ordered_scalars_in(*ptr, scalars, externs);
+        }
+    };
+    std::visit(
+        [&](auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                for (auto& arg : node.args) {
+                    child(arg);
+                }
+                for (auto& named : node.named_args) {
+                    child(named.value);
+                }
+                if (node.callee == "lag" || node.callee == "lead") {
+                    for (std::size_t index = 1; index < node.args.size(); ++index) {
+                        resolve(node.args[index]);
+                    }
+                    for (auto& named : node.named_args) {
+                        if (named.name == "default") {
+                            resolve(named.value);
+                        }
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, ir::BinaryExpr> ||
+                                 std::is_same_v<T, ir::CompareExpr> ||
+                                 std::is_same_v<T, ir::LogicalExpr>) {
+                child(node.left);
+                child(node.right);
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                child(node.operand);
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+auto resolve_ordered_scalars(ir::Expr expr, const ScalarRegistry* scalars,
+                             const ExternRegistry* externs) -> ir::Expr {
+    resolve_ordered_scalars_in(expr, scalars, externs);
+    return expr;
+}
+
 auto stage_carrying_fields(const std::vector<ir::FieldSpec>& fields,
-                           std::vector<std::string>& hidden, bool grouped)
+                           std::vector<std::string>& hidden, bool grouped,
+                           const ScalarRegistry* scalars, const ExternRegistry* externs)
     -> std::vector<ir::FieldSpec> {
     std::vector<ir::FieldSpec> out;
     out.reserve(fields.size());
-    for (const auto& field : fields) {
-        if (!field.carry_poison) {
-            out.push_back(field);
+    for (const auto& original : fields) {
+        if (!original.carry_poison) {
+            out.push_back(original);
             continue;
         }
+        ir::FieldSpec field = original;
+        field.expr = resolve_ordered_scalars(std::move(field.expr), scalars, externs);
         auto stages = ir::stage_ordered_calls(
             field,
             [&](std::size_t index) {
@@ -756,7 +827,8 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
     // reads a poisoned column and rule P5 poisons only its row's group.
     std::vector<ir::FieldSpec> fields;
     std::vector<std::string> hidden;
-    for (const auto& original : stage_carrying_fields(update.fields(), hidden, true)) {
+    for (const auto& original :
+         stage_carrying_fields(update.fields(), hidden, true, scalars, externs)) {
         ir::FieldSpec field = original;
         if (field.carry_poison && ir::contains_aggregate_call(field.expr)) {
             std::vector<ir::Expr> arguments;

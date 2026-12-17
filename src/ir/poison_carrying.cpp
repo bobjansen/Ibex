@@ -411,17 +411,18 @@ auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
     if (const auto* call = std::get_if<CallExpr>(&top.node)) {
         const auto* info = builtin_function_info(call->callee);
         const bool ordered = info != nullptr && info->ordered_poison != OrderedPoison::Collect;
-        // `lag`/`lead`'s `default =` (a constant, null or a panic) adds only
-        // its own edge rows' poison, which the kernel returns.
+        // `lag`/`lead`'s offset and `default =` are scalars (SPEC.md 9.4),
+        // resolved once before the call runs (`runtime::resolve_ordered_scalars`),
+        // so they read no row; a `default = panic(..)` adds only its own edge
+        // rows' poison, which the kernel returns.
         const bool plain_default = std::ranges::all_of(call->named_args, [](const NamedArg& named) {
             return named.name == "default" && named.value != nullptr &&
-                   (std::holds_alternative<Literal>(named.value->node) ||
-                    is_panic_call(*named.value) || is_null_literal_call(*named.value));
+                   (is_panic_call(*named.value) || !contains_panic(*named.value));
         });
         if (ordered && plain_default && !call->args.empty() && call->args.front() != nullptr &&
             is_poison_transparent(*call->args.front()) &&
             std::ranges::all_of(call->args.begin() + 1, call->args.end(), [](const ExprPtr& arg) {
-                return arg != nullptr && std::holds_alternative<Literal>(arg->node);
+                return arg != nullptr && !contains_panic(*arg);
             })) {
             return FieldPoisonRule::Ordered;
         }

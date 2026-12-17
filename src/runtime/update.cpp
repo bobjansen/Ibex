@@ -4534,7 +4534,7 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
     const bool carrying =
         std::ranges::any_of(fields, [](const ir::FieldSpec& field) { return field.carry_poison; });
     if (carrying) {
-        staged = stage_carrying_fields(fields, hidden, false);
+        staged = stage_carrying_fields(fields, hidden, false, scalars, externs);
     }
     for (const auto& field : carrying ? staged : fields) {
         if (const auto* rank = std::get_if<ir::RankExpr>(&field.expr.node)) {

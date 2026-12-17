@@ -2236,11 +2236,20 @@ enum class FloatCleanMode : std::uint8_t {
 /// `fields` with each poison-carrying field in its stages
 /// (`ir::stage_ordered_calls`): an order-dependent call's argument, the call,
 /// then the enclosing expression, each an ordinary field; `grouped`, a nested
-/// aggregate call too. The hidden stage
+/// aggregate call too. Their scalar arguments are resolved first
+/// (`resolve_ordered_scalars`). The hidden stage
 /// columns' names are appended to `hidden`, to be dropped after the update.
 [[nodiscard]] auto stage_carrying_fields(const std::vector<ir::FieldSpec>& fields,
-                                         std::vector<std::string>& hidden, bool grouped)
+                                         std::vector<std::string>& hidden, bool grouped,
+                                         const ScalarRegistry* scalars,
+                                         const ExternRegistry* externs)
     -> std::vector<ir::FieldSpec>;
+/// `expr` with each `lag`/`lead` offset and `default` (but `panic` and
+/// `null`) evaluated once to a literal: the kernel and the poison rule then
+/// read one value. An argument that does not evaluate is left for the
+/// kernel to report.
+[[nodiscard]] auto resolve_ordered_scalars(ir::Expr expr, const ScalarRegistry* scalars,
+                                           const ExternRegistry* externs) -> ir::Expr;
 /// A guarded or windowed `update` whose poison-carrying fields have
 /// order-dependent calls (`ir::stage_ordered_calls_ahead`): the stages ahead
 /// run on `input` as an ordinary carrying update with the same keys, and the

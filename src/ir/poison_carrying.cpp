@@ -740,8 +740,22 @@ auto collected_above(const Node& node) -> std::vector<std::string> {
     return out;
 }
 
+/// Whether a field reads other rows through calls whose rules carry what
+/// they read (an aggregate or rolling call, `Spread`; an ordered one,
+/// `Ordered`), so that a row that may not exist among them poisons the rows
+/// whose group, frame, offset or prefix reads it (SPEC.md 2.7) instead of
+/// being collected.
+auto carries_rows_it_reads(const Expr& expr) -> bool {
+    if (is_row_local_update_expr(expr) && !contains_aggregate_call(expr)) {
+        return false;
+    }
+    const auto rule = field_poison_rule(expr);
+    return rule == FieldPoisonRule::Spread || rule == FieldPoisonRule::Ordered;
+}
+
 /// Whether `node` keeps each row's row poison with the row and reads no
 /// other row, so that a row-poisoned row below it stays row-poisoned above.
+// NOLINTNEXTLINE(misc-no-recursion)
 auto carries_row_poison(const Node& node) -> bool {
     switch (node.kind()) {
         case NodeKind::Filter:
@@ -754,7 +768,19 @@ auto carries_row_poison(const Node& node) -> bool {
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
             // A guarded one too, as its fields' `case` forms (the runtime
-            // runs those when its input carries row state).
+            // runs those when its input carries row state). A field that
+            // reads other rows through a call whose rule carries poison (an
+            // aggregate or rolling call, `Spread`; an ordered one,
+            // `Ordered`) carries a row that may not exist into the rows
+            // whose group, frame, offset or prefix reads it (SPEC.md 2.7):
+            // `apply_group_poison`, `spread_rows`, `apply_ordered_poison`.
+            if (update.tuple_fields().empty() && update.guard() == nullptr) {
+                return std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
+                    return (is_row_local_update_expr(field.expr) &&
+                            !contains_aggregate_call(field.expr)) ||
+                           carries_rows_it_reads(field.expr);
+                });
+            }
             return update.group_by().empty() &&
                    (update.guard() == nullptr || forward_update(update, false)) &&
                    update.tuple_fields().empty() &&
@@ -763,6 +789,10 @@ auto carries_row_poison(const Node& node) -> bool {
                        return is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
                    });
         }
+        case NodeKind::Window:
+            // As the update it runs, which settles its fields.
+            return node.children().size() == 1 && node.children().front() != nullptr &&
+                   carries_row_poison(*node.children().front());
         default:
             return false;
     }
@@ -1046,9 +1076,14 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
                 const bool reads_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
                     return !ref.lexical && seen.contains(ref.name);
                 });
+                // A field that reads other rows reads the rows that may not
+                // exist among them, too.
+                const bool reads_rows = update.guard() == nullptr &&
+                                        input.contains(kRowPoisonColumn) &&
+                                        carries_rows_it_reads(field.expr);
                 field.carry_poison =
                     !blocked[index] &&
-                    (makes_poison || (passes_on && (reads_poison || hoisted_panic)));
+                    (makes_poison || (passes_on && (reads_poison || hoisted_panic || reads_rows)));
                 if (!(field.carry_poison && passes_on)) {
                     // Only the input's columns can be collected below the
                     // update; an earlier field's value that may hold poison
@@ -1422,9 +1457,14 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                 if (field.carry_poison && !contains_panic(expr)) {
                     std::vector<ColumnRef> refs;
                     collect_expr_columns(expr, refs);
-                    field.carry_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
-                        return !ref.lexical && seen.contains(ref.name);
-                    });
+                    // A field that reads other rows reads the rows that may
+                    // not exist among them, too.
+                    const bool reads_rows =
+                        input.contains(kRowPoisonColumn) && carries_rows_it_reads(expr);
+                    field.carry_poison =
+                        reads_rows || std::ranges::any_of(refs, [&](const ColumnRef& ref) {
+                            return !ref.lexical && seen.contains(ref.name);
+                        });
                 }
                 if (update.guard() == nullptr) {
                     if (field.carry_poison) {

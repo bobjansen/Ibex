@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { x = [1], s = [1], n = [1], u = [Int64(null)] };

@@ -19,6 +19,7 @@
 // the clause's own semantics. A poisoned key decides the groups: collected.
 
 #include <ibex/core/column.hpp>
+#include <ibex/core/scalar_value.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
@@ -174,10 +175,11 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
         }
         const auto read = poison::merge(parts);
         const bool rolling = ir::is_rolling_func(call->callee);
-        // A row that may not exist is in the frames of the rows after it.
+        // A row that may not exist is read by the other rows of its frame
+        // (a rolling call) or its group (an aggregate).
         const PoisonPtr& maybe = input.row_state.poisoned;
-        const bool frames_maybe = rolling && maybe != nullptr && !maybe->empty();
-        if (read == nullptr && !frames_maybe) {
+        const bool reads_maybe = maybe != nullptr && !maybe->empty();
+        if (read == nullptr && !reads_maybe) {
             continue;
         }
         std::optional<RollingBounds> bounds;
@@ -204,34 +206,86 @@ auto spread_rows(const ir::Expr& expr, const Table& input,
         const bool from_front = call->callee == "first" || call->callee == "first_null";
         const bool from_back = call->callee == "last" || call->callee == "last_null";
         const bool skips_nulls = call->callee == "first" || call->callee == "last";
-        if (!bounds && (from_front || from_back) && value.has_value() &&
+        // The first argument as a literal (`first(1)`, `first(Int64(NULL))`)
+        // is evaluated by no column: present in every row, or null in every
+        // row.
+        const ir::Literal* literal =
+            call->args.empty() ? nullptr : std::get_if<ir::Literal>(&call->args.front()->node);
+        if (!bounds && (from_front || from_back) && (value.has_value() || literal != nullptr) &&
             parts.size() == positional) {
-            const auto& argument = *value;
+            const auto present = [&](std::size_t row) {
+                if (literal != nullptr) {
+                    return !std::holds_alternative<NullScalar>(literal->value);
+                }
+                return !value->validity.has_value() || (*value->validity)[row];
+            };
             for (const auto& group : groups) {
                 // Walk from the endpoint inwards: the first row that would be
                 // returned decides. A poisoned row is null, so it is reached
-                // before any value only when it comes first.
+                // before any value only when it comes first, and poisons the
+                // whole group. A row that may not exist reached where it would
+                // be returned decides the rest of the group: without it, a
+                // row further in is. Its own result is itself (if it exists,
+                // it is returned), so it stays. One that would be skipped (a
+                // null, for `first`/`last`) decides nothing.
                 std::optional<PanicSiteId> site;
+                std::optional<std::size_t> itself;
                 for (std::size_t k = 0; k < group.size(); ++k) {
                     const auto row = from_front ? group[k] : group[group.size() - 1 - k];
-                    if (const auto poisoned = read->site_of(row)) {
-                        site = poisoned;
-                        break;
+                    if (read != nullptr) {
+                        if (const auto poisoned = read->site_of(row)) {
+                            site = poisoned;
+                            break;
+                        }
                     }
-                    if (!skips_nulls || !argument.validity.has_value() ||
-                        (*argument.validity)[row]) {
+                    const bool returned = !skips_nulls || present(row);
+                    if (reads_maybe && returned) {
+                        if (const auto uncertain = maybe->site_of(row)) {
+                            site = uncertain;
+                            itself = row;
+                            break;
+                        }
+                    }
+                    if (returned) {
                         break;
                     }
                 }
                 if (site.has_value()) {
                     for (const auto row : group) {
-                        out.emplace(static_cast<PoisonRow>(row), *site);
+                        if (row != itself) {
+                            out.emplace(static_cast<PoisonRow>(row), *site);
+                        }
                     }
                 }
             }
             continue;
         }
-        if (frames_maybe) {
+        if (reads_maybe && !bounds) {
+            // Every other row of its group reads it (`first`/`last` are
+            // walked above, as only the rows up to the one returned decide).
+            for (const auto& group : groups) {
+                std::optional<std::size_t> first;
+                std::optional<std::size_t> second;
+                for (const auto row : group) {
+                    if (maybe->site_of(row).has_value()) {
+                        (first ? second : first) = row;
+                        if (second) {
+                            break;
+                        }
+                    }
+                }
+                if (!first) {
+                    continue;
+                }
+                for (const auto row : group) {
+                    const auto from = row != *first ? first : second;
+                    if (from) {
+                        out.emplace(static_cast<PoisonRow>(row), *maybe->site_of(*from));
+                    }
+                }
+            }
+        }
+        if (reads_maybe && bounds) {
             // Without a row in its frame, a row's frame loses it (a time
             // frame) or reaches one row further back (a count frame): the
             // rows whose frame holds a row that may not exist, other than
@@ -320,14 +374,21 @@ auto apply_group_poison(const ir::FieldSpec& field, const Table& input, Table& o
     const std::size_t rows = input.rows();
     const auto whole = RowRange::whole(rows);
     const auto inputs = input_poison(field.expr, input, whole);
-    if (inputs == nullptr) {
+    // A row that may not exist is read by the rest of its group.
+    const PoisonPtr& maybe = input.row_state.poisoned;
+    const bool has_maybe = maybe != nullptr && !maybe->empty();
+    if (inputs == nullptr && !has_maybe) {
         return {};
     }
     const auto rule = ir::field_poison_rule(field.expr);
     if (!field.carry_poison ||
         (rule != ir::FieldPoisonRule::Spread && rule != ir::FieldPoisonRule::Ordered)) {
-        return std::unexpected(first_panic(inputs));
+        return std::unexpected(first_panic(inputs != nullptr ? inputs : maybe));
     }
+    const auto touched = [&](std::size_t row) {
+        return (inputs != nullptr && inputs->site_of(row).has_value()) ||
+               (has_maybe && maybe->site_of(row).has_value());
+    };
     const auto idx = output.index.find(field.alias);
     if (idx == output.index.end()) {
         return std::unexpected("update: result column '" + field.alias + "' not found");
@@ -345,8 +406,7 @@ auto apply_group_poison(const ir::FieldSpec& field, const Table& input, Table& o
     } else {
         // Ordered: the ungrouped rule, inside each group.
         for (const auto& group : groups) {
-            if (std::ranges::none_of(
-                    group, [&](std::size_t row) { return inputs->site_of(row).has_value(); })) {
+            if (std::ranges::none_of(group, touched)) {
                 continue;
             }
             const std::vector<std::size_t> local_rows(group.begin(), group.end());
@@ -443,9 +503,10 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
                      const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
     const std::size_t rows = source.rows();
-    // The windowed kernels never see poison; the row ids say where each
-    // source row went.
+    // The windowed kernels never see poison, nor the row state, which is
+    // carried below; the row ids say where each source row went.
     Table clean = source;
+    clean.row_state = {};
     std::map<std::string, PoisonPtr> set_aside;
     for (auto& entry : clean.columns) {
         if (entry.validity.poisoned()) {
@@ -457,7 +518,7 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
     for (auto& field : plain) {
         field.carry_poison = false;
     }
-    if (set_aside.empty() && clean.row_state.empty()) {
+    if (set_aside.empty() && source.row_state.empty()) {
         // Nothing to carry (a guard that never fired): no rows to track.
         auto windowed = update.group_by().empty()
                             ? windowed_update_table(std::move(clean), plain, window.duration(),
@@ -510,21 +571,34 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
                 poison::gather(it->second, std::span<const std::size_t>(source_row));
         }
     }
+    // The row state follows the rows wherever the window put them.
+    windowed->row_state =
+        row_state::gather(source.row_state, std::span<const std::size_t>(source_row));
+    const PoisonPtr& maybe = source.row_state.poisoned;
+    const bool has_maybe = maybe != nullptr && !maybe->empty();
 
     const WindowClause clause{.nanos = window.duration().count(), .aligned = window.aligned()};
     const ColumnEvalCtx ctx{
         .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
     for (const auto& field : update.fields()) {
         const auto inputs = input_poison(field.expr, source, RowRange::whole(rows));
-        if (inputs == nullptr) {
+        const auto rule = ir::field_poison_rule(field.expr);
+        // A row that may not exist is read by the rest of its window, prefix
+        // or offset; a row-local field reads only its own row.
+        const bool reads_maybe = has_maybe && (rule == ir::FieldPoisonRule::Spread ||
+                                               rule == ir::FieldPoisonRule::Ordered);
+        if (inputs == nullptr && !reads_maybe) {
             continue;
         }
-        const auto rule = ir::field_poison_rule(field.expr);
         if (!field.carry_poison ||
             (rule != ir::FieldPoisonRule::Transparent && rule != ir::FieldPoisonRule::Spread &&
              rule != ir::FieldPoisonRule::Ordered)) {
-            return std::unexpected(first_panic(inputs));
+            return std::unexpected(first_panic(inputs != nullptr ? inputs : maybe));
         }
+        const auto touched = [&](std::size_t row) {
+            return (inputs != nullptr && inputs->site_of(row).has_value()) ||
+                   (reads_maybe && maybe->site_of(row).has_value());
+        };
         if (groups.empty() && update.group_by().empty()) {
             auto& all = groups.emplace_back(rows);
             for (std::size_t r = 0; r < rows; ++r) {
@@ -539,8 +613,7 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
         std::map<PoisonRow, PanicSiteId> poisoned;
         if (rule == ir::FieldPoisonRule::Ordered) {
             for (const auto& group : groups) {
-                if (std::ranges::none_of(
-                        group, [&](std::size_t row) { return inputs->site_of(row).has_value(); })) {
+                if (std::ranges::none_of(group, touched)) {
                     continue;
                 }
                 std::vector<std::size_t> at_out;
@@ -1001,14 +1074,19 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
                 call->named_args.erase(defaulted);
             }
         }
+        // A row that may not exist is read by the rest of its group.
         const bool reads_poison =
-            input_poison(field.expr, table, RowRange::whole(table.rows())) != nullptr;
+            input_poison(field.expr, table, RowRange::whole(table.rows())) != nullptr ||
+            (table.row_state.poisoned != nullptr && !table.row_state.poisoned->empty());
         GroupMembership groups;
         auto updated = grouped_update_table(std::move(clean), {plain}, group_by, scalars, externs,
                                             exec, reads_poison || edge_panic ? &groups : nullptr);
         if (!updated.has_value()) {
             return updated;
         }
+        // A grouped update keeps its rows where they are, so they keep their
+        // row state, whichever kernel rebuilt the table.
+        updated->row_state = table.row_state;
         if (edge_panic.has_value() && edge_offset > 0) {
             if (!field.carry_poison) {
                 if (updated->rows() > 0) {

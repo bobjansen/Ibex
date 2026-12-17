@@ -1,0 +1,5 @@
+// A grouped update keeps its rows' row state: the row that may not exist
+// is still one after last(x), so keeping it fails the query.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][update { s = last(x) }, by g][filter x == 2][select { x, s }];

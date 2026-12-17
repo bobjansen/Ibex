@@ -4954,8 +4954,13 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
         const std::vector<std::vector<std::size_t>> groups{std::move(all)};
         auto& validity = field->validity;
         std::map<PoisonRow, PanicSiteId> poisoned;
+        // Under a `window` clause, its rolling calls take the clause's frame.
+        std::optional<WindowClause> clause;
+        if (ctx.window.has_value()) {
+            clause = WindowClause{.nanos = ctx.window->count(), .aligned = ctx.window_aligned};
+        }
         if (auto spread = spread_rows(
-                expr, input, groups, nullptr, ctx,
+                expr, input, groups, clause ? &*clause : nullptr, ctx,
                 [&](std::size_t row) { return validity.has_value() && !(*validity)[row]; },
                 poisoned);
             !spread) {

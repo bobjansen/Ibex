@@ -480,7 +480,10 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     `lag`, `lead`, `cumsum`, `cumprod`, `fill_forward` and `fill_backward`.
     A guarded update's field is `case { guard => value, else => old }`: a
     poisoned guard poisons the cell, and a row the guard rejects keeps its
-    old cell, poison and all. A tuple field (`(a, b) = expr`, and
+    old cell, poison and all. What its guard and fields read of other rows
+    (ordered, rolling and aggregate calls, `rank`) is computed first, over
+    every row (per group under `by`), and carries as a grouped `update`
+    does; the field then reads it row-locally. A tuple field (`(a, b) = expr`, and
     `update = expr`) binds its source's columns with their poison; since it
     binds them by position, a source row that may not exist or whose place
     is unknown is collected.
@@ -538,14 +541,18 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   - *Sort keys.* A row whose `order` key is poisoned has no known place: it
     is *unplaced*, put before the other rows (in their input order), which
     are sorted. `select`,
-    `rename`, `filter` (which may drop it), `rbind`, an ungrouped row-local `update`
-    and a later `order` (its place among the rows its new keys tie with is
-    still unknown) keep it unplaced. An aggregate whose results do not
-    depend on the rows' order takes it like any other row; one with
-    `first`, `last`, `first_null`, `last_null` or `ewma` collects it, as do
-    `head`, `tail`, top-k, an order-dependent call, every other operator
-    and the result. So `t[order y][filter x != 2]` succeeds when only the
-    row with `x == 2` has a poisoned `y`, and `t[order y][head 1]` fails.
+    `rename`, `filter` (which may drop it), `rbind`, an `update` (grouped or
+    guarded too) whose results do not depend on the rows' order, and a
+    later `order` (its place among the rows its new keys tie with is still
+    unknown) keep it unplaced. An aggregate whose results do not depend on
+    the rows' order takes it like any other row; one with `first`, `last`,
+    `first_null`, `last_null` or `ewma` collects it, as do `head`, `tail`,
+    top-k, an `update` with an order-dependent call (`lag`, `cumsum`, a
+    rolling call, `rank`, an extern) in its guard or a field, every other
+    operator and the result. So `t[order y][filter x != 2]` and
+    `t[order y][update { s = sum(x) }, by g][filter x != 2]` succeed when
+    only the row with `x == 2` has a poisoned `y`, and
+    `t[order y][update { s = sum(x) }, by g][head 1]` fails.
   - *Keys.* The group keys of a grouped `update`, of `head`/`tail` and of
     top-k, top-k's sort keys, and `distinct`'s columns are collected where
     that operator reads them, so only for the rows that reach it: a
@@ -618,7 +625,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   | `select ... by` | Cells into the results that read them; poisoned rows into their group's results; a poisoned key as candidate groups (see *Keys*) | Unplaced rows, for an order-dependent result | — |
   | Grouped `update`, `window`, rolling calls, `resample` | Cells and poisoned rows into the rows whose group, prefix, offset or frame reads them | Group keys; `resample`'s keys; unplaced rows, where order matters | — |
   | Joins | Payload cells and poisoned rows of the kept sides; a carried key as candidate matches (see *Joins*) | Its predicate's columns, each on its side; keys it does not carry | — |
-  | Any other operator (`as`, `melt`, `dcast`, `map`, a guarded update reading other rows, table functions, models, streams) | — | Every cell its input may hold poisoned; poisoned and unplaced rows | — |
+  | Any other operator (`as`, `melt`, `dcast`, `map`, a guarded update reading other rows through a call no stage describes (an extern), table functions, models, streams) | — | Every cell its input may hold poisoned; poisoned and unplaced rows | — |
   | Result, sink, export, extern argument, `scalar`, row count, window size | — | What it reads | — |
 
   A poisoned value the table does not list as collected travels on; this
@@ -2015,9 +2022,10 @@ a `map { ... }` body filters expansions at compile time.
 *Current implementation status:* the guarded update supports plain field
 assignments (including non-row-local fields like `lag`/`rolling_*`) and `by`:
 the groups are decided once, from the input, and what reads other rows — in the
-guard or a field — reads its whole group. Combining a guard with `window`,
-tuple-LHS fields, or the `update = expr` merge form is not yet implemented and
-is a compile/run error.
+guard or a field, `rank` and aggregates inside an expression included — reads
+its whole group. Combining a guard with `window`, tuple-LHS fields, or the
+`update = expr` merge form, and an extern call that reads other rows under a
+guard with `by`, are not yet implemented and are a compile/run error.
 
 **`update = expr`**
 

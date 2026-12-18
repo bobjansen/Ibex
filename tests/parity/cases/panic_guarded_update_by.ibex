@@ -1,6 +1,0 @@
-// A guarded update that reads other rows collects every poisoned cell its
-// input may hold (SPEC.md 2.7), with `by` as without: group 2 reads no
-// poisoned row, yet the query fails.
-let t = Table { g = [1, 2, 1, 2], x = [1, 2, 3, 4] };
-let z = t[update { y = case { x == 1 => panic("p"), else => x } }];
-z[where x > 1 update { s = sum(y) }, by g][filter g == 2][select { x, s }][order { x asc }];

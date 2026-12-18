@@ -1,0 +1,3 @@
+// rank inside the guard ranks the whole group, before the guard selects.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+t[where rank(x) > 1 update { s = x }, by g];

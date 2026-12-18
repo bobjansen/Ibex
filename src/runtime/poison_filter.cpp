@@ -89,7 +89,8 @@ namespace {
 
 /// `input` with a predicate's order-dependent and rolling calls computed
 /// over every row (`ir::stage_filter_predicate`), as an ungrouped update's
-/// fields that carry their poison, and the predicate over their columns.
+/// stages that carry their poison (`run_stages`), and the predicate over
+/// their columns.
 struct StagedPredicate {
     Table input;
     ir::Expr predicate;
@@ -116,7 +117,10 @@ auto stage_predicate_calls(const Table& input, const ir::Expr& predicate, const 
         out.hidden.push_back(stage.field.alias);
         stages.push_back(std::move(stage.field));
     }
-    auto staged = update_table(input, stages, ctx.scalars, ctx.externs, *ctx.exec);
+    // Run as an update's stages are (`run_stages`): a filter has no groups,
+    // so each reads every row of the input.
+    auto staged = run_stages(input, ir::UpdateNode(ir::NodeId{0}, {}), std::move(stages),
+                             ctx.scalars, ctx.externs, *ctx.exec);
     if (!staged) {
         return std::unexpected(std::move(staged.error()));
     }

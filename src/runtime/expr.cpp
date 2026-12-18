@@ -4299,14 +4299,14 @@ auto inspect_argument(const ir::Expr& arg, const Table& input, RowRange range,
 
 }  // namespace
 
-/// Rule P5 for an order-dependent call at the top of a field (`lag`, `lead`,
-/// `cumsum`, `cumprod`, `fill_forward`, `fill_backward`) over a transparent
-/// argument: its output rows that read a poisoned row become poisoned nulls.
-/// The argument is evaluated again with its poison, only when it reads some.
-auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
-                          const ColumnEvalCtx& ctx, ComputedColumn& field)
+auto ordered_poison_rows(const ir::Expr& expr, const Table& input, RowRange range,
+                         const ColumnEvalCtx& ctx, const ExecutionScope* scope,
+                         std::map<PoisonRow, PanicSiteId>& marked)
     -> std::expected<void, std::string> {
     const auto& call = std::get<ir::CallExpr>(expr.node);
+    if (scope != nullptr && (range.begin != 0 || range.count != scope->rows())) {
+        return std::unexpected("ordered poison: the scope does not cover the rows");
+    }
     const std::size_t n = range.count;
     // The input's row state, numbered from `range.begin`: a row whose place
     // is unknown makes every neighbour unknown, so it is collected (SPEC.md
@@ -4360,16 +4360,35 @@ auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange ran
         reads.kind = RowReads::Kind::Fill;
         reads.from_front = call.callee == "fill_forward";
     }
-    std::vector<std::size_t> rows(n);
-    for (std::size_t r = 0; r < n; ++r) {
-        rows[r] = r;
+    const ReadUncertainty uncertainty{.cells = poison.get(),
+                                      .maybe = &maybe,
+                                      .null = [&](std::size_t row) { return arg->null(row); }};
+    if (scope == nullptr) {
+        std::vector<std::size_t> rows(n);
+        for (std::size_t r = 0; r < n; ++r) {
+            rows[r] = r;
+        }
+        propagate_reads(reads, rows, uncertainty, marked);
+        return {};
     }
+    for (std::size_t p = 0; p < scope->partition_count(); ++p) {
+        propagate_reads(reads, scope->partition(p), uncertainty, marked);
+    }
+    return {};
+}
+
+/// Rule P5 for an order-dependent call at the top of a field (`lag`, `lead`,
+/// `cumsum`, `cumprod`, `fill_forward`, `fill_backward`) over a transparent
+/// argument: its output rows that read a poisoned row become poisoned nulls.
+/// The argument is evaluated again with its poison, only when it reads some.
+auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
+                          const ColumnEvalCtx& ctx, ComputedColumn& field)
+    -> std::expected<void, std::string> {
     std::map<PoisonRow, PanicSiteId> marked;
-    propagate_reads(reads, rows,
-                    ReadUncertainty{.cells = poison.get(),
-                                    .maybe = &maybe,
-                                    .null = [&](std::size_t row) { return arg->null(row); }},
-                    marked);
+    if (auto rows = ordered_poison_rows(expr, input, range, ctx, nullptr, marked); !rows) {
+        return rows;
+    }
+    const std::size_t n = range.count;
     PoisonSet out;
     for (const auto& [row, site] : marked) {
         out.rows.push_back(row);

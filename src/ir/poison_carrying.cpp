@@ -493,17 +493,27 @@ auto join_predicate_reads(const Expr& predicate, std::size_t side) -> std::vecto
     return names;
 }
 
-auto guarded_field_expr(const UpdateNode& update, const FieldSpec& field, bool old_column) -> Expr {
-    if (update.guard() == nullptr) {
-        return field.expr;
-    }
+namespace {
+
+/// `case { guard => field, else => alias }` (NULL for `alias` where
+/// `old_column` is false).
+auto guarded_case(const Expr& guard, const FieldSpec& field, bool old_column) -> Expr {
     std::vector<ExprPtr> args;
-    args.push_back(make_expr_ptr(*update.guard()));
+    args.push_back(make_expr_ptr(guard));
     args.push_back(make_expr_ptr(field.expr));
     args.push_back(make_expr_ptr(
         old_column ? Expr{ColumnRef{.name = field.alias}}
                    : Expr{CallExpr{.callee = "__null", .args = {}, .named_args = {}}}));
     return Expr{CallExpr{.callee = "__case", .args = std::move(args), .named_args = {}}};
+}
+
+}  // namespace
+
+auto guarded_field_expr(const UpdateNode& update, const FieldSpec& field, bool old_column) -> Expr {
+    if (update.guard() == nullptr) {
+        return field.expr;
+    }
+    return guarded_case(*update.guard(), field, old_column);
 }
 
 namespace {
@@ -524,16 +534,17 @@ struct UpdateFieldPoison {
 };
 
 /// `windowed`: the field runs over each row's window (a `window` clause).
-/// One field (or stage) of `update`, `guarded` as its `case` form.
-auto classify_field(const UpdateNode& update, const FieldSpec& field, bool windowed, bool guarded)
-    -> UpdateFieldPoison {
+/// One field (or stage) of `update`; with `guard` (the guard as the update
+/// evaluates it, over its stages' columns), as its `case` form.
+auto classify_field(const UpdateNode& update, const FieldSpec& field, bool windowed,
+                    const Expr* guard) -> UpdateFieldPoison {
     const bool grouped = !update.group_by().empty();
     // A grouped field's hoistable aggregate arguments are computed first,
     // as row-local fields that carry their poison
     // (`grouped_update_carrying_poison`), so the field is classified as if
     // they were columns, and a `panic` left in it is one not hoisted.
     // A guarded field is `case { guard => expr, else => alias }`.
-    const Expr expr = guarded ? guarded_field_expr(update, field) : field.expr;
+    const Expr expr = guard != nullptr ? guarded_case(*guard, field, true) : field.expr;
     std::vector<Expr> hoisted;
     const Expr classified =
         grouped && !windowed
@@ -594,6 +605,12 @@ auto merge_stages(UpdateFieldPoison out, const UpdateFieldPoison& part) -> Updat
     return out;
 }
 
+auto guard_stage_name(std::size_t index) -> std::string {
+    return "\x1f"
+           "guard_" +
+           std::to_string(index);
+}
+
 auto stage_name(std::size_t index) -> std::string {
     return "\x1f"
            "ordered_" +
@@ -607,39 +624,46 @@ auto classify_stages(const UpdateNode& update, const StagedField& staged) -> Upd
     UpdateFieldPoison out{.passes_on = true};
     for (const auto& stage : staged.stages) {
         out = merge_stages(out, classify_field(update, stage.field,
-                                               stage.scope == EvaluationScope::Window, false));
+                                               stage.scope == EvaluationScope::Window, nullptr));
     }
     return out;
 }
 
 /// `update.fields()[index]`'s classification over its placement
-/// (`stage_update_field`, as the runtime runs it): its stages', and its
-/// residue's as the update evaluates it (under the guard; in the window
-/// unless its rolling calls were `Window` stages, after which it runs
-/// row-locally).
+/// (`stage_update_field`, as the runtime runs it): its stages', the guard's
+/// (`stage_update_guard`), whose column every field's `case` form reads,
+/// and its residue's as the update evaluates it (under the placed guard; in
+/// the window unless its rolling calls were `Window` stages, after which it
+/// runs row-locally).
 auto classify_update_field(const UpdateNode& update, std::size_t index, bool windowed)
     -> UpdateFieldPoison {
     const auto staged = stage_update_field(update, index, windowed, stage_name);
     const bool after_window = std::ranges::any_of(staged.stages, [](const FieldStage& stage) {
         return stage.scope == EvaluationScope::Window;
     });
-    return merge_stages(classify_stages(update, staged),
+    const auto guard = stage_update_guard(update, guard_stage_name);
+    auto out = classify_stages(update, staged);
+    if (update.guard() != nullptr) {
+        out = merge_stages(out, classify_stages(update, guard));
+    }
+    return merge_stages(out,
                         classify_field(update, staged.residue, windowed && !after_window,
-                                       update.guard() != nullptr));
+                                       update.guard() != nullptr ? &guard.residue.expr : nullptr));
 }
 
 /// Whether the forward pass decides `update`'s poison policy: any unguarded
 /// update (row-local, grouped, with order-dependent calls or tuple fields,
-/// or under a `window` clause), and a guarded one whose guard and fields
-/// run on any subset of rows: each field is its `case` form
-/// (`guarded_field_expr`) over the snapshot the guard reads, and the runtime
-/// runs it on the matched rows alone (`guarded_update_carrying_poison`).
+/// or under a `window` clause), and a guarded one, with `by` or without,
+/// whose guard and fields, once what reads other rows is staged ahead
+/// (`stage_update_guard`, `stage_update_field`), run on any subset of rows:
+/// each field is its `case` form over the snapshot the guard reads, and the
+/// runtime runs it on the matched rows alone (`guarded_update_in_stages`).
 auto forward_update(const UpdateNode& update, bool windowed) -> bool {
     if (update.guard() == nullptr) {
         return true;
     }
-    return update.group_by().empty() && update.tuple_fields().empty() &&
-           is_subset_evaluable_expr(*update.guard()) &&
+    return update.tuple_fields().empty() &&
+           is_subset_evaluable_expr(stage_update_guard(update, guard_stage_name).residue.expr) &&
            std::ranges::all_of(
                std::views::iota(std::size_t{0}, update.fields().size()), [&](std::size_t index) {
                    return is_subset_evaluable_expr(
@@ -753,6 +777,73 @@ auto carries_rows_it_reads(const Expr& expr) -> bool {
     return rule == FieldPoisonRule::Spread || rule == FieldPoisonRule::Ordered;
 }
 
+/// What an update's placement (`stage_update_field`, and under a guard
+/// `stage_update_guard`, as the runtime runs them) reads of rows other than
+/// its own, over every stage and residue: one description, which each kind
+/// of uncertainty asks its own question of. A row that may not exist matters
+/// to a piece that reads other rows, and is carried when every such piece
+/// carries what it reads (`carries_rows_it_reads`); a row whose place is
+/// unknown matters only to a piece whose result depends on the rows' order
+/// (`EvaluationNeeds::in_order`, which counts every call it cannot classify).
+struct PlacementReads {
+    /// A piece reads other rows (its group, neighbours, frame, prefix).
+    bool reads_rows = false;
+    /// Every piece that reads other rows carries a row that may not exist
+    /// among them into the rows that read it.
+    bool carried = true;
+    /// A piece's result depends on the order of the rows it reads.
+    bool reads_order = false;
+
+    /// It reads other rows, and carries a row that may not exist among them
+    /// into the rows that read it.
+    [[nodiscard]] auto carries_rows() const -> bool { return reads_rows && carried; }
+
+    void add(const Expr& piece) {
+        reads_order = reads_order || evaluation_needs(piece).in_order;
+        if (is_row_local_update_expr(piece) && !contains_aggregate_call(piece)) {
+            return;
+        }
+        reads_rows = true;
+        carried = carried && carries_rows_it_reads(piece);
+    }
+    void add(const StagedField& staged) {
+        for (const auto& stage : staged.stages) {
+            add(stage.field.expr);
+        }
+        add(staged.residue.expr);
+    }
+};
+
+/// `update.fields()[index]`'s placement reads: its own stages and residue,
+/// and under a guard the guard's, whose column every field's `case` form
+/// reads.
+auto field_reads(const UpdateNode& update, std::size_t index) -> PlacementReads {
+    PlacementReads out;
+    out.add(stage_update_field(update, index, false, stage_name));
+    if (update.guard() != nullptr) {
+        out.add(stage_update_guard(update, guard_stage_name));
+    }
+    return out;
+}
+
+/// Every field's placement reads merged; none when `update` does not run
+/// by its placement (a tuple field binds its source by position, and a
+/// guarded update the forward pass does not decide reads its input whole).
+auto update_reads(const UpdateNode& update) -> std::optional<PlacementReads> {
+    if (!update.tuple_fields().empty() ||
+        (update.guard() != nullptr && !forward_update(update, false))) {
+        return std::nullopt;
+    }
+    PlacementReads out;
+    for (std::size_t index = 0; index < update.fields().size(); ++index) {
+        const auto field = field_reads(update, index);
+        out.reads_rows = out.reads_rows || field.reads_rows;
+        out.carried = out.carried && field.carried;
+        out.reads_order = out.reads_order || field.reads_order;
+    }
+    return out;
+}
+
 /// Whether `node` keeps each row's row poison with the row and reads no
 /// other row, so that a row-poisoned row below it stays row-poisoned above.
 // NOLINTNEXTLINE(misc-no-recursion)
@@ -767,27 +858,18 @@ auto carries_row_poison(const Node& node) -> bool {
             return !node_cast<OrderNode>(node).keys().empty();
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            // A guarded one too, as its fields' `case` forms (the runtime
-            // runs those when its input carries row state). A field that
+            // Over its placement, as the runtime runs it (`update_reads`):
+            // a row-local piece keeps a row's poison with it, and one that
             // reads other rows through a call whose rule carries poison (an
             // aggregate or rolling call, `Spread`; an ordered one,
             // `Ordered`) carries a row that may not exist into the rows
             // whose group, frame, offset or prefix reads it (SPEC.md 2.7):
             // `apply_group_poison`, `spread_rows`, `apply_ordered_poison`.
-            if (update.tuple_fields().empty() && update.guard() == nullptr) {
-                return std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
-                    return (is_row_local_update_expr(field.expr) &&
-                            !contains_aggregate_call(field.expr)) ||
-                           carries_rows_it_reads(field.expr);
-                });
-            }
-            return update.group_by().empty() &&
-                   (update.guard() == nullptr || forward_update(update, false)) &&
-                   update.tuple_fields().empty() &&
-                   std::ranges::all_of(update.fields(), [&](const FieldSpec& field) {
-                       const Expr expr = guarded_field_expr(update, field);
-                       return is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
-                   });
+            // A guarded update runs its guard and fields as `case` forms
+            // over its stages' columns, with or without `by`, when the
+            // forward pass decides it.
+            const auto reads = update_reads(update);
+            return reads.has_value() && reads->carried;
         }
         case NodeKind::Window:
             // As the update it runs, which settles its fields.
@@ -904,16 +986,14 @@ auto takes_unplaced(const Node& node) -> bool {
             // the rows its new keys tie with is not known.
             return !node_cast<OrderNode>(node).keys().empty();
         case NodeKind::Update: {
-            const auto& update = node_cast<UpdateNode>(node);
-            // A guarded one too, as its fields' `case` forms (the runtime
-            // runs those when its input carries row state).
-            return update.group_by().empty() &&
-                   (update.guard() == nullptr || forward_update(update, false)) &&
-                   update.tuple_fields().empty() &&
-                   std::ranges::all_of(update.fields(), [&](const FieldSpec& field) {
-                       const Expr expr = guarded_field_expr(update, field);
-                       return is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
-                   });
+            // Over its placement (`update_reads`), grouped or guarded or
+            // not: an unplaced row stays unplaced through every piece whose
+            // result does not depend on the rows' order (a row-local
+            // expression, an order-independent aggregate). One that does
+            // (`first`, `last`, an ordered or rolling call, `rank`, a call it
+            // cannot classify) collects it below the update.
+            const auto reads = update_reads(node_cast<UpdateNode>(node));
+            return reads.has_value() && !reads->reads_order;
         }
         case NodeKind::Aggregate:
             return std::ranges::none_of(
@@ -1078,9 +1158,8 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
                 });
                 // A field that reads other rows reads the rows that may not
                 // exist among them, too.
-                const bool reads_rows = update.guard() == nullptr &&
-                                        input.contains(kRowPoisonColumn) &&
-                                        carries_rows_it_reads(field.expr);
+                const bool reads_rows =
+                    input.contains(kRowPoisonColumn) && field_reads(update, index).carries_rows();
                 field.carry_poison =
                     !blocked[index] &&
                     (makes_poison || (passes_on && (reads_poison || hoisted_panic || reads_rows)));
@@ -1452,15 +1531,16 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             // As `forward_reads_before`: a field sees the input with the
             // fields before it written over it.
             std::set<std::string> seen = input;
-            for (auto& field : update.mutable_fields()) {
+            for (std::size_t index = 0; index < update.fields().size(); ++index) {
+                auto& field = update.mutable_fields()[index];
                 const Expr expr = guarded_field_expr(update, field);
                 if (field.carry_poison && !contains_panic(expr)) {
                     std::vector<ColumnRef> refs;
                     collect_expr_columns(expr, refs);
                     // A field that reads other rows reads the rows that may
                     // not exist among them, too.
-                    const bool reads_rows =
-                        input.contains(kRowPoisonColumn) && carries_rows_it_reads(expr);
+                    const bool reads_rows = input.contains(kRowPoisonColumn) &&
+                                            field_reads(update, index).carries_rows();
                     field.carry_poison =
                         reads_rows || std::ranges::any_of(refs, [&](const ColumnRef& ref) {
                             return !ref.lexical && seen.contains(ref.name);

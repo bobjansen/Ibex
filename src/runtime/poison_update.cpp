@@ -292,10 +292,6 @@ auto apply_group_poison(const ir::FieldSpec& field, const Table& input, Table& o
         (rule != ir::FieldPoisonRule::Spread && rule != ir::FieldPoisonRule::Ordered)) {
         return std::unexpected(first_panic(inputs != nullptr ? inputs : maybe));
     }
-    const auto touched = [&](std::size_t row) {
-        return (inputs != nullptr && inputs->site_of(row).has_value()) ||
-               (has_maybe && maybe->site_of(row).has_value());
-    };
     const auto idx = output.index.find(field.alias);
     if (idx == output.index.end()) {
         return std::unexpected("update: result column '" + field.alias + "' not found");
@@ -312,29 +308,9 @@ auto apply_group_poison(const ir::FieldSpec& field, const Table& input, Table& o
         }
     } else {
         // Ordered: the ungrouped rule, inside each group.
-        for (std::size_t p = 0; p < scope.partition_count(); ++p) {
-            const auto group = scope.partition(p);
-            if (std::ranges::none_of(group, touched)) {
-                continue;
-            }
-            const std::vector<std::size_t> local_rows(group.begin(), group.end());
-            const Table sub_input = gather_rows(input, local_rows);
-            Table one;
-            one.add_column_from(field.alias, out);
-            Table sub_out = gather_rows(one, local_rows);
-            ComputedColumn computed{.column = *sub_out.columns.front().column,
-                                    .validity = sub_out.columns.front().validity};
-            if (auto applied = apply_ordered_poison(
-                    field.expr, sub_input, RowRange::whole(local_rows.size()), ctx, computed);
-                !applied) {
-                return std::unexpected(std::move(applied.error()));
-            }
-            if (computed.validity.poison != nullptr) {
-                const auto& set = *computed.validity.poison;
-                for (std::size_t i = 0; i < set.rows.size(); ++i) {
-                    poisoned.emplace(static_cast<PoisonRow>(local_rows[set.rows[i]]), set.sites[i]);
-                }
-            }
+        if (auto ordered = ordered_poison_rows(field.expr, input, whole, ctx, &scope, poisoned);
+            !ordered) {
+            return ordered;
         }
     }
     PoisonSet set;
@@ -514,10 +490,6 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
              rule != ir::FieldPoisonRule::Ordered)) {
             return std::unexpected(first_panic(inputs != nullptr ? inputs : maybe));
         }
-        const auto touched = [&](std::size_t row) {
-            return (inputs != nullptr && inputs->site_of(row).has_value()) ||
-                   (reads_maybe && maybe->site_of(row).has_value());
-        };
         const auto idx = windowed->index.find(field.alias);
         if (idx == windowed->index.end()) {
             return std::unexpected("window: result column '" + field.alias + "' not found");
@@ -525,34 +497,11 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
         ColumnEntry& out = windowed->columns[idx->second];
         std::map<PoisonRow, PanicSiteId> poisoned;
         if (rule == ir::FieldPoisonRule::Ordered) {
-            for (std::size_t p = 0; p < scope.partition_count(); ++p) {
-                const auto group = scope.partition(p);
-                if (std::ranges::none_of(group, touched)) {
-                    continue;
-                }
-                std::vector<std::size_t> at_out;
-                at_out.reserve(group.size());
-                for (const auto row : group) {
-                    at_out.push_back(out_row[row]);
-                }
-                const Table sub_input =
-                    gather_rows(source, std::vector<std::size_t>(group.begin(), group.end()));
-                Table one;
-                one.add_column_from(field.alias, out);
-                Table sub_out = gather_rows(one, at_out);
-                ComputedColumn computed{.column = *sub_out.columns.front().column,
-                                        .validity = sub_out.columns.front().validity};
-                if (auto applied = apply_ordered_poison(
-                        field.expr, sub_input, RowRange::whole(group.size()), ctx, computed);
-                    !applied) {
-                    return std::unexpected(std::move(applied.error()));
-                }
-                if (computed.validity.poison != nullptr) {
-                    const auto& set = *computed.validity.poison;
-                    for (std::size_t i = 0; i < set.rows.size(); ++i) {
-                        poisoned.emplace(static_cast<PoisonRow>(group[set.rows[i]]), set.sites[i]);
-                    }
-                }
+            // The ungrouped rule, inside each of the scope's partitions.
+            if (auto ordered = ordered_poison_rows(field.expr, source, RowRange::whole(rows), ctx,
+                                                   &scope, poisoned);
+                !ordered) {
+                return std::unexpected(std::move(ordered.error()));
             }
         } else if (auto spread = spread_rows(
                        field.expr, source, scope, &clause, ctx,
@@ -800,7 +749,28 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
                   const ExternRegistry* externs) -> PlacedUpdate {
     PlacedUpdate out;
     const bool in_pass = !windowed && update.guard() == nullptr;
+    const bool guarded = !windowed && update.guard() != nullptr;
     out.fields.reserve(windowed ? 0 : update.fields().size());
+    // A guarded update's stages run in an update of their own, which may
+    // stage what they hold again: their columns are named apart.
+    const auto stage_name = [&](std::size_t stage) {
+        return (guarded ? "\x1f"
+                          "guarded_stage_"
+                        : "\x1f"
+                          "stage_") +
+               std::to_string(out.hidden.size() + stage);
+    };
+    if (guarded) {
+        auto staged = ir::stage_update_guard(update, stage_name);
+        for (auto& stage : staged.stages) {
+            out.hidden.push_back(stage.field.alias);
+            out.ahead.push_back(ir::FieldSpec{
+                .alias = std::move(stage.field.alias),
+                .expr = resolve_ordered_scalars(std::move(stage.field.expr), scalars, externs),
+                .carry_poison = true});
+        }
+        out.guard = resolve_ordered_scalars(std::move(staged.residue.expr), scalars, externs);
+    }
     // A windowed update's current pass, with the columns it reads and writes.
     PlacedUpdate::WindowPass pass;
     std::set<std::string> pass_reads;
@@ -809,14 +779,10 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
         const auto& field = update.fields()[index];
         std::vector<ir::FieldSpec> in_window;
         std::vector<ir::FieldSpec> after;
-        if (!field.carry_poison) {
+        if (!field.carry_poison && !guarded) {
             (windowed ? in_window : out.fields).push_back(field);
         } else {
-            auto staged = ir::stage_update_field(update, index, windowed, [&](std::size_t stage) {
-                return "\x1f"
-                       "stage_" +
-                       std::to_string(out.hidden.size() + stage);
-            });
+            auto staged = ir::stage_update_field(update, index, windowed, stage_name);
             bool reads_window = false;
             for (auto& stage : staged.stages) {
                 stage.field.expr =
@@ -902,6 +868,38 @@ auto run_stages(const Table& input, const ir::UpdateNode& update, std::vector<ir
     return grouped_update_carrying_poison(input, grouped, scalars, externs, exec, scope);
 }
 
+auto guarded_update_in_stages(Table input, const ir::UpdateNode& update, PlacedUpdate placed,
+                              const ScalarRegistry* scalars, const ExternRegistry* externs,
+                              const ExecutionContext& exec, const ExecutionScope* scope)
+    -> std::expected<Table, std::string> {
+    // The stages carry their poison when the update does (a field carries,
+    // or the input holds rows that may not exist); otherwise a `panic` in
+    // one is collected where it is computed, as the update would collect it.
+    const bool carry =
+        !input.row_state.empty() ||
+        std::ranges::any_of(update.fields(), [](const auto& field) { return field.carry_poison; });
+    Table table = std::move(input);
+    if (!placed.ahead.empty()) {
+        for (auto& stage : placed.ahead) {
+            stage.carry_poison = carry;
+        }
+        auto staged =
+            run_stages(table, update, std::move(placed.ahead), scalars, externs, exec, scope);
+        if (!staged) {
+            return staged;
+        }
+        table = std::move(*staged);
+    }
+    ir::UpdateNode rest(update.id(), std::move(placed.fields));
+    rest.set_guard(placed.guard.has_value() ? *placed.guard : *update.guard());
+    rest.set_carry_poison(update.carry_poison());
+    auto output = apply_guarded_update(std::move(table), rest, scalars, externs, exec);
+    if (!output || placed.hidden.empty()) {
+        return output;
+    }
+    return drop_hidden_columns(*output, placed.hidden);
+}
+
 auto grouped_guarded_update(Table input, const ir::UpdateNode& update,
                             const ScalarRegistry* scalars, const ExternRegistry* externs,
                             const ExecutionContext& exec) -> std::expected<Table, std::string> {
@@ -915,70 +913,31 @@ auto grouped_guarded_update(Table input, const ir::UpdateNode& update,
             return std::unexpected(first_panic(entry->validity.poison));
         }
     }
+    // What reads other rows -- in the guard and in each field -- reads its
+    // whole group, not the rows the guard takes (SPEC.md 5.3): its stages
+    // (`place_update`) run ahead over every row, per group, into hidden
+    // columns. What is left is row-local, and runs as the ungrouped guarded
+    // update does: on the rows the guard takes, each field reading the
+    // input as it arrived. A call no stage describes (an extern) would have
+    // to run over each group's rows whole: not supported yet.
+    auto placed = place_update(update, false, scalars, externs);
+    const auto row_local = [](const ir::Expr& expr) {
+        return ir::evaluation_needs(expr).row_local();
+    };
+    if ((placed.guard.has_value() && !row_local(*placed.guard)) ||
+        !std::ranges::all_of(placed.fields,
+                             [&](const ir::FieldSpec& field) { return row_local(field.expr); })) {
+        return std::unexpected(
+            "guarded update (where ... update) with `by` does not support a call no stage "
+            "describes (an extern or plugin call reading other rows) yet");
+    }
     // The groups, decided once on the input as it arrived (SPEC.md 7.4).
     auto scope = ExecutionScope::grouped(input, update.group_by(), exec);
     if (!scope) {
         return std::unexpected(std::move(scope.error()));
     }
-    // What reads other rows -- in the guard and in each field -- reads its
-    // whole group, not the rows the guard takes (SPEC.md 5.3): its stages
-    // run ahead over every row, per group, into hidden columns, carrying
-    // their poison to the rows that read them. An expression no stage
-    // describes (`rank`, an extern call) runs ahead whole. What is left is
-    // row-local, and runs as the ungrouped guarded update does: on the rows
-    // the guard takes, each field reading the input as it arrived.
-    std::vector<ir::FieldSpec> ahead;
-    std::vector<std::string> hidden;
-    const auto place = [&](const ir::Expr& expr) -> ir::Expr {
-        if (ir::evaluation_needs(expr).row_local()) {
-            return expr;
-        }
-        const std::size_t base = hidden.size();
-        const auto name = [base](std::size_t index) {
-            return "\x1f"
-                   "guarded_stage_" +
-                   std::to_string(base + index);
-        };
-        auto decomposition = ir::decompose(expr, {}, name);
-        if (decomposition.kind != ir::DecompositionKind::Staged) {
-            decomposition.stages.clear();
-            decomposition.stages.push_back(ir::ExpressionStage{
-                .scope = ir::EvaluationScope::Group, .expression = expr, .output = name(0)});
-            decomposition.residue = ir::Expr{ir::ColumnRef{.name = name(0)}};
-        }
-        for (auto& stage : decomposition.stages) {
-            hidden.push_back(stage.output);
-            ahead.push_back(ir::FieldSpec{
-                .alias = stage.output,
-                .expr = resolve_ordered_scalars(std::move(stage.expression), scalars, externs),
-                .carry_poison = true});
-        }
-        return std::move(decomposition.residue);
-    };
-    const ir::Expr guard = place(*update.guard());
-    std::vector<ir::FieldSpec> fields;
-    fields.reserve(update.fields().size());
-    for (const auto& field : update.fields()) {
-        fields.push_back(ir::FieldSpec{
-            .alias = field.alias, .expr = place(field.expr), .carry_poison = field.carry_poison});
-    }
-    Table table = std::move(input);
-    if (!ahead.empty()) {
-        const ir::UpdateNode stages(update.id(), {}, {}, update.group_by());
-        auto staged = run_stages(table, stages, std::move(ahead), scalars, externs, exec, &*scope);
-        if (!staged) {
-            return staged;
-        }
-        table = std::move(*staged);
-    }
-    ir::UpdateNode rest(update.id(), std::move(fields));
-    rest.set_guard(guard);
-    rest.set_carry_poison(update.carry_poison());
-    auto output = apply_guarded_update(std::move(table), rest, scalars, externs, exec);
-    if (!output || hidden.empty()) {
-        return output;
-    }
-    return drop_hidden_columns(*output, hidden);
+    return guarded_update_in_stages(std::move(input), update, std::move(placed), scalars, externs,
+                                    exec, &*scope);
 }
 
 auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,

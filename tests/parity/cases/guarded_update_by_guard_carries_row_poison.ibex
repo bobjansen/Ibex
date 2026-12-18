@@ -1,0 +1,7 @@
+// A row that may not exist (x == 2: its filter predicate panics) is carried
+// by a guarded update with `by` as by a grouped one (SPEC.md 2.7): into
+// the rows whose group's sum reads it, group 1. Group 2 reads no such row,
+// so dropping group 1 lets the query succeed.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][where x > 1 update { s = sum(x) }, by g][filter g == 2][select { x, s }];

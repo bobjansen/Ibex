@@ -2227,6 +2227,15 @@ enum class FloatCleanMode : std::uint8_t {
 [[nodiscard]] auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange range,
                                            const ColumnEvalCtx& ctx)
     -> std::expected<ComputedColumn, std::string>;
+/// Rule P5 for `FieldPoisonRule::Ordered` (expr.cpp): the rows of `range`
+/// (numbered from its start) whose call reads a poisoned cell or a row that
+/// may not exist, each with the panic it takes, added to `marked`. The call
+/// reads its neighbours within each partition of `scope` (which then covers
+/// exactly the rows of `range`), else within the whole range.
+[[nodiscard]] auto ordered_poison_rows(const ir::Expr& expr, const Table& input, RowRange range,
+                                       const ColumnEvalCtx& ctx, const ExecutionScope* scope,
+                                       std::map<PoisonRow, PanicSiteId>& marked)
+    -> std::expected<void, std::string>;
 /// Rule P5 for `FieldPoisonRule::Ordered` (expr.cpp): poisons the rows of
 /// `field`, computed from `expr` over `range`, that read a poisoned row.
 [[nodiscard]] auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
@@ -2241,8 +2250,12 @@ enum class FloatCleanMode : std::uint8_t {
 /// An update's poison-carrying fields placed for running
 /// (`ir::stage_update_field`), each placed expression's `lag`/`lead` scalars
 /// resolved (`resolve_ordered_scalars`); a field that carries no poison runs
-/// as it is.
+/// as it is. A guarded update outside a `window` clause places its guard
+/// (`ir::stage_update_guard`) and every field, carrying or not: what reads
+/// other rows reads them before the guard selects any (SPEC.md 5.3).
 struct PlacedUpdate {
+    /// A guarded update's guard over its stages' columns.
+    std::optional<ir::Expr> guard;
     /// Stages computed over every row of the update's input before it, with
     /// its keys and no guard or window (`run_stages`).
     std::vector<ir::FieldSpec> ahead;
@@ -2276,6 +2289,16 @@ struct PlacedUpdate {
                               std::vector<ir::FieldSpec> stages, const ScalarRegistry* scalars,
                               const ExternRegistry* externs, const ExecutionContext& exec,
                               const ExecutionScope* scope = nullptr)
+    -> std::expected<Table, std::string>;
+/// A guarded update over `placed` (`place_update`): its stages computed
+/// ahead over every row of `input` (per group of `scope` if given), then
+/// its guard and fields, row-local over their columns, on the rows the guard
+/// takes; the stages' columns dropped.
+[[nodiscard]] auto guarded_update_in_stages(Table input, const ir::UpdateNode& update,
+                                            PlacedUpdate placed, const ScalarRegistry* scalars,
+                                            const ExternRegistry* externs,
+                                            const ExecutionContext& exec,
+                                            const ExecutionScope* scope)
     -> std::expected<Table, std::string>;
 /// `table` without the columns named in `hidden`.
 [[nodiscard]] auto drop_hidden_columns(const Table& table, const std::vector<std::string>& hidden)

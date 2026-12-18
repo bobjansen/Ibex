@@ -1,0 +1,5 @@
+// Carrying an unplaced row means keeping it unplaced: a later head, which
+// keeps the first row, collects it.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[order y][update { s = sum(x) }, by g][head 1][select { x, s }];

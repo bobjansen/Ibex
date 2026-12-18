@@ -1,0 +1,6 @@
+// The filter keeps x == 3 as a row that may not exist, in group 1 of
+// interleaved groups: cumsum carries it into the later rows of group 1
+// only. Group 2 (x == 2, 4) and x == 1 read nothing uncertain.
+let t = Table { g = [1, 2, 1, 2, 1], x = [1, 2, 3, 4, 5] };
+let z = t[update { y = case { x == 3 => panic("p"), else => x * 10 } }];
+z[filter y > 0][update { c = cumsum(x) }, by g][filter x == 1 || x == 4][select { x, c }][order { x asc }];

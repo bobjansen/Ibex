@@ -271,6 +271,23 @@ TEST_CASE("a guarded update runs its order-dependent calls ahead, the top one to
           std::vector<std::string>{"ordered:s0=cumsum(x)", "s0"});
 }
 
+TEST_CASE("a guarded update runs what reads other rows ahead, its guard's too", "[ir][staging]") {
+    const auto lowered_query =
+        lower_query("t[where rank(x) > 1 update { f = rank(x) + sum(y), h = x * 2 }, by g];");
+    const auto& update = *lowered_query.update;
+    CHECK(placed(ir::stage_update_guard(update, name)) ==
+          std::vector<std::string>{"group:s0=rank", "(s0 op lit)"});
+    CHECK(placed(ir::stage_update_field(update, 0, false, name)) ==
+          std::vector<std::string>{"group:s0=rank", "group:s1=sum(y)", "(s0 op s1)"});
+    CHECK(placed(ir::stage_update_field(update, 1, false, name)) ==
+          std::vector<std::string>{"(x op lit)"});
+    // Without a guard, `rank` reads the whole input and is left in place.
+    const auto unguarded = lower_query("t[update { f = rank(x) + 1 }];");
+    CHECK(placed(ir::stage_update_field(*unguarded.update, 0, false, name)) ==
+          std::vector<std::string>{"(rank op lit)"});
+    CHECK(ir::stage_update_guard(*unguarded.update, name).stages.empty());
+}
+
 TEST_CASE("a filter stages its order-dependent and rolling calls, the top one too",
           "[ir][staging]") {
     CHECK(placed(ir::stage_filter_predicate(lowered("cumsum(x) > 0"), name)) ==

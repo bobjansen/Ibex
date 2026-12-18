@@ -1,0 +1,5 @@
+// As unplaced_through_grouped_update, with a guard that reads its group:
+// neither depends on the rows' order, so the unplaced row is carried.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[order y][where sum(x) > 0 update { s = sum(x) }, by g][filter x == 4][select { x, s }];

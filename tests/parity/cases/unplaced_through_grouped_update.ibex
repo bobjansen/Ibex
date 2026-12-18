@@ -1,0 +1,6 @@
+// An unplaced row (x == 2: its order key panics) stays unplaced through a
+// grouped update whose sum does not depend on the rows' order (SPEC.md 2.7,
+// Sort keys): the filter drops it, and the query succeeds.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[order y][update { s = sum(x) }, by g][filter x == 4][select { x, s }];

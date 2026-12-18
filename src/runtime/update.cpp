@@ -6026,24 +6026,12 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     if (!update.group_by().empty()) {
         return grouped_guarded_update(std::move(input), update, scalars, externs, exec);
     }
-    // Order-dependent calls are evaluated over the full table (SPEC.md 5.3):
-    // they run first (`place_update`), and the guarded fields read their
+    // What reads other rows is evaluated over the full table (SPEC.md 5.3):
+    // it runs first (`place_update`), and the guard and fields read its
     // columns.
     if (auto placed = place_update(update, false, scalars, externs); !placed.ahead.empty()) {
-        auto staged = run_stages(input, update, std::move(placed.ahead), scalars, externs, exec);
-        if (!staged) {
-            return std::unexpected(std::move(staged.error()));
-        }
-        ir::UpdateNode rest(update.id(), std::move(placed.fields), {}, update.group_by());
-        if (update.guard() != nullptr) {
-            rest.set_guard(*update.guard());
-        }
-        rest.set_carry_poison(update.carry_poison());
-        auto output = apply_guarded_update(std::move(*staged), rest, scalars, externs, exec);
-        if (!output) {
-            return output;
-        }
-        return drop_hidden_columns(*output, placed.hidden);
+        return guarded_update_in_stages(std::move(input), update, std::move(placed), scalars,
+                                        externs, exec, nullptr);
     }
     // A field marks the update carrying only because it holds a `panic`.
     // When nothing else can bring poison (no row state, no poison in what the

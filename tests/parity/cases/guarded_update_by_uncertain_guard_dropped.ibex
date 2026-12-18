@@ -1,0 +1,5 @@
+// As panic_guarded_update_by_uncertain_guard, but keeping group 2, whose
+// guard reads no uncertain row: the query succeeds.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][where sum(x) > 1 update { s = x }, by g][filter g == 2][select { x, s }];

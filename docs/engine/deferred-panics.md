@@ -131,7 +131,12 @@ Adding a consumer cannot change how a producer evaluates a row.
 - A sort places rows with unknown sort keys first in input order and marks
   them unplaced. Sort the remaining rows normally. A later sort preserves
   uncertainty about ties. An independent filter may remove unplaced rows.
-- A positional read collects unplaced input. Grouped limits collect their
+- A positional read collects unplaced input. An update, grouped or
+  guarded, keeps a row unplaced unless a stage or residue of its guard or
+  fields depends on row order (`first`, `last`, ordered and rolling calls,
+  `rank`, an opaque call); that one collects it on entry. Each kind of
+  uncertainty is decided on its own: an order-independent aggregate carries
+  a row that may be missing and keeps an unplaced row unplaced. Grouped limits collect their
   grouping keys and top-k collects its sort keys where read. Select rows,
   carry their payload cells, then collect retained row poison. Apply the
   rule per group and in both directions. A fused implementation owes the
@@ -236,9 +241,14 @@ A stage can produce poison even when every input column is clean.
 
 ### Where a guard protects an assertion
 
-Under SPEC §2.7, a guarded update that reads other rows collects incoming
-cell poison, uncertain membership and unplaced rows on entry. A panic
-created *inside* the update follows the dependencies of its expression.
+Under SPEC §2.7, a guarded update carries what it reads, with `by` or
+without. Its staged calls carry incoming cell poison and uncertain
+membership as a grouped update does: into the rows whose group, frame,
+offset or prefix reads them. The row-local rest then carries them as a
+row-local update does. A panic created *inside* the update follows the
+same dependencies. Only a guarded update that reads other rows through a
+call no stage describes (an extern) collects everything on entry. A call
+without a carrying rule (`rank`) collects the uncertain rows it reads.
 
 ```ibex
 let u = Table { g = [1, 1, 2], x = [1, 2, 4] };

@@ -1,0 +1,4 @@
+// As panic_unplaced_kept_by_grouped_update, through a guarded update.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[order y][where sum(x) > 0 update { s = sum(x) }, by g][head 1][select { x, s }];

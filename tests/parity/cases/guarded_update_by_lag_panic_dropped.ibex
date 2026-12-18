@@ -1,0 +1,6 @@
+// As with an aggregate: a panic lag reads in group 1 is carried to the row
+// the guard takes there, and dropped with the group.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+t[where x > 1 update {
+    s = lag(case { x == 1 => panic("p"), else => x }, 1, default = 0)
+}, by g][filter g == 2];

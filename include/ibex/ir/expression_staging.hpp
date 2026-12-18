@@ -30,7 +30,8 @@ enum class EvaluationScope : std::uint8_t {
     /// `lead`, `cumsum`, `cumprod`, `fill_forward`, `fill_backward`, and a
     /// rolling call that names its own window.
     Ordered,
-    /// Its group's rows (every row without `by`): an aggregate call.
+    /// Its group's rows (every row without `by`): an aggregate call, and a
+    /// `rank` under a guard.
     Group,
     /// Its window's rows, under a `window` clause: an aggregate or rolling
     /// call.
@@ -68,6 +69,10 @@ enum class DecompositionKind : std::uint8_t {
 struct ExpressionContext {
     /// A `window` clause: aggregate and rolling calls read the window.
     bool windowed = false;
+    /// A guard (`where`): what reads other rows reads them before the guard
+    /// selects any (SPEC.md 5.3), so a `rank` is a `Group` stage too rather
+    /// than left in the residue for the operator to run whole.
+    bool guarded = false;
 };
 
 /// How one call is evaluated: over its own row (its arguments then decide),
@@ -175,12 +180,24 @@ struct StagedField {
 /// under a `window` clause. An unguarded update outside a `window` clause
 /// runs a field's stages right before the field, after the fields before
 /// it, and a call that is the whole field stays in it; a grouped update's
-/// aggregates below the top are stages. A guarded or windowed update runs
-/// its order-dependent calls ahead of itself, the top one too, unless one
-/// reads a column an earlier field writes; in a window, the rolling calls
-/// below the top of an unguarded field are `Window` stages when what is left
-/// is row-local and reads no other field of the update.
+/// aggregates below the top are stages. A windowed update runs its
+/// order-dependent calls ahead of itself, the top one too, unless one reads
+/// a column an earlier field writes; in a window, the rolling calls below
+/// the top of an unguarded field are `Window` stages when what is left is
+/// row-local and reads no other field of the update. A guarded update
+/// outside a `window` clause runs every call that reads other rows ahead of
+/// itself, over every row (per group under `by`), the top one too:
+/// order-dependent, rolling and aggregate calls and `rank`
+/// (`ExpressionContext::guarded`); what is left is row-local unless a call
+/// no stage describes (an extern) remains.
 [[nodiscard]] auto stage_update_field(const UpdateNode& update, std::size_t index, bool windowed,
+                                      const std::function<std::string(std::size_t)>& name)
+    -> StagedField;
+
+/// A guarded update's guard placed as its fields are (`stage_update_field`):
+/// its stages computed ahead of the update over every row, then the guard
+/// over their columns. No stages for an unguarded update.
+[[nodiscard]] auto stage_update_guard(const UpdateNode& update,
                                       const std::function<std::string(std::size_t)>& name)
     -> StagedField;
 

@@ -1,0 +1,6 @@
+// Group 1's sum reads a row that may not exist (x == 2). The filter keeps
+// only x == 1, so that row is gone: the panic is raised only because the
+// aggregate carried the uncertainty into the row the guard takes.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][where true update { s = sum(x) }, by g][filter x == 1][select { x, s }];

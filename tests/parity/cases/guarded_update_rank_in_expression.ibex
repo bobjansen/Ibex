@@ -1,0 +1,3 @@
+// Without `by`: rank inside a field's expression ranks every row.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+t[where x > 1 update { s = rank(x) + 1 }];

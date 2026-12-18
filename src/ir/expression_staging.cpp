@@ -104,7 +104,8 @@ void add_needs(const Expr& expr, const ExpressionContext& context, EvaluationNee
             } else if constexpr (std::is_same_v<T, IsNullExpr>) {
                 child(node.operand);
             } else if constexpr (std::is_same_v<T, RankExpr>) {
-                needs.whole_input = true;
+                needs.whole_input = needs.whole_input || !context.guarded;
+                needs.group = needs.group || context.guarded;
                 needs.in_order = true;
             }
         },
@@ -145,8 +146,13 @@ class Decomposer {
                     walk_child(node.right);
                 } else if constexpr (std::is_same_v<T, IsNullExpr>) {
                     walk_child(node.operand);
+                } else if constexpr (std::is_same_v<T, RankExpr>) {
+                    if (context_->guarded) {
+                        stage(expr, EvaluationScope::Group);
+                    }
                 }
-                // A column, a literal or a `rank` (left in the residue).
+                // A column, a literal or an unguarded `rank` (left in the
+                // residue).
             },
             expr.node);
     }
@@ -313,14 +319,14 @@ namespace {
 /// there is nothing to stage, or when an order-dependent call's argument
 /// reads what no stage left computes.
 auto place_field(const FieldSpec& field, const std::function<std::string(std::size_t)>& name,
-                 bool keep_top, bool aggregates, bool rolling, bool windowed) -> StagedField {
+                 bool keep_top, bool aggregates, bool rolling, const ExpressionContext& context)
+    -> StagedField {
     StagedField unstaged{.stages = {}, .residue = field};
-    auto staged =
-        decompose(field.expr, ExpressionContext{.windowed = windowed}, [](std::size_t index) {
-            return "\x1f\x1f"
-                   "stage_" +
-                   std::to_string(index);
-        });
+    auto staged = decompose(field.expr, context, [](std::size_t index) {
+        return "\x1f\x1f"
+               "stage_" +
+               std::to_string(index);
+    });
     if (staged.stages.empty()) {
         return unstaged;
     }
@@ -388,6 +394,14 @@ auto place_field(const FieldSpec& field, const std::function<std::string(std::si
     return out;
 }
 
+/// A guarded update's field (or its guard) outside a `window` clause, with
+/// every call that reads other rows ahead (`ExpressionContext::guarded`).
+auto place_guarded(const FieldSpec& field, const std::function<std::string(std::size_t)>& name)
+    -> StagedField {
+    return place_field(field, name, false, true, true,
+                       ExpressionContext{.windowed = false, .guarded = true});
+}
+
 /// A guarded or windowed update's field with its order-dependent calls
 /// ahead; none when it has none, or when one reads a column an earlier
 /// field writes.
@@ -398,7 +412,10 @@ auto place_ahead(const UpdateNode& update, std::size_t index, bool windowed,
         index >= update.fields().size()) {
         return std::nullopt;
     }
-    auto staged = place_field(update.fields()[index], name, false, false, false, windowed);
+    auto staged = update.guard() != nullptr && !windowed
+                      ? place_guarded(update.fields()[index], name)
+                      : place_field(update.fields()[index], name, false, false, false,
+                                    ExpressionContext{.windowed = windowed});
     if (staged.stages.empty()) {
         return std::nullopt;
     }
@@ -423,7 +440,7 @@ auto place_in_window(const UpdateNode& update, const FieldSpec& field,
     if (update.guard() != nullptr || !update.tuple_fields().empty()) {
         return unstaged;
     }
-    auto staged = place_field(field, name, true, false, true, true);
+    auto staged = place_field(field, name, true, false, true, ExpressionContext{.windowed = true});
     if (staged.stages.empty()) {
         return unstaged;
     }
@@ -456,7 +473,8 @@ auto stage_update_field(const UpdateNode& update, std::size_t index, bool window
                         const std::function<std::string(std::size_t)>& name) -> StagedField {
     const FieldSpec& field = update.fields()[index];
     if (!windowed && update.guard() == nullptr) {
-        return place_field(field, name, true, !update.group_by().empty(), true, false);
+        return place_field(field, name, true, !update.group_by().empty(), true,
+                           ExpressionContext{});
     }
     StagedField out{.stages = {}, .residue = field};
     if (auto ahead = place_ahead(update, index, windowed, name)) {
@@ -476,10 +494,19 @@ auto stage_update_field(const UpdateNode& update, std::size_t index, bool window
     return out;
 }
 
+auto stage_update_guard(const UpdateNode& update,
+                        const std::function<std::string(std::size_t)>& name) -> StagedField {
+    if (update.guard() == nullptr) {
+        return {};
+    }
+    return place_guarded(FieldSpec{.alias = {}, .expr = *update.guard(), .carry_poison = true},
+                         name);
+}
+
 auto stage_filter_predicate(const Expr& predicate,
                             const std::function<std::string(std::size_t)>& name) -> StagedField {
     return place_field(FieldSpec{.alias = {}, .expr = predicate, .carry_poison = true}, name, false,
-                       false, true, false);
+                       false, true, ExpressionContext{});
 }
 
 }  // namespace ibex::ir

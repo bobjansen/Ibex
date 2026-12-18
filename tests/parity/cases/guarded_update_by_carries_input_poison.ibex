@@ -1,0 +1,8 @@
+// A guarded update with `by` carries what it reads (SPEC.md 2.7): its
+// aggregate runs ahead as a grouped update's does, poisoning the rows whose
+// group reads a poisoned cell (group 1), and the guarded rest carries that
+// poison row-locally. Group 2 reads no poisoned row: dropping group 1
+// drops the panic with it.
+let t = Table { g = [1, 2, 1, 2], x = [1, 2, 3, 4] };
+let z = t[update { y = case { x == 1 => panic("p"), else => x } }];
+z[where x > 1 update { s = sum(y) }, by g][filter g == 2][select { x, s }][order { x asc }];

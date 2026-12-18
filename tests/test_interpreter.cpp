@@ -11660,11 +11660,11 @@ TEST_CASE("guarded update with several fields keeps each field's view of the tab
                   return hot(r) ? std::optional(price[r] - 600.0) : std::nullopt;
               }) == 0);
         // A field the update cannot restrict to its matched rows reads the
-        // table as the fields before it left it: lag sees the new price.
+        // rows as they arrived too (SPEC.md 5.3): lag sees the old price.
         const auto mixed = run(
             "t[where price > 600.0 update { price = price * 0.9, prev = lag(price, 1) }];", *exec);
         CHECK(wrong_in(mixed, "prev", [&](std::size_t r) -> std::optional<double> {
-                  return hot(r) && r > 0 ? std::optional(updated(r - 1)) : std::nullopt;
+                  return hot(r) && r > 0 ? std::optional(price[r - 1]) : std::nullopt;
               }) == 0);
     }
 }

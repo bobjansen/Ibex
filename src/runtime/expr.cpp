@@ -4371,9 +4371,7 @@ auto ordered_poison_rows(const ir::Expr& expr, const Table& input, RowRange rang
         propagate_reads(reads, rows, uncertainty, marked);
         return {};
     }
-    for (std::size_t p = 0; p < scope->partition_count(); ++p) {
-        propagate_reads(reads, scope->partition(p), uncertainty, marked);
-    }
+    propagate_reads(reads, *scope, uncertainty, marked);
     return {};
 }
 

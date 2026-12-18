@@ -231,9 +231,7 @@ auto spread_rows(const ir::Expr& expr, const Table& input, const ExecutionScope&
         }
         const ReadUncertainty uncertainty{
             .cells = read.get(), .maybe = reads_maybe ? maybe.get() : nullptr, .null = null};
-        for (std::size_t p = 0; p < scope.partition_count(); ++p) {
-            propagate_reads(reads, scope.partition(p), uncertainty, out);
-        }
+        propagate_reads(reads, scope, uncertainty, out);
     }
     // Elsewhere, as a transparent expression: the poison of the columns it
     // reads outside those calls, where it is null.

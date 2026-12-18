@@ -13,6 +13,8 @@
 
 namespace ibex::runtime {
 
+class ExecutionScope;
+
 struct RollingBounds;
 
 /// What one output row of a call that reads other rows reads, among the rows
@@ -59,6 +61,13 @@ struct ReadUncertainty {
 /// Frame, cells first for Offset, the earlier of the two for Prefix and
 /// Endpoint.
 void propagate_reads(const RowReads& reads, std::span<const std::size_t> partition,
+                     const ReadUncertainty& uncertainty, std::map<PoisonRow, PanicSiteId>& out);
+
+/// `propagate_reads` over each partition of `scope` that holds an uncertain
+/// row (a cell of `uncertainty.cells` or a row of `uncertainty.maybe`): a
+/// partition holding none marks nothing, so it is not visited, and a rare
+/// panic among many partitions costs what its own partitions cost.
+void propagate_reads(const RowReads& reads, const ExecutionScope& scope,
                      const ReadUncertainty& uncertainty, std::map<PoisonRow, PanicSiteId>& out);
 
 }  // namespace ibex::runtime

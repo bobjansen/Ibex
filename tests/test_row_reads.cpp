@@ -186,3 +186,29 @@ TEST_CASE("Execution scope: groups decided once, laid out partition by partition
     CHECK(rows_of(whole) == std::vector<std::vector<std::size_t>>{{0, 1, 2}});
     CHECK(whole.is_laid_out());
 }
+
+TEST_CASE("Reads over a scope visit the partitions holding an uncertain row", "[row_reads]") {
+    using ibex::runtime::ExecutionScope;
+    ibex::runtime::Table table;
+    table.add_column("g", ibex::Column<std::int64_t>{1, 2, 1, 2, 3, 3});
+    const ibex::runtime::ExecutionContext exec;
+    auto scope = ExecutionScope::grouped(table, {ibex::ir::ColumnRef{.name = "g"}}, exec);
+    REQUIRE(scope.has_value());
+    const RowReads group{.kind = RowReads::Kind::Group};
+    // A poisoned cell in group 2 (rows 1, 3) and a row that may not exist in
+    // group 3 (rows 4, 5): group 1 (rows 0, 2) is untouched.
+    const auto cells = set_of({{3, 1}});
+    const auto maybe = set_of({{4, 10}});
+    Marked marked;
+    ibex::runtime::propagate_reads(
+        group, *scope, ReadUncertainty{.cells = &cells, .maybe = &maybe, .null = {}}, marked);
+    CHECK(marked == Marked{{1, 1}, {3, 1}, {5, 10}});
+    // As visiting every partition gives.
+    Marked every;
+    for (std::size_t p = 0; p < scope->partition_count(); ++p) {
+        ibex::runtime::propagate_reads(
+            group, scope->partition(p),
+            ReadUncertainty{.cells = &cells, .maybe = &maybe, .null = {}}, every);
+    }
+    CHECK(every == marked);
+}

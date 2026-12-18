@@ -12,6 +12,7 @@
 #include <span>
 #include <vector>
 
+#include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
 
 namespace ibex::runtime {
@@ -237,6 +238,29 @@ void propagate_reads(const RowReads& reads, std::span<const std::size_t> partiti
             }
             return;
         }
+    }
+}
+
+void propagate_reads(const RowReads& reads, const ExecutionScope& scope,
+                     const ReadUncertainty& uncertainty, std::map<PoisonRow, PanicSiteId>& out) {
+    // The partitions holding an uncertain row, each once, ascending.
+    const auto gid = scope.plan().row_gid(scope.rows());
+    std::vector<std::size_t> touched;
+    for (const PoisonSet* set : {uncertainty.cells, uncertainty.maybe}) {
+        if (set == nullptr) {
+            continue;
+        }
+        for (const PoisonRow row : set->rows) {
+            if (row < scope.rows()) {
+                touched.push_back(gid[static_cast<std::size_t>(row)]);
+            }
+        }
+    }
+    std::ranges::sort(touched);
+    const auto [last, end] = std::ranges::unique(touched);
+    touched.erase(last, end);
+    for (const std::size_t p : touched) {
+        propagate_reads(reads, scope.partition(p), uncertainty, out);
     }
 }
 

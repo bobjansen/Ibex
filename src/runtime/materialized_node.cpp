@@ -17,6 +17,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -395,10 +396,16 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             // The groups, decided once on the input (`ExecutionScope`), as every
             // grouped operator decides them.
             std::expected<Table, std::string> windowed;
-            if (update_node.guard() != nullptr) {
-                // Its calls that read other rows first, then the guard and
-                // the row-local rest (SPEC.md 5.3).
-                return guarded_window_update(*source, win, update_node, scalars, externs, exec);
+            if (update_node.guard() != nullptr ||
+                std::ranges::any_of(update_node.fields(), [](const ir::FieldSpec& field) {
+                    return ir::contains_rank(field.expr);
+                })) {
+                // Placed: its calls that read other rows first (a `rank`,
+                // which no window kernel runs, over its group), then the
+                // row-local rest, under the guard if there is one (SPEC.md
+                // 5.3).
+                return window_update_carrying_poison(*source, win, update_node, scalars, externs,
+                                                     exec);
             }
             if (update_node.group_by().empty()) {
                 windowed =

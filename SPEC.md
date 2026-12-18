@@ -5147,8 +5147,10 @@ Rules:
 - `rank(order { ... })` ranks on a lexicographic multi-key ordering.
 - When `rank(order { ... })` is used, sort direction must be expressed per key;
   `ascending = ...` is a compile-time error in that form.
-- `rank(...)` is valid in `update`, including grouped `update ... , by ...`,
-  and in a `filter` predicate.
+- `rank(...)` is valid in `update`, including grouped `update ... , by ...`
+  and an update under a `window` clause, and in a `filter` predicate. Under
+  `window` it ranks over its group (or the whole input), not over a row's
+  frame.
 - `rank(...)` may be nested in a larger expression (`rank(x) + 1`,
   `rank(x) <= 3 && y > 0`), an aggregate's argument included (`sum(rank(x))`):
   it is computed first, over the whole input (or its group), and the

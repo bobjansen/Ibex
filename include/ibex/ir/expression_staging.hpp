@@ -183,15 +183,13 @@ struct StagedField {
 /// runs a field's stages right before the field, after the fields before
 /// it, and a call that is the whole field stays in it; a `rank` below the
 /// top is a stage, and so are aggregates below the top (without `by`, over
-/// every row). A windowed update runs
-/// its order-dependent calls ahead of itself, the top one too, unless one reads a column an earlier
-/// field writes; in a window, the rolling calls below the top of an unguarded field are `Window`
-/// stages when what is left is row-local and reads no other field of the update. A guarded update
-/// outside a `window` clause runs every call that reads other rows ahead of
-/// itself, over every row (per group under `by`), the top one too:
+/// every row). A guarded update, and any update under a `window` clause,
+/// places every call that reads other rows as a stage, the top one too:
 /// order-dependent, rolling and aggregate calls and `rank`
-/// (`ExpressionContext::stage_rank`); what is left is row-local unless a call
-/// no stage describes (an extern) remains.
+/// (`ExpressionContext::stage_rank`), a rolling call or an aggregate in a
+/// window reading its frame; what is left is row-local unless a call no
+/// stage describes (an extern) remains. A stage may read a column an earlier
+/// field of an unguarded update wrote: it runs after that field.
 [[nodiscard]] auto stage_update_field(const UpdateNode& update, std::size_t index, bool windowed,
                                       const std::function<std::string(std::size_t)>& name)
     -> StagedField;

@@ -4,7 +4,6 @@
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
-#include <ibex/ir/schema.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -414,78 +413,15 @@ auto place_field(const FieldSpec& field, const std::function<std::string(std::si
     return out;
 }
 
-/// A guarded update's field (or its guard), with every call that reads
-/// other rows ahead (`ExpressionContext::stage_rank`); under a `window`
-/// clause (`windowed`) a rolling call or an aggregate reads its frame.
-auto place_guarded(const FieldSpec& field, const std::function<std::string(std::size_t)>& name,
-                   bool windowed) -> StagedField {
+/// A guarded or windowed update's field (or its guard), with every call
+/// that reads other rows a stage, its top included
+/// (`ExpressionContext::stage_rank`); what is left is row-local. Under a
+/// `window` clause (`windowed`) a rolling call or an aggregate reads its
+/// frame.
+auto place_apart(const FieldSpec& field, const std::function<std::string(std::size_t)>& name,
+                 bool windowed) -> StagedField {
     return place_field(field, name, false, true, true,
                        ExpressionContext{.windowed = windowed, .stage_rank = true});
-}
-
-/// A guarded or windowed update's field with its order-dependent calls
-/// ahead; none when it has none, or when one reads a column an earlier
-/// field writes.
-auto place_ahead(const UpdateNode& update, std::size_t index, bool windowed,
-                 const std::function<std::string(std::size_t)>& name)
-    -> std::optional<StagedField> {
-    if ((update.guard() == nullptr && !windowed) || !update.tuple_fields().empty() ||
-        index >= update.fields().size()) {
-        return std::nullopt;
-    }
-    auto staged = update.guard() != nullptr
-                      ? place_guarded(update.fields()[index], name, windowed)
-                      : place_field(update.fields()[index], name, false, false, false,
-                                    ExpressionContext{.windowed = windowed});
-    if (staged.stages.empty()) {
-        return std::nullopt;
-    }
-    for (const auto& stage : staged.stages) {
-        std::vector<ColumnRef> refs;
-        collect_expr_columns(stage.field.expr, refs);
-        for (const auto& ref : refs) {
-            if (!ref.lexical && earlier_writer(update, index, ref.name).has_value()) {
-                return std::nullopt;
-            }
-        }
-    }
-    return staged;
-}
-
-/// A windowed field with the rolling calls below its top as `Window`
-/// stages; none when a stage is not a rolling call, when what is left reads
-/// other rows, or when it reads a column another field of the update writes.
-auto place_in_window(const UpdateNode& update, const FieldSpec& field,
-                     const std::function<std::string(std::size_t)>& name) -> StagedField {
-    StagedField unstaged{.stages = {}, .residue = field};
-    if (update.guard() != nullptr || !update.tuple_fields().empty()) {
-        return unstaged;
-    }
-    auto staged = place_field(field, name, true, false, true, ExpressionContext{.windowed = true});
-    if (staged.stages.empty()) {
-        return unstaged;
-    }
-    const auto is_rolling_stage = [](const FieldStage& stage) {
-        const auto* call = std::get_if<CallExpr>(&stage.field.expr.node);
-        return call != nullptr && is_rolling_func(call->callee);
-    };
-    if (!std::ranges::all_of(staged.stages, is_rolling_stage)) {
-        return unstaged;
-    }
-    const Expr& last = staged.residue.expr;
-    if (!evaluation_needs(last).row_local()) {
-        return unstaged;
-    }
-    std::vector<ColumnRef> refs;
-    collect_expr_columns(last, refs);
-    for (const auto& ref : refs) {
-        if (!ref.lexical && ref.name != field.alias &&
-            std::ranges::any_of(update.fields(),
-                                [&](const FieldSpec& other) { return other.alias == ref.name; })) {
-            return unstaged;
-        }
-    }
-    return staged;
 }
 
 }  // namespace
@@ -497,22 +433,12 @@ auto stage_update_field(const UpdateNode& update, std::size_t index, bool window
         return place_field(field, name, true, true, true,
                            ExpressionContext{.windowed = false, .stage_rank = true});
     }
-    StagedField out{.stages = {}, .residue = field};
-    if (auto ahead = place_ahead(update, index, windowed, name)) {
-        out = std::move(*ahead);
+    // Guarded or windowed, the same placement: no kernel applies a guard,
+    // and a window's rest runs row-locally after its frames.
+    if (!update.tuple_fields().empty()) {
+        return StagedField{.stages = {}, .residue = field};
     }
-    if (windowed) {
-        const std::size_t offset = out.stages.size();
-        auto in_window = place_in_window(update, out.residue,
-                                         [&](std::size_t stage) { return name(offset + stage); });
-        if (!in_window.stages.empty()) {
-            for (auto& stage : in_window.stages) {
-                out.stages.push_back(std::move(stage));
-            }
-            out.residue = std::move(in_window.residue);
-        }
-    }
-    return out;
+    return place_apart(field, name, windowed);
 }
 
 auto stage_update_guard(const UpdateNode& update,
@@ -521,8 +447,8 @@ auto stage_update_guard(const UpdateNode& update,
     if (update.guard() == nullptr) {
         return {};
     }
-    return place_guarded(FieldSpec{.alias = {}, .expr = *update.guard(), .carry_poison = true},
-                         name, windowed);
+    return place_apart(FieldSpec{.alias = {}, .expr = *update.guard(), .carry_poison = true}, name,
+                       windowed);
 }
 
 auto stage_filter_predicate(const Expr& predicate,

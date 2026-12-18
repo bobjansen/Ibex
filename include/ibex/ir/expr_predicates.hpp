@@ -117,6 +117,8 @@ struct BuiltinFunctionInfo {
 
 /// True when `expr` holds an aggregate call (`sum`, `mean`, ...).
 [[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
+/// Whether `expr` holds a `rank`, at its top or below.
+[[nodiscard]] auto contains_rank(const Expr& expr) -> bool;
 
 /// True for built-ins whose result depends on the row order (see
 /// BuiltinFunctionInfo::order_dependent).

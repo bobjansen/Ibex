@@ -1,0 +1,7 @@
+// A row-local field under a window clause runs after the window, by the
+// same rule as outside one: the case maps the row with the poisoned z to 0,
+// so y holds no poison. (It once ran inside the window kernel, which
+// collected all it read.)
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] }, "ts");
+let p = t[update { z = case { x == 2 => panic("p"), else => x } }];
+p[window 2ns, update { s = rolling_sum(x), y = case { x == 2 => 0, else => z } }][select { x, s, y }];

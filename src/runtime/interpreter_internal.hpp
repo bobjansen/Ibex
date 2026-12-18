@@ -2249,12 +2249,14 @@ enum class FloatCleanMode : std::uint8_t {
 /// kernel to report.
 [[nodiscard]] auto resolve_ordered_scalars(ir::Expr expr, const ScalarRegistry* scalars,
                                            const ExternRegistry* externs) -> ir::Expr;
-/// An update's poison-carrying fields placed for running
-/// (`ir::stage_update_field`), each placed expression's `lag`/`lead` scalars
-/// resolved (`resolve_ordered_scalars`); a field that carries no poison runs
-/// as it is. A guarded update outside a `window` clause places its guard
-/// (`ir::stage_update_guard`) and every field, carrying or not: what reads
-/// other rows reads them before the guard selects any (SPEC.md 5.3).
+/// An update's fields placed for running (`ir::stage_update_field`), each
+/// placed expression's `lag`/`lead` scalars resolved
+/// (`resolve_ordered_scalars`). Outside a `window` clause every field is
+/// placed. In one, a field that carries no poison and stages no `rank` runs
+/// whole in the window kernel; every other, and every field of a guarded
+/// update, is placed. A guarded update places its guard
+/// (`ir::stage_update_guard`) too: what reads other rows reads them before
+/// the guard selects any (SPEC.md 5.3).
 struct PlacedUpdate {
     /// A guarded update's guard over its stages' columns.
     std::optional<ir::Expr> guard;
@@ -2265,13 +2267,16 @@ struct PlacedUpdate {
     /// unguarded field's stages right before it.
     std::vector<ir::FieldSpec> fields;
     /// An update in a `window` clause runs in passes, in order, each over
-    /// the one before's output: the fields the window computes (`Window`
-    /// stages and whole fields), then the residues that read `Window`
-    /// stages, row-locally. A field that reads a column an earlier field of
-    /// the pass writes, or writes one it reads or writes, starts the next
-    /// pass, so each reads the version of every column (values, validity and
-    /// poison) its expression reads in field order.
+    /// the one before's output: its fields' stages that read no frame
+    /// (`before`, over the groups), the fields the window computes
+    /// (`Window` stages and whole fields), then the placed fields'
+    /// row-local rest (`after`, under the guard if there is one). A field
+    /// that reads a column an earlier field of the pass writes, or writes
+    /// one it reads or writes, starts the next pass, so each reads the
+    /// version of every column (values, validity and poison) its expression
+    /// reads in field order.
     struct WindowPass {
+        std::vector<ir::FieldSpec> before;
         std::vector<ir::FieldSpec> window;
         std::vector<ir::FieldSpec> after;
     };
@@ -2279,7 +2284,14 @@ struct PlacedUpdate {
     /// Every stage's column, dropped once the update has run.
     std::vector<std::string> hidden;
 
-    [[nodiscard]] auto staged() const -> bool { return !hidden.empty() || passes.size() > 1; }
+    /// Whether running it differs from running the update whole: a stage, a
+    /// second pass, or a field whose rest runs after the window.
+    [[nodiscard]] auto staged() const -> bool {
+        return !hidden.empty() || passes.size() > 1 ||
+               std::ranges::any_of(passes, [](const WindowPass& pass) {
+                   return !pass.before.empty() || !pass.after.empty();
+               });
+    }
 };
 /// Whether `expr` may hold a `rank` below its top, which an expression
 /// evaluator cannot run (it runs one only as a whole field): a cheap gate
@@ -2349,17 +2361,6 @@ struct WindowClause {
                                                  const ScalarRegistry* scalars,
                                                  const ExternRegistry* externs,
                                                  const ExecutionContext& exec)
-    -> std::expected<Table, std::string>;
-/// A `window` clause's guarded update (SPEC.md 5.3): what the guard and the
-/// fields read of other rows (rolling calls and aggregates over each row's
-/// frame, ordered calls, `rank`) computed first over every row, or its
-/// group, as an unguarded window update; then the guard and the row-local
-/// rest of each field as a row-local guarded update.
-[[nodiscard]] auto guarded_window_update(const Table& source, const ir::WindowNode& window,
-                                         const ir::UpdateNode& update,
-                                         const ScalarRegistry* scalars,
-                                         const ExternRegistry* externs,
-                                         const ExecutionContext& exec)
     -> std::expected<Table, std::string>;
 /// A grouped `update` whose input or fields may hold poison
 /// (SPEC.md 7.1, 1b.3; poison_update.cpp): its fields run

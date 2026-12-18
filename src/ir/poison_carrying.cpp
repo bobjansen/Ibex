@@ -634,19 +634,16 @@ auto classify_stages(const StagedField& staged) -> UpdateFieldPoison {
 auto classify_update_field(const UpdateNode& update, std::size_t index, bool windowed)
     -> UpdateFieldPoison {
     const auto staged = stage_update_field(update, index, windowed, stage_name);
-    const bool after_window = std::ranges::any_of(staged.stages, [](const FieldStage& stage) {
-        return stage.scope == EvaluationScope::Window;
-    });
     const auto guard = stage_update_guard(update, guard_stage_name, windowed);
     auto out = classify_stages(staged);
     if (update.guard() != nullptr) {
         out = merge_stages(out, classify_stages(guard));
     }
-    // A guarded window's residue runs row-locally after the window
-    // (`guarded_window_update`), as one after its rolling stages does.
-    return merge_stages(
-        out, classify_field(staged.residue, windowed && !after_window && update.guard() == nullptr,
-                            update.guard() != nullptr ? &guard.residue.expr : nullptr));
+    // The residue is row-local, in a window too: it runs after the window,
+    // over its stages' columns.
+    return merge_stages(out,
+                        classify_field(staged.residue, false,
+                                       update.guard() != nullptr ? &guard.residue.expr : nullptr));
 }
 
 /// One part of a placed field (`stage_update_field`, `stage_update_guard`):
@@ -666,9 +663,6 @@ struct PlacedPart {
 auto placed_parts(const UpdateNode& update, std::size_t index, bool windowed)
     -> std::vector<PlacedPart> {
     const auto staged = stage_update_field(update, index, windowed, stage_name);
-    const bool after_window = std::ranges::any_of(staged.stages, [](const FieldStage& stage) {
-        return stage.scope == EvaluationScope::Window;
-    });
     std::vector<PlacedPart> parts;
     const auto add_stages = [&](const StagedField& placed) {
         for (const auto& stage : placed.stages) {
@@ -688,8 +682,7 @@ auto placed_parts(const UpdateNode& update, std::size_t index, bool windowed)
         guard = &guard_staged->residue.expr;
     }
     parts.push_back(PlacedPart{
-        .poison = classify_field(staged.residue,
-                                 windowed && !after_window && update.guard() == nullptr, guard),
+        .poison = classify_field(staged.residue, false, guard),
         .expr = guard != nullptr ? guarded_case(*guard, staged.residue, true) : staged.residue.expr,
         .output = {}});
     return parts;

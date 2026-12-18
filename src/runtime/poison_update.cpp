@@ -519,8 +519,8 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
                                    const ir::UpdateNode& update, const ScalarRegistry* scalars,
                                    const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
-    if (update.guard() != nullptr) {
-        return guarded_window_update(source, window, update, scalars, externs, exec);
+    if (!update.tuple_fields().empty()) {
+        return std::unexpected("window: a window update does not support tuple fields");
     }
     if (!source.time_index().has_value()) {
         return std::unexpected(
@@ -532,12 +532,14 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
             return std::unexpected(first_panic(entry->validity.poison));
         }
     }
-    // Each field in its stages (`place_update`): order-dependent calls read
-    // no window, so they run first, and the window's fields read their
-    // columns. The window then runs in passes: rolling calls below the top
-    // of a field as fields of their own, the expressions around them after
-    // it, row-locally over their columns, and a field that depends on
-    // another of the same pass in the next.
+    // Each field in its stages (`place_update`), with or without a guard:
+    // order-dependent calls read no window, so they run first, and the
+    // window's fields read their columns. The window then runs in passes,
+    // over every row of each frame: rolling calls, in the guard or a field,
+    // as fields of their own, and the rest of each placed field after it,
+    // row-locally over their columns, under the guard if there is one (SPEC.md
+    // 5.3); a field that depends on another of the same pass runs in the
+    // next.
     auto placed = place_update(update, true, scalars, externs);
     // The groups are decided once, here, and every stage and pass reads them
     // (SPEC.md 7.4): a pass lays the rows out group by group, and the next
@@ -550,7 +552,7 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         }
         return ExecutionScope::grouped(table, keys, exec);
     };
-    if (!placed.staged() && !collects_first(update.fields())) {
+    if (!placed.staged() && update.guard() == nullptr && !collects_first(update.fields())) {
         auto scope = enter(source, update.group_by());
         if (!scope) {
             return std::unexpected(std::move(scope.error()));
@@ -583,7 +585,7 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         // What a field of the pass collects first, before the pass runs: a
         // field that reads another's column is in a later pass than it.
         std::vector<std::string> collect;
-        for (auto* part : {&pass.window, &pass.after}) {
+        for (auto* part : {&pass.before, &pass.window, &pass.after}) {
             for (auto& field : *part) {
                 collect.insert(collect.end(), field.collect_first.begin(),
                                field.collect_first.end());
@@ -593,10 +595,16 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         if (auto error = collect_poison_node(current, collect, false)) {
             return std::unexpected(std::move(*error));
         }
-        ir::UpdateNode fields(update.id(), std::move(pass.window), {}, group_by);
-        if (update.guard() != nullptr) {
-            fields.set_guard(*update.guard());
+        if (!pass.before.empty()) {
+            const ir::UpdateNode before(update.id(), {}, {}, group_by);
+            auto staged =
+                run_stages(current, before, std::move(pass.before), scalars, externs, exec, &scope);
+            if (!staged) {
+                return staged;
+            }
+            current = std::move(*staged);
         }
+        ir::UpdateNode fields(update.id(), std::move(pass.window), {}, group_by);
         fields.set_carry_poison(update.carry_poison());
         auto windowed = run_window_pass(current, keep_all, fields, scope, scalars, externs, exec);
         if (!windowed) {
@@ -604,7 +612,16 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         }
         current = std::move(*windowed);
         scope = scope.laid_out();
-        if (!pass.after.empty()) {
+        if (placed.guard.has_value()) {
+            // A rejected row keeps its old cell, or null in a new column.
+            ir::UpdateNode guarded(update.id(), std::move(pass.after));
+            guarded.set_guard(*placed.guard);
+            auto after = apply_guarded_update(std::move(current), guarded, scalars, externs, exec);
+            if (!after) {
+                return after;
+            }
+            current = std::move(*after);
+        } else if (!pass.after.empty()) {
             auto after = update_table(std::move(current), pass.after, scalars, externs, exec);
             if (!after) {
                 return after;
@@ -640,120 +657,6 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         return shown;
     }
     return drop_hidden_columns(*shown, placed.hidden);
-}
-
-auto guarded_window_update(const Table& source, const ir::WindowNode& window,
-                           const ir::UpdateNode& update, const ScalarRegistry* scalars,
-                           const ExternRegistry* externs, const ExecutionContext& exec)
-    -> std::expected<Table, std::string> {
-    if (!update.tuple_fields().empty()) {
-        return std::unexpected("window: a guarded window update does not support tuple fields");
-    }
-    if (!source.time_index().has_value()) {
-        return std::unexpected(
-            "window requires a TimeFrame — use as_timeframe() to designate a timestamp column");
-    }
-    // The placement: every call that reads other rows, in the guard or a
-    // field, is a stage computed over every row, before the guard selects any
-    // (SPEC.md 5.3); what is left is row-local.
-    std::vector<ir::FieldStage> stages;
-    std::vector<std::string> hidden;
-    const auto take = [&](ir::StagedField staged) -> std::expected<ir::FieldSpec, std::string> {
-        for (auto& stage : staged.stages) {
-            stage.field.expr =
-                resolve_ordered_scalars(std::move(stage.field.expr), scalars, externs);
-            stage.field.carry_poison = true;
-            hidden.push_back(stage.field.alias);
-            stages.push_back(std::move(stage));
-        }
-        if (!ir::evaluation_needs(staged.residue.expr).row_local()) {
-            return std::unexpected(
-                "window: a guarded window update does not support a call no stage describes (an "
-                "extern) yet");
-        }
-        return std::move(staged.residue);
-    };
-    const auto name = [&](std::size_t stage) {
-        return "\x1f"
-               "window_stage_" +
-               std::to_string(hidden.size() + stage);
-    };
-    auto guard = take(ir::stage_update_guard(update, name, true));
-    if (!guard) {
-        return std::unexpected(std::move(guard.error()));
-    }
-    std::vector<ir::FieldSpec> rest;
-    rest.reserve(update.fields().size());
-    for (std::size_t index = 0; index < update.fields().size(); ++index) {
-        auto residue = take(ir::stage_update_field(update, index, true, name));
-        if (!residue) {
-            return std::unexpected(std::move(residue.error()));
-        }
-        rest.push_back(std::move(*residue));
-    }
-    // Keep dependency order across scope changes. A rank sees its entire
-    // group, while a window reduction sees only its frame. After the first
-    // grouped window pass the same partitions have group-major row ids.
-    Table current = source;
-    if (!stages.empty() || !update.group_by().empty()) {
-        for (const auto& key : update.group_by()) {
-            if (const auto* entry = source.find_entry(key.name);
-                entry != nullptr && entry->validity.poisoned()) {
-                return std::unexpected(first_panic(entry->validity.poison));
-            }
-        }
-        auto scope = ExecutionScope::grouped(source, update.group_by(), exec);
-        if (!scope) {
-            return std::unexpected(std::move(scope.error()));
-        }
-        ir::WindowNode keep_all(window.id(), window.duration());
-        keep_all.set_aligned(window.aligned());
-        bool laid_out = false;
-        const auto run_window =
-            [&](std::vector<ir::FieldSpec> fields) -> std::expected<Table, std::string> {
-            const ir::UpdateNode pass(update.id(), std::move(fields), {}, update.group_by());
-            return run_window_pass(current, keep_all, pass, *scope, scalars, externs, exec);
-        };
-        for (std::size_t i = 0; i < stages.size();) {
-            const bool windowed = stages[i].scope == ir::EvaluationScope::Window;
-            std::vector<ir::FieldSpec> batch;
-            do {
-                batch.push_back(std::move(stages[i++].field));
-            } while (i < stages.size() &&
-                     (stages[i].scope == ir::EvaluationScope::Window) == windowed);
-            auto result = windowed ? run_window(std::move(batch))
-                                   : run_stages(current, update, std::move(batch), scalars, externs,
-                                                exec, &*scope);
-            if (!result) {
-                return result;
-            }
-            current = std::move(*result);
-            if (windowed && !laid_out) {
-                *scope = scope->laid_out();
-                laid_out = true;
-            }
-        }
-        if (!laid_out && !update.group_by().empty()) {
-            auto layout = run_window({});
-            if (!layout) {
-                return layout;
-            }
-            current = std::move(*layout);
-        }
-    }
-    // The guard and the rest of each field, row-locally over the stages'
-    // columns: a rejected row keeps its old cell, or null in a new column.
-    ir::UpdateNode guarded(update.id(), std::move(rest));
-    guarded.set_guard(std::move(guard->expr));
-    auto applied = apply_guarded_update(std::move(current), guarded, scalars, externs, exec);
-    if (!applied) {
-        return applied;
-    }
-    auto shown = window_output(*applied, window, update);
-    if (!shown || hidden.empty()) {
-        return shown;
-    }
-    return drop_hidden_columns(*shown, hidden);
 }
 
 namespace {
@@ -833,8 +736,12 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
                   const ExternRegistry* externs) -> PlacedUpdate {
     PlacedUpdate out;
     const bool in_pass = !windowed && update.guard() == nullptr;
-    const bool guarded = !windowed && update.guard() != nullptr;
+    const bool guarded = update.guard() != nullptr;
     out.fields.reserve(windowed ? 0 : update.fields().size());
+    // A windowed update's current pass, with the columns it reads and writes.
+    PlacedUpdate::WindowPass pass;
+    std::set<std::string> pass_reads;
+    std::set<std::string> pass_writes;
     // A guarded update's stages run in an update of their own, which may
     // stage what they hold again: their columns are named apart.
     const auto stage_name = [&](std::size_t stage) {
@@ -845,30 +752,33 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
                std::to_string(out.hidden.size() + stage);
     };
     if (guarded) {
-        auto staged = ir::stage_update_guard(update, stage_name);
+        // In a window, what the guard reads of a frame is a stage of the
+        // window's first pass; the rest of what reads other rows runs ahead.
+        auto staged = ir::stage_update_guard(update, stage_name, windowed);
         for (auto& stage : staged.stages) {
             out.hidden.push_back(stage.field.alias);
-            out.ahead.push_back(ir::FieldSpec{
+            ir::FieldSpec field{
                 .alias = std::move(stage.field.alias),
                 .expr = resolve_ordered_scalars(std::move(stage.field.expr), scalars, externs),
-                .carry_poison = true});
+                .carry_poison = true};
+            (stage.scope == ir::EvaluationScope::Window ? pass.window : out.ahead)
+                .push_back(std::move(field));
         }
         out.guard = resolve_ordered_scalars(std::move(staged.residue.expr), scalars, externs);
     }
-    // A windowed update's current pass, with the columns it reads and writes.
-    PlacedUpdate::WindowPass pass;
-    std::set<std::string> pass_reads;
-    std::set<std::string> pass_writes;
     for (std::size_t index = 0; index < update.fields().size(); ++index) {
         const auto& field = update.fields()[index];
+        std::vector<ir::FieldSpec> before;
         std::vector<ir::FieldSpec> in_window;
         std::vector<ir::FieldSpec> after;
         // Outside a window every field is placed, whether or not it carries
         // poison: what it reads of other rows runs as stages ahead of it. In
-        // a window a field that carries no poison runs as it is, unless its
-        // placement stages a `rank`, which no window kernel runs.
+        // a window, so is every field of a guarded update (no window kernel
+        // applies a guard), one that carries poison, and one whose placement
+        // stages a `rank`, which no window kernel runs; another runs whole
+        // in the window kernel, which sees no poison.
         std::optional<ir::StagedField> placement;
-        if (!windowed || field.carry_poison || holds_unplaced_rank(field.expr)) {
+        if (!windowed || guarded || field.carry_poison || ir::contains_rank(field.expr)) {
             placement = ir::stage_update_field(update, index, windowed, stage_name);
         }
         if (!placement.has_value()) {
@@ -881,24 +791,25 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
                 staged.stages.front().field.collect_first = std::move(staged.residue.collect_first);
                 staged.residue.collect_first.clear();
             }
-            bool reads_window = false;
             for (auto& stage : staged.stages) {
                 stage.field.expr =
                     resolve_ordered_scalars(std::move(stage.field.expr), scalars, externs);
                 out.hidden.push_back(stage.field.alias);
                 if (stage.scope == ir::EvaluationScope::Window) {
-                    reads_window = true;
                     in_window.push_back(std::move(stage.field));
+                } else if (windowed) {
+                    // In its pass: it may read an earlier field's column.
+                    before.push_back(std::move(stage.field));
                 } else {
                     (in_pass ? out.fields : out.ahead).push_back(std::move(stage.field));
                 }
             }
+            // Its row-local rest runs after the window, over the stages'
+            // columns, as a field outside a window does: whether it reads a
+            // frame or not, the same rule carries its poison.
             staged.residue.expr =
                 resolve_ordered_scalars(std::move(staged.residue.expr), scalars, externs);
-            (reads_window ? after
-             : windowed   ? in_window
-                          : out.fields)
-                .push_back(std::move(staged.residue));
+            (windowed ? after : out.fields).push_back(std::move(staged.residue));
         }
         if (!windowed) {
             continue;
@@ -906,7 +817,7 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
         // A guarded update's fields all read its input (no field reads
         // another's value), so they share one pass.
         std::set<std::string> reads;
-        for (const auto* part : {&in_window, &after}) {
+        for (const auto* part : {&before, &in_window, &after}) {
             for (const auto& placed : *part) {
                 std::vector<ir::ColumnRef> refs;
                 ir::collect_expr_columns(placed.expr, refs);
@@ -929,6 +840,9 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
         }
         pass_reads.insert(reads.begin(), reads.end());
         pass_writes.insert(field.alias);
+        for (auto& placed : before) {
+            pass.before.push_back(std::move(placed));
+        }
         for (auto& placed : in_window) {
             pass.window.push_back(std::move(placed));
         }

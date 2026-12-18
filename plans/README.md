@@ -51,7 +51,7 @@ history).
 | [polars-test-suite-completion.md](polars-test-suite-completion.md) | **Open, 2026-12-03.** Upstream Polars 2.2.0 tests through `IbexEngine`, Ibex-proper scope (no extra integer widths, Float32, lists, structs). | Wrong answer on a Parquet tail slice with `pl.len()`; triage of 550 wide-survey mismatches (mostly row order); widen the pinned targets; 247 in-scope declines in the pinned selection, ~16.9k in the 298-file survey. |
 | [beat-both-plan.md](beat-both-plan.md) | **Ongoing umbrella, created 2026-10-04** by merging beat-polars and beat-duckdb. References: Polars **streaming** and DuckDB (never Polars in-memory). Baseline §1.0 (AWS `20261004T100951_1bfeceb5`, 8 cores): Ibex/Polars 0.94 total, geomean 1.00 against both; Ibex leads on 1–4 cores and loses at 16. The benchmark write-up waits for milestone 1. | Milestone 1: total and geomean ≤ 1.0 against both at 8 cores on AWS SF-10 (1 core still ahead, 2 cores not a loss). Landed since the baseline: consumer helps the scan (`49da7a27`, lineitem scan family −4 to −7% at 8 cores) and the left-scan join filter (`c4084d23`, q12 −35%); AWS 2026-10-05 (§1.0b) meets milestone 1 at 8 cores (0.91 / 0.99 total, 0.95 / 0.96 geomean; without q21 0.98 / 1.00) confirmed by two more passes on a second box (ratios identical to the second decimal); against DuckDB without q21 it is a tie (0.996), so ~300 ms more is wanted for a robust claim. Top 8-core losers now q19, q01, q03, q10, q14; milestone 2 (16 cores) unchanged at 1.08 / 1.21. |
 | [demo-and-parquet-followups.md](demo-and-parquet-followups.md) | **Open, 2026-11-23.** Leftovers of the ibex-polars demo arc (global aggregate level with Polars at 8 cores, other queries ahead; one core 14.7 vs 14.1 ms) and the Parquet read/write findings (native copy 174 vs Polars 185 ms after `3d4276db`). | Accepted for now: Int32 written as Int64, String stored as codes written as Categorical (one metadata carrier would fix both). Open: `execute_pipeline` serial concat for direct callers, no-chunk stream re-runs the query, nullable chunks on Arrow's encoder, `price * qty` materialized in grouped aggregates, multi-chunk dense distinct, untested `saw_null_key_`. |
-| [non-row-local-filter-plan.md](non-row-local-filter-plan.md) | Stage 1 shipped | `lag`/`lead`/`is_null` in filter work. Remaining: `rank(...)` in filter/select with `by`, explicit `order {}` context, rolling functions in filter (`price > rolling_mean(price)`) |
+| [non-row-local-filter-plan.md](non-row-local-filter-plan.md) | Stage 1 shipped; predicates placed since 2026-12-18 | `lag`/`lead`/`is_null`, rolling calls with their own window and ungrouped `rank` in filter work. Remaining: `rank(...)` in filter/select with `by`, explicit `order {}` context, a rolling call that would take its window from a clause |
 | [bigger-than-ram-plan.md](bigger-than-ram-plan.md) | Phase 4 bullet 1 of 4 done | Out-of-core execution. Done: chunked/streaming `read_parquet` (branch `chunked-parquet-read`; ~6.5× lower peak RSS, ~1.7× faster, verified local + AWS). Next: column projection pushdown, row-group stats pushdown, directory/Hive datasets (rest of Phase 4), then Phase 1 spill infrastructure (prerequisite for Phases 2–3, 6–7: external sort, out-of-core join, adaptive spill selection) |
 | [grouped-chunkview-update-plan.md](grouped-chunkview-update-plan.md) | Mostly complete — `update …, by k` runs off an immutable `GroupedRowPlan` (CSR) instead of gather → per-group `Table` → scatter. Began as a sub-plan of the (retired) kernel-pipeline plan's Phase 2. | Remaining materialized shapes: `rank`, variable-width ordered state, `window`-clause `lag`/`lead`. |
 | [parallel-parquet-writer.md](parallel-parquet-writer.md) | **Planned, 2026-11-23.** Replace the single-threaded `parquet::write` (Arrow `WriteTable`, 2.0 s for a 9.9M-row result against Polars' 165 ms) with a writer that encodes (row group, column) chunks on the worker pool and writes them in order, and use it for `IbexEngine.sink_parquet`. | Not started. Decided: zstd by default; the engine sink matches Polars' file logically, not byte for byte. Next: phase 0, measure Arrow `use_threads` and pin Polars' defaults. |
@@ -122,6 +122,25 @@ in active plans to `plans/done/...` paths refer to that history.
   §3.6 (nullability), §7.1 (defaults and proofs) and the `panic` section, the
   tests `test_no_answer.cpp`, `test_default.cpp`, `test_poison*.cpp` and
   `tests/parity/cases/`.
+  **Update 2026-12-18** (branch `claude/total-functions-plan`): most of
+  the shapes listed below as collected where computed now carry. Every
+  operator places an expression before choosing a kernel
+  (`ir::stage_update_field`, `stage_update_guard`, `stage_filter_predicate`;
+  SPEC.md 7.4, 12.6.1). Whatever reads other rows becomes a stage over the
+  operator's whole input, group or frame: `rank`, aggregates (without `by`
+  over every row), ordered and rolling calls, below the top or as an
+  aggregate's argument. The row-local rest runs over the stages' columns.
+  Each part carries or collects by its own rule. So a `panic` beside an
+  aggregate, inside an ordered, rolling or aggregate call's argument, or in
+  a `window`-clause field (guarded or not; rank in a window ranks its group)
+  is carried. A field that reads an earlier field's column without carrying
+  it has that column collected between the two (`FieldSpec::collect_first`),
+  not the earlier field barred from carrying. Still collected where
+  computed: a field classed `Collects` (an extern call's argument),
+  `resample` keys and join predicate columns. Still unsupported: an extern
+  that reads other rows under a guard with `by` or `window`, and a guard
+  combined with tuple fields or `update = expr`. The history below
+  describes the state at retirement.
   **Retired with its main guarantee unmet.** The plan chose poison so that
   success or failure would be a property of the query, not of the plan. What
   landed carries poison only through the expression shapes
@@ -181,8 +200,9 @@ in active plans to `plans/done/...` paths refer to that history.
   `ir::AggFunc::CorrOrNan`, `python/ibex/_lower.py`); `default =` on
   `first_null`/`last_null`; `list_first` and the other
   list accessors (the list-columns plan, branch
-  `claude/confident-fermi-5du1wq`); poisoned join/group keys (a poisoned key
-  fails the query); and a word-wise null scan for the `T?` check.
+  `claude/confident-fermi-5du1wq`); and a word-wise null scan for the `T?`
+  check. (Poisoned join and group keys, listed here at retirement, are
+  carried or collected where their operator reads them, as above.)
 - **Retired 2026-11-10**: **native-int32-storage.md** — compact Int32
   backing for logically Int64 columns, opt-in through `IBEX_COMPACT_INT32=1`
   until 2026-11-12, when it became the only behaviour and the switch went.

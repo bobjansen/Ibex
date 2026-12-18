@@ -320,14 +320,18 @@ TEST_CASE("a filter stages its order-dependent and rolling calls, the top one to
           std::vector<std::string>{"((x op lit) op lit)"});
 }
 
-TEST_CASE("a windowed update runs order-dependent calls ahead and rolling calls in the window",
+TEST_CASE("a windowed update places every call that reads other rows, as a guarded one does",
           "[ir][staging]") {
     const auto lowered_query = lower_query("t[window 2ns, update { f = sum(x) + lag(x, 1) }];");
     const auto staged = placed(ir::stage_update_field(*lowered_query.update, 0, true, name));
     REQUIRE(staged.size() == 3);
-    CHECK(staged[0] == "ordered:s0=lag(x, lit)");
-    CHECK(staged[1].starts_with("window:s1="));
-    CHECK(staged[2] == "(s1 op s0)");
+    CHECK(staged[0].starts_with("window:s0="));
+    CHECK(staged[1] == "ordered:s1=lag(x, lit)");
+    CHECK(staged[2] == "(s0 op s1)");
+    // The top too: what is left is row-local.
+    const auto top = lower_query("t[window 2ns, update { f = rolling_sum(x) }];");
+    CHECK(placed(ir::stage_update_field(*top.update, 0, true, name)) ==
+          std::vector<std::string>{"window:s0=rolling_sum(x)", "s0"});
 }
 
 namespace {

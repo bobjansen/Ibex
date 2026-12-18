@@ -599,6 +599,30 @@ void collect_expr_column_refs(const Expr& expr, robin_hood::unordered_set<std::s
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
+// NOLINTNEXTLINE(misc-no-recursion)
+auto contains_rank(const Expr& expr) -> bool {
+    const auto in = [](const ExprPtr& arg) { return arg != nullptr && contains_rank(*arg); };
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, RankExpr>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                return std::ranges::any_of(node.args, in) ||
+                       std::ranges::any_of(node.named_args,
+                                           [&](const NamedArg& named) { return in(named.value); });
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                return in(node.left) || in(node.right);
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return in(node.operand);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
 auto contains_aggregate_call(const Expr& expr) -> bool {
     return std::visit(
         [](const auto& node) -> bool {

@@ -294,10 +294,21 @@ jobs:
           IBEX_POISON_OPTIMIZATIONS: 0
         run: ./tests/parity/run_parity.sh
 
+      # Every chunk one row, so a step wrongly run a chunk at a time reads
+      # less than every row (tests/parity/cases/README.md).
+      - name: One-row chunk parity
+        if: ${{ !cancelled() }}
+        env:
+          BUILD_DIR: build
+          CXX: clang++-18
+          PARITY_INJECT_SEEDS: 3
+          IBEX_CHUNK_ROWS: 1
+        run: ./tests/parity/run_parity.sh
+
       - name: Report advisory failure
         if: failure()
         run: |
-          echo "::warning::Rewrite-disabled or reference parity failed. Check the job log for setup errors or plan-dependent results."
+          echo "::warning::Rewrite-disabled, reference or one-row chunk parity failed. Check the job log for setup errors or plan-dependent results."
           echo 'Advisory parity failed. See the failed step above and reproduce it with the environment that step names (tests/parity/cases/README.md).' >> "$GITHUB_STEP_SUMMARY"
 
   clang-tidy:

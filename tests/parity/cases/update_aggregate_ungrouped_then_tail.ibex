@@ -1,0 +1,4 @@
+// As update_aggregate_ungrouped_then_head, with a tail.
+let t = Table { x = [1, 2, 3, 4] };
+
+t[update { s = sum(x) }][tail 1];

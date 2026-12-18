@@ -10549,9 +10549,10 @@ TEST_CASE("grouped update lifts aggregates out of a row-local expression",
         CHECK(s[5] == Catch::Approx(0.5));
         CHECK(std::vector<double>(r.begin(), r.end()) ==
               std::vector<double>{2.0, 2.0, 15.0, 15.0, 5.0, 5.0});
-        // Two reductions per field would be three staging columns; `sum(x)`
-        // appearing twice in one field must collapse onto one.
-        CHECK(stats.grouped_lifted_group_state.load() == 3);
+        // Placement stages each reduction as a field of its own
+        // (`place_update`), one for `sum(x)` twice in a field, so none reaches
+        // the lifter mixed into an expression: each is a bare reduction.
+        CHECK(stats.grouped_lifted_group_state.load() == 0);
         // The staging columns live on a local table only.
         CHECK(out->columns.size() == 6);
         for (const auto& entry : out->columns) {
@@ -10671,7 +10672,9 @@ TEST_CASE("grouped update lifts ordered group state into row-local expressions",
         const auto& values = std::get<Column<double>>(*lr->column);
         CHECK(values[1] == Catch::Approx(2.0));
         CHECK(values[3] == Catch::Approx(1.0));
-        CHECK(stats.grouped_lifted_group_state.load() == 1);
+        // `lag` is staged as a field of its own (`place_update`): a bare
+        // ordered kernel, not lifted out of the expression.
+        CHECK(stats.grouped_lifted_group_state.load() == 0);
         CHECK(out->columns.size() == 3);
     }
 
@@ -10693,7 +10696,10 @@ TEST_CASE("grouped update lifts ordered group state into row-local expressions",
         REQUIRE(y->validity.has_value());
         CHECK_FALSE((*y->validity)[0]);
         CHECK(std::get<Column<double>>(*y->column)[1] == Catch::Approx(3.0));
-        CHECK(stats.grouped_lifted_group_state.load() == 4);
+        // Each call is staged as a field of its own (`place_update`).
+        CHECK(stats.grouped_lifted_group_state.load() == 0);
+        // No stage column is left behind.
+        CHECK(out->columns.size() == 4);
     }
 }
 

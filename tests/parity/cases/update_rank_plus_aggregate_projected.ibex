@@ -1,0 +1,5 @@
+// As update_rank_plus_aggregate over a projection of its input: which
+// columns arrive must not change which path can run the field.
+let t = Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+
+t[select { x }][update { s = rank(x) + sum(x) }];

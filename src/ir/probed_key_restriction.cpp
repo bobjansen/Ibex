@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/ir/cardinality.hpp>
-#include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -85,7 +85,7 @@ auto aggregate_below(Node& node, const std::vector<std::string>& key_names) -> A
                 // read only its own row: no `lag`, cumulative call, aggregate,
                 // such a guard, or tuple bound by position.
                 const auto own_row = [](const Expr& expr) {
-                    return is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
+                    return evaluation_needs(expr).row_local();
                 };
                 const bool row_local =
                     update.group_by().empty() && update.tuple_fields().empty() &&

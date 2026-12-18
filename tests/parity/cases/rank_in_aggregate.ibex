@@ -1,0 +1,5 @@
+// rank in an aggregate's argument: ranked first, then summed (SPEC.md
+// 12.6.1), without by and with it.
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+
+t[update { s = sum(rank(x)), m = sum(rank(x)) }, by g][update { a = sum(rank(x)) }];

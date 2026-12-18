@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4], s = [11.0, 12.0, 13.0, 14.0] };

@@ -2858,8 +2858,7 @@ auto lift_group_state(ir::Expr& expr, const Table& input, std::size_t& counter,
                     // A nested aggregate has no group to reduce over, and an
                     // order-dependent or unknown call inside the argument is
                     // exactly what the materialized evaluator still owns.
-                    if (!ir::is_row_local_update_expr(argument) ||
-                        expr_contains_aggregate_call(argument)) {
+                    if (!ir::evaluation_needs(argument).row_local()) {
                         return false;
                     }
                     if (const auto* ref = ir::as_column_ref(argument); ref != nullptr) {
@@ -2916,7 +2915,7 @@ auto plan_lifted_group_state(const ir::Expr& expr, const Table& input, ir::Expr&
     if (!lift_group_state(rewritten, input, counter, lifted) || lifted.empty()) {
         return false;
     }
-    return ir::is_row_local_update_expr(rewritten) && !expr_contains_aggregate_call(rewritten);
+    return ir::evaluation_needs(rewritten).row_local();
 }
 
 /// Return `table` without the staging columns named in `staged`. `Table` has no
@@ -3221,7 +3220,7 @@ auto try_native_grouped_ordered_field(const Table& input, const std::vector<ir::
 /// materialized update into one group pass per field.
 [[nodiscard]] auto is_grouped_direct_field_candidate(const Table& input, const ir::FieldSpec& field)
     -> bool {
-    if (ir::is_row_local_update_expr(field.expr) && !expr_contains_aggregate_call(field.expr)) {
+    if (ir::evaluation_needs(field.expr).row_local()) {
         return true;
     }
     // A field mixing group state into row-local terms is admitted on exactly
@@ -4509,36 +4508,44 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
             }
         }
     }
-    // An aggregate without `by` reads every row as one group (SPEC.md 7.5)
-    // and is broadcast to each, as a grouped update's is to its group's rows.
-    if (std::ranges::any_of(fields, [](const ir::FieldSpec& field) {
-            return ir::evaluation_needs(field.expr).group;
-        })) {
-        if (std::ranges::any_of(fields,
-                                [](const ir::FieldSpec& field) { return field.carry_poison; })) {
-            ir::UpdateNode update(ir::NodeId{0}, fields);
-            update.set_carry_poison(true);
-            return grouped_update_carrying_poison(std::move(output), update, scalars, externs,
-                                                  exec);
-        }
-        const auto scope = ExecutionScope::whole(output.rows());
-        return grouped_update_table_with_plan(std::move(output), fields, {}, scope.plan(), scalars,
-                                              externs, exec);
-    }
-    const std::size_t rows = output.rows();
-    // A poison-carrying field with order-dependent calls runs in stages, as
-    // does one with a `rank` below its top (`place_update`).
+    // Placement first (`place_update`): what a field reads of other rows
+    // becomes stages of their own, whether or not the field carries poison,
+    // and the kernels below run what that leaves.
     std::vector<std::string> hidden;
     std::vector<ir::FieldSpec> staged;
-    const bool carrying = std::ranges::any_of(fields, [](const ir::FieldSpec& field) {
-        return field.carry_poison || holds_unplaced_rank(field.expr);
+    const bool placing = std::ranges::any_of(fields, [](const ir::FieldSpec& field) {
+        return !ir::evaluation_needs(field.expr).row_local();
     });
-    if (carrying) {
+    if (placing) {
         auto placed = place_update(ir::UpdateNode(ir::NodeId{0}, fields), false, scalars, externs);
         staged = std::move(placed.fields);
         hidden = std::move(placed.hidden);
     }
-    for (const auto& field : carrying ? staged : fields) {
+    const auto& placed_fields = placing ? staged : fields;
+    // An aggregate without `by` reads every row as one group (SPEC.md 7.5)
+    // and is broadcast to each, as a grouped update's is to its group's rows.
+    if (std::ranges::any_of(placed_fields, [](const ir::FieldSpec& field) {
+            return ir::evaluation_needs(field.expr).group;
+        })) {
+        std::expected<Table, std::string> grouped;
+        if (std::ranges::any_of(placed_fields,
+                                [](const ir::FieldSpec& field) { return field.carry_poison; })) {
+            ir::UpdateNode update(ir::NodeId{0}, placed_fields);
+            update.set_carry_poison(true);
+            grouped =
+                grouped_update_carrying_poison(std::move(output), update, scalars, externs, exec);
+        } else {
+            const auto scope = ExecutionScope::whole(output.rows());
+            grouped = grouped_update_table_with_plan(std::move(output), placed_fields, {},
+                                                     scope.plan(), scalars, externs, exec);
+        }
+        if (!grouped.has_value() || hidden.empty()) {
+            return grouped;
+        }
+        return drop_hidden_columns(*grouped, hidden);
+    }
+    const std::size_t rows = output.rows();
+    for (const auto& field : placed_fields) {
         if (const auto* rank = std::get_if<ir::RankExpr>(&field.expr.node)) {
             auto res = evaluate_rank_column(output, *rank, {}, exec);
             if (!res) {
@@ -6066,8 +6073,7 @@ namespace {
 /// same rows again, and it retains the normal ordered field writer.
 [[nodiscard]] auto is_group_inert_update(const std::vector<ir::FieldSpec>& fields) -> bool {
     return std::ranges::all_of(fields, [](const ir::FieldSpec& field) {
-        return ir::is_row_local_update_expr(field.expr) &&
-               !expr_contains_aggregate_call(field.expr);
+        return ir::evaluation_needs(field.expr).row_local();
     });
 }
 
@@ -6097,6 +6103,26 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
 
     if (is_group_inert_update(fields)) {
         return update_table(std::move(input), fields, scalars, externs, exec);
+    }
+    // Placement first (`place_update`): a field whose placement has stages
+    // runs as them, each over the groups, then its row-local residue; the
+    // kernels below see only what placement left whole (a call that is the
+    // whole field). Whether a field carries poison plays no part.
+    {
+        const auto placed = place_update(ir::UpdateNode(ir::NodeId{0}, fields, {}, group_by), false,
+                                   scalars, externs);
+        if (!placed.hidden.empty()) {
+            Table output = std::move(input);
+            for (const auto& field : placed.fields) {
+                auto next = grouped_update_table_with_plan(std::move(output), {field}, group_by,
+                                                           grouped, scalars, externs, exec);
+                if (!next.has_value()) {
+                    return next;
+                }
+                output = std::move(*next);
+            }
+            return drop_hidden_columns(output, placed.hidden);
+        }
     }
     const std::size_t rows = input.rows();
     const std::size_t group_count = grouped.rows.group_count();

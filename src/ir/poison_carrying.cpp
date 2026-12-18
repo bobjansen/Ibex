@@ -420,7 +420,7 @@ auto field_poison_rule(const Expr& top) -> FieldPoisonRule {
 }
 
 auto is_hoistable_aggregate_argument(const Expr& arg) -> bool {
-    return contains_panic(arg) && is_row_local_update_expr(arg) && !contains_aggregate_call(arg) &&
+    return contains_panic(arg) && evaluation_needs(arg).row_local() &&
            field_poison_rule(arg) != FieldPoisonRule::Collects;
 }
 
@@ -550,7 +550,7 @@ auto classify_field(const FieldSpec& field, bool windowed, const Expr* guard) ->
                         expr, [](std::size_t index) { return std::to_string(index); }, hoisted)
                   : expr;
     const auto rule = field_poison_rule(classified);
-    const bool row_local = is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
+    const bool row_local = evaluation_needs(expr).row_local();
     bool passes_on = rule != FieldPoisonRule::Collects;
     bool makes_poison = contains_panic(classified);
     if (windowed) {
@@ -647,6 +647,73 @@ auto classify_update_field(const UpdateNode& update, std::size_t index, bool win
                                        update.guard() != nullptr ? &guard.residue.expr : nullptr));
 }
 
+/// One part of a placed field (`stage_update_field`, `stage_update_guard`):
+/// a stage, which computes the column `output`, or the residue (`output`
+/// empty), as the update evaluates it; its classification by its own rule.
+struct PlacedPart {
+    UpdateFieldPoison poison;
+    Expr expr;
+    std::string output;
+};
+
+/// `update.fields()[index]`'s parts, in the order they run: its stages, the
+/// guard's (whose column every field's `case` form reads), and its residue.
+/// Each carries or collects the poison of what it reads by its own rule:
+/// a stage that cannot carry (`rank`) does not make an independent
+/// sibling's poison (`sum` of a `panic`) collected too.
+auto placed_parts(const UpdateNode& update, std::size_t index, bool windowed)
+    -> std::vector<PlacedPart> {
+    const auto staged = stage_update_field(update, index, windowed, stage_name);
+    const bool after_window = std::ranges::any_of(staged.stages, [](const FieldStage& stage) {
+        return stage.scope == EvaluationScope::Window;
+    });
+    std::vector<PlacedPart> parts;
+    const auto add_stages = [&](const StagedField& placed) {
+        for (const auto& stage : placed.stages) {
+            parts.push_back(PlacedPart{
+                .poison =
+                    classify_field(stage.field, stage.scope == EvaluationScope::Window, nullptr),
+                .expr = stage.field.expr,
+                .output = stage.field.alias});
+        }
+    };
+    add_stages(staged);
+    const Expr* guard = nullptr;
+    std::optional<StagedField> guard_staged;
+    if (update.guard() != nullptr) {
+        guard_staged = stage_update_guard(update, guard_stage_name);
+        add_stages(*guard_staged);
+        guard = &guard_staged->residue.expr;
+    }
+    parts.push_back(PlacedPart{
+        .poison = classify_field(staged.residue, windowed && !after_window, guard),
+        .expr = guard != nullptr ? guarded_case(*guard, staged.residue, true) : staged.residue.expr,
+        .output = {}});
+    return parts;
+}
+
+/// The columns `part` reads of the update's input and its earlier fields:
+/// a stage column it reads stands for what that stage read
+/// (`sources`, by output).
+auto part_sources(const PlacedPart& part,
+                  const std::map<std::string, std::vector<ColumnRef>>& sources)
+    -> std::vector<ColumnRef> {
+    std::vector<ColumnRef> refs;
+    collect_expr_columns(part.expr, refs);
+    std::vector<ColumnRef> out;
+    for (const auto& ref : refs) {
+        if (ref.lexical) {
+            continue;
+        }
+        if (const auto it = sources.find(ref.name); it != sources.end()) {
+            out.insert(out.end(), it->second.begin(), it->second.end());
+        } else {
+            out.push_back(ref);
+        }
+    }
+    return out;
+}
+
 /// Whether the forward pass decides `update`'s poison policy: any unguarded
 /// update (row-local, grouped, with order-dependent calls or tuple fields,
 /// or under a `window` clause), and a guarded one, with `by` or without,
@@ -677,19 +744,21 @@ auto blocked_by_readers(const UpdateNode& update, bool windowed) -> std::vector<
     const auto& fields = update.fields();
     std::vector<bool> blocked(fields.size(), false);
     for (std::size_t index = fields.size(); index-- > 0;) {
-        const bool passes_on =
-            !blocked[index] && classify_update_field(update, index, windowed).passes_on;
-        if (passes_on) {
-            continue;
-        }
-        std::vector<ColumnRef> refs;
-        collect_expr_columns(fields[index].expr, refs);
-        for (const auto& ref : refs) {
-            if (ref.lexical) {
-                continue;
+        // What a part that cannot carry reads, through the stages it reads,
+        // is needed present inside the update; a blocked field carries
+        // nothing, so it needs all it reads present.
+        std::map<std::string, std::vector<ColumnRef>> sources;
+        for (const auto& part : placed_parts(update, index, windowed)) {
+            auto refs = part_sources(part, sources);
+            if (blocked[index] || !part.poison.passes_on) {
+                for (const auto& ref : refs) {
+                    if (const auto writer = earlier_writer(update, index, ref.name)) {
+                        blocked[*writer] = true;
+                    }
+                }
             }
-            if (const auto writer = earlier_writer(update, index, ref.name)) {
-                blocked[*writer] = true;
+            if (!part.output.empty()) {
+                sources.emplace(part.output, std::move(refs));
             }
         }
     }
@@ -698,16 +767,52 @@ auto blocked_by_readers(const UpdateNode& update, bool windowed) -> std::vector<
 
 }  // namespace
 
-auto filter_predicate_passes_on(const Expr& predicate) -> bool {
+auto filter_predicate_poison(const Expr& predicate, const std::set<std::string>& input)
+    -> FilterPredicatePoison {
     const auto staged = stage_filter_predicate(predicate, stage_name);
-    const UpdateNode update(NodeId{0}, {});
-    const auto stages = classify_stages(staged);
+    FilterPredicatePoison out;
+    // Part by part, as `forward_reads_before` decides an update's field: a
+    // stage that cannot pass poison on needs what it reads (through the
+    // stages it reads) present, and does not make an independent stage's
+    // poison collected too.
+    std::map<std::string, std::vector<ColumnRef>> sources;
+    std::set<std::string> poisoned_stages;
+    const auto reads_poison = [&](const Expr& expr) {
+        std::vector<ColumnRef> refs;
+        collect_expr_columns(expr, refs);
+        return std::ranges::any_of(refs, [&](const ColumnRef& ref) {
+            return !ref.lexical && (input.contains(ref.name) || poisoned_stages.contains(ref.name));
+        });
+    };
+    for (const auto& stage : staged.stages) {
+        const auto poison =
+            classify_field(stage.field, stage.scope == EvaluationScope::Window, nullptr);
+        const PlacedPart part{
+            .poison = poison, .expr = stage.field.expr, .output = stage.field.alias};
+        auto read = part_sources(part, sources);
+        const bool passes = poison.passes_on && !poison.collects_panic;
+        if (!passes) {
+            out.collected.insert(out.collected.end(), read.begin(), read.end());
+        }
+        if (poison.makes_poison ||
+            (passes && (poison.hoisted_panic || reads_poison(stage.field.expr)))) {
+            poisoned_stages.insert(stage.field.alias);
+        }
+        sources.emplace(stage.field.alias, std::move(read));
+    }
     // The mask carries the residue's poison by a row-local rule of its own.
     const auto rule = field_poison_rule(staged.residue.expr);
     const bool masks = (rule == FieldPoisonRule::Transparent ||
                         rule == FieldPoisonRule::Inspecting || rule == FieldPoisonRule::Nested) &&
-                       (staged.stages.empty() || is_row_local_update_expr(staged.residue.expr));
-    return stages.passes_on && !stages.collects_panic && masks;
+                       (staged.stages.empty() || evaluation_needs(staged.residue.expr).row_local());
+    const PlacedPart residue{.poison = {}, .expr = staged.residue.expr, .output = {}};
+    if (masks) {
+        out.mask_poisoned = reads_poison(staged.residue.expr);
+    } else {
+        const auto read = part_sources(residue, sources);
+        out.collected.insert(out.collected.end(), read.begin(), read.end());
+    }
+    return out;
 }
 
 auto update_collects_panic(const UpdateNode& update) -> bool {
@@ -751,8 +856,7 @@ auto collected_above(const Node& node) -> std::vector<std::string> {
     const auto& update = node_cast<UpdateNode>(node);
     for (const auto& field : update.fields()) {
         const Expr expr = guarded_field_expr(update, field);
-        if (field.carry_poison && contains_panic(expr) && is_row_local_update_expr(expr) &&
-            !contains_aggregate_call(expr) &&
+        if (field.carry_poison && contains_panic(expr) && evaluation_needs(expr).row_local() &&
             field_poison_rule(expr) == FieldPoisonRule::Collects) {
             out.push_back(field.alias);
         }
@@ -766,7 +870,7 @@ auto collected_above(const Node& node) -> std::vector<std::string> {
 /// whose group, frame, offset or prefix reads it (SPEC.md 2.7) instead of
 /// being collected.
 auto carries_rows_it_reads(const Expr& expr) -> bool {
-    if (is_row_local_update_expr(expr) && !contains_aggregate_call(expr)) {
+    if (evaluation_needs(expr).row_local()) {
         return false;
     }
     const auto rule = field_poison_rule(expr);
@@ -796,7 +900,7 @@ struct PlacementReads {
 
     void add(const Expr& piece) {
         reads_order = reads_order || evaluation_needs(piece).in_order;
-        if (is_row_local_update_expr(piece) && !contains_aggregate_call(piece)) {
+        if (evaluation_needs(piece).row_local()) {
             return;
         }
         reads_rows = true;
@@ -1145,28 +1249,52 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
             std::set<std::string> seen = input;
             for (std::size_t index = 0; index < update.fields().size(); ++index) {
                 auto& field = update.mutable_fields()[index];
-                const auto [passes_on, makes_poison, hoisted_panic, collects_panic] =
-                    classify_update_field(update, index, windowed);
-                std::vector<ColumnRef> refs;
-                collect_expr_columns(guarded_field_expr(update, field), refs);
-                const bool reads_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
-                    return !ref.lexical && seen.contains(ref.name);
-                });
                 // A field that reads other rows reads the rows that may not
                 // exist among them, too.
                 const bool reads_rows =
                     input.contains(kRowPoisonColumn) && field_reads(update, index).carries_rows();
-                field.carry_poison =
-                    !blocked[index] &&
-                    (makes_poison || (passes_on && (reads_poison || hoisted_panic || reads_rows)));
-                if (!(field.carry_poison && passes_on)) {
-                    // Only the input's columns can be collected below the
-                    // update; an earlier field's value that may hold poison
-                    // carries (that field is not blocked by this reader).
-                    std::erase_if(refs, [&](const ColumnRef& ref) {
-                        return earlier_writer(update, index, ref.name).has_value();
+                // Part by part, in the order they run: a part's output may
+                // hold poison when it makes some, or passes on what it reads
+                // (a column that may hold poison, or a stage's output that
+                // may). A part that does not pass poison on needs what it
+                // reads present: that is collected below the update, through
+                // the stages it reads; it does not stop an independent part
+                // carrying its own. The field carries what its residue's
+                // output may hold.
+                std::map<std::string, std::vector<ColumnRef>> sources;
+                std::set<std::string> poisoned_stages;
+                for (const auto& part : placed_parts(update, index, windowed)) {
+                    const auto& poison = part.poison;
+                    std::vector<ColumnRef> refs;
+                    collect_expr_columns(part.expr, refs);
+                    const bool reads_poison = std::ranges::any_of(refs, [&](const ColumnRef& ref) {
+                        return !ref.lexical &&
+                               (seen.contains(ref.name) || poisoned_stages.contains(ref.name));
                     });
-                    poisoned_reads(refs, input, before);
+                    const bool carries =
+                        !blocked[index] && (poison.makes_poison ||
+                                            (poison.passes_on &&
+                                             (reads_poison || poison.hoisted_panic || reads_rows)));
+                    auto read = part_sources(part, sources);
+                    if (!(carries && poison.passes_on)) {
+                        // Only the input's columns can be collected below the
+                        // update; an earlier field's value that may hold
+                        // poison carries (that field is not blocked by this
+                        // reader).
+                        std::vector<ColumnRef> collected = read;
+                        std::erase_if(collected, [&](const ColumnRef& ref) {
+                            return earlier_writer(update, index, ref.name).has_value();
+                        });
+                        poisoned_reads(collected, input, before);
+                    }
+                    if (part.output.empty()) {
+                        field.carry_poison = carries;
+                    } else {
+                        if (carries) {
+                            poisoned_stages.insert(part.output);
+                        }
+                        sources.emplace(part.output, std::move(read));
+                    }
                 }
                 if (update.guard() == nullptr) {
                     if (field.carry_poison) {
@@ -1180,11 +1308,7 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
         }
         case NodeKind::Filter: {
             const auto& predicate = node_cast<FilterNode>(node).predicate();
-            if (!filter_predicate_passes_on(predicate)) {
-                std::vector<ColumnRef> refs;
-                collect_expr_columns(predicate, refs);
-                poisoned_reads(refs, input, before);
-            }
+            poisoned_reads(filter_predicate_poison(predicate, input).collected, input, before);
             break;
         }
         case NodeKind::FilterHead:
@@ -1194,11 +1318,7 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
             const Expr& predicate = node.kind() == NodeKind::FilterHead
                                         ? node_cast<FilterHeadNode>(node).predicate()
                                         : node_cast<FilterTailNode>(node).predicate();
-            if (!filter_predicate_passes_on(predicate)) {
-                std::vector<ColumnRef> refs;
-                collect_expr_columns(predicate, refs);
-                poisoned_reads(refs, input, before);
-            }
+            poisoned_reads(filter_predicate_poison(predicate, input).collected, input, before);
             break;
         }
         case NodeKind::Head:
@@ -1417,9 +1537,8 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             // does not take it: `x != 2 && y > 0` is false for a row with
             // x == 2 whether or not its y is poisoned.
             auto& filter = node_cast<FilterNode>(node);
-            const bool passes_on = filter_predicate_passes_on(filter.predicate());
-            std::vector<ColumnRef> refs;
-            collect_expr_columns(filter.predicate(), refs);
+            const bool mask_poisoned =
+                filter_predicate_poison(filter.predicate(), input).mask_poisoned;
             // A predicate that reads its rows in order reads the rows below
             // that may not exist, too: its ordered and rolling calls carry
             // them into the rows whose offset, prefix or frame spans them
@@ -1427,11 +1546,8 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             // collected below it (`takes_unplaced`).
             const bool reads_row_state = input.contains(kRowPoisonColumn) &&
                                          !evaluation_needs(filter.predicate()).order_independent();
-            filter.set_carry_row_poison(
-                contains_panic(filter.predicate()) || reads_row_state ||
-                (passes_on && std::ranges::any_of(refs, [&](const ColumnRef& ref) {
-                     return !ref.lexical && input.contains(ref.name);
-                 })));
+            filter.set_carry_row_poison(contains_panic(filter.predicate()) || reads_row_state ||
+                                        mask_poisoned);
             std::set<std::string> out = input;
             if (filter.carry_row_poison()) {
                 out.insert(kRowPoisonColumn);

@@ -167,7 +167,7 @@ class Decomposer {
         out.residue = std::move(residue);
         if (invalid_) {
             out.kind = DecompositionKind::Invalid;
-        } else if (!is_row_local_update_expr(out.residue)) {
+        } else if (!evaluation_needs(out.residue).row_local()) {
             out.kind = DecompositionKind::WholeInput;
         } else {
             out.kind = out.stages.empty() ? DecompositionKind::RowLocal : DecompositionKind::Staged;
@@ -187,6 +187,14 @@ class Decomposer {
 
     /// `expr` computed as a stage of `scope`; `expr` becomes its column.
     void stage(Expr& expr, EvaluationScope scope) {
+        // The same call twice (`sum(x) - sum(x) / 2.0`) is one stage: both
+        // read the one column it computes.
+        for (const auto& earlier : stages_) {
+            if (earlier.scope == scope && expr_equal(earlier.expression, expr)) {
+                expr = Expr{.node = ColumnRef{.name = earlier.output}};
+                return;
+            }
+        }
         std::string output = (*name_)(stages_.size());
         stages_.push_back(
             ExpressionStage{.scope = scope, .expression = std::move(expr), .output = output});
@@ -197,8 +205,21 @@ class Decomposer {
     void walk_call(Expr& expr, CallExpr& call) {
         const auto evaluation = classify_call(call, *context_);
         if (evaluation.kind == CallEvaluation::Kind::Staged && !is_staged_ordered_call(call)) {
-            // An aggregate or rolling call: its arguments are its own,
-            // evaluated by its kernel.
+            // An aggregate or rolling call: its row-local arguments are its
+            // own, evaluated by its kernel. What an aggregate's argument
+            // reads of other rows (`sum(rank(x))`) is a stage of its own
+            // first, which the argument reads as a column.
+            if (evaluation.scope == EvaluationScope::Group) {
+                for (auto& arg : call.args) {
+                    walk_child(arg);
+                }
+                for (auto& named : call.named_args) {
+                    walk_child(named.value);
+                }
+                if (unstageable_) {
+                    return;
+                }
+            }
             stage(expr, evaluation.scope);
             return;
         }
@@ -223,7 +244,7 @@ class Decomposer {
             return;
         }
         if (!std::holds_alternative<ColumnRef>(argument.node)) {
-            if (!is_row_local_update_expr(argument)) {
+            if (!evaluation_needs(argument).row_local()) {
                 unstageable_ = true;
                 return;
             }
@@ -348,8 +369,7 @@ auto place_field(const FieldSpec& field, const std::function<std::string(std::si
             continue;
         }
         if (stage.scope == EvaluationScope::RowLocal &&
-            (!is_row_local_update_expr(stage.expression) ||
-             contains_aggregate_call(stage.expression))) {
+            !evaluation_needs(stage.expression).row_local()) {
             return unstaged;
         }
         if (call != nullptr && is_staged_ordered_call(*call) &&
@@ -452,7 +472,7 @@ auto place_in_window(const UpdateNode& update, const FieldSpec& field,
         return unstaged;
     }
     const Expr& last = staged.residue.expr;
-    if (!is_row_local_update_expr(last) || contains_aggregate_call(last)) {
+    if (!evaluation_needs(last).row_local()) {
         return unstaged;
     }
     std::vector<ColumnRef> refs;

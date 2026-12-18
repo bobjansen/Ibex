@@ -1,0 +1,5 @@
+// A panic chosen by a rank inside an aggregate's argument poisons only its
+// group's sum (group 1, rank 2 at x == 4); the filter drops that group.
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+
+t[update { s = sum(case { rank(x) == 2 && x == 4 => panic("p"), else => x }) }, by g][filter g == 2][select { x, s }];

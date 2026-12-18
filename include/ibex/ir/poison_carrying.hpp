@@ -240,12 +240,19 @@ enum class FieldPoisonRule : std::uint8_t {
                                              const std::function<std::string(std::size_t)>& name,
                                              std::vector<Expr>& hoisted) -> Expr;
 
-/// Whether a filter keeps a row whose predicate reads poison as a row that
-/// may not exist, rather than collecting what it reads: each stage of the
-/// predicate (`stage_filter_predicate`) passes poison on, and what is left
-/// is row-local with a rule a mask carries (`Transparent`, `Inspecting` or
-/// `Nested`).
-[[nodiscard]] auto filter_predicate_passes_on(const Expr& predicate) -> bool;
+/// How a filter's predicate treats the poison of `input`'s columns that may
+/// hold some, part by part (`stage_filter_predicate`): `collected`, what a
+/// part that cannot pass poison on reads (through the stages it reads),
+/// needed present below the filter; `mask_poisoned`, whether what is left,
+/// row-local with a rule a mask carries (`Transparent`, `Inspecting` or
+/// `Nested`), may read poison, keeping a row as one that may not exist.
+struct FilterPredicatePoison {
+    std::vector<ColumnRef> collected;
+    bool mask_poisoned = false;
+};
+[[nodiscard]] auto filter_predicate_poison(const Expr& predicate,
+                                           const std::set<std::string>& input)
+    -> FilterPredicatePoison;
 
 /// `expr` without the one-argument null-propagating calls around it (casts,
 /// `abs`, ...): what `Inspecting` applies its rule to. Such a wrapper is P1,

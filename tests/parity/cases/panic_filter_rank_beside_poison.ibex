@@ -1,0 +1,4 @@
+// filter_rank_beside_poison_dropped with row 3 kept: its poisoned lag decides.
+let t = Table { x = [1, 2, 3, 4], y = [1, 2, 3, 4] }[update { x = case { x == 2 => panic("p"), else => x } }];
+
+t[filter lag(x, 1, default = 0) >= 0 && rank(y) == 3][select { y }];

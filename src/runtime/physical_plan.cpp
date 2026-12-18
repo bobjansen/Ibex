@@ -582,10 +582,9 @@ void resolve_pipeline_mode(Plan& plan) {
 
 }  // namespace
 
-/// A row-local update a streaming run may absorb. The row-local kernel alone
-/// is not enough: `is_row_local_update_expr` admits a whole-column aggregate
-/// (`price - mean(price)`), which a worker would silently compute per unit.
-/// Every field must be subset-evaluable -- the test a filter in a run passes.
+/// A row-local update a streaming run may absorb: every field
+/// subset-evaluable -- the test a filter in a run passes -- so no worker
+/// computes a whole-column aggregate (`price - mean(price)`) per unit.
 auto is_stream_admissible_update(const ir::Node& node) -> bool {
     const auto capability = map_kernel_capability(node);
     if (!capability.has_value() || *capability != MapKernelCapability::RowLocalUpdate) {

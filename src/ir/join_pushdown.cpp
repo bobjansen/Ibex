@@ -17,7 +17,6 @@
 #include <optional>
 #include <robin_hood.h>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -104,61 +103,6 @@ auto or_combine(std::vector<Expr> parts) -> Expr {
                                        .right = make_expr_ptr(std::move(parts[i]))}};
     }
     return acc;
-}
-
-auto expr_equal(const Expr& a, const Expr& b) -> bool;
-
-auto expr_ptr_equal(const ExprPtr& a, const ExprPtr& b) -> bool {
-    if (a == nullptr || b == nullptr) {
-        return a == nullptr && b == nullptr;
-    }
-    return expr_equal(*a, *b);
-}
-
-/// Structural equality, for the idempotence check in `already_filtered_on`.
-/// A rank is never row-local, so it never reaches a pushed filter; it compares
-/// unequal, which only ever costs a redundant filter, never a missing one.
-auto expr_equal(const Expr& a, const Expr& b) -> bool {
-    if (a.node.index() != b.node.index()) {
-        return false;
-    }
-    return std::visit(
-        [&b](const auto& lhs) -> bool {
-            using T = std::decay_t<decltype(lhs)>;
-            const auto& rhs = std::get<T>(b.node);
-            if constexpr (std::is_same_v<T, ColumnRef>) {
-                return lhs.name == rhs.name && lhs.source == rhs.source &&
-                       lhs.lexical == rhs.lexical && lhs.side == rhs.side;
-            } else if constexpr (std::is_same_v<T, Literal>) {
-                return lhs.value == rhs.value;
-            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
-                                 std::is_same_v<T, LogicalExpr>) {
-                return lhs.op == rhs.op && expr_ptr_equal(lhs.left, rhs.left) &&
-                       expr_ptr_equal(lhs.right, rhs.right);
-            } else if constexpr (std::is_same_v<T, CallExpr>) {
-                if (lhs.callee != rhs.callee || lhs.args.size() != rhs.args.size() ||
-                    lhs.named_args.size() != rhs.named_args.size()) {
-                    return false;
-                }
-                for (std::size_t i = 0; i < lhs.args.size(); ++i) {
-                    if (!expr_ptr_equal(lhs.args[i], rhs.args[i])) {
-                        return false;
-                    }
-                }
-                for (std::size_t i = 0; i < lhs.named_args.size(); ++i) {
-                    if (lhs.named_args[i].name != rhs.named_args[i].name ||
-                        !expr_ptr_equal(lhs.named_args[i].value, rhs.named_args[i].value)) {
-                        return false;
-                    }
-                }
-                return true;
-            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
-                return lhs.negated == rhs.negated && expr_ptr_equal(lhs.operand, rhs.operand);
-            } else {
-                return false;  // RankExpr
-            }
-        },
-        a.node);
 }
 
 /// Whether some Filter in `node`'s subtree already has `predicate` as one of

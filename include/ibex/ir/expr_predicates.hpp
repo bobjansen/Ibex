@@ -154,13 +154,10 @@ struct BuiltinFunctionInfo {
 /// construction that this table agrees with every entry's execution payload.
 [[nodiscard]] auto fn_kind(std::string_view name) -> std::optional<FnKind>;
 
-/// True if an Expr's output at row i depends only on its inputs at row i — no
-/// `Transform`/`Generator`/unknown call and no `RankExpr`. Aggregates are
-/// treated as row-local here (they are routed through the aggregate machinery
-/// before this check). `evaluation_needs(expr).row_or_group_local()`
-/// (expression_staging.hpp), which classifies every call once for the
-/// decomposition, the optimizer and the executors.
-[[nodiscard]] auto is_row_local_update_expr(const Expr& expr) -> bool;
+/// Structural equality: the same node kinds, operators, names and literals
+/// throughout. A `rank` compares unequal to everything, itself included, so
+/// a caller that merges equal expressions never merges one.
+[[nodiscard]] auto expr_equal(const Expr& a, const Expr& b) -> bool;
 
 /// True if every call in `expr` is `Scalar`-kind (no Transform, Generator, or
 /// Aggregate) and there is no `RankExpr`. Such a field may be evaluated on just

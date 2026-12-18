@@ -229,6 +229,14 @@ group rank in `rank(x) > 1` before comparing it with 1. A temporary column
 must preserve the value, validity and poison of the expression it replaces.
 A stage can produce poison even when every input column is clean.
 
+Each stage, and the row-local rest, carries or collects poison by its own
+rule. A stage without a carrying rule (`rank`) collects what it reads,
+traced through the stages it reads, before the operator. It does not make
+an independent stage collect: in `rank(x) + sum(case { x == 2 =>
+panic("p"), else => x })` the sum's poison still carries, and a filter
+that drops its group never raises it. The same holds part by part in a
+filter predicate.
+
 - In a filter, compute ordered calls over the filter's input before
   deciding which rows survive. Chunk boundaries cannot restart a prefix
   or change a neighbour.

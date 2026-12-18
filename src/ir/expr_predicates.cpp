@@ -388,9 +388,65 @@ auto contains_panic(const Expr& expr) -> bool {
         expr.node);
 }
 
-auto is_row_local_update_expr(const Expr& expr) -> bool {
-    return evaluation_needs(expr).row_or_group_local();
+namespace {
+auto expr_ptr_equal(const ExprPtr& a, const ExprPtr& b) -> bool;
+}  // namespace
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto expr_equal(const Expr& a, const Expr& b) -> bool {
+    if (a.node.index() != b.node.index()) {
+        return false;
+    }
+    return std::visit(
+        [&b](const auto& lhs) -> bool {
+            using T = std::decay_t<decltype(lhs)>;
+            const auto& rhs = std::get<T>(b.node);
+            if constexpr (std::is_same_v<T, ColumnRef>) {
+                return lhs.name == rhs.name && lhs.source == rhs.source &&
+                       lhs.lexical == rhs.lexical && lhs.side == rhs.side;
+            } else if constexpr (std::is_same_v<T, Literal>) {
+                return lhs.value == rhs.value;
+            } else if constexpr (std::is_same_v<T, CompareExpr>) {
+                return lhs.op == rhs.op && lhs.float_comparison == rhs.float_comparison &&
+                       expr_ptr_equal(lhs.left, rhs.left) && expr_ptr_equal(lhs.right, rhs.right);
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, LogicalExpr>) {
+                return lhs.op == rhs.op && expr_ptr_equal(lhs.left, rhs.left) &&
+                       expr_ptr_equal(lhs.right, rhs.right);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (lhs.callee != rhs.callee || lhs.args.size() != rhs.args.size() ||
+                    lhs.named_args.size() != rhs.named_args.size()) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < lhs.args.size(); ++i) {
+                    if (!expr_ptr_equal(lhs.args[i], rhs.args[i])) {
+                        return false;
+                    }
+                }
+                for (std::size_t i = 0; i < lhs.named_args.size(); ++i) {
+                    if (lhs.named_args[i].name != rhs.named_args[i].name ||
+                        !expr_ptr_equal(lhs.named_args[i].value, rhs.named_args[i].value)) {
+                        return false;
+                    }
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return lhs.negated == rhs.negated && expr_ptr_equal(lhs.operand, rhs.operand);
+            } else {
+                return false;  // RankExpr
+            }
+        },
+        a.node);
 }
+
+namespace {
+// NOLINTNEXTLINE(misc-no-recursion)
+auto expr_ptr_equal(const ExprPtr& a, const ExprPtr& b) -> bool {
+    if (a == nullptr || b == nullptr) {
+        return a == nullptr && b == nullptr;
+    }
+    return expr_equal(*a, *b);
+}
+}  // namespace
 
 auto is_subset_evaluable_expr(const Expr& expr) -> bool {
     return evaluation_needs(expr).row_local();

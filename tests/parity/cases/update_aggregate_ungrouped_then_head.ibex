@@ -1,0 +1,6 @@
+// An ungrouped aggregate reads every row whatever the chunking (run the
+// corpus with IBEX_CHUNK_ROWS=1 too): a chunk at a time, each chunk would
+// reduce only itself. A head after it must not change that.
+let t = Table { x = [1, 2, 3, 4] };
+
+t[update { s = sum(x), d = x - mean(x) }][head 1];

@@ -289,6 +289,15 @@ TEST_CASE("a guarded update runs what reads other rows ahead, its guard's too", 
     CHECK(placed(ir::stage_update_field(*unguarded.update, 1, false, name)) ==
           std::vector<std::string>{"rank"});
     CHECK(ir::stage_update_guard(*unguarded.update, name).stages.empty());
+    // The same call twice is one stage, which both read.
+    const auto twice = lower_query("t[update { f = sum(x) - sum(x) / 2.0 }, by g];");
+    CHECK(placed(ir::stage_update_field(*twice.update, 0, false, name)) ==
+          std::vector<std::string>{"group:s0=sum(x)", "(s0 op (s0 op lit))"});
+    // What an aggregate's argument reads of other rows is a stage first,
+    // which the aggregate reads as a column.
+    const auto inside = lower_query("t[update { f = sum(rank(x)) + 1 }, by g];");
+    CHECK(placed(ir::stage_update_field(*inside.update, 0, false, name)) ==
+          std::vector<std::string>{"group:s0=rank", "group:s1=sum(s0)", "(s1 op lit)"});
     // A filter's `rank` is a stage, the top one too.
     CHECK(placed(ir::stage_filter_predicate(lowered("rank(x) > 1"), name)) ==
           std::vector<std::string>{"group:s0=rank", "(s0 op lit)"});
@@ -364,16 +373,16 @@ TEST_CASE("row-locality predicates classify calls by how they are evaluated", "[
         INFO(c.source);
         const auto expr = lowered(c.source, c.clauses);
         CHECK(ir::is_subset_evaluable_expr(expr) == c.subset_evaluable);
-        CHECK(ir::is_row_local_update_expr(expr) == c.row_local_update);
+        CHECK(ir::evaluation_needs(expr).row_or_group_local() == c.row_local_update);
     }
     std::vector<ir::ExprPtr> args;
     args.push_back(column("x"));
     const auto plugin = call("plugin_smooth", std::move(args));
     CHECK_FALSE(ir::is_subset_evaluable_expr(plugin));
-    CHECK_FALSE(ir::is_row_local_update_expr(plugin));
+    CHECK_FALSE(ir::evaluation_needs(plugin).row_or_group_local());
     const auto generator = call("rand_normal", {});
     CHECK_FALSE(ir::is_subset_evaluable_expr(generator));
-    CHECK_FALSE(ir::is_row_local_update_expr(generator));
+    CHECK_FALSE(ir::evaluation_needs(generator).row_or_group_local());
 }
 
 TEST_CASE("order independence follows the calls that read rows in order", "[ir][staging]") {

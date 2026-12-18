@@ -733,19 +733,15 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
         const auto& field = update.fields()[index];
         std::vector<ir::FieldSpec> in_window;
         std::vector<ir::FieldSpec> after;
-        // A field that carries no poison runs as it is, unless its placement
-        // stages a `rank` below its top, which no expression evaluator runs.
+        // Outside a window every field is placed, whether or not it carries
+        // poison: what it reads of other rows runs as stages ahead of it. In
+        // a window a field that carries no poison runs as it is, unless its
+        // placement stages a `rank`, which no window kernel runs.
         std::optional<ir::StagedField> placement;
-        if (field.carry_poison || guarded || holds_unplaced_rank(field.expr)) {
+        if (!windowed || field.carry_poison || holds_unplaced_rank(field.expr)) {
             placement = ir::stage_update_field(update, index, windowed, stage_name);
         }
-        const bool runs_placed =
-            placement.has_value() &&
-            (field.carry_poison || guarded ||
-             std::ranges::any_of(placement->stages, [](const ir::FieldStage& stage) {
-                 return std::holds_alternative<ir::RankExpr>(stage.field.expr.node);
-             }));
-        if (!runs_placed) {
+        if (!placement.has_value()) {
             (windowed ? in_window : out.fields).push_back(field);
         } else {
             auto& staged = *placement;
@@ -990,8 +986,7 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
     }
     const ExecutionScope& scope = entered != nullptr ? *entered : *own;
     for (const auto& field : fields) {
-        const bool row_local =
-            ir::is_row_local_update_expr(field.expr) && !ir::contains_aggregate_call(field.expr);
+        const bool row_local = ir::evaluation_needs(field.expr).row_local();
         if (row_local) {
             auto updated = update_table(std::move(table), {field}, scalars, externs, exec);
             if (!updated.has_value()) {

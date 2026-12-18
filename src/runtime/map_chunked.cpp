@@ -524,7 +524,8 @@ class ChunkedRenameOperator final : public Operator {
 
 /// Per-chunk update for row-local field expressions. `build_operator()` only
 /// routes here when all of the UpdateNode's field expressions are row-local
-/// (per `is_row_local_update_expr`) and there are no tuple_fields or
+/// (`evaluation_needs(...).row_local()`: no aggregate, which would reduce
+/// each chunk on its own) and there are no tuple_fields or
 /// group_by clauses — the subset where running `update_table` per chunk is
 /// equivalent to running it on the materialized table.
 class ChunkedUpdateOperator final : public Operator {

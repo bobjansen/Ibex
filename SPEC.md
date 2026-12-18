@@ -5131,9 +5131,10 @@ Rules:
 - `rank(...)` is valid in `update`, including grouped `update ... , by ...`,
   and in a `filter` predicate.
 - `rank(...)` may be nested in a larger expression (`rank(x) + 1`,
-  `rank(x) <= 3 && y > 0`): it is computed first, over the whole input (or
-  its group), and the expression reads its value, as with `lag` and the
-  rolling calls nested in an expression (Section 9.4).
+  `rank(x) <= 3 && y > 0`), an aggregate's argument included (`sum(rank(x))`):
+  it is computed first, over the whole input (or its group), and the
+  expression reads its value, as with `lag` and the rolling calls nested in an
+  expression (Section 9.4).
 - `rank(...)` is not valid in `select`.
 - Without `by`, ranks are computed over the whole input table.
 - With `by`, ranks reset independently within each group.

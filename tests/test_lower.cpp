@@ -559,11 +559,11 @@ TEST_CASE("A parallel pipeline rejects updates that are not row-local", "[runtim
     // reason a plain one does. They are kept because each would be *silently
     // wrong* rather than merely slow if some later change re-admitted updates
     // without re-checking row-locality — the aggregate case especially, which
-    // the looser `is_row_local_update_expr` accepts.
+    // is group-local, not row-local.
     const char* cases[] = {
         // Aggregate over the whole table: per morsel this becomes a per-morsel
-        // mean. `is_row_local_update_expr` (which routes the *serial* chunked
-        // update) accepts this, so the pipeline must apply the stricter test.
+        // mean; only a row-local update (`evaluation_needs(...).row_local()`)
+        // may run a chunk at a time.
         "df[update { d = price - mean(price) }];",
         "df[update { c = cumsum(price) }];",           // transform reads neighbours
         "df[update { r = rand_normal(0.0, 1.0) }];",   // generator

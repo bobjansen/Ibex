@@ -1,0 +1,6 @@
+// A rank and a poisoned aggregate in one field: rank cannot carry poison,
+// but it reads only x, so the sum's poison (group 1, x == 2) still carries
+// and the filter drops it, as when the two are fields of their own.
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+
+t[update { s = rank(x) + sum(case { x == 2 => panic("p"), else => x }) }, by g][filter g == 2][select { x, s }];

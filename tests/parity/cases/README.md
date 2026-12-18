@@ -127,6 +127,19 @@ forward reference configuration, which CI runs in the advisory job:
 A difference from the default run is a fast path's bug. Unit tests that
 assert a fast path fires fail under the switch; that is expected.
 
+## One-row chunks — `IBEX_CHUNK_ROWS=1`
+
+The corpus's tables are small, so every operator that runs a chunk at a time
+sees each one whole, and a step wrongly taken for row-local (an update whose
+aggregate would reduce each chunk on its own) gives the same answer as
+reading every row. With `IBEX_CHUNK_ROWS=1` every chunk is one row, and that
+step gives a different one. CI runs it in the advisory job:
+
+    IBEX_CHUNK_ROWS=1 PARITY_INJECT_SEEDS=3 tests/parity/run_parity.sh
+
+A case that depends on it holds its answer in a `.expected` file: the two
+backends share the runtime, so they would agree on the wrong one.
+
 ## `../effect_cases/` — scripts whose statement order is the point
 
 Scripts with effects (`csv::write(...)` between two reads) cannot be compared by

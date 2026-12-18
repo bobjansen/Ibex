@@ -49,7 +49,7 @@ auto map_kernel_capability(const ir::Node& node) noexcept -> std::optional<MapKe
         if (update.guard() == nullptr && update.group_by().empty() &&
             update.tuple_fields().empty() &&
             std::ranges::all_of(update.fields(), [](const ir::FieldSpec& field) {
-                return ir::is_row_local_update_expr(field.expr);
+                return ir::evaluation_needs(field.expr).row_local();
             })) {
             return MapKernelCapability::RowLocalUpdate;
         }

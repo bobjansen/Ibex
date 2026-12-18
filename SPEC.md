@@ -501,7 +501,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     then: `t[filter p][head 2][filter x == 3]` fails when a row with a
     poisoned `p` is among the two taken. Any other operator collects it
     where it reads it.
-  - *Aggregates* (`select`, grouped `update`, `resample` buckets). An
+  - *Aggregates* (`select`, `update`, `resample` buckets). An
     aggregate that reads a poisoned value produces a poisoned result; in an
     `update`, that result is broadcast to every row of its group, and an
     expression around the aggregate reads it row by row with the usual
@@ -3413,9 +3413,21 @@ When `by` and `update` are both present, expressions in `update` are evaluated
 df[update { group_avg = mean(price) }, by symbol]
 ```
 
-Each row receives the `mean(price)` of its group. The aggregation
-well-formedness rule (Section 7.2) applies identically: all column references
-must be group keys or inside aggregate functions.
+Each row receives the `mean(price)` of its group. Unlike `select` (Section
+7.2), an `update` keeps every row, so an expression may read a row's own
+columns around an aggregate: `update { dev = price - mean(price) }, by symbol`
+subtracts each row's group mean from its own price.
+
+Without `by`, an aggregate in an `update` treats the whole input as one group,
+as in `select` (Section 7.5), and its result is broadcast to every row:
+
+```
+df[update { share = qty / sum(qty) }]
+```
+
+A guarded update's aggregate reads every row of its group, the rows its guard
+rejects included (Section 5.3). An aggregate in a `filter` predicate is an
+error.
 
 The groups are decided once, from the rows as the update receives them. Its
 fields still run in order (Section 5.3), so a field reads the values the
@@ -3962,9 +3974,10 @@ trades[select { wavg = weighted_mean(price, qty) }, by symbol];
 The aggregate-UDF inference is implicit (no `agg fn` keyword): the lowerer
 selects the aggregate path only when the body actually contains an aggregate.
 A Series-parameter UDF with a purely scalar body still inlines via the
-ordinary scalar-UDF path. Aggregate UDFs are not allowed inside `update` or
-`filter` (using one there raises the same "aggregate function not allowed
-here" diagnostic as an inline `sum(...)` would).
+ordinary scalar-UDF path. An aggregate UDF in an `update` behaves as an
+inline aggregate does there: per group with `by`, over every row without, and
+broadcast to each row (Section 7.4). Like an inline `sum(...)`, it is an error
+in a `filter` predicate.
 
 Call sites may use positional arguments, named arguments, or a mix where all
 positional arguments come first:
@@ -5115,7 +5128,12 @@ Rules:
 - `rank(order { ... })` ranks on a lexicographic multi-key ordering.
 - When `rank(order { ... })` is used, sort direction must be expressed per key;
   `ascending = ...` is a compile-time error in that form.
-- `rank(...)` is valid in `update`, including grouped `update ... , by ...`.
+- `rank(...)` is valid in `update`, including grouped `update ... , by ...`,
+  and in a `filter` predicate.
+- `rank(...)` may be nested in a larger expression (`rank(x) + 1`,
+  `rank(x) <= 3 && y > 0`): it is computed first, over the whole input (or
+  its group), and the expression reads its value, as with `lag` and the
+  rolling calls nested in an expression (Section 9.4).
 - `rank(...)` is not valid in `select`.
 - Without `by`, ranks are computed over the whole input table.
 - With `by`, ranks reset independently within each group.

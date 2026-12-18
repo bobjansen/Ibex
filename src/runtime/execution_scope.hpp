@@ -84,7 +84,9 @@ class ExecutionScope {
     /// appearance, each partition's rows ascending. The one place a grouped
     /// operator's groups are decided: the keys are resolved once and each
     /// row's partition made explicit, never assigned per chunk (equal keys
-    /// recur in later chunks and keep this same partition).
+    /// recur in later chunks and keep this same partition). Without keys, one
+    /// partition holding every row (`whole`), as an aggregate without `by`
+    /// reads them.
     [[nodiscard]] static auto grouped(const Table& table,
                                       const std::vector<ir::ColumnRef>& group_by,
                                       const ExecutionContext& exec)

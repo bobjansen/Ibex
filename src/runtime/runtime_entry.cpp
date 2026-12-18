@@ -2255,7 +2255,17 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
             if (!input.has_value()) {
                 return std::unexpected(std::move(input.error()));
             }
-            auto kept = filter_table(*input, filter.predicate(), scalars, externs);
+            // A `rank` below the predicate's top runs as a stage of its own
+            // (`ir::stage_filter_predicate`), which the filter that runs
+            // stages does; the expression evaluator runs `rank` only whole.
+            auto kept = holds_unplaced_rank(filter.predicate())
+                            ? filter_keeping_row_poison(*input, filter.predicate(),
+                                                        ColumnEvalCtx{.scalars = scalars,
+                                                                      .externs = externs,
+                                                                      .window = std::nullopt,
+                                                                      .exec = &exec},
+                                                        filter.carry_row_poison())
+                            : filter_table(*input, filter.predicate(), scalars, externs);
             if (!kept.has_value()) {
                 return std::unexpected(std::move(kept.error()));
             }

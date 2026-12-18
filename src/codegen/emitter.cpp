@@ -2018,6 +2018,9 @@ auto Emitter::emit_filter_expr(const ir::Expr& expr) -> std::string {
                            ? "ibex::ops::filter_is_not_null(" + emit_filter_expr(*node.operand) +
                                  ")"
                            : "ibex::ops::filter_is_null(" + emit_filter_expr(*node.operand) + ")";
+            } else if constexpr (std::is_same_v<T, ir::RankExpr>) {
+                // `filter rank(x) > 1`: the same node an update's `rank` is.
+                return emit_expr(expr);
             } else {
                 throw std::runtime_error(
                     "ibex_compile: unsupported expression node in filter predicate");

@@ -2281,6 +2281,10 @@ struct PlacedUpdate {
 
     [[nodiscard]] auto staged() const -> bool { return !hidden.empty() || passes.size() > 1; }
 };
+/// Whether `expr` may hold a `rank` below its top, which an expression
+/// evaluator cannot run (it runs one only as a whole field): a cheap gate
+/// before placing a field that carries no poison (`place_update`).
+[[nodiscard]] auto holds_unplaced_rank(const ir::Expr& expr) -> bool;
 [[nodiscard]] auto place_update(const ir::UpdateNode& update, bool windowed,
                                 const ScalarRegistry* scalars, const ExternRegistry* externs)
     -> PlacedUpdate;

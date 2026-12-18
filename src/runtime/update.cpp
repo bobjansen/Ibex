@@ -12,6 +12,7 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -2004,6 +2005,9 @@ auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>&
 auto ExecutionScope::grouped(const Table& table, const std::vector<ir::ColumnRef>& group_by,
                              const ExecutionContext& exec)
     -> std::expected<ExecutionScope, std::string> {
+    if (group_by.empty()) {
+        return whole(table.rows());
+    }
     auto plan = make_grouped_row_plan(table, group_by, exec);
     if (!plan) {
         return std::unexpected(std::move(plan.error()));
@@ -4505,12 +4509,30 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
             }
         }
     }
+    // An aggregate without `by` reads every row as one group (SPEC.md 7.5)
+    // and is broadcast to each, as a grouped update's is to its group's rows.
+    if (std::ranges::any_of(fields, [](const ir::FieldSpec& field) {
+            return ir::evaluation_needs(field.expr).group;
+        })) {
+        if (std::ranges::any_of(fields,
+                                [](const ir::FieldSpec& field) { return field.carry_poison; })) {
+            ir::UpdateNode update(ir::NodeId{0}, fields);
+            update.set_carry_poison(true);
+            return grouped_update_carrying_poison(std::move(output), update, scalars, externs,
+                                                  exec);
+        }
+        const auto scope = ExecutionScope::whole(output.rows());
+        return grouped_update_table_with_plan(std::move(output), fields, {}, scope.plan(), scalars,
+                                              externs, exec);
+    }
     const std::size_t rows = output.rows();
-    // A poison-carrying field with order-dependent calls runs in stages.
+    // A poison-carrying field with order-dependent calls runs in stages, as
+    // does one with a `rank` below its top (`place_update`).
     std::vector<std::string> hidden;
     std::vector<ir::FieldSpec> staged;
-    const bool carrying =
-        std::ranges::any_of(fields, [](const ir::FieldSpec& field) { return field.carry_poison; });
+    const bool carrying = std::ranges::any_of(fields, [](const ir::FieldSpec& field) {
+        return field.carry_poison || holds_unplaced_rank(field.expr);
+    });
     if (carrying) {
         auto placed = place_update(ir::UpdateNode(ir::NodeId{0}, fields), false, scalars, externs);
         staged = std::move(placed.fields);

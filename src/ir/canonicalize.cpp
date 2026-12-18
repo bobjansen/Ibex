@@ -668,10 +668,11 @@ auto try_filter_past_update(NodePtr node) -> TryResult {
         !upd.children().empty() && upd.group_by().empty() && upd.tuple_fields().empty() &&
         !update_collects_panic(upd) &&
         // A guard reads rows too: `where lag(x, 1) == 1` sees other rows
-        // once the filter has dropped some.
-        (upd.guard() == nullptr || is_row_local_update_expr(*upd.guard())) &&
+        // once the filter has dropped some. Without `by` an aggregate's
+        // group is every row, so it is not row-local here either.
+        (upd.guard() == nullptr || is_subset_evaluable_expr(*upd.guard())) &&
         std::all_of(upd.fields().begin(), upd.fields().end(),
-                    [](const FieldSpec& f) { return is_row_local_update_expr(f.expr); });
+                    [](const FieldSpec& f) { return is_subset_evaluable_expr(f.expr); });
     if (!update_eligible) {
         return {.changed = false, .node = std::move(node)};
     }

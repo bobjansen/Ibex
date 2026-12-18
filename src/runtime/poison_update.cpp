@@ -694,6 +694,11 @@ auto resolve_ordered_scalars(ir::Expr expr, const ScalarRegistry* scalars,
     return expr;
 }
 
+auto holds_unplaced_rank(const ir::Expr& expr) -> bool {
+    return !std::holds_alternative<ir::RankExpr>(expr.node) &&
+           ir::evaluation_needs(expr).whole_input;
+}
+
 auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegistry* scalars,
                   const ExternRegistry* externs) -> PlacedUpdate {
     PlacedUpdate out;
@@ -728,10 +733,22 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
         const auto& field = update.fields()[index];
         std::vector<ir::FieldSpec> in_window;
         std::vector<ir::FieldSpec> after;
-        if (!field.carry_poison && !guarded) {
+        // A field that carries no poison runs as it is, unless its placement
+        // stages a `rank` below its top, which no expression evaluator runs.
+        std::optional<ir::StagedField> placement;
+        if (field.carry_poison || guarded || holds_unplaced_rank(field.expr)) {
+            placement = ir::stage_update_field(update, index, windowed, stage_name);
+        }
+        const bool runs_placed =
+            placement.has_value() &&
+            (field.carry_poison || guarded ||
+             std::ranges::any_of(placement->stages, [](const ir::FieldStage& stage) {
+                 return std::holds_alternative<ir::RankExpr>(stage.field.expr.node);
+             }));
+        if (!runs_placed) {
             (windowed ? in_window : out.fields).push_back(field);
         } else {
-            auto staged = ir::stage_update_field(update, index, windowed, stage_name);
+            auto& staged = *placement;
             bool reads_window = false;
             for (auto& stage : staged.stages) {
                 stage.field.expr =
@@ -809,7 +826,10 @@ auto run_stages(const Table& input, const ir::UpdateNode& update, std::vector<ir
                 const ScalarRegistry* scalars, const ExternRegistry* externs,
                 const ExecutionContext& exec, const ExecutionScope* scope)
     -> std::expected<Table, std::string> {
-    if (update.group_by().empty()) {
+    // Without `by`, a stage that aggregates reads every row as one partition.
+    if (update.group_by().empty() && std::ranges::none_of(stages, [](const ir::FieldSpec& stage) {
+            return ir::evaluation_needs(stage.expr).group;
+        })) {
         return update_table(input, stages, scalars, externs, exec);
     }
     ir::UpdateNode grouped(update.id(), std::move(stages), {}, update.group_by());

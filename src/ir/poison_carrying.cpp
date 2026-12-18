@@ -534,12 +534,11 @@ struct UpdateFieldPoison {
 };
 
 /// `windowed`: the field runs over each row's window (a `window` clause).
-/// One field (or stage) of `update`; with `guard` (the guard as the update
+/// One field (or stage) of an update; with `guard` (the guard as the update
 /// evaluates it, over its stages' columns), as its `case` form.
-auto classify_field(const UpdateNode& update, const FieldSpec& field, bool windowed,
-                    const Expr* guard) -> UpdateFieldPoison {
-    const bool grouped = !update.group_by().empty();
-    // A grouped field's hoistable aggregate arguments are computed first,
+auto classify_field(const FieldSpec& field, bool windowed, const Expr* guard) -> UpdateFieldPoison {
+    // A field's hoistable aggregate arguments are computed first (without
+    // `by`, its group is every row),
     // as row-local fields that carry their poison
     // (`grouped_update_carrying_poison`), so the field is classified as if
     // they were columns, and a `panic` left in it is one not hoisted.
@@ -547,10 +546,9 @@ auto classify_field(const UpdateNode& update, const FieldSpec& field, bool windo
     const Expr expr = guard != nullptr ? guarded_case(*guard, field, true) : field.expr;
     std::vector<Expr> hoisted;
     const Expr classified =
-        grouped && !windowed
-            ? hoist_aggregate_arguments(
-                  expr, [](std::size_t index) { return std::to_string(index); }, hoisted)
-            : expr;
+        !windowed ? hoist_aggregate_arguments(
+                        expr, [](std::size_t index) { return std::to_string(index); }, hoisted)
+                  : expr;
     const auto rule = field_poison_rule(classified);
     const bool row_local = is_row_local_update_expr(expr) && !contains_aggregate_call(expr);
     bool passes_on = rule != FieldPoisonRule::Collects;
@@ -580,9 +578,7 @@ auto classify_field(const UpdateNode& update, const FieldSpec& field, bool windo
                 return arg != nullptr && (is_panic_call(*arg) || !contains_panic(*arg));
             });
         passes_on = (!makes_poison || panic_default || coalesce_panic) &&
-                    (rule == FieldPoisonRule::Ordered ||
-                     (rule == FieldPoisonRule::Spread &&
-                      (grouped || !contains_aggregate_call(field.expr))));
+                    (rule == FieldPoisonRule::Ordered || rule == FieldPoisonRule::Spread);
         makes_poison = makes_poison && (panic_default || coalesce_panic);
     }
     // Row-locally a `Collects` field's `panic` poison is collected right
@@ -620,11 +616,11 @@ auto stage_name(std::size_t index) -> std::string {
 /// The classification of a placed field's stages, merged: each by its own
 /// rule, a `Window` stage as a field of the window, any other as an
 /// unguarded, unwindowed field.
-auto classify_stages(const UpdateNode& update, const StagedField& staged) -> UpdateFieldPoison {
+auto classify_stages(const StagedField& staged) -> UpdateFieldPoison {
     UpdateFieldPoison out{.passes_on = true};
     for (const auto& stage : staged.stages) {
-        out = merge_stages(out, classify_field(update, stage.field,
-                                               stage.scope == EvaluationScope::Window, nullptr));
+        out = merge_stages(
+            out, classify_field(stage.field, stage.scope == EvaluationScope::Window, nullptr));
     }
     return out;
 }
@@ -642,12 +638,12 @@ auto classify_update_field(const UpdateNode& update, std::size_t index, bool win
         return stage.scope == EvaluationScope::Window;
     });
     const auto guard = stage_update_guard(update, guard_stage_name);
-    auto out = classify_stages(update, staged);
+    auto out = classify_stages(staged);
     if (update.guard() != nullptr) {
-        out = merge_stages(out, classify_stages(update, guard));
+        out = merge_stages(out, classify_stages(guard));
     }
     return merge_stages(out,
-                        classify_field(update, staged.residue, windowed && !after_window,
+                        classify_field(staged.residue, windowed && !after_window,
                                        update.guard() != nullptr ? &guard.residue.expr : nullptr));
 }
 
@@ -705,7 +701,7 @@ auto blocked_by_readers(const UpdateNode& update, bool windowed) -> std::vector<
 auto filter_predicate_passes_on(const Expr& predicate) -> bool {
     const auto staged = stage_filter_predicate(predicate, stage_name);
     const UpdateNode update(NodeId{0}, {});
-    const auto stages = classify_stages(update, staged);
+    const auto stages = classify_stages(staged);
     // The mask carries the residue's poison by a row-local rule of its own.
     const auto rule = field_poison_rule(staged.residue.expr);
     const bool masks = (rule == FieldPoisonRule::Transparent ||
@@ -1566,7 +1562,17 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                 }
             }
             settle_tuple_sources(update, sources, next_id, out);
-            update.set_carry_poison(!update.group_by().empty() && carried);
+            // An update reads groups with `by`, and without it when it
+            // aggregates (every row one group); in a window its aggregates
+            // are windowed.
+            const bool groups =
+                !update.group_by().empty() ||
+                (!windowed &&
+                 ((update.guard() != nullptr && contains_aggregate_call(*update.guard())) ||
+                  std::ranges::any_of(update.fields(), [](const FieldSpec& f) {
+                      return contains_aggregate_call(f.expr);
+                  })));
+            update.set_carry_poison(groups && carried);
             return out;
         }
         case NodeKind::Aggregate:

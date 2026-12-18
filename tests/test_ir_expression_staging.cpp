@@ -281,11 +281,17 @@ TEST_CASE("a guarded update runs what reads other rows ahead, its guard's too", 
           std::vector<std::string>{"group:s0=rank", "group:s1=sum(y)", "(s0 op s1)"});
     CHECK(placed(ir::stage_update_field(update, 1, false, name)) ==
           std::vector<std::string>{"(x op lit)"});
-    // Without a guard, `rank` reads the whole input and is left in place.
-    const auto unguarded = lower_query("t[update { f = rank(x) + 1 }];");
+    // Without a guard, a `rank` below the top is a stage too; one that is the
+    // whole field stays in it, as any whole-field call does.
+    const auto unguarded = lower_query("t[update { f = rank(x) + 1, h = rank(x) }];");
     CHECK(placed(ir::stage_update_field(*unguarded.update, 0, false, name)) ==
-          std::vector<std::string>{"(rank op lit)"});
+          std::vector<std::string>{"group:s0=rank", "(s0 op lit)"});
+    CHECK(placed(ir::stage_update_field(*unguarded.update, 1, false, name)) ==
+          std::vector<std::string>{"rank"});
     CHECK(ir::stage_update_guard(*unguarded.update, name).stages.empty());
+    // A filter's `rank` is a stage, the top one too.
+    CHECK(placed(ir::stage_filter_predicate(lowered("rank(x) > 1"), name)) ==
+          std::vector<std::string>{"group:s0=rank", "(s0 op lit)"});
 }
 
 TEST_CASE("a filter stages its order-dependent and rolling calls, the top one too",

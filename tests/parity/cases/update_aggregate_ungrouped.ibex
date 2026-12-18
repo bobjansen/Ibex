@@ -1,0 +1,6 @@
+// An aggregate in an update without `by` reads every row as one group and
+// is broadcast to each row (SPEC.md 7.4, 7.5), in a larger expression and
+// over a field written earlier in the same update too.
+let t = Table { g = [1, 1, 2], x = [1, 2, 6] };
+
+t[update { y = x * 2, s = sum(x), d = x - mean(x), n = count(), t2 = sum(y) }];

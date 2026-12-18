@@ -135,8 +135,10 @@ auto is_row_wise(const Node& node) -> bool {
             if (!update.group_by().empty() || !update.tuple_fields().empty()) {
                 return false;
             }
+            // Ungrouped, an aggregate's group is every row (`first` reads
+            // them in order), so only row-local fields qualify.
             return std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
-                return is_row_local_update_expr(field.expr);
+                return is_subset_evaluable_expr(field.expr);
             });
         }
         default:

@@ -203,6 +203,14 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 if (!src) {
                     return std::unexpected(src.error());
                 }
+                // Bound by position: one source row per row of the table.
+                if (!src->columns.empty() && src->rows() != result->rows()) {
+                    return std::unexpected((tspec.aliases.empty()
+                                                ? std::string("update = expr")
+                                                : std::string("tuple assignment")) +
+                                           ": the source has " + std::to_string(src->rows()) +
+                                           " row(s), the table " + std::to_string(result->rows()));
+                }
                 if (tspec.aliases.empty()) {
                     // `update = expr`: merge all columns from the source table.
                     // Whole entries: a column's poison comes with it.

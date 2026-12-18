@@ -1,0 +1,5 @@
+// A tuple field binds its source's rows by position, one per row of the
+// table: a source with another row count is an error, not a read past the
+// end of its columns (it once failed a bounds assertion).
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+t[update { (a, b) = Table { a = [7, 8], b = [4, 5] } }];

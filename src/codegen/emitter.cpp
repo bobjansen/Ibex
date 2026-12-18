@@ -59,6 +59,19 @@ auto escape_string(const std::string& s) -> std::string {
     return out;
 }
 
+/// A field's poison marks as `ops::make_field`'s trailing arguments: none
+/// when it neither carries nor collects first.
+auto field_marks(const ir::FieldSpec& field) -> std::string {
+    if (field.collect_first.empty()) {
+        return field.carry_poison ? ", true" : "";
+    }
+    std::string out = field.carry_poison ? ", true, {" : ", false, {";
+    for (std::size_t index = 0; index < field.collect_first.size(); ++index) {
+        out += (index == 0 ? "\"" : ", \"") + escape_string(field.collect_first[index]) + "\"";
+    }
+    return out + "}";
+}
+
 /// C++ that reconstructs `v` exactly: the digits travel as text, so no
 /// int128 literal (which C++ lacks) and no double is involved.
 auto decimal_value_cpp(const DecimalValue& v) -> std::string {
@@ -1034,7 +1047,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                     *out_ << ",\n         ";
                 first = false;
                 *out_ << "ibex::ops::make_field(\"" << escape_string(f.alias) << "\", "
-                      << emit_expr(f.expr) << (f.carry_poison ? ", true" : "") << ")";
+                      << emit_expr(f.expr) << field_marks(f) << ")";
             }
             *out_ << "},\n        {";
             bool first_group = true;
@@ -1813,7 +1826,7 @@ auto Emitter::emit_step_args(const ir::Node& step) -> std::string {
                 }
                 first = false;
                 out += "        ibex::ops::make_field(\"" + escape_string(f.alias) + "\", " +
-                       emit_expr(f.expr) + (f.carry_poison ? ", true" : "") + ")";
+                       emit_expr(f.expr) + field_marks(f) + ")";
             }
             return out + "\n    }";
         }

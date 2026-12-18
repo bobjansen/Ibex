@@ -408,8 +408,15 @@ auto update_project_input_columns(const std::vector<ir::FieldSpec>& fields,
     robin_hood::unordered_set<std::string> update_outputs;
     robin_hood::unordered_set<std::string> needed;
     for (const auto& field : fields) {
+        // A column an earlier field wrote is that field's, not the input's.
+        robin_hood::unordered_set<std::string> reads;
+        ir::collect_expr_column_refs(field.expr, reads);
+        for (const auto& name : reads) {
+            if (!update_outputs.contains(name)) {
+                needed.insert(name);
+            }
+        }
         update_outputs.insert(field.alias);
-        ir::collect_expr_column_refs(field.expr, needed);
     }
     for (const auto& column : project_columns) {
         if (!update_outputs.contains(column.name)) {

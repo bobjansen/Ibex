@@ -2306,6 +2306,19 @@ struct PlacedUpdate {
                                             const ExecutionContext& exec,
                                             const ExecutionScope* scope)
     -> std::expected<Table, std::string>;
+/// Whether a field of `fields` reads an earlier field's column without
+/// carrying its poison on (`ir::FieldSpec::collect_first`).
+[[nodiscard]] auto collects_first(const std::vector<ir::FieldSpec>& fields) -> bool;
+/// The fields of an update that `collects_first`, in segments: before a
+/// field with `collect_first`, those columns' poison is collected
+/// (`collect_poison_node`), a collector between the fields that wrote them
+/// and the field (SPEC.md 2.7). `run` runs each segment, whose fields have
+/// no `collect_first` left, over the table as the segments before left it;
+/// it must read the groups decided on entering the update, not regroup.
+[[nodiscard]] auto run_collecting_first(Table input, const std::vector<ir::FieldSpec>& fields,
+                                        const std::function<std::expected<Table, std::string>(
+                                            Table, const std::vector<ir::FieldSpec>&)>& run)
+    -> std::expected<Table, std::string>;
 /// `table` without the columns named in `hidden`.
 [[nodiscard]] auto drop_hidden_columns(const Table& table, const std::vector<std::string>& hidden)
     -> std::expected<Table, std::string>;

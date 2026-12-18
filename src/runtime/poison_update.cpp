@@ -550,7 +550,7 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         }
         return ExecutionScope::grouped(table, keys, exec);
     };
-    if (!placed.staged()) {
+    if (!placed.staged() && !collects_first(update.fields())) {
         auto scope = enter(source, update.group_by());
         if (!scope) {
             return std::unexpected(std::move(scope.error()));
@@ -580,6 +580,19 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
     ir::WindowNode keep_all(window.id(), window.duration());
     keep_all.set_aligned(window.aligned());
     for (auto& pass : placed.passes) {
+        // What a field of the pass collects first, before the pass runs: a
+        // field that reads another's column is in a later pass than it.
+        std::vector<std::string> collect;
+        for (auto* part : {&pass.window, &pass.after}) {
+            for (auto& field : *part) {
+                collect.insert(collect.end(), field.collect_first.begin(),
+                               field.collect_first.end());
+                field.collect_first.clear();
+            }
+        }
+        if (auto error = collect_poison_node(current, collect, false)) {
+            return std::unexpected(std::move(*error));
+        }
         ir::UpdateNode fields(update.id(), std::move(pass.window), {}, group_by);
         if (update.guard() != nullptr) {
             fields.set_guard(*update.guard());
@@ -862,6 +875,12 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
             (windowed ? in_window : out.fields).push_back(field);
         } else {
             auto& staged = *placement;
+            // What the field collects first is collected before any of its
+            // parts runs.
+            if (!staged.stages.empty()) {
+                staged.stages.front().field.collect_first = std::move(staged.residue.collect_first);
+                staged.residue.collect_first.clear();
+            }
             bool reads_window = false;
             for (auto& stage : staged.stages) {
                 stage.field.expr =
@@ -921,6 +940,41 @@ auto place_update(const ir::UpdateNode& update, bool windowed, const ScalarRegis
         out.passes.push_back(std::move(pass));
     }
     return out;
+}
+
+auto collects_first(const std::vector<ir::FieldSpec>& fields) -> bool {
+    return std::ranges::any_of(
+        fields, [](const ir::FieldSpec& field) { return !field.collect_first.empty(); });
+}
+
+auto run_collecting_first(Table input, const std::vector<ir::FieldSpec>& fields,
+                          const std::function<std::expected<Table, std::string>(
+                              Table, const std::vector<ir::FieldSpec>&)>& run)
+    -> std::expected<Table, std::string> {
+    Table table = std::move(input);
+    std::vector<ir::FieldSpec> segment;
+    for (std::size_t index = 0; index <= fields.size(); ++index) {
+        const bool collect = index < fields.size() && !fields[index].collect_first.empty();
+        if ((index == fields.size() || collect) && !segment.empty()) {
+            auto ran = run(std::move(table), segment);
+            if (!ran) {
+                return ran;
+            }
+            table = std::move(*ran);
+            segment = {};
+        }
+        if (index == fields.size()) {
+            break;
+        }
+        if (collect) {
+            if (auto error = collect_poison_node(table, fields[index].collect_first, false)) {
+                return std::unexpected(std::move(*error));
+            }
+        }
+        segment.push_back(fields[index]);
+        segment.back().collect_first.clear();
+    }
+    return table;
 }
 
 auto drop_hidden_columns(const Table& table, const std::vector<std::string>& hidden)
@@ -1034,6 +1088,26 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
             entry != nullptr && entry->validity.poisoned()) {
             return std::unexpected(first_panic(entry->validity.poison));
         }
+    }
+    if (collects_first(update.fields())) {
+        // In segments, each over the groups decided here, on entering.
+        std::optional<ExecutionScope> own;
+        if (entered == nullptr) {
+            auto scope = ExecutionScope::grouped(input, update.group_by(), exec);
+            if (!scope) {
+                return std::unexpected(std::move(scope.error()));
+            }
+            own.emplace(std::move(*scope));
+        }
+        const ExecutionScope* scope = entered != nullptr ? entered : &*own;
+        return run_collecting_first(std::move(input), update.fields(),
+                                    [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                                        ir::UpdateNode part(update.id(), segment, {},
+                                                            update.group_by());
+                                        part.set_carry_poison(update.carry_poison());
+                                        return grouped_update_carrying_poison(
+                                            std::move(table), part, scalars, externs, exec, scope);
+                                    });
     }
     const ColumnEvalCtx ctx{
         .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};

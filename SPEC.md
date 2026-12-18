@@ -529,7 +529,13 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     s = sum(y) }, by g`, `s` is poisoned on every row of the group holding
     `x == 2`. Dropping both `y` and `s` or keeping only other groups succeeds.
     Dropping only `s` leaves the poisoned cell in `y`. Filtering out the row
-    with `x == 2` leaves `s` poisoned on the remaining rows of its group.
+    with `x == 2` leaves `s` poisoned on the remaining rows of its group. A
+    later field that reads the earlier field's column through a call with no
+    carrying rule (`rank`, an extern call's argument) collects that column
+    right before it runs, as if the two fields were two `update`s: in
+    `update { y = case { x == 2 => 0, else => z }, r = rank(y) }` a poisoned
+    `y` fails the query, and a poisoned `z` on the row the `case` maps to
+    `0` does not.
   - *Windows.* Rolling calls (`rolling_sum(r, 3)`, `rolling_mean(r, 5s)`) and
     `window` clauses poison a row when its window holds a poisoned row (an
     aligned window: its bucket; a call with no window of its own in a

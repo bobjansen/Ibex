@@ -237,6 +237,14 @@ panic("p"), else => x })` the sum's poison still carries, and a filter
 that drops its group never raises it. The same holds part by part in a
 filter predicate.
 
+A part that reads a column an earlier field of the same update wrote
+cannot have that column collected below the operator. Its field instead
+carries `collect_first`: the runtime runs the fields before it, collects
+those columns with a real collector, and then runs the rest. The groups and
+window frames are still the ones decided on entering the update. The
+earlier field carries its poison until the collection, so a value it masks
+(`case { x == 2 => 0, else => z }` over a poisoned `z`) never fails.
+
 - In a filter, compute ordered calls over the filter's input before
   deciding which rows survive. Chunk boundaries cannot restart a prefix
   or change a neighbour.

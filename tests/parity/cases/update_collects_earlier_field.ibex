@@ -1,0 +1,7 @@
+// `r = rank(y)` reads all of `y`, which an earlier field of the same
+// update wrote, without carrying its poison on: `y` is collected right
+// before `r` runs. `y` masks the poisoned `z` at x == 2, so it holds no
+// poison and nothing fails, as when the two fields are two updates. (`y`
+// was once barred from carrying, so `z` was collected below the update.)
+let t = Table { x = [1, 2, 3] }[update { z = case { x == 2 => panic("p"), else => x } }];
+t[update { y = case { x == 2 => 0, else => z }, r = rank(y) }][select { x, r }];

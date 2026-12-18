@@ -600,9 +600,10 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
 
 // ─── Compound builders ────────────────────────────────────────────────────────
 
-/// `carry_poison` is the `FieldSpec` mark `ir::mark_poison_carrying` set.
-[[nodiscard]] auto make_field(std::string alias, ir::Expr expr, bool carry_poison = false)
-    -> ir::FieldSpec;
+/// `carry_poison` and `collect_first` are the `FieldSpec` marks
+/// `ir::mark_poison_carrying` set.
+[[nodiscard]] auto make_field(std::string alias, ir::Expr expr, bool carry_poison = false,
+                              std::vector<std::string> collect_first = {}) -> ir::FieldSpec;
 /// `paired` is the second column of `cov` / `corr` (`AggSpec::paired`).
 [[nodiscard]] auto make_agg(ir::AggFunc func, std::string col_name, std::string alias,
                             double param = 0.0, std::string paired = {}) -> ir::AggSpec;

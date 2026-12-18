@@ -950,9 +950,12 @@ auto filter_is_not_null(ir::Expr operand) -> ir::Expr {
 
 // ─── Compound builders ────────────────────────────────────────────────────────
 
-auto make_field(std::string alias, ir::Expr expr, bool carry_poison) -> ir::FieldSpec {
-    return ir::FieldSpec{
-        .alias = std::move(alias), .expr = std::move(expr), .carry_poison = carry_poison};
+auto make_field(std::string alias, ir::Expr expr, bool carry_poison,
+                std::vector<std::string> collect_first) -> ir::FieldSpec {
+    return ir::FieldSpec{.alias = std::move(alias),
+                         .expr = std::move(expr),
+                         .carry_poison = carry_poison,
+                         .collect_first = std::move(collect_first)};
 }
 
 auto checked_result(runtime::Table t) -> runtime::Table {

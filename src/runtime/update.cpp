@@ -1483,6 +1483,13 @@ auto windowed_update_table(Table input, const std::vector<ir::FieldSpec>& fields
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
     }
+    if (collects_first(fields)) {
+        return run_collecting_first(
+            std::move(input), fields, [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                return windowed_update_table(std::move(table), segment, duration, scalars, externs,
+                                             exec, aligned);
+            });
+    }
 
     Table output = std::move(input);
     const std::size_t rows = output.rows();
@@ -3691,6 +3698,21 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
     }
+    if (collects_first(fields) && !group_by.empty()) {
+        // Every segment over the groups decided on entering: the first lays
+        // the rows out group by group, and the rest read the scope laid out
+        // the same way.
+        std::optional<ExecutionScope> current;
+        return run_collecting_first(
+            std::move(input), fields, [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                const ExecutionScope& use = current.has_value() ? *current : scope;
+                auto ran =
+                    grouped_windowed_update_table(std::move(table), segment, duration, group_by,
+                                                  scalars, externs, exec, aligned, use);
+                current.emplace(use.laid_out());
+                return ran;
+            });
+    }
 
     if (group_by.empty()) {
         return windowed_update_table(std::move(input), fields, duration, scalars, externs, exec,
@@ -4504,6 +4526,12 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
     if (!exec.operator_grain_policy.valid()) {
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
+    }
+    if (collects_first(fields)) {
+        return run_collecting_first(
+            std::move(input), fields, [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                return update_table(std::move(table), segment, scalars, externs, exec);
+            });
     }
 
     Table output = std::move(input);
@@ -6109,6 +6137,14 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
     }
+    if (collects_first(fields)) {
+        // Every segment over the groups decided on entering.
+        return run_collecting_first(
+            std::move(input), fields, [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                return grouped_update_table_with_plan(std::move(table), segment, group_by, grouped,
+                                                      scalars, externs, exec);
+            });
+    }
 
     if (is_group_inert_update(fields)) {
         return update_table(std::move(input), fields, scalars, externs, exec);
@@ -6119,7 +6155,7 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
     // whole field). Whether a field carries poison plays no part.
     {
         const auto placed = place_update(ir::UpdateNode(ir::NodeId{0}, fields, {}, group_by), false,
-                                   scalars, externs);
+                                         scalars, externs);
         if (!placed.hidden.empty()) {
             Table output = std::move(input);
             for (const auto& field : placed.fields) {

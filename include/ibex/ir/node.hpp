@@ -373,6 +373,12 @@ struct FieldSpec {
     /// of this field's column carries poison: a `panic` it reaches then stays
     /// a poisoned value in the table instead of failing the field.
     bool carry_poison = false;
+    /// Set by `mark_poison_carrying`: columns earlier fields of the same
+    /// update wrote, which this field reads without carrying their poison
+    /// on. Their poison is collected, as a collector does (SPEC.md 2.7),
+    /// right before this field runs; the fields that wrote them carry it
+    /// until then.
+    std::vector<std::string> collect_first = {};  // NOLINT(readability-redundant-member-init)
 };
 
 /// A tuple-assignment field: multiple aliases bound to columns of a

@@ -950,6 +950,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 }
                 tuple_sources.emplace_back(tf.aliases, emit_node(*tf.source));
             }
+            std::size_t tuple_index = 0;
 
             *out_ << "    auto " << var
                   << " = ibex::ops::" << (upd.guard() != nullptr ? "update_where" : "update") << "("
@@ -968,7 +969,11 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                     first_alias = false;
                     *out_ << '"' << escape_string(alias) << '"';
                 }
-                *out_ << "}, " << tf.second << "}";
+                *out_ << "}, " << tf.second;
+                if (upd.tuple_fields()[tuple_index++].carry_poison) {
+                    *out_ << ", true";
+                }
+                *out_ << "}";
             }
 
             *out_ << "}, {";
@@ -1133,7 +1138,11 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 first = false;
                 *out_ << '"' << escape_string(name) << '"';
             }
-            *out_ << "}, " << (collect.all() ? "true" : "false") << ");\n";
+            *out_ << "}, " << (collect.all() ? "true" : "false");
+            if (collect.every_column()) {
+                *out_ << ", true";
+            }
+            *out_ << ");\n";
             return var;
         }
         case ir::NodeKind::Ascribe: {

@@ -249,9 +249,9 @@ auto filter(const runtime::Table& t, ir::Expr pred, bool carry_row_poison) -> ru
     return delegate(std::move(filter_node), t);
 }
 
-auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, bool all)
-    -> runtime::Table {
-    if (auto error = runtime::collect_poison_node(t, columns, all)) {
+auto collect_poison(runtime::Table t, const std::vector<std::string>& columns, bool all,
+                    bool every_column) -> runtime::Table {
+    if (auto error = runtime::collect_poison_node(t, columns, all, every_column)) {
         throw std::runtime_error(*error);
     }
     return t;
@@ -402,6 +402,7 @@ auto make_update_node(ir::Builder& b, const runtime::Table& t,
         tuple_specs.push_back(ir::TupleFieldSpec{
             .aliases = tuple_sources[i].aliases,
             .source = b.scan(source_name),
+            .carry_poison = tuple_sources[i].carry_poison,
         });
     }
 

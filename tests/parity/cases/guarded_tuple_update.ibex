@@ -1,0 +1,5 @@
+// A guarded tuple field: each column is a guarded field reading its source
+// column (SPEC.md 5.3). Rejected rows keep their cell; a new column is null
+// there. guarded_merge_update must give the same table.
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+t[where x > 1 update { (y, z) = Table { a = [7, 8, 9], b = [4, 5, 6] } }];

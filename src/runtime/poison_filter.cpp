@@ -252,9 +252,9 @@ auto filter_limit_evaluating_poison(const Table& input, const ir::Expr& predicat
     return out;
 }
 
-auto collect_poison_node(Table& table, const std::vector<std::string>& columns, bool all)
-    -> std::optional<std::string> {
-    if (auto error = collect_columns_poison(table, columns, all)) {
+auto collect_poison_node(Table& table, const std::vector<std::string>& columns, bool all,
+                         bool every_column) -> std::optional<std::string> {
+    if (auto error = collect_columns_poison(table, columns, all, every_column)) {
         return error;
     }
     // The row state it collected is spent.
@@ -270,8 +270,8 @@ auto collect_poison_node(Table& table, const std::vector<std::string>& columns, 
     return std::nullopt;
 }
 
-auto collect_columns_poison(const Table& table, const std::vector<std::string>& names, bool all)
-    -> std::optional<std::string> {
+auto collect_columns_poison(const Table& table, const std::vector<std::string>& names, bool all,
+                            bool every_column) -> std::optional<std::string> {
     if (all) {
         return collect_table_poison(table);
     }
@@ -282,7 +282,7 @@ auto collect_columns_poison(const Table& table, const std::vector<std::string>& 
     };
     Table keys;
     for (const auto& entry : table.columns) {
-        if (entry.validity.poisoned() && named(entry.name)) {
+        if (entry.validity.poisoned() && (every_column || named(entry.name))) {
             keys.add_column_from(entry.name, entry);
         }
     }

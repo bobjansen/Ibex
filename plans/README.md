@@ -137,9 +137,13 @@ in active plans to `plans/done/...` paths refer to that history.
   it has that column collected between the two (`FieldSpec::collect_first`),
   not the earlier field barred from carrying. Still collected where
   computed: a field classed `Collects` (an extern call's argument),
-  `resample` keys and join predicate columns. Still unsupported: an extern
-  that reads other rows under a guard with `by` or `window`, and a guard
-  combined with tuple fields or `update = expr`. The history below
+  `resample` keys and join predicate columns. A guard combines with tuple
+  fields and `update = expr`, each target a guarded field reading its
+  source column; when the plan cannot name a merge source's columns, the
+  pass takes every column as one that may hold poison
+  (`PoisonState::any_column`), which costs collectors, never results. Still
+  unsupported: an extern that reads other rows under a guard with `by` or
+  `window`. The history below
   describes the state at retirement.
   **Retired with its main guarantee unmet.** The plan chose poison so that
   success or failure would be a property of the query, not of the plan. What

@@ -388,6 +388,11 @@ struct FieldSpec {
 struct TupleFieldSpec {
     std::vector<std::string> aliases;
     NodePtr source;
+    /// Set by `mark_poison_carrying` on a guarded update's tuple field: each
+    /// column it assigns is a guarded field reading the source's column, and
+    /// carries poison, as such a field would, when the guard may be
+    /// undecided on a row or the source's columns may hold poison.
+    bool carry_poison = false;
 };
 
 /// Supported aggregation functions.
@@ -914,8 +919,10 @@ class DistinctNode final : public Node {
     explicit DistinctNode(NodeId id) : Node(NodeKind::Distinct, id) {}
 };
 
-/// Collects the poison of `columns()` of its input, or of every column when
-/// `all()`: a poisoned cell fails the query with its panic; otherwise the
+/// Collects the poison of `columns()` of its input, or of every column and the
+/// row state when `all()`, or of every column but not the row state when
+/// `every_column()` (the forward pass could not name them all,
+/// `PoisonState::any_column`): a poisoned cell fails the query with its panic; otherwise the
 /// input passes through unchanged. `mark_poison_carrying` puts one under an
 /// operator whose keys decide its result (group, order, join and distinct
 /// keys) when a key may be poisoned, so the key's poison is collected where
@@ -923,17 +930,23 @@ class DistinctNode final : public Node {
 /// key is computed. Lowering never writes one.
 class CollectPoisonNode final : public Node {
    public:
-    CollectPoisonNode(NodeId id, std::vector<std::string> columns, bool all)
-        : Node(NodeKind::CollectPoison, id), columns_(std::move(columns)), all_(all) {}
+    CollectPoisonNode(NodeId id, std::vector<std::string> columns, bool all,
+                      bool every_column = false)
+        : Node(NodeKind::CollectPoison, id),
+          columns_(std::move(columns)),
+          all_(all),
+          every_column_(every_column) {}
 
     [[nodiscard]] auto columns() const noexcept -> const std::vector<std::string>& {
         return columns_;
     }
     [[nodiscard]] auto all() const noexcept -> bool { return all_; }
+    [[nodiscard]] auto every_column() const noexcept -> bool { return every_column_; }
 
    private:
     std::vector<std::string> columns_;
     bool all_ = false;
+    bool every_column_ = false;
 };
 
 /// Order node: sorts rows by one or more keys.

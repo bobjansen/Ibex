@@ -1424,15 +1424,19 @@ class ExternArgs;
 /// or nullopt when it holds none.
 [[nodiscard]] auto collect_table_poison(const Table& table) -> std::optional<std::string>;
 /// `collect_table_poison` over the columns `names` of `table` only, or over
-/// all of them when `all` (an `ir::CollectPoisonNode`). A name `table` lacks
-/// holds no poison. `ir::kRowPoisonColumn` and `ir::kUnplacedColumn` name the
-/// two parts of its row state.
+/// all of them when `all` (an `ir::CollectPoisonNode`), or over every column
+/// but not the row state when `every_column`. A name `table` lacks holds no
+/// poison. `ir::kRowPoisonColumn` and `ir::kUnplacedColumn` name the two
+/// parts of its row state.
 [[nodiscard]] auto collect_columns_poison(const Table& table, const std::vector<std::string>& names,
-                                          bool all) -> std::optional<std::string>;
-/// What an `ir::CollectPoisonNode` does: collects `columns` (all when `all`)
-/// of `table` and clears the row state it collected.
+                                          bool all, bool every_column = false)
+    -> std::optional<std::string>;
+/// What an `ir::CollectPoisonNode` does: collects `columns` (all when `all`,
+/// every column when `every_column`) of `table` and clears the row state it
+/// collected.
 [[nodiscard]] auto collect_poison_node(Table& table, const std::vector<std::string>& columns,
-                                       bool all) -> std::optional<std::string>;
+                                       bool all, bool every_column = false)
+    -> std::optional<std::string>;
 /// `table` without its row state, once that has been collected: the result
 /// a caller sees never has it.
 void clear_row_state(Table& table);

@@ -570,8 +570,8 @@ class ChunkedUpdateOperator final : public Operator {
 class ChunkedCollectPoisonOperator final : public Operator {
    public:
     ChunkedCollectPoisonOperator(OperatorPtr child, const std::vector<std::string>* columns,
-                                 bool all)
-        : child_(std::move(child)), columns_(columns), all_(all) {}
+                                 bool all, bool every_column)
+        : child_(std::move(child)), columns_(columns), all_(all), every_column_(every_column) {}
 
     [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
         auto chunk_res = child_->next();
@@ -584,7 +584,7 @@ class ChunkedCollectPoisonOperator final : public Operator {
         Chunk chunk = std::move(*chunk_res.value());
         const auto identity = chunk_identity_of(chunk);
         Table table = chunk_to_table(std::move(chunk));
-        if (auto error = collect_poison_node(table, *columns_, all_)) {
+        if (auto error = collect_poison_node(table, *columns_, all_, every_column_)) {
             return std::unexpected(std::move(*error));
         }
         return std::optional<Chunk>{table_to_chunk(std::move(table), identity)};
@@ -594,6 +594,7 @@ class ChunkedCollectPoisonOperator final : public Operator {
     OperatorPtr child_;
     const std::vector<std::string>* columns_;
     bool all_;
+    bool every_column_;
 };
 
 class ChunkedHeadOperator final : public Operator {
@@ -1020,8 +1021,9 @@ auto build_physical_head(const ir::Node& node, const TableRegistry& registry,
 }
 
 auto make_collect_poison_operator(OperatorPtr child, const std::vector<std::string>* columns,
-                                  bool all) -> OperatorPtr {
-    return std::make_unique<ChunkedCollectPoisonOperator>(std::move(child), columns, all);
+                                  bool all, bool every_column) -> OperatorPtr {
+    return std::make_unique<ChunkedCollectPoisonOperator>(std::move(child), columns, all,
+                                                          every_column);
 }
 
 /// Build a `FilterHead` / `FilterTail` breaker (fused `Head(Filter(x))` /

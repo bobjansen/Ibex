@@ -1,0 +1,5 @@
+// The guard is undecided on row x == 2 (its panic): each column the
+// tuple assigns is poisoned there, as a guarded field's would be, and the
+// filter drops the row, so nothing is raised.
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+t[where case { x == 2 => panic("p"), else => x } > 1 update { (y, w) = Table { a = [7, 8, 9], b = [1, 1, 1] } }][filter x != 2];

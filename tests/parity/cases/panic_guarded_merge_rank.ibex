@@ -1,0 +1,5 @@
+// panic_guarded_tuple_rank in the merge form.
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+let u = Table { a = [11, 12, 13, 14], b = [21, 22, 23, 24] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x } }];
+z[where rank(y) > 1 update = u][select { a }];

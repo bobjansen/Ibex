@@ -486,7 +486,9 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     does; the field then reads it row-locally. A tuple field (`(a, b) = expr`, and
     `update = expr`) binds its source's columns with their poison; since it
     binds them by position, a source row that may not exist or whose place
-    is unknown is collected.
+    is unknown is collected. Under a guard, each column it assigns is a
+    guarded field reading the source's column, so the two forms carry
+    poison alike and as any guarded field does.
   - *`filter`.* The predicate may read poison or hold a `panic`. A row whose
     predicate is poisoned is kept, as a poisoned row; one the rest of the
     predicate decides is not (`x != 2 && y > 0` drops the row with x == 2
@@ -1944,8 +1946,10 @@ be added in a single assignment using a tuple on the left-hand side:
 trades[update { (delta, gamma) = compute_greeks() }]
 ```
 
-The RHS must return exactly as many columns as there are names in the tuple.
-Each name is bound to the corresponding column by position. Mixed regular and
+The RHS must return exactly as many columns as there are names in the tuple,
+and one row per row of the table. Each name is bound to the corresponding
+column by position, and each source row to the row in the same position; a
+source with another column or row count is an error. Mixed regular and
 tuple fields are allowed in the same block:
 
 ```
@@ -2009,6 +2013,13 @@ an ordinary `update`. Consequences that follow directly:
 - A row where `C` evaluates to `null` is treated as **non-matching** (not
   updated), consistent with SQL `UPDATE … WHERE` and with `filter`'s 3VL rules
   (Section 3.5).
+- **Tuple fields and `update = expr`** under a guard assign each column of
+  their source as a guarded field that reads that column: the source has one
+  row per row of the table — every row, not only those the guard selects —
+  and a matching row takes the source's cell in its own position. So
+  `t[where p update { (a, b) = u }]` and `t[where p update = u]`, `u` holding
+  exactly `a` and `b`, give the same table, nulls, errors and poison, and an
+  existing column widens or keeps its kind as under any guarded field.
 
 **Composition.** The guard binds to exactly the `update` it prefixes and does
 not affect other clauses in the pipeline. `where … update` combines with `by`
@@ -2030,10 +2041,10 @@ assignments (including non-row-local fields like `lag`/`rolling_*`) and `by`:
 the groups are decided once, from the input, and what reads other rows — in the
 guard or a field, `rank` and aggregates inside an expression included — reads
 its whole group. Under `window`, aggregates and rolling calls read each
-row's range (Section 9.3). Combining
-a guard with tuple-LHS fields or the `update = expr` merge form, and an extern
-call that reads other rows under a guard with `by` or `window`, are not yet
-implemented and are a compile/run error.
+row's range (Section 9.3). Tuple fields and the `update = expr` merge form
+combine with a guard (and `by`). An extern call that reads other rows under
+a guard with `by` or `window`, tuple fields under `window`, and tuple fields
+with `by` but no guard are not yet implemented and are a compile/run error.
 
 **`update = expr`**
 

@@ -1,0 +1,3 @@
+// guarded_tuple_undecided_dropped in the merge form.
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+t[where case { x == 2 => panic("p"), else => x } > 1 update = Table { y = [7, 8, 9], w = [1, 1, 1] }][filter x != 2];

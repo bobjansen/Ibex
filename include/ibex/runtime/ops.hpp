@@ -36,6 +36,8 @@ struct NamedArgExpr {
 struct TupleSource {
     std::vector<std::string> aliases;
     runtime::Table table;
+    /// `ir::TupleFieldSpec::carry_poison`, as the plan marked it.
+    bool carry_poison = false;
 };
 
 void set_scalars(const runtime::ScalarRegistry* scalars);
@@ -275,10 +277,11 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 /// keeps. Emitted for a predicate that holds a `panic`
 /// (`ir::predicate_evaluates_poison`), whose rows after the last one taken
 /// are never decided.
-/// The poison of `columns` of `t` (all of them when `all`), collected where
-/// an operator reads them as keys (the plan's `ir::CollectPoisonNode`).
+/// The poison of `columns` of `t` (all of them and the row state when `all`,
+/// every column when `every_column`), collected where an operator reads them
+/// (the plan's `ir::CollectPoisonNode`).
 [[nodiscard]] auto collect_poison(runtime::Table t, const std::vector<std::string>& columns,
-                                  bool all) -> runtime::Table;
+                                  bool all, bool every_column = false) -> runtime::Table;
 [[nodiscard]] auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count)
     -> runtime::Table;
 [[nodiscard]] auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count)

@@ -660,9 +660,8 @@ struct PlacedPart {
 /// Each carries or collects the poison of what it reads by its own rule:
 /// a stage that cannot carry (`rank`) does not make an independent
 /// sibling's poison (`sum` of a `panic`) collected too.
-auto placed_parts(const UpdateNode& update, std::size_t index, bool windowed)
+auto placed_parts_of(const UpdateNode& update, const StagedField& staged, bool windowed)
     -> std::vector<PlacedPart> {
-    const auto staged = stage_update_field(update, index, windowed, stage_name);
     std::vector<PlacedPart> parts;
     const auto add_stages = [&](const StagedField& placed) {
         for (const auto& stage : placed.stages) {
@@ -686,6 +685,28 @@ auto placed_parts(const UpdateNode& update, std::size_t index, bool windowed)
         .expr = guard != nullptr ? guarded_case(*guard, staged.residue, true) : staged.residue.expr,
         .output = {}});
     return parts;
+}
+
+auto placed_parts(const UpdateNode& update, std::size_t index, bool windowed)
+    -> std::vector<PlacedPart> {
+    return placed_parts_of(update, stage_update_field(update, index, windowed, stage_name),
+                           windowed);
+}
+
+/// The column a guarded update's tuple field is read through, as a field
+/// (`guarded_tuple_update`): never one of the input's, so what its parts
+/// carry is the guard's alone.
+constexpr const char* kTupleSourceColumn = "\x1ftuple_source";
+constexpr const char* kTupleTargetColumn = "\x1ftuple_target";
+
+/// The parts of a guarded update's tuple field read as a field: the
+/// guard's stages and `case { guard => <source column>, else => old }`.
+auto tuple_parts(const UpdateNode& update, bool windowed) -> std::vector<PlacedPart> {
+    const StagedField staged{
+        .stages = {},
+        .residue = FieldSpec{.alias = kTupleTargetColumn,
+                             .expr = Expr{ColumnRef{.name = kTupleSourceColumn}}}};
+    return placed_parts_of(update, staged, windowed);
 }
 
 /// The columns `part` reads of the update's input and its earlier fields:
@@ -721,8 +742,9 @@ auto forward_update(const UpdateNode& update, bool windowed) -> bool {
     if (update.guard() == nullptr) {
         return true;
     }
-    return update.tuple_fields().empty() &&
-           is_subset_evaluable_expr(
+    // A tuple field is a field per column reading its source's column
+    // (`guarded_tuple_update`): row-local, it runs on any subset of rows.
+    return is_subset_evaluable_expr(
                stage_update_guard(update, guard_stage_name, windowed).residue.expr) &&
            std::ranges::all_of(
                std::views::iota(std::size_t{0}, update.fields().size()), [&](std::size_t index) {
@@ -760,7 +782,7 @@ auto read_without_carrying(const UpdateNode& update, std::size_t index, bool win
 
 }  // namespace
 
-auto filter_predicate_poison(const Expr& predicate, const std::set<std::string>& input)
+auto filter_predicate_poison(const Expr& predicate, const PoisonState& input)
     -> FilterPredicatePoison {
     const auto staged = stage_filter_predicate(predicate, stage_name);
     FilterPredicatePoison out;
@@ -1224,7 +1246,7 @@ auto forward_migrated(const Node& node, bool windowed) -> bool {
 }
 
 /// The columns of `refs` that `input` may hold poisoned, each once.
-auto poisoned_reads(const std::vector<ColumnRef>& refs, const std::set<std::string>& input,
+auto poisoned_reads(const std::vector<ColumnRef>& refs, const PoisonState& input,
                     std::vector<std::string>& out) {
     for (const auto& ref : refs) {
         if (!ref.lexical && input.contains(ref.name) &&
@@ -1237,7 +1259,7 @@ auto poisoned_reads(const std::vector<ColumnRef>& refs, const std::set<std::stri
 /// The forward transfer of a migrated operator's own reads: what it needs
 /// present, collected just before it, given only what its input may hold.
 /// A row-local update's fields are marked here, without asking consumers.
-auto forward_reads_before(Node& node, const std::set<std::string>& input, bool windowed)
+auto forward_reads_before(Node& node, const PoisonState& input, bool windowed)
     -> std::vector<std::string> {
     std::vector<std::string> before;
     switch (node.kind()) {
@@ -1245,33 +1267,23 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
             auto& update = node_cast<UpdateNode>(node);
             // What each field sees may hold poison: the input, with the
             // fields before it written over it.
-            std::set<std::string> seen = input;
-            for (std::size_t index = 0; index < update.fields().size(); ++index) {
-                auto& field = update.mutable_fields()[index];
-                // What it reads of earlier fields without carrying it on is
-                // collected right before it runs: clean from there on.
-                field.collect_first.clear();
-                for (auto& name : read_without_carrying(update, index, windowed)) {
-                    if (seen.contains(name)) {
-                        seen.erase(name);
-                        field.collect_first.push_back(std::move(name));
-                    }
-                }
-                // A field that reads other rows reads the rows that may not
-                // exist among them, too.
-                const bool reads_rows =
-                    input.contains(kRowPoisonColumn) && field_reads(update, index).carries_rows();
-                // Part by part, in the order they run: a part's output may
-                // hold poison when it makes some, or passes on what it reads
-                // (a column that may hold poison, or a stage's output that
-                // may). A part that does not pass poison on needs what it
-                // reads present: that is collected below the update, through
-                // the stages it reads; it does not stop an independent part
-                // carrying its own. The field carries what its residue's
-                // output may hold.
+            PoisonState seen = input;
+            // Part by part, in the order they run: a part's output may hold
+            // poison when it makes some, or passes on what it reads (a
+            // column that may hold poison, or a stage's output that may). A
+            // part that does not pass poison on needs what it reads present:
+            // that is collected below the update, through the stages it
+            // reads; it does not stop an independent part carrying its own.
+            // Whether the residue's output may hold poison: what the field
+            // carries. `index` is the field's; a tuple field's is past the
+            // fields (it reads no earlier field: a guarded update's fields
+            // read its input).
+            const auto run_parts = [&](const std::vector<PlacedPart>& parts, std::size_t index,
+                                       bool reads_rows) {
+                bool residue = false;
                 std::map<std::string, std::vector<ColumnRef>> sources;
                 std::set<std::string> poisoned_stages;
-                for (const auto& part : placed_parts(update, index, windowed)) {
+                for (const auto& part : parts) {
                     const auto& poison = part.poison;
                     std::vector<ColumnRef> refs;
                     collect_expr_columns(part.expr, refs);
@@ -1294,7 +1306,7 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
                         poisoned_reads(collected, input, before);
                     }
                     if (part.output.empty()) {
-                        field.carry_poison = carries;
+                        residue = carries;
                     } else {
                         if (carries) {
                             poisoned_stages.insert(part.output);
@@ -1302,12 +1314,46 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
                         sources.emplace(part.output, std::move(read));
                     }
                 }
+                return residue;
+            };
+            for (std::size_t index = 0; index < update.fields().size(); ++index) {
+                auto& field = update.mutable_fields()[index];
+                // What it reads of earlier fields without carrying it on is
+                // collected right before it runs: clean from there on.
+                field.collect_first.clear();
+                for (auto& name : read_without_carrying(update, index, windowed)) {
+                    if (seen.contains(name)) {
+                        seen.erase(name);
+                        field.collect_first.push_back(std::move(name));
+                    }
+                }
+                // A field that reads other rows reads the rows that may not
+                // exist among them, too.
+                const bool reads_rows =
+                    input.contains(kRowPoisonColumn) && field_reads(update, index).carries_rows();
+                field.carry_poison =
+                    run_parts(placed_parts(update, index, windowed), index, reads_rows);
                 if (update.guard() == nullptr) {
                     if (field.carry_poison) {
                         seen.insert(field.alias);
                     } else {
                         seen.erase(field.alias);
                     }
+                }
+            }
+            // A guarded update's tuple field is a field per column it
+            // assigns, reading the source's column (`guarded_tuple_update`):
+            // the guard's parts are decided as for any field, whatever the
+            // update's other fields, and what the guard carries marks it.
+            // Its source's poison and the old cells' are added where the
+            // source is settled (`settle_tuple_sources`).
+            if (update.guard() != nullptr && !update.tuple_fields().empty()) {
+                const bool guard_carries =
+                    run_parts(tuple_parts(update, windowed), update.fields().size(),
+                              input.contains(kRowPoisonColumn) &&
+                                  !evaluation_needs(*update.guard()).row_local());
+                for (auto& tuple : update.mutable_tuple_fields()) {
+                    tuple.carry_poison = guard_carries;
                 }
             }
             break;
@@ -1344,7 +1390,7 @@ auto forward_reads_before(Node& node, const std::set<std::string>& input, bool w
 }
 
 auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, bool windowed)
-    -> std::set<std::string>;
+    -> PoisonState;
 
 /// The tuple sources of `update`, settled as plans of their own, and what
 /// their columns bring into `out`. A tuple binds the source's columns by
@@ -1354,7 +1400,8 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
 /// is which), and the merge form (`update = expr`) passes the source's own
 /// column names on.
 void settle_tuple_sources(UpdateNode& update, const SourcePoison* sources, std::uint64_t& next_id,
-                          std::set<std::string>& out) {
+                          const PoisonState& input, PoisonState& out) {
+    const bool guarded = update.guard() != nullptr;
     for (auto& tuple : update.mutable_tuple_fields()) {
         if (tuple.source == nullptr) {
             continue;
@@ -1372,17 +1419,61 @@ void settle_tuple_sources(UpdateNode& update, const SourcePoison* sources, std::
             collector->add_child(std::move(tuple.source));
             tuple.source = std::move(collector);
         }
-        std::erase_if(from,
-                      [](const std::string& name) { return is_optional_hidden_column(name); });
+        for (const char* name : {kRowPoisonColumn, kUnplacedColumn}) {
+            from.erase(name);
+        }
+        // What the forward pass decided of the guard, read as the field's
+        // (`forward_reads_before`); false without a guard.
+        const bool guard_poisoned = guarded && tuple.carry_poison;
+        // The columns it assigns: its aliases, or the source's own names
+        // when the plan says which they are. What the plan's schema says
+        // makes this precise, never decides what is collected: unknown,
+        // every column may be one.
+        std::optional<std::vector<std::string>> targets;
+        if (!tuple.aliases.empty()) {
+            targets = tuple.aliases;
+        } else if (const auto schema = infer_schema(*tuple.source);
+                   schema.is_known() && !schema.is_open()) {
+            targets.emplace();
+            for (const auto& field : schema.fields()) {
+                targets->push_back(field.name);
+            }
+        }
+        if (guarded) {
+            // Each column it assigns is a guarded field reading the source's
+            // column: it carries when the guard may be undecided, the
+            // source's column may hold poison, or a rejected row's old cell
+            // may (`apply_guarded_update` keeps it only on a carrying route).
+            const bool old_poisoned =
+                targets.has_value()
+                    ? std::ranges::any_of(
+                          *targets, [&](const std::string& name) { return input.contains(name); })
+                    : input.any_column() ||
+                          std::ranges::any_of(input.named(), [](const std::string& name) {
+                              return !is_optional_hidden_column(name);
+                          });
+            tuple.carry_poison = guard_poisoned || !from.empty() || old_poisoned;
+        }
         if (tuple.aliases.empty()) {
-            out.insert(from.begin(), from.end());
+            out.merge(from);
+            if (guard_poisoned) {
+                // A guard undecided on a row poisons each column it assigns.
+                if (targets.has_value()) {
+                    for (const auto& name : *targets) {
+                        out.insert(name);
+                    }
+                } else {
+                    out.set_any_column();
+                }
+            }
             continue;
         }
         for (const auto& alias : tuple.aliases) {
-            if (from.empty()) {
-                out.erase(alias);
-            } else {
+            if (!from.empty() || guard_poisoned) {
                 out.insert(alias);
+            } else if (!guarded) {
+                // A guarded one keeps the old cell on the rows it rejects.
+                out.erase(alias);
             }
         }
     }
@@ -1392,17 +1483,18 @@ void settle_tuple_sources(UpdateNode& update, const SourcePoison* sources, std::
 /// marks. A transparent field keeps its mark only when it reads such a
 /// column; otherwise carrying would only cost it the parallel route.
 auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, bool windowed)
-    -> std::set<std::string> {
-    std::vector<std::set<std::string>> inputs;
+    -> PoisonState {
+    std::vector<PoisonState> inputs;
     const bool window = node.kind() == NodeKind::Window;
     for (auto& child : node.mutable_children()) {
         inputs.push_back(child != nullptr ? settle(*child, sources, next_id, window)
-                                          : std::set<std::string>{});
+                                          : PoisonState{});
     }
     // The forward pass: what each input must have collected just before
     // `node`: a migrated operator's own reads, a join's predicate reads, and
     // for any other operator every column its input may hold poisoned.
     std::vector<std::vector<std::string>> before(inputs.size());
+    std::vector<bool> every_column(inputs.size(), false);
     {
         const bool migrated = forward_migrated(node, windowed);
         if (migrated && inputs.size() == 1) {
@@ -1425,16 +1517,21 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             // No rule of its own: it reads every column its input may hold
             // poisoned, so all are collected just before it.
             for (std::size_t index = 0; index < inputs.size(); ++index) {
-                for (const auto& name : inputs[index]) {
+                for (const auto& name : inputs[index].named()) {
                     if (!is_optional_hidden_column(name)) {
                         before[index].push_back(name);
                     }
                 }
+                // Columns it cannot name: every column is collected.
+                every_column[index] = inputs[index].any_column();
             }
         }
         for (std::size_t index = 0; index < inputs.size(); ++index) {
             for (const auto& name : before[index]) {
                 inputs[index].erase(name);
+            }
+            if (every_column[index]) {
+                inputs[index].clear_columns();
             }
         }
     }
@@ -1445,7 +1542,9 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
         const KeyColumns keys = key_columns(node);
         std::vector<std::string> poisoned = std::move(before[index]);
         if (keys.all) {
-            poisoned.insert(poisoned.end(), inputs[index].begin(), inputs[index].end());
+            // Collects the whole table, the row state with it.
+            poisoned.insert(poisoned.end(), inputs[index].named().begin(),
+                            inputs[index].named().end());
             if (inputs[index].contains(kUnplacedColumn) &&
                 std::ranges::find(poisoned, kUnplacedColumn) == poisoned.end()) {
                 poisoned.emplace_back(kUnplacedColumn);
@@ -1492,40 +1591,45 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
         if (slot == nullptr) {
             continue;
         }
-        if (!poisoned.empty()) {
+        if (!poisoned.empty() || every_column[index] || (keys.all && !inputs[index].empty())) {
             for (const auto& name : poisoned) {
                 inputs[index].erase(name);
             }
-            auto collector = std::make_unique<CollectPoisonNode>(NodeId{next_id++},
-                                                                 std::move(poisoned), keys.all);
+            if (keys.all) {
+                inputs[index] = PoisonState{};
+            }
+            auto collector = std::make_unique<CollectPoisonNode>(
+                NodeId{next_id++}, std::move(poisoned), keys.all, every_column[index]);
             collector->add_child(std::move(slot));
             slot = std::move(collector);
         }
     }
-    std::set<std::string> input = inputs.size() == 1 ? inputs.front() : std::set<std::string>{};
+    PoisonState input = inputs.size() == 1 ? inputs.front() : PoisonState{};
     switch (node.kind()) {
         case NodeKind::Scan: {
             // The source's poisoned columns, all passed on: the first
             // operator that needs one present collects it.
             const auto& scan = node_cast<ScanNode>(node);
-            std::set<std::string> out;
+            PoisonState out;
             if (sources != nullptr) {
                 if (const auto it = sources->find(scan.source_name()); it != sources->end()) {
-                    out.insert(it->second.begin(), it->second.end());
+                    for (const auto& name : it->second) {
+                        out.insert(name);
+                    }
                 }
             }
             return out;
         }
         case NodeKind::Rbind: {
-            std::set<std::string> out;
+            PoisonState out;
             for (const auto& from : inputs) {
-                out.insert(from.begin(), from.end());
+                out.merge(from);
             }
             return out;
         }
         case NodeKind::Construct: {
             node_cast<ConstructNode>(node).set_passes_poison(true);
-            std::set<std::string> out;
+            PoisonState out;
             const auto& construct = node_cast<ConstructNode>(node);
             if (sources != nullptr && sources->contains(kLiteralSources)) {
                 for (const auto& column : construct.columns()) {
@@ -1554,7 +1658,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                                          !evaluation_needs(filter.predicate()).order_independent();
             filter.set_carry_row_poison(contains_panic(filter.predicate()) || reads_row_state ||
                                         mask_poisoned);
-            std::set<std::string> out = input;
+            PoisonState out = input;
             if (filter.carry_row_poison()) {
                 out.insert(kRowPoisonColumn);
             }
@@ -1571,7 +1675,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             const bool unplaces = std::ranges::any_of(
                 order.keys(), [&](const OrderKey& key) { return input.contains(key.name); });
             order.set_unplaces_poisoned_keys(unplaces);
-            std::set<std::string> out = input;
+            PoisonState out = input;
             if (unplaces) {
                 out.insert(kUnplacedColumn);
             }
@@ -1594,7 +1698,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             }
             // A kept row whose predicate is poisoned may not exist: collected
             // right above it (`keeps_rows_by_position`).
-            std::set<std::string> out = input;
+            PoisonState out = input;
             if (reads || contains_panic(predicate)) {
                 out.insert(kRowPoisonColumn);
             }
@@ -1611,7 +1715,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             return input;
         }
         case NodeKind::Project: {
-            std::set<std::string> out;
+            PoisonState out;
             auto& project = node_cast<ProjectNode>(node);
             for (const char* hidden : {kRowPoisonColumn, kUnplacedColumn}) {
                 if (input.contains(hidden) &&
@@ -1631,7 +1735,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
         }
         case NodeKind::Rename: {
             const auto& rename = node_cast<RenameNode>(node);
-            std::set<std::string> out = input;
+            PoisonState out = input;
             for (const auto& spec : rename.renames()) {
                 out.erase(spec.old_name);
                 out.erase(spec.new_name);
@@ -1645,10 +1749,10 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
         }
         case NodeKind::Update: {
             auto& update = node_cast<UpdateNode>(node);
-            std::set<std::string> out = input;
+            PoisonState out = input;
             // As `forward_reads_before`: a field sees the input with the
             // fields before it written over it.
-            std::set<std::string> seen = input;
+            PoisonState seen = input;
             for (std::size_t index = 0; index < update.fields().size(); ++index) {
                 auto& field = update.mutable_fields()[index];
                 // A column collected before it runs is clean from there on;
@@ -1688,7 +1792,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
                     out.erase(field.alias);
                 }
             }
-            settle_tuple_sources(update, sources, next_id, out);
+            settle_tuple_sources(update, sources, next_id, input, out);
             // An update reads groups with `by`, and without it when it
             // aggregates (every row one group); in a window its aggregates
             // are windowed.
@@ -1707,7 +1811,7 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             const bool resample = node.kind() == NodeKind::Resample;
             const auto& aggregations = resample ? node_cast<ResampleNode>(node).aggregations()
                                                 : node_cast<AggregateNode>(node).aggregations();
-            std::set<std::string> out;
+            PoisonState out;
             for (const auto& spec : aggregations) {
                 if (input.contains(spec.column.name) || input.contains(spec.paired.name)) {
                     out.insert(spec.alias);
@@ -1739,13 +1843,18 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             auto& join = node_cast<JoinNode>(node);
             const bool right_out = join.kind() != JoinKind::Semi && join.kind() != JoinKind::Anti;
             const auto& suffix = join.suffix();
-            std::set<std::string> out;
-            const auto add = [&](const std::set<std::string>& from, const std::string& tail) {
-                for (const auto& name : from) {
+            PoisonState out;
+            const auto add = [&](const PoisonState& from, const std::string& tail) {
+                for (const auto& name : from.named()) {
                     out.insert(name);
                     if (suffix.present && right_out) {
                         out.insert(name + tail);
                     }
+                }
+                // A side's columns it cannot name are the output's, under
+                // whatever names the join gives them.
+                if (from.any_column()) {
+                    out.set_any_column();
                 }
             };
             if (inputs.size() == 2) {

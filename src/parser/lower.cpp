@@ -4299,7 +4299,16 @@ class Lowerer {
     auto lower_update(const ByClause* by, const std::vector<Field>& clause_fields,
                       const std::vector<TupleField>& tuple_fields, const ExprPtr& merge_expr)
         -> std::expected<std::unique_ptr<ir::UpdateNode>, LowerError> {
-        // `update = expr`: merge all columns of the result table.
+        std::vector<ir::ColumnRef> group_by;
+        if (by != nullptr) {
+            auto keys = lower_group_by_bare_only(*by, "update");
+            if (!keys.has_value()) {
+                return std::unexpected(keys.error());
+            }
+            group_by = std::move(keys.value());
+        }
+        // `update = expr`: merge all columns of the result table, with the
+        // clauses the update has (its keys, as the tuple form keeps them).
         if (merge_expr) {
             auto src = lower_expr(*merge_expr);
             if (!src.has_value()) {
@@ -4308,7 +4317,7 @@ class Lowerer {
             std::vector<ir::TupleFieldSpec> tuple_specs;
             tuple_specs.push_back(
                 ir::TupleFieldSpec{.aliases = {}, .source = std::move(src.value())});
-            return builder_.update({}, std::move(tuple_specs));
+            return builder_.update({}, std::move(tuple_specs), std::move(group_by));
         }
         std::vector<ir::FieldSpec> fields;
         for (const auto& field : clause_fields) {
@@ -4332,14 +4341,6 @@ class Lowerer {
             }
             tuple_specs.push_back(
                 ir::TupleFieldSpec{.aliases = tf.names, .source = std::move(src.value())});
-        }
-        std::vector<ir::ColumnRef> group_by;
-        if (by != nullptr) {
-            auto keys = lower_group_by_bare_only(*by, "update");
-            if (!keys.has_value()) {
-                return std::unexpected(keys.error());
-            }
-            group_by = std::move(keys.value());
         }
         return builder_.update(std::move(fields), std::move(tuple_specs), std::move(group_by));
     }

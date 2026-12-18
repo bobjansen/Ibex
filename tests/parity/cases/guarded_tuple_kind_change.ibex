@@ -1,0 +1,3 @@
+// A guarded tuple field cannot change an existing column's kind.
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+t[where x > 1 update { (y) = Table { a = ["s", "s", "s"] } }];

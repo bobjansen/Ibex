@@ -2431,6 +2431,22 @@ struct WindowClause {
                                     const ScalarRegistry* scalars, const ExternRegistry* externs,
                                     const ExecutionContext& exec, ModelResult* model_out = nullptr)
     -> std::expected<Table, std::string>;
+/// A guarded update with tuple fields as the update it runs as: each column a
+/// tuple field (`(a, b) = u`, `update = u`) assigns is a guarded field
+/// reading the source's column, attached to `input` as a hidden column
+/// (`hidden`), carrying poison as the plan marked the tuple field
+/// (`ir::TupleFieldSpec::carry_poison`). Every route a guarded update takes
+/// starts from it, so none sees a tuple field (SPEC.md 5.3).
+struct FieldedUpdate {
+    Table input;
+    std::unique_ptr<ir::UpdateNode> update;
+    std::vector<std::string> hidden;
+};
+[[nodiscard]] auto field_guarded_tuples(Table input, const ir::UpdateNode& update,
+                                        const TableRegistry& registry,
+                                        const ScalarRegistry* scalars,
+                                        const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<FieldedUpdate, std::string>;
 [[nodiscard]] auto evaluate_rank_column(const Table& input, const ir::RankExpr& rank,
                                         const std::vector<ir::ColumnRef>& group_by,
                                         const ExecutionContext& exec)

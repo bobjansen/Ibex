@@ -2094,6 +2094,24 @@ auto build_poison_grouped_update(const ir::UpdateNode& update, const TableRegist
     if (!input.has_value()) {
         return std::unexpected(std::move(input.error()));
     }
+    if (update.guard() != nullptr && !update.tuple_fields().empty()) {
+        // Its tuple fields as the fields they are, before the route.
+        auto fielded =
+            field_guarded_tuples(std::move(*input), update, registry, scalars, externs, exec);
+        if (!fielded) {
+            return std::unexpected(std::move(fielded.error()));
+        }
+        auto output = grouped_update_carrying_poison(std::move(fielded->input), *fielded->update,
+                                                     scalars, externs, exec);
+        if (!output.has_value()) {
+            return std::unexpected(std::move(output.error()));
+        }
+        auto dropped = drop_hidden_columns(*output, fielded->hidden);
+        if (!dropped.has_value()) {
+            return std::unexpected(std::move(dropped.error()));
+        }
+        return make_table_source(std::move(*dropped));
+    }
     auto output = grouped_update_carrying_poison(std::move(*input), update, scalars, externs, exec);
     if (!output.has_value()) {
         return std::unexpected(std::move(output.error()));
@@ -2156,7 +2174,8 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
             if (!input.has_value()) {
                 return std::unexpected(std::move(input.error()));
             }
-            if (auto error = collect_poison_node(*input, collect.columns(), collect.all())) {
+            if (auto error = collect_poison_node(*input, collect.columns(), collect.all(),
+                                                 collect.every_column())) {
                 return std::unexpected(std::move(*error));
             }
             return make_table_source(std::move(*input));
@@ -2167,7 +2186,7 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
             return std::unexpected(std::move(child.error()));
         }
         return physical_executor_detail::make_collect_poison_operator(
-            std::move(*child), &collect.columns(), collect.all());
+            std::move(*child), &collect.columns(), collect.all(), collect.every_column());
     }
     if (node.kind() == ir::NodeKind::Order &&
         ir::node_cast<ir::OrderNode>(node).unplaces_poisoned_keys() &&

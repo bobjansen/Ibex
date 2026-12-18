@@ -997,6 +997,11 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
     if (update.guard() != nullptr) {
         return grouped_guarded_update(std::move(input), update, scalars, externs, exec);
     }
+    // As the plain route says (`run_materialized_node`): not dropped.
+    if (!update.tuple_fields().empty()) {
+        return std::unexpected(
+            "update + by: tuple-bound fields are not yet supported in grouped updates");
+    }
     for (const auto& key : update.group_by()) {
         if (const auto* entry = input.find_entry(key.name);
             entry != nullptr && entry->validity.poisoned()) {

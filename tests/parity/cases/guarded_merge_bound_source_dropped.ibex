@@ -1,0 +1,6 @@
+// As guarded_merge_undecided_dropped, the source a bound table, whose
+// columns the poison pass may not know: it then takes every column as one
+// that may hold poison, which costs a collector, never a result.
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+let u = Table { y = [7, 8, 9], w = [1, 1, 1] };
+t[where case { x == 2 => panic("p"), else => x } > 1 update = u][filter x != 2];

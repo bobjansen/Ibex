@@ -434,8 +434,11 @@ auto stage_update_field(const UpdateNode& update, std::size_t index, bool window
                            ExpressionContext{.windowed = false, .stage_rank = true});
     }
     // Guarded or windowed, the same placement: no kernel applies a guard,
-    // and a window's rest runs row-locally after its frames.
-    if (!update.tuple_fields().empty()) {
+    // and a window's rest runs row-locally after its frames. A guarded
+    // update's tuple fields are fields too once their sources are read
+    // (`field_guarded_tuples`), so they do not change how a sibling field is
+    // placed; a window update with tuple fields is not supported.
+    if (windowed && !update.tuple_fields().empty()) {
         return StagedField{.stages = {}, .residue = field};
     }
     return place_apart(field, name, windowed);

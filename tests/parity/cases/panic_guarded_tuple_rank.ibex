@@ -1,0 +1,7 @@
+// A guard's rank needs its input present (it has no carrying rule), so the
+// poisoned y is collected below the update, though the update has no
+// ordinary field to decide it through.
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+let u = Table { a = [11, 12, 13, 14], b = [21, 22, 23, 24] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x } }];
+z[where rank(y) > 1 update { (a, b) = u }][select { a }];

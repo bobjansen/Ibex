@@ -335,7 +335,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             // Reads only the columns it collects (and those of its
             // condition); one that collects every column reads them all.
             const auto& collect = node_cast<CollectPoisonNode>(node);
-            if (collect.all()) {
+            if (collect.all() || collect.every_column()) {
                 visit_children_widened(node, out);
                 return;
             }

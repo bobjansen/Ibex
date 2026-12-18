@@ -1354,3 +1354,14 @@ TEST_CASE("fuse_checked_ascriptions: infer_schema is unchanged by fusion",
         CHECK(nulls_of(before, name) == nulls_of(after, name));
     }
 }
+
+TEST_CASE("schema: the merge form checks its keys as the tuple form does", "[ir][schema]") {
+    // `update = expr` once dropped its `by`, so a missing key went unseen.
+    for (const char* source : {"t[where a > 1 update = u, by missing];",
+                               "t[where a > 1 update { (x) = u }, by missing];"}) {
+        INFO(source);
+        const auto error =
+            ibex::ir::check_column_refs(*lowered_of(source), base_sources(), {}, true);
+        CHECK(error.value_or("") == "by: column 'missing' not found in input");
+    }
+}

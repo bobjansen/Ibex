@@ -113,7 +113,76 @@ auto map_column_from_scalars(const std::vector<ScalarValue>& values)
     return build.template operator()<std::int64_t>();
 }
 
+/// A tuple field's source table, checked against the table it updates: it
+/// binds by position, one source row per row of `rows`, and the tuple form
+/// one column per alias.
+auto tuple_source(const ir::TupleFieldSpec& tuple, std::size_t rows, const TableRegistry& registry,
+                  const ScalarRegistry* scalars, const ExternRegistry* externs,
+                  const ExecutionContext& exec) -> std::expected<Table, std::string> {
+    auto src = materialize_plan(*tuple.source, registry, scalars, externs, exec);
+    if (!src) {
+        return src;
+    }
+    const std::string form = tuple.aliases.empty() ? "update = expr" : "tuple assignment";
+    if (!src->columns.empty() && src->rows() != rows) {
+        return std::unexpected(form + ": the source has " + std::to_string(src->rows()) +
+                               " row(s), the table " + std::to_string(rows));
+    }
+    if (!tuple.aliases.empty() && src->columns.size() != tuple.aliases.size()) {
+        return std::unexpected(form + ": expected " + std::to_string(tuple.aliases.size()) +
+                               " column(s), got " + std::to_string(src->columns.size()));
+    }
+    return src;
+}
+
+/// The column the source's column `index` is assigned to: its alias, or for
+/// `update = expr` its own name.
+auto tuple_target(const ir::TupleFieldSpec& tuple, const Table& src, std::size_t index)
+    -> const std::string& {
+    return tuple.aliases.empty() ? src.columns[index].name : tuple.aliases[index];
+}
+
 }  // namespace
+
+// `where p update { (a, b) = u }` and `where p update = u`: the rows the
+// guard rejects keep their cell (null in a new column), the rows it leaves
+// undecided are poisoned, and an existing column keeps its kind, as for any
+// guarded field.
+auto field_guarded_tuples(Table input, const ir::UpdateNode& update, const TableRegistry& registry,
+                          const ScalarRegistry* scalars, const ExternRegistry* externs,
+                          const ExecutionContext& exec)
+    -> std::expected<FieldedUpdate, std::string> {
+    std::vector<ir::FieldSpec> fields;
+    fields.reserve(update.fields().size());
+    for (const auto& field : update.fields()) {
+        fields.push_back(field);
+    }
+    std::vector<std::string> hidden;
+    const std::size_t rows = input.rows();
+    for (std::size_t t = 0; t < update.tuple_fields().size(); ++t) {
+        const auto& tuple = update.tuple_fields()[t];
+        auto src = tuple_source(tuple, rows, registry, scalars, externs, exec);
+        if (!src) {
+            return std::unexpected(src.error());
+        }
+        for (std::size_t i = 0; i < src->columns.size(); ++i) {
+            auto name = "\x1ftuple_source_" + std::to_string(t) + "_" + std::to_string(i);
+            input.add_column_from(name, src->columns[i]);
+            fields.push_back(ir::FieldSpec{
+                .alias = tuple_target(tuple, *src, i),
+                .expr = ir::Expr{ir::ColumnRef{.name = name}},
+                .carry_poison = tuple.carry_poison,
+            });
+            hidden.push_back(std::move(name));
+        }
+    }
+    auto fielded = std::make_unique<ir::UpdateNode>(
+        update.id(), std::move(fields), std::vector<ir::TupleFieldSpec>{}, update.group_by());
+    fielded->set_guard(*update.guard());
+    fielded->set_carry_poison(update.carry_poison());
+    return FieldedUpdate{
+        .input = std::move(input), .update = std::move(fielded), .hidden = std::move(hidden)};
+}
 
 // NOLINTNEXTLINE(readability-function-size)
 auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
@@ -159,6 +228,20 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 return std::unexpected(child.error());
             }
             if (update.guard() != nullptr) {
+                if (!update.tuple_fields().empty()) {
+                    // Its tuple fields as the fields they are, before the route.
+                    auto fielded = field_guarded_tuples(std::move(child.value()), update, registry,
+                                                        scalars, externs, exec);
+                    if (!fielded) {
+                        return std::unexpected(std::move(fielded.error()));
+                    }
+                    auto output = apply_guarded_update(std::move(fielded->input), *fielded->update,
+                                                       scalars, externs, exec);
+                    if (!output) {
+                        return output;
+                    }
+                    return drop_hidden_columns(*output, fielded->hidden);
+                }
                 return apply_guarded_update(std::move(child.value()), update, scalars, externs,
                                             exec);
             }
@@ -199,33 +282,13 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 return result;
             }
             for (const auto& tspec : update.tuple_fields()) {
-                auto src = materialize_plan(*tspec.source, registry, scalars, externs, exec);
+                auto src = tuple_source(tspec, result->rows(), registry, scalars, externs, exec);
                 if (!src) {
                     return std::unexpected(src.error());
                 }
-                // Bound by position: one source row per row of the table.
-                if (!src->columns.empty() && src->rows() != result->rows()) {
-                    return std::unexpected((tspec.aliases.empty()
-                                                ? std::string("update = expr")
-                                                : std::string("tuple assignment")) +
-                                           ": the source has " + std::to_string(src->rows()) +
-                                           " row(s), the table " + std::to_string(result->rows()));
-                }
-                if (tspec.aliases.empty()) {
-                    // `update = expr`: merge all columns from the source table.
-                    // Whole entries: a column's poison comes with it.
-                    for (const auto& entry : src->columns) {
-                        result->add_column_from(entry.name, entry);
-                    }
-                } else {
-                    if (src->columns.size() != tspec.aliases.size()) {
-                        return std::unexpected(
-                            "tuple assignment: expected " + std::to_string(tspec.aliases.size()) +
-                            " column(s), got " + std::to_string(src->columns.size()));
-                    }
-                    for (std::size_t i = 0; i < tspec.aliases.size(); ++i) {
-                        result->add_column_from(tspec.aliases[i], src->columns[i]);
-                    }
+                // Whole entries: a column's poison comes with it.
+                for (std::size_t i = 0; i < src->columns.size(); ++i) {
+                    result->add_column_from(tuple_target(tspec, *src, i), src->columns[i]);
                 }
             }
             return result;
@@ -523,7 +586,8 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (!child.has_value()) {
                 return child;
             }
-            if (auto error = collect_poison_node(*child, collect.columns(), collect.all())) {
+            if (auto error = collect_poison_node(*child, collect.columns(), collect.all(),
+                                                 collect.every_column())) {
                 return std::unexpected(std::move(*error));
             }
             return child;

@@ -245,6 +245,17 @@ window frames are still the ones decided on entering the update. The
 earlier field carries its poison until the collection, so a value it masks
 (`case { x == 2 => 0, else => z }` over a poisoned `z`) never fails.
 
+The pass tracks what may hold poison as a `PoisonState`: the columns it
+can name, the row state, and `any_column` for columns it cannot name. A
+guarded `update = expr` whose source's columns the plan does not state
+sets `any_column` when its guard may be undecided, since each column it
+assigns is poisoned on those rows. A projection resolves it into the
+columns it keeps, a join passes it on, and an operator with no rule of its
+own collects every column (`CollectPoisonNode::every_column`), not the row
+state. It is an analysis property, never a column: imprecision costs
+collectors and carrying routes over clean data, never a different result,
+so a known schema only makes the plan cheaper.
+
 - In a filter, compute ordered calls over the filter's input before
   deciding which rows survive. Chunk boundaries cannot restart a prefix
   or change a neighbour.

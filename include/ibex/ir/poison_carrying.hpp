@@ -60,6 +60,82 @@ inline constexpr const char* kUnplacedColumn = "\x1funplaced";
 [[nodiscard]] inline auto is_optional_hidden_column(std::string_view name) -> bool {
     return name == kUnplacedColumn || name == kRowPoisonColumn;
 }
+
+/// What may hold poison after an operator, as the forward pass knows it: the
+/// columns it can name, the row-state names (`kRowPoisonColumn`,
+/// `kUnplacedColumn`), and, when an operator writes columns the analysis
+/// cannot name (a guarded `update = expr` whose source's columns are not
+/// known from the plan), every other column too (`any_column`), less those
+/// collected or overwritten since. `any_column` is a property of the
+/// analysis, not a column: it costs a carrying route or a collector that
+/// finds nothing, never a result. It has no iterator on purpose: each place
+/// that walks the named columns says what it does with the rest.
+class PoisonState {
+   public:
+    PoisonState() = default;
+    explicit PoisonState(std::set<std::string> named) : named_(std::move(named)) {}
+
+    /// Whether `name` may hold poison.
+    [[nodiscard]] auto contains(const std::string& name) const -> bool {
+        return named_.contains(name) ||
+               (any_column_ && !is_optional_hidden_column(name) && !cleared_.contains(name));
+    }
+    void insert(const std::string& name) {
+        cleared_.erase(name);
+        named_.insert(name);
+    }
+    /// `name` holds no poison from here on; whether it may have.
+    auto erase(const std::string& name) -> bool {
+        const bool had = contains(name);
+        named_.erase(name);
+        if (any_column_ && !is_optional_hidden_column(name)) {
+            cleared_.insert(name);
+        }
+        return had;
+    }
+    [[nodiscard]] auto empty() const -> bool { return named_.empty() && !any_column_; }
+    /// Every column it cannot name may hold poison (but the row state).
+    [[nodiscard]] auto any_column() const -> bool { return any_column_; }
+    void set_any_column() {
+        any_column_ = true;
+        cleared_.clear();
+    }
+    /// Every column collected: only the row state it did not collect stays.
+    void clear_columns() {
+        std::erase_if(named_,
+                      [](const std::string& name) { return !is_optional_hidden_column(name); });
+        any_column_ = false;
+        cleared_.clear();
+    }
+    /// The columns it names; with `any_column`, others may hold poison too.
+    [[nodiscard]] auto named() const -> const std::set<std::string>& { return named_; }
+    /// What either may hold.
+    void merge(const PoisonState& other) {
+        if (other.any_column_) {
+            if (any_column_) {
+                std::erase_if(cleared_, [&](const std::string& name) {
+                    return !other.cleared_.contains(name);
+                });
+            } else {
+                any_column_ = true;
+                cleared_ = other.cleared_;
+                for (const auto& name : named_) {
+                    cleared_.erase(name);
+                }
+            }
+        } else if (any_column_) {
+            for (const auto& name : other.named_) {
+                cleared_.erase(name);
+            }
+        }
+        named_.insert(other.named_.begin(), other.named_.end());
+    }
+
+   private:
+    std::set<std::string> named_;
+    bool any_column_ = false;
+    std::set<std::string> cleared_;
+};
 void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
 
 /// False under the test-only `IBEX_POISON_OPTIMIZATIONS=0`: the reference
@@ -250,8 +326,7 @@ struct FilterPredicatePoison {
     std::vector<ColumnRef> collected;
     bool mask_poisoned = false;
 };
-[[nodiscard]] auto filter_predicate_poison(const Expr& predicate,
-                                           const std::set<std::string>& input)
+[[nodiscard]] auto filter_predicate_poison(const Expr& predicate, const PoisonState& input)
     -> FilterPredicatePoison;
 
 /// `expr` without the one-argument null-propagating calls around it (casts,

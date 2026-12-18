@@ -1,0 +1,3 @@
+// guarded_tuple_widens in the merge form.
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+t[where x > 1 update = Table { y = [7.5, 8.5, 9.5] }];

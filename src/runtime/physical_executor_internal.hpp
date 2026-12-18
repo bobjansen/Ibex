@@ -59,8 +59,8 @@ namespace physical_executor_detail {
 /// for `all`) and dropping the hidden columns it spent: an unconditional
 /// `CollectPoisonNode`. `columns` must outlive the operator (the node's).
 [[nodiscard]] auto make_collect_poison_operator(OperatorPtr child,
-                                                const std::vector<std::string>* columns, bool all)
-    -> OperatorPtr;
+                                                const std::vector<std::string>* columns, bool all,
+                                                bool every_column) -> OperatorPtr;
 
 [[nodiscard]] auto build_physical_tail(const ir::Node& node, const TableRegistry& registry,
                                        const ScalarRegistry* scalars, const ExternRegistry* externs,

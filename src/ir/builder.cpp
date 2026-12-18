@@ -18,6 +18,7 @@ auto Builder::clone_node(const ir::Node& node) -> ir::NodePtr {
             cloned.push_back(ir::TupleFieldSpec{
                 .aliases = tf.aliases,
                 .source = tf.source ? clone_node(*tf.source) : nullptr,
+                .carry_poison = tf.carry_poison,
             });
         }
         return cloned;
@@ -129,7 +130,7 @@ auto Builder::clone_node(const ir::Node& node) -> ir::NodePtr {
         }
         case ir::NodeKind::CollectPoison: {
             const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
-            clone = this->collect_poison(collect.columns(), collect.all());
+            clone = this->collect_poison(collect.columns(), collect.all(), collect.every_column());
             break;
         }
         case ir::NodeKind::Columns: {

@@ -1011,19 +1011,21 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             const auto& upd = ir::node_cast<ir::UpdateNode>(window_child);
             // The interpreter rejects these too; saying so here beats a program
             // that always fails when it runs.
-            if (!upd.tuple_fields().empty() || upd.guard() != nullptr) {
+            if (!upd.tuple_fields().empty()) {
                 throw std::runtime_error(
-                    "ibex_compile: a window update does not support tuple fields or a "
-                    "`where` guard");
+                    "ibex_compile: a window update does not support tuple fields");
             }
             const auto source = emit_node(require_single_child(upd, "UpdateNode (window payload)"));
             auto var = fresh_var();
-            // The common `window + update` keeps its short form; the `select` and
-            // `aligned` forms take the full one.
-            const bool full = win.select_only() || win.aligned();
-            *out_ << "    auto " << var
-                  << " = ibex::ops::" << (full ? "window_update" : "windowed_update") << "("
-                  << source << ",\n";
+            // The common `window + update` keeps its short form; the `select`,
+            // `aligned` and guarded forms take the full one.
+            const bool guarded = upd.guard() != nullptr;
+            const bool full = guarded || win.select_only() || win.aligned();
+            *out_ << "    auto " << var << " = ibex::ops::"
+                  << (guarded ? "guarded_window_update"
+                      : full  ? "window_update"
+                              : "windowed_update")
+                  << "(" << source << ",\n";
             *out_ << "        ibex::ir::Duration(" << win.duration().count() << "LL),\n";
             *out_ << "        {";
             bool first = true;
@@ -1043,6 +1045,9 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << '"' << escape_string(key.name) << '"';
             }
             *out_ << "}";
+            if (guarded) {
+                *out_ << ",\n        " << emit_expr(*upd.guard());
+            }
             if (full) {
                 *out_ << ", " << (win.select_only() ? "true" : "false") << ", "
                       << (win.aligned() ? "true" : "false");

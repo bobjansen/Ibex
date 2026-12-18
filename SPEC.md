@@ -2023,9 +2023,11 @@ a `map { ... }` body filters expansions at compile time.
 assignments (including non-row-local fields like `lag`/`rolling_*`) and `by`:
 the groups are decided once, from the input, and what reads other rows — in the
 guard or a field, `rank` and aggregates inside an expression included — reads
-its whole group. Combining a guard with `window`, tuple-LHS fields, or the
-`update = expr` merge form, and an extern call that reads other rows under a
-guard with `by`, are not yet implemented and are a compile/run error.
+its whole group. Under `window`, aggregates and rolling calls read each
+row's range (Section 9.3). Combining
+a guard with tuple-LHS fields or the `update = expr` merge form, and an extern
+call that reads other rows under a guard with `by` or `window`, are not yet
+implemented and are a compile/run error.
 
 **`update = expr`**
 
@@ -3719,6 +3721,17 @@ the window span `k + 1` and give consecutive windows an overlapping endpoint.
 Note this differs from SQL's `RANGE BETWEEN INTERVAL … PRECEDING AND CURRENT
 ROW`, which is closed on both ends; it matches the pandas and Polars default
 (`closed="right"`).
+
+**A guard.** `where <guard> update` works in a window as anywhere else
+(Section 5.3): every rolling call and aggregate, in the guard or a field, reads
+its row's whole range, including rows the guard rejects. Only the rows the
+guard selects are assigned. In the guard or an assignment, `rank(x)` ranks
+the whole group (the whole input without `by`). For example, `sum(rank(x))`
+sums those ranks over each row's range.
+
+```
+tf[window 5m, where price > 0 update { avg_5m = rolling_mean(price) }]
+```
 
 **`aligned`.** Adding `aligned` snaps the window to a fixed epoch-aligned grid
 instead: for a row at time `t` the range becomes `[floor(t / duration) · duration,

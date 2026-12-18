@@ -2337,6 +2337,17 @@ struct WindowClause {
                                                  const ExternRegistry* externs,
                                                  const ExecutionContext& exec)
     -> std::expected<Table, std::string>;
+/// A `window` clause's guarded update (SPEC.md 5.3): what the guard and the
+/// fields read of other rows (rolling calls and aggregates over each row's
+/// frame, ordered calls, `rank`) computed first over every row, or its
+/// group, as an unguarded window update; then the guard and the row-local
+/// rest of each field as a row-local guarded update.
+[[nodiscard]] auto guarded_window_update(const Table& source, const ir::WindowNode& window,
+                                         const ir::UpdateNode& update,
+                                         const ScalarRegistry* scalars,
+                                         const ExternRegistry* externs,
+                                         const ExecutionContext& exec)
+    -> std::expected<Table, std::string>;
 /// A grouped `update` whose input or fields may hold poison
 /// (SPEC.md 7.1, 1b.3; poison_update.cpp): its fields run
 /// one at a time, row-local ones as an ungrouped update, which carries

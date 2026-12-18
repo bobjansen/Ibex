@@ -205,11 +205,11 @@ class Decomposer {
     void walk_call(Expr& expr, CallExpr& call) {
         const auto evaluation = classify_call(call, *context_);
         if (evaluation.kind == CallEvaluation::Kind::Staged && !is_staged_ordered_call(call)) {
-            // An aggregate or rolling call: its row-local arguments are its
-            // own, evaluated by its kernel. What an aggregate's argument
-            // reads of other rows (`sum(rank(x))`) is a stage of its own
-            // first, which the argument reads as a column.
-            if (evaluation.scope == EvaluationScope::Group) {
+            // The kernel evaluates row-local arguments. Stage dependencies
+            // such as rank(x) in sum(rank(x)) before the reduction, including
+            // a guarded window whose rank reads the full group.
+            if (evaluation.scope == EvaluationScope::Group ||
+                (evaluation.scope == EvaluationScope::Window && context_->stage_rank)) {
                 for (auto& arg : call.args) {
                     walk_child(arg);
                 }
@@ -414,12 +414,13 @@ auto place_field(const FieldSpec& field, const std::function<std::string(std::si
     return out;
 }
 
-/// A guarded update's field (or its guard) outside a `window` clause, with
-/// every call that reads other rows ahead (`ExpressionContext::guarded`).
-auto place_guarded(const FieldSpec& field, const std::function<std::string(std::size_t)>& name)
-    -> StagedField {
+/// A guarded update's field (or its guard), with every call that reads
+/// other rows ahead (`ExpressionContext::stage_rank`); under a `window`
+/// clause (`windowed`) a rolling call or an aggregate reads its frame.
+auto place_guarded(const FieldSpec& field, const std::function<std::string(std::size_t)>& name,
+                   bool windowed) -> StagedField {
     return place_field(field, name, false, true, true,
-                       ExpressionContext{.windowed = false, .stage_rank = true});
+                       ExpressionContext{.windowed = windowed, .stage_rank = true});
 }
 
 /// A guarded or windowed update's field with its order-dependent calls
@@ -432,8 +433,8 @@ auto place_ahead(const UpdateNode& update, std::size_t index, bool windowed,
         index >= update.fields().size()) {
         return std::nullopt;
     }
-    auto staged = update.guard() != nullptr && !windowed
-                      ? place_guarded(update.fields()[index], name)
+    auto staged = update.guard() != nullptr
+                      ? place_guarded(update.fields()[index], name, windowed)
                       : place_field(update.fields()[index], name, false, false, false,
                                     ExpressionContext{.windowed = windowed});
     if (staged.stages.empty()) {
@@ -515,12 +516,13 @@ auto stage_update_field(const UpdateNode& update, std::size_t index, bool window
 }
 
 auto stage_update_guard(const UpdateNode& update,
-                        const std::function<std::string(std::size_t)>& name) -> StagedField {
+                        const std::function<std::string(std::size_t)>& name, bool windowed)
+    -> StagedField {
     if (update.guard() == nullptr) {
         return {};
     }
     return place_guarded(FieldSpec{.alias = {}, .expr = *update.guard(), .carry_poison = true},
-                         name);
+                         name, windowed);
 }
 
 auto stage_filter_predicate(const Expr& predicate,

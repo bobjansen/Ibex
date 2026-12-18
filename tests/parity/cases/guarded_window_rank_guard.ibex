@@ -1,0 +1,4 @@
+// The guard ranks the full group. Each frame contains just its current row.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [3, 2, 1, 4] }, "ts");
+t[window 1ns, where rank(x) > 1 update { s = sum(x), r = sum(rank(x)) }, by g]
+    [select { x, s, r }];

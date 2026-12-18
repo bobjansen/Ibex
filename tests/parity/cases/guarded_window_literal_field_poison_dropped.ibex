@@ -1,0 +1,6 @@
+// A guarded window update whose field reads nothing: only the guard reads
+// the poisoned x (ts 1). The guard runs row-locally after the window, so
+// the undecidable row's cell carries the poison and the filter drops it,
+// rather than x being collected before the window.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], x = [1, 2, 3, 4] }, "ts")[update { x = case { x == 1 => panic("p"), else => x } }];
+t[window 2ns, where x > 1 update { s = 1 }][filter ts > 2][select { s }];

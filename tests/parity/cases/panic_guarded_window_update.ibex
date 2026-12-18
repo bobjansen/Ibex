@@ -1,0 +1,4 @@
+// guarded_window_update_poison_dropped with ts 2 kept: its frame read the
+// poisoned x.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], x = [1, 2, 3, 4] }, "ts")[update { x = case { x == 1 => panic("p"), else => x } }];
+t[window 2ns, where x > 1 update { s = rolling_sum(x) }][filter ts > 1][select { x, s }];

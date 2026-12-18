@@ -281,6 +281,15 @@ TEST_CASE("a guarded update runs what reads other rows ahead, its guard's too", 
           std::vector<std::string>{"group:s0=rank", "group:s1=sum(y)", "(s0 op s1)"});
     CHECK(placed(ir::stage_update_field(update, 1, false, name)) ==
           std::vector<std::string>{"(x op lit)"});
+    // In a window, a rolling call, in the guard or a field, top included,
+    // reads its row's frame as a stage; an ordered call is a stage too.
+    const auto windowed = lower_query(
+        "t[window 2ns, where rolling_sum(x) > 3 update { f = rolling_sum(x) + lag(x, 1) }];");
+    CHECK(placed(ir::stage_update_guard(*windowed.update, name, true)) ==
+          std::vector<std::string>{"window:s0=rolling_sum(x)", "(s0 op lit)"});
+    const auto field = placed(ir::stage_update_field(*windowed.update, 0, true, name));
+    REQUIRE(field.size() == 3);
+    CHECK(field[2] == "(s0 op s1)");
     // Without a guard, a `rank` below the top is a stage too; one that is the
     // whole field stays in it, as any whole-field call does.
     const auto unguarded = lower_query("t[update { f = rank(x) + 1, h = rank(x) }];");

@@ -3777,6 +3777,22 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         // one run per group, is the grouping claim below.
         permuted = permute_table_rows(input, perm, {}, exec);
     }
+    std::vector<std::string> grouping;
+    if (group_rows.group_count() > 1) {
+        grouping.reserve(group_by.size());
+        for (const auto& key : group_by) {
+            grouping.push_back(key.name);
+        }
+    }
+    // A guarded window with only row-local assignments still needs the
+    // group layout, but has no window columns to evaluate or scatter.
+    if (fields.empty()) {
+        Table output = needs_permute ? std::move(permuted) : std::move(input);
+        apply_table_properties(output,
+                               TableProperties::recovered(output.ordering(), output.time_index(),
+                                                          std::move(grouping)));
+        return output;
+    }
     const Table& slice_source = needs_permute ? permuted : input;
     // Task `g` owns rows [task_offset[g], task_offset[g + 1]) of `slice_source`,
     // and its results land in the same run. Contiguous either way: when the
@@ -4252,13 +4268,6 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     // `normalize_time_index` consults it, so the ordering asserted here survives
     // instead of being rewritten to "time index ascending" (false for
     // group-major rows).
-    std::vector<std::string> grouping;
-    if (group_rows.group_count() > 1) {
-        grouping.reserve(group_by.size());
-        for (const auto& key : group_by) {
-            grouping.push_back(key.name);
-        }
-    }
     // The fate applies the overwrite rule, exactly as the ungrouped update
     // does: a field that rewrites a column's values leaves it present but no
     // longer a valid key, so any ordering naming it is void. `Preserve` is the

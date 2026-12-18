@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4], s = [Int64(null), 7, 12, 17], y = [Int64(null), 2, 3, 4] }, "ts");

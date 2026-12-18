@@ -1,0 +1,2 @@
+// The larger values in groups 2 and 1 are 3 and 4 respectively.
+Table { x = [3, 1, 2, 4], s = [3, Int64(null), Int64(null), 4], r = [2.0, Float64(null), Float64(null), 2.0] };

@@ -519,6 +519,9 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
                                    const ir::UpdateNode& update, const ScalarRegistry* scalars,
                                    const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
+    if (update.guard() != nullptr) {
+        return guarded_window_update(source, window, update, scalars, externs, exec);
+    }
     if (!source.time_index().has_value()) {
         return std::unexpected(
             "window requires a TimeFrame — use as_timeframe() to designate a timestamp column");
@@ -624,6 +627,120 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         return shown;
     }
     return drop_hidden_columns(*shown, placed.hidden);
+}
+
+auto guarded_window_update(const Table& source, const ir::WindowNode& window,
+                           const ir::UpdateNode& update, const ScalarRegistry* scalars,
+                           const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<Table, std::string> {
+    if (!update.tuple_fields().empty()) {
+        return std::unexpected("window: a guarded window update does not support tuple fields");
+    }
+    if (!source.time_index().has_value()) {
+        return std::unexpected(
+            "window requires a TimeFrame — use as_timeframe() to designate a timestamp column");
+    }
+    // The placement: every call that reads other rows, in the guard or a
+    // field, is a stage computed over every row, before the guard selects any
+    // (SPEC.md 5.3); what is left is row-local.
+    std::vector<ir::FieldStage> stages;
+    std::vector<std::string> hidden;
+    const auto take = [&](ir::StagedField staged) -> std::expected<ir::FieldSpec, std::string> {
+        for (auto& stage : staged.stages) {
+            stage.field.expr =
+                resolve_ordered_scalars(std::move(stage.field.expr), scalars, externs);
+            stage.field.carry_poison = true;
+            hidden.push_back(stage.field.alias);
+            stages.push_back(std::move(stage));
+        }
+        if (!ir::evaluation_needs(staged.residue.expr).row_local()) {
+            return std::unexpected(
+                "window: a guarded window update does not support a call no stage describes (an "
+                "extern) yet");
+        }
+        return std::move(staged.residue);
+    };
+    const auto name = [&](std::size_t stage) {
+        return "\x1f"
+               "window_stage_" +
+               std::to_string(hidden.size() + stage);
+    };
+    auto guard = take(ir::stage_update_guard(update, name, true));
+    if (!guard) {
+        return std::unexpected(std::move(guard.error()));
+    }
+    std::vector<ir::FieldSpec> rest;
+    rest.reserve(update.fields().size());
+    for (std::size_t index = 0; index < update.fields().size(); ++index) {
+        auto residue = take(ir::stage_update_field(update, index, true, name));
+        if (!residue) {
+            return std::unexpected(std::move(residue.error()));
+        }
+        rest.push_back(std::move(*residue));
+    }
+    // Keep dependency order across scope changes. A rank sees its entire
+    // group, while a window reduction sees only its frame. After the first
+    // grouped window pass the same partitions have group-major row ids.
+    Table current = source;
+    if (!stages.empty() || !update.group_by().empty()) {
+        for (const auto& key : update.group_by()) {
+            if (const auto* entry = source.find_entry(key.name);
+                entry != nullptr && entry->validity.poisoned()) {
+                return std::unexpected(first_panic(entry->validity.poison));
+            }
+        }
+        auto scope = ExecutionScope::grouped(source, update.group_by(), exec);
+        if (!scope) {
+            return std::unexpected(std::move(scope.error()));
+        }
+        ir::WindowNode keep_all(window.id(), window.duration());
+        keep_all.set_aligned(window.aligned());
+        bool laid_out = false;
+        const auto run_window =
+            [&](std::vector<ir::FieldSpec> fields) -> std::expected<Table, std::string> {
+            const ir::UpdateNode pass(update.id(), std::move(fields), {}, update.group_by());
+            return run_window_pass(current, keep_all, pass, *scope, scalars, externs, exec);
+        };
+        for (std::size_t i = 0; i < stages.size();) {
+            const bool windowed = stages[i].scope == ir::EvaluationScope::Window;
+            std::vector<ir::FieldSpec> batch;
+            do {
+                batch.push_back(std::move(stages[i++].field));
+            } while (i < stages.size() &&
+                     (stages[i].scope == ir::EvaluationScope::Window) == windowed);
+            auto result = windowed ? run_window(std::move(batch))
+                                   : run_stages(current, update, std::move(batch), scalars, externs,
+                                                exec, &*scope);
+            if (!result) {
+                return result;
+            }
+            current = std::move(*result);
+            if (windowed && !laid_out) {
+                *scope = scope->laid_out();
+                laid_out = true;
+            }
+        }
+        if (!laid_out && !update.group_by().empty()) {
+            auto layout = run_window({});
+            if (!layout) {
+                return layout;
+            }
+            current = std::move(*layout);
+        }
+    }
+    // The guard and the rest of each field, row-locally over the stages'
+    // columns: a rejected row keeps its old cell, or null in a new column.
+    ir::UpdateNode guarded(update.id(), std::move(rest));
+    guarded.set_guard(std::move(guard->expr));
+    auto applied = apply_guarded_update(std::move(current), guarded, scalars, externs, exec);
+    if (!applied) {
+        return applied;
+    }
+    auto shown = window_output(*applied, window, update);
+    if (!shown || hidden.empty()) {
+        return shown;
+    }
+    return drop_hidden_columns(*shown, hidden);
 }
 
 namespace {

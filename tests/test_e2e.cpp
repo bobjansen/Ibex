@@ -3965,8 +3965,7 @@ TEST_CASE("partitioned group discovery matches the serial groups on string keys"
     require_tables_equal(serial, parallel);
 }
 
-TEST_CASE("E2E: a window update rejects tuple fields and a where guard instead of dropping them",
-          "[e2e][window]") {
+TEST_CASE("E2E: a window update rejects tuple fields and applies a where guard", "[e2e][window]") {
     // Both used to be ignored by the windowed evaluators: the query "succeeded"
     // with the tuple's columns missing, or with the guard not applied.
     auto tables = make_grouped_window_table(8, 2);
@@ -3984,14 +3983,34 @@ TEST_CASE("E2E: a window update rejects tuple fields and a where guard instead o
     REQUIRE_FALSE(tuple.has_value());
     CHECK(tuple.error().find("tuple fields") != std::string::npos);
 
+    // The guard selects the rows assigned; the rolling sum still reads every
+    // row of its range (SPEC.md 9.3), the rejected ones included.
     auto guarded = run("t[window 2s, where price > 10.0 update { m = rolling_sum(price) }];");
-    if (guarded.has_value()) {
-        // The parser may not accept this combination at all; if it does, the
-        // guard must not be dropped silently.
-        FAIL("a guarded window update ran");
-    } else {
-        CHECK(guarded.error().find("where") != std::string::npos);
+    REQUIRE(guarded.has_value());
+    auto plain = run("t[window 2s, update { m = rolling_sum(price) }];");
+    REQUIRE(plain.has_value());
+    REQUIRE(guarded->rows() == plain->rows());
+    const auto& price = std::get<Column<double>>(*guarded->find("price"));
+    const auto* m = guarded->find_entry("m");
+    const auto* expected = plain->find_entry("m");
+    REQUIRE(m != nullptr);
+    REQUIRE(expected != nullptr);
+    std::size_t selected = 0;
+    std::size_t rejected = 0;
+    for (std::size_t r = 0; r < guarded->rows(); ++r) {
+        CAPTURE(r);
+        if (price[r] > 10.0) {
+            ++selected;
+            REQUIRE_FALSE(runtime::is_null(*m, r));
+            CHECK(std::get<Column<double>>(*m->column)[r] ==
+                  Catch::Approx(std::get<Column<double>>(*expected->column)[r]));
+        } else {
+            ++rejected;
+            CHECK(runtime::is_null(*m, r));
+        }
     }
+    CHECK(selected > 0);
+    CHECK(rejected > 0);
 }
 
 // Every resample path buckets a zoned time index on its local days: the

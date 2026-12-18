@@ -637,14 +637,16 @@ auto classify_update_field(const UpdateNode& update, std::size_t index, bool win
     const bool after_window = std::ranges::any_of(staged.stages, [](const FieldStage& stage) {
         return stage.scope == EvaluationScope::Window;
     });
-    const auto guard = stage_update_guard(update, guard_stage_name);
+    const auto guard = stage_update_guard(update, guard_stage_name, windowed);
     auto out = classify_stages(staged);
     if (update.guard() != nullptr) {
         out = merge_stages(out, classify_stages(guard));
     }
-    return merge_stages(out,
-                        classify_field(staged.residue, windowed && !after_window,
-                                       update.guard() != nullptr ? &guard.residue.expr : nullptr));
+    // A guarded window's residue runs row-locally after the window
+    // (`guarded_window_update`), as one after its rolling stages does.
+    return merge_stages(
+        out, classify_field(staged.residue, windowed && !after_window && update.guard() == nullptr,
+                            update.guard() != nullptr ? &guard.residue.expr : nullptr));
 }
 
 /// One part of a placed field (`stage_update_field`, `stage_update_guard`):
@@ -681,12 +683,13 @@ auto placed_parts(const UpdateNode& update, std::size_t index, bool windowed)
     const Expr* guard = nullptr;
     std::optional<StagedField> guard_staged;
     if (update.guard() != nullptr) {
-        guard_staged = stage_update_guard(update, guard_stage_name);
+        guard_staged = stage_update_guard(update, guard_stage_name, windowed);
         add_stages(*guard_staged);
         guard = &guard_staged->residue.expr;
     }
     parts.push_back(PlacedPart{
-        .poison = classify_field(staged.residue, windowed && !after_window, guard),
+        .poison = classify_field(staged.residue,
+                                 windowed && !after_window && update.guard() == nullptr, guard),
         .expr = guard != nullptr ? guarded_case(*guard, staged.residue, true) : staged.residue.expr,
         .output = {}});
     return parts;
@@ -726,7 +729,8 @@ auto forward_update(const UpdateNode& update, bool windowed) -> bool {
         return true;
     }
     return update.tuple_fields().empty() &&
-           is_subset_evaluable_expr(stage_update_guard(update, guard_stage_name).residue.expr) &&
+           is_subset_evaluable_expr(
+               stage_update_guard(update, guard_stage_name, windowed).residue.expr) &&
            std::ranges::all_of(
                std::views::iota(std::size_t{0}, update.fields().size()), [&](std::size_t index) {
                    return is_subset_evaluable_expr(

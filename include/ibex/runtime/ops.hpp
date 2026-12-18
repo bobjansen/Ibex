@@ -400,6 +400,14 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
                                  const std::vector<std::string>& group_by, bool select_only,
                                  bool aligned, bool carry_poison = false) -> runtime::Table;
 
+/// `window ..., where <guard> update { ... }`: `window_update` whose update
+/// applies only to the rows where `guard` is true (SPEC.md 5.3).
+[[nodiscard]] auto guarded_window_update(const runtime::Table& t, ir::Duration duration,
+                                         const std::vector<ir::FieldSpec>& fields,
+                                         const std::vector<std::string>& group_by, ir::Expr guard,
+                                         bool select_only, bool aligned, bool carry_poison = false)
+    -> runtime::Table;
+
 [[nodiscard]] auto melt(const runtime::Table& t, const std::vector<std::string>& id_cols,
                         const std::vector<std::string>& measure_cols) -> runtime::Table;
 

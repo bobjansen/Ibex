@@ -376,11 +376,10 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     "window: only 'update' is currently supported inside a window block");
             }
             const auto& update_node = ir::node_cast<ir::UpdateNode>(child_node);
-            // Neither is applied by the windowed evaluators; dropping them quietly
-            // returned a table with the columns or rows the user asked for missing.
-            if (!update_node.tuple_fields().empty() || update_node.guard() != nullptr) {
-                return std::unexpected(
-                    "window: a window update does not support tuple fields or a `where` guard");
+            // Not applied by the windowed evaluators; dropping them quietly
+            // returned a table with the columns the user asked for missing.
+            if (!update_node.tuple_fields().empty()) {
+                return std::unexpected("window: a window update does not support tuple fields");
             }
             // Evaluate the source (grandchild) without the window context.
             auto source =
@@ -396,6 +395,11 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             // The groups, decided once on the input (`ExecutionScope`), as every
             // grouped operator decides them.
             std::expected<Table, std::string> windowed;
+            if (update_node.guard() != nullptr) {
+                // Its calls that read other rows first, then the guard and
+                // the row-local rest (SPEC.md 5.3).
+                return guarded_window_update(*source, win, update_node, scalars, externs, exec);
+            }
             if (update_node.group_by().empty()) {
                 windowed =
                     windowed_update_table(std::move(source.value()), update_node.fields(),

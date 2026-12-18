@@ -198,10 +198,12 @@ struct StagedField {
 
 /// A guarded update's guard placed as its fields are (`stage_update_field`):
 /// its stages computed ahead of the update over every row, then the guard
-/// over their columns. No stages for an unguarded update.
+/// over their columns; `windowed`, under a `window` clause, where a rolling
+/// call or an aggregate reads its row's frame. No stages for an unguarded
+/// update.
 [[nodiscard]] auto stage_update_guard(const UpdateNode& update,
-                                      const std::function<std::string(std::size_t)>& name)
-    -> StagedField;
+                                      const std::function<std::string(std::size_t)>& name,
+                                      bool windowed = false) -> StagedField;
 
 /// A filter predicate placed for its filter: each order-dependent or
 /// rolling call, the top one too, a stage computed over every row of the

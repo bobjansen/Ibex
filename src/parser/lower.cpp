@@ -3857,6 +3857,9 @@ class Lowerer {
                 return std::unexpected(update.error());
             }
             if (state.update->guard) {
+                if (state.window) {
+                    rewrite_aggregates_to_rolling(*state.update->guard);
+                }
                 auto guard = lower_expr_to_ir(*state.update->guard);
                 if (!guard.has_value()) {
                     return std::unexpected(guard.error());

@@ -1,0 +1,4 @@
+// Both assignments are row-local. Group layout still applies, even though
+// the window has no columns to compute. The guard sees the original x.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] }, "ts");
+t[window 5ns, where x > 1 update { s = x + 1, a = 1 }, by g][select { x, s, a }];

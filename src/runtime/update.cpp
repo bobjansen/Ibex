@@ -1975,8 +1975,6 @@ inline void clear_validity_bit(std::uint64_t* words, std::size_t bit) noexcept {
     return out;
 }
 
-}  // namespace
-
 auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>& group_by,
                            const ExecutionContext& exec)
     -> std::expected<GroupedRowPlan, std::string> {
@@ -1985,7 +1983,7 @@ auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>&
     for (const auto& key : group_by) {
         const auto* column = input.find(key.name);
         if (column == nullptr) {
-            return std::unexpected("update + by: unknown group key '" + key.name +
+            return std::unexpected("by: unknown group key '" + key.name +
                                    "' (available: " + format_columns(input) + ")");
         }
         group_columns.push_back(column);
@@ -2000,6 +1998,8 @@ auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>&
     plan.rows = build_grouped_rows(plan.row_gid(row_count), group_count, exec);
     return plan;
 }
+
+}  // namespace
 
 auto ExecutionScope::grouped(const Table& table, const std::vector<ir::ColumnRef>& group_by,
                              const ExecutionContext& exec)
@@ -3682,7 +3682,7 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
                                    const std::vector<ir::ColumnRef>& group_by,
                                    const ScalarRegistry* scalars, const ExternRegistry* externs,
                                    const ExecutionContext& exec, bool aligned,
-                                   const GroupedRowPlan* grouped)
+                                   const ExecutionScope& scope)
     -> std::expected<Table, std::string> {
     if (!exec.operator_grain_policy.valid()) {
         return std::unexpected(
@@ -3702,41 +3702,18 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         }
     }
 
-    std::vector<const ColumnValue*> group_columns;
-    group_columns.reserve(group_by.size());
-    for (const auto& key : group_by) {
-        const auto* col = input.find(key.name);
-        if (col == nullptr) {
-            return std::unexpected("window + by: unknown group key '" + key.name +
-                                   "' (available: " + format_columns(input) + ")");
-        }
-        group_columns.push_back(col);
-    }
-    // Nulls in a group key form their own group; without this a null key would
-    // merge into the genuine zero/empty group.
-    const auto group_validity = collect_key_validity(input, group_by);
-
     const std::size_t rows = input.rows();
     if (rows == 0) {
         return windowed_update_table(std::move(input), fields, duration, scalars, externs, exec,
                                      aligned);
     }
-
-    // Bucket rows by group key — the row indices land in original
-    // (time-sorted) order within each group, which is the precondition the
-    // single-buffer rolling implementation relies on — unless the caller's
-    // scope decided the groups already (`ExecutionScope`).
-    std::optional<GroupedRows> own;
-    if (grouped == nullptr) {
-        const auto row_gid_buf = make_owned_array<std::uint32_t>(rows);
-        const std::span<std::uint32_t> row_gid{row_gid_buf.get(), rows};
-        const std::size_t group_count =
-            assign_group_ids(group_columns, group_validity, rows, exec, row_gid);
-        own.emplace(build_grouped_rows(row_gid, group_count, exec));
-    } else if (grouped->rows.offsets.empty() || grouped->rows.offsets.back() != rows) {
+    // The groups the caller's scope decided (`ExecutionScope::grouped`): each
+    // group's rows in original (time-sorted) order, which is the
+    // precondition the single-buffer rolling implementation relies on.
+    if (scope.rows() != rows) {
         return std::unexpected("window + by: the groups decided do not cover the rows");
     }
-    const GroupedRows& group_rows = own.has_value() ? *own : grouped->rows;
+    const GroupedRows& group_rows = scope.plan().rows;
 
     // Every window kernel below — and the halo boundaries `build_window_tasks`
     // computes by binary search — reads each group's rows as a time-ascending
@@ -6614,10 +6591,10 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
     }
     if (auto pruned = prune_shared_endpoint_key(*input, fields, update.group_by(), exec))
         *input = std::move(*pruned);
-    auto grouped = make_grouped_row_plan(*input, update.group_by(), exec);
-    if (!grouped)
-        return std::unexpected(grouped.error());
-    const auto& rows = grouped->rows;
+    auto scope = ExecutionScope::grouped(*input, update.group_by(), exec);
+    if (!scope)
+        return std::unexpected(scope.error());
+    const auto& rows = scope->plan().rows;
     std::vector<std::size_t> first(rows.group_count());
     for (std::size_t g = 0; g < first.size(); ++g)
         first[g] = rows[g].front();
@@ -6684,12 +6661,12 @@ auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
     if (is_group_inert_update(fields)) {
         return update_table(std::move(input), fields, scalars, externs, exec);
     }
-    auto grouped = make_grouped_row_plan(input, group_by, exec);
-    if (!grouped.has_value()) {
-        return std::unexpected(std::move(grouped.error()));
+    auto scope = ExecutionScope::grouped(input, group_by, exec);
+    if (!scope.has_value()) {
+        return std::unexpected(std::move(scope.error()));
     }
-    return grouped_update_table_with_plan(std::move(input), fields, group_by, *grouped, scalars,
-                                          externs, exec);
+    return grouped_update_table_with_plan(std::move(input), fields, group_by, scope->plan(),
+                                          scalars, externs, exec);
 }
 
 }  // namespace ibex::runtime

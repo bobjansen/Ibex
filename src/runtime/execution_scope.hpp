@@ -65,14 +65,6 @@ struct GroupedRowPlan {
     }
 };
 
-/// Resolve group keys once and make their global row ownership explicit. No
-/// grouped kernel may assign ids independently per chunk: equal keys can recur
-/// in later chunks and must retain this same id.
-[[nodiscard]] auto make_grouped_row_plan(const Table& input,
-                                         const std::vector<ir::ColumnRef>& group_by,
-                                         const ExecutionContext& exec)
-    -> std::expected<GroupedRowPlan, std::string>;
-
 /// A grouped update over a grouping already decided (`ExecutionScope`).
 [[nodiscard]] auto grouped_update_table_with_plan(
     Table input, const std::vector<ir::FieldSpec>& fields,
@@ -89,7 +81,10 @@ struct GroupedRowPlan {
 class ExecutionScope {
    public:
     /// Partitioned by `group_by` over `table`'s rows: in order of first
-    /// appearance, each partition's rows ascending.
+    /// appearance, each partition's rows ascending. The one place a grouped
+    /// operator's groups are decided: the keys are resolved once and each
+    /// row's partition made explicit, never assigned per chunk (equal keys
+    /// recur in later chunks and keep this same partition).
     [[nodiscard]] static auto grouped(const Table& table,
                                       const std::vector<ir::ColumnRef>& group_by,
                                       const ExecutionContext& exec)

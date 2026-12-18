@@ -2047,11 +2047,13 @@ class ExecutionScope;
                                          const ExternRegistry* externs,
                                          const ExecutionContext& exec, bool aligned = false)
     -> std::expected<Table, std::string>;
+/// A windowed update per partition of `scope`, the groups of `group_by`
+/// decided once on `input` (`ExecutionScope::grouped`).
 [[nodiscard]] auto grouped_windowed_update_table(
     Table input, const std::vector<ir::FieldSpec>& fields, ir::Duration duration,
     const std::vector<ir::ColumnRef>& group_by, const ScalarRegistry* scalars,
-    const ExternRegistry* externs, const ExecutionContext& exec, bool aligned = false,
-    const GroupedRowPlan* grouped = nullptr) -> std::expected<Table, std::string>;
+    const ExternRegistry* externs, const ExecutionContext& exec, bool aligned,
+    const ExecutionScope& scope) -> std::expected<Table, std::string>;
 [[nodiscard]] auto apply_guarded_update(Table input, const ir::UpdateNode& update,
                                         const ScalarRegistry* scalars,
                                         const ExternRegistry* externs, const ExecutionContext& exec)

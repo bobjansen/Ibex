@@ -39,6 +39,7 @@
 #include <variant>
 #include <vector>
 
+#include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
 #include "join_internal.hpp"
 #include "model_internal.hpp"
@@ -392,13 +393,22 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     "window requires a TimeFrame — use as_timeframe() to designate a timestamp "
                     "column");
             }
-            auto windowed =
-                update_node.group_by().empty()
-                    ? windowed_update_table(std::move(source.value()), update_node.fields(),
-                                            win.duration(), scalars, externs, exec, win.aligned())
-                    : grouped_windowed_update_table(std::move(source.value()), update_node.fields(),
-                                                    win.duration(), update_node.group_by(), scalars,
-                                                    externs, exec, win.aligned());
+            // The groups, decided once on the input (`ExecutionScope`), as every
+            // grouped operator decides them.
+            std::expected<Table, std::string> windowed;
+            if (update_node.group_by().empty()) {
+                windowed =
+                    windowed_update_table(std::move(source.value()), update_node.fields(),
+                                          win.duration(), scalars, externs, exec, win.aligned());
+            } else {
+                auto scope = ExecutionScope::grouped(*source, update_node.group_by(), exec);
+                if (!scope.has_value()) {
+                    return std::unexpected(std::move(scope.error()));
+                }
+                windowed = grouped_windowed_update_table(
+                    std::move(source.value()), update_node.fields(), win.duration(),
+                    update_node.group_by(), scalars, externs, exec, win.aligned(), *scope);
+            }
             if (!windowed.has_value() || !win.select_only()) {
                 return windowed;
             }

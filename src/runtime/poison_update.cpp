@@ -407,7 +407,7 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
                                                     scalars, externs, exec, window.aligned())
                             : grouped_windowed_update_table(
                                   std::move(clean), plain, window.duration(), update.group_by(),
-                                  scalars, externs, exec, window.aligned(), &scope.plan());
+                                  scalars, externs, exec, window.aligned(), scope);
         if (!windowed.has_value()) {
             return windowed;
         }
@@ -426,7 +426,7 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
                                                 externs, exec, window.aligned())
                         : grouped_windowed_update_table(std::move(clean), plain, window.duration(),
                                                         update.group_by(), scalars, externs, exec,
-                                                        window.aligned(), &scope.plan());
+                                                        window.aligned(), scope);
     if (!windowed.has_value()) {
         return windowed;
     }

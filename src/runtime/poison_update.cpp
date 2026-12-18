@@ -515,40 +515,6 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
     return window_output(*windowed, window, update);
 }
 
-/// Group membership is decided once, as an update is entered: a field reads
-/// the values the fields before it produced, but cannot move a row to
-/// another group. The update's grouping, with each key some field
-/// overwrites (`written`) replaced by a hidden copy of it as it arrived,
-/// added to `table` and to `hidden`; run field by field or in passes, the
-/// update groups by that.
-auto freeze_group_keys(Table& table, const std::vector<ir::ColumnRef>& group_by,
-                       const std::function<bool(const std::string&)>& written,
-                       std::vector<std::string>& hidden, const ScalarRegistry* scalars,
-                       const ExternRegistry* externs, const ExecutionContext& exec)
-    -> std::expected<std::vector<ir::ColumnRef>, std::string> {
-    std::vector<ir::ColumnRef> frozen = group_by;
-    for (auto& key : frozen) {
-        if (!written(key.name)) {
-            continue;
-        }
-        std::string copy =
-            "\x1f"
-            "group_key_" +
-            key.name;
-        auto copied = update_table(
-            std::move(table),
-            {ir::FieldSpec{.alias = copy, .expr = ir::Expr{ir::ColumnRef{.name = key.name}}}},
-            scalars, externs, exec);
-        if (!copied.has_value()) {
-            return std::unexpected(std::move(copied.error()));
-        }
-        table = std::move(*copied);
-        key.name = copy;
-        hidden.push_back(std::move(copy));
-    }
-    return frozen;
-}
-
 }  // namespace
 
 auto window_update_carrying_poison(const Table& source, const ir::WindowNode& window,
@@ -591,25 +557,10 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
         return run_window_pass(source, window, update, *scope, scalars, externs, exec);
     }
     Table current = source;
-    // A pass that overwrites a key does not regroup the passes after it.
-    std::vector<ir::ColumnRef> group_by = update.group_by();
-    if (!group_by.empty()) {
-        const auto writes = [&](const std::string& name) {
-            const auto in = [&](const std::vector<ir::FieldSpec>& fields) {
-                return std::ranges::any_of(fields,
-                                           [&](const ir::FieldSpec& f) { return f.alias == name; });
-            };
-            return in(placed.ahead) || std::ranges::any_of(placed.passes, [&](const auto& pass) {
-                       return in(pass.window) || in(pass.after);
-                   });
-        };
-        auto frozen =
-            freeze_group_keys(current, group_by, writes, placed.hidden, scalars, externs, exec);
-        if (!frozen) {
-            return std::unexpected(std::move(frozen.error()));
-        }
-        group_by = std::move(*frozen);
-    }
+    // The groups, decided once on the input as it arrived (SPEC.md 7.4): a
+    // pass that overwrites a key does not regroup the passes after it, which
+    // run over this scope (laid out by each pass), not over the key columns.
+    const std::vector<ir::ColumnRef>& group_by = update.group_by();
     auto entered = enter(current, group_by);
     if (!entered) {
         return std::unexpected(std::move(entered.error()));
@@ -997,17 +948,7 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
         }
         fields.push_back(std::move(field));
     }
-    auto frozen = freeze_group_keys(
-        table, update.group_by(),
-        [&](const std::string& name) {
-            return std::ranges::any_of(fields,
-                                       [&](const ir::FieldSpec& f) { return f.alias == name; });
-        },
-        hidden, scalars, externs, exec);
-    if (!frozen) {
-        return std::unexpected(std::move(frozen.error()));
-    }
-    const std::vector<ir::ColumnRef> group_by = std::move(*frozen);
+    const std::vector<ir::ColumnRef>& group_by = update.group_by();
     if (table.time_index().has_value()) {
         for (const auto& field : fields) {
             if (field.alias == *table.time_index()) {
@@ -1015,8 +956,10 @@ auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
             }
         }
     }
-    // The groups, decided once as the update is entered (SPEC.md 7.4), unless
-    // an enclosing update decided them.
+    // The groups, decided once as the update is entered (SPEC.md 7.4), before
+    // any field runs, unless an enclosing update decided them: a field that
+    // overwrites a key moves no row to another group, since every field runs
+    // over this scope, not over the key columns.
     std::optional<ExecutionScope> own;
     if (entered == nullptr) {
         auto scope = ExecutionScope::grouped(table, group_by, exec);

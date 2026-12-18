@@ -90,7 +90,8 @@ class ExecutionScope {
    public:
     /// Partitioned by `group_by` over `table`'s rows: in order of first
     /// appearance, each partition's rows ascending.
-    [[nodiscard]] static auto grouped(const Table& table, std::vector<ir::ColumnRef> group_by,
+    [[nodiscard]] static auto grouped(const Table& table,
+                                      const std::vector<ir::ColumnRef>& group_by,
                                       const ExecutionContext& exec)
         -> std::expected<ExecutionScope, std::string>;
     /// One partition holding every row, in order.
@@ -103,10 +104,6 @@ class ExecutionScope {
     [[nodiscard]] auto partition(std::size_t p) const noexcept -> std::span<const std::size_t> {
         return plan_->rows[p];
     }
-    /// The keys it was partitioned by; empty for `whole`.
-    [[nodiscard]] auto group_by() const noexcept -> const std::vector<ir::ColumnRef>& {
-        return group_by_;
-    }
     [[nodiscard]] auto plan() const noexcept -> const GroupedRowPlan& { return *plan_; }
 
     /// The same partitions over the rows laid out partition by partition, as
@@ -118,7 +115,6 @@ class ExecutionScope {
 
    private:
     std::shared_ptr<const GroupedRowPlan> plan_;
-    std::vector<ir::ColumnRef> group_by_;
     std::size_t rows_ = 0;
 };
 

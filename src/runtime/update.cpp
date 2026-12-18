@@ -2001,7 +2001,7 @@ auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>&
     return plan;
 }
 
-auto ExecutionScope::grouped(const Table& table, std::vector<ir::ColumnRef> group_by,
+auto ExecutionScope::grouped(const Table& table, const std::vector<ir::ColumnRef>& group_by,
                              const ExecutionContext& exec)
     -> std::expected<ExecutionScope, std::string> {
     auto plan = make_grouped_row_plan(table, group_by, exec);
@@ -2010,7 +2010,6 @@ auto ExecutionScope::grouped(const Table& table, std::vector<ir::ColumnRef> grou
     }
     ExecutionScope scope;
     scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(*plan));
-    scope.group_by_ = std::move(group_by);
     scope.rows_ = table.rows();
     return scope;
 }
@@ -2055,7 +2054,6 @@ auto ExecutionScope::laid_out() const -> ExecutionScope {
     }
     ExecutionScope scope;
     scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(plan));
-    scope.group_by_ = group_by_;
     scope.rows_ = rows_;
     return scope;
 }
@@ -3770,9 +3768,8 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     // invisible to a test suite whose fixtures are all small.
     //
     // Legal because SPEC's ordering rules have a grouped update DROP the
-    // ordering constraint. The result is a well-formed TimeFrame keyed
-    // (group keys, time) -- strictly MORE than the old path recorded, since it
-    // claimed nothing at all.
+    // ordering constraint. The groups come out in first-appearance order, so
+    // the rows claim no sort order, only their grouping.
     //
     // The decision lives here, not in the planner: `group_count` is exact and
     // already computed, whereas `distinct_estimate` covers only integer columns
@@ -3793,17 +3790,12 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     const bool needs_permute = !std::ranges::is_sorted(perm);
     Table permuted;
     if (needs_permute) {
-        // The order this actually produces, asserted for the metadata: the
-        // group keys, then time within each group.
-        std::vector<ir::OrderKey> ordering;
-        ordering.reserve(group_by.size() + 1);
-        for (const auto& key : group_by) {
-            ordering.push_back(ir::OrderKey{.name = key.name, .ascending = true});
-        }
-        if (input.time_index().has_value()) {
-            ordering.push_back(ir::OrderKey{.name = *input.time_index(), .ascending = true});
-        }
-        permuted = permute_table_rows(input, perm, std::move(ordering), exec);
+        // The groups come out in the order they first appear, not sorted by
+        // their keys, so no sort order holds across the rows: the ordering
+        // claimed is empty (stated, so that the TimeFrame default of "time
+        // ascending", also false here, is not filled in). The layout itself,
+        // one run per group, is the grouping claim below.
+        permuted = permute_table_rows(input, perm, {}, exec);
     }
     const Table& slice_source = needs_permute ? permuted : input;
     // Task `g` owns rows [task_offset[g], task_offset[g + 1]) of `slice_source`,
@@ -4264,10 +4256,11 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         }
     }
 
-    // State what the rows actually are: one contiguous run per group, ordered
-    // (group keys..., time). The permuting branch asserted exactly that when it
-    // built `permuted`; skipping the permutation means the input was ALREADY
-    // group-major, so its own ordering stands.
+    // State what the rows actually are: one contiguous run per group, in the
+    // order the groups first appear, each time-ascending. The permuting branch
+    // claims no sort order for that (the groups are not sorted by key);
+    // skipping the permutation means the input was ALREADY group-major and
+    // its rows did not move, so its own ordering stands.
     //
     // The grouping claim matters for the same reason: an unpartitioned lag/lead
     // downstream would read across a run boundary. It holds whether or not the
@@ -4280,7 +4273,7 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     // instead of being rewritten to "time index ascending" (false for
     // group-major rows).
     std::vector<std::string> grouping;
-    if (tasks.size() > 1) {
+    if (group_rows.group_count() > 1) {
         grouping.reserve(group_by.size());
         for (const auto& key : group_by) {
             grouping.push_back(key.name);

@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+as_timeframe(Table { ts = [2, 4, 1, 3], g = [1, 1, 2, 2], x = [2, 4, 1, 3], s = [2, 4, 1, 3] }, "ts")[order { g asc }];

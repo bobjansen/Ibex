@@ -4725,6 +4725,31 @@ auto halo_split_timeframe(std::size_t rows, std::int64_t groups) -> runtime::Tab
     return table;
 }
 
+TEST_CASE("splitting a single window group keeps an unpartitioned lag valid",
+          "[interpreter][window][halo]") {
+    runtime::TableRegistry registry;
+    registry.emplace("data", halo_split_timeframe(70000, 1));
+    auto ir = require_ir(
+        "data[window 40ns, by sym, update { s = rolling_sum(val) }]"
+        "[update { l = lag(s, 1, default = 0.0) }];");
+
+    runtime::ExecutionContext serial;
+    serial.parallel_threads = 1;
+    auto whole = runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, serial);
+    REQUIRE(whole.has_value());
+
+    runtime::ParallelPipelineStats stats;
+    runtime::ExecutionContext split;
+    split.parallel_threads = 4;
+    split.parallel_min_rows = 0;
+    split.parallel_stats = &stats;
+    auto pieces = runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, split);
+    REQUIRE(stats.window_halo_pieces.load() > 0);
+    REQUIRE(pieces.has_value());
+    CHECK(pieces->properties().grouped_by().empty());
+    CHECK_FALSE(runtime::compare_tables(*whole, *pieces).has_value());
+}
+
 TEST_CASE("a halo-split grouped window agrees with the unsplit one",
           "[interpreter][window][halo]") {
     // Two groups on four workers is the shape the split exists for: without it,
@@ -5791,17 +5816,18 @@ TEST_CASE("window + select + by keeps windows within each group") {
     REQUIRE((*close)[3] == 88.0);
 }
 
-TEST_CASE("grouped window emits group-major rows and records that ordering") {
+TEST_CASE("grouped window emits group-major rows and records that layout") {
     // The contract, asserted directly rather than inferred from index arithmetic
     // elsewhere: a grouped window returns all of one group's rows, then the
-    // next, each group still time-ascending, and says so in `ordering`. It is
-    // NOT globally time-ascending -- SPEC has a grouped update drop the ordering
+    // next, in the order the groups first appear, each group still
+    // time-ascending, and says so in its grouping. It is NOT globally
+    // time-ascending -- SPEC has a grouped update drop the ordering
     // constraint, and this operator trades the old time order for one strided
-    // pass instead of two.
+    // pass instead of two -- nor sorted by key: "B" appears first.
     runtime::Table table;
     table.add_column("ts", Column<Timestamp>{ts_from_nanos(0), ts_from_nanos(1), ts_from_nanos(2),
                                              ts_from_nanos(3)});
-    table.add_column("symbol", Column<std::string>{"A", "B", "A", "B"});
+    table.add_column("symbol", Column<std::string>{"B", "A", "B", "A"});
     table.add_column("price", Column<double>{10.0, 99.0, 20.0, 88.0});
     table.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
     runtime::TableRegistry registry;
@@ -5817,23 +5843,24 @@ TEST_CASE("grouped window emits group-major rows and records that ordering") {
     REQUIRE(sym != nullptr);
     REQUIRE(ts != nullptr);
 
-    // Group-major: each symbol's rows are contiguous.
-    CHECK((*sym)[0] == "A");
-    CHECK((*sym)[1] == "A");
-    CHECK((*sym)[2] == "B");
-    CHECK((*sym)[3] == "B");
+    // Group-major: each symbol's rows are contiguous, first-appearing first.
+    CHECK((*sym)[0] == "B");
+    CHECK((*sym)[1] == "B");
+    CHECK((*sym)[2] == "A");
+    CHECK((*sym)[3] == "A");
     // Time-ascending WITHIN each group, which is what keeps this a well-formed
     // TimeFrame and a downstream grouped window correct.
     CHECK((*ts)[0].nanos < (*ts)[1].nanos);
     CHECK((*ts)[2].nanos < (*ts)[3].nanos);
-    // But not globally: row 1 (A@2) is later than row 2 (B@1).
+    // But not globally: row 1 (B@2) is later than row 2 (A@1).
     CHECK((*ts)[1].nanos > (*ts)[2].nanos);
 
-    // And the metadata says so, rather than silently claiming time order.
+    // And the metadata says so: no sort order (neither time nor key holds
+    // across the rows, and an empty one keeps the TimeFrame default of time
+    // order from being filled in), and the grouping.
     REQUIRE(result->ordering().has_value());
-    REQUIRE(result->ordering()->size() == 2);
-    CHECK((*result->ordering())[0].name == "symbol");
-    CHECK((*result->ordering())[1].name == "ts");
+    CHECK(result->ordering()->empty());
+    CHECK(result->properties().grouped_by() == std::vector<std::string>{"symbol"});
     CHECK(result->time_index().has_value());
 }
 

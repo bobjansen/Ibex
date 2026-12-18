@@ -182,7 +182,6 @@ TEST_CASE("Execution scope: groups decided once, laid out partition by partition
     const auto laid = scope->laid_out();
     CHECK(rows_of(laid) == std::vector<std::vector<std::size_t>>{{0, 1}, {2, 3}, {4}});
     CHECK(laid.is_laid_out());
-    CHECK(laid.group_by().size() == 1);
     const auto whole = ExecutionScope::whole(3);
     CHECK(rows_of(whole) == std::vector<std::vector<std::size_t>>{{0, 1, 2}});
     CHECK(whole.is_laid_out());

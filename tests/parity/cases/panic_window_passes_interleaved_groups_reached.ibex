@@ -1,0 +1,6 @@
+// As panic_window_passes_interleaved_groups, keeping a row of group 1 after
+// the poisoned one: its b reads a poisoned a.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4, 5, 6], g = [1, 2, 1, 2, 1, 2], x = [1, 2, 3, 4, 5, 6] }, "ts")
+    [update { y = case { x == 3 => panic("y"), else => x * 10 } }];
+t[window 10ns, update { a = rolling_sum(y), b = rolling_sum(a) }, by g][filter x == 5]
+    [select { x, a, b }];

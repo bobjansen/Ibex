@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/column.hpp>
+#include <ibex/ir/node.hpp>
+#include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/poison.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <utility>
 #include <vector>
 
+#include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
 #include "row_reads.hpp"
 
@@ -153,4 +158,32 @@ TEST_CASE("Rows read: a fill carries uncertainty into the nulls it fills", "[row
     CHECK(run(forward, {0, 1, 2, 3}, kNone, set_of({{1, 10}}), {2}) == Marked{{2, 10}});
     // ... and a null maybe row fills nothing.
     CHECK(run(forward, {0, 1, 2, 3}, kNone, set_of({{1, 10}}), {1, 2}).empty());
+}
+
+TEST_CASE("Execution scope: groups decided once, laid out partition by partition", "[row_reads]") {
+    using ibex::runtime::ExecutionScope;
+    ibex::runtime::Table table;
+    table.add_column("g", ibex::Column<std::int64_t>{1, 2, 1, 2, 3});
+    const ibex::runtime::ExecutionContext exec;
+    auto scope = ExecutionScope::grouped(table, {ibex::ir::ColumnRef{.name = "g"}}, exec);
+    REQUIRE(scope.has_value());
+    const auto rows_of = [](const ExecutionScope& s) {
+        std::vector<std::vector<std::size_t>> out;
+        out.reserve(s.partition_count());
+        for (std::size_t p = 0; p < s.partition_count(); ++p) {
+            out.emplace_back(s.partition(p).begin(), s.partition(p).end());
+        }
+        return out;
+    };
+    // In order of first appearance, each partition's rows ascending.
+    CHECK(rows_of(*scope) == std::vector<std::vector<std::size_t>>{{0, 2}, {1, 3}, {4}});
+    CHECK_FALSE(scope->is_laid_out());
+    // As a grouped window emits them: partition p is the p-th run of rows.
+    const auto laid = scope->laid_out();
+    CHECK(rows_of(laid) == std::vector<std::vector<std::size_t>>{{0, 1}, {2, 3}, {4}});
+    CHECK(laid.is_laid_out());
+    CHECK(laid.group_by().size() == 1);
+    const auto whole = ExecutionScope::whole(3);
+    CHECK(rows_of(whole) == std::vector<std::vector<std::size_t>>{{0, 1, 2}});
+    CHECK(whole.is_laid_out());
 }

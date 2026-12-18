@@ -1,0 +1,7 @@
+// The groups interleave, so the first pass lays the rows out group by group
+// and the second (b reads a) must read them in that layout: group 1's
+// poisoned y (x == 3) reaches a and b from x == 3 on, group 2 stays clean.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4, 5, 6], g = [1, 2, 1, 2, 1, 2], x = [1, 2, 3, 4, 5, 6] }, "ts")
+    [update { y = case { x == 3 => panic("y"), else => x * 10 } }];
+t[window 10ns, update { a = rolling_sum(y), b = rolling_sum(a) }, by g][filter g == 2 || x == 1]
+    [select { x, a, b }][order { x asc }];

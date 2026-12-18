@@ -1,0 +1,4 @@
+// The guard protects the row-local part: x == 1 is never taken, so its
+// panic is never reached, while sum(x) still reads the whole group.
+let t = Table { g = [1, 2, 1, 2], x = [1, 2, 3, 4] };
+t[where x > 1 update { s = case { x == 1 => panic("p"), else => sum(x) } }, by g][order { x asc }];

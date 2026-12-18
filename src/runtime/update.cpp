@@ -46,6 +46,7 @@
 #include <variant>
 #include <vector>
 
+#include "execution_scope.hpp"
 #include "float_extrema.hpp"
 #include "interpreter_internal.hpp"
 #include "kernel_update.hpp"
@@ -1675,46 +1676,6 @@ inline void clear_validity_bit(std::uint64_t* words, std::size_t bit) noexcept {
     return workers < 2 ? 0 : workers;
 }
 
-/// Row indices bucketed by group, in CSR form.
-///
-/// CSR — "compressed sparse row", the sparse-matrix layout the name is
-/// borrowed from — means two arrays instead of a container per group: one flat
-/// buffer holding every element once, and an offsets array marking where each
-/// group's run begins. Group `g` owns `flat[offsets[g] .. offsets[g + 1])`,
-/// ascending, so `offsets` has one more entry than there are groups and the
-/// last one is the total. Reading a group is a pointer and a length; there is
-/// no per-group allocation and nothing to chase.
-///
-/// One flat buffer rather than a vector per group. The per-group vectors it
-/// replaces cost an allocation each, and — because a parallel scatter must
-/// write by index rather than append — could only be filled concurrently after
-/// a `resize` that value-initialised every element. Writing 16MB of zeroes to
-/// overwrite them immediately is what made the previous attempt at threading
-/// this slower than the serial loop it replaced.
-struct GroupedRows {
-    // Runtime-sized, deliberately uninitialised, filled by a parallel index
-    // scatter -- see the struct comment for why a resize-then-overwrite vector
-    // regressed this. `unique_ptr<T[]>` is the idiom for exactly that.
-    // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-    std::unique_ptr<std::size_t[]> flat;
-    std::vector<std::size_t> offsets;  // group_count + 1 entries
-
-    [[nodiscard]] auto group_count() const noexcept -> std::size_t {
-        return offsets.empty() ? 0 : offsets.size() - 1;
-    }
-    [[nodiscard]] auto operator[](std::size_t g) const noexcept -> std::span<const std::size_t> {
-        return {flat.get() + offsets[g], offsets[g + 1] - offsets[g]};
-    }
-};
-
-void save_membership(const GroupedRows& groups, GroupMembership& out) {
-    out.resize(groups.group_count());
-    for (std::size_t g = 0; g < out.size(); ++g) {
-        const auto rows = groups[g];
-        out[g].assign(rows.begin(), rows.end());
-    }
-}
-
 /// Assign every row a dense group id, writing them into `row_gid`, and return
 /// the group count. Ids are in order of first appearance, at any thread count.
 ///
@@ -2014,25 +1975,8 @@ void save_membership(const GroupedRows& groups, GroupMembership& out) {
     return out;
 }
 
-/// Immutable, table-global grouping state shared by grouped update stages.
-/// `row_gid_storage` owns one deterministic id per absolute input row; `rows`
-/// owns the CSR inverse mapping used by every later group-local reader and
-/// scatter.
-struct GroupedRowPlan {
-    // One uninitialised id per absolute input row, written once by
-    // `assign_group_ids`; `unique_ptr<T[]>` avoids the value-init a vector forces.
-    // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-    std::unique_ptr<std::uint32_t[]> row_gid_storage;
-    GroupedRows rows;
+}  // namespace
 
-    [[nodiscard]] auto row_gid(std::size_t count) const noexcept -> std::span<const std::uint32_t> {
-        return {row_gid_storage.get(), count};
-    }
-};
-
-/// Resolve group keys once and make their global row ownership explicit. No
-/// grouped kernel may assign ids independently per chunk: equal keys can recur
-/// in later chunks and must retain this same id.
 auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>& group_by,
                            const ExecutionContext& exec)
     -> std::expected<GroupedRowPlan, std::string> {
@@ -2056,6 +2000,67 @@ auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>&
     plan.rows = build_grouped_rows(plan.row_gid(row_count), group_count, exec);
     return plan;
 }
+
+auto ExecutionScope::grouped(const Table& table, std::vector<ir::ColumnRef> group_by,
+                             const ExecutionContext& exec)
+    -> std::expected<ExecutionScope, std::string> {
+    auto plan = make_grouped_row_plan(table, group_by, exec);
+    if (!plan) {
+        return std::unexpected(std::move(plan.error()));
+    }
+    ExecutionScope scope;
+    scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(*plan));
+    scope.group_by_ = std::move(group_by);
+    scope.rows_ = table.rows();
+    return scope;
+}
+
+auto ExecutionScope::whole(std::size_t rows) -> ExecutionScope {
+    GroupedRowPlan plan;
+    plan.row_gid_storage = make_owned_array<std::uint32_t>(rows);
+    plan.rows.flat = make_owned_array<std::size_t>(rows);
+    for (std::size_t r = 0; r < rows; ++r) {
+        plan.row_gid_storage[r] = 0;
+        plan.rows.flat[r] = r;
+    }
+    plan.rows.offsets = {0, rows};
+    ExecutionScope scope;
+    scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(plan));
+    scope.rows_ = rows;
+    return scope;
+}
+
+auto ExecutionScope::is_laid_out() const noexcept -> bool {
+    for (std::size_t r = 0; r < rows_; ++r) {
+        if (plan_->rows.flat[r] != r) {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto ExecutionScope::laid_out() const -> ExecutionScope {
+    if (is_laid_out()) {
+        return *this;
+    }
+    GroupedRowPlan plan;
+    plan.row_gid_storage = make_owned_array<std::uint32_t>(rows_);
+    plan.rows.flat = make_owned_array<std::size_t>(rows_);
+    plan.rows.offsets = plan_->rows.offsets;
+    for (std::size_t p = 0; p < partition_count(); ++p) {
+        for (std::size_t r = plan.rows.offsets[p]; r < plan.rows.offsets[p + 1]; ++r) {
+            plan.row_gid_storage[r] = static_cast<std::uint32_t>(p);
+            plan.rows.flat[r] = r;
+        }
+    }
+    ExecutionScope scope;
+    scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(plan));
+    scope.group_by_ = group_by_;
+    scope.rows_ = rows_;
+    return scope;
+}
+
+namespace {
 
 /// The first grouped-native reduction slice.  It deliberately accepts only
 /// independent, bare numeric reductions: once a field can observe a preceding
@@ -3679,7 +3684,7 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
                                    const std::vector<ir::ColumnRef>& group_by,
                                    const ScalarRegistry* scalars, const ExternRegistry* externs,
                                    const ExecutionContext& exec, bool aligned,
-                                   GroupMembership* membership)
+                                   const GroupedRowPlan* grouped)
     -> std::expected<Table, std::string> {
     if (!exec.operator_grain_policy.valid()) {
         return std::unexpected(
@@ -3721,16 +3726,19 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
 
     // Bucket rows by group key — the row indices land in original
     // (time-sorted) order within each group, which is the precondition the
-    // single-buffer rolling implementation relies on.
-    const auto row_gid_buf = make_owned_array<std::uint32_t>(rows);
-    const std::span<std::uint32_t> row_gid{row_gid_buf.get(), rows};
-    const std::size_t group_count =
-        assign_group_ids(group_columns, group_validity, rows, exec, row_gid);
-    const GroupedRows group_rows = build_grouped_rows(row_gid, group_count, exec);
-
-    if (membership != nullptr) {
-        save_membership(group_rows, *membership);
+    // single-buffer rolling implementation relies on — unless the caller's
+    // scope decided the groups already (`ExecutionScope`).
+    std::optional<GroupedRows> own;
+    if (grouped == nullptr) {
+        const auto row_gid_buf = make_owned_array<std::uint32_t>(rows);
+        const std::span<std::uint32_t> row_gid{row_gid_buf.get(), rows};
+        const std::size_t group_count =
+            assign_group_ids(group_columns, group_validity, rows, exec, row_gid);
+        own.emplace(build_grouped_rows(row_gid, group_count, exec));
+    } else if (grouped->rows.offsets.empty() || grouped->rows.offsets.back() != rows) {
+        return std::unexpected("window + by: the groups decided do not cover the rows");
     }
+    const GroupedRows& group_rows = own.has_value() ? *own : grouped->rows;
 
     // Every window kernel below — and the halo boundaries `build_window_tasks`
     // computes by binary search — reads each group's rows as a time-ascending
@@ -6015,6 +6023,9 @@ auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
 auto apply_guarded_update(Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
                           const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
+    if (!update.group_by().empty()) {
+        return grouped_guarded_update(std::move(input), update, scalars, externs, exec);
+    }
     // Order-dependent calls are evaluated over the full table (SPEC.md 5.3):
     // they run first (`place_update`), and the guarded fields read their
     // columns.
@@ -6079,6 +6090,8 @@ namespace {
                !expr_contains_aggregate_call(field.expr);
     });
 }
+
+}  // namespace
 
 /// Per-group update, over a grouping that has already been discovered: fields
 /// the native CSR protocols own are reduced and scattered by absolute row, and
@@ -6537,8 +6550,6 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
     return output;
 }
 
-}  // namespace
-
 auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& child,
                                   const TableRegistry& registry, const ScalarRegistry* scalars,
                                   const ExternRegistry* externs, const ExecutionContext& exec)
@@ -6669,8 +6680,8 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
 
 auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                           const std::vector<ir::ColumnRef>& group_by, const ScalarRegistry* scalars,
-                          const ExternRegistry* externs, const ExecutionContext& exec,
-                          GroupMembership* membership) -> std::expected<Table, std::string> {
+                          const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<Table, std::string> {
     if (!exec.operator_grain_policy.valid()) {
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
@@ -6689,15 +6700,12 @@ auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
     // Asked before the grouping is discovered, so a row-local clause never pays
     // for a group plan it would not read. `grouped_update_table_with_plan` asks
     // the same question again per staged field, where the plan already exists.
-    if (membership == nullptr && is_group_inert_update(fields)) {
+    if (is_group_inert_update(fields)) {
         return update_table(std::move(input), fields, scalars, externs, exec);
     }
     auto grouped = make_grouped_row_plan(input, group_by, exec);
     if (!grouped.has_value()) {
         return std::unexpected(std::move(grouped.error()));
-    }
-    if (membership != nullptr) {
-        save_membership(grouped->rows, *membership);
     }
     return grouped_update_table_with_plan(std::move(input), fields, group_by, *grouped, scalars,
                                           externs, exec);

@@ -1,0 +1,5 @@
+// SPEC.md 5.3: with `by`, a field that reads other rows reads its whole
+// group, and the guard picks which rows take it; a new column is null on
+// the rows it rejects.
+let t = Table { g = [1, 2, 1, 2], x = [1, 2, 3, 4] };
+t[where x > 1 update { s = sum(x), y = x * 2, l = lag(x, 1, default = 0) }, by g][order { x asc }];

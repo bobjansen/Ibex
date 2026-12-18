@@ -62,6 +62,7 @@
 #endif
 
 #include "decimal_ops.hpp"
+#include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
 #include "kernel_gather.hpp"
 #include "numeric_math.hpp"
@@ -4859,11 +4860,7 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
             const PoisonPtr& any = inputs != nullptr ? inputs : input.row_state.poisoned;
             return std::unexpected(operator_panic(any->sites.front()));
         }
-        std::vector<std::size_t> all(range.count);
-        for (std::size_t r = 0; r < all.size(); ++r) {
-            all[r] = r;
-        }
-        const std::vector<std::vector<std::size_t>> groups{std::move(all)};
+        const auto scope = ExecutionScope::whole(range.count);
         auto& validity = field->validity;
         std::map<PoisonRow, PanicSiteId> poisoned;
         // Under a `window` clause, its rolling calls take the clause's frame.
@@ -4872,7 +4869,7 @@ auto evaluate_field_carrying(const ir::Expr& expr, const Table& input, RowRange 
             clause = WindowClause{.nanos = ctx.window->count(), .aligned = ctx.window_aligned};
         }
         if (auto spread = spread_rows(
-                expr, input, groups, clause ? &*clause : nullptr, ctx,
+                expr, input, scope, clause ? &*clause : nullptr, ctx,
                 [&](std::size_t row) { return validity.has_value() && !(*validity)[row]; },
                 poisoned);
             !spread) {

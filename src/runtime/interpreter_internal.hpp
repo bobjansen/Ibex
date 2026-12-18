@@ -2033,15 +2033,14 @@ struct RollingBounds {
 [[nodiscard]] auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                                 const ScalarRegistry* scalars, const ExternRegistry* externs,
                                 const ExecutionContext& exec) -> std::expected<Table, std::string>;
-/// Optional snapshot of the value kernel's grouping, in source row order.
-/// Only consumers that propagate poison request it.
-using GroupMembership = std::vector<std::vector<std::size_t>>;
+/// A grouping decided once, and the scope that holds it (`execution_scope.hpp`).
+struct GroupedRowPlan;
+class ExecutionScope;
 
 [[nodiscard]] auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                                         const std::vector<ir::ColumnRef>& group_by,
                                         const ScalarRegistry* scalars,
-                                        const ExternRegistry* externs, const ExecutionContext& exec,
-                                        GroupMembership* membership = nullptr)
+                                        const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<Table, std::string>;
 [[nodiscard]] auto windowed_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
                                          ir::Duration duration, const ScalarRegistry* scalars,
@@ -2052,7 +2051,7 @@ using GroupMembership = std::vector<std::vector<std::size_t>>;
     Table input, const std::vector<ir::FieldSpec>& fields, ir::Duration duration,
     const std::vector<ir::ColumnRef>& group_by, const ScalarRegistry* scalars,
     const ExternRegistry* externs, const ExecutionContext& exec, bool aligned = false,
-    GroupMembership* membership = nullptr) -> std::expected<Table, std::string>;
+    const GroupedRowPlan* grouped = nullptr) -> std::expected<Table, std::string>;
 [[nodiscard]] auto apply_guarded_update(Table input, const ir::UpdateNode& update,
                                         const ScalarRegistry* scalars,
                                         const ExternRegistry* externs, const ExecutionContext& exec)
@@ -2271,10 +2270,12 @@ struct PlacedUpdate {
                                 const ScalarRegistry* scalars, const ExternRegistry* externs)
     -> PlacedUpdate;
 /// `stages` computed over every row of `input`, in order, as fields that
-/// carry their poison, per group of `update`'s keys.
+/// carry their poison, per group of `update`'s keys: of `scope` if given
+/// (the groups an enclosing update decided), else as `input` holds them.
 [[nodiscard]] auto run_stages(const Table& input, const ir::UpdateNode& update,
                               std::vector<ir::FieldSpec> stages, const ScalarRegistry* scalars,
-                              const ExternRegistry* externs, const ExecutionContext& exec)
+                              const ExternRegistry* externs, const ExecutionContext& exec,
+                              const ExecutionScope* scope = nullptr)
     -> std::expected<Table, std::string>;
 /// `table` without the columns named in `hidden`.
 [[nodiscard]] auto drop_hidden_columns(const Table& table, const std::vector<std::string>& hidden)
@@ -2286,14 +2287,14 @@ struct WindowClause {
 };
 /// Rule P5 for `ir::FieldPoisonRule::Spread` (poison_update.cpp): the rows
 /// of `input` (each with the panic it takes) whose value of `expr` reads a
-/// poisoned row through an aggregate (its group, one of `groups`) or a
-/// rolling call (its window: per call, else `clause`, else the group); and,
+/// poisoned row through an aggregate (its partition of `scope`) or a
+/// rolling call (its window: per call, else `clause`, else the partition); and,
 /// where `null_at` says the result is null, the rows its other inputs
 /// poison. Added to `out`. A call's arguments are evaluated as any field
 /// (`evaluate_field_carrying`), and the call reads their poison.
 [[nodiscard]] auto spread_rows(const ir::Expr& expr, const Table& input,
-                               const std::vector<std::vector<std::size_t>>& groups,
-                               const WindowClause* clause, const ColumnEvalCtx& ctx,
+                               const ExecutionScope& scope, const WindowClause* clause,
+                               const ColumnEvalCtx& ctx,
                                const std::function<bool(std::size_t)>& null_at,
                                std::map<PoisonRow, PanicSiteId>& out)
     -> std::expected<void, std::string>;
@@ -2311,11 +2312,21 @@ struct WindowClause {
 /// (SPEC.md 7.1, 1b.3; poison_update.cpp): its fields run
 /// one at a time, row-local ones as an ungrouped update, which carries
 /// poison, and the rest over the input with its poison set aside, then rule
-/// P5 per group. A poisoned key is collected.
+/// P5 per group. A poisoned key is collected. The groups are decided once,
+/// as it is entered (an `ExecutionScope`), or taken from `entered`.
 [[nodiscard]] auto grouped_update_carrying_poison(Table input, const ir::UpdateNode& update,
                                                   const ScalarRegistry* scalars,
                                                   const ExternRegistry* externs,
-                                                  const ExecutionContext& exec)
+                                                  const ExecutionContext& exec,
+                                                  const ExecutionScope* entered = nullptr)
+    -> std::expected<Table, std::string>;
+/// A guarded update with `by` (SPEC.md 5.3; poison_update.cpp): what reads
+/// other rows, in the guard and the fields, over its whole group, ahead; the
+/// rest as an ungrouped guarded update.
+[[nodiscard]] auto grouped_guarded_update(Table input, const ir::UpdateNode& update,
+                                          const ScalarRegistry* scalars,
+                                          const ExternRegistry* externs,
+                                          const ExecutionContext& exec)
     -> std::expected<Table, std::string>;
 [[nodiscard]] auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_lag,
                                         const ScalarRegistry* scalars,

@@ -2013,9 +2013,11 @@ a clause-leading `where … update` is a runtime row guard, while a `where` insi
 a `map { ... }` body filters expansions at compile time.
 
 *Current implementation status:* the guarded update supports plain field
-assignments (including non-row-local fields like `lag`/`rolling_*`). Combining a
-guard with `by` (grouped), tuple-LHS fields, or the `update = expr` merge form is
-not yet implemented and is a compile/run error.
+assignments (including non-row-local fields like `lag`/`rolling_*`) and `by`:
+the groups are decided once, from the input, and what reads other rows — in the
+guard or a field — reads its whole group. Combining a guard with `window`,
+tuple-LHS fields, or the `update = expr` merge form is not yet implemented and
+is a compile/run error.
 
 **`update = expr`**
 

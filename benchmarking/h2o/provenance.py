@@ -42,6 +42,20 @@ def require_release(build, root=ROOT):
         raise ValueError("build directory belongs to a different checkout")
 
 
+def describe_changes(before, after, prefix=""):
+    """Name changed provenance fields, including removed and added fields."""
+    for key in sorted(before.keys() | after.keys()):
+        path = f"{prefix}.{key}" if prefix else key
+        if key not in before:
+            yield f"{path}: added {after[key]!r}"
+        elif key not in after:
+            yield f"{path}: removed {before[key]!r}"
+        elif isinstance(before[key], dict) and isinstance(after[key], dict):
+            yield from describe_changes(before[key], after[key], path)
+        elif before[key] != after[key]:
+            yield f"{path}: {before[key]!r} -> {after[key]!r}"
+
+
 def verify(build, root=ROOT):
     build = build.resolve()
     require_release(build, root)
@@ -89,8 +103,12 @@ def main():
         record["versions"] = {name: importlib.metadata.version(name)
                               for name in ("polars", "duckdb", "numpy", "pyarrow", "pandas")}
         record["versions"]["python"] = sys.version
-    if args.compare and record != json.loads(args.compare.read_text()):
-        raise ValueError("benchmark executable, harness, or package versions changed during the run")
+    if args.compare:
+        before = json.loads(args.compare.read_text())
+        changes = list(describe_changes(before, record))
+        if changes:
+            raise SystemExit("benchmark provenance changed during the run:\n  " +
+                             "\n  ".join(changes))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(record, indent=2) + "\n")

@@ -7,7 +7,7 @@
 The questions, generators and schemas follow the maintained fork of the h2oai
 db-benchmark (duckdblabs/db-benchmark @ 3b074bc319). This is a resident-input
 adaptation: upstream Polars scans IPC, while this harness loads DataFrames.
-All-null sums are explicitly aligned to SQL/Ibex null semantics.
+Ibex and Polars explicitly return SQL null for all-null sums.
 
   * data comes from the upstream R generators, vendored unmodified in
     datagen/ (see gen_data.sh);
@@ -84,39 +84,47 @@ NULL_TOKEN = os.environ.get("H2O_NULL_TOKEN", "")
 
 def groupby_questions(nas: bool):
     import polars as pl
-    # SQL/Ibex sum returns null for an all-null group; Polars defaults to zero.
+    # A nullable group can have no observations. Even on clean inputs a
+    # singleton has no sample deviation and a constant has no correlation.
+    fallback = ", default = null" if nas else ""
+    # Match SQL's null for an all-null sum. Both Ibex and Polars default to zero.
+    def ibex_sum(name):
+        if not nas:
+            return f"sum({name})"
+        return f"case {{ count({name}) > 0 => sum({name}), else => null }}"
+
     def total(name):
         return pl.when(pl.col(name).count() > 0).then(pl.col(name).sum()).otherwise(None).alias(name)
     nn = lambda *cols: ("filter " + " && ".join(f"is_not_null({c})" for c in cols) + ", ") if nas else ""
     return [
         ("q1", "sum v1 by id1", ["v1"],
-         "x[select { v1 = sum(v1) }, by id1]",
+         f"x[select {{ v1 = {ibex_sum('v1')} }}, by id1]",
          lambda x: x.group_by("id1").agg(total("v1")),
          "SELECT id1, sum(v1) AS v1 FROM x GROUP BY id1"),
         ("q2", "sum v1 by id1:id2", ["v1"],
-         "x[select { v1 = sum(v1) }, by { id1, id2 }]",
+         f"x[select {{ v1 = {ibex_sum('v1')} }}, by {{ id1, id2 }}]",
          lambda x: x.group_by(["id1", "id2"]).agg(total("v1")),
          "SELECT id1, id2, sum(v1) AS v1 FROM x GROUP BY id1, id2"),
         ("q3", "sum v1 mean v3 by id3", ["v1", "v3"],
-         "x[select { v1 = sum(v1), v3 = mean(v3) }, by id3]",
+         f"x[select {{ v1 = {ibex_sum('v1')}, v3 = mean(v3{fallback}) }}, by id3]",
          lambda x: x.group_by("id3").agg(total("v1"), pl.mean("v3")),
          "SELECT id3, sum(v1) AS v1, avg(v3) AS v3 FROM x GROUP BY id3"),
         ("q4", "mean v1:v3 by id4", ["v1", "v2", "v3"],
-         "x[select { v1 = mean(v1), v2 = mean(v2), v3 = mean(v3) }, by id4]",
+         f"x[select {{ v1 = mean(v1{fallback}), v2 = mean(v2{fallback}), v3 = mean(v3{fallback}) }}, by id4]",
          lambda x: x.group_by("id4").agg(pl.mean("v1"), pl.mean("v2"), pl.mean("v3")),
          "SELECT id4, avg(v1) AS v1, avg(v2) AS v2, avg(v3) AS v3 FROM x GROUP BY id4"),
         ("q5", "sum v1:v3 by id6", ["v1", "v2", "v3"],
-         "x[select { v1 = sum(v1), v2 = sum(v2), v3 = sum(v3) }, by id6]",
+         f"x[select {{ v1 = {ibex_sum('v1')}, v2 = {ibex_sum('v2')}, v3 = {ibex_sum('v3')} }}, by id6]",
          lambda x: x.group_by("id6").agg(total("v1"), total("v2"), total("v3")),
          "SELECT id6, sum(v1) AS v1, sum(v2) AS v2, sum(v3) AS v3 FROM x GROUP BY id6"),
         ("q6", "median v3 sd v3 by id4 id5", ["median_v3", "sd_v3"],
-         "x[select { median_v3 = median(v3), sd_v3 = std(v3) }, by { id4, id5 }]",
+         f"x[select {{ median_v3 = median(v3{fallback}), sd_v3 = std(v3, default = null) }}, by {{ id4, id5 }}]",
          lambda x: x.group_by(["id4", "id5"]).agg(pl.median("v3").alias("median_v3"),
                                                   pl.std("v3").alias("sd_v3")),
          "SELECT id4, id5, quantile_cont(v3, 0.5) AS median_v3, stddev(v3) AS sd_v3 "
          "FROM x GROUP BY id4, id5"),
         ("q7", "max v1 - min v2 by id3", ["range_v1_v2"],
-         "x[select { range_v1_v2 = max(v1) - min(v2) }, by id3]",
+         f"x[select {{ range_v1_v2 = max(v1{fallback}) - min(v2{fallback}) }}, by id3]",
          lambda x: x.group_by("id3").agg((pl.max("v1") - pl.min("v2")).alias("range_v1_v2")),
          "SELECT id3, max(v1) - min(v2) AS range_v1_v2 FROM x GROUP BY id3"),
         ("q8", "largest two v3 by id6", ["largest2_v3"],
@@ -125,11 +133,11 @@ def groupby_questions(nas: bool):
                      .agg(pl.col("v3").top_k(2).alias("largest2_v3")).explode("largest2_v3")),
          "SELECT id6, unnest(max(v3, 2)) AS largest2_v3 FROM x WHERE v3 IS NOT NULL GROUP BY id6"),
         ("q9", "regression v1 v2 by id2 id4", ["r2"],
-         "x[select { r2 = corr(v1, v2) }, by { id2, id4 }][update { r2 = r2 * r2 }]",
+         "x[select { r2 = corr(v1, v2, default = null) }, by { id2, id4 }][update { r2 = r2 * r2 }]",
          lambda x: x.group_by(["id2", "id4"]).agg((pl.corr("v1", "v2") ** 2).alias("r2")),
          "SELECT id2, id4, pow(corr(v1, v2), 2) AS r2 FROM x GROUP BY id2, id4"),
         ("q10", "sum v3 count by id1:id6", ["v3", "count"],
-         "x[select { v3 = sum(v3), count = count() }, by { id1, id2, id3, id4, id5, id6 }]",
+         f"x[select {{ v3 = {ibex_sum('v3')}, count = count() }}, by {{ id1, id2, id3, id4, id5, id6 }}]",
          lambda x: x.group_by(["id1", "id2", "id3", "id4", "id5", "id6"])
                     .agg(total("v3"), pl.len().alias("count")),
          "SELECT id1, id2, id3, id4, id5, id6, sum(v3) AS v3, count(*) AS count "
@@ -209,9 +217,16 @@ def ibex_run(data: str, task: str, nas: bool, wanted: list[str], warmup: int, it
     tables = {"x": DATA_DIR / f"{data}.csv"} if task == "groupby" else join_tables(data)
     cats = ({"x": "id1,id2,id3"} if task == "groupby" else
             {"x": "id4,id5,id6", "small": "id4", "medium": "id4,id5", "big": "id4,id5,id6"})
+    # Check the generator's zero-NA contract once, outside the timed queries.
+    schema = ""
+    if task == "groupby" and not nas:
+        schema = (" as { id1: String, id2: String, id3: String, id4: Int64, id5: Int64, "
+                  "id6: Int64, v1: Int64, v2: Int64, v3: Float64 }")
+    # A bare let may defer execution until the untimed answer checks.
+    # Materialize inputs here and each answer inside its timing interval.
     loads = ['import "csv";'] + [
-        f'let {k} = csv::read("{p}", nulls = ["{NULL_TOKEN or "<empty>"}"], schema = "'
-        + ",".join(f"{c}:cat" for c in cats[k].split(",")) + '");'
+        f'let {k} = collect(csv::read("{p}", nulls = ["{NULL_TOKEN or "<empty>"}"], schema = "'
+        + ",".join(f"{c}:cat" for c in cats[k].split(",")) + '")' + schema + ');'
         for k, p in tables.items()]
     questions = [q for q in questions_for(task, nas) if not wanted or q[0] in wanted]
     results = []
@@ -241,7 +256,7 @@ def ibex_run(data: str, task: str, nas: bool, wanted: list[str], warmup: int, it
                     script = []
                     for _ in range(warmup + iters):
                         script += [":timing off", "let ans = x[head 0];", ":timing on",
-                                   f"let ans = {ibex_q};", ":timing off"]
+                                   f"let ans = collect({ibex_q});", ":timing off"]
                     script += [f'csv::write(ans[select {{ {sums}, n = count() }}], "{chk_path}");',
                                f'csv::write(ans[select {{ {", ".join(fields)} }}], "{answer_path}");']
                     with PipeCapture(answer_path, task, qid, full, live=True) as capture:

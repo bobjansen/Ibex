@@ -19,13 +19,15 @@ where Ibex is known to be weak.
 | q3 | sum v1 mean v3 by id3 | `x[select { v1 = sum(v1), v3 = mean(v3) }, by id3]` |
 | q4 | mean v1:v3 by id4 | `x[select { v1 = mean(v1), v2 = mean(v2), v3 = mean(v3) }, by id4]` |
 | q5 | sum v1:v3 by id6 | `x[select { v1 = sum(v1), v2 = sum(v2), v3 = sum(v3) }, by id6]` |
-| q6 | median v3 sd v3 by id4 id5 | `x[select { median_v3 = median(v3), sd_v3 = std(v3) }, by { id4, id5 }]` |
+| q6 | median v3 sd v3 by id4 id5 | `x[select { median_v3 = median(v3), sd_v3 = std(v3, default = null) }, by { id4, id5 }]` |
 | q7 | max v1 - min v2 by id3 | `x[select { range_v1_v2 = max(v1) - min(v2) }, by id3]` |
 | q8 | largest two v3 by id6 | `x[order { v3 desc }, head 2, by id6][select { id6, largest2_v3 = v3 }]` |
-| q9 | regression v1 v2 by id2 id4 | `x[select { r2 = corr(v1, v2) }, by { id2, id4 }][update { r2 = r2 * r2 }]` |
+| q9 | regression v1 v2 by id2 id4 | `x[select { r2 = corr(v1, v2, default = null) }, by { id2, id4 }][update { r2 = r2 * r2 }]` |
 | q10 | sum v3 count by id1:id6 | `x[select { v3 = sum(v3), count = count() }, by { id1, …, id6 }]` |
 
-With NAs, q8 adds `filter is_not_null(v3)`, as upstream's solutions do. q9's
+The table shows the zero-NA queries. Ibex checks their non-null schema at
+load time. With NAs, means, medians and extrema use `default = null`, and
+q8 adds `filter is_not_null(v3)`, as upstream's solutions do. q9's
 `corr` skips any row where either side is null, as the other engines' does.
 The full query text is in `run.py`.
 
@@ -52,9 +54,10 @@ columns.
   path. These choices are recorded in each result's configuration.
 - **Explicit null semantics.** Upstream CSV empty fields are null in all
   readers, including categorical keys. Bounded fixtures use a named null token
-  so that valid empty string keys can also be tested. Polars sums explicitly
-  return null for an all-null group, matching Ibex and DuckDB; upstream's bare
-  Polars sum returns zero in that case. This work is included in timing.
+  so that valid empty string keys can also be tested. Ibex and Polars both
+  sum an all-null group to zero by default. To match DuckDB, the nullable
+  Ibex queries use `case { count(v) > 0 => sum(v), else => null }` and Polars
+  applies the same condition. This work is included in timing.
 - **Groupby string keys are Categorical in Ibex too.** Upstream casts `id1`,
   `id2` and `id3` to Categorical for Polars after loading, outside the timed
   section. Ibex is given the same instruction in its own syntax,
@@ -68,7 +71,9 @@ columns.
   released before starting the next iteration's clock. Ibex's parent waits for
   complete answer validation before sending the next question. Each
   question is timed for 1 warmup and 5 timed iterations, and the result is
-  fully materialised: an Ibex `let`, a Polars `DataFrame`, a DuckDB TEMP table.
+  fully materialised in an Ibex table, a Polars `DataFrame` or a DuckDB TEMP
+  table. Ibex calls `collect` on each input before timing and on the query
+  inside the timed interval. A bare `let` can defer execution until validation.
   We report the minimum, with the median in the TSV.
 - **Full bounded answers before timing.** All questions run on deterministic
   768-row fixtures at one and two cores (one core for a single-core run).

@@ -4951,6 +4951,11 @@ auto try_fused_literal_guard(const Table& input, const ir::UpdateNode& update,
 
 namespace {
 
+auto guarded_update_is_parallel(const ExecutionContext& exec, std::size_t rows) -> bool {
+    return exec.can_fan_out() && !on_worker_pool_thread() && rows >= exec.parallel_min_rows &&
+           exec.compute_budget() >= 2 && process_worker_pool().size() >= 2;
+}
+
 /// The fused path of `apply_guarded_update` for Float64 fields the block tree
 /// computes: `where g update { y = f, ... }` evaluated a block of rows at a
 /// time, the guard for the block, then each value tree into its output, then
@@ -5267,9 +5272,7 @@ auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
     // selecting pays only when the rows are split across workers.
     // The budget is checked before the pool, so a serial query never creates
     // the pool just to ask its size.
-    const bool parallel = exec.can_fan_out() && !on_worker_pool_thread() &&
-                          n >= exec.parallel_min_rows && exec.compute_budget() >= 2 &&
-                          process_worker_pool().size() >= 2;
+    const bool parallel = guarded_update_is_parallel(exec, n);
 
     // `where x <op> c update { y = v }` -- a column compared with a literal,
     // a literal assigned -- over null-free columns of one numeric type: no
@@ -6062,6 +6065,26 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     if (!update.group_by().empty()) {
         return grouped_guarded_update(std::move(input), update, scalars, externs, exec);
     }
+    // A native shift can read the original row positions directly while
+    // applying the guard. This executes the same full-input read as the
+    // staged path without writing the shift to a temporary column.
+    if (update.fields().size() == 1 && update.tuple_fields().empty() && update.guard() != nullptr &&
+        input.row_state.empty()) {
+        const auto& field = update.fields().front();
+        const auto* call = std::get_if<ir::CallExpr>(&field.expr.node);
+        if (call != nullptr && (call->callee == "lag" || call->callee == "lead") &&
+            call->args.size() == 2 && call->named_args.empty() && !field.carry_poison &&
+            field.collect_first.empty() && ir::evaluation_needs(*update.guard()).row_local() &&
+            !ir::contains_panic(*update.guard()) && !expr_calls_extern(*update.guard(), externs) &&
+            input_poison(*update.guard(), input, RowRange::whole(input.rows())) == nullptr) {
+            if (auto fused = try_fused_guarded_tree(input, update, scalars, exec,
+                                                    guarded_update_is_parallel(exec, input.rows()));
+                fused.has_value()) {
+                return std::move(*fused);
+            }
+        }
+    }
+
     // What reads other rows is evaluated over the full table (SPEC.md 5.3):
     // it runs first (`place_update`), and the guard and fields read its
     // columns.

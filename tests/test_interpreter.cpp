@@ -11516,6 +11516,14 @@ TEST_CASE("guarded update computes its guard per block, lag and lead included",
              const auto s = at(r, -2);
              return s ? std::optional(price[r] - price[*s]) : std::nullopt;
          }},
+        {"t[where price > 600.0 update { y = lead(price, 1) }];", "y",
+         [&](std::size_t r) -> std::optional<double> {
+             const auto s = at(r, 1);
+             if (!hot(r)) {
+                 return y[r];
+             }
+             return s ? std::optional(price[*s]) : std::nullopt;
+         }},
         {"t[where price > 600.0 update { z = lead(price, 1) + 1.0 }];", "z",
          [&](std::size_t r) -> std::optional<double> {
              const auto s = at(r, 1);

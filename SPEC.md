@@ -3168,13 +3168,19 @@ let result = outer[filter price > threshold];
 ### 6.5 Field-List Name Binding
 
 In `select` and `update` field lists, the left-hand side of `=` introduces a
-new column name. This name is **not** in scope within the same field list:
+new column name. This name is in scope within the same field list, left to
+right, so the below is valid
 
 ```
-trades[select { x = price * 2, y = x + 1 }]  // ERROR: 'x' not in scope
+trades[select { x = price * 2, y = x + 1 }]
 ```
 
-To reference a computed column, use a separate block or `let` binding.
+but the reverse order is not:
+
+```
+// error: update: column 'x' not found in input
+trades[select { y = x + 1, x = price * 2 }]
+```
 
 ### 6.6 Static Validation of Column References
 

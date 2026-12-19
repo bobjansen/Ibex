@@ -399,6 +399,12 @@ DuckDB, DataFusion, ClickHouse, and SQLite workers skip the Ibex build entirely.
 Downloaded per-engine slices live in a run-specific directory so an interrupted
 run cannot accidentally reuse a result file from an earlier sweep.
 
+When retrying a failed website scaling fleet, run the Polars (`python`) and
+DuckDB workers first. Wait for both to pass their final provenance checks and
+upload their final CSVs and correctness archives before launching Ibex. Use
+the same commit, pinned Python, and sweep settings for all three workers, and
+run the fleet answer checks before accepting the combined results.
+
 Engine groups (each = one instance):
 
 | `--engines` token | Frameworks produced |

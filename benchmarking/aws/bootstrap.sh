@@ -1700,6 +1700,17 @@ trap finish EXIT
   done ) &
 UPLOADER_PID=$!
 
+# Keep the scaling runner off Ubuntu's system Python. Apt can replace that
+# executable in place during a sweep, even when its version number stays the
+# same. Resolve the project environment once before recording provenance.
+export UV_PYTHON=3.14.8
+export UV_MANAGED_PYTHON=1
+export UV_PROJECT_ENVIRONMENT=/ibex/.venv-scale
+uv sync --locked --project /ibex
+export UV_NO_SYNC=1
+export PATH="$UV_PROJECT_ENVIRONMENT/bin:$PATH"
+python3 -VV
+
 IBEX_ROOT=/ibex BUILD_DIR=/ibex/build-release \
     bash run_scale_suite.sh \
         --sizes "${IBEX_SIZES}" \

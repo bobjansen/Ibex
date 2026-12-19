@@ -61,7 +61,13 @@ target_compile_options(ibex_compiler_options
             -Wformat=2
         >
         $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-deprecated-builtins>
+        # GCC 13 at -O3 reports moving a Table into an ExternValue
+        # (std::variant<Table, ..., shared_ptr<Resource>>) as a maybe-uninitialized
+        # shared_ptr in the variant's destructor: a false positive in the STL, like
+        # the null dereference above. Clang's -Wuninitialized and the sanitizer
+        # builds still check real uninitialized reads.
         $<$<CXX_COMPILER_ID:GNU>:-Wno-null-dereference>
+        $<$<CXX_COMPILER_ID:GNU>:-Wno-maybe-uninitialized>
         $<$<CXX_COMPILER_ID:MSVC>:
             /W4
             /permissive-

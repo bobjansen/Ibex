@@ -1,0 +1,7 @@
+// A program whose last statement is a scalar gives that scalar. Its reads run
+// only where the expression reaches them: the `else` would panic.
+let t = Table { x = [1, 2, 3], s = ["a", "b", "c"] };
+let n = scalar(t[filter x == 2], x);
+t[filter x > 1];
+n * 10;
+`${scalar(t[filter x == 3], s)}:${n}:${case { n == 2 => scalar(t[filter x == 1], x), else => scalar(t[filter x > 5], x, default = panic("unreached")) }}`;

@@ -1,0 +1,5 @@
+// As panic_filter_rolling_after_maybe_row, with the row's place unknown
+// after a sort on its poisoned key: the frames depend on where it is.
+let t = Table { x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x } }];
+z[order { y }][filter rolling_sum(x, 2) == 6][select { x }];

@@ -1,0 +1,5 @@
+// As panic_filter_scalar_call, the row decided by a conjunct and a
+// cast, and fused with tail.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter abs(y) > 0 && x != 2][filter sqrt(Float64(y)) > 0][tail 1][select { x }];

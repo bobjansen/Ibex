@@ -1,0 +1,7 @@
+// p is poisoned at x == 5. head, tail and top-k keep only rows before or
+// after it, so nothing is collected.
+let t = Table { x = [1, 2, 3, 4, 5, 6, 7, 8], g = [1, 2, 1, 2, 1, 2, 1, 2] };
+let p = t[update { p = case { x == 5 => panic("x is 5"), else => x * 10 } }];
+
+rbind(p[head 4], p[tail 3], p[order { x desc }, head 2], p[order { x }, head 2, by g],
+      p[filter x > 5, head 1]);

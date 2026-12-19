@@ -1,0 +1,4 @@
+// A panic in the argument itself poisons its row of the argument, and each
+// call carries it to the rows of its group that read it; group 2 reads none.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] };
+t[update { y = x * 10, cs = cumsum(case { x == 2 => panic("in argument"), else => y }), ld = lead(case { x == 2 => panic("in argument"), else => y }, 1, default = 0) }, by g][filter g == 2][select { x, cs, ld }][order { x asc }];

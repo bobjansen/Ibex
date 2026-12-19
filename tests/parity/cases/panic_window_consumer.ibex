@@ -1,0 +1,10 @@
+// A window clause's field carries the poison of the rows in each row's
+// window whatever reads it later (SPEC.md 7.1, "Windows"). The windows of
+// x >= 4 (2ns, x - 2ns excluded) do not hold x == 2; the filter keeps only
+// those rows before the nested ordered call reads `m`. The update collected
+// `r` when a later operator read `m` this way.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4, 5, 6], x = [1, 2, 3, 4, 5, 6] }, "ts")
+    [update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }];
+
+t[window 2ns, update { m = sum(r) }][filter x >= 4]
+    [update { k = lag(m, 1, default = 0) + 1 }][select { x, m, k }];

@@ -4,4 +4,4 @@ extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";
 // parquet_coalesced_units_check.ibex). A unit decoded from the wrong groups
 // drops or repeats rows, which moves every total.
 let fact = parquet::read("tests/data/parquet_coalesced_units_out.parquet");
-fact[select { rows = count(), id_total = sum(id), id_hi = max(id), x_total = sum(x) }];
+fact[select { rows = count(), id_total = sum(id), id_hi = max(id, default = null), x_total = sum(x) }];

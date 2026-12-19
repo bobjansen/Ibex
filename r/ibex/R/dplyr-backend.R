@@ -867,7 +867,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (any(!arg_names %in% allowed_named)) ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
         if (value$nullable && !na_rm) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `na.rm = TRUE` for native execution."), expr)
         type <- if (fn == "mean") "Float64" else value$type
-        return(ibex_expr_result(paste0(fn, "(", value$code, ")"), type, TRUE, TRUE, value$refs))
+        # Every one but the total `sum` can have no answer (an empty group, or
+        # one with nothing present); R's answer there is a missing value.
+        fallback <- if (fn == "sum") "" else ", default = null"
+        return(ibex_expr_result(paste0(fn, "(", value$code, fallback, ")"), type, TRUE, TRUE, value$refs))
     }
 
     translated <- lapply(args, function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate))

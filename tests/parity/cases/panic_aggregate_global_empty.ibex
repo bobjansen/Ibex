@@ -1,0 +1,5 @@
+// A global aggregate is one group even when a filter leaves nothing (SPEC.md
+// 7.1), also when a column it sums may carry a `panic`: sums over no values
+// are 0. The carrying aggregate once gave no row at all.
+let t = Table { g = [1, 1, 2], v = [1, 2, 3], w = [10, 20, 30] };
+t[update { p = case { v == 3 => panic("p"), else => w } }][filter v > 100][select { s = sum(w), n = count(), q = sum(p) }];

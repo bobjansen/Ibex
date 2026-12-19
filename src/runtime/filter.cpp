@@ -13,8 +13,11 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
+#include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/morsel.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/worker_pool.hpp>
@@ -94,9 +97,150 @@ auto merge_validity(const ValidityBitmap* a, std::size_t a_off, const ValidityBi
     return out;
 }
 
+namespace {
+
+/// The rows of `values[0, n)` that are not 0, as a validity bitmap; nullopt
+/// when none is 0. A branch-free scan first, so a divisor without zeros costs
+/// one vectorized pass; the bitmap is then built a word at a time.
+template <typename T>
+auto nonzero_rows(const T* values, std::size_t n) -> std::optional<ValidityBitmap> {
+    std::uint8_t any_zero = 0;
+    for (std::size_t row = 0; row < n; ++row) {
+        any_zero |= static_cast<std::uint8_t>(values[row] == 0);
+    }
+    if (any_zero == 0) {
+        return std::nullopt;
+    }
+    ValidityBitmap bitmap(n, true);
+    auto* words = bitmap.words_data();
+    for (std::size_t base = 0; base < n; base += 64) {
+        const std::size_t count = std::min<std::size_t>(64, n - base);
+        std::uint64_t word = 0;
+        for (std::size_t bit = 0; bit < count; ++bit) {
+            word |= static_cast<std::uint64_t>(values[base + bit] != 0) << bit;
+        }
+        words[base / 64] = word;
+    }
+    return bitmap;
+}
+
+/// Integer `x % 0` has no value: it is null (SPEC.md §3, Arithmetic Type Rules), as in Polars.
+/// Clears, in `validity` (dense, `n` rows), every row where `divisor` (read
+/// from `divisor_off`) is 0, when the division is an integer one
+/// (`integer_result`): a float `%` is `fmod`, whose zero divisor gives NaN.
+void clear_zero_divisors(std::optional<ValidityBitmap>& validity, bool integer_result,
+                         const ColumnValue& divisor, std::size_t divisor_off, std::size_t n) {
+    const auto* ints = std::get_if<Column<std::int64_t>>(&divisor);
+    if (!integer_result || ints == nullptr) {
+        return;
+    }
+    auto nonzero = ::ibex::runtime::nonzero_rows(*ints, divisor_off, n);
+    if (!nonzero.has_value()) {
+        return;
+    }
+    if (!validity.has_value()) {
+        validity = std::move(nonzero);
+        return;
+    }
+    validity = merge_validity(&*validity, 0, &*nonzero, 0, n);
+}
+
+/// The type of `expr`'s value, read from its shape and its inputs' types
+/// without evaluating it: literals, columns, scalar bindings, arithmetic and
+/// built-in calls (through each built-in's `infer`). nullopt when the shape
+/// does not say (an extern call, a column of another type).
+// NOLINTNEXTLINE(misc-no-recursion)
+auto shape_type(const ir::Expr& expr, const PredicateInput& input, const ScalarRegistry* scalars)
+    -> std::optional<ExprType> {
+    const auto of_value = [](const auto& value) -> std::optional<ExprType> {
+        if (std::holds_alternative<std::int64_t>(value)) {
+            return ExprType::Int;
+        }
+        if (std::holds_alternative<double>(value)) {
+            return ExprType::Double;
+        }
+        if (std::holds_alternative<bool>(value)) {
+            return ExprType::Bool;
+        }
+        return std::nullopt;
+    };
+    if (const auto* literal = std::get_if<ir::Literal>(&expr.node)) {
+        return of_value(literal->value);
+    }
+    if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {
+        if (ref->lexical) {
+            if (scalars == nullptr) {
+                return std::nullopt;
+            }
+            const auto it = scalars->find(ref->name);
+            return it == scalars->end() ? std::nullopt : of_value(it->second);
+        }
+        const auto* entry = input.find(ref->name);
+        if (entry == nullptr) {
+            return std::nullopt;
+        }
+        if (std::holds_alternative<Column<std::int64_t>>(*entry->column)) {
+            return ExprType::Int;
+        }
+        if (std::holds_alternative<Column<double>>(*entry->column)) {
+            return ExprType::Double;
+        }
+        if (std::holds_alternative<Column<bool>>(*entry->column)) {
+            return ExprType::Bool;
+        }
+        return std::nullopt;
+    }
+    if (const auto* bin = std::get_if<ir::BinaryExpr>(&expr.node)) {
+        if (bin->op == ir::ArithmeticOp::Div) {
+            return ExprType::Double;  // `/` is a float division
+        }
+        const auto left = shape_type(*bin->left, input, scalars);
+        const auto right = shape_type(*bin->right, input, scalars);
+        if (left == ExprType::Double || right == ExprType::Double) {
+            return ExprType::Double;
+        }
+        if (left == ExprType::Int && right == ExprType::Int) {
+            return ExprType::Int;
+        }
+        return std::nullopt;
+    }
+    if (const auto* call = std::get_if<ir::CallExpr>(&expr.node)) {
+        const auto* fn = find_builtin(call->callee);
+        if (fn == nullptr || fn->infer == nullptr) {
+            return std::nullopt;
+        }
+        std::vector<ExprType> args;
+        args.reserve(call->args.size());
+        for (const auto& arg : call->args) {
+            const auto type = arg != nullptr ? shape_type(*arg, input, scalars) : std::nullopt;
+            if (!type.has_value()) {
+                return std::nullopt;
+            }
+            args.push_back(*type);
+        }
+        if (auto type = fn->infer(call->callee, args); type.has_value()) {
+            return *type;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+auto nonzero_rows(const Column<std::int64_t>& divisor, std::size_t offset, std::size_t n)
+    -> std::optional<ValidityBitmap> {
+    const IntegerView values = divisor.integer_view() + offset;
+    if (const auto* wide = values.wide_data()) {
+        return nonzero_rows(wide, n);
+    }
+    return nonzero_rows(static_cast<const std::int32_t*>(values.physical_data()), n);
+}
+
 // Collect the merged validity bitmap for all column refs in an ir::Expr.
-// Returns nullopt if no referenced column has a validity bitmap.
-auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, RowRange rows)
+// Returns nullopt if no referenced column has a validity bitmap. An integer
+// `%` adds the rows its divisor is 0 in (`clear_zero_divisors`).
+auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, RowRange rows,
+                           const ScalarRegistry* scalars, ZeroDivisorSearch search)
     -> std::optional<ValidityBitmap> {
     std::optional<ValidityBitmap> result;
     // `result` is already dense (offset 0); each newly merged table bitmap is
@@ -110,7 +254,8 @@ auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, Ro
     // plans it: row r is valid when its source row r -/+ k is in the table and
     // valid there. Any other shape is left to the generic walk.
     auto merge_shifted = [&](const ir::CallExpr& call) -> bool {
-        if ((call.callee != "lag" && call.callee != "lead") || call.args.size() != 2) {
+        if ((call.callee != "lag" && call.callee != "lead") || call.args.size() != 2 ||
+            !call.named_args.empty()) {
             return false;
         }
         const auto* ref = std::get_if<ir::ColumnRef>(&call.args[0]->node);
@@ -152,6 +297,98 @@ auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, Ro
         result = merge_validity(result ? &*result : nullptr, 0, &shifted, 0, rows.count);
         return true;
     };
+    // An operand of a `%` over the range. A chunk has no table, and a call
+    // needs one (`eval_value_vec`), so for a chunk the columns the operand
+    // reads are shared into a transient one; nothing is copied.
+    auto eval_operand = [&](const ir::Expr& operand) -> std::expected<ColResult, std::string> {
+        if (input.table() != nullptr) {
+            return eval_value_vec(operand, input, scalars, rows);
+        }
+        std::vector<ir::ColumnRef> refs;
+        ir::collect_expr_columns(operand, refs);
+        Table transient;
+        for (const auto& ref : refs) {
+            if (ref.lexical || transient.find_entry(ref.name) != nullptr) {
+                continue;
+            }
+            if (const auto* entry = input.find(ref.name)) {
+                transient.add_column_from(ref.name, *entry);
+            }
+        }
+        if (transient.columns.empty()) {
+            return eval_value_vec(operand, input, scalars, rows);
+        }
+        return eval_value_vec(operand, PredicateInput(transient), scalars, rows);
+    };
+    // A `%` whose divisor may be 0: where the divisor is 0 its kernel computed
+    // a placeholder; the row is null. Whether it is an integer division comes
+    // from the operands' types (`shape_type`), and the divisor is read
+    // where it already is (a column, a literal, a scalar binding); only a
+    // computed divisor, or an operand whose type the shape does not give, is
+    // evaluated over the range. That evaluation repeats work the kernel did,
+    // so it is the last resort: it doubled the cost of `(a * 3 + b) % (b + 1)`.
+    auto merge_nonzero = [&](std::optional<ValidityBitmap> nonzero) {
+        if (nonzero.has_value()) {
+            result = merge_validity(result ? &*result : nullptr, 0, &*nonzero, 0, rows.count);
+        }
+    };
+    // The rows where an integer division's `divisor` is 0, made null.
+    auto merge_divisor_zeros = [&](const ir::Expr& divisor) {
+        if (shape_type(divisor, input, scalars) == ExprType::Double) {
+            return;
+        }
+        const auto all_null = [&] { merge_nonzero(ValidityBitmap(rows.count, false)); };
+        if (const auto* literal = std::get_if<ir::Literal>(&divisor.node)) {
+            if (const auto* value = std::get_if<std::int64_t>(&literal->value);
+                value && *value == 0) {
+                all_null();
+            }
+            return;
+        }
+        if (const auto* ref = std::get_if<ir::ColumnRef>(&divisor.node)) {
+            if (ref->lexical && scalars != nullptr) {
+                if (const auto it = scalars->find(ref->name); it != scalars->end()) {
+                    if (const auto* value = std::get_if<std::int64_t>(&it->second);
+                        value && *value == 0) {
+                        all_null();
+                    }
+                    return;
+                }
+            } else if (const auto* entry = !ref->lexical ? input.find(ref->name) : nullptr) {
+                if (const auto* ints = std::get_if<Column<std::int64_t>>(entry->column.get())) {
+                    merge_nonzero(nonzero_rows(*ints, rows.begin, rows.count));
+                    return;
+                }
+            }
+        }
+        auto evaluated = eval_operand(divisor);
+        if (!evaluated.has_value()) {
+            return;
+        }
+        std::optional<ValidityBitmap> zeros;
+        clear_zero_divisors(zeros, true, deref_col(*evaluated), evaluated->offset, rows.count);
+        merge_nonzero(std::move(zeros));
+    };
+    auto merge_zero_divisors = [&](const ir::BinaryExpr& node) {
+        // A float operand makes it `fmod`, never null.
+        auto dividend = shape_type(*node.left, input, scalars);
+        if (!dividend.has_value()) {
+            auto lhs = eval_operand(*node.left);
+            if (lhs.has_value()) {
+                dividend = std::holds_alternative<Column<std::int64_t>>(deref_col(*lhs))
+                               ? ExprType::Int
+                               : ExprType::Double;
+            }
+        }
+        // Neither its shape nor an evaluation over the range gives the
+        // dividend's type (an extern call): take it as an integer, so a zero
+        // divisor's row is null rather than the kernel's placeholder 0. That
+        // is wrong only for a float dividend, whose `fmod` would give NaN.
+        if (dividend.has_value() && *dividend != ExprType::Int) {
+            return;
+        }
+        merge_divisor_zeros(*node.right);
+    };
     std::function<void(const ir::Expr&)> walk = [&](const ir::Expr& e) {
         std::visit(
             [&](const auto& node) {
@@ -167,12 +404,22 @@ auto collect_expr_validity(const ir::Expr& expr, const PredicateInput& input, Ro
                 } else if constexpr (std::is_same_v<T, ir::BinaryExpr>) {
                     walk(*node.left);
                     walk(*node.right);
+                    if (search.remainder && node.op == ir::ArithmeticOp::Mod &&
+                        !ir::divisor_never_zero(*node.right)) {
+                        merge_zero_divisors(node);
+                    }
                 } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
                     if (merge_shifted(node)) {
                         return;
                     }
                     for (const auto& arg : node.args)
                         walk(*arg);
+                    // Int64 only, and null where the divisor is 0, as `%`.
+                    if (search.floor && (node.callee == "floordiv" || node.callee == "floormod") &&
+                        node.args.size() == 2 && node.args[1] != nullptr &&
+                        !ir::divisor_never_zero(*node.args[1])) {
+                        merge_divisor_zeros(*node.args[1]);
+                    }
                 }
                 // ir::Literal — no column refs
             },
@@ -1218,7 +1465,6 @@ auto try_extract_numeric_arith_cmp_spec(const ir::CompareExpr& cmp, const Predic
     if (!lhs || !rhs) {
         return std::nullopt;
     }
-
     NumericArithCmpSpec spec{};
     spec.arith_op = bin->op;
     spec.cmp_op = op;
@@ -1338,12 +1584,25 @@ auto arith_eval(L lhs, R rhs) -> std::common_type_t<L, R> {
 
 namespace {
 
+/// Returns whether an integer `%` met a zero divisor (its rows are null; see
+/// `null_zero_divisor_rows`), found in the same pass: always false otherwise.
 template <ir::ArithmeticOp ArithOp, ir::CompareOp CmpOp, typename Lhs, typename Rhs, typename Lit>
-
 auto numeric_arith_cmp_mask(Lhs lhs, Rhs rhs, Lit lit, uint8_t* __restrict out, std::size_t n)
-    -> void {
-    for (std::size_t i = 0; i < n; ++i) {
-        out[i] = cmp_eval<CmpOp>(arith_eval<ArithOp>(lhs.value(i), rhs.value(i)), lit);
+    -> bool {
+    using Out = std::common_type_t<decltype(lhs.value(0)), decltype(rhs.value(0))>;
+    if constexpr (ArithOp == ir::ArithmeticOp::Mod && std::is_integral_v<Out>) {
+        std::uint8_t zero = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto divisor = rhs.value(i);
+            zero |= static_cast<std::uint8_t>(divisor == 0);
+            out[i] = cmp_eval<CmpOp>(arith_eval<ArithOp>(lhs.value(i), divisor), lit);
+        }
+        return zero != 0;
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = cmp_eval<CmpOp>(arith_eval<ArithOp>(lhs.value(i), rhs.value(i)), lit);
+        }
+        return false;
     }
 }
 
@@ -1354,27 +1613,22 @@ namespace {
 template <ir::ArithmeticOp ArithOp, typename Lhs, typename Rhs, typename Lit>
 
 auto dispatch_numeric_arith_cmp_op(ir::CompareOp cmp_op, Lhs lhs, Rhs rhs, Lit lit, uint8_t* out,
-                                   std::size_t n) -> void {
+                                   std::size_t n) -> bool {
     switch (cmp_op) {
         case ir::CompareOp::Eq:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Eq>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Eq>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Ne:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Ne>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Ne>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Lt:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Lt>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Lt>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Le:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Le>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Le>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Gt:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Gt>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Gt>(lhs, rhs, lit, out, n);
         case ir::CompareOp::Ge:
-            numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Ge>(lhs, rhs, lit, out, n);
-            break;
+            return numeric_arith_cmp_mask<ArithOp, ir::CompareOp::Ge>(lhs, rhs, lit, out, n);
     }
+    return false;
 }
 
 }  // namespace
@@ -1384,39 +1638,65 @@ namespace {
 template <typename Lhs, typename Rhs, typename Lit>
 
 auto dispatch_numeric_arith_op(ir::ArithmeticOp arith_op, ir::CompareOp cmp_op, Lhs lhs, Rhs rhs,
-                               Lit lit, uint8_t* out, std::size_t n) -> void {
+                               Lit lit, uint8_t* out, std::size_t n) -> bool {
     switch (arith_op) {
         case ir::ArithmeticOp::Add:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Add>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Add>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
         case ir::ArithmeticOp::Sub:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Sub>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Sub>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
         case ir::ArithmeticOp::Mul:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Mul>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Mul>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
         case ir::ArithmeticOp::Div:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Div>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Div>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
         case ir::ArithmeticOp::Mod:
-            dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Mod>(cmp_op, lhs, rhs, lit, out, n);
-            break;
+            return dispatch_numeric_arith_cmp_op<ir::ArithmeticOp::Mod>(cmp_op, lhs, rhs, lit, out,
+                                                                        n);
     }
+    return false;
 }
 
+/// Returns whether an integer `%` met a zero divisor.
 auto dispatch_numeric_arith_cmp_kernel(const NumericArithCmpSpec& spec, uint8_t* out, std::size_t n)
-    -> void {
+    -> bool {
+    bool zero_divisor = false;
     visit_numeric_operand(spec.lhs, [&](auto lhs) {
         visit_numeric_operand(spec.rhs, [&](auto rhs) {
             if (spec.lit_is_int) {
-                dispatch_numeric_arith_op(spec.arith_op, spec.cmp_op, lhs, rhs, spec.lit_i64, out,
-                                          n);
+                zero_divisor = dispatch_numeric_arith_op(spec.arith_op, spec.cmp_op, lhs, rhs,
+                                                         spec.lit_i64, out, n);
             } else {
-                dispatch_numeric_arith_op(spec.arith_op, spec.cmp_op, lhs, rhs, spec.lit_dbl, out,
-                                          n);
+                zero_divisor = dispatch_numeric_arith_op(spec.arith_op, spec.cmp_op, lhs, rhs,
+                                                         spec.lit_dbl, out, n);
             }
         });
     });
+    return zero_divisor;
+}
+
+/// An integer `x % 0` is null (SPEC.md §3, Arithmetic Type Rules), and so is
+/// its comparison: the rows of `mask` whose divisor is 0 are made null (3VL,
+/// so a `!` or `||` above sees a null, not a false). The kernel's value there
+/// compared the placeholder 0, which the null hides. The kernel reports
+/// whether it met a zero divisor (`zero_divisor`); only then is the validity
+/// built, so a divisor column without zeros costs nothing more.
+void null_zero_divisor_rows(const NumericArithCmpSpec& spec, bool zero_divisor, Mask& mask,
+                            std::size_t n) {
+    if (!zero_divisor) {
+        return;
+    }
+    if (spec.rhs.is_lit) {
+        mask.valid.emplace(n, std::uint8_t{0});  // `x % 0`: every row
+        return;
+    }
+    const std::int64_t* divisor = spec.rhs.i64;
+    auto& valid = mask.valid.emplace(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        valid[i] = static_cast<std::uint8_t>(divisor[i] != 0);
+    }
 }
 
 }  // namespace
@@ -1790,7 +2070,7 @@ inline auto mask_to_bool_result(Mask m, std::size_t n) -> ColResult {
     if (m.valid.has_value()) {
         ValidityBitmap vb(n, false);
         pack_nonzero_bytes_into(m.valid->data(), n, vb.words_data());
-        r.owned_validity = std::move(vb);
+        r.owned_validity = Nullness::fresh(std::move(vb));
     }
     return r;
 }
@@ -1830,7 +2110,7 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                         if (const auto* null = std::get_if<NullScalar>(&it->second)) {
                             auto [column, validity] = null_column(*null, n);
                             ColResult r{std::move(column)};
-                            r.owned_validity = std::move(validity);
+                            r.owned_validity = Nullness::fresh(std::move(validity));
                             return r;
                         }
                         // Broadcast scalar into a full column (a decimal keeps
@@ -1890,17 +2170,23 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                     if (!dec)
                         return std::unexpected(dec.error());
                     ColResult res{std::move(*dec)};
-                    res.owned_validity = merge_validity(lhs->get_validity(), lhs->offset,
-                                                        rhs->get_validity(), rhs->offset, n);
+                    res.owned_validity = Nullness::fresh(merge_validity(
+                        lhs->get_validity(), lhs->offset, rhs->get_validity(), rhs->offset, n));
                     return res;
                 }
                 auto result = arith_vec(node.op, deref_col(*lhs), lhs->offset, deref_col(*rhs),
                                         rhs->offset, n);
                 if (!result)
                     return std::unexpected(result.error());
+                auto validity = merge_validity(lhs->get_validity(), lhs->offset,
+                                               rhs->get_validity(), rhs->offset, n);
+                if (node.op == ir::ArithmeticOp::Mod) {
+                    clear_zero_divisors(validity,
+                                        std::holds_alternative<Column<std::int64_t>>(*result),
+                                        deref_col(*rhs), rhs->offset, n);
+                }
                 ColResult res{std::move(*result)};
-                res.owned_validity = merge_validity(lhs->get_validity(), lhs->offset,
-                                                    rhs->get_validity(), rhs->offset, n);
+                res.owned_validity = Nullness::fresh(std::move(validity));
                 return res;
             } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
                 // A row-local builtin's kernel only for the whole table; over a
@@ -1982,17 +2268,20 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                 }
                 // A scalar call (abs, sqrt, casts, round, pmin/pmax, date
                 // parts, case, a template, an extern): the field evaluator
-                // applies it over its argument columns, range-aware.
+                // applies it over its argument columns, range-aware. Its
+                // poison stays on its rows, as a column's does: the filter
+                // decides whether a row reads it (a predicate that does not
+                // pass poison on has it collected below by the plan).
                 const Table* table = input.table();
                 if (table == nullptr) {
                     return std::unexpected(node.callee +
                                            ": requires whole-table predicate evaluation");
                 }
-                auto col = evaluate_field(expr, *table, rows,
-                                          ColumnEvalCtx{.scalars = scalars,
-                                                        .externs = externs,
-                                                        .window = window,
-                                                        .window_aligned = window_aligned});
+                auto col = evaluate_field_carrying(expr, *table, rows,
+                                                   ColumnEvalCtx{.scalars = scalars,
+                                                                 .externs = externs,
+                                                                 .window = window,
+                                                                 .window_aligned = window_aligned});
                 if (!col) {
                     return std::unexpected(col.error());
                 }
@@ -2003,7 +2292,7 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                 // Boolean-producing nodes used in value position: evaluate the
                 // predicate to a Mask and return it as a Column<Bool> (3VL nulls
                 // become column validity).
-                auto m = compute_mask(expr, input, scalars, rows, externs);
+                auto m = compute_mask(expr, input, scalars, rows, externs, window, window_aligned);
                 if (!m) {
                     return std::unexpected(m.error());
                 }
@@ -2026,20 +2315,69 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
                           const ScalarRegistry* scalars, RowRange rows)
     -> std::expected<ComputedColumn, std::string> {
     const std::size_t n = rows.count;
-    if (call.args.size() < 2) {
-        return std::unexpected("coalesce: expected at least 2 arguments");
+    if (call.args.empty()) {
+        return std::unexpected("coalesce: expected an argument");
+    }
+    // A trailing NULL (`f(.., default = null)` is `coalesce(f(..), null)`)
+    // adds no value: the answer is the other arguments' coalesce.
+    if (call.args.size() >= 2 && call.args.back() != nullptr) {
+        if (const auto* last = std::get_if<ir::CallExpr>(&call.args.back()->node);
+            last != nullptr && last->callee == "__null" && last->args.empty()) {
+            ir::CallExpr others{.callee = call.callee, .args = {}, .named_args = {}};
+            for (std::size_t i = 0; i + 1 < call.args.size(); ++i) {
+                others.args.push_back(ir::make_expr_ptr(*call.args[i]));
+            }
+            return eval_coalesce_column(others, input, scalars, rows);
+        }
+    }
+    // An integer literal after a Float64 or Decimal first argument takes its
+    // type (`coalesce(mean(x), 0)`, `sum(d, default = 0)`): exact for a
+    // decimal, as Int64 meets decimals everywhere.
+    if (const auto first = infer_expr_type(*call.args[0], input, scalars, nullptr);
+        first.has_value() && (*first == ExprType::Double || *first == ExprType::Decimal) &&
+        std::ranges::any_of(call.args.begin() + 1, call.args.end(), [](const ir::ExprPtr& arg) {
+            const auto* literal = std::get_if<ir::Literal>(&arg->node);
+            return literal != nullptr && std::holds_alternative<std::int64_t>(literal->value);
+        })) {
+        ir::CallExpr widened{.callee = call.callee, .args = {}, .named_args = {}};
+        for (const auto& arg : call.args) {
+            const auto* literal = std::get_if<ir::Literal>(&arg->node);
+            const auto* integer =
+                literal == nullptr ? nullptr : std::get_if<std::int64_t>(&literal->value);
+            if (integer == nullptr || &arg == &call.args.front()) {
+                widened.args.push_back(ir::make_expr_ptr(*arg));
+                continue;
+            }
+            ir::Literal out;
+            if (*first == ExprType::Double) {
+                out.value = static_cast<double>(*integer);
+            } else {
+                const std::string digits = std::to_string(*integer < 0 ? -*integer : *integer);
+                out.value = DecimalValue{
+                    .units = static_cast<Int128>(*integer),
+                    .type = DecimalType{.precision = static_cast<std::uint8_t>(digits.size()),
+                                        .scale = 0}};
+            }
+            widened.args.push_back(ir::make_expr_ptr(ir::Expr{.node = std::move(out)}));
+        }
+        return eval_coalesce_column(widened, input, scalars, rows);
     }
     // Eager type check, mirroring registry inference (which the update ladders
     // bypass): without it a mismatched later argument would only error when a
     // null row actually reaches it. Inferred, so no argument is evaluated for it.
     std::optional<ExprType> t0;
     for (const auto& arg : call.args) {
+        // A trailing panic takes the others' type; it runs below only when a
+        // row is still null after every other argument.
+        if (&arg == &call.args.back() && ir::is_panic_call(*arg)) {
+            continue;
+        }
         auto type = infer_expr_type(*arg, input, scalars, nullptr);
         if (!type) {
             return std::unexpected(type.error());
         }
         if (t0.has_value() && *type != *t0) {
-            return std::unexpected("coalesce: arguments must share one type");
+            return std::unexpected(coalesce_type_error(*t0, *type));
         }
         t0 = *type;
     }
@@ -2109,6 +2447,9 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
         // scale. The type spans every argument, evaluated or not.
         DecimalType unified = decimal_type_of(std::get<Column<Decimal>>(deref_col(cols[0])));
         for (std::size_t k = 1; k < call.args.size(); ++k) {
+            if (ir::is_panic_call(*call.args[k])) {
+                continue;
+            }
             auto type = infer_decimal_type(*call.args[k], input, scalars);
             if (!type) {
                 return std::unexpected(type.error());
@@ -2137,7 +2478,7 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
             out.push_back(Decimal{units});
         }
         return ComputedColumn{.column = ColumnValue{std::move(out)},
-                              .validity = std::move(validity)};
+                              .validity = Nullness::fresh(std::move(validity))};
     }
     return std::visit(
         [&](const auto& c0) -> std::expected<ComputedColumn, std::string> {
@@ -2170,7 +2511,7 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
                 }
             }
             return ComputedColumn{.column = ColumnValue{std::move(out)},
-                                  .validity = std::move(validity)};
+                                  .validity = Nullness::fresh(std::move(validity))};
         },
         deref_col(cols[0]));
 }
@@ -2359,11 +2700,11 @@ auto try_in_list_mask(const ir::Expr& expr, const PredicateInput& input,
 // Compute a boolean Mask for all n rows, with 3-valued logic (3VL) for nulls.
 // valid==nullopt means all rows are valid (common non-null path, zero overhead).
 auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const ScalarRegistry* scalars,
-                  RowRange rows, const ExternRegistry* externs)
-    -> std::expected<Mask, std::string> {
+                  RowRange rows, const ExternRegistry* externs, std::optional<ir::Duration> window,
+                  bool window_aligned) -> std::expected<Mask, std::string> {
     if (auto bound = bind_filter_constants(
             expr, scalars, [&](const std::string& name) { return input.find(name) != nullptr; })) {
-        return compute_mask(*bound, input, scalars, rows, externs);
+        return compute_mask(*bound, input, scalars, rows, externs, window, window_aligned);
     }
     const std::size_t n = rows.count;
     return std::visit(
@@ -2377,13 +2718,15 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                     spec.has_value()) {
                     Mask fused;
                     fused.value.resize(n);
-                    dispatch_numeric_arith_cmp_kernel(*spec, fused.value.data(), n);
+                    const bool zero_divisor =
+                        dispatch_numeric_arith_cmp_kernel(*spec, fused.value.data(), n);
+                    null_zero_divisor_rows(*spec, zero_divisor, fused, n);
                     return fused;
                 }
                 // Fast path: column/expr op literal (no broadcast needed).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.right->node)) {
-                    auto lhs = eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false,
-                                              externs);
+                    auto lhs = eval_value_vec(*node.left, input, scalars, rows, window,
+                                              window_aligned, externs);
                     if (!lhs)
                         return std::unexpected(lhs.error());
                     return compare_col_scalar(node.op, deref_col(*lhs), lhs->offset, lit->value, n,
@@ -2391,8 +2734,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 }
                 // Fast path: literal op column/expr (flip the operator).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.left->node)) {
-                    auto rhs = eval_value_vec(*node.right, input, scalars, rows, std::nullopt,
-                                              false, externs);
+                    auto rhs = eval_value_vec(*node.right, input, scalars, rows, window,
+                                              window_aligned, externs);
                     if (!rhs)
                         return std::unexpected(rhs.error());
                     return compare_col_scalar(flip_cmp(node.op), deref_col(*rhs), rhs->offset,
@@ -2400,12 +2743,12 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                                               node.float_comparison);
                 }
                 // General: both sides are column expressions.
-                auto lhs =
-                    eval_value_vec(*node.left, input, scalars, rows, std::nullopt, false, externs);
+                auto lhs = eval_value_vec(*node.left, input, scalars, rows, window, window_aligned,
+                                          externs);
                 if (!lhs)
                     return std::unexpected(lhs.error());
-                auto rhs =
-                    eval_value_vec(*node.right, input, scalars, rows, std::nullopt, false, externs);
+                auto rhs = eval_value_vec(*node.right, input, scalars, rows, window, window_aligned,
+                                          externs);
                 if (!rhs)
                     return std::unexpected(rhs.error());
                 auto res =
@@ -2415,7 +2758,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
             } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
                 if (node.op == ir::LogicalOp::Not) {
                     // NOT null = null; NOT true = false; NOT false = true
-                    auto mask = compute_mask(*node.left, input, scalars, rows, externs);
+                    auto mask = compute_mask(*node.left, input, scalars, rows, externs, window,
+                                             window_aligned);
                     if (!mask)
                         return std::unexpected(mask.error());
                     for (auto& v : mask->value)
@@ -2468,10 +2812,12 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // 3VL AND/OR (see truth tables): combine values, then recompute
                 // validity so a known-false (AND) / known-true (OR) on either
                 // side makes the row definitively valid.
-                auto left = compute_mask(*node.left, input, scalars, rows, externs);
+                auto left =
+                    compute_mask(*node.left, input, scalars, rows, externs, window, window_aligned);
                 if (!left)
                     return std::unexpected(left.error());
-                auto right = compute_mask(*node.right, input, scalars, rows, externs);
+                auto right = compute_mask(*node.right, input, scalars, rows, externs, window,
+                                          window_aligned);
                 if (!right)
                     return std::unexpected(right.error());
                 // Raw pointers and a local count: a byte store through the
@@ -2549,8 +2895,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // Any other operand -- a scalar binding, arithmetic, a call --
                 // is evaluated as a value, with its validity, and tested on
                 // that: `(a + 1) is null`, `n is null` for a null scalar `n`.
-                auto val = eval_value_vec(*node.operand, input, scalars, rows, std::nullopt, false,
-                                          externs);
+                auto val = eval_value_vec(*node.operand, input, scalars, rows, window,
+                                          window_aligned, externs);
                 if (!val) {
                     return std::unexpected(val.error());
                 }
@@ -2573,7 +2919,8 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 // reference (`filter is_manual`) or a Bool-returning scalar
                 // builtin (`filter is_nan(x)`). Evaluate and check the result
                 // type before giving up.
-                auto val = eval_value_vec(expr, input, scalars, rows, std::nullopt, false, externs);
+                auto val =
+                    eval_value_vec(expr, input, scalars, rows, window, window_aligned, externs);
                 if (!val)
                     return std::unexpected(val.error());
                 const auto* bcol = std::get_if<Column<bool>>(&deref_col(*val));
@@ -2720,6 +3067,9 @@ auto build_filter_output_layout(const Table& input, const std::vector<ir::Column
     layout.src_of_dst.reserve(project->size());
     for (const auto& col : *project) {
         const auto it = input.index.find(col.name);
+        if (it == input.index.end() && ir::is_optional_hidden_column(col.name)) {
+            continue;
+        }
         if (it == input.index.end()) {
             return std::unexpected("select column not found: " + col.name);
         }
@@ -2872,6 +3222,12 @@ void gather_selection_into(Table& output, const Table& input,
                                        .begin = dst.row,
                                        .count = sel.kept});
         }
+        // Poison travels with the same rows. Disjoint writers add theirs in
+        // any order; a parallel gather is serial when a source is poisoned
+        // (filter_gather_is_thread_safe).
+        poison::add(dst_entry.validity.poison,
+                    poison::select_words(src_entry.validity.poison, sel.keep_words.data(),
+                                         sel.keep_words.size(), rows.begin, dst.row));
     }
 }
 
@@ -2882,6 +3238,12 @@ auto filter_gather_is_thread_safe(const Table& input, const std::vector<std::siz
     // ordered merger — never a silent data race. Every kind below either stores
     // at least one addressable unit per row (disjoint rows are then disjoint
     // memory) or is bit-packed and written through `or_bits_into_word`.
+    // A poisoned column is not: its poison set is one shared value.
+    if (std::ranges::any_of(src_of_dst, [&](std::size_t src_idx) {
+            return input.columns[src_idx].validity.poisoned();
+        })) {
+        return false;
+    }
     return std::ranges::all_of(src_of_dst, [&](std::size_t src_idx) {
         return std::visit(
             [](const auto& col) {
@@ -2918,6 +3280,8 @@ auto filter_table_selection(const Table& input, const FilterSelection& selection
     count_selected_chars(input, layout->src_of_dst, selection, rows, chars);
     presize_filter_output(layout->output, input, layout->src_of_dst, selection.kept, chars);
     gather_selection_into(layout->output, input, layout->src_of_dst, selection, rows, GatherDest{});
+    layout->output.row_state = row_state::select_words(input.row_state, selection.keep_words.data(),
+                                                       selection.keep_words.size(), rows.begin, 0);
 
     // A row-local filter preserves order and time index; a fused projection
     // keeps each only when its column survives the selection.
@@ -2978,14 +3342,19 @@ auto is_range_native_expr(const ir::Expr& expr) -> bool {
                 // columns range by range -- `case` and `round` included, though
                 // neither is in the value-based registry.
                 const auto* fn = find_builtin(node.callee);
-                if (fn == nullptr && node.callee != "round" && node.callee != "__case") {
+                if (fn == nullptr && node.callee != "round" && node.callee != "__case" &&
+                    node.callee != "panic") {
                     return false;  // an extern, which this evaluator does not run
                 }
                 if (fn != nullptr && is_column_only(*fn)) {
                     return false;  // whole-column builtin — a range changes its answer
                 }
-                // Named args are literals or bare identifiers (window spans,
-                // round modes), never evaluated per row.
+                // A cast default can itself require the entire frame.
+                if (const auto* fallback = ir::cast_default(node)) {
+                    if (!is_range_native_expr(*fallback)) {
+                        return false;
+                    }
+                }
                 return std::ranges::all_of(node.args,
                                            [](const auto& a) { return is_range_native_expr(*a); });
             } else {

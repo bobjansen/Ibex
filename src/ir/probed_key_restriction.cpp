@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/ir/cardinality.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/optimizer.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/probed_key_restriction.hpp>
 #include <ibex/ir/replayable.hpp>
 
@@ -78,7 +81,22 @@ auto aggregate_below(Node& node, const std::vector<std::string>& key_names) -> A
                             return std::ranges::find(key_names, alias) != key_names.end();
                         });
                     });
-                if (writes_a_key) {
+                // The restriction drops groups below it, so the update must
+                // read only its own row: no `lag`, cumulative call, aggregate,
+                // such a guard, or tuple bound by position.
+                const auto own_row = [](const Expr& expr) {
+                    return evaluation_needs(expr).row_local();
+                };
+                const bool row_local =
+                    update.group_by().empty() && update.tuple_fields().empty() &&
+                    (update.guard() == nullptr || own_row(*update.guard())) &&
+                    std::ranges::all_of(update.fields(), [&](const FieldSpec& field) {
+                        return own_row(field.expr);
+                    });
+                // A `panic` collected above the aggregate is a barrier
+                // (`update_collects_panic`): the restriction would spare it
+                // the groups the join drops.
+                if (writes_a_key || !row_local || update_collects_panic(update)) {
                     return nullptr;
                 }
                 break;
@@ -226,7 +244,7 @@ void rewrite(Node& node, const SourceStats& stats, std::uint64_t& next) {
 }  // namespace
 
 auto restrict_aggregates_to_probed_keys(NodePtr root, const SourceStats& stats) -> NodePtr {
-    if (root == nullptr) {
+    if (root == nullptr || !plan_rewrites_enabled()) {
         return root;
     }
     std::uint64_t next = max_node_id(*root) + 1;

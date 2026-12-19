@@ -69,6 +69,7 @@ auto tokenize(std::string_view source) -> std::vector<Token> {
         {"as", TokenKind::KeywordAs},
         {"case", TokenKind::KeywordCase},
         {"else", TokenKind::KeywordElse},
+        {"panic", TokenKind::KeywordPanic},
         {"NULL", TokenKind::KeywordNull},
         {"Int", TokenKind::KeywordInt},
         {"Int32", TokenKind::KeywordInt32},
@@ -342,6 +343,9 @@ auto tokenize(std::string_view source) -> std::vector<Token> {
                 continue;
             case '~':
                 add_token(TokenKind::Tilde, token_start, 1, token_line, token_column);
+                continue;
+            case '?':
+                add_token(TokenKind::Question, token_start, 1, token_line, token_column);
                 continue;
             case '.':
                 add_token(TokenKind::Dot, token_start, 1, token_line, token_column);

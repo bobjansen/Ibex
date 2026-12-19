@@ -3,6 +3,7 @@
 
 #include <ibex/codegen/emitter.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/parser/ast.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/names.hpp>
@@ -163,9 +164,10 @@ using EmitterScript = ibex::codegen::Emitter::Script;
 /// statement index, so merge them back by that index (each statement has three
 /// slots: the bindings its expression needs, the statement itself, and the release
 /// of a name it rebinds). `scalars` carries the deferred `scalar(<table>)` lets,
-/// which run at their own statement; a function body has none.
-auto build_script(ibex::parser::ScriptPlan& plan, ibex::parser::ScalarBindingSet* scalars)
-    -> EmitterScript {
+/// which run at their own statement, and a last statement's scalar value (of
+/// `statement_count` statements); a function body has none.
+auto build_script(ibex::parser::ScriptPlan& plan, ibex::parser::ScalarBindingSet* scalars,
+                  std::size_t statement_count = 0) -> EmitterScript {
     using Step = EmitterScript::Step;
     std::vector<std::pair<std::size_t, Step>> ordered;
     for (std::size_t i = 0; i < plan.preamble.size(); ++i) {
@@ -216,6 +218,17 @@ auto build_script(ibex::parser::ScriptPlan& plan, ibex::parser::ScalarBindingSet
                 (resource.kind == ibex::parser::ResourceStep::Kind::Unbind ? 2U : 1U),
             std::move(step));
     }
+    // The last statement's scalar is the program's value; one before it is
+    // checked, not run, as a table statement before the last is.
+    std::optional<std::string> result_scalar;
+    if (scalars != nullptr && !scalars->statement_positions.empty() &&
+        scalars->statement_positions.back() + 1 == statement_count) {
+        Step step;
+        step.kind = Step::Kind::DeferredScalar;
+        step.deferred = &scalars->statements.back();
+        result_scalar = scalars->statements.back().name;
+        ordered.emplace_back((scalars->statement_positions.back() * 4) + 1, std::move(step));
+    }
     if (scalars != nullptr) {
         for (std::size_t i = 0; i < scalars->deferred.size(); ++i) {
             Step step;
@@ -231,7 +244,8 @@ auto build_script(ibex::parser::ScriptPlan& plan, ibex::parser::ScalarBindingSet
         script.steps.push_back(std::move(entry.second));
     }
     script.result = plan.result.get();
-    script.result_binding = plan.result_binding;
+    script.result_binding = result_scalar.has_value() ? std::nullopt : plan.result_binding;
+    script.result_scalar = std::move(result_scalar);
     script.return_call = plan.return_call.get();
     script.return_expr = plan.return_expr.has_value() ? &*plan.return_expr : nullptr;
     return script;
@@ -315,6 +329,7 @@ auto run(int argc, char** argv) -> int {
     std::string output_path;
     bool no_print = false;
     bool table_entry_point = false;
+    bool poison_literals = false;
     bool bench = false;
     int bench_warmup = 3;
     int bench_iters = 10;
@@ -323,6 +338,9 @@ auto run(int argc, char** argv) -> int {
     app.add_option("input", input_path, "Input .ibex source file")->required();
     app.add_option("-o,--output", output_path, "Output .cpp file (default: stdout)");
     app.add_flag("--no-print", no_print, "Disable ibex::ops::print() in generated code");
+    app.add_flag("--poison-literals", poison_literals,
+                 "Mark the plan as if every Table literal may hold poison (the "
+                 "poison-injection testing hook)");
     app.add_flag("--table-entry-point", table_entry_point,
                  "Emit ibex_generated_execute() returning Table instead of main()");
     app.add_flag("--bench", bench,
@@ -400,9 +418,18 @@ auto run(int argc, char** argv) -> int {
     // cannot be one query plus constants: it is lowered as a whole script and
     // emitted in statement order. Everything else keeps the single-plan path.
     std::optional<ibex::parser::ScriptPlan> script_plan;
-    if (auto scripted = ibex::parser::lower_script(*program);
-        scripted.has_value() &&
-        (!scripted->sinks.empty() ||
+    // A statement whose value is a scalar is a scalar binding's to run, and
+    // the program's last one is its value.
+    const auto& scalar_positions = scalar_bindings->statement_positions;
+    const bool scalar_value =
+        !scalar_positions.empty() && scalar_positions.back() + 1 == program->statements.size();
+    auto scripted = ibex::parser::lower_script(*program, {}, {}, false, scalar_positions);
+    if (!scripted.has_value() && scripted.error().no_answer) {
+        std::cerr << "ibex_compile: " << scripted.error().message << "\n";
+        return 1;
+    }
+    if (scripted.has_value() &&
+        (!scalar_positions.empty() || !scripted->sinks.empty() ||
          std::ranges::any_of(scripted->preamble_binds,
                              [](const auto& bind) { return bind.has_value(); }) ||
          std::ranges::any_of(scripted->shared_bindings, [](const auto& binding) {
@@ -416,6 +443,12 @@ auto run(int argc, char** argv) -> int {
         if (!ir) {
             std::cerr << "ibex_compile: " << ir.error().message << "\n";
             return 1;
+        }
+        if (poison_literals || !ibex::ir::poison_optimizations()) {
+            // As the interpreter marks a plan when the hook is on: the
+            // fields and operators over a literal's columns carry its poison.
+            const ibex::ir::SourcePoison literals{{ibex::ir::kLiteralSources, {}}};
+            ibex::ir::mark_poison_carrying(**ir, &literals);
         }
     }
 
@@ -432,7 +465,20 @@ auto run(int argc, char** argv) -> int {
         for (const auto& binding : scalar_bindings->deferred) {
             config.runtime_scalar_names.push_back(binding.name);
         }
+        if (scalar_value) {
+            config.runtime_scalar_names.push_back(scalar_bindings->statements.back().name);
+        }
     } else {
+        if (poison_literals || !ibex::ir::poison_optimizations()) {
+            const ibex::ir::SourcePoison literals{{ibex::ir::kLiteralSources, {}}};
+            for (auto& binding : scalar_bindings->deferred) {
+                for (auto& deferred_source : binding.sources) {
+                    if (deferred_source.plan != nullptr) {
+                        ibex::ir::mark_poison_carrying(*deferred_source.plan, &literals);
+                    }
+                }
+            }
+        }
         config.deferred_scalar_bindings = std::move(scalar_bindings->deferred);
     }
     for (const auto& name : scalar_bindings->extern_calls) {
@@ -480,7 +526,7 @@ auto run(int argc, char** argv) -> int {
         return 0;
     }
 
-    auto script = build_script(*script_plan, &*scalar_bindings);
+    auto script = build_script(*script_plan, &*scalar_bindings, program->statements.size());
     for (auto& fn : script_plan->functions) {
         auto built = build_function(*fn);
         if (!built) {

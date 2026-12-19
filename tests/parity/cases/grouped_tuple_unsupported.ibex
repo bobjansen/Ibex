@@ -1,0 +1,5 @@
+// An unguarded tuple field with `by` is not supported yet: an error on
+// every route (the poison-carrying one once dropped the tuple field).
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+let u = Table { a = [11, 12, 13, 14], b = [21, 22, 23, 24] };
+t[update { (a, b) = u }, by g];

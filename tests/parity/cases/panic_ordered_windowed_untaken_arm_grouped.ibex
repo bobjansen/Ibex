@@ -1,0 +1,5 @@
+// As panic_ordered_windowed_untaken_arm, each call and window within its
+// group.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }, "ts")
+    [update { y = case { x == 2 => panic("ordered y"), else => x * 10 } }];
+t[window 2ns, update { cs = cumsum(case { x == 2 => 0, else => y }), lg = lag(case { x == 2 => 0, else => y }, 1, default = 0) + sum(x), fb = fill_backward(case { x == 2 => null, else => y }) }, by g][select { x, cs, lg, fb }][order { x asc }];

@@ -1,0 +1,5 @@
+// A filter after a grouped select reads one row per group, in the order
+// the groups first appear (g = 2, 1, 3): cumsum(g) is 2, 3, 6. Pushed below
+// the select it would read every input row and keep every group.
+let t = Table { g = [2, 1, 2, 3], x = [3, 1, 2, 4] };
+t[select { s = sum(x) }, by g][filter cumsum(g) > 2];

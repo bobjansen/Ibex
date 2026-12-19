@@ -9,6 +9,7 @@
 #include <ibex/core/time.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -237,6 +238,13 @@ struct DeferredScalarSource {
     std::string tmp_name;               ///< ScalarRegistry key the extracted value lands under
     NodePtr plan;                       ///< a one-column table plan
     std::optional<std::string> column;  ///< nullopt: sole column (one-arg scalar())
+    /// `scalar(.., default = d)`: the value when the plan has no row (a
+    /// constant, or a `panic`); nullopt keeps the form's own rule.
+    std::optional<Expr> fallback;
+    /// The column's null, when lowering knows its type: what types the read
+    /// while it is not evaluated (a `case` arm not taken). Nullopt: the
+    /// source is evaluated whether or not the binding reaches it.
+    std::optional<NullScalar> null;
 };
 
 struct DeferredScalarBinding {
@@ -361,6 +369,16 @@ inline constexpr std::string_view kColumnArgCallee = "__column";
 struct FieldSpec {
     std::string alias;
     Expr expr;
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when every consumer
+    /// of this field's column carries poison: a `panic` it reaches then stays
+    /// a poisoned value in the table instead of failing the field.
+    bool carry_poison = false;
+    /// Set by `mark_poison_carrying`: columns earlier fields of the same
+    /// update wrote, which this field reads without carrying their poison
+    /// on. Their poison is collected, as a collector does (SPEC.md 2.7),
+    /// right before this field runs; the fields that wrote them carry it
+    /// until then.
+    std::vector<std::string> collect_first = {};  // NOLINT(readability-redundant-member-init)
 };
 
 /// A tuple-assignment field: multiple aliases bound to columns of a
@@ -370,12 +388,18 @@ struct FieldSpec {
 struct TupleFieldSpec {
     std::vector<std::string> aliases;
     NodePtr source;
+    /// Set by `mark_poison_carrying` on a guarded update's tuple field: each
+    /// column it assigns is a guarded field reading the source's column, and
+    /// carries poison, as such a field would, when the guard may be
+    /// undecided on a row or the source's columns may hold poison.
+    bool carry_poison = false;
 };
 
 /// Supported aggregation functions.
 /// See SPEC.md Section 7.1 (Aggregate Functions).
 enum class AggFunc : std::uint8_t {
     Sum,
+    SumOrNull,
     Mean,
     Min,
     Max,
@@ -401,6 +425,54 @@ enum class AggFunc : std::uint8_t {
     CorrOrNan,  ///< corr_or_nan(x, y): as Corr, but NaN where Corr is undefined over at least
                 ///< one complete pair; null only without any (Polars, NumPy).
 };
+
+/// The DSL name of each aggregate function. `sql_min` follows `min`, which
+/// it is (NaN already ranks highest), so `aggregate_name(Min)` gives "min".
+inline constexpr std::array<std::pair<std::string_view, AggFunc>, 22> kAggregateNames{{
+    {"sum", AggFunc::Sum},
+    {"sum_or_null", AggFunc::SumOrNull},
+    {"mean", AggFunc::Mean},
+    {"min", AggFunc::Min},
+    {"max", AggFunc::Max},
+    {"sql_min", AggFunc::Min},
+    {"sql_max", AggFunc::SqlMax},
+    {"count", AggFunc::Count},
+    {"count_distinct", AggFunc::CountDistinct},
+    {"first", AggFunc::First},
+    {"last", AggFunc::Last},
+    {"first_null", AggFunc::FirstNull},
+    {"last_null", AggFunc::LastNull},
+    {"median", AggFunc::Median},
+    {"std", AggFunc::Stddev},
+    {"ewma", AggFunc::Ewma},
+    {"quantile", AggFunc::Quantile},
+    {"skew", AggFunc::Skew},
+    {"kurtosis", AggFunc::Kurtosis},
+    {"cov", AggFunc::Cov},
+    {"corr", AggFunc::Corr},
+    {"corr_or_nan", AggFunc::CorrOrNan},
+}};
+
+/// The aggregate function a DSL name calls, if it names one.
+[[nodiscard]] constexpr auto aggregate_func(std::string_view name) noexcept
+    -> std::optional<AggFunc> {
+    for (const auto& [n, func] : kAggregateNames) {
+        if (n == name) {
+            return func;
+        }
+    }
+    return std::nullopt;
+}
+
+/// The DSL name of `func`.
+[[nodiscard]] constexpr auto aggregate_name(AggFunc func) noexcept -> std::string_view {
+    for (const auto& [name, f] : kAggregateNames) {
+        if (f == func) {
+            return name;
+        }
+    }
+    return "aggregate";
+}
 
 /// Whether `func` reads two columns (`AggSpec::column` and `AggSpec::paired`).
 [[nodiscard]] constexpr auto agg_is_paired(AggFunc func) noexcept -> bool {
@@ -613,9 +685,10 @@ struct AggSpec {
     /// pass that reads, renames or demands an aggregate's input column must
     /// treat this one the same way.
     ColumnRef paired{};
-    /// `count(col)`, lowered as a Sum over a 0/1 not-null flag. Only the value
-    /// over no rows differs from a plain Sum: a count of nothing is 0, not null.
-    bool is_count = false;
+    /// Set by lowering when `alias` is its own temporary (`f(..,
+    /// default = d)` reads one inside a `coalesce`, and a projection drops
+    /// it): the user never sees it. A column the user named so is not one.
+    bool temporary = false;
 };
 
 /// Rename specification: maps an old column name to a new column name.
@@ -713,20 +786,21 @@ enum class NodeKind : std::uint8_t {
     Melt,
     Dcast,
     Stream,
-    Construct,   ///< Build a Table from inline literal column vectors.
-    Program,     ///< Top-level program: zero or more preamble side-effect calls + one main node.
-    Cov,         ///< Covariance matrix of all numeric columns.
-    Corr,        ///< Pearson correlation matrix of all numeric columns.
-    Transpose,   ///< Transpose: swap rows and columns (homogeneous-type DataFrames).
-    Matmul,      ///< Matrix multiply: (m×k) × (k×n) → (m×n).
-    Rbind,       ///< Row-bind: vertically concatenate operands with matching schemas.
-    Model,       ///< Model fitting: formula → ModelResult.
-    FilterHead,  ///< Fused Head(Filter(x)) — produced by canonicalize R7.
-    FilterTail,  ///< Fused Tail(Filter(x)) — produced by canonicalize R8.
-    TopK,        ///< Fused Head(Order(x)) / Tail(Order(x)) — produced by canonicalize R16.
-    Map,         ///< Row-wise `map { name = expr, ... }`: one row per input row, only the
-                 ///< named columns. All surfaces produce it; the optimizer treats it as an
-                 ///< ordered, effectful barrier.
+    Construct,      ///< Build a Table from inline literal column vectors.
+    Program,        ///< Top-level program: zero or more preamble side-effect calls + one main node.
+    Cov,            ///< Covariance matrix of all numeric columns.
+    Corr,           ///< Pearson correlation matrix of all numeric columns.
+    Transpose,      ///< Transpose: swap rows and columns (homogeneous-type DataFrames).
+    Matmul,         ///< Matrix multiply: (m×k) × (k×n) → (m×n).
+    Rbind,          ///< Row-bind: vertically concatenate operands with matching schemas.
+    Model,          ///< Model fitting: formula → ModelResult.
+    FilterHead,     ///< Fused Head(Filter(x)) — produced by canonicalize R7.
+    FilterTail,     ///< Fused Tail(Filter(x)) — produced by canonicalize R8.
+    TopK,           ///< Fused Head(Order(x)) / Tail(Order(x)) — produced by canonicalize R16.
+    CollectPoison,  ///< Collects its input's poison in named columns (`mark_poison_carrying`).
+    Map,            ///< Row-wise `map { name = expr, ... }`: one row per input row, only the
+                    ///< named columns. All surfaces produce it; the optimizer treats it as an
+                    ///< ordered, effectful barrier.
 };
 
 /// How a StreamNode triggers output emission.
@@ -812,8 +886,16 @@ class FilterNode final : public Node {
     /// discard the FilterNode (e.g. during an IR rewrite into a fused node).
     [[nodiscard]] auto take_predicate() noexcept -> Expr { return std::move(predicate_); }
 
+    /// Set by `mark_poison_carrying` when the predicate may be poisoned and
+    /// the consumers carry row poison: a row whose predicate is poisoned is
+    /// then kept as a row that may not exist (`ir::kRowPoisonColumn`) instead of
+    /// failing the query. The runtime runs such a filter whole-table.
+    [[nodiscard]] auto carry_row_poison() const noexcept -> bool { return carry_row_poison_; }
+    void set_carry_row_poison(bool carry) noexcept { carry_row_poison_ = carry; }
+
    private:
     Expr predicate_;
+    bool carry_row_poison_ = false;
 };
 
 /// Project node: selects and computes a subset of columns.
@@ -826,6 +908,8 @@ class ProjectNode final : public Node {
     [[nodiscard]] auto columns() const noexcept -> const std::vector<ColumnRef>& {
         return columns_;
     }
+    /// For `mark_poison_carrying`, which keeps the row-poison column.
+    [[nodiscard]] auto mutable_columns() noexcept -> std::vector<ColumnRef>& { return columns_; }
 
    private:
     std::vector<ColumnRef> columns_;
@@ -837,6 +921,36 @@ class DistinctNode final : public Node {
     explicit DistinctNode(NodeId id) : Node(NodeKind::Distinct, id) {}
 };
 
+/// Collects the poison of `columns()` of its input, or of every column and the
+/// row state when `all()`, or of every column but not the row state when
+/// `every_column()` (the forward pass could not name them all,
+/// `PoisonState::any_column`): a poisoned cell fails the query with its panic; otherwise the
+/// input passes through unchanged. `mark_poison_carrying` puts one under an
+/// operator whose keys decide its result (group, order, join and distinct
+/// keys) when a key may be poisoned, so the key's poison is collected where
+/// the operator reads it, for the rows that reach it, rather than where the
+/// key is computed. Lowering never writes one.
+class CollectPoisonNode final : public Node {
+   public:
+    CollectPoisonNode(NodeId id, std::vector<std::string> columns, bool all,
+                      bool every_column = false)
+        : Node(NodeKind::CollectPoison, id),
+          columns_(std::move(columns)),
+          all_(all),
+          every_column_(every_column) {}
+
+    [[nodiscard]] auto columns() const noexcept -> const std::vector<std::string>& {
+        return columns_;
+    }
+    [[nodiscard]] auto all() const noexcept -> bool { return all_; }
+    [[nodiscard]] auto every_column() const noexcept -> bool { return every_column_; }
+
+   private:
+    std::vector<std::string> columns_;
+    bool all_ = false;
+    bool every_column_ = false;
+};
+
 /// Order node: sorts rows by one or more keys.
 class OrderNode final : public Node {
    public:
@@ -845,8 +959,15 @@ class OrderNode final : public Node {
 
     [[nodiscard]] auto keys() const noexcept -> const std::vector<OrderKey>& { return keys_; }
 
+    /// Set by `mark_poison_carrying` when a key may be poisoned: the rows
+    /// whose key is poisoned are put first, as unplaced rows
+    /// (`kUnplacedColumn`).
+    [[nodiscard]] auto unplaces_poisoned_keys() const noexcept -> bool { return unplaces_; }
+    void set_unplaces_poisoned_keys(bool unplaces) noexcept { unplaces_ = unplaces; }
+
    private:
     std::vector<OrderKey> keys_;
+    bool unplaces_ = false;
 };
 
 /// Head node: keep the first N rows, optionally per group.
@@ -923,9 +1044,27 @@ class AggregateNode final : public Node {
         return aggregations_;
     }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when an input column
+    /// of an aggregation may be poisoned and every consumer of its result
+    /// carries poison: the runtime then poisons the groups a poisoned row
+    /// belongs to (rule P5) instead of reading the row as a null.
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+    /// Set by `mark_poison_carrying` when a key column may be poisoned: the
+    /// runtime then needs the whole input to place a row whose key is
+    /// unknown (`aggregate_with_poisoned_keys`). Otherwise a carrying
+    /// aggregate streams, deciding per chunk which groups a poisoned row
+    /// poisons.
+    [[nodiscard]] auto keys_may_hold_poison() const noexcept -> bool {
+        return keys_may_hold_poison_;
+    }
+    void set_keys_may_hold_poison(bool may) noexcept { keys_may_hold_poison_ = may; }
+
    private:
     std::vector<ColumnRef> group_by_;
     std::vector<AggSpec> aggregations_;
+    bool carry_poison_ = false;
+    bool keys_may_hold_poison_ = false;
 };
 
 /// Update node: adds or replaces columns while retaining all existing ones.
@@ -943,6 +1082,7 @@ class UpdateNode final : public Node {
           group_by_(std::move(group_by)) {}
 
     [[nodiscard]] auto fields() const noexcept -> const std::vector<FieldSpec>& { return fields_; }
+    [[nodiscard]] auto mutable_fields() noexcept -> std::vector<FieldSpec>& { return fields_; }
     [[nodiscard]] auto tuple_fields() const noexcept -> const std::vector<TupleFieldSpec>& {
         return tuple_fields_;
     }
@@ -964,11 +1104,18 @@ class UpdateNode final : public Node {
         return guard_.has_value() ? &*guard_ : nullptr;
     }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) on a grouped
+    /// update whose input or fields may hold poison: the runtime then runs it
+    /// field by field with rule P5 per group (`grouped_update_carrying_poison`).
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     std::vector<FieldSpec> fields_;
     std::vector<TupleFieldSpec> tuple_fields_;
     std::vector<ColumnRef> group_by_;
     std::optional<Expr> guard_;
+    bool carry_poison_ = false;
 };
 
 /// Rename node: renames specified columns while keeping all others intact.
@@ -1125,6 +1272,12 @@ class JoinNode final : public Node {
     /// rewrite that moves its terms into `keys` (`join_predicate_keys.hpp`).
     void set_predicate(std::optional<Expr> predicate) { predicate_ = std::move(predicate); }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when an input
+    /// column may be poisoned and its consumers carry poison: the runtime then
+    /// moves each input row's poison to the output rows built from it.
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     JoinKind kind_;
     std::vector<JoinKey> keys_;
@@ -1135,6 +1288,7 @@ class JoinNode final : public Node {
     MatchSelection take_ = MatchSelection::All;
     AsofOptions asof_;
     std::vector<OrderKey> pending_order_;
+    bool carry_poison_ = false;
 };
 
 /// ResampleNode: time-bucket aggregation on a TimeFrame.
@@ -1187,10 +1341,17 @@ class WindowNode final : public Node {
     [[nodiscard]] auto aligned() const noexcept -> bool { return aligned_; }
     void set_aligned(bool value) noexcept { aligned_ = value; }
 
+    /// Set by `mark_poison_carrying` (poison_carrying.hpp) when the update's
+    /// input or fields may hold poison: the runtime then applies rule P5 per
+    /// window (`window_update_carrying_poison`).
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
+
    private:
     Duration duration_;
     bool select_only_ = false;
     bool aligned_ = false;
+    bool carry_poison_ = false;
 };
 
 /// Melt node: unpivots wide-format columns into long-format (variable, value) rows.
@@ -1291,9 +1452,17 @@ class ConstructNode final : public Node {
         return row_count_;
     }
 
+    /// Whether the poison pass (`ir::mark_poison_carrying`) marked this
+    /// literal, so that its collectors are in the plan: then a cell the
+    /// testing hook poisons (`runtime::inject_source_poison`) stays poisoned,
+    /// and otherwise it is collected as the literal is built.
+    [[nodiscard]] auto passes_poison() const noexcept -> bool { return passes_poison_; }
+    void set_passes_poison(bool passes) noexcept { passes_poison_ = passes; }
+
    private:
     std::vector<ConstructColumn> columns_;
     std::optional<Expr> row_count_;
+    bool passes_poison_ = false;
 };
 
 /// Stream node: wires a source extern, an anonymous transform, and a sink extern into a
@@ -1485,9 +1654,16 @@ class FilterHeadNode final : public Node {
     [[nodiscard]] auto predicate() const noexcept -> const Expr& { return predicate_; }
     [[nodiscard]] auto count() const noexcept -> std::size_t { return count_; }
 
+    /// Set by `mark_poison_carrying` when the predicate reads a column that
+    /// may be poisoned: a row whose decision is poisoned is kept as a row
+    /// that may not exist, collected right above (`filter_limit_evaluating_poison`).
+    [[nodiscard]] auto reads_poison() const noexcept -> bool { return reads_poison_; }
+    void set_reads_poison(bool reads) noexcept { reads_poison_ = reads; }
+
    private:
     Expr predicate_;
     std::size_t count_;
+    bool reads_poison_ = false;
 };
 
 /// Fused Tail(Filter(x)) — produced by canonicalize R8 when the Tail has
@@ -1500,9 +1676,16 @@ class FilterTailNode final : public Node {
     [[nodiscard]] auto predicate() const noexcept -> const Expr& { return predicate_; }
     [[nodiscard]] auto count() const noexcept -> std::size_t { return count_; }
 
+    /// Set by `mark_poison_carrying` when the predicate reads a column that
+    /// may be poisoned: a row whose decision is poisoned is kept as a row
+    /// that may not exist, collected right above (`filter_limit_evaluating_poison`).
+    [[nodiscard]] auto reads_poison() const noexcept -> bool { return reads_poison_; }
+    void set_reads_poison(bool reads) noexcept { reads_poison_ = reads; }
+
    private:
     Expr predicate_;
     std::size_t count_;
+    bool reads_poison_ = false;
 };
 
 /// Fused Head(Order(x)) / Tail(Order(x)) — produced by canonicalize R16.
@@ -1528,12 +1711,18 @@ class TopKNode final : public Node {
         return group_by_;
     }
     [[nodiscard]] auto keep_mode() const noexcept -> KeepMode { return keep_mode_; }
+    /// Set by `mark_poison_carrying` (or a compiled step) when the input may
+    /// hold poison: the bounded heap copies cells one by one, so the runtime
+    /// then runs it with the poison set aside (`select_rows_carrying_poison`).
+    [[nodiscard]] auto carry_poison() const noexcept -> bool { return carry_poison_; }
+    void set_carry_poison(bool carry) noexcept { carry_poison_ = carry; }
 
    private:
     std::vector<OrderKey> keys_;
     std::size_t count_;
     std::vector<ColumnRef> group_by_;
     KeepMode keep_mode_;
+    bool carry_poison_ = false;
 };
 
 /// The `NodeKind` tag a concrete node type carries. Specialized for every type
@@ -1545,6 +1734,7 @@ template <> inline constexpr NodeKind node_kind_v<ScanNode>        = NodeKind::S
 template <> inline constexpr NodeKind node_kind_v<FilterNode>      = NodeKind::Filter;
 template <> inline constexpr NodeKind node_kind_v<ProjectNode>     = NodeKind::Project;
 template <> inline constexpr NodeKind node_kind_v<DistinctNode>    = NodeKind::Distinct;
+template <> inline constexpr NodeKind node_kind_v<CollectPoisonNode> = NodeKind::CollectPoison;
 template <> inline constexpr NodeKind node_kind_v<OrderNode>       = NodeKind::Order;
 template <> inline constexpr NodeKind node_kind_v<HeadNode>        = NodeKind::Head;
 template <> inline constexpr NodeKind node_kind_v<TailNode>        = NodeKind::Tail;

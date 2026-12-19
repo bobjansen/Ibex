@@ -6,8 +6,10 @@
 #include <ibex/ir/canonicalize.hpp>
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 
 #include <algorithm>
 #include <array>
@@ -436,10 +438,13 @@ auto try_simplify_predicate(NodePtr node) -> TryResult {
     return {.changed = true, .node = std::move(rebuilt)};
 }
 
-// R1: Filter(Order(x)) → Order(Filter(x))
+// R1: Filter(Order(x)) → Order(Filter(x)), when the predicate keeps the same
+// rows whatever their order: not for `cumsum(x) > 2`, `lag(x) < x` or
+// `x == first(x)`, which read the rows in the order `Order` gives them.
 auto try_filter_past_order(NodePtr node) -> TryResult {
     if (node->kind() != NodeKind::Filter || node->children().empty() ||
-        node->children().front()->kind() != NodeKind::Order) {
+        node->children().front()->kind() != NodeKind::Order ||
+        !evaluation_needs(node_cast<FilterNode>(*node).predicate()).order_independent()) {
         return {.changed = false, .node = std::move(node)};
     }
     NodePtr filter = std::move(node);
@@ -656,10 +661,18 @@ auto try_filter_past_update(NodePtr node) -> TryResult {
     }
     auto& filter = node_cast<FilterNode>(*node);
     const auto& upd = node_cast<UpdateNode>(*node->children().front());
+    // An update that collects a `panic` where it computes it is a barrier
+    // (`update_collects_panic`): that `panic` must see the same rows in every
+    // plan.
     const bool update_eligible =
         !upd.children().empty() && upd.group_by().empty() && upd.tuple_fields().empty() &&
+        !update_collects_panic(upd) &&
+        // A guard reads rows too: `where lag(x, 1) == 1` sees other rows
+        // once the filter has dropped some. Without `by` an aggregate's
+        // group is every row, so it is not row-local here either.
+        (upd.guard() == nullptr || is_subset_evaluable_expr(*upd.guard())) &&
         std::all_of(upd.fields().begin(), upd.fields().end(),
-                    [](const FieldSpec& f) { return is_row_local_update_expr(f.expr); });
+                    [](const FieldSpec& f) { return is_subset_evaluable_expr(f.expr); });
     if (!update_eligible) {
         return {.changed = false, .node = std::move(node)};
     }
@@ -795,11 +808,26 @@ auto try_filter_merge(NodePtr node) -> TryResult {
     }
     auto& outer = node_cast<FilterNode>(*node);
     auto& inner = node_cast<FilterNode>(*node->children().front());
-    Expr p1 = outer.take_predicate();
-    Expr p2 = inner.take_predicate();
+    // The outer predicate sees only the rows the inner one kept; merged, it
+    // reads every row, which changes it unless it reads its own row alone:
+    // `cumsum(x) > 5` after `x > 1` sums only the rows `x > 1` kept.
+    if (!evaluation_needs(outer.predicate()).row_local()) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    // The outer predicate sees only the rows the inner one kept; merged, it
+    // is evaluated on every row. A `panic` in it is then reached by rows the
+    // inner filter drops, which is harmless only where the merged filter
+    // decides them by Kleene logic (`ir::predicate_evaluates_poison`): the
+    // inner conjunct is false or null there, so the row is dropped whatever
+    // the panic. A `panic` the filter would collect eagerly keeps them apart.
     Expr combined{.node = LogicalExpr{.op = LogicalOp::And,
-                                      .left = make_expr_ptr(std::move(p1)),
-                                      .right = make_expr_ptr(std::move(p2))}};
+                                      .left = make_expr_ptr(outer.predicate()),
+                                      .right = make_expr_ptr(inner.predicate())}};
+    if (contains_panic(combined) && !predicate_evaluates_poison(combined)) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    (void)outer.take_predicate();
+    (void)inner.take_predicate();
     const auto outer_id = node->id();
     NodePtr outer_owned = std::move(node);
     NodePtr inner_owned = take_unique_child(*outer_owned);
@@ -816,6 +844,12 @@ auto try_filter_past_aggregate(NodePtr node) -> TryResult {
     }
     auto& filter = node_cast<FilterNode>(*node);
     const auto& agg = node_cast<AggregateNode>(*node->children().front());
+    // Above the aggregate the predicate reads one row per group; below it,
+    // every input row. Only a predicate that reads its own row alone keeps
+    // its answer: `cumsum(g) > 2` or `lag(g) > 0` would read the raw rows.
+    if (!evaluation_needs(filter.predicate()).row_local()) {
+        return {.changed = false, .node = std::move(node)};
+    }
     if (agg.children().empty() || agg.group_by().empty()) {
         // No group_by ⇒ exactly one output row; predicate either keeps it or
         // drops it, but that's a HAVING-style filter — not pushable.
@@ -870,6 +904,22 @@ auto try_fuse_filter_limit(NodePtr node) -> TryResult {
     const auto count = (kind == NodeKind::Head) ? node_cast<HeadNode>(*node).count_literal()
                                                 : node_cast<TailNode>(*node).count_literal();
     if (!count.has_value()) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    // A fused filter stops once it has `count` rows, so a `panic` in its
+    // predicate does not reach the rows after them: right, since those rows'
+    // fate does not change the result, where the fused operator decides the
+    // rows before them with the predicate's poison
+    // (`ir::predicate_evaluates_poison`). A `panic` collected eagerly keeps
+    // them apart.
+    if (const auto& predicate = node_cast<FilterNode>(*node->children().front()).predicate();
+        contains_panic(predicate) && !predicate_evaluates_poison(predicate)) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    // Nor can it stop early on a predicate that reads other rows
+    // (`cumsum(x) > 2`): those run over every row, then the limit.
+    if (!evaluation_needs(node_cast<FilterNode>(*node->children().front()).predicate())
+             .row_local()) {
         return {.changed = false, .node = std::move(node)};
     }
     const auto fused_id = node->id();
@@ -1055,6 +1105,9 @@ auto canon(NodePtr node) -> NodePtr {
 }  // namespace
 
 auto canonicalize(NodePtr root) -> NodePtr {
+    if (!plan_rewrites_enabled()) {
+        return root;
+    }
     if (root) {
         std::uint64_t max_id = 0;
         collect_max_id(*root, max_id);

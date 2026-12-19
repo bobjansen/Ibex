@@ -1,0 +1,6 @@
+// As guarded_tuple_sibling_aggregate, the aggregate reading the clean x:
+// the poisoned y, which nothing reads, is never collected.
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+let u = Table { a = [11, 12, 13, 14], b = [21, 22, 23, 24] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x } }];
+z[where x > 1 update { s = sum(x), (a, b) = u }, by g][filter g == 2][select { x, s, a }];

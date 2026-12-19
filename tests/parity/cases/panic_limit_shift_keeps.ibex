@@ -1,0 +1,8 @@
+// A row that may not exist (its filter predicate is poisoned) among the rows
+// `head` takes decides which rows are taken: without it, x == 3 would be
+// taken. So it is collected at the head, though the filter after would drop
+// it (SPEC.md 7.1, "filter"), in every plan (top-k or order and head).
+let t = Table { x = [1, 2, 3] };
+let s = t[update { y = case { x == 2 => panic("bad"), else => x } }];
+
+s[filter y > 0][order x, head 2][filter x == 3];

@@ -1,0 +1,6 @@
+// The filter on y keeps x == 2 as a row that may not exist. first(x) in
+// group 1 returns x = 1 before reaching it, whether or not it exists;
+// first_null likewise.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][update { s = first(x), n = first_null(x) }, by g][filter x == 1][select { x, s, n }];

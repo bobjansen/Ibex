@@ -1,0 +1,6 @@
+// As panic_filter_ordered_call, with rolling and fill calls over a
+// computed argument.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter rolling_sum(case { x == 2 => 0, else => y }, 2) > 0 &&
+    fill_forward(case { x == 2 => null, else => y }) > 0][select { x }][order { x asc }];

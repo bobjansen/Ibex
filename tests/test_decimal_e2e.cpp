@@ -608,7 +608,7 @@ TEST_CASE("Decimal edge-row reducers preserve nulls and type", "[decimal][e2e][f
     runtime::Table t;
     t.add_column("k", Column<std::int64_t>{1, 1, 2, 2});
     t.add_column("x", dec_col(dec_type(8, 2), {"1.25", "2.50", "3.75", "5.00"}));
-    t.columns[1].validity = runtime::ValidityBitmap(4, true);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(4, true));
     t.columns[1].validity->set(0, false);
     t.columns[1].validity->set(3, false);
     runtime::TableRegistry tables;

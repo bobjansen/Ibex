@@ -1,0 +1,4 @@
+// lead with a scalar offset on x == 2 reads the poisoned x == 3.
+let n = 1;
+let t = Table { x = [1, 2, 3] }[update { y = case { x == 3 => panic("p"), else => x * 10 } }];
+t[update { s = lead(y, n, default = 0) }][filter x == 2][select { x, s }];

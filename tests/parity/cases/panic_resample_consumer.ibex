@@ -1,0 +1,9 @@
+// A resample's result carries the poison of its bucket's rows whatever
+// reads it later (SPEC.md 7.1, "Aggregates"). Bucket [2ns, 4ns) holds
+// x == 2; the filter drops it before the nested ordered call reads `s`.
+// The resample collected `r` when a later operator read `s` this way.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4, 5, 6], x = [1, 2, 3, 4, 5, 6] }, "ts")
+    [update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }];
+
+t[resample 2ns, select { s = sum(r), n = min(x) }][filter n != 2]
+    [update { k = lag(s, 1, default = 0) + 1 }][select { n, s, k }];

@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { x = [1, 2, 4], lg = [0, 0, 20], cs = [10, 20, 60] }[order { x asc }];

@@ -31,10 +31,10 @@ let bars = Stream {
 
     // Group ticks into 10-second buckets per symbol and compute OHLC.
     transform = [resample 10s, by symbol, select {
-        open  = first(price),
-        high  = max(price),
-        low   = min(price),
-        close = last(price)
+        open  = first(price, default = null),
+        high  = max(price, default = null),
+        low   = min(price, default = null),
+        close = last(price, default = null)
     }],
 
     // Push each completed bar to all connected WebSocket clients.

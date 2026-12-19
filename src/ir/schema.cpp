@@ -5,6 +5,7 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/column_name_map.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/nullability.hpp>
@@ -127,6 +128,9 @@ auto is_numeric(ColumnType t) -> bool {
 
 /// Target type of a scalar cast call (`Int64(x)`, `Float64(x)`, ...).
 auto cast_target(std::string_view callee) -> std::optional<ColumnType> {
+    if (callee.starts_with("__ibex_try_")) {
+        callee.remove_prefix(std::string_view("__ibex_try_").size());
+    }
     if (callee == "Int" || callee == "Int64") {
         return ColumnType::Int64;
     }
@@ -202,10 +206,20 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
     if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
         if (call->callee == "__case") {
             std::optional<ColumnType> result;
+            // Value arms sit at odd positions; the final else, when there is
+            // one (odd argument count), follows the pairs.
+            std::vector<std::size_t> value_arms;
             for (std::size_t i = 1; i < call->args.size(); i += 2) {
+                value_arms.push_back(i);
+            }
+            if (call->args.size() % 2 == 1) {
+                value_arms.push_back(call->args.size() - 1);
+            }
+            for (const std::size_t i : value_arms) {
                 const auto* null_arm = std::get_if<CallExpr>(&call->args[i]->node);
-                if (null_arm != nullptr && null_arm->callee == "__null") {
-                    continue;
+                if ((null_arm != nullptr && null_arm->callee == "__null") ||
+                    is_panic_call(*call->args[i])) {
+                    continue;  // NULL and panic take the type of the other arms
                 }
                 const auto type = expr_type(*call->args[i], input);
                 if (!type.has_value()) {
@@ -302,6 +316,7 @@ auto agg_result_type(const AggSpec& agg, const SchemaInfo& input) -> std::option
             // Always produce a Float64 result.
             return ColumnType::Float64;
         case AggFunc::Sum:
+        case AggFunc::SumOrNull:
         case AggFunc::Min:
         case AggFunc::Max:
         case AggFunc::First:
@@ -390,8 +405,8 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
 /// Existing columns are retained, so they must be known: an Unknown input gives
 /// an Unknown result.
 auto update_schema(const std::vector<FieldSpec>& fields,
-                   const std::vector<TupleFieldSpec>& tuple_fields, const SchemaInfo& input)
-    -> SchemaInfo {
+                   const std::vector<TupleFieldSpec>& tuple_fields, const SchemaInfo& input,
+                   bool guarded) -> SchemaInfo {
     if (!input.is_known()) {
         return SchemaInfo::unknown();
     }
@@ -411,9 +426,18 @@ auto update_schema(const std::vector<FieldSpec>& fields,
         out.push_back(SchemaField{.name = name, .type = type, .nulls = nulls});
     };
     for (const auto& field : fields) {
-        // Each field reads the *input* schema, not the running one: `update`
-        // evaluates its fields against the rows as they arrived.
-        upsert(field.alias, expr_type(field.expr, input), expr_nullability(field.expr, input));
+        // An unguarded update's fields run in order: each reads the columns
+        // as the fields before it left them. A guarded update's fields all
+        // read the rows as they arrived (its snapshot).
+        const SchemaInfo running =
+            guarded ? input : SchemaInfo::known(out, input.is_open(), input.time_index());
+        auto nulls = expr_nullability(field.expr, running);
+        if (guarded) {
+            // Unmatched rows retain the original value.
+            const auto* original = input.find(field.alias);
+            nulls = original ? weaker(original->nulls, nulls) : Nullability::Maybe;
+        }
+        upsert(field.alias, expr_type(field.expr, running), nulls);
     }
     for (const auto& tuple : tuple_fields) {
         for (const auto& alias : tuple.aliases) {
@@ -640,6 +664,19 @@ auto check_one(const AscribeNode& asc, const SchemaInfo& input)
     return {};
 }
 
+/// Whether the input already proves every column the ascription asserts
+/// non-null. If not, the data must be checked for nulls, so the ascription is
+/// not settled before execution.
+auto proves_declared_non_null(const AscribeNode& asc, const SchemaInfo& input) -> bool {
+    return std::ranges::all_of(asc.schema(), [&](const SchemaField& field) {
+        if (field.nulls != Nullability::Never) {
+            return true;
+        }
+        const auto* have = input.find(field.name);
+        return have != nullptr && have->non_null();
+    });
+}
+
 }  // namespace
 
 auto check_ascriptions(Node& root, const SourceSchemas& sources)
@@ -664,7 +701,9 @@ auto check_ascriptions(Node& root, const SourceSchemas& sources)
     if (auto ok = check_one(asc, input); !ok.has_value()) {
         return ok;
     }
-    asc.set_checked();
+    if (proves_declared_non_null(asc, input)) {
+        asc.set_checked();
+    }
     return {};
 }
 
@@ -934,6 +973,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
         case NodeKind::Order:
         case NodeKind::Head:
         case NodeKind::Tail:
+        case NodeKind::CollectPoison:
             return child_schema(node, sources);
 
         // Filter is row-shaping too, but the rows it drops are informative: a
@@ -1071,8 +1111,43 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
 
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            return update_schema(update.fields(), update.tuple_fields(),
-                                 child_schema(node, sources));
+            SchemaInfo result =
+                update_schema(update.fields(), update.tuple_fields(), child_schema(node, sources),
+                              update.guard() != nullptr);
+            // `update = expr` merges every column of its source, under the
+            // source's own names: known only when the source's schema is.
+            for (const auto& tuple : update.tuple_fields()) {
+                if (!tuple.aliases.empty() || !result.is_known()) {
+                    continue;
+                }
+                const SchemaInfo merged = tuple.source != nullptr
+                                              ? infer_schema(*tuple.source, sources)
+                                              : SchemaInfo::unknown();
+                if (!merged.is_known()) {
+                    return SchemaInfo::unknown();
+                }
+                std::vector<SchemaField> out = result.fields();
+                for (const auto& field : merged.fields()) {
+                    const auto same = std::ranges::find_if(
+                        out, [&](const SchemaField& f) { return f.name == field.name; });
+                    if (same != out.end()) {
+                        *same = field;
+                    } else {
+                        out.push_back(field);
+                    }
+                }
+                SchemaInfo with = SchemaInfo::known(
+                    std::move(out), result.is_open() || merged.is_open(), result.time_index());
+                for (const auto& key : result.unique_keys()) {
+                    if (std::ranges::none_of(key, [&](const std::string& name) {
+                            return merged.find(name) != nullptr;
+                        })) {
+                        with.add_unique_key(key);
+                    }
+                }
+                result = std::move(with);
+            }
+            return result;
         }
 
         case NodeKind::Map: {
@@ -1217,21 +1292,39 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             // physical columns pass through at run time, but are deliberately
             // hidden until a later ascription names them.
             //
-            // It asserts nothing about nullability -- there is no surface
-            // syntax to assert it with -- but it erases nothing either: an
-            // ascription is an identity on the data, so a proof the input
-            // carried is still true of the rows that come out. Assertion and
-            // preservation are different questions, and answering the first
-            // with "no" is not a reason to answer the second with it.
+            // A field written without `?` asserts the column holds no null.
+            // The assertion is a proof because it is checked: statically
+            // against a proof the input carries, otherwise on the data at run
+            // time (a null is an error). A field that makes no assertion
+            // erases nothing either: an ascription is an identity on the
+            // data, so a proof the input carried is still true of the rows
+            // that come out.
             const auto& asc = node_cast<AscribeNode>(node);
             const SchemaInfo input = child_schema(node, sources);
             if (!asc.narrows()) {
                 // A parameter check keeps every column: the caller can still
                 // name its extras, so the input's schema is the result's.
-                return input.is_known() ? input : SchemaInfo::known(asc.schema(), /*open=*/true);
+                if (!input.is_known()) {
+                    return SchemaInfo::known(asc.schema(), /*open=*/true);
+                }
+                std::vector<SchemaField> kept = input.fields();
+                for (auto& field : kept) {
+                    for (const auto& asserted : asc.schema()) {
+                        if (asserted.name == field.name && asserted.nulls == Nullability::Never) {
+                            field.nulls = Nullability::Never;
+                        }
+                    }
+                }
+                auto result =
+                    SchemaInfo::known(std::move(kept), input.is_open(), input.time_index());
+                inherit_unique_keys(input, result);
+                return result;
             }
             std::vector<SchemaField> out = asc.schema();
             for (auto& field : out) {
+                if (field.nulls == Nullability::Never) {
+                    continue;  // asserted, and checked
+                }
                 if (const auto* from_input = input.find(field.name)) {
                     field.nulls = from_input->nulls;
                 }
@@ -1516,12 +1609,22 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
         }
     }
     if (check_expressions && node.kind() == NodeKind::Update) {
-        std::vector<ColumnRef> refs;
-        for (const auto& field : node_cast<UpdateNode>(node).fields()) {
+        // An unguarded update's fields run in order, so a field may read a
+        // column a field before it adds; a guarded update's read its input.
+        const auto& update = node_cast<UpdateNode>(node);
+        robin_hood::unordered_set<std::string> added;
+        for (const auto& field : update.fields()) {
+            std::vector<ColumnRef> refs;
             collect_expr_columns(field.expr, refs);
-        }
-        if (auto err = check_refs("update", refs)) {
-            return err;
+            std::erase_if(refs, [&](const ColumnRef& ref) {
+                return !ref.lexical && added.contains(ref.name);
+            });
+            if (auto err = check_refs("update", refs)) {
+                return err;
+            }
+            if (update.guard() == nullptr) {
+                added.insert(field.alias);
+            }
         }
     }
     if (check_expressions && node.kind() == NodeKind::Map) {

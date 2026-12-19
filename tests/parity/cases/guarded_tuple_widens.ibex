@@ -1,0 +1,4 @@
+// A guarded tuple field widens an existing Int column to Double, as a
+// guarded field does.
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+t[where x > 1 update { (y) = Table { a = [7.5, 8.5, 9.5] } }];

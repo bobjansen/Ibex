@@ -63,6 +63,7 @@ enum class TokenKind : std::uint8_t {
     KeywordSuffix,
     KeywordIs,
     KeywordNull,
+    KeywordPanic,
     KeywordNot,
     KeywordAsc,
     KeywordDesc,
@@ -128,6 +129,7 @@ enum class TokenKind : std::uint8_t {
     Semicolon,   // ;
     Colon,       // :
     ColonColon,  // :: (namespace qualifier)
+    Question,    // ? (a schema field type that allows nulls)
     Arrow,       // ->
 
     // Special

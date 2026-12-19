@@ -1,0 +1,7 @@
+// panic_ordered_call_consumer keeping x == 3 and x == 4: lag on x == 4 reads
+// the poisoned cumsum of x == 3, and `+ 1` reads that poisoned result.
+let t = Table { x = [1, 2, 3, 4] };
+let s = t[update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }];
+
+s[update { c = cumsum(r) }][filter x >= 3][update { k = lag(c, 1, default = 0) + 1 }]
+    [select { k }];

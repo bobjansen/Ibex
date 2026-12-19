@@ -213,7 +213,7 @@
     },
     "control-keywords": {
       "name": "keyword.control.conditional.ibex",
-      "match": "\\b(case|else)\\b"
+      "match": "\\b(case|else|panic)\\b"
     },
     "other-keywords": {
       "patterns": [

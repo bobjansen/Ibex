@@ -206,7 +206,9 @@ def main() -> int:
     )
     from_arrow = ibex_pyarrow.eval_table(
         """
-        orders[filter symbol is not null, select { avg_px = mean(px) }, by symbol, order symbol];
+        (orders as { symbol: String?, px: Float64 })[
+            filter symbol is not null, select { avg_px = mean(px) }, by symbol, order symbol
+        ];
         """,
         tables={"orders": arrow_orders},
     )
@@ -323,7 +325,9 @@ def main() -> int:
     )
     from_pandas = ibex_pyarrow.eval_table(
         """
-        quotes[select { avg_spread = mean(spread_bps) }, by venue, order venue];
+        (quotes as { venue: String, spread_bps: Float64 })[
+            select { avg_spread = mean(spread_bps) }, by venue, order venue
+        ];
         """,
         tables={"quotes": pandas_quotes},
     )
@@ -368,6 +372,31 @@ def main() -> int:
     print(session_result.to_pydict())
     assert session_result.to_pydict() == {"total": [150]}
     ibex_pyarrow.reset_session(session)
+
+    # A call with no answer is rejected on every entry point, not only in a
+    # whole script: a bare `lag` has no value on the first row.
+    series = pa.table({"x": [1, 2, 3]})
+    bare = ibex_pyarrow.create_session()
+    for call in (lambda src: ibex_pyarrow.eval_table(src, tables={"t": series}),
+                 lambda src: ibex_pyarrow.session_eval_table(bare, src, tables={"t": series})):
+        try:
+            call("t[update { y = lag(x, 1) }];")
+        except RuntimeError as exc:
+            assert "may have no answer" in str(exc), str(exc)
+        else:
+            raise AssertionError("expected a call with no answer to be rejected")
+        ok = call("t[update { y = lag(x, 1, default = null) }];")
+        assert ok is not None and ok.column("y").to_pylist() == [None, 1, 2]
+    ibex_pyarrow.reset_session(bare)
+    # A fused filter-then-head must not hide the call from the check.
+    for tail in ("", "[head 1]", "[tail 1]"):
+        try:
+            ibex_pyarrow.eval_table("t[filter is_null(lag(x, 1))]" + tail + ";",
+                                    tables={"t": series})
+        except RuntimeError as exc:
+            assert "may have no answer" in str(exc), str(exc)
+        else:
+            raise AssertionError("expected the filter's lag to be rejected: " + tail)
 
     try:
         ibex_pyarrow.eval_file(str(missing_ibex))
@@ -446,7 +475,58 @@ def main() -> int:
 
     check_left_row_mask()
     check_udfs()
+    check_arrow_declarations()
     return 0
+
+
+def check_arrow_declarations() -> None:
+    """An Arrow field with nullable=False declares a column that holds no null.
+
+    That declaration, not the data, proves a call has an answer (SPEC.md 7.1),
+    on every entry point; and the data is held to it.
+    """
+    import pyarrow as pa
+    import ibex_pyarrow
+
+    query = "t[select { m = mean(px) }, by g, order g];"
+    data = {"g": ["a", "a", "b"], "px": [1.0, 2.0, 3.0]}
+    strict = pa.schema([pa.field("g", pa.string(), nullable=False),
+                        pa.field("px", pa.float64(), nullable=False)])
+    loose = pa.schema([pa.field("g", pa.string()), pa.field("px", pa.float64())])
+    expected = {"g": ["a", "b"], "m": [1.5, 3.0]}
+
+    def rejected(run) -> str:
+        try:
+            run()
+        except RuntimeError as error:
+            return str(error)
+        raise AssertionError("expected the query to be rejected")
+
+    # Declared: accepted on every entry point, a bound table included.
+    assert ibex_pyarrow.eval_table(
+        query, tables={"t": pa.table(data, schema=strict)}).to_pydict() == expected
+    assert ibex_pyarrow.execute_pipeline(
+        query, tables={"t": pa.table(data, schema=strict)}).to_pydict() == expected
+    bound = ibex_pyarrow.bind_table(pa.table(data, schema=strict))
+    assert ibex_pyarrow.execute_pipeline(query, tables={"t": bound}).to_pydict() == expected
+
+    # The same data, declared nullable: nothing proves px present.
+    assert "may have no answer" in rejected(
+        lambda: ibex_pyarrow.eval_table(query, tables={"t": pa.table(data, schema=loose)}))
+    assert "may have no answer" in rejected(
+        lambda: ibex_pyarrow.execute_pipeline(query, tables={"t": pa.table(data, schema=loose)}))
+
+    # A session's let carries what its plan states from the declaration.
+    session = ibex_pyarrow.create_session()
+    ibex_pyarrow.session_eval_table(session, "let u = t[filter px > 0];",
+                                    tables={"t": pa.table(data, schema=strict)})
+    assert ibex_pyarrow.session_eval_table(
+        session, "u[select { m = mean(px) }, by g, order g];").to_pydict() == expected
+
+    # Arrow does not enforce nullable=False; the import does, naming the row.
+    lying = pa.Table.from_arrays([pa.array(["a", "b"]), pa.array([1.0, None])], schema=strict)
+    message = rejected(lambda: ibex_pyarrow.eval_table(query, tables={"t": lying}))
+    assert "column 'px' is declared non-null" in message and "row 1" in message, message
 
 
 def check_left_row_mask() -> None:

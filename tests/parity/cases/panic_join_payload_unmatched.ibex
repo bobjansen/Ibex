@@ -1,0 +1,9 @@
+// A poisoned payload cell goes through a join with the rows built from it,
+// and is collected where it is read. Here an ascription reads every column,
+// above the join; the row holding the poison has no match, so the inner join
+// drops it and nothing fails. (When a join's consumers decided this, a
+// consumer that carries nothing had it collected under the join.)
+let s = Table { y = [1, 2, 3], w = [10, 20, 30] }[update { p = case { y == 3 => panic("unmatched p"), else => w } }];
+let k = Table { y = [1, 2], z = [100, 200] };
+
+(s join k on y)[select { y, p, z }] as DataFrame<{ y: Int64, p: Int64, z: Int64 }>;

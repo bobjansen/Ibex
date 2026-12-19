@@ -1,0 +1,6 @@
+// As panic_ordered_scalar_parameters without groups: the poisoned y is
+// the last row.
+let n = 1;
+let t = Table { x = [1, 2, 3] }[update { y = case { x == 3 => panic("p"), else => x * 10 } }];
+t[update { a = lag(y, n, default = 0), b = lag(y, 2 - 1, default = 0), c = lag(y, n, default = n) }]
+    [select { x, a, b, c }][order { x asc }];

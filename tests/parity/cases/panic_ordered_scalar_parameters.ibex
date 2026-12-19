@@ -1,0 +1,8 @@
+// lag's offset and default are scalars (SPEC.md 9.4): a binding or a
+// constant expression means what the literal does. The poisoned y (x == 2)
+// is the last row of its group, which no row reads.
+let n = 1;
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] }
+    [update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+t[update { a = lag(y, n, default = 0), b = lag(y, 2 - 1, default = 0), c = lag(y, 1, default = n),
+    d = lead(y, n, default = n) }, by g][select { x, a, b, c }][order { x asc }];

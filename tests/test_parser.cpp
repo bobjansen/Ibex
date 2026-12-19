@@ -130,6 +130,23 @@ let label = case { price < 0 => "loss", price == 0 => "flat", else => "gain", };
     REQUIRE(searched_case.else_value != nullptr);
 }
 
+TEST_CASE("A schema field type may end in ? to allow nulls") {
+    auto result =
+        parse("let t = Table { a = [1] } as DataFrame<{ a: Int64, b: Float64?, c: Int64 }>;");
+    REQUIRE(result.has_value());
+    const auto& let = std::get<LetStmt>(result->statements.front());
+    const auto& ascribe = std::get<AscribeExpr>(let.value->node);
+    const auto& schema = std::get<SchemaType>(ascribe.type.arg);
+    REQUIRE(schema.fields.size() == 3);
+    CHECK_FALSE(schema.fields[0].nullable);
+    CHECK(schema.fields[1].nullable);
+    CHECK_FALSE(schema.fields[2].nullable);
+
+    // `?` marks a schema field type and nothing else.
+    CHECK_FALSE(parse("let t = a? ;").has_value());
+    CHECK_FALSE(parse("let t = Table { a = [1] } as DataFrame<{ a: Int64?? }>;").has_value());
+}
+
 TEST_CASE("Parse extern declaration with schema types") {
     const char* source =
         "extern fn csv::read(path: String, schema: DataFrame<{ id: Int64, name: String }>)"

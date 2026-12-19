@@ -305,6 +305,8 @@ auto node_kind_name_impl(ir::NodeKind kind) -> std::string_view {
             return "Resample";
         case ir::NodeKind::Ascribe:
             return "Ascribe";
+        case ir::NodeKind::CollectPoison:
+            return "CollectPoison";
         case ir::NodeKind::Melt:
             return "Melt";
         case ir::NodeKind::Dcast:
@@ -425,8 +427,15 @@ auto fusible_chain_below(const ir::Node& node) -> FusibleChain {
     if (below == nullptr) {
         return {};
     }
-    if (below->kind() == ir::NodeKind::Filter && below->children().size() == 1 &&
-        below->children().front() != nullptr) {
+    // A filter fuses only where it is a map step of its own:
+    // `map_kernel_capability` decides which (not a poison-evaluating or
+    // non-row-local one).
+    const auto is_gather_filter = [](const ir::Node& candidate) {
+        return candidate.kind() == ir::NodeKind::Filter && candidate.children().size() == 1 &&
+               candidate.children().front() != nullptr &&
+               map_kernel_capability(candidate) == MapKernelCapability::FilterGather;
+    };
+    if (is_gather_filter(*below)) {
         return {.filter = ir::node_cast<ir::FilterNode>(below)};
     }
     // The update must be one the row-local kernel owns; a guarded or grouped
@@ -438,8 +447,7 @@ auto fusible_chain_below(const ir::Node& node) -> FusibleChain {
         return {};
     }
     const ir::Node* filter = single_child(*below, ir::NodeKind::Update);
-    if (filter == nullptr || filter->kind() != ir::NodeKind::Filter ||
-        filter->children().size() != 1 || filter->children().front() == nullptr) {
+    if (filter == nullptr || !is_gather_filter(*filter)) {
         return {};
     }
     return {.filter = ir::node_cast<ir::FilterNode>(filter),
@@ -574,10 +582,9 @@ void resolve_pipeline_mode(Plan& plan) {
 
 }  // namespace
 
-/// A row-local update a streaming run may absorb. The row-local kernel alone
-/// is not enough: `is_row_local_update_expr` admits a whole-column aggregate
-/// (`price - mean(price)`), which a worker would silently compute per unit.
-/// Every field must be subset-evaluable -- the test a filter in a run passes.
+/// A row-local update a streaming run may absorb: every field
+/// subset-evaluable -- the test a filter in a run passes -- so no worker
+/// computes a whole-column aggregate (`price - mean(price)`) per unit.
 auto is_stream_admissible_update(const ir::Node& node) -> bool {
     const auto capability = map_kernel_capability(node);
     if (!capability.has_value() || *capability != MapKernelCapability::RowLocalUpdate) {

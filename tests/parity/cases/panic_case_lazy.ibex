@@ -1,0 +1,14 @@
+// A `case` runs each condition on the rows no earlier arm took and each
+// value on the rows that take its arm, also when it may carry poison: the
+// cast never sees "bad", in an arm or in a condition, and the unreachable
+// `panic`s change nothing. `p` is poisoned at x == 2, which the filter drops.
+let t = Table { x = [1, 2, 3], v = ["bad", "2", "3"] };
+let s = t[update { p = case { x == 2 => panic("p at 2"), else => x } }];
+
+s[where x > 0 update {
+    y = case { x == 1 => 42, else => Int64(v) + case { x == 9 => panic("never"), else => x } },
+    w = case { x == 1 => 42, Int64(v) > 2 => case { x == 9 => panic("never"), else => x }, else => 0 }
+  }]
+ [update { z = case { x == 1 => 42, else => Int64(v) + p } }]
+ [filter x != 2]
+ [select { x, y, w, z }];

@@ -1,0 +1,5 @@
+// A guarded ungrouped aggregate reads every row, before the guard selects
+// any (SPEC.md 5.3); rows the guard rejects keep the old value (null here).
+let t = Table { g = [1, 1, 2], x = [1, 2, 6] };
+
+t[where x > 1 update { s = sum(x) }];

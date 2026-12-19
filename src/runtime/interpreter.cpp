@@ -6,13 +6,18 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/ir/builder.hpp>
 #include <ibex/ir/column_name_map.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/env.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/poison.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/query_lease.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
@@ -168,6 +173,31 @@ auto format_tables(const TableRegistry& registry) -> std::string {
     std::abort();
 }
 
+void check_poison_invariants(const Table& table, std::string_view where) {
+    const std::size_t rows = table.rows();
+    for (const auto& entry : table.columns) {
+        const auto& poison = entry.validity.poison;
+        if (poison == nullptr) {
+            continue;
+        }
+        const bool in_range = poison->empty() || poison->rows.back() < rows;
+        const bool null =
+            entry.validity.has_value() && std::ranges::none_of(poison->rows, [&](PoisonRow row) {
+                return row < entry.validity->size() && (*entry.validity)[row];
+            });
+        if (!poison->well_formed() || !in_range || !null) {
+            invariant_violation(std::string(where) + ": malformed poison set in column '" +
+                                entry.name + "'");
+        }
+    }
+    for (const auto* set : {table.row_state.poisoned.get(), table.row_state.unplaced.get()}) {
+        if (set != nullptr &&
+            (!set->well_formed() || (!set->empty() && set->rows.back() >= rows))) {
+            invariant_violation(std::string(where) + ": malformed row state");
+        }
+    }
+}
+
 auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns)
     -> std::expected<Table, std::string> {
     Table output;
@@ -180,6 +210,9 @@ auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns
             continue;
         }
         const auto* entry = input.find_entry(col.name);
+        if (entry == nullptr && ir::is_optional_hidden_column(col.name)) {
+            continue;
+        }
         if (entry == nullptr) {
             return std::unexpected("select column not found: " + col.name +
                                    " (available: " + format_columns(input) + ")");
@@ -198,6 +231,7 @@ auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns
                                                                               : KeyFate::dropped();
                                        },
                                        RowTransform::Preserve));
+    output.row_state = input.row_state;  // the same rows
     return output;
 }
 
@@ -520,14 +554,14 @@ void Table::add_column(std::string name, ColumnValue column) {
 void Table::add_column(std::string name, ColumnValue column, ValidityBitmap validity) {
     if (const auto it = index.find(name); it != index.end()) {
         columns[it->second].column = std::make_shared<ColumnValue>(std::move(column));
-        columns[it->second].validity = std::move(validity);
+        columns[it->second].validity = Nullness::fresh(std::move(validity));
         return;
     }
     const std::size_t pos = columns.size();
     columns.push_back(ColumnEntry{
         .name = std::move(name),
         .column = std::make_shared<ColumnValue>(std::move(column)),
-        .validity = std::move(validity),
+        .validity = Nullness::fresh(std::move(validity)),
     });
     index[columns.back().name] = pos;
 }
@@ -541,7 +575,7 @@ void Table::replace_column(std::size_t pos, ColumnValue column,
                            std::optional<ValidityBitmap> validity) {
     auto& entry = columns.at(pos);
     entry.column = std::make_shared<ColumnValue>(std::move(column));
-    entry.validity = std::move(validity);
+    entry.validity = Nullness::fresh(std::move(validity));
 }
 
 void Table::rename_column(std::size_t pos, std::string name) {
@@ -562,21 +596,31 @@ auto Table::mutable_column(std::size_t pos) -> ColumnValue& {
 }
 
 void Table::add_column_from(std::string name, const ColumnEntry& source) {
-    add_column_shared(std::move(name), source.column, source.validity);
+    // Shares the entry whole, poison included: the column moves no rows.
+    // Copy first: `source` may live in this table and be moved by the insert.
+    Nullness validity = source.validity;
+    add_column_shared(std::move(name), source.column, std::move(validity));
+}
+
+void Table::add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
+                              Nullness validity) {
+    const std::string key = name;
+    add_column_shared(std::move(name), std::move(column), std::optional<ValidityBitmap>{});
+    columns[index.at(key)].validity = std::move(validity);
 }
 
 void Table::add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
                               std::optional<ValidityBitmap> validity) {
     if (const auto it = index.find(name); it != index.end()) {
         columns[it->second].column = std::move(column);
-        columns[it->second].validity = std::move(validity);
+        columns[it->second].validity = Nullness::fresh(std::move(validity));
         return;
     }
     const std::size_t pos = columns.size();
     columns.push_back(ColumnEntry{
         .name = std::move(name),
         .column = std::move(column),
-        .validity = std::move(validity),
+        .validity = Nullness::fresh(std::move(validity)),
     });
     index[columns.back().name] = pos;
 }
@@ -602,6 +646,65 @@ auto Table::find(const std::string& name) const -> const ColumnValue* {
     return nullptr;
 }
 
+namespace {
+
+/// The poisoned columns of each registered table `node` scans; with
+/// `every`, all of its columns (`poison_optimizations` off: the plan's marks
+/// are made as if any might be).
+void find_passed_poison(const ir::Node& node, const TableRegistry& registry,
+                        ir::SourcePoison& found, bool every) {
+    if (node.kind() == ir::NodeKind::Scan) {
+        const auto& scan = ir::node_cast<ir::ScanNode>(node);
+        if (const auto it = registry.find(scan.source_name()); it != registry.end()) {
+            for (const auto& entry : it->second.columns) {
+                if (every || entry.validity.poisoned()) {
+                    found[scan.source_name()].insert(entry.name);
+                }
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Update) {
+        for (const auto& tuple : ir::node_cast<ir::UpdateNode>(node).tuple_fields()) {
+            if (tuple.source != nullptr) {
+                find_passed_poison(*tuple.source, registry, found, every);
+            }
+        }
+    }
+    if (node.kind() == ir::NodeKind::Construct) {
+        for (const auto& column : ir::node_cast<ir::ConstructNode>(node).columns()) {
+            if (column.expr_node != nullptr) {
+                find_passed_poison(*column.expr_node, registry, found, every);
+            }
+        }
+    }
+    for (const auto& child : node.children()) {
+        if (child != nullptr) {
+            find_passed_poison(*child, registry, found, every);
+        }
+    }
+}
+
+/// A copy of `node` marked for the poison of the tables it scans, each
+/// poisoned column a source the pass places collectors for, so that a column
+/// is collected where it is read (SPEC.md 7.1). Kept off the caller's plan;
+/// the common clean-source path uses the original plan directly.
+void prepare_scanned_poison(const ir::Node& node, const TableRegistry& registry,
+                            ir::NodePtr& execution_plan) {
+    ir::SourcePoison passed;
+    const bool every = !poison_optimizations();
+    find_passed_poison(node, registry, passed, every);
+    if (poison_injection().has_value() || every) {
+        passed[ir::kLiteralSources];  // the testing hook poisons literals
+    }
+    if (!passed.empty()) {
+        ir::Builder builder;
+        execution_plan = builder.clone_node(node);
+        ir::mark_poison_carrying(*execution_plan, &passed);
+    }
+}
+
+}  // namespace
+
 auto interpret(const ir::Node& node, const TableRegistry& registry, const ScalarRegistry* scalars,
                const ExternRegistry* externs, ModelResult* model_out, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
@@ -616,11 +719,57 @@ auto interpret(const ir::Node& node, const TableRegistry& registry, const Scalar
     if (auto tuned = tune_allocator_once(); !tuned) {
         return std::unexpected(tuned.error());
     }
-    auto op = build_operator(node, registry, scalars, externs, exec, model_out);
+    ir::NodePtr execution_plan;
+    if (exec.mark_scanned_poison) {
+        prepare_scanned_poison(node, registry, execution_plan);
+    }
+    auto op = build_operator(execution_plan ? *execution_plan : node, registry, scalars, externs,
+                             exec, model_out);
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
-    return materialize_operator(std::move(op.value()));
+    auto table = materialize_operator(std::move(op.value()));
+    if (table.has_value()) {
+        if (exec.collect_poison) {
+            if (auto error = collect_table_poison(*table)) {
+                return std::unexpected(std::move(*error));
+            }
+        } else if (exec.keep_row_poison) {
+            return table;
+        } else {
+            // A table kept with its poison (a `let`) holds no row poison and
+            // no unplaced row: whether such a row exists, and where it is,
+            // is decided here.
+            for (const char* state : {ir::kRowPoisonColumn, ir::kUnplacedColumn}) {
+                if (auto error = collect_columns_poison(*table, {state}, false)) {
+                    return std::unexpected(std::move(*error));
+                }
+            }
+        }
+        clear_row_state(*table);
+    }
+    return table;
+}
+
+auto collect_table_poison(const Table& table) -> std::optional<std::string> {
+    // The lowest poisoned row; at a tie its cells (leftmost first), then
+    // whether it exists, then where it is.
+    const PoisonSet* first = nullptr;
+    const auto consider = [&](const PoisonPtr& poison) {
+        if (poison != nullptr && !poison->empty() &&
+            (first == nullptr || poison->rows.front() < first->rows.front())) {
+            first = poison.get();
+        }
+    };
+    for (const auto& entry : table.columns) {
+        consider(entry.validity.poison);
+    }
+    consider(table.row_state.poisoned);
+    consider(table.row_state.unplaced);
+    if (first == nullptr) {
+        return std::nullopt;
+    }
+    return panic_error(panic_site(first->sites.front()).message);
 }
 
 auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
@@ -634,11 +783,24 @@ auto interpret_chunks(const ir::Node& node, const TableRegistry& registry,
     if (auto tuned = tune_allocator_once(); !tuned) {
         return std::unexpected(tuned.error());
     }
-    auto op = build_operator(node, registry, scalars, externs, exec, nullptr);
+    ir::NodePtr execution_plan;
+    if (exec.mark_scanned_poison) {
+        prepare_scanned_poison(node, registry, execution_plan);
+    }
+    auto op = build_operator(execution_plan ? *execution_plan : node, registry, scalars, externs,
+                             exec, nullptr);
     if (!op.has_value()) {
         return std::unexpected(std::move(op.error()));
     }
-    return drain_operator_chunks(std::move(op.value()), sink);
+    // Chunks arrive in result order, so the first poisoned one is collected.
+    return drain_operator_chunks(std::move(op.value()),
+                                 [&sink](Table chunk) -> std::expected<void, std::string> {
+                                     if (auto error = collect_table_poison(chunk)) {
+                                         return std::unexpected(std::move(*error));
+                                     }
+                                     clear_row_state(chunk);
+                                     return sink(std::move(chunk));
+                                 });
 }
 
 auto interpret(const ir::Node& node, const TableRegistry& registry, const ScalarRegistry* scalars,
@@ -680,11 +842,38 @@ auto invoke_table_consumer(const ExternRegistry& externs, const std::string& cal
     return {};
 }
 
+auto collect_join_inputs(const Table& left, const Table& right, ir::JoinKind kind,
+                         const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
+                         ir::NullMatch null_match, const ir::JoinExpect& expect,
+                         ir::MatchSelection take, const ir::JoinSuffixPolicy& suffix)
+    -> std::optional<std::string> {
+    for (std::size_t side = 0; side < 2; ++side) {
+        const Table& input = side == 0 ? left : right;
+        auto names = ir::join_uncarried_keys(kind, predicate != nullptr, keys, null_match, expect,
+                                             take, suffix, side);
+        if (predicate != nullptr) {
+            for (auto& name : ir::join_predicate_reads(*predicate, side)) {
+                names.push_back(std::move(name));
+            }
+        }
+        if (auto error = collect_columns_poison(input, names, false)) {
+            return error;
+        }
+    }
+    return std::nullopt;
+}
+
 auto join_tables(const Table& left, const Table& right, ir::JoinKind kind,
                  const std::vector<ir::JoinKey>& keys, const ir::Expr* predicate,
                  const ScalarRegistry* scalars, const ir::JoinSuffixPolicy& suffix,
                  ir::NullMatch null_match, const ir::JoinExpect& expect, ir::MatchSelection take,
                  AsofOptions asof) -> std::expected<Table, std::string> {
+    // A caller of this API (each `ops::*_join`) has no pass below it to
+    // collect what the join does not carry, so it is collected here.
+    if (auto error = collect_join_inputs(left, right, kind, keys, predicate, null_match, expect,
+                                         take, suffix)) {
+        return std::unexpected(std::move(*error));
+    }
     return join_table_impl(left, right, kind, keys, predicate, scalars, join_predicate_mask, suffix,
                            {}, null_match, expect, take, nullptr, asof);
 }
@@ -713,32 +902,282 @@ auto extract_scalar(const Table& table, const std::string& column, bool zero_row
     return scalar_from_column(*entry->column, 0);
 }
 
+auto extract_scalar_or(const Table& table, const std::string& column, bool zero_rows_is_null,
+                       const ir::Expr* fallback, const ScalarRegistry* scalars,
+                       const ExternRegistry* externs) -> std::expected<ScalarValue, std::string> {
+    if (fallback == nullptr) {
+        return extract_scalar(table, column, zero_rows_is_null);
+    }
+    const auto* entry = table.find_entry(column);
+    if (entry == nullptr || entry->column == nullptr) {
+        return std::unexpected("column not found: " + column);
+    }
+    const bool panics = ir::is_panic_call(*fallback);
+    const auto* call = std::get_if<ir::CallExpr>(&fallback->node);
+    const bool null_default = call != nullptr && call->callee == "__null";
+    // A default of the wrong type is an error whether or not the table has
+    // a row: the data must not decide whether the program is accepted.
+    std::optional<ScalarValue> fitted;
+    if (!panics && !null_default) {
+        auto value = evaluate_scalar_expr(*fallback, scalars, externs);
+        if (!value) {
+            return value;
+        }
+        auto fit = fit_scalar_default(table, column, std::move(*value));
+        if (!fit) {
+            return fit;
+        }
+        fitted = std::move(*fit);
+    }
+    if (table.rows() != 0) {
+        return extract_scalar(table, column, zero_rows_is_null);
+    }
+    if (panics) {
+        return std::unexpected(panic_error(ir::panic_message(*fallback)));
+    }
+    if (null_default) {
+        return ScalarValue{null_of_column(*entry->column)};
+    }
+    return std::move(*fitted);
+}
+
+auto fit_scalar_default(const Table& table, const std::string& column, ScalarValue value)
+    -> std::expected<ScalarValue, std::string> {
+    const auto* entry = table.find_entry(column);
+    if (entry == nullptr || entry->column == nullptr) {
+        return std::unexpected("column not found: " + column);
+    }
+    const NullScalar null = null_of_column(*entry->column);
+    if (is_null_scalar(value)) {
+        return ScalarValue{null};
+    }
+    if (null.kind == ScalarKind::Double) {
+        if (const auto* whole = std::get_if<std::int64_t>(&value)) {
+            return ScalarValue{static_cast<double>(*whole)};
+        }
+    }
+    if (scalar_kind(value) != null.kind) {
+        return std::unexpected("scalar(): the default must have the column's type");
+    }
+    return value;
+}
+
+namespace {
+
+/// Calls `visit` on each direct operand of `expr` (`E`: `ir::Expr`, const or not).
+template <typename E, typename Visit>
+void for_each_child_expr(E& expr, const Visit& visit) {
+    const auto child = [&](auto& ptr) {
+        if (ptr) {
+            visit(*ptr);
+        }
+    };
+    std::visit(
+        [&](auto& node) {
+            using N = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<N, ir::BinaryExpr> || std::is_same_v<N, ir::CompareExpr> ||
+                          std::is_same_v<N, ir::LogicalExpr>) {
+                child(node.left);
+                child(node.right);
+            } else if constexpr (std::is_same_v<N, ir::IsNullExpr>) {
+                child(node.operand);
+            } else if constexpr (std::is_same_v<N, ir::CallExpr>) {
+                for (auto& arg : node.args) {
+                    child(arg);
+                }
+                for (auto& named : node.named_args) {
+                    child(named.value);
+                }
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+auto evaluate_with_scalar_sources(const ir::Expr& value, std::span<const LazyScalarSource> sources,
+                                  const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<ScalarValue, std::string> {
+    if (sources.empty()) {
+        return evaluate_scalar_expr(value, scalars, externs);
+    }
+    ScalarRegistry local = scalars != nullptr ? *scalars : ScalarRegistry{};
+    robin_hood::unordered_map<std::string, std::size_t> index;
+    std::vector<bool> evaluated(sources.size(), false);
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        index.emplace(sources[i].name, i);
+    }
+    const auto evaluate_source = [&](std::size_t i) -> std::optional<std::string> {
+        if (evaluated[i]) {
+            return std::nullopt;
+        }
+        auto result = sources[i].evaluate();
+        if (!result) {
+            return std::move(result.error());
+        }
+        local.insert_or_assign(sources[i].name, std::move(*result));
+        evaluated[i] = true;
+        return std::nullopt;
+    };
+    // A source of unknown type is evaluated now; the rest stand as their
+    // type's null until reached, which only types them.
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (const auto& null = sources[i].null; null.has_value()) {
+            local.insert_or_assign(sources[i].name, ScalarValue{*null});
+        } else if (auto error = evaluate_source(i)) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    // Whether `expr` reads a source not yet evaluated.
+    const auto pending = [&](const auto& self, const ir::Expr& expr) -> bool {
+        if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {
+            const auto it = index.find(ref->name);
+            return it != index.end() && !evaluated[it->second];
+        }
+        bool found = false;
+        for_each_child_expr(expr,
+                            [&](const ir::Expr& child) { found = found || self(self, child); });
+        return found;
+    };
+    // `expr`, evaluated now and put back as its value: what decides a branch
+    // is evaluated once.
+    std::size_t decided = 0;
+    const auto decide = [&](ir::Expr& expr) -> std::expected<ScalarValue, std::string> {
+        auto result = evaluate_scalar_expr(expr, &local, externs);
+        if (!result) {
+            return result;
+        }
+        std::string name = "__ibex_decided_" + std::to_string(decided++);
+        local.insert_or_assign(name, *result);
+        expr.node = ir::ColumnRef{.name = std::move(name), .lexical = true};
+        return result;
+    };
+    const auto is_bool = [](const ScalarValue& v, bool want) {
+        const auto* b = std::get_if<bool>(&v);
+        return b != nullptr && *b == want;
+    };
+    // Evaluates the sources `expr` reaches.
+    const auto reach = [&](const auto& self, ir::Expr& expr) -> std::optional<std::string> {
+        if (!pending(pending, expr)) {
+            return std::nullopt;
+        }
+        if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {
+            return evaluate_source(index.at(ref->name));
+        }
+        if (auto* logical = std::get_if<ir::LogicalExpr>(&expr.node);
+            logical != nullptr && logical->right) {
+            if (auto error = self(self, *logical->left)) {
+                return error;
+            }
+            if (!pending(pending, *logical->right)) {
+                return std::nullopt;
+            }
+            auto left = decide(*logical->left);
+            if (!left) {
+                return std::move(left.error());
+            }
+            // `false && _` and `true || _` do not read their right side.
+            if (is_bool(*left, logical->op == ir::LogicalOp::Or)) {
+                return std::nullopt;
+            }
+            return self(self, *logical->right);
+        }
+        if (auto* call = std::get_if<ir::CallExpr>(&expr.node);
+            call != nullptr && (call->callee == "__case" || call->callee == "coalesce" ||
+                                (call->callee == "fill_null" && call->args.size() == 2))) {
+            auto& args = call->args;
+            const auto rest_pending = [&](std::size_t from) {
+                for (std::size_t k = from; k < args.size(); ++k) {
+                    if (args[k] && pending(pending, *args[k])) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            // `fill_null(x, v)` reads `v` only where `x` is null, as `coalesce`
+            // reads its later arguments.
+            if (call->callee != "__case") {
+                for (std::size_t k = 0; k < args.size(); ++k) {
+                    if (auto error = self(self, *args[k])) {
+                        return error;
+                    }
+                    if (!rest_pending(k + 1)) {
+                        return std::nullopt;
+                    }
+                    auto arg = decide(*args[k]);
+                    if (!arg) {
+                        return std::move(arg.error());
+                    }
+                    if (!std::holds_alternative<NullScalar>(*arg)) {
+                        return std::nullopt;
+                    }
+                }
+                return std::nullopt;
+            }
+            // `__case(condition, value, ..., else)`: a null condition is not taken.
+            for (std::size_t k = 0; k + 1 < args.size(); k += 2) {
+                if (auto error = self(self, *args[k])) {
+                    return error;
+                }
+                if (!rest_pending(k + 1)) {
+                    return std::nullopt;
+                }
+                auto condition = decide(*args[k]);
+                if (!condition) {
+                    return std::move(condition.error());
+                }
+                if (is_bool(*condition, true)) {
+                    return self(self, *args[k + 1]);
+                }
+            }
+            return args.empty() ? std::nullopt : self(self, *args.back());
+        }
+        std::optional<std::string> error;
+        for_each_child_expr(expr, [&](ir::Expr& child) {
+            if (!error) {
+                error = self(self, child);
+            }
+        });
+        return error;
+    };
+    ir::Expr working = value;
+    if (auto error = reach(reach, working)) {
+        return std::unexpected(std::move(*error));
+    }
+    return evaluate_scalar_expr(working, &local, externs);
+}
+
 auto materialize_deferred_scalar_bindings(std::span<const ir::DeferredScalarBinding> bindings,
                                           const TableRegistry& tables, ScalarRegistry& scalars,
                                           const ExternRegistry* externs)
     -> std::expected<void, std::string> {
     for (const auto& binding : bindings) {
+        std::vector<LazyScalarSource> sources;
+        sources.reserve(binding.sources.size());
         for (const auto& source : binding.sources) {
-            if (source.plan == nullptr) {
-                return std::unexpected("deferred scalar '" + binding.name + "': missing subplan");
-            }
-            auto table = interpret(*source.plan, tables, &scalars, externs);
-            if (!table) {
-                return std::unexpected("deferred scalar '" + binding.name + "': " + table.error());
-            }
-            const std::string column = source.column.value_or(
-                table->columns.empty() ? std::string{} : table->columns.front().name);
-            if (!source.column.has_value() && table->columns.size() != 1) {
-                return std::unexpected("scalar(<table>): '" + binding.name +
-                                       "' subquery must have exactly one column");
-            }
-            auto value = extract_scalar(*table, column, /*zero_rows_is_null=*/!source.column);
-            if (!value) {
-                return std::unexpected("deferred scalar '" + binding.name + "': " + value.error());
-            }
-            scalars.insert_or_assign(source.tmp_name, std::move(*value));
+            sources.push_back(LazyScalarSource{
+                .name = source.tmp_name,
+                .null = source.null,
+                .evaluate = [&] -> std::expected<ScalarValue, std::string> {
+                    if (source.plan == nullptr) {
+                        return std::unexpected("missing subplan");
+                    }
+                    auto table = interpret(*source.plan, tables, &scalars, externs);
+                    if (!table) {
+                        return std::unexpected(table.error());
+                    }
+                    const std::string column = source.column.value_or(
+                        table->columns.empty() ? std::string{} : table->columns.front().name);
+                    if (!source.column.has_value() && table->columns.size() != 1) {
+                        return std::unexpected("scalar(<table>): '" + binding.name +
+                                               "' subquery must have exactly one column");
+                    }
+                    return extract_scalar_or(*table, column, /*zero_rows_is_null=*/!source.column,
+                                             source.fallback ? &*source.fallback : nullptr,
+                                             &scalars, externs);
+                }});
         }
-        auto result = evaluate_scalar_expr(binding.value, &scalars, externs);
+        auto result = evaluate_with_scalar_sources(binding.value, sources, &scalars, externs);
         if (!result) {
             return std::unexpected("deferred scalar '" + binding.name + "': " + result.error());
         }

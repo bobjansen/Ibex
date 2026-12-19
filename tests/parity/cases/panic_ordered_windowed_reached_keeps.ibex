@@ -1,0 +1,4 @@
+// Ungrouped, cumsum on x == 3 reads the poisoned x == 2.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }, "ts")
+    [update { y = case { x == 2 => panic("ordered y"), else => x * 10 } }];
+t[window 2ns, update { cs = cumsum(case { x == 3 => 0, else => y }) * 2 }][filter x == 3][select { x, cs }];

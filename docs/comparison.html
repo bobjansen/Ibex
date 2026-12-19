@@ -165,7 +165,7 @@ let trips = parquet::read(
   "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet");
 
 trips[select { trips = count(),
-               avg_fare = mean(fare_amount) },
+               avg_fare = mean(fare_amount, default = null) },
       by { hour = hour(tpep_pickup_datetime) },
       order { hour asc }];</code></pre>
       <div class="alternatives">
@@ -403,7 +403,9 @@ trips |&gt;
   "tpep_pickup_datetime"
 )[window 1h,
   update {
-    rolling_avg_fare = rolling_mean(fare_amount),
+    rolling_avg_fare = rolling_mean(
+      fare_amount, default = null
+    ),
     rolling_trips = rolling_count()
   },
   head 10

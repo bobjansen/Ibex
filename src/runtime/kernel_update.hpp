@@ -261,10 +261,12 @@ struct DirectStringPlan {
 /// mask computed in `*own_validity` -- and declines a range whose mask has
 /// nulls when the caller passed nowhere to put them. See
 /// `direct_field_owns_validity`.
+/// `zero_divisor`, when given, is set to false when the write proves no integer
+/// `%` met a zero divisor in `range` (see `collect_expr_validity`).
 [[nodiscard]] auto write_direct_field_range(
     const DirectFieldPlan& plan, const PredicateInput& input, ::ibex::runtime::RowRange range,
     const ScalarRegistry* scalars, DirectOutputWindow output,
-    std::optional<ValidityBitmap>* own_validity = nullptr) -> bool;
+    std::optional<ValidityBitmap>* own_validity = nullptr, bool* zero_divisor = nullptr) -> bool;
 
 /// Whether `write_direct_field_range` reports this plan's validity itself
 /// (in `own_validity`) instead of the caller collecting it from the inputs.
@@ -296,20 +298,22 @@ struct DirectStringPlan {
                                                         const ScalarRegistry* scalars,
                                                         CategoricalOutputSpan output)
     -> std::expected<std::optional<ValidityBitmap>, std::string>;
-[[nodiscard]] auto write_fixed_width_numeric_binary(const ir::Expr& expr,
-                                                    const PredicateInput& input,
-                                                    ::ibex::runtime::RowRange range,
-                                                    const ScalarRegistry* scalars,
-                                                    FixedWidthNumericKind output_kind,
-                                                    NumericOutputSpan output) -> bool;
+[[nodiscard]] auto write_fixed_width_numeric_binary(
+    const ir::Expr& expr, const PredicateInput& input, ::ibex::runtime::RowRange range,
+    const ScalarRegistry* scalars, FixedWidthNumericKind output_kind, NumericOutputSpan output,
+    bool* zero_divisor = nullptr) -> bool;
 
 [[nodiscard]] auto try_plan_direct_numeric_tree(const ir::Expr& expr, const PredicateInput& input,
                                                 const ScalarRegistry* scalars,
                                                 ShiftedReads shifted = ShiftedReads::Refuse)
     -> std::optional<DirectNumericTreePlan>;
+/// `zero_divisor`, when given, is set to whether a `%` in the tree met a 0
+/// divisor in `range`: those rows are null (SPEC.md §3, Arithmetic Type
+/// Rules), and `collect_expr_validity` need not look for them when it is false.
 [[nodiscard]] auto write_direct_numeric_tree_range(const DirectNumericTreePlan& plan,
                                                    ::ibex::runtime::RowRange range,
-                                                   NumericOutputSpan output) -> bool;
+                                                   NumericOutputSpan output,
+                                                   bool* zero_divisor = nullptr) -> bool;
 
 [[nodiscard]] auto make_direct_string_plan(const ir::Expr& expr, const PredicateInput& input,
                                            const ScalarRegistry* scalars)

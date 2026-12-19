@@ -1,0 +1,11 @@
+// A `scalar(...)` read anywhere in a scalar `let`'s expression, not only at
+// its top: arithmetic around one, two in one expression, and a `coalesce`
+// whose fallback is another binding.
+let t = Table { x = [1, 2, 3], f = [1.0, 2.0, 3.0] };
+let base = 10;
+let a = scalar(t[filter x > 5], x, default = 0) + 1;
+let b = scalar(t[filter x == 3], x) * scalar(t[filter x == 2], f) - base;
+let c = coalesce(scalar(t[filter x > 5], x, default = null), base);
+let d = Float64(scalar(t[filter x > 1, select { n = count() }])) / 4.0;
+
+t[update { a = ^a, b = ^b, c = ^c, d = ^d }];

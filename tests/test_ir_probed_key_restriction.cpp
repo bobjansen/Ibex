@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -90,6 +91,77 @@ TEST_CASE("probed key restriction: a join over a grouped aggregate restricts it"
     const auto* aggregate = dynamic_cast<const ir::AggregateNode*>(root->children()[1].get());
     REQUIRE(aggregate != nullptr);
     CHECK(aggregate->children()[0]->kind() == ir::NodeKind::Join);
+}
+
+namespace {
+
+/// Join(Inner, probes, Update{ y = <callee>(case { m == 0 => panic("p"),
+/// else => m }) }(Aggregate)).
+auto join_over_panic_update(const std::string& callee) -> ir::NodePtr {
+    std::vector<ir::ExprPtr> panic_args;
+    panic_args.push_back(ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::string{"p"}}}));
+    std::vector<ir::ExprPtr> arms;
+    arms.push_back(ir::make_expr_ptr(ir::Expr{ir::CompareExpr{
+        .op = ir::CompareOp::Eq,
+        .left = ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "m"}}),
+        .right = ir::make_expr_ptr(ir::Expr{ir::Literal{.value = std::int64_t{0}}})}}));
+    arms.push_back(ir::make_expr_ptr(ir::Expr{
+        ir::CallExpr{.callee = "panic", .args = std::move(panic_args), .named_args = {}}}));
+    arms.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "m"}}));
+    std::vector<ir::ExprPtr> args;
+    args.push_back(ir::make_expr_ptr(
+        ir::Expr{ir::CallExpr{.callee = "__case", .args = std::move(arms), .named_args = {}}}));
+    std::vector<ir::FieldSpec> fields;
+    fields.push_back({.alias = "y",
+                      .expr = ir::Expr{ir::CallExpr{
+                          .callee = callee, .args = std::move(args), .named_args = {}}}});
+    auto update = std::make_unique<ir::UpdateNode>(ir::NodeId{4}, std::move(fields));
+    update->add_child(aggregate_over_facts());
+    auto join = std::make_unique<ir::JoinNode>(ir::NodeId{10}, ir::JoinKind::Inner,
+                                               std::vector<ir::JoinKey>{ir::JoinKey{"k"}});
+    join->add_child(make_scan(ir::NodeId{3}, "probes"));
+    join->add_child(std::move(update));
+    return join;
+}
+
+}  // namespace
+
+TEST_CASE("probed key restriction: an update whose panic is carried restricts",
+          "[ir][probed-keys]") {
+    // `abs` passes the `case`'s poison on: the groups the join drops take it
+    // with them (SPEC.md 2.7, "Plan rewrites").
+    const auto root =
+        ir::restrict_aggregates_to_probed_keys(join_over_panic_update("abs"), stats());
+    CHECK(restriction_of(*root) != nullptr);
+}
+
+TEST_CASE("probed key restriction: an update that collects a panic is a barrier",
+          "[ir][probed-keys]") {
+    // An extern call collects the poison it reads, so the restriction would
+    // spare that `panic` the groups the join drops.
+    const auto root =
+        ir::restrict_aggregates_to_probed_keys(join_over_panic_update("ext::f"), stats());
+    CHECK(restriction_of(*root) == nullptr);
+}
+
+TEST_CASE("probed key restriction: an update that reads other rows is a barrier",
+          "[ir][probed-keys]") {
+    // `y = cumsum(m)` over the aggregate's groups: dropping groups below it
+    // would change every later sum.
+    std::vector<ir::ExprPtr> args;
+    args.push_back(ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "m"}}));
+    std::vector<ir::FieldSpec> fields;
+    fields.push_back({.alias = "y",
+                      .expr = ir::Expr{ir::CallExpr{
+                          .callee = "cumsum", .args = std::move(args), .named_args = {}}}});
+    auto update = std::make_unique<ir::UpdateNode>(ir::NodeId{4}, std::move(fields));
+    update->add_child(aggregate_over_facts());
+    auto join = std::make_unique<ir::JoinNode>(ir::NodeId{10}, ir::JoinKind::Inner,
+                                               std::vector<ir::JoinKey>{ir::JoinKey{"k"}});
+    join->add_child(make_scan(ir::NodeId{3}, "probes"));
+    join->add_child(std::move(update));
+    const auto root = ir::restrict_aggregates_to_probed_keys(std::move(join), stats());
+    CHECK(restriction_of(*root) == nullptr);
 }
 
 TEST_CASE("probed key restriction: it is idempotent", "[ir][probed-keys]") {

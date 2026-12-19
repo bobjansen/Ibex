@@ -51,7 +51,7 @@ history).
 | [polars-test-suite-completion.md](polars-test-suite-completion.md) | **Open, 2026-12-03.** Upstream Polars 2.2.0 tests through `IbexEngine`, Ibex-proper scope (no extra integer widths, Float32, lists, structs). | Wrong answer on a Parquet tail slice with `pl.len()`; triage of 550 wide-survey mismatches (mostly row order); widen the pinned targets; 247 in-scope declines in the pinned selection, ~16.9k in the 298-file survey. |
 | [beat-both-plan.md](beat-both-plan.md) | **Ongoing umbrella, created 2026-10-04** by merging beat-polars and beat-duckdb. References: Polars **streaming** and DuckDB (never Polars in-memory). Baseline §1.0 (AWS `20261004T100951_1bfeceb5`, 8 cores): Ibex/Polars 0.94 total, geomean 1.00 against both; Ibex leads on 1–4 cores and loses at 16. The benchmark write-up waits for milestone 1. | Milestone 1: total and geomean ≤ 1.0 against both at 8 cores on AWS SF-10 (1 core still ahead, 2 cores not a loss). Landed since the baseline: consumer helps the scan (`49da7a27`, lineitem scan family −4 to −7% at 8 cores) and the left-scan join filter (`c4084d23`, q12 −35%); AWS 2026-10-05 (§1.0b) meets milestone 1 at 8 cores (0.91 / 0.99 total, 0.95 / 0.96 geomean; without q21 0.98 / 1.00) confirmed by two more passes on a second box (ratios identical to the second decimal); against DuckDB without q21 it is a tie (0.996), so ~300 ms more is wanted for a robust claim. Top 8-core losers now q19, q01, q03, q10, q14; milestone 2 (16 cores) unchanged at 1.08 / 1.21. |
 | [demo-and-parquet-followups.md](demo-and-parquet-followups.md) | **Open, 2026-11-23.** Leftovers of the ibex-polars demo arc (global aggregate level with Polars at 8 cores, other queries ahead; one core 14.7 vs 14.1 ms) and the Parquet read/write findings (native copy 174 vs Polars 185 ms after `3d4276db`). | Accepted for now: Int32 written as Int64, String stored as codes written as Categorical (one metadata carrier would fix both). Open: `execute_pipeline` serial concat for direct callers, no-chunk stream re-runs the query, nullable chunks on Arrow's encoder, `price * qty` materialized in grouped aggregates, multi-chunk dense distinct, untested `saw_null_key_`. |
-| [non-row-local-filter-plan.md](non-row-local-filter-plan.md) | Stage 1 shipped | `lag`/`lead`/`is_null` in filter work. Remaining: `rank(...)` in filter/select with `by`, explicit `order {}` context, rolling functions in filter (`price > rolling_mean(price)`) |
+| [non-row-local-filter-plan.md](non-row-local-filter-plan.md) | Stage 1 shipped; predicates placed since 2026-12-18 | `lag`/`lead`/`is_null`, rolling calls with their own window and ungrouped `rank` in filter work. Remaining: `rank(...)` in filter/select with `by`, explicit `order {}` context, a rolling call that would take its window from a clause |
 | [bigger-than-ram-plan.md](bigger-than-ram-plan.md) | Phase 4 bullet 1 of 4 done | Out-of-core execution. Done: chunked/streaming `read_parquet` (branch `chunked-parquet-read`; ~6.5× lower peak RSS, ~1.7× faster, verified local + AWS). Next: column projection pushdown, row-group stats pushdown, directory/Hive datasets (rest of Phase 4), then Phase 1 spill infrastructure (prerequisite for Phases 2–3, 6–7: external sort, out-of-core join, adaptive spill selection) |
 | [grouped-chunkview-update-plan.md](grouped-chunkview-update-plan.md) | Mostly complete — `update …, by k` runs off an immutable `GroupedRowPlan` (CSR) instead of gather → per-group `Table` → scatter. Began as a sub-plan of the (retired) kernel-pipeline plan's Phase 2. | Remaining materialized shapes: `rank`, variable-width ordered state, `window`-clause `lag`/`lead`. |
 | [parallel-parquet-writer.md](parallel-parquet-writer.md) | **Planned, 2026-11-23.** Replace the single-threaded `parquet::write` (Arrow `WriteTable`, 2.0 s for a 9.9M-row result against Polars' 165 ms) with a writer that encodes (row group, column) chunks on the worker pool and writes them in order, and use it for `IbexEngine.sink_parquet`. | Not started. Decided: zstd by default; the engine sink matches Polars' file logically, not byte for byte. Next: phase 0, measure Arrow `use_threads` and pin Polars' defaults. |
@@ -86,6 +86,127 @@ from git history — `git log --diff-filter=D --name-only -- plans/done/`
 lists them, and the removal commit's parent still has every file. Citations
 in active plans to `plans/done/...` paths refer to that history.
 
+- **Retired 2026-12-17**: **poison-propagation-plan.md** — where poison is
+  collected follows from each operator alone. A forward pass
+  (`ir::mark_poison_carrying`, `settle` in src/ir/poison_carrying.cpp)
+  decides bottom up what each operator carries and places a
+  `CollectPoisonNode` just below it for what it needs present; the
+  backwards, consumer-driven `mark` is gone, as are the hidden policy flags
+  and the `ops::` wrappers' own decisions (they take the plan's marks).
+  Row state is typed (`RowState`); poisoned join keys stream through a
+  resumable cursor; scalar `let`s and the REPL read `scalar()` only where an
+  expression reaches it. Read it at
+  `git show 629009a8:plans/poison-propagation-plan.md`; the rules are SPEC.md
+  §2.7 (its *Operator contracts* table) and `docs/engine/deferred-panics.md`;
+  the reference configuration (`IBEX_POISON_OPTIMIZATIONS=0` with both
+  sides' rewrites off) is in `tests/parity/cases/README.md` and the advisory
+  CI parity job. Leftovers:
+  - A REPL expression that also calls a user function, an extern or a model
+    accessor runs on the REPL's own walker, where `case` does not give its
+    arms' common type.
+  - The reference configuration does not reach a compiled single-plan
+    program's scanned tables (the compiler does not know their columns) or
+    the compiler's choice to stream a join through the chain above it
+    (`ops::join_chain`).
+
+- **Retired 2026-12-13**: **total-functions-plan.md** — partial functions
+  are total or state a fallback. `default = <value> | null | panic("...")` on
+  the aggregates, `lag`/`lead` and the rolling functions; `panic` as an
+  expression, evaluated by poison values (a poisoned row fails the query only
+  where it is collected); proofs that remove the fallback (never-null
+  columns, a group that cannot be empty, enough rows for a statistic, a
+  declared non-null column); `T?` in schemas, where an unmarked column is
+  checked non-null; `sum` of no values is `0`; a call with no fallback and no
+  proof is an error. Read it at
+  `git show 9293858b:plans/total-functions-plan.md`; the rules are SPEC.md
+  §3.6 (nullability), §7.1 (defaults and proofs) and the `panic` section, the
+  tests `test_no_answer.cpp`, `test_default.cpp`, `test_poison*.cpp` and
+  `tests/parity/cases/`.
+  **Update 2026-12-18** (branch `claude/total-functions-plan`): most of
+  the shapes listed below as collected where computed now carry. Every
+  operator places an expression before choosing a kernel
+  (`ir::stage_update_field`, `stage_update_guard`, `stage_filter_predicate`;
+  SPEC.md 7.4, 12.6.1). Whatever reads other rows becomes a stage over the
+  operator's whole input, group or frame: `rank`, aggregates (without `by`
+  over every row), ordered and rolling calls, below the top or as an
+  aggregate's argument. The row-local rest runs over the stages' columns.
+  Each part carries or collects by its own rule. So a `panic` beside an
+  aggregate, inside an ordered, rolling or aggregate call's argument, or in
+  a `window`-clause field (guarded or not; rank in a window ranks its group)
+  is carried. A field that reads an earlier field's column without carrying
+  it has that column collected between the two (`FieldSpec::collect_first`),
+  not the earlier field barred from carrying. Still collected where
+  computed: a field classed `Collects` (an extern call's argument),
+  `resample` keys and join predicate columns. A guard combines with tuple
+  fields and `update = expr`, each target a guarded field reading its
+  source column; when the plan cannot name a merge source's columns, the
+  pass takes every column as one that may hold poison
+  (`PoisonState::any_column`), which costs collectors, never results. Still
+  unsupported: an extern that reads other rows under a guard with `by` or
+  `window`. The history below
+  describes the state at retirement.
+  **Retired with its main guarantee unmet.** The plan chose poison so that
+  success or failure would be a property of the query, not of the plan. What
+  landed carries poison only through the expression shapes
+  `ir::field_poison_rule` classifies; a `panic` anywhere else is collected
+  where it is computed (phase 1's eager rule): a field classed `Collects`, a
+  `panic` inside a non-row-local field's argument (except a `lag`/`lead`
+  default, an aggregate `coalesce` fallback and, since 2026-12-14, a
+  row-local argument of an aggregate in a grouped `update`, which is hoisted
+  into a hidden field: `ir::hoist_aggregate_arguments`), a `panic` beside an
+  aggregate in a grouped field (`sum(x) + case { .. panic .. }`), and a
+  `panic` in a `window`-clause field. Since 2026-12-14 these fail the same
+  way in every plan: an `update` that holds a `panic` is a rewrite barrier
+  (`ir::update_holds_panic`; R12 and probed-key restriction stop at it), so
+  the rows that reach an eagerly collected `panic` do not depend on the plan.
+  Since 2026-12-15 every pure row-local built-in carries poison (SPEC.md 2.7,
+  "Propagation"; `fill_null` reads its fallback only where its value is
+  null), and the barrier is `ir::update_collects_panic`: only an update
+  whose `panic` is collected where it is computed stops a rewrite.
+  The barrier is coarser than needed: it also stops R12 above a `panic` whose
+  poison would be carried (where moving the filter changes nothing), since
+  whether a consumer collects it is decided above the filter. Before the
+  barrier, R12 spared such a `panic` the rows a later filter drops, so a
+  query could succeed with rewrites and fail without them; those queries now
+  fail in both. Keys then started to be collected where their operator reads
+  them rather than where they are computed (`ir::CollectPoisonNode`, put
+  under the operator by `mark_poison_carrying`): grouped-update, `head`/`tail`
+  group, top-k and distinct keys, so a filter between the `panic` and the key
+  saves the query; and a sort leaves a row with a poisoned key unplaced
+  (`ir::kUnplacedColumn`, SPEC.md 7.1 "Sort keys"), so a filter after the
+  sort does too, in every plan (R1 moves it below the sort). A `select ... by`
+  key is carried (`aggregate_with_poisoned_keys`): the candidate groups'
+  results are poisoned and the row's own group is a row-poisoned, unplaced
+  row, so a filter on another key saves the query whether or not R18 moves it
+  below the aggregate; the key collector under it is conditional
+  (`CollectPoisonNode::when_any`), because whether a consumer can carry a
+  key depends on which keys turn out poisoned. Join keys are carried on a
+  side whose rows an inner, left, semi or anti equijoin keeps
+  (`join_expanding_keys` in runtime/poison_join.cpp turns such a row into
+  rows that may not exist, one per key of the other side it may equal; an
+  inner join's pair of poisoned keys is one unplaced row), so a filter after
+  the join saves the query whether or not pushdown moves it; other joins
+  collect the key where they read it. A join passes row poison on rather than
+  collecting it at its output. Still collected where computed: `resample`
+  keys and join predicate columns. `PARITY_NO_REWRITES` compares whether a
+  query fails, not which panic it reports.
+  A new expression shape falls back to `Collects` without notice. Since
+  2026-12-14 `PARITY_NO_REWRITES=1` (tests/parity/cases/README.md) checks that
+  each parity case has the same outcome without the rewrites that move
+  filters, limits and keys; it found head/tail/top-k collecting a filter's
+  poisoned rows eagerly (fixed), and it covers only the shapes the cases hold.
+  Also left: the invariant that poisoned rows only shrink through an
+  operator (the boundary check sees only poison that survives, not poison
+  that was lost); the panic error's context (column, operator, group key;
+  it is `panic: <message>` only); poison injection over files (the hook
+  poisons `Table { }` literals only, so not the e2e corpus, `examples/` or
+  the PDS-H/h2o queries); `corr_or_nan`'s removal, decided but not done (SPEC,
+  `ir::AggFunc::CorrOrNan`, `python/ibex/_lower.py`); `default =` on
+  `first_null`/`last_null`; `list_first` and the other
+  list accessors (the list-columns plan, branch
+  `claude/confident-fermi-5du1wq`); and a word-wise null scan for the `T?`
+  check. (Poisoned join and group keys, listed here at retirement, are
+  carried or collected where their operator reads them, as above.)
 - **Retired 2026-11-10**: **native-int32-storage.md** — compact Int32
   backing for logically Int64 columns, opt-in through `IBEX_COMPACT_INT32=1`
   until 2026-11-12, when it became the only behaviour and the switch went.

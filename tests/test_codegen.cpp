@@ -11,6 +11,7 @@
 #include <ibex/parser/parser.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/ops.hpp>
+#include <ibex/runtime/poison.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
@@ -488,10 +489,8 @@ TEST_CASE("emitter: a paired aggregate carries its second column", "[codegen]") 
     agg->add_child(make_source(b, "trades.csv"));
 
     auto out = emit_to_string(*agg);
-    CHECK(contains(
-        out, "ibex::ops::make_agg(ibex::ir::AggFunc::Corr, \"x\", \"r\", 0.0, false, \"y\")"));
-    CHECK(contains(out,
-                   "ibex::ops::make_agg(ibex::ir::AggFunc::Cov, \"x\", \"c\", 0.0, false, \"y\")"));
+    CHECK(contains(out, "ibex::ops::make_agg(ibex::ir::AggFunc::Corr, \"x\", \"r\", 0.0, \"y\")"));
+    CHECK(contains(out, "ibex::ops::make_agg(ibex::ir::AggFunc::Cov, \"x\", \"c\", 0.0, \"y\")"));
 }
 
 // --- Resample ----------------------------------------------------------------
@@ -1094,6 +1093,22 @@ TEST_CASE("emitter: ascription emits a validating ops::ascribe call", "[codegen]
     CHECK(contains(out, ", false, true)"));  // exact, narrowing
 }
 
+TEST_CASE("emitter: an asserted non-null field is emitted so the program checks it", "[codegen]") {
+    ir::Builder b;
+    auto asc =
+        b.ascribe({ir::SchemaField{
+                       .name = "a", .type = ir::ColumnType::Int64, .nulls = ir::Nullability::Never},
+                   ir::SchemaField{.name = "b", .type = ir::ColumnType::Float64}},
+                  /*open=*/false, /*narrows=*/true);
+    asc->add_child(make_source(b, "iris.csv"));
+    auto out = emit_to_string(*asc);
+    CHECK(contains(
+        out,
+        R"(ibex::ir::SchemaField{"a", ibex::ir::ColumnType::Int64, ibex::ir::Nullability::Never})"));
+    // The field that asserts nothing keeps the plain form.
+    CHECK(contains(out, R"(ibex::ir::SchemaField{"b", ibex::ir::ColumnType::Float64})"));
+}
+
 TEST_CASE("emitter: wildcard ascription emits open=true", "[codegen]") {
     ir::Builder b;
     auto asc = b.ascribe({ir::SchemaField{.name = "a", .type = ir::ColumnType::Int64}},
@@ -1253,7 +1268,7 @@ TEST_CASE("emitter: a script's result reuses the table its sink consumed", "[cod
     const auto first = out.find("csv::read(\"in.csv\")");
     REQUIRE(first != std::string::npos);
     CHECK(out.find("csv::read(\"in.csv\")", first + 1) == std::string::npos);
-    CHECK(contains(out, "ibex::ops::print(t0)"));
+    CHECK(contains(out, "ibex::ops::print(ibex::ops::checked_result(t0))"));
 }
 
 TEST_CASE("emitter: a scan of a shared binding resolves to the step that built it", "[codegen]") {
@@ -1271,7 +1286,7 @@ TEST_CASE("emitter: a scan of a shared binding resolves to the step that built i
 
     const auto out = emit_script_to_string(script);
     CHECK(contains(out, "auto t0 = ibex::ext::csv::read(\"in.csv\")"));
-    CHECK(contains(out, "ibex::ops::print(t0)"));
+    CHECK(contains(out, "ibex::ops::print(ibex::ops::checked_result(t0))"));
 }
 
 TEST_CASE("emitter: a bound sink and a bound call store their results as scalars", "[codegen]") {
@@ -1327,8 +1342,11 @@ TEST_CASE("emitter: a deferred scalar step runs where it is, not before the othe
 
     ir::DeferredScalarBinding binding;
     binding.name = "k";
-    binding.sources.push_back(ir::DeferredScalarSource{
-        .tmp_name = "__ibex_scalar_src_0", .plan = std::move(deferred_plan), .column = "v"});
+    binding.sources.push_back(ir::DeferredScalarSource{.tmp_name = "__ibex_scalar_src_0",
+                                                       .plan = std::move(deferred_plan),
+                                                       .column = "v",
+                                                       .fallback = std::nullopt,
+                                                       .null = std::nullopt});
     binding.value = ir::Expr{.node = ir::ColumnRef{.name = "__ibex_scalar_src_0", .lexical = true}};
 
     codegen::Emitter::Script script;
@@ -1356,7 +1374,39 @@ TEST_CASE("emitter: a deferred scalar step runs where it is, not before the othe
     REQUIRE(write != std::string::npos);
     REQUIRE(scalar_read != std::string::npos);
     CHECK(write < scalar_read);
-    CHECK(contains(out, "_ibex_scalars.insert_or_assign(\"k\", ibex::ops::eval_scalar("));
+    CHECK(contains(out,
+                   "_ibex_scalars.insert_or_assign(\"k\", ibex::ops::eval_scalar_with_sources("));
+}
+
+TEST_CASE("emitter: a program whose value is a scalar prints that scalar", "[codegen]") {
+    ir::Builder b;
+    auto table = make_source(b, "earlier.csv");
+    ir::DeferredScalarBinding binding;
+    binding.name = "__ibex_statement_1";
+    binding.value = ir::Expr{.node = ir::Literal{.value = std::int64_t{42}}};
+
+    codegen::Emitter::Script script;
+    codegen::Emitter::Script::Step step;
+    step.kind = codegen::Emitter::Script::Step::Kind::DeferredScalar;
+    step.deferred = &binding;
+    script.steps.push_back(std::move(step));
+    // A table statement before the scalar is not the program's value.
+    script.result = table.get();
+    script.result_scalar = binding.name;
+
+    codegen::Emitter::Config config;
+    config.runtime_scalar_names = {binding.name};
+    std::ostringstream oss;
+    codegen::Emitter emitter;
+    emitter.emit(oss, script, config);
+    const auto out = oss.str();
+    CHECK(contains(out, "ibex::ops::print(_ibex_scalars.at(\"__ibex_statement_1\"));"));
+    CHECK_FALSE(contains(out, "ibex::ops::print(ibex::ops::checked_result("));
+
+    // A table entry point has a table to return, and a scalar is not one.
+    config.table_entry_point = true;
+    std::ostringstream entry;
+    CHECK_THROWS(codegen::Emitter{}.emit(entry, script, config));
 }
 
 TEST_CASE("emitter: a resource is a variable, aliased, passed to calls and released", "[codegen]") {
@@ -1588,4 +1638,67 @@ TEST_CASE("internal NaN comparison policy survives lowering and code generation"
     REQUIRE(first != std::string::npos);
     CHECK(out.find(policy, first + policy.size()) != std::string::npos);
     CHECK_FALSE(contains(out, "__ibex_nan_high_"));
+}
+
+TEST_CASE("emitter: --no-print still collects the result's panics", "[codegen][panic]") {
+    ir::Builder b;
+    const auto source = make_source(b, "data.csv");
+    codegen::Emitter::Config config;
+    config.print_result = true;
+    const auto printed = emit_to_string(*source, config);
+    CHECK(contains(printed, "ibex::ops::print(ibex::ops::checked_result("));
+    config.print_result = false;
+    const auto silent = emit_to_string(*source, config);
+    CHECK_FALSE(contains(silent, "ibex::ops::print("));
+    CHECK(contains(silent, "ibex::ops::checked_result("));
+}
+
+TEST_CASE("ops: a scalar read collects the poison of the cell it reads", "[codegen][poison]") {
+    // As the interpreter collects a scalar's subplan at its result: a
+    // poisoned cell fails the read, with or without a default, rather than
+    // reading as null.
+    runtime::Table table;
+    table.add_column("f", Column<double>{0.0});
+    runtime::PoisonSet set;
+    set.rows.push_back(runtime::PoisonRow{0});
+    set.sites.push_back(runtime::intern_panic_site("f is poisoned"));
+    table.columns.back().validity =
+        runtime::Nullness(runtime::ValidityBitmap(1, false), runtime::poison::make(std::move(set)));
+    CHECK_THROWS_WITH(ops::scalar_of_table(table, "f", false),
+                      Catch::Matchers::ContainsSubstring("f is poisoned"));
+    const ir::Expr fallback{.node = ir::Literal{.value = 1.0}};
+    CHECK_THROWS_WITH(ops::scalar_of_table(table, "f", false, fallback),
+                      Catch::Matchers::ContainsSubstring("f is poisoned"));
+}
+
+TEST_CASE("lower/codegen: a join's poisoned keys and the chunkwise steps above it are one call",
+          "[codegen][poison]") {
+    // `ir::poison_join_below_chunkwise_chain` decides for the emitter as for
+    // the runtime: a scalar filter streams in the chain, a column extern
+    // filters the whole join's output.
+    const std::string prefix = R"(
+extern fn csv::read(path: String) -> DataFrame from "csv.hpp";
+extern fn position(x: Series<Int>) -> Series<Int> from "test.hpp";
+let k = csv::read("k.csv") as DataFrame<{ y: Int64, w: Int64 }>;
+let s = Table { x = [1, 2] }[update { y = case { x == 2 => panic("x is 2"), else => x } }];
+)";
+    const auto emit = [&](const std::string& query) {
+        auto parsed = parser::parse(prefix + query);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE(lowered.has_value());
+        return emit_to_string(**lowered);
+    };
+    const auto chained = emit("(s join k on y)[filter x + w != 7][select { x, w }];");
+    INFO(chained);
+    CHECK(contains(chained, "ibex::ops::join_chain("));
+    CHECK(contains(chained, "ibex::ops::filter_step("));
+    CHECK(contains(chained, "ibex::ops::project_step("));
+    CHECK_FALSE(contains(chained, "ibex::ops::inner_join("));
+
+    const auto whole = emit("(s join k on y)[filter position(w) != 7];");
+    INFO(whole);
+    CHECK_FALSE(contains(whole, "ibex::ops::join_chain("));
+    CHECK(contains(whole, "ibex::ops::inner_join("));
+    CHECK(contains(whole, "ibex::ops::filter("));
 }

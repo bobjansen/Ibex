@@ -1,0 +1,5 @@
+// A filter after an ungrouped aggregate update must not pass below it: the
+// sum is over every row, not over the rows the filter keeps.
+let t = Table { g = [1, 1, 2], x = [1, 2, 6] };
+
+t[update { s = sum(x) }][filter x == 2];

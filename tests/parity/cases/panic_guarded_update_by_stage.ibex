@@ -1,0 +1,6 @@
+// A panic made inside a stage reaches the row the guard takes in group 1
+// (x == 2 reads its group's sum, which reads the panic): it is raised.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+t[where x > 1 update {
+    s = sum(case { x == 1 => panic("p"), else => x })
+}, by g];

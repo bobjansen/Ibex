@@ -1,0 +1,6 @@
+// A guarded tuple field with `by`: the guard's sum reads each group (g = 2
+// sums to 4, g = 1 to 6), so only group 1's rows are assigned, each its own
+// source row. guarded_merge_by must give the same table.
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+let u = Table { a = [11, 12, 13, 14], b = [21, 22, 23, 24] };
+t[where sum(x) > 5 update { (a, b) = u }, by g][select { a }];

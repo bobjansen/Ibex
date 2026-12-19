@@ -1,0 +1,4 @@
+// rank under a window clause reads its group (every row without by), not
+// a frame: it is a stage run over the groups before the window.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] }, "ts");
+t[window 2ns, update { r = rank(x) + rolling_sum(x) }, by g][select { g, x, r }][order { g asc, x asc }];

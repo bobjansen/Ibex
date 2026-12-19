@@ -1,0 +1,5 @@
+// A filter after a filter reads only the rows the first kept: cumsum(x)
+// over x = 3, 2, 4 is 3, 5, 9, so only x = 4 passes. Merged into one
+// filter it would read every row (3, 4, 6, 10) and keep two.
+let t = Table { g = [2, 1, 2, 3], x = [3, 1, 2, 4] };
+t[filter x > 1][filter cumsum(x) > 5];

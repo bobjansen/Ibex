@@ -1,0 +1,5 @@
+// As window_collects_earlier_field, but y carries z's poison: r needs all
+// of y, whichever rows a filter above keeps.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] }, "ts");
+let p = t[update { z = case { x == 2 => panic("p"), else => x } }];
+p[window 2ns, update { y = z * 2, r = rank(y) }][filter x != 2][select { x, r }];

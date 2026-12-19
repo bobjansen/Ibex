@@ -1,0 +1,5 @@
+// The calls read the poisoned y of x == 2; row x == 1 reads none of it.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }
+    [update { y = case { x == 2 => panic("ordered y"), else => x * 10 } }];
+t[where x != 2 update { cs = cumsum(case { x == 3 => 0, else => y }), lg = lag(case { x == 3 => 0, else => y }, 1, default = 0) }]
+    [filter x == 1][select { x, cs, lg }];

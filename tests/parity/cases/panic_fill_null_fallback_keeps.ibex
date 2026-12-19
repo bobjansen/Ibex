@@ -1,0 +1,5 @@
+// panic_fill_null_fallback without the filter: row x == 2 uses the poisoned
+// fallback and reaches the result, so the query fails.
+let t = Table { x = [1, 2, 3, 4], n = [null, null, 3, 4] };
+
+t[update { y = fill_null(n, case { x == 2 || x == 4 => panic("fallback"), else => 0 - x }) }];

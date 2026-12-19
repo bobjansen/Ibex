@@ -117,8 +117,15 @@ class SchemaCarrier {
 /// chunk, so no concat ever ran with one. It surfaced as an `order` over a
 /// null-bearing column disagreeing with itself between the serial and parallel
 /// gather, both of which were faithfully reading a bitmap that had run out.
-inline void append_validity(std::optional<ValidityBitmap>& dst, std::size_t dst_rows,
-                            const std::optional<ValidityBitmap>& src, std::size_t src_rows) {
+///
+/// `src`'s poison moves with its rows (SPEC.md 7.1, 1b.3): it is added to
+/// `poison`, the column's parts, which the caller turns into the column's
+/// poison with `poison::concat` once every chunk is in.
+inline void append_validity(Nullness& dst, std::size_t dst_rows, const Nullness& src,
+                            std::size_t src_rows, std::vector<poison::Part>& poison) {
+    if (src.poison != nullptr) {
+        poison.push_back(poison::Part{.offset = dst_rows, .set = src.poison});
+    }
     if (!dst.has_value() && !src.has_value()) {
         return;  // both all-valid — the common case needs no bitmap at all
     }
@@ -128,7 +135,7 @@ inline void append_validity(std::optional<ValidityBitmap>& dst, std::size_t dst_
         for (std::size_t r = 0; r < dst_rows; ++r) {
             filled.push_back(true);
         }
-        dst = std::move(filled);
+        dst = Nullness(Nullness::Base(std::move(filled)), std::move(dst.poison));
     }
     dst->reserve(dst_rows + src_rows);
     for (std::size_t r = 0; r < src_rows; ++r) {

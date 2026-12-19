@@ -22,6 +22,10 @@ namespace ibex::parser {
 
 struct LowerError {
     std::string message;
+    /// The script calls a partial function that may have no answer and states
+    /// no fallback (SPEC.md 7.1): a program error, not a shape `lower_script`
+    /// merely declines.
+    bool no_answer = false;
 };
 
 using LowerResult = std::expected<ir::NodePtr, LowerError>;
@@ -120,6 +124,11 @@ struct ScriptPlan {
     /// statements, so they cannot be inlined into a plan. Each is lowered as a
     /// small script of its own, emitted as a function of the program.
     std::vector<std::unique_ptr<FunctionPlan>> functions;
+    /// The plans of the table expressions that are not the script's last
+    /// statement: a compiled program gives only the last one, so these are
+    /// dropped, but `lower_script` still checks them for calls without an answer
+    /// (and then empties this) so a call cannot hide in an earlier statement.
+    std::vector<ir::NodePtr> discarded;
 };
 
 /// A resource `fn`, lowered. `body` holds its statements and its value.
@@ -213,9 +222,22 @@ using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 /// and so cannot be copied into a combined program; the caller keeps them alive
 /// for the call. Only declarations are read from them, so a prelude carrying
 /// anything else contributes nothing.
+///
+/// `assume_unknown_present` is for a caller that must decide before it has the
+/// sources' schemas (a preflight): the no-answer check then takes a column no
+/// schema describes to be never null, so it reports only what cannot depend on
+/// data it has not read.
+///
+/// `scalar_statements` are the indexes of the program's expression statements
+/// whose value is a scalar (`ScalarBindingSet::statement_positions`), which the
+/// caller runs: they are skipped, and when the last statement is one the plan
+/// has no `result`.
 [[nodiscard]] auto lower_script(const Program& program,
                                 const ir::SourceSchemas& reader_schemas = {},
-                                std::span<const Program* const> prelude = {}) -> ScriptPlanResult;
+                                std::span<const Program* const> prelude = {},
+                                bool assume_unknown_present = false,
+                                std::span<const std::size_t> scalar_statements = {})
+    -> ScriptPlanResult;
 
 /// Lower a single expression with an external context.
 [[nodiscard]] auto lower_expr(const Expr& expr, LowerContext& context) -> LowerResult;
@@ -242,5 +264,28 @@ using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 
 [[nodiscard]] auto lower_value_expr(const Expr& expr, LowerContext& context)
     -> std::expected<ir::Expr, LowerError>;
+
+/// A `scalar(...)` call a scalar expression reads: one reachable from the
+/// expression's top through operators, groups, `case` and call arguments, not
+/// one inside a table expression or another read's arguments (those are
+/// subqueries of a plan).
+struct ScalarRead {
+    const CallExpr* call = nullptr;
+    /// Evaluated only on some paths: in a `case` past its selector and first
+    /// condition, right of `&&` or `||`, or past the first argument of
+    /// `coalesce` or `fill_null`.
+    bool conditional = false;
+};
+
+/// The reads of `value`, in evaluation order.
+[[nodiscard]] auto scalar_reads(const Expr& value) -> std::vector<ScalarRead>;
+/// The table each of `value`'s `scalar_reads` reads (its first argument), in
+/// the same order, to evaluate in place.
+[[nodiscard]] auto scalar_read_tables(Expr& value) -> std::vector<Expr*>;
+
+/// A copy of `value` with its `scalar_reads` replaced, in order, by the
+/// lexical names `names` (one each).
+[[nodiscard]] auto replace_scalar_reads(const Expr& value, std::span<const std::string> names)
+    -> ExprPtr;
 
 }  // namespace ibex::parser

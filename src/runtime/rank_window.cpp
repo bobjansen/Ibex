@@ -735,7 +735,7 @@ auto evaluate_rank_column(const Table& input, const ir::RankExpr& rank,
         });
         ComputedColumn result{.column = std::move(out), .validity = std::nullopt};
         if (rank.na_option == ir::RankNaOption::Keep) {
-            result.validity = std::move(validity);
+            result.validity = Nullness::fresh(std::move(validity));
         }
         return result;
     }
@@ -745,7 +745,7 @@ auto evaluate_rank_column(const Table& input, const ir::RankExpr& rank,
     std::memcpy(out.data(), rank_values.data(), rows * sizeof(double));
     ComputedColumn result{.column = std::move(out), .validity = std::nullopt};
     if (rank.na_option == ir::RankNaOption::Keep) {
-        result.validity = std::move(validity);
+        result.validity = Nullness::fresh(std::move(validity));
     }
     return result;
 }

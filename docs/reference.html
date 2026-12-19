@@ -103,6 +103,12 @@
       <dd><code>min</code> and <code>max</code> skip NaN. <code>sql_max</code>
         ranks NaN highest. For undefined correlations, <code>corr</code> returns
         null and <code>corr_or_nan</code> returns NaN.</dd>
+      <dt>Fallbacks and errors</dt>
+      <dd>Use <code>coalesce</code> for a null value and <code>default =</code>
+        when a function has no answer. For example, <code>min(px, default = 0.0)</code>
+        handles an empty group and <code>Int64(text, default = 0)</code> handles
+        invalid input. In <code>lag(px, 1, default = panic("no previous price"))</code>,
+        the query fails only when it needs the fallback.</dd>
       <dt>TimeFrame joins</dt>
       <dd><code>trades nearest join quotes on { time, symbol }</code> finds the closest
         quote for each symbol. Use <code>asof join</code> for the last quote at or before

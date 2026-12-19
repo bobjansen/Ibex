@@ -1,0 +1,5 @@
+// As panic_update_by_after_maybe_row, keeping the group whose sum reads
+// the row that may not exist.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][update { s = sum(x) }, by g][filter g == 1][select { x, s }];

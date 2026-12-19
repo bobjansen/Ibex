@@ -1,0 +1,6 @@
+// In a window, as update_collects_earlier_field: r reads all of y, which
+// the field before it wrote, so y is collected right before r runs; y
+// masks the poisoned z, so nothing fails.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] }, "ts");
+let p = t[update { z = case { x == 2 => panic("p"), else => x } }];
+p[window 2ns, update { y = case { x == 2 => 0, else => z }, r = rank(y) + rolling_sum(y) }][select { x, r }];

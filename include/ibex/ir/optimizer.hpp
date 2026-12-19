@@ -91,6 +91,16 @@ class PassManager {
     std::vector<std::unique_ptr<OptimizationPass>> passes_;
 };
 
+/// False when the environment sets `IBEX_PLAN_REWRITES=0`: then the rewrites
+/// that move a filter, limit or key relative to other operators leave the plan
+/// as lowered -- `canonicalize`, filter and semi-join pushdown into joins,
+/// inner-to-semi join reduction, probed-key restriction, and functionally
+/// dependent group-key reduction. They are optimizations, so a query must have
+/// the same outcome (its table, or its failure) either way; the parity suite's
+/// `PARITY_NO_REWRITES=1` compiles each case without them to check that. Read
+/// on every call, so a test may set it.
+[[nodiscard]] auto plan_rewrites_enabled() -> bool;
+
 [[nodiscard]] auto make_default_pass_manager() -> PassManager;
 [[nodiscard]] auto optimize_plan(NodePtr root, const OptimizationContext& context,
                                  OptimizationStats* stats = nullptr) -> NodePtr;

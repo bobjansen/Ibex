@@ -1,0 +1,7 @@
+// A rank and a poisoned lag in one predicate: rank cannot carry poison, but
+// it reads only y, so x is not collected before the filter. Row 3's lag
+// reads the poisoned x; rank(y) != 3 is false there, and false && poison is
+// false (SPEC.md 2.7), so the row is dropped without a panic.
+let t = Table { x = [1, 2, 3, 4], y = [1, 2, 3, 4] }[update { x = case { x == 2 => panic("p"), else => x } }];
+
+t[filter lag(x, 1, default = 0) >= 0 && rank(y) != 3][select { y }];

@@ -1020,6 +1020,39 @@ TEST_CASE("E2E: global aggregation without group-by", "[e2e]") {
     CHECK(col_i64(out, "total") == std::vector<std::int64_t>{150});
 }
 
+TEST_CASE("E2E: sum_or_null preserves SQL empty-sum nulls", "[e2e][aggregate]") {
+    runtime::Table t;
+    t.add_column("g", Column<std::int64_t>{1, 1, 2});
+    t.add_column("v", Column<std::int64_t>{10, 20, 30},
+                 runtime::ValidityBitmap{false, false, true});
+    runtime::TableRegistry tables;
+    tables.emplace("t", std::move(t));
+
+    auto grouped = run("t[select { s = sum_or_null(v) }, by g];", tables);
+    REQUIRE(grouped.rows() == 2);
+    const auto* sums = grouped.find_entry("s");
+    REQUIRE(sums != nullptr);
+    CHECK(runtime::is_null(*sums, 0));
+    CHECK_FALSE(runtime::is_null(*sums, 1));
+    CHECK(col_i64(grouped, "s")[1] == 30);
+
+    auto updated = run("t[update { s = sum_or_null(v) }, by g];", tables);
+    REQUIRE(updated.rows() == 3);
+    CHECK(runtime::is_null(*updated.find_entry("s"), 0));
+    CHECK(runtime::is_null(*updated.find_entry("s"), 1));
+    CHECK(col_i64(updated, "s")[2] == 30);
+
+    auto all_null = run("t[filter g == 1, select { s = sum_or_null(v) }];", tables);
+    REQUIRE(all_null.rows() == 1);
+    REQUIRE(all_null.find_entry("s") != nullptr);
+    CHECK(runtime::is_null(*all_null.find_entry("s"), 0));
+
+    auto empty = run("t[filter false, select { s = sum_or_null(v) }];", tables);
+    REQUIRE(empty.rows() == 1);
+    REQUIRE(empty.find_entry("s") != nullptr);
+    CHECK(runtime::is_null(*empty.find_entry("s"), 0));
+}
+
 TEST_CASE("E2E: count without group-by", "[e2e]") {
     auto tables = make_trades();
     auto out = run("trades[select { n = count() }];", tables);
@@ -2422,7 +2455,7 @@ auto make_wide_pipeline_table(std::size_t rows) -> runtime::TableRegistry {
     t.add_column("price", std::move(price));
     t.add_column("qty", std::move(qty));
     t.add_column("symbol", std::move(symbol));
-    t.columns[1].validity = std::move(qty_valid);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(qty_valid));
 
     runtime::TableRegistry reg;
     reg.emplace("t", std::move(t));
@@ -3240,7 +3273,7 @@ auto make_bit_packed_table(std::size_t rows) -> runtime::TableRegistry {
     t.add_column("price", std::move(price));
     t.add_column("qty", std::move(qty));
     t.add_column("flag", std::move(flag));
-    t.columns[1].validity = std::move(qty_valid);
+    t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(qty_valid));
 
     runtime::TableRegistry reg;
     reg.emplace("t", std::move(t));
@@ -3353,7 +3386,7 @@ TEST_CASE("E2E: a grouped windowed update spreads its groups across threads", "[
         t.add_column("ts", std::move(ts));
         t.add_column("symbol", std::move(symbol));
         t.add_column("price", std::move(price));
-        t.columns[1].validity = std::move(symbol_valid);
+        t.columns[1].validity = ibex::runtime::Nullness::fresh(std::move(symbol_valid));
         t.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
         runtime::TableRegistry tables;
         tables.emplace("t", std::move(t));
@@ -3965,8 +3998,7 @@ TEST_CASE("partitioned group discovery matches the serial groups on string keys"
     require_tables_equal(serial, parallel);
 }
 
-TEST_CASE("E2E: a window update rejects tuple fields and a where guard instead of dropping them",
-          "[e2e][window]") {
+TEST_CASE("E2E: a window update rejects tuple fields and applies a where guard", "[e2e][window]") {
     // Both used to be ignored by the windowed evaluators: the query "succeeded"
     // with the tuple's columns missing, or with the guard not applied.
     auto tables = make_grouped_window_table(8, 2);
@@ -3984,12 +4016,63 @@ TEST_CASE("E2E: a window update rejects tuple fields and a where guard instead o
     REQUIRE_FALSE(tuple.has_value());
     CHECK(tuple.error().find("tuple fields") != std::string::npos);
 
+    // The guard selects the rows assigned; the rolling sum still reads every
+    // row of its range (SPEC.md 9.3), the rejected ones included.
     auto guarded = run("t[window 2s, where price > 10.0 update { m = rolling_sum(price) }];");
-    if (guarded.has_value()) {
-        // The parser may not accept this combination at all; if it does, the
-        // guard must not be dropped silently.
-        FAIL("a guarded window update ran");
-    } else {
-        CHECK(guarded.error().find("where") != std::string::npos);
+    REQUIRE(guarded.has_value());
+    auto plain = run("t[window 2s, update { m = rolling_sum(price) }];");
+    REQUIRE(plain.has_value());
+    REQUIRE(guarded->rows() == plain->rows());
+    const auto& price = std::get<Column<double>>(*guarded->find("price"));
+    const auto* m = guarded->find_entry("m");
+    const auto* expected = plain->find_entry("m");
+    REQUIRE(m != nullptr);
+    REQUIRE(expected != nullptr);
+    std::size_t selected = 0;
+    std::size_t rejected = 0;
+    for (std::size_t r = 0; r < guarded->rows(); ++r) {
+        CAPTURE(r);
+        if (price[r] > 10.0) {
+            ++selected;
+            REQUIRE_FALSE(runtime::is_null(*m, r));
+            CHECK(std::get<Column<double>>(*m->column)[r] ==
+                  Catch::Approx(std::get<Column<double>>(*expected->column)[r]));
+        } else {
+            ++rejected;
+            CHECK(runtime::is_null(*m, r));
+        }
     }
+    CHECK(selected > 0);
+    CHECK(rejected > 0);
+}
+
+// Every resample path buckets a zoned time index on its local days: the
+// generic one (a median, or nullable input) used to fall back to UTC days.
+TEST_CASE("E2E: resample buckets a zoned index on local days on every path",
+          "[e2e][timezone][resample]") {
+    runtime::Table t;
+    t.add_column("ts0", Column<Timestamp>{
+                            Timestamp{1'700'000'000'000'000'000},  // 2023-11-14 22:13 UTC
+                            Timestamp{1'700'003'600'000'000'000},
+                            Timestamp{1'700'050'000'000'000'000},
+                            Timestamp{1'700'090'000'000'000'000},
+                        });
+    t.add_column("x", Column<std::int64_t>{1, 2, 3, 4});
+    const runtime::TableRegistry tables{{"t", t}};
+    const std::string zoned =
+        "as_timeframe(as_timeframe(t, \"ts0\")"
+        "[select { ts = in_timezone(ts0, \"America/New_York\"), x }], \"ts\")";
+    auto fast = run(zoned + "[resample 1d, select { s = sum(x) }];", tables);
+    auto generic = run(zoned + "[resample 1d, select { s = median(x) }];", tables);
+    const auto* fast_ts = std::get_if<Column<Timestamp>>(fast.find("ts"));
+    const auto* generic_ts = std::get_if<Column<Timestamp>>(generic.find("ts"));
+    REQUIRE(fast_ts != nullptr);
+    REQUIRE(generic_ts != nullptr);
+    REQUIRE(fast_ts->size() == 2);
+    REQUIRE(generic_ts->size() == 2);
+    for (std::size_t i = 0; i < 2; ++i) {
+        CHECK((*generic_ts)[i].nanos == (*fast_ts)[i].nanos);
+    }
+    // New York midnight is 05:00 UTC in November.
+    CHECK((*fast_ts)[0].nanos % (24LL * 3600 * 1'000'000'000) == 5LL * 3600 * 1'000'000'000);
 }

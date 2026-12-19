@@ -1,0 +1,8 @@
+// The panic stands in the aggregate's argument instead of in an update before
+// it: the same query as panic_aggregate_argument_named. It poisons x == 2, in
+// group 1, so group 1's sum is poisoned (SPEC.md, "Aggregates"); the filter
+// keeps only group 2, so the query succeeds. The grouped update computes the
+// `case` first, as a hidden row-local field that carries its poison.
+let t = Table { x = [1, 2, 3], g = [1, 1, 2] };
+
+t[update { s = sum(case { x == 2 => panic("x is 2"), else => x }) }, by g][filter g == 2];

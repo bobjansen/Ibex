@@ -1,0 +1,4 @@
+// x is poisoned at ts 1: its guard is undecidable and the frame at ts 2
+// reads it, so s is poisoned at ts 1 and 2 and carried; the filter drops both.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], x = [1, 2, 3, 4] }, "ts")[update { x = case { x == 1 => panic("p"), else => x } }];
+t[window 2ns, where x > 1 update { s = rolling_sum(x) }][filter ts > 2][select { x, s }];

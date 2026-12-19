@@ -54,6 +54,11 @@ enum class NullBehavior : std::uint8_t {
     Introduces,
 };
 
+enum class AnswerRequirement : std::uint8_t { None, OneValue, SeveralValues, RowAtOffset };
+
+/// How an ordered transform reads poison within one group.
+enum class OrderedPoison : std::uint8_t { Collect, Shift, Cumulative, Fill };
+
 /// Metadata required by IR lowering and planning. Keep classification here,
 /// rather than scattering function-name lists through those passes. Runtime
 /// entries still carry their executable implementation in `BuiltinFn`.
@@ -80,7 +85,25 @@ struct BuiltinFunctionInfo {
     /// Such a function is only meaningful when the rows are in a meaningful
     /// order, which is what `check_row_order` (runtime/update.cpp) enforces.
     bool order_dependent = false;
+    /// True for an aggregate whose result depends on the order its rows
+    /// arrive in (`first`, `last`, `ewma`), not only on which rows they are.
+    /// Not `order_dependent`: it reads its group or table whole, so it needs
+    /// no row order to be meaningful, but reordering its rows changes it.
+    bool reads_in_order = false;
+    /// OneValue and SeveralValues accept a fallback on a null result.
+    /// RowAtOffset distinguishes missing rows from null source cells.
+    AnswerRequirement answer = AnswerRequirement::None;
+    OrderedPoison ordered_poison = OrderedPoison::Collect;
 };
+
+/// A conversion fallback applies only to failed conversions of present values.
+[[nodiscard]] inline auto cast_default(const CallExpr& call) -> const Expr* {
+    if (call.callee.starts_with("__ibex_try_") && call.named_args.size() == 1 &&
+        call.named_args.front().name == "default") {
+        return call.named_args.front().value.get();
+    }
+    return nullptr;
+}
 
 /// Returns metadata for a built-in function, or nullptr for an unknown name.
 [[nodiscard]] auto builtin_function_info(std::string_view name) -> const BuiltinFunctionInfo*;
@@ -91,6 +114,11 @@ struct BuiltinFunctionInfo {
 
 /// True for built-in aggregate functions.
 [[nodiscard]] auto is_aggregate_func(std::string_view name) -> bool;
+
+/// True when `expr` holds an aggregate call (`sum`, `mean`, ...).
+[[nodiscard]] auto contains_aggregate_call(const Expr& expr) -> bool;
+/// Whether `expr` holds a `rank`, at its top or below.
+[[nodiscard]] auto contains_rank(const Expr& expr) -> bool;
 
 /// True for built-ins whose result depends on the row order (see
 /// BuiltinFunctionInfo::order_dependent).
@@ -107,20 +135,36 @@ struct BuiltinFunctionInfo {
 /// which every caller must treat as the conservative answer.
 [[nodiscard]] auto scalar_null_behavior(std::string_view name) -> std::optional<NullBehavior>;
 
+/// Whether an integer division (`%`, `floordiv`, `floormod`) by `divisor` can
+/// never meet a zero divisor, which makes the row null (SPEC.md §3, Arithmetic Type Rules), from
+/// the divisor's shape alone: a non-zero integer literal, or a float literal
+/// (a float `%` is `fmod`, never null). Anything else may be 0 somewhere.
+[[nodiscard]] auto divisor_never_zero(const Expr& divisor) -> bool;
+
+/// True for `panic("message")` as the parser builds it: a call of `panic`
+/// with one String literal argument.
+[[nodiscard]] auto is_panic_call(const Expr& expr) -> bool;
+
+/// The message of a `panic` call; empty when `expr` is not one.
+[[nodiscard]] auto panic_message(const Expr& expr) -> std::string;
+
+/// True if a `panic` appears anywhere in `expr`.
+[[nodiscard]] auto contains_panic(const Expr& expr) -> bool;
+
 /// Classify a known built-in by name. Unknown names have no classification.
 /// The runtime builtin registry (builtins() in src/runtime/expr.cpp) checks at
 /// construction that this table agrees with every entry's execution payload.
 [[nodiscard]] auto fn_kind(std::string_view name) -> std::optional<FnKind>;
 
-/// True if an Expr's output at row i depends only on its inputs at row i — no
-/// `Transform`/`Generator`/unknown call and no `RankExpr`. Aggregates are
-/// treated as row-local here (they are routed through the aggregate machinery
-/// before this check).
-[[nodiscard]] auto is_row_local_update_expr(const Expr& expr) -> bool;
+/// Structural equality: the same node kinds, operators, names and literals
+/// throughout. A `rank` compares unequal to everything, itself included, so
+/// a caller that merges equal expressions never merges one.
+[[nodiscard]] auto expr_equal(const Expr& a, const Expr& b) -> bool;
 
 /// True if every call in `expr` is `Scalar`-kind (no Transform, Generator, or
 /// Aggregate) and there is no `RankExpr`. Such a field may be evaluated on just
 /// a subset of rows (gather/scatter) — used by the guarded `where … update`.
+/// `evaluation_needs(expr).row_local()` (expression_staging.hpp).
 [[nodiscard]] auto is_subset_evaluable_expr(const Expr& expr) -> bool;
 
 /// True if `expr` may be evaluated for several groups concurrently.

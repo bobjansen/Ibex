@@ -120,8 +120,8 @@ auto aggregate_order_insensitive(const AggregateNode& aggregate) -> bool {
 ///
 /// The order-sensitivity is per-EXPRESSION, not per-node kind: `update
 /// { m = rolling_mean(p, 20) }` reads its neighbours, so its values depend on
-/// the order the join happens to emit. `is_row_local_update_expr` is the
-/// existing front door for that question. A grouped `update ... by {...}` is
+/// the order the join happens to emit. `evaluation_needs(...).row_local()` is
+/// the front door for that question. A grouped `update ... by {...}` is
 /// excluded for the same reason.
 auto is_row_wise(const Node& node) -> bool {
     switch (node.kind()) {
@@ -129,14 +129,16 @@ auto is_row_wise(const Node& node) -> bool {
         case NodeKind::Rename:
             return true;  // pure column plumbing
         case NodeKind::Filter:
-            return is_row_local_update_expr(node_cast<FilterNode>(node).predicate());
+            return is_subset_evaluable_expr(node_cast<FilterNode>(node).predicate());
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
             if (!update.group_by().empty() || !update.tuple_fields().empty()) {
                 return false;
             }
+            // Ungrouped, an aggregate's group is every row (`first` reads
+            // them in order), so only row-local fields qualify.
             return std::ranges::all_of(update.fields(), [](const FieldSpec& field) {
-                return is_row_local_update_expr(field.expr);
+                return is_subset_evaluable_expr(field.expr);
             });
         }
         default:

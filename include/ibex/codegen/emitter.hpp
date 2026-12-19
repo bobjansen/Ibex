@@ -146,6 +146,9 @@ class Emitter {
         std::vector<Step> steps;
         const ir::Node* result = nullptr;
         std::optional<std::string> result_binding;
+        /// A program whose last statement is a scalar (`scalar(t, x) + 1;`): the
+        /// scalar its DeferredScalar step binds, printed in place of a table.
+        std::optional<std::string> result_scalar;
         /// A function whose value is not a table: the call that is its value, or
         /// the expression (a name, a literal). Otherwise `result` is the value.
         const ir::Node* return_call = nullptr;
@@ -269,6 +272,16 @@ class Emitter {
                                  const ir::JoinExpect& expect = {},
                                  ir::MatchSelection take = ir::MatchSelection::All,
                                  AsofOptions asof = {}) -> std::string;
+
+    /// The arguments after the input of the `ops` call that runs a filter,
+    /// projection, rename or update's fields: the whole-table call and a join
+    /// chain's `_step` take the same.
+    auto emit_step_args(const ir::Node& step) -> std::string;
+    /// A join's keys as `ops` takes them: `{{"l", "r"}, ...}`.
+    static auto emit_join_keys(const std::vector<ir::JoinKey>& keys) -> std::string;
+    /// The join under `top` and the chunkwise operators from it up to `top`
+    /// (`ir::poison_join_below_chunkwise_chain`) as one `ops::join_chain`.
+    auto emit_join_chain(const ir::Node& top, const ir::JoinNode& join) -> std::string;
 
     /// Emit an Expr expression builder call (inline).
     auto emit_expr(const ir::Expr& expr) -> std::string;

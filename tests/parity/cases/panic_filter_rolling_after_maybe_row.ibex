@@ -1,0 +1,5 @@
+// The filter on y keeps x == 2 as a row that may not exist. x = 4's frame
+// of two rows sums 6 with it and 5 without, so the query fails.
+let t = Table { x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x } }];
+z[filter y > 0][filter rolling_sum(x, 2) == 6][select { x }];

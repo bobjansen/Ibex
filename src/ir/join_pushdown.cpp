@@ -6,6 +6,8 @@
 #include <ibex/ir/join_pushdown.hpp>
 #include <ibex/ir/mapped_join_keys.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/optimizer.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 
 #include <algorithm>
@@ -15,7 +17,6 @@
 #include <optional>
 #include <robin_hood.h>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -104,61 +105,6 @@ auto or_combine(std::vector<Expr> parts) -> Expr {
     return acc;
 }
 
-auto expr_equal(const Expr& a, const Expr& b) -> bool;
-
-auto expr_ptr_equal(const ExprPtr& a, const ExprPtr& b) -> bool {
-    if (a == nullptr || b == nullptr) {
-        return a == nullptr && b == nullptr;
-    }
-    return expr_equal(*a, *b);
-}
-
-/// Structural equality, for the idempotence check in `already_filtered_on`.
-/// A rank is never row-local, so it never reaches a pushed filter; it compares
-/// unequal, which only ever costs a redundant filter, never a missing one.
-auto expr_equal(const Expr& a, const Expr& b) -> bool {
-    if (a.node.index() != b.node.index()) {
-        return false;
-    }
-    return std::visit(
-        [&b](const auto& lhs) -> bool {
-            using T = std::decay_t<decltype(lhs)>;
-            const auto& rhs = std::get<T>(b.node);
-            if constexpr (std::is_same_v<T, ColumnRef>) {
-                return lhs.name == rhs.name && lhs.source == rhs.source &&
-                       lhs.lexical == rhs.lexical && lhs.side == rhs.side;
-            } else if constexpr (std::is_same_v<T, Literal>) {
-                return lhs.value == rhs.value;
-            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
-                                 std::is_same_v<T, LogicalExpr>) {
-                return lhs.op == rhs.op && expr_ptr_equal(lhs.left, rhs.left) &&
-                       expr_ptr_equal(lhs.right, rhs.right);
-            } else if constexpr (std::is_same_v<T, CallExpr>) {
-                if (lhs.callee != rhs.callee || lhs.args.size() != rhs.args.size() ||
-                    lhs.named_args.size() != rhs.named_args.size()) {
-                    return false;
-                }
-                for (std::size_t i = 0; i < lhs.args.size(); ++i) {
-                    if (!expr_ptr_equal(lhs.args[i], rhs.args[i])) {
-                        return false;
-                    }
-                }
-                for (std::size_t i = 0; i < lhs.named_args.size(); ++i) {
-                    if (lhs.named_args[i].name != rhs.named_args[i].name ||
-                        !expr_ptr_equal(lhs.named_args[i].value, rhs.named_args[i].value)) {
-                        return false;
-                    }
-                }
-                return true;
-            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
-                return lhs.negated == rhs.negated && expr_ptr_equal(lhs.operand, rhs.operand);
-            } else {
-                return false;  // RankExpr
-            }
-        },
-        a.node);
-}
-
 /// Whether some Filter in `node`'s subtree already has `predicate` as one of
 /// its conjuncts. The pass runs more than once over one plan (lowering, then
 /// each REPL driver), and an implied predicate derived again on the next run
@@ -186,6 +132,14 @@ auto classify(const Expr& conjunct, const SchemaInfo& left, const SchemaInfo& ri
     // A conjunct whose value depends on rows other than its own (rolling, lag,
     // rank, aggregates, ...) means something different below the join.
     if (!is_subset_evaluable_expr(conjunct)) {
+        return Destination::Above;
+    }
+    // Below the join, a `panic` is evaluated on rows the join drops: right
+    // only where the filter keeps such a row as a poisoned row, which the
+    // join then drops (`ir::predicate_evaluates_poison`, and a side whose
+    // rows the join carries; see `rewrite_filter_over_join`). A key-only
+    // conjunct would go to both sides; it stays above.
+    if (contains_panic(conjunct) && !predicate_evaluates_poison(conjunct)) {
         return Destination::Above;
     }
     robin_hood::unordered_set<std::string> refs;
@@ -338,6 +292,12 @@ auto rewrite_filter_over_join(NodePtr node, const SourceSchemas& sources) -> Nod
         // test runs against, which is sound too (equivalent to adding it as
         // a join condition) but is a different argument this pass does not
         // make yet.
+        // A pushed `panic` keeps its undecided rows as row poison, which the
+        // join carries only without a suffix clause (`mark_poison_carrying`).
+        if (contains_panic(*conjunct) &&
+            (dest == Destination::BothSides || join.suffix().present)) {
+            dest = Destination::Above;
+        }
         if ((kind == JoinKind::Left || kind == JoinKind::Semi || kind == JoinKind::Anti) &&
             dest != Destination::Left) {
             dest = dest == Destination::BothSides ? Destination::Left : Destination::Above;
@@ -624,10 +584,17 @@ auto push_filters_into_joins(NodePtr root, const SourceSchemas& sources) -> Node
         collect_max_id(*root, max_id);
         next_id_counter() = max_id + 1;
     }
+    // The key normalization above stays: it moves no filter.
+    if (!plan_rewrites_enabled()) {
+        return root;
+    }
     return walk(std::move(root), sources);
 }
 
 auto push_semi_joins_down(NodePtr root, const SourceSchemas& sources) -> NodePtr {
+    if (!plan_rewrites_enabled()) {
+        return root;
+    }
     return semi_walk(std::move(root), sources);
 }
 

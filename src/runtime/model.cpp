@@ -5,6 +5,7 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/safe_arith.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -700,7 +701,14 @@ auto eval_model_param_scalar(const ir::Expr& expr, const ScalarRegistry* scalars
                 if (!both_int) {
                     return std::unexpected("model parameter modulo expects Int scalar values");
                 }
-                return ScalarValue{std::get<std::int64_t>(*left) % std::get<std::int64_t>(*right)};
+                // A parameter needs a value, and `x % 0` has none (SPEC.md
+                // §2.5): an error here rather than a null, or the SIGFPE a
+                // bare `%` raised.
+                if (std::get<std::int64_t>(*right) == 0) {
+                    return std::unexpected("model parameter modulo by zero has no value");
+                }
+                return ScalarValue{
+                    safe_imod(std::get<std::int64_t>(*left), std::get<std::int64_t>(*right))};
         }
     }
 

@@ -1,0 +1,7 @@
+// panic_aggregate_key_consumer with the candidate group g == 1 kept: the
+// ordered call reads its poisoned `n` and collects it.
+let t = Table { x = [1, 2, 3, 4], g = [1, 1, 2, 2] };
+let s = t[update { y = case { x == 2 => panic("x is 2"), else => x * 10 } }];
+
+s[select { n = count() }, by { y, g }][filter g == 1][select { n }]
+    [update { k = lag(n, 1, default = 0) + 1 }][select { k }];

@@ -7,6 +7,8 @@ add_library(ibex_ir STATIC
     canonicalize.cpp
     column_name_map.cpp
     expr_predicates.cpp
+    expression_staging.cpp
+    poison_carrying.cpp
     extern_sources.cpp
     join_pushdown.cpp
     join_predicate_keys.cpp
@@ -15,6 +17,7 @@ add_library(ibex_ir STATIC
     join_output.cpp
     join_reorder.cpp
     mapped_join_keys.cpp
+    no_answer.cpp
     node.cpp
     nullability.cpp
     optimizer.cpp

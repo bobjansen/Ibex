@@ -1,0 +1,5 @@
+// A lag beyond the table reads only its default, so the row that may not
+// exist (x == 2, dropped by the predicate itself) decides no other row.
+let t = Table { x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x } }];
+z[filter y > 0][filter x != 2 && lag(x, 4, default = 0) == 0][select { x }];

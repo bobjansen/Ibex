@@ -19,6 +19,7 @@
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -389,10 +390,19 @@ class ChunkedOrderOperator final : public Operator {
         // (keeping the index, appending it as an implicit tiebreaker).
         out.set_properties(first.properties());
         out.columns = std::move(first.columns);
+        std::vector<row_state::Part> state_parts;
+        state_parts.push_back({.offset = 0, .state = std::move(first.row_state)});
         for (std::size_t i = 0; i < out.columns.size(); ++i) {
             out.index[out.columns[i].name] = i;
         }
         const std::size_t n_cols = out.columns.size();
+        std::vector<std::vector<poison::Part>> poison_parts(n_cols);
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            if (out.columns[i].validity.poison != nullptr) {
+                poison_parts[i].push_back(
+                    poison::Part{.offset = 0, .set = out.columns[i].validity.poison});
+            }
+        }
         for (std::size_t bi = 1; bi < buffered_.size(); ++bi) {
             Chunk& chunk = buffered_[bi];
             if (chunk.columns.size() != n_cols) {
@@ -401,6 +411,7 @@ class ChunkedOrderOperator final : public Operator {
             // Before any column is appended — see the matching note above.
             const std::size_t dst_rows = out.rows();
             const std::size_t src_rows = chunk.rows();
+            state_parts.push_back({.offset = dst_rows, .state = std::move(chunk.row_state)});
             for (std::size_t i = 0; i < n_cols; ++i) {
                 if (chunk.columns[i].name != out.columns[i].name) {
                     return std::unexpected("order: chunk schema mismatch (column name)");
@@ -409,10 +420,14 @@ class ChunkedOrderOperator final : public Operator {
                     return std::unexpected("order: chunk schema mismatch (column type)");
                 }
                 append_validity(out.columns[i].validity, dst_rows, chunk.columns[i].validity,
-                                src_rows);
+                                src_rows, poison_parts[i]);
                 append_column_values(out.mutable_column(i), *chunk.columns[i].column);
             }
         }
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            out.columns[i].validity.poison = poison::concat(poison_parts[i]);
+        }
+        out.row_state = row_state::concat(state_parts);
         return {};
     }
 
@@ -2319,10 +2334,9 @@ class ChunkedOrderedLimitOperator final : public Operator {
                 auto& out_entry = out.columns[col];
                 if (entry.row.valid[col] == 0U) {
                     if (!out_entry.validity.has_value()) {
-                        out_entry.validity = ValidityBitmap(column_size(out_col) - 1, true);
+                        out_entry.validity.emplace(column_size(out_col) - 1, true);
                     }
-                    ValidityBitmap* const validity = &*out_entry.validity;
-                    validity->push_back(false);
+                    out_entry.validity->push_back(false);
                 } else if (out_entry.validity.has_value()) {
                     ValidityBitmap* const validity = &*out_entry.validity;
                     validity->push_back(true);
@@ -2684,6 +2698,27 @@ auto build_physical_topk(const ir::Node& node, const TableRegistry& registry,
     if (topk.children().empty()) {
         return std::unexpected("topk node missing child");
     }
+    const auto keep = (topk.keep_mode() == ir::TopKNode::KeepMode::First)
+                          ? ChunkedOrderedLimitOperator::KeepMode::First
+                          : ChunkedOrderedLimitOperator::KeepMode::Last;
+    if (topk.carry_poison()) {
+        // The heap copies cells one by one: run it over the input with its
+        // poison set aside, then give each kept row its poison back.
+        auto input = materialize_plan(*topk.children().front(), registry, scalars, externs, exec);
+        if (!input.has_value()) {
+            return std::unexpected(std::move(input.error()));
+        }
+        auto kept = select_rows_carrying_poison(
+            *input, [&](Table clean) -> std::expected<Table, std::string> {
+                return materialize_operator(std::make_unique<ChunkedOrderedLimitOperator>(
+                    make_table_source(std::move(clean)), &topk.keys(), topk.count(),
+                    &topk.group_by(), keep, exec));
+            });
+        if (!kept.has_value()) {
+            return std::unexpected(std::move(kept.error()));
+        }
+        return make_table_source(std::move(*kept));
+    }
     if (auto late = try_late_topk(topk, registry, scalars, externs, exec, model_out)) {
         return std::move(*late);
     }
@@ -2692,9 +2727,6 @@ auto build_physical_topk(const ir::Node& node, const TableRegistry& registry,
     if (!child_op.has_value()) {
         return std::unexpected(std::move(child_op.error()));
     }
-    const auto keep = (topk.keep_mode() == ir::TopKNode::KeepMode::First)
-                          ? ChunkedOrderedLimitOperator::KeepMode::First
-                          : ChunkedOrderedLimitOperator::KeepMode::Last;
     return std::make_unique<ChunkedOrderedLimitOperator>(
         std::move(child_op.value()), &topk.keys(), topk.count(), &topk.group_by(), keep, exec);
 }

@@ -1,0 +1,16 @@
+// A filter keeps a row whose predicate is poisoned as a poisoned row, and
+// head, tail and top-k move each row's poison with it (SPEC.md 7.1, "Row
+// movers"): a poisoned row they drop never fails the query, whether or not
+// the filter is fused with the limit. `rbind` collects what each operand
+// keeps, so every limit here collects at its own output; none keeps a
+// poisoned row.
+let t = Table { x = [1, 2, 3, 4, 5], g = [1, 1, 2, 2, 2] };
+
+rbind(t[filter case { x == 5 => panic("x is 5"), else => true }][head 2],
+      t[filter case { x == 1 => panic("x is 1"), else => true }][tail 2],
+      t[filter case { x == 5 => panic("x is 5"), else => true }][order x][head 2],
+      t[filter case { x == 1 => panic("x is 1"), else => true }][order { x desc }][head 2],
+      t[filter case { x == 5 => panic("x is 5"), else => true }][head 2, by g],
+      t[filter case { x == 3 => panic("x is 3"), else => true }][tail 2, by g],
+      t[filter case { x == 5 => panic("x is 5"), else => true }][head 2]
+          [select { x = sum(x), g = count() }]);

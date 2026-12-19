@@ -1,0 +1,5 @@
+// Ungrouped, each call poisons the rows that read x == 2: from it on for
+// cumsum and cumprod, the next row for lag, that row for the fills. Row
+// x == 1 reads none of them (lead, which reads x == 2 there, is left out).
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] };
+t[update { y = case { x == 2 => panic("ordered y"), else => x * 10 }, cs = cumsum(case { x == 3 => 0, else => y }), cp = cumprod(case { x == 3 => 0, else => y }), lg = lag(case { x == 3 => 0, else => y }, 1, default = 0), ff = fill_forward(case { x == 3 => 0, else => y }), fb = fill_backward(case { x == 3 => 0, else => y }), e = cumsum(case { x == 3 => 0, else => y }) * 2 }][filter x == 1][select { x, cs, cp, lg, ff, fb, e }];

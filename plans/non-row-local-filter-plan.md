@@ -20,13 +20,19 @@ Status:
   is shipped: `lag`/`lead` and `is_null`/`is_not_null` work directly inside
   `filter`.
 - Arithmetic in `select` is shipped.
+- Since 2026-12-18 a filter predicate is placed like an update field
+  (`ir::stage_filter_predicate`): ordered calls, rolling calls with their own
+  window (`price > rolling_mean(price, 5s)`) and `rank` (ungrouped) run over
+  the filter's whole input before it decides any row (SPEC.md 12.6.1).
 
 Remaining:
 
 1. Extend context-sensitive support
-- `rank(...)` in `filter` / `select` with surrounding `by`
+- `rank(...)` in `filter` / `select` with surrounding `by` (`filter ..., by`
+  is not syntax)
 - explicit `order { ... }` context
-- later `window` / rolling functions
+- a rolling call with no window of its own, which has no clause to take one
+  from in a `filter`
 
 Design stance:
 - The direct `FilterCall` approach avoids exposing hidden temp columns.

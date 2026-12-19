@@ -67,9 +67,11 @@
 #include <ibex/ir/join_pushdown.hpp>
 #include <ibex/ir/join_semi_reduction.hpp>
 #include <ibex/ir/model_accessors.hpp>
+#include <ibex/ir/no_answer.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/optimizer.hpp>
 #include <ibex/ir/pending_order.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/replayable.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/parser/ast.hpp>
@@ -81,6 +83,7 @@
 #include <bit>
 #include <cctype>
 #include <charconv>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -104,36 +107,13 @@ namespace ibex::parser {
 
 namespace {
 
-// A `let` whose RHS is a `scalar(<table>)` subquery -- optionally wrapped in one
-// scalar cast, or `coalesce(_, <literal>)`. These are runtime scalar bindings:
+// A `let` whose value reads a table with `scalar(...)` anywhere in a scalar
+// expression (`scalar_reads`). These are runtime scalar bindings:
 // `collect_scalar_binding_set` turns them into ir::DeferredScalarBinding, and
 // the whole-program lowerer must skip them the same way it skips a plain scalar
 // `let` (they have no place in the relational result tree).
-[[nodiscard]] auto is_deferred_scalar_let_shape(const Expr& value) -> bool {
-    const auto is_cast = [](std::string_view c) {
-        return c == "Int64" || c == "Int32" || c == "Int" || c == "Float64" || c == "Float32" ||
-               c == "Date" || c == "Timestamp" || c == "Decimal";
-    };
-    const Expr* cur = &value;
-    while (true) {
-        const auto* call = std::get_if<CallExpr>(&cur->node);
-        if (call == nullptr) {
-            return false;
-        }
-        if (call->callee == "scalar") {
-            return !call->args.empty() && call->args.size() <= 2;
-        }
-        if (is_cast(call->callee) && call->args.size() == 1) {
-            cur = call->args[0].get();
-            continue;
-        }
-        if (call->callee == "coalesce" && call->args.size() == 2 &&
-            std::holds_alternative<LiteralExpr>(call->args[1]->node)) {
-            cur = call->args[0].get();
-            continue;
-        }
-        return false;
-    }
+[[nodiscard]] auto reads_table_scalars(const Expr& value) -> bool {
+    return !scalar_reads(value).empty();
 }
 
 struct LoweredAggList {
@@ -217,7 +197,14 @@ auto build_source_schemas(const robin_hood::unordered_map<std::string, const Ext
         if (schema == nullptr || (schema->fields.empty() && !schema->open)) {
             continue;  // bare DataFrame carries no schema -> leave Unknown
         }
-        sources.emplace(name, ir::SchemaInfo::known(to_ir_schema_fields(*schema), schema->open));
+        // A reader's declared schema is trusted for names and types, but a
+        // `Never` here would be a promise nothing has checked: the ascription
+        // the call is wrapped in asserts it and checks the data.
+        auto fields = to_ir_schema_fields(*schema);
+        for (auto& field : fields) {
+            field.nulls = ir::Nullability::Maybe;
+        }
+        sources.emplace(name, ir::SchemaInfo::known(std::move(fields), schema->open));
     }
     return sources;
 }
@@ -251,8 +238,12 @@ auto to_ir_schema_fields(const SchemaType& schema) -> std::vector<ir::SchemaFiel
     std::vector<ir::SchemaField> fields;
     fields.reserve(schema.fields.size());
     for (const auto& field : schema.fields) {
+        // Unmarked asserts the column holds no null; `T?` makes no assertion.
         fields.push_back(ir::SchemaField{
-            .name = field.name, .type = to_ir_column_type(field.type), .decimal = field.decimal});
+            .name = field.name,
+            .type = to_ir_column_type(field.type),
+            .nulls = field.nullable ? ir::Nullability::Maybe : ir::Nullability::Never,
+            .decimal = field.decimal});
     }
     return fields;
 }
@@ -843,10 +834,49 @@ auto as_call(const Expr& expr, std::string_view callee) -> const CallExpr* {
 /// tells them apart.
 auto as_scalar_subquery(const Expr& expr) -> const CallExpr* {
     const auto* call = as_call(expr, "scalar");
-    if (call == nullptr || call->args.size() != 1 || !call->named_args.empty()) {
+    if (call == nullptr || call->args.size() != 1) {
         return nullptr;
     }
     return call;
+}
+
+/// Calls `fn` on each direct subexpression of a row expression: a call's
+/// positional and named arguments, an operator's operands, a parenthesised
+/// expression, and a `case`'s selector, conditions, values and fallback.
+/// Other nodes (tables, blocks, joins, ...) hold no row subexpression.
+template <typename E, typename Fn>
+    requires std::same_as<std::remove_const_t<E>, Expr>
+void for_each_row_child(E& expr, const Fn& fn) {
+    const auto visit = [&](auto& ptr) {
+        if (ptr != nullptr) {
+            fn(*ptr);
+        }
+    };
+    std::visit(
+        [&](auto& node) {
+            using T = std::remove_cvref_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                for (auto& arg : node.args) {
+                    visit(arg);
+                }
+                for (auto& named : node.named_args) {
+                    visit(named.value);
+                }
+            } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+                visit(node.left);
+                visit(node.right);
+            } else if constexpr (std::is_same_v<T, UnaryExpr> || std::is_same_v<T, GroupExpr>) {
+                visit(node.expr);
+            } else if constexpr (std::is_same_v<T, CaseExpr>) {
+                visit(node.selector);
+                for (auto& arm : node.arms) {
+                    visit(arm.condition);
+                    visit(arm.value);
+                }
+                visit(node.else_value);
+            }
+        },
+        expr.node);
 }
 
 }  // namespace
@@ -961,7 +991,7 @@ auto table_function_needs_statements(const FunctionDecl& fn, const FunctionLooku
     };
     for (const auto& stmt : fn.body) {
         if (const auto* let = std::get_if<LetStmt>(&stmt); let != nullptr && let->value) {
-            if (is_deferred_scalar_let_shape(*let->value) || calls_one(*let->value)) {
+            if (reads_table_scalars(*let->value) || calls_one(*let->value)) {
                 return true;
             }
         } else if (const auto* expr = std::get_if<ExprStmt>(&stmt);
@@ -1248,6 +1278,7 @@ auto infer_output_column_names(const ir::Node& node) -> std::optional<std::vecto
         }
         case NodeKind::AsTimeframe:
         case NodeKind::Ascribe:
+        case NodeKind::CollectPoison:
         case NodeKind::Filter:
         case NodeKind::Distinct:
         case NodeKind::Order:
@@ -2262,12 +2293,24 @@ class Lowerer {
                                        "programs do not support yet; compute it in the program, "
                                        "or call a function for it"});
                     };
-                    if (is_deferred_scalar_let_shape(*let_stmt.value)) {
+                    if (reads_table_scalars(*let_stmt.value)) {
                         if (function_ != nullptr) {
                             return scalar_let_in_function();
                         }
                         // A runtime scalar(<table>) binding: collected separately
-                        // into ir::DeferredScalarBinding; nothing to lower here.
+                        // into ir::DeferredScalarBinding; nothing to run here.
+                        // Its tables are lowered for the no-answer check only (a
+                        // call in one is as much the program's as any other's);
+                        // one that does not lower is the runtime layer's error.
+                        for (const auto& read : scalar_reads(*let_stmt.value)) {
+                            if (read.call->args.empty()) {
+                                continue;
+                            }
+                            if (auto plan = lower_expr(*read.call->args.front());
+                                plan.has_value()) {
+                                discarded_exprs_.push_back(std::move(plan.value()));
+                            }
+                        }
                         continue;
                     }
                     // `let n = f(...)` with `f` an extern: the call is an effect
@@ -2378,6 +2421,21 @@ class Lowerer {
             }
             if (std::holds_alternative<ExprStmt>(stmt)) {
                 const auto& expr_stmt = std::get<ExprStmt>(stmt);
+                // A statement whose value is a scalar is the caller's to run
+                // (`ScalarBindingSet::statements`). Its reads' tables are
+                // lowered for the no-answer check, as a scalar `let`'s are.
+                if (kProgram && scalar_statements_.contains(position)) {
+                    for (const auto& read : scalar_reads(*expr_stmt.expr)) {
+                        if (read.call->args.empty()) {
+                            continue;
+                        }
+                        if (auto plan = lower_expr(*read.call->args.front()); plan.has_value()) {
+                            discarded_exprs_.push_back(std::move(plan.value()));
+                        }
+                    }
+                    scalar_value_ = position + 1 == statements.size();
+                    continue;
+                }
                 // The last statement of a function that does not return a table
                 // is its value: a connection, or a scalar.
                 if (function_ != nullptr && position + 1 == statements.size() &&
@@ -2458,6 +2516,9 @@ class Lowerer {
                                       .position = position});
                     continue;
                 }
+                if (last_expr) {
+                    discarded_exprs_.push_back(std::move(last_expr));
+                }
                 last_expr = std::move(value.value());
             }
         }
@@ -2473,8 +2534,14 @@ class Lowerer {
         }
         // A program that ends in an effect (`adbc::close(db);`) has no table to
         // give: that is fine when it did something, and an error when it did not.
+        // A program whose last statement is a scalar gives that, not the
+        // table of a statement before it.
+        if (scalar_value_ && last_expr) {
+            discarded_exprs_.push_back(std::move(last_expr));
+        }
         const bool did_something = !sinks.empty() || !preamble_calls_.empty() ||
-                                   !shared_bindings_.empty() || !resource_steps_.empty();
+                                   !shared_bindings_.empty() || !resource_steps_.empty() ||
+                                   scalar_value_;
         if (!last_expr && return_call_ == nullptr && !return_expr_.has_value() &&
             (function_ != nullptr || !did_something)) {
             return std::unexpected(LowerError{.message = "no expression to lower"});
@@ -2499,7 +2566,12 @@ class Lowerer {
             }(),
             .return_call = std::move(return_call_),
             .return_expr = std::move(return_expr_),
-            .functions = {}};
+            .functions = {},
+            .discarded = std::move(discarded_exprs_)};
+    }
+
+    void set_scalar_statements(std::span<const std::size_t> positions) {
+        scalar_statements_ = {positions.begin(), positions.end()};
     }
 
     auto lower_script(const Program& program) -> ScriptPlanResult {
@@ -3366,7 +3438,7 @@ class Lowerer {
     auto lower_identifier(const IdentifierExpr& ident) -> LowerResult {
         if (bindings_ != nullptr) {
             if (const auto it = bindings_->find(ident.name); it != bindings_->end()) {
-                return clone_node(*it->second);
+                return builder_.clone_node(*it->second);
             }
         }
         return builder_.scan(ident.name);
@@ -3785,6 +3857,9 @@ class Lowerer {
                 return std::unexpected(update.error());
             }
             if (state.update->guard) {
+                if (state.window) {
+                    rewrite_aggregates_to_rolling(*state.update->guard);
+                }
                 auto guard = lower_expr_to_ir(*state.update->guard);
                 if (!guard.has_value()) {
                     return std::unexpected(guard.error());
@@ -4224,7 +4299,16 @@ class Lowerer {
     auto lower_update(const ByClause* by, const std::vector<Field>& clause_fields,
                       const std::vector<TupleField>& tuple_fields, const ExprPtr& merge_expr)
         -> std::expected<std::unique_ptr<ir::UpdateNode>, LowerError> {
-        // `update = expr`: merge all columns of the result table.
+        std::vector<ir::ColumnRef> group_by;
+        if (by != nullptr) {
+            auto keys = lower_group_by_bare_only(*by, "update");
+            if (!keys.has_value()) {
+                return std::unexpected(keys.error());
+            }
+            group_by = std::move(keys.value());
+        }
+        // `update = expr`: merge all columns of the result table, with the
+        // clauses the update has (its keys, as the tuple form keeps them).
         if (merge_expr) {
             auto src = lower_expr(*merge_expr);
             if (!src.has_value()) {
@@ -4233,7 +4317,7 @@ class Lowerer {
             std::vector<ir::TupleFieldSpec> tuple_specs;
             tuple_specs.push_back(
                 ir::TupleFieldSpec{.aliases = {}, .source = std::move(src.value())});
-            return builder_.update({}, std::move(tuple_specs));
+            return builder_.update({}, std::move(tuple_specs), std::move(group_by));
         }
         std::vector<ir::FieldSpec> fields;
         for (const auto& field : clause_fields) {
@@ -4257,14 +4341,6 @@ class Lowerer {
             }
             tuple_specs.push_back(
                 ir::TupleFieldSpec{.aliases = tf.names, .source = std::move(src.value())});
-        }
-        std::vector<ir::ColumnRef> group_by;
-        if (by != nullptr) {
-            auto keys = lower_group_by_bare_only(*by, "update");
-            if (!keys.has_value()) {
-                return std::unexpected(keys.error());
-            }
-            group_by = std::move(keys.value());
         }
         return builder_.update(std::move(fields), std::move(tuple_specs), std::move(group_by));
     }
@@ -4633,7 +4709,7 @@ class Lowerer {
             // when the binding is made; a plan has no step for that, so the
             // call cannot be inlined. The REPL runs such a call statement by
             // statement instead (`table_function_needs_statements`).
-            if (is_deferred_scalar_let_shape(*let->value)) {
+            if (reads_table_scalars(*let->value)) {
                 cleanup();
                 return std::unexpected(LowerError{
                     .message = "table function '" + fn.name + "' cannot be inlined: `let " +
@@ -4693,14 +4769,25 @@ class Lowerer {
         /// == outer(x)`): one name cannot be two columns, but one join key's
         /// `left` can be repeated across two keys.
         std::vector<ir::JoinKey> keys;
-        /// The selected column is a count, whose value over no rows is 0.
-        bool counts = false;
+        /// The selected column's value over no rows, when it is not null: 0
+        /// for a count, `d` for an aggregate with `default = d`. A key with
+        /// no inner rows is a missing group of the caller's left join, which
+        /// takes this value.
+        std::optional<ir::Expr> empty_value;
+        /// A column of the subquery that is non-null exactly for the keys
+        /// that have inner rows, when `empty_value` cannot be told apart by
+        /// the selected column itself: that column may be null for a key that
+        /// does have rows (`Date(sum(w), default = null)`), and a coalesce
+        /// would then replace that null with the empty-group value. Empty
+        /// when the selected column is never null.
+        std::string match;
     };
 
     struct ReusableScalarSubquery {
         const Expr* argument;
         std::string alias;
-        bool coalesce_count;
+        std::optional<ir::Expr> empty_value;  // for a missing group
+        std::string match;
     };
 
     /// Lower a `filter` predicate over `input`.
@@ -5133,6 +5220,14 @@ class Lowerer {
                 .message = "scalar(): a correlated subquery must be one whole side of the "
                            "comparison, not part of a larger expression"});
         }
+        if (!subquery->named_args.empty()) {
+            // Per outer row the subquery is an ungrouped aggregate: one row,
+            // always, so there is no "no row" for a `default` to cover.
+            return std::unexpected(LowerError{
+                .message = "scalar(): a filter subquery always has one row (its aggregate's), so "
+                           "it takes no named argument; give the aggregate the default, e.g. "
+                           "`select { m = max(w, default = 0) }`"});
+        }
         const Expr& value = on_left ? right : left;
         if (contains_call(value, "scalar")) {
             return std::unexpected(LowerError{
@@ -5145,13 +5240,15 @@ class Lowerer {
         }
 
         std::string alias;
-        bool coalesce_count = false;
+        std::string match;
+        std::optional<ir::Expr> empty_value;
         const auto found = std::ranges::find_if(reusable, [&](const ReusableScalarSubquery& prior) {
             return same_subquery_expr(prior.argument, subquery->args.front().get());
         });
         if (found != reusable.end()) {
             alias = found->alias;
-            coalesce_count = found->coalesce_count;
+            empty_value = found->empty_value;
+            match = found->match;
         } else {
             alias = next_scalar_alias(*input);
             auto subplan = lower_scalar_subquery(*subquery, *input, alias);
@@ -5159,14 +5256,18 @@ class Lowerer {
                 return std::unexpected(subplan.error());
             }
             const bool correlated = !subplan->keys.empty();
-            coalesce_count = correlated && subplan->counts;
+            if (correlated) {
+                empty_value = std::move(subplan->empty_value);
+                match = std::move(subplan->match);
+            }
             // Reuse only repeatable plans. In particular, identical calls to a
             // generator or an extern must keep their independent evaluations.
             std::uint64_t unused_id = 0;
             if (ir::clone_replayable_subplan(*subplan->plan, unused_id) != nullptr) {
                 reusable.push_back({.argument = subquery->args.front().get(),
                                     .alias = alias,
-                                    .coalesce_count = coalesce_count});
+                                    .empty_value = empty_value,
+                                    .match = match});
             }
 
             // Missing correlated groups are null (coalesced to 0 for counts).
@@ -5184,11 +5285,21 @@ class Lowerer {
             return std::unexpected(lowered_value.error());
         }
         auto scalar_ref = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = alias}});
-        if (coalesce_count) {
+        if (empty_value.has_value() && !match.empty()) {
+            // The selected column can be null for a key that has rows, so the
+            // missing keys are told apart by the match column, not by null.
+            ir::CallExpr choose{.callee = "__case", .args = {}, .named_args = {}};
+            choose.args.push_back(ir::make_expr_ptr(ir::Expr{
+                .node = ir::IsNullExpr{
+                    .operand = ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = match}}),
+                    .negated = false}}));
+            choose.args.push_back(ir::make_expr_ptr(std::move(*empty_value)));
+            choose.args.push_back(std::move(scalar_ref));
+            scalar_ref = ir::make_expr_ptr(ir::Expr{.node = std::move(choose)});
+        } else if (empty_value.has_value()) {
             ir::CallExpr coalesce{.callee = "coalesce", .args = {}, .named_args = {}};
             coalesce.args.push_back(std::move(scalar_ref));
-            coalesce.args.push_back(
-                ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}}));
+            coalesce.args.push_back(ir::make_expr_ptr(std::move(*empty_value)));
             scalar_ref = ir::make_expr_ptr(ir::Expr{.node = std::move(coalesce)});
         }
         auto value_ref = ir::make_expr_ptr(std::move(lowered_value.value()));
@@ -5213,6 +5324,118 @@ class Lowerer {
     /// columns and the returned keys name them, for the caller's left join.
     /// Without one the subquery is a single value: the aggregate is ungrouped
     /// and the returned keys are empty, for the caller's cross join.
+    /// The value of an aggregate expression over no rows: each aggregate
+    /// replaced by its own (0 for a count or a sum, null for the others),
+    /// `nullptr` where the whole is null. An error names what cannot be
+    /// evaluated that way (an `&&`/`||` or a function over a null, which
+    /// need not stay null; a column read outside an aggregate).
+    // NOLINTNEXTLINE(misc-no-recursion)
+    [[nodiscard]] auto value_over_no_rows(const Expr& expr) const
+        -> std::expected<ExprPtr, std::string> {
+        const auto literal = [](decltype(LiteralExpr::value) value) {
+            auto out = std::make_unique<Expr>();
+            out->node = LiteralExpr{.value = std::move(value)};
+            return out;
+        };
+        if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
+            return value_over_no_rows(*group->expr);
+        }
+        if (std::holds_alternative<LiteralExpr>(expr.node)) {
+            return clone_expr(expr);
+        }
+        if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
+            if (ident->lexical) {
+                return clone_expr(expr);
+            }
+            return std::unexpected("it reads `" + ident->name + "` outside an aggregate");
+        }
+        if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
+            if (call->callee == "count" || call->callee == "count_distinct" ||
+                call->callee == "sum") {
+                return literal(std::int64_t{0});
+            }
+            if (ir::aggregate_func(call->callee).has_value()) {
+                return ExprPtr{};  // null over no rows
+            }
+            if (aggregate_udf_body(call->callee) != nullptr) {
+                return std::unexpected("it calls the aggregate function `" + call->callee + "`");
+            }
+            if (!expr_contains_builtin_aggregate(expr)) {
+                return clone_expr(expr);  // a constant (a default, `panic(..)`)
+            }
+            auto out = std::make_unique<Expr>();
+            CallExpr evaluated{.callee = call->callee, .args = {}, .named_args = {}};
+            for (const auto& arg : call->args) {
+                auto value = value_over_no_rows(*arg);
+                if (!value.has_value()) {
+                    return value;
+                }
+                if (call->callee == "coalesce") {
+                    // The first argument that is not null over no rows.
+                    if (*value != nullptr) {
+                        return value;
+                    }
+                    continue;
+                }
+                if (*value == nullptr) {
+                    if (ir::scalar_null_behavior(call->callee) == ir::NullBehavior::Propagates) {
+                        return ExprPtr{};  // a null argument makes the call null
+                    }
+                    return std::unexpected("`" + call->callee +
+                                           "` would be applied to an aggregate that is null over "
+                                           "no rows");
+                }
+                evaluated.args.push_back(std::move(*value));
+            }
+            if (call->callee == "coalesce") {
+                return ExprPtr{};
+            }
+            for (const auto& named : call->named_args) {
+                evaluated.named_args.push_back(
+                    NamedArg{.name = named.name, .value = clone_expr(*named.value)});
+            }
+            out->node = std::move(evaluated);
+            return out;
+        }
+        if (const auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
+            auto value = value_over_no_rows(*unary->expr);
+            if (!value.has_value()) {
+                return value;
+            }
+            if (*value == nullptr) {
+                if (unary->op == UnaryOp::IsNull || unary->op == UnaryOp::IsNotNull) {
+                    return literal(unary->op == UnaryOp::IsNull);
+                }
+                return ExprPtr{};
+            }
+            auto out = std::make_unique<Expr>();
+            out->node = UnaryExpr{.op = unary->op, .expr = std::move(*value)};
+            return out;
+        }
+        if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
+            auto left = value_over_no_rows(*binary->left);
+            if (!left.has_value()) {
+                return left;
+            }
+            auto right = value_over_no_rows(*binary->right);
+            if (!right.has_value()) {
+                return right;
+            }
+            if (*left == nullptr || *right == nullptr) {
+                if (binary->op == BinaryOp::And || binary->op == BinaryOp::Or) {
+                    return std::unexpected(
+                        "an `&&`/`||` reads an aggregate that is null over no rows");
+                }
+                return ExprPtr{};  // arithmetic and comparison keep a null
+            }
+            auto out = std::make_unique<Expr>();
+            out->node =
+                BinaryExpr{.op = binary->op, .left = std::move(*left), .right = std::move(*right)};
+            return out;
+        }
+        return std::unexpected("it is not an arithmetic, call or comparison expression");
+    }
+
     auto lower_scalar_subquery(const CallExpr& call, const ir::Node& outer_input,
                                const std::string& alias)
         -> std::expected<ScalarSubqueryPlan, LowerError> {
@@ -5262,19 +5485,35 @@ class Lowerer {
             return std::unexpected(LowerError{
                 .message = "outer(): a capture may appear only in the subquery's filter clause"});
         }
-        // Over no rows a count is 0 and every other aggregate is null. A key
-        // with no inner rows reaches the caller's left join as a missing group,
-        // i.e. null, so a count must be patched back to 0 there. Only a bare
-        // count is: inside a larger expression (`count() + 1`) the value over
-        // no rows would have to be evaluated, not assumed.
-        const Expr& selected = unwrap_group(*aggregate.expr);
-        const bool counts =
-            as_call(selected, "count") != nullptr || as_call(selected, "count_distinct") != nullptr;
-        if (!counts &&
-            (contains_call(selected, "count") || contains_call(selected, "count_distinct"))) {
-            return std::unexpected(
-                LowerError{.message = "scalar(): a count must be the whole selected column, e.g. "
-                                      "`select { n = count() }`, not part of a larger expression"});
+        // A key with no inner rows reaches the caller's left join as a
+        // missing group, i.e. null, so the selected column's value over no
+        // rows is patched in there: `select { n = count() + 1 }` is 1,
+        // `select { m = max(w, default = 0) }` is 0. It is the selected
+        // expression with each aggregate replaced by its own value over no
+        // rows (0 for a count or a sum, null for the rest); null needs no
+        // patch.
+        auto over_no_rows = value_over_no_rows(*aggregate.expr);
+        if (!over_no_rows.has_value()) {
+            return std::unexpected(LowerError{
+                .message = "scalar(): " + over_no_rows.error() +
+                           ", so the subquery's value where no inner row matches is not known; "
+                           "give each aggregate a `default =` instead"});
+        }
+        std::optional<ir::Expr> empty_value;
+        if (*over_no_rows != nullptr) {
+            auto fallback = lower_expr_to_ir(**over_no_rows);
+            if (!fallback.has_value()) {
+                return std::unexpected(fallback.error());
+            }
+            std::vector<ir::ColumnRef> read;
+            ir::collect_expr_columns(*fallback, read);
+            if (std::ranges::any_of(read, [](const ir::ColumnRef& ref) { return !ref.lexical; })) {
+                return std::unexpected(LowerError{
+                    .message = "scalar(): the subquery's value over no rows must be a constant "
+                               "(a default reads no column); it is the value where no inner row "
+                               "matches"});
+            }
+            empty_value = std::move(*fallback);
         }
 
         // The filter is optional: an uncorrelated subquery has nothing to capture,
@@ -5327,37 +5566,76 @@ class Lowerer {
         // makes the uncorrelated form safe to cross-join, because it collapses
         // to exactly one row (none, if its input was empty) and so can never
         // silently multiply the outer rows.
-        BlockExpr grouped;
-        grouped.base = clone_expr(*block->base);
-        if (!local.empty()) {
-            grouped.clauses.emplace_back(FilterClause{.predicate = clone_conjunction(local)});
+        // `with_match` adds a count column, non-null for every key that has
+        // inner rows.
+        // Named from the result's alias, and moved off any outer column of the
+        // same name.
+        std::string match_name = alias + "__match";
+        const auto outer = ir::infer_schema(outer_input, source_schemas());
+        const auto taken = [&](const std::string& name) {
+            return (outer.is_known() && outer.find(name) != nullptr) ||
+                   std::ranges::any_of(captures, [&](const CapturedKey& capture) {
+                       return capture.inner == name || capture.outer == name;
+                   });
+        };
+        while (taken(match_name)) {
+            match_name += '_';
         }
-        if (!captures.empty()) {
-            ByClause by;
-            by.is_braced = true;
-            by.keys.reserve(captures.size());
-            for (const auto& capture : captures) {
-                // `a == outer(x) && a == outer(y)` captures one inner column
-                // twice; it is one group key, compared against two outer ones.
-                const bool grouped_already = std::ranges::any_of(
-                    by.keys, [&](const Field& key) { return key.name == capture.inner; });
-                if (!grouped_already) {
-                    by.keys.push_back(Field{.name = capture.inner, .expr = nullptr});
-                }
+        const auto build = [&](bool with_match) -> std::expected<ir::NodePtr, LowerError> {
+            BlockExpr grouped;
+            grouped.base = clone_expr(*block->base);
+            if (!local.empty()) {
+                grouped.clauses.emplace_back(FilterClause{.predicate = clone_conjunction(local)});
             }
-            grouped.clauses.emplace_back(std::move(by));
-        }
-        SelectClause projection;
-        projection.fields.push_back(Field{.name = alias, .expr = clone_expr(*aggregate.expr)});
-        grouped.clauses.emplace_back(std::move(projection));
+            if (!captures.empty()) {
+                ByClause by;
+                by.is_braced = true;
+                by.keys.reserve(captures.size());
+                for (const auto& capture : captures) {
+                    // `a == outer(x) && a == outer(y)` captures one inner column
+                    // twice; it is one group key, compared against two outer ones.
+                    const bool grouped_already = std::ranges::any_of(
+                        by.keys, [&](const Field& key) { return key.name == capture.inner; });
+                    if (!grouped_already) {
+                        by.keys.push_back(Field{.name = capture.inner, .expr = nullptr});
+                    }
+                }
+                grouped.clauses.emplace_back(std::move(by));
+            }
+            SelectClause projection;
+            projection.fields.push_back(Field{.name = alias, .expr = clone_expr(*aggregate.expr)});
+            if (with_match) {
+                Expr count_expr;
+                count_expr.node = CallExpr{.callee = "count", .args = {}, .named_args = {}};
+                projection.fields.push_back(Field{
+                    .name = match_name, .expr = std::make_unique<Expr>(std::move(count_expr))});
+            }
+            grouped.clauses.emplace_back(std::move(projection));
 
-        Expr grouped_expr;
-        grouped_expr.node = std::move(grouped);
-        auto lowered = lower_expr(grouped_expr);
+            Expr grouped_expr;
+            grouped_expr.node = std::move(grouped);
+            return lower_expr(grouped_expr);
+        };
+        auto lowered = build(false);
         if (!lowered.has_value()) {
             return std::unexpected(lowered.error());
         }
         auto plan = std::move(lowered.value());
+        std::string match;
+        if (empty_value.has_value() && !captures.empty()) {
+            // A coalesce over the left join is exact only when the selected
+            // column is never null for a key that has rows.
+            const ir::SchemaInfo produced = ir::infer_schema(*plan, source_schemas());
+            const auto* field = produced.find(alias);
+            if (field == nullptr || field->nulls != ir::Nullability::Never) {
+                auto matched = build(true);
+                if (!matched.has_value()) {
+                    return std::unexpected(matched.error());
+                }
+                plan = std::move(matched.value());
+                match = match_name;
+            }
+        }
 
         // The aggregate keys carry the inner names and the outer query its
         // own; the join reads each side natively and folds the pair into one
@@ -5378,8 +5656,10 @@ class Lowerer {
         for (const auto& capture : captures) {
             keys.emplace_back(capture.outer, capture.inner, /*fold=*/true);
         }
-        return ScalarSubqueryPlan{
-            .plan = std::move(plan), .keys = std::move(keys), .counts = counts};
+        return ScalarSubqueryPlan{.plan = std::move(plan),
+                                  .keys = std::move(keys),
+                                  .empty_value = std::move(empty_value),
+                                  .match = std::move(match)};
     }
 
     /// Read `inner_column == outer(outer_column)` (either way round).
@@ -5440,26 +5720,15 @@ class Lowerer {
         return fold_conjunction(std::move(lowered));
     }
 
-    auto lower_expr_to_ir(const Expr& expr) -> std::expected<ir::Expr, LowerError> {
-        if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
-            // Inside an inlined scalar UDF body, a parameter name resolves to the
-            // (already-lowered) argument expression rather than a column.
-            if (!inline_scopes_.empty()) {
-                const auto& scope = inline_scopes_.back();
-                if (const auto it = scope.find(ident->name); it != scope.end()) {
-                    return it->second;
-                }
-            }
-            // The parser admits a qualified identifier only for an enum member,
-            // and an enum-typed parameter consumes it before this point.
-            if (const auto cut = ident->name.rfind("::"); cut != std::string::npos) {
-                return std::unexpected(LowerError{
-                    .message = "'" + ident->name + "' is a " + ident->name.substr(0, cut) +
-                               " value; it can only be passed to a " + ident->name.substr(0, cut) +
-                               " parameter"});
-            }
-            return ir::Expr{.node = ir::ColumnRef{.name = ident->name, .lexical = ident->lexical}};
-        }
+    /// Lowers the structural nodes of a row expression -- literals,
+    /// operators, `case`, parentheses -- with `child` lowering each operand:
+    /// the row lowering passes itself, and an aggregate context passes its
+    /// own, so an expression around an aggregate may take every shape a row
+    /// expression may. None for any other node.
+    static auto lower_structural(
+        const Expr& expr,
+        const std::function<std::expected<ir::Expr, LowerError>(const Expr&)>& child)
+        -> std::optional<std::expected<ir::Expr, LowerError>> {
         if (const auto* literal = std::get_if<LiteralExpr>(&expr.node)) {
             if (const auto* int_value = std::get_if<std::int64_t>(&literal->value)) {
                 return ir::Expr{.node = ir::Literal{.value = *int_value}};
@@ -5492,12 +5761,12 @@ class Lowerer {
             lowered.callee = "__case";
             lowered.args.reserve((case_expr->arms.size() * 2) + 1);
             for (const auto& arm : case_expr->arms) {
-                auto condition = lower_expr_to_ir(*arm.condition);
+                auto condition = child(*arm.condition);
                 if (!condition.has_value()) {
                     return std::unexpected(condition.error());
                 }
                 if (case_expr->selector != nullptr) {
-                    auto selector = lower_expr_to_ir(*case_expr->selector);
+                    auto selector = child(*case_expr->selector);
                     if (!selector.has_value()) {
                         return std::unexpected(selector.error());
                     }
@@ -5507,19 +5776,107 @@ class Lowerer {
                                      .left = ir::make_expr_ptr(std::move(selector.value())),
                                      .right = ir::make_expr_ptr(std::move(condition.value()))}};
                 }
-                auto value = lower_expr_to_ir(*arm.value);
+                auto value = child(*arm.value);
                 if (!value.has_value()) {
                     return std::unexpected(value.error());
                 }
                 lowered.args.push_back(ir::make_expr_ptr(std::move(condition.value())));
                 lowered.args.push_back(ir::make_expr_ptr(std::move(value.value())));
             }
-            auto fallback = lower_expr_to_ir(*case_expr->else_value);
+            auto fallback = child(*case_expr->else_value);
             if (!fallback.has_value()) {
                 return std::unexpected(fallback.error());
             }
             lowered.args.push_back(ir::make_expr_ptr(std::move(fallback.value())));
             return ir::Expr{.node = std::move(lowered)};
+        }
+        if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
+            auto left = child(*binary->left);
+            if (!left.has_value()) {
+                return std::unexpected(left.error());
+            }
+            auto right = child(*binary->right);
+            if (!right.has_value()) {
+                return std::unexpected(right.error());
+            }
+            const auto lhs = ir::make_expr_ptr(std::move(left.value()));
+            const auto rhs = ir::make_expr_ptr(std::move(right.value()));
+            if (is_compare_op(binary->op)) {
+                return ir::Expr{.node = ir::CompareExpr{
+                                    .op = to_compare_op(binary->op), .left = lhs, .right = rhs}};
+            }
+            if (binary->op == BinaryOp::And || binary->op == BinaryOp::Or) {
+                return ir::Expr{.node = ir::LogicalExpr{.op = binary->op == BinaryOp::And
+                                                                  ? ir::LogicalOp::And
+                                                                  : ir::LogicalOp::Or,
+                                                        .left = lhs,
+                                                        .right = rhs}};
+            }
+            auto op = to_arithmetic_op(binary->op);
+            if (!op.has_value()) {
+                return std::unexpected(
+                    LowerError{.message = "unsupported binary operator in expression"});
+            }
+            return ir::Expr{.node = ir::BinaryExpr{.op = op.value(), .left = lhs, .right = rhs}};
+        }
+        if (const auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
+            auto operand = child(*unary->expr);
+            if (!operand.has_value()) {
+                return std::unexpected(operand.error());
+            }
+            const auto operand_ptr = ir::make_expr_ptr(std::move(operand.value()));
+            if (unary->op == UnaryOp::Not) {
+                return ir::Expr{.node = ir::LogicalExpr{.op = ir::LogicalOp::Not,
+                                                        .left = operand_ptr,
+                                                        .right = nullptr}};
+            }
+            if (unary->op == UnaryOp::IsNull || unary->op == UnaryOp::IsNotNull) {
+                return ir::Expr{.node = ir::IsNullExpr{.operand = operand_ptr,
+                                                       .negated = unary->op == UnaryOp::IsNotNull}};
+            }
+            if (unary->op == UnaryOp::Negate) {
+                // No dedicated IR negate node: lower `-x` as `0 - x`. Negation
+                // of a numeric literal is already folded away in the parser, so
+                // this path handles columns and compound expressions, where the
+                // integer zero promotes to the operand's type as needed.
+                auto zero =
+                    ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}});
+                return ir::Expr{.node = ir::BinaryExpr{.op = ir::ArithmeticOp::Sub,
+                                                       .left = std::move(zero),
+                                                       .right = operand_ptr}};
+            }
+            return std::unexpected(
+                LowerError{.message = "unsupported unary operator in expression"});
+        }
+        if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
+            return child(*group->expr);
+        }
+        return std::nullopt;
+    }
+
+    auto lower_expr_to_ir(const Expr& expr) -> std::expected<ir::Expr, LowerError> {
+        if (auto lowered = lower_structural(
+                expr, [this](const Expr& operand) { return lower_expr_to_ir(operand); })) {
+            return std::move(*lowered);
+        }
+        if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
+            // Inside an inlined scalar UDF body, a parameter name resolves to the
+            // (already-lowered) argument expression rather than a column.
+            if (!inline_scopes_.empty()) {
+                const auto& scope = inline_scopes_.back();
+                if (const auto it = scope.find(ident->name); it != scope.end()) {
+                    return it->second;
+                }
+            }
+            // The parser admits a qualified identifier only for an enum member,
+            // and an enum-typed parameter consumes it before this point.
+            if (const auto cut = ident->name.rfind("::"); cut != std::string::npos) {
+                return std::unexpected(LowerError{
+                    .message = "'" + ident->name + "' is a " + ident->name.substr(0, cut) +
+                               " value; it can only be passed to a " + ident->name.substr(0, cut) +
+                               " parameter"});
+            }
+            return ir::Expr{.node = ir::ColumnRef{.name = ident->name, .lexical = ident->lexical}};
         }
         if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
             if (call->callee.starts_with("__ibex_nan_high_")) {
@@ -5889,67 +6246,6 @@ class Lowerer {
             }
             return ir::Expr{.node = std::move(lowered_rank)};
         }
-        if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-            auto left = lower_expr_to_ir(*binary->left);
-            if (!left.has_value()) {
-                return std::unexpected(left.error());
-            }
-            auto right = lower_expr_to_ir(*binary->right);
-            if (!right.has_value()) {
-                return std::unexpected(right.error());
-            }
-            const auto lhs = ir::make_expr_ptr(std::move(left.value()));
-            const auto rhs = ir::make_expr_ptr(std::move(right.value()));
-            if (is_compare_op(binary->op)) {
-                return ir::Expr{.node = ir::CompareExpr{
-                                    .op = to_compare_op(binary->op), .left = lhs, .right = rhs}};
-            }
-            if (binary->op == BinaryOp::And || binary->op == BinaryOp::Or) {
-                return ir::Expr{.node = ir::LogicalExpr{.op = binary->op == BinaryOp::And
-                                                                  ? ir::LogicalOp::And
-                                                                  : ir::LogicalOp::Or,
-                                                        .left = lhs,
-                                                        .right = rhs}};
-            }
-            auto op = to_arithmetic_op(binary->op);
-            if (!op.has_value()) {
-                return std::unexpected(
-                    LowerError{.message = "unsupported binary operator in expression"});
-            }
-            return ir::Expr{.node = ir::BinaryExpr{.op = op.value(), .left = lhs, .right = rhs}};
-        }
-        if (const auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
-            auto operand = lower_expr_to_ir(*unary->expr);
-            if (!operand.has_value()) {
-                return std::unexpected(operand.error());
-            }
-            const auto operand_ptr = ir::make_expr_ptr(std::move(operand.value()));
-            if (unary->op == UnaryOp::Not) {
-                return ir::Expr{.node = ir::LogicalExpr{.op = ir::LogicalOp::Not,
-                                                        .left = operand_ptr,
-                                                        .right = nullptr}};
-            }
-            if (unary->op == UnaryOp::IsNull || unary->op == UnaryOp::IsNotNull) {
-                return ir::Expr{.node = ir::IsNullExpr{.operand = operand_ptr,
-                                                       .negated = unary->op == UnaryOp::IsNotNull}};
-            }
-            if (unary->op == UnaryOp::Negate) {
-                // No dedicated IR negate node: lower `-x` as `0 - x`. Negation
-                // of a numeric literal is already folded away in the parser, so
-                // this path handles columns and compound expressions, where the
-                // integer zero promotes to the operand's type as needed.
-                auto zero =
-                    ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::int64_t{0}}});
-                return ir::Expr{.node = ir::BinaryExpr{.op = ir::ArithmeticOp::Sub,
-                                                       .left = std::move(zero),
-                                                       .right = operand_ptr}};
-            }
-            return std::unexpected(
-                LowerError{.message = "unsupported unary operator in expression"});
-        }
-        if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
-            return lower_expr_to_ir(*group->expr);
-        }
         if (std::holds_alternative<ArrayLiteralExpr>(expr.node)) {
             return std::unexpected(LowerError{
                 .message = "a list literal is only valid as a Table column, a let-bound list, or "
@@ -5983,7 +6279,12 @@ class Lowerer {
         robin_hood::unordered_map<std::string, bool> temp_columns;
         std::size_t temp_counter = 0;
 
-        auto make_temp = [&] -> std::string { return "_agg" + std::to_string(temp_counter++); };
+        robin_hood::unordered_set<std::string> temp_names;
+        auto make_temp = [&] -> std::string {
+            auto name = "_agg" + std::to_string(temp_counter++);
+            temp_names.insert(name);
+            return name;
+        };
 
         std::function<const IdentifierExpr*(const Expr&)> extract_column_ident;
         extract_column_ident = [&](const Expr& expr) -> const IdentifierExpr* {
@@ -6039,26 +6340,8 @@ class Lowerer {
                     .message = "non-aggregate column in aggregate expression: " + ident->name,
                 });
             }
-            if (const auto* literal = std::get_if<LiteralExpr>(&expr.node)) {
-                if (const auto* int_value = std::get_if<std::int64_t>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *int_value}};
-                }
-                if (const auto* double_value = std::get_if<double>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *double_value}};
-                }
-                if (const auto* str_value = std::get_if<std::string>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *str_value}};
-                }
-                if (const auto* dec_value = std::get_if<DecimalValue>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *dec_value}};
-                }
-                if (const auto* null_value = std::get_if<NullScalar>(&literal->value)) {
-                    return ir::Expr{.node = ir::Literal{.value = *null_value}};
-                }
-                return std::unexpected(LowerError{.message = "unsupported literal in expression"});
-            }
             if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
-                auto func = parse_agg_func(call->callee);
+                auto func = ir::aggregate_func(call->callee);
                 if (!func.has_value()) {
                     // Aggregate UDF: inline the body with parameters substituted
                     // by the argument expressions, then re-lower in this same
@@ -6138,7 +6421,6 @@ class Lowerer {
                         .func = ir::AggFunc::Sum,
                         .column = ir::ColumnRef{.name = flag},
                         .alias = alias,
-                        .is_count = true,
                     });
                     temp_columns[alias] = true;
                     return ir::Expr{.node = ir::ColumnRef{.name = alias}};
@@ -6235,7 +6517,7 @@ class Lowerer {
                 if (!temp_columns.contains(*column_name)) {
                     const auto same = std::ranges::find_if(aggs, [&](const ir::AggSpec& spec) {
                         return spec.func == func.value() && spec.column.name == *column_name &&
-                               !spec.column.lexical && spec.paired.name.empty() && !spec.is_count &&
+                               !spec.column.lexical && spec.paired.name.empty() &&
                                spec.param == 0.0 && temp_columns.contains(spec.alias);
                     });
                     if (same != aggs.end()) {
@@ -6250,29 +6532,8 @@ class Lowerer {
                 temp_columns[alias] = true;
                 return ir::Expr{.node = ir::ColumnRef{.name = alias}};
             }
-            if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-                auto left = lower_agg_expr(*binary->left);
-                if (!left.has_value()) {
-                    return std::unexpected(left.error());
-                }
-                auto right = lower_agg_expr(*binary->right);
-                if (!right.has_value()) {
-                    return std::unexpected(right.error());
-                }
-                auto op = to_arithmetic_op(binary->op);
-                if (!op.has_value()) {
-                    return std::unexpected(
-                        LowerError{.message = "unsupported binary operator in expression"});
-                }
-                ir::BinaryExpr bin{
-                    .op = op.value(),
-                    .left = ir::make_expr_ptr(std::move(left.value())),
-                    .right = ir::make_expr_ptr(std::move(right.value())),
-                };
-                return ir::Expr{.node = std::move(bin)};
-            }
-            if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
-                return lower_agg_expr(*group->expr);
+            if (auto structural = lower_structural(expr, lower_agg_expr)) {
+                return std::move(*structural);
             }
             return std::unexpected(LowerError{.message = "unsupported aggregate expression"});
         };
@@ -6289,7 +6550,7 @@ class Lowerer {
             }
 
             if (const auto* call = std::get_if<CallExpr>(&field.expr->node)) {
-                auto func = parse_agg_func(call->callee);
+                auto func = ir::aggregate_func(call->callee);
                 if (func.has_value()) {
                     if (call->callee == "count") {
                         if (call->args.size() > 1) {
@@ -6321,7 +6582,6 @@ class Lowerer {
                             .func = ir::AggFunc::Sum,
                             .column = ir::ColumnRef{.name = flag},
                             .alias = field.name,
-                            .is_count = true,
                         });
                         final_columns.push_back(field.name);
                         continue;
@@ -6453,6 +6713,11 @@ class Lowerer {
             node = std::move(preagg);
         }
 
+        // Provenance is recorded, not read off a spelling: a user's column
+        // may be named like a temporary.
+        for (auto& spec : aggs) {
+            spec.temporary = temp_names.contains(spec.alias);
+        }
         auto aggregate = builder_.aggregate(std::move(group_by), std::move(aggs));
         aggregate->add_child(std::move(node));
         node = std::move(aggregate);
@@ -6532,7 +6797,7 @@ class Lowerer {
 
     [[nodiscard]] auto expr_contains_builtin_aggregate(const Expr& expr) const -> bool {
         if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
-            if (parse_agg_func(call->callee).has_value()) {
+            if (ir::aggregate_func(call->callee).has_value()) {
                 return true;
             }
             // A call to a UDF recognised as an aggregate UDF should propagate
@@ -6542,20 +6807,12 @@ class Lowerer {
             if (aggregate_udf_body(call->callee) != nullptr) {
                 return true;
             }
-            return std::ranges::any_of(
-                call->args, [&](const auto& arg) { return expr_contains_builtin_aggregate(*arg); });
         }
-        if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-            return expr_contains_builtin_aggregate(*binary->left) ||
-                   expr_contains_builtin_aggregate(*binary->right);
-        }
-        if (const auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
-            return expr_contains_builtin_aggregate(*unary->expr);
-        }
-        if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
-            return expr_contains_builtin_aggregate(*group->expr);
-        }
-        return false;
+        bool found = false;
+        for_each_row_child(expr, [&](const Expr& child) {
+            found = found || expr_contains_builtin_aggregate(child);
+        });
+        return found;
     }
 
     /// Why a `select` + `by` with no aggregate field is an error: each field
@@ -6605,27 +6862,11 @@ class Lowerer {
     // place. Idempotent — a `rolling_*` callee is not itself an aggregate name —
     // so it is safe even if the same AST is lowered more than once.
     void rewrite_aggregates_to_rolling(Expr& expr) const {
-        if (auto* call = std::get_if<CallExpr>(&expr.node)) {
-            if (parse_agg_func(call->callee).has_value()) {
-                call->callee = "rolling_" + call->callee;
-            }
-            for (auto& arg : call->args) {
-                rewrite_aggregates_to_rolling(*arg);
-            }
-            return;
+        if (auto* call = std::get_if<CallExpr>(&expr.node);
+            call != nullptr && ir::aggregate_func(call->callee).has_value()) {
+            call->callee = "rolling_" + call->callee;
         }
-        if (auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-            rewrite_aggregates_to_rolling(*binary->left);
-            rewrite_aggregates_to_rolling(*binary->right);
-            return;
-        }
-        if (auto* unary = std::get_if<UnaryExpr>(&expr.node)) {
-            rewrite_aggregates_to_rolling(*unary->expr);
-            return;
-        }
-        if (auto* group = std::get_if<GroupExpr>(&expr.node)) {
-            rewrite_aggregates_to_rolling(*group->expr);
-        }
+        for_each_row_child(expr, [&](Expr& child) { rewrite_aggregates_to_rolling(child); });
     }
 
     /// `group_keys`: the `by` keys. Resample emits them (after the time index)
@@ -6636,7 +6877,12 @@ class Lowerer {
         LoweredAggList lowered;
         std::size_t temp_counter = 0;
 
-        auto make_temp = [&] -> std::string { return "_agg" + std::to_string(temp_counter++); };
+        robin_hood::unordered_set<std::string> temp_names;
+        auto make_temp = [&] -> std::string {
+            auto name = "_agg" + std::to_string(temp_counter++);
+            temp_names.insert(name);
+            return name;
+        };
 
         std::function<const IdentifierExpr*(const Expr&)> extract_column_ident;
         extract_column_ident = [&](const Expr& expr) -> const IdentifierExpr* {
@@ -6678,35 +6924,30 @@ class Lowerer {
 
         std::function<std::expected<ir::Expr, LowerError>(const Expr&)> lower_agg_expr;
         lower_agg_expr = [&](const Expr& expr) -> std::expected<ir::Expr, LowerError> {
-            if (std::holds_alternative<LiteralExpr>(expr.node)) {
-                return lower_expr_to_ir(expr);
-            }
-            if (const auto* group = std::get_if<GroupExpr>(&expr.node)) {
-                return lower_agg_expr(*group->expr);
-            }
-            if (const auto* binary = std::get_if<BinaryExpr>(&expr.node)) {
-                auto left = lower_agg_expr(*binary->left);
-                if (!left)
-                    return std::unexpected(left.error());
-                auto right = lower_agg_expr(*binary->right);
-                if (!right)
-                    return std::unexpected(right.error());
-                auto op = to_arithmetic_op(binary->op);
-                if (!op)
-                    return std::unexpected(LowerError{
-                        .message = "unsupported binary operator in resample expression"});
-                return ir::Expr{.node =
-                                    ir::BinaryExpr{.op = *op,
-                                                   .left = ir::make_expr_ptr(std::move(*left)),
-                                                   .right = ir::make_expr_ptr(std::move(*right))}};
+            if (auto structural = lower_structural(expr, lower_agg_expr)) {
+                return std::move(*structural);
             }
             const auto* call = std::get_if<CallExpr>(&expr.node);
-            if (call == nullptr || !parse_agg_func(call->callee).has_value()) {
-                return std::unexpected(
-                    LowerError{.message = "resample select: aggregate expressions may contain only "
-                                          "aggregate calls, arithmetic, and literals"});
+            if (call != nullptr && !ir::aggregate_func(call->callee).has_value() &&
+                call->named_args.empty()) {
+                // A scalar call over aggregate results (`coalesce(min(x), 0)`,
+                // which `default =` is): its arguments lowered here too.
+                ir::CallExpr lowered_call{.callee = call->callee, .args = {}, .named_args = {}};
+                for (const auto& arg : call->args) {
+                    auto lowered_arg = lower_agg_expr(*arg);
+                    if (!lowered_arg) {
+                        return std::unexpected(lowered_arg.error());
+                    }
+                    lowered_call.args.push_back(ir::make_expr_ptr(std::move(*lowered_arg)));
+                }
+                return ir::Expr{.node = std::move(lowered_call)};
             }
-            const auto func = *parse_agg_func(call->callee);
+            if (call == nullptr || !ir::aggregate_func(call->callee).has_value()) {
+                return std::unexpected(
+                    LowerError{.message = "resample select: each field must be an expression over "
+                                          "aggregate calls, scalar calls and literals"});
+            }
+            const auto func = *ir::aggregate_func(call->callee);
             const std::string alias = make_temp();
             if (call->callee == "count" && call->args.empty()) {
                 lowered.aggs.push_back(
@@ -6743,7 +6984,7 @@ class Lowerer {
             }
             lowered.final_columns.push_back(field.name);
             const auto* call = std::get_if<CallExpr>(&field.expr->node);
-            if (call == nullptr) {
+            if (call == nullptr || !ir::aggregate_func(call->callee).has_value()) {
                 auto expr = lower_agg_expr(*field.expr);
                 if (!expr)
                     return std::unexpected(expr.error());
@@ -6751,7 +6992,7 @@ class Lowerer {
                     ir::FieldSpec{.alias = field.name, .expr = std::move(*expr)});
                 continue;
             }
-            auto func = parse_agg_func(call->callee);
+            auto func = ir::aggregate_func(call->callee);
             if (!func.has_value()) {
                 return std::unexpected(LowerError{
                     .message = "resample select: unknown aggregate function: " + call->callee});
@@ -6775,10 +7016,8 @@ class Lowerer {
                 }
                 const std::string flag = make_temp();
                 lowered.preagg_updates.push_back(make_count_flag_field(ident->name, flag));
-                lowered.aggs.push_back(ir::AggSpec{.func = ir::AggFunc::Sum,
-                                                   .column = {.name = flag},
-                                                   .alias = field.name,
-                                                   .is_count = true});
+                lowered.aggs.push_back(ir::AggSpec{
+                    .func = ir::AggFunc::Sum, .column = {.name = flag}, .alias = field.name});
                 continue;
             }
             if (call->callee == "ewma") {
@@ -6855,6 +7094,9 @@ class Lowerer {
             lowered.aggs.push_back(ir::AggSpec{.func = func.value(),
                                                .column = {.name = std::move(column_name.value())},
                                                .alias = field.name});
+        }
+        for (auto& spec : lowered.aggs) {
+            spec.temporary = temp_names.contains(spec.alias);
         }
         return lowered;
     }
@@ -7050,296 +7292,6 @@ class Lowerer {
                            .paired = ir::ColumnRef{.name = std::move(*y)}};
     }
 
-    static auto parse_agg_func(std::string_view name) -> std::optional<ir::AggFunc> {
-        if (name == "sum") {
-            return ir::AggFunc::Sum;
-        }
-        if (name == "mean") {
-            return ir::AggFunc::Mean;
-        }
-        if (name == "min") {
-            return ir::AggFunc::Min;
-        }
-        if (name == "max") {
-            return ir::AggFunc::Max;
-        }
-        if (name == "sql_min") {
-            return ir::AggFunc::Min;  // NaN ranks highest, so SQL's min is min
-        }
-        if (name == "sql_max") {
-            return ir::AggFunc::SqlMax;
-        }
-        if (name == "count") {
-            return ir::AggFunc::Count;
-        }
-        if (name == "count_distinct") {
-            return ir::AggFunc::CountDistinct;
-        }
-        if (name == "first") {
-            return ir::AggFunc::First;
-        }
-        if (name == "last") {
-            return ir::AggFunc::Last;
-        }
-        if (name == "first_null") {
-            return ir::AggFunc::FirstNull;
-        }
-        if (name == "last_null") {
-            return ir::AggFunc::LastNull;
-        }
-        if (name == "median") {
-            return ir::AggFunc::Median;
-        }
-        if (name == "std") {
-            return ir::AggFunc::Stddev;
-        }
-        if (name == "ewma") {
-            return ir::AggFunc::Ewma;
-        }
-        if (name == "quantile") {
-            return ir::AggFunc::Quantile;
-        }
-        if (name == "skew") {
-            return ir::AggFunc::Skew;
-        }
-        if (name == "kurtosis") {
-            return ir::AggFunc::Kurtosis;
-        }
-        if (name == "cov") {
-            return ir::AggFunc::Cov;
-        }
-        if (name == "corr") {
-            return ir::AggFunc::Corr;
-        }
-        if (name == "corr_or_nan") {
-            return ir::AggFunc::CorrOrNan;
-        }
-        return std::nullopt;
-    }
-
-    auto clone_node(const ir::Node& node) -> ir::NodePtr {
-        const auto clone_tuple_fields = [&](const std::vector<ir::TupleFieldSpec>& tuple_fields) {
-            std::vector<ir::TupleFieldSpec> cloned;
-            cloned.reserve(tuple_fields.size());
-            for (const auto& tf : tuple_fields) {
-                cloned.push_back(ir::TupleFieldSpec{
-                    .aliases = tf.aliases,
-                    .source = tf.source ? clone_node(*tf.source) : nullptr,
-                });
-            }
-            return cloned;
-        };
-        const auto clone_construct_columns = [&](const std::vector<ir::ConstructColumn>& columns) {
-            std::vector<ir::ConstructColumn> cloned;
-            cloned.reserve(columns.size());
-            for (const auto& col : columns) {
-                ir::ConstructColumn cc;
-                cc.name = col.name;
-                cc.elements = col.elements;
-                cc.valid = col.valid;
-                if (col.expr_node) {
-                    cc.expr_node = clone_node(*col.expr_node);
-                }
-                cloned.push_back(std::move(cc));
-            }
-            return cloned;
-        };
-
-        ir::NodePtr clone;
-        switch (node.kind()) {
-            case ir::NodeKind::Scan: {
-                const auto& scan = ir::node_cast<ir::ScanNode>(node);
-                clone = builder_.scan(scan.source_name());
-                if (const auto& asc = scan.ascribed_schema(); asc.has_value()) {
-                    // Fusion (fuse_checked_ascriptions) folds a proven
-                    // ascription into the Scan itself; a clone that dropped it
-                    // would silently regress to the unfused, unproven schema.
-                    ir::node_cast<ir::ScanNode>(*clone).set_ascribed_schema(asc->fields, asc->open);
-                }
-                break;
-            }
-            case ir::NodeKind::Filter: {
-                const auto& filter = ir::node_cast<ir::FilterNode>(node);
-                clone = builder_.filter(filter.predicate());
-                break;
-            }
-            case ir::NodeKind::Project: {
-                const auto& project = ir::node_cast<ir::ProjectNode>(node);
-                clone = builder_.project(project.columns());
-                break;
-            }
-            case ir::NodeKind::Distinct: {
-                clone = builder_.distinct();
-                break;
-            }
-            case ir::NodeKind::Order: {
-                const auto& order = ir::node_cast<ir::OrderNode>(node);
-                clone = builder_.order(order.keys());
-                break;
-            }
-            case ir::NodeKind::Head: {
-                const auto& head = ir::node_cast<ir::HeadNode>(node);
-                clone = builder_.head(head.count_expr(), head.group_by());
-                break;
-            }
-            case ir::NodeKind::Tail: {
-                const auto& tail = ir::node_cast<ir::TailNode>(node);
-                clone = builder_.tail(tail.count_expr(), tail.group_by());
-                break;
-            }
-            case ir::NodeKind::Aggregate: {
-                const auto& agg = ir::node_cast<ir::AggregateNode>(node);
-                clone = builder_.aggregate(agg.group_by(), agg.aggregations());
-                break;
-            }
-            case ir::NodeKind::Update: {
-                const auto& update = ir::node_cast<ir::UpdateNode>(node);
-                clone = builder_.update(update.fields(), clone_tuple_fields(update.tuple_fields()),
-                                        update.group_by());
-                break;
-            }
-            case ir::NodeKind::Rename: {
-                const auto& rename = ir::node_cast<ir::RenameNode>(node);
-                clone = builder_.rename(rename.renames());
-                break;
-            }
-            case ir::NodeKind::Map: {
-                const auto& map_node = ir::node_cast<ir::MapNode>(node);
-                clone = builder_.map(map_node.fields());
-                break;
-            }
-            case ir::NodeKind::Window: {
-                const auto& window = ir::node_cast<ir::WindowNode>(node);
-                clone = builder_.window(window.duration(), window.select_only(), window.aligned());
-                break;
-            }
-            case ir::NodeKind::Resample: {
-                const auto& rs = ir::node_cast<ir::ResampleNode>(node);
-                clone = builder_.resample(rs.duration(), rs.group_by(), rs.aggregations());
-                break;
-            }
-            case ir::NodeKind::AsTimeframe: {
-                const auto& atf = ir::node_cast<ir::AsTimeframeNode>(node);
-                clone = builder_.as_timeframe(atf.column());
-                break;
-            }
-            case ir::NodeKind::Ascribe: {
-                const auto& asc = ir::node_cast<ir::AscribeNode>(node);
-                clone = builder_.ascribe(asc.schema(), asc.open(), asc.narrows());
-                break;
-            }
-            case ir::NodeKind::Columns: {
-                clone = builder_.columns();
-                break;
-            }
-            case ir::NodeKind::ExternCall: {
-                const auto& ec = ir::node_cast<ir::ExternCallNode>(node);
-                clone = builder_.extern_call(ec.callee(), ec.args());
-                break;
-            }
-            case ir::NodeKind::Join: {
-                const auto& join = ir::node_cast<ir::JoinNode>(node);
-                std::optional<ir::Expr> pred_clone = join.predicate();
-                clone =
-                    builder_.join(join.kind(), join.keys(), std::move(pred_clone), join.suffix(),
-                                  join.null_match(), join.expect(), join.take(), join.asof());
-                break;
-            }
-            case ir::NodeKind::Melt: {
-                const auto& mn = ir::node_cast<ir::MeltNode>(node);
-                clone = builder_.melt(mn.id_columns(), mn.measure_columns());
-                break;
-            }
-            case ir::NodeKind::Dcast: {
-                const auto& dn = ir::node_cast<ir::DcastNode>(node);
-                clone = builder_.dcast(dn.pivot_column(), dn.value_column(), dn.row_keys());
-                break;
-            }
-            case ir::NodeKind::Cov: {
-                clone = builder_.cov();
-                break;
-            }
-            case ir::NodeKind::Corr: {
-                clone = builder_.corr();
-                break;
-            }
-            case ir::NodeKind::Transpose: {
-                clone = builder_.transpose();
-                break;
-            }
-            case ir::NodeKind::Matmul: {
-                clone = builder_.matmul();
-                break;
-            }
-            case ir::NodeKind::Rbind: {
-                clone = builder_.rbind();
-                break;
-            }
-            case ir::NodeKind::Model: {
-                const auto& mn = ir::node_cast<ir::ModelNode>(node);
-                clone = builder_.model(mn.formula(), mn.method(),
-                                       std::vector<ir::ModelParamSpec>(mn.params()));
-                break;
-            }
-            case ir::NodeKind::Construct: {
-                // `Table(n)` keeps its count in `row_count` with NO columns, so
-                // rebuilding one from its columns alone produces an empty frame
-                // rather than an n-row one. A `let` is inlined by cloning, so
-                // `let t = Table(3)[update { k = 7 }]` lost its three rows.
-                const auto& cn = ir::node_cast<ir::ConstructNode>(node);
-                clone = cn.row_count().has_value()
-                            ? builder_.construct_rows(*cn.row_count())
-                            : builder_.construct(clone_construct_columns(cn.columns()));
-                break;
-            }
-            case ir::NodeKind::Stream: {
-                const auto& stream = ir::node_cast<ir::StreamNode>(node);
-                clone = builder_.stream(stream.source_callee(), stream.source_args(),
-                                        stream.sink_callee(), stream.sink_args(),
-                                        stream.stream_kind(), stream.bucket_duration());
-                break;
-            }
-            case ir::NodeKind::Program: {
-                const auto& prog = ir::node_cast<ir::ProgramNode>(node);
-                std::vector<ir::NodePtr> preamble;
-                preamble.reserve(prog.preamble().size());
-                for (const auto& preamble_node : prog.preamble()) {
-                    preamble.push_back(preamble_node ? clone_node(*preamble_node) : nullptr);
-                }
-                clone = builder_.program(std::move(preamble), clone_node(prog.main_node()));
-                break;
-            }
-            case ir::NodeKind::FilterHead: {
-                const auto& fh = ir::node_cast<ir::FilterHeadNode>(node);
-                clone = builder_.filter_head(fh.predicate(), fh.count());
-                break;
-            }
-            case ir::NodeKind::FilterTail: {
-                const auto& ft = ir::node_cast<ir::FilterTailNode>(node);
-                clone = builder_.filter_tail(ft.predicate(), ft.count());
-                break;
-            }
-            case ir::NodeKind::TopK: {
-                const auto& topk = ir::node_cast<ir::TopKNode>(node);
-                clone =
-                    builder_.top_k(topk.keys(), topk.count(), topk.group_by(), topk.keep_mode());
-                break;
-            }
-        }
-
-        if (!clone) {
-            return nullptr;
-        }
-        for (const auto& child : node.children()) {
-            if (!child) {
-                clone->add_child(nullptr);
-                continue;
-            }
-            clone->add_child(clone_node(*child));
-        }
-        return clone;
-    }
-
     /// Recursively walk an IR tree and return true if any node has the given kind.
     static auto contains_node_kind(const ir::Node& node, ir::NodeKind target) -> bool {
         if (node.kind() == target) {
@@ -7476,6 +7428,12 @@ class Lowerer {
     std::vector<ir::NodePtr> preamble_calls_;
     std::vector<std::size_t> preamble_positions_;
     std::vector<std::optional<CallBind>> preamble_binds_;
+    /// Table expressions a later statement replaced as the script's value.
+    std::vector<ir::NodePtr> discarded_exprs_;
+    /// The program's statements whose value is a scalar (`lower_script`'s
+    /// `scalar_statements`), and whether the last one is.
+    robin_hood::unordered_set<std::size_t> scalar_statements_;
+    bool scalar_value_ = false;
     std::size_t synthetic_counter_ = 0;
     std::optional<ResourceFunctions> resource_functions_;
     /// Names bound to a fitted model (`let m = df[model { ... }]`), as of the
@@ -7553,11 +7511,14 @@ auto lower(const Program& program) -> LowerResult {
     ir::OptimizationStats optimization_stats;
     auto optimized =
         ir::optimize_plan(std::move(*lowered), optimization_context, &optimization_stats);
+    // The program's plan is its result, collected whole by the interpreter.
+    ir::mark_poison_carrying(*optimized);
     return optimized;
 }
 
 auto lower_script(const Program& program, const ir::SourceSchemas& reader_schemas,
-                  std::span<const Program* const> prelude) -> ScriptPlanResult {
+                  std::span<const Program* const> prelude, bool assume_unknown_present,
+                  std::span<const std::size_t> scalar_statements) -> ScriptPlanResult {
     auto effects = analyze_effects(program);
     if (!effects.has_value()) {
         return std::unexpected(LowerError{.message = effects.error().format()});
@@ -7578,6 +7539,7 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
             lowerer.collect_declaration(stmt);
         }
     }
+    lowerer.set_scalar_statements(scalar_statements);
     auto lowered = lowerer.lower_script(program);
     if (!lowered.has_value()) {
         return lowered;
@@ -7599,6 +7561,67 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
     // TopK heap-select, and no other canonicalize rewrite reached it either.
     const auto optimization_context = build_optimization_context(*effects);
     ir::OptimizationStats optimization_stats;
+    // Partial calls without a fallback, on the plans as lowered (the
+    // optimizer's fusions hide the `coalesce` a default became). Any is an
+    // error, reported together after every plan has been checked.
+    std::vector<std::string> unanswered;
+    // One script's plans in the order it runs them: each shared binding sees
+    // the schemas of those before it, then the sinks, the statements a
+    // compiled program does not give (checked, not run), and the value.
+    const auto lint_script = [&](const ScriptPlan& script, ir::SourceSchemas schemas) {
+        const auto warn_with = [&](const ir::Node& plan) {
+            for (auto& warning : ir::calls_without_answer(plan, schemas, assume_unknown_present)) {
+                unanswered.push_back(std::move(warning));
+            }
+        };
+        for (const auto& shared : script.shared_bindings) {
+            if (shared.plan != nullptr) {
+                warn_with(*shared.plan);
+                schemas.insert_or_assign(shared.name, ir::infer_schema(*shared.plan, schemas));
+            }
+        }
+        for (const auto& sink : script.sinks) {
+            if (sink.input != nullptr) {
+                warn_with(*sink.input);
+            }
+        }
+        for (const auto& plan : script.discarded) {
+            if (plan != nullptr) {
+                warn_with(*plan);
+            }
+        }
+        for (const auto* plan : {script.result.get(), script.return_call.get()}) {
+            if (plan != nullptr) {
+                warn_with(*plan);
+            }
+        }
+    };
+    // Observed facts (a footer's null counts) are erased before any binding's
+    // schema is derived from them: acceptance rests on declarations alone.
+    const auto declared_schemas = ir::declared_facts(source_schemas);
+    lint_script(*lowered, declared_schemas);
+    lowered->discarded.clear();
+    // A resource `fn` body is a script of its own: it sees the program's
+    // sources, and its parameters are unknown (so maybe null).
+    for (const auto& function : lowered->functions) {
+        if (function != nullptr) {
+            // A parameter shadows a source of the same name: the caller's
+            // table is not the program's, so no schema or row count of the
+            // source may prove anything about it.
+            auto visible = declared_schemas;
+            for (const auto& param : function->decl->params) {
+                visible.erase(param.name);
+            }
+            lint_script(function->body, std::move(visible));
+        }
+    }
+    if (!unanswered.empty()) {
+        std::string message;
+        for (const auto& line : unanswered) {
+            message += (message.empty() ? "" : "\n") + line;
+        }
+        return std::unexpected(LowerError{.message = std::move(message), .no_answer = true});
+    }
     for (auto& shared : lowered->shared_bindings) {
         if (auto err = ir::check_column_refs(*shared.plan, source_schemas)) {
             return std::unexpected(LowerError{.message = *err});
@@ -7645,7 +7668,91 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
 
     lowered->result =
         ir::optimize_plan(std::move(lowered->result), optimization_context, &optimization_stats);
+    // Last, on the plan as it will run: the result is collected whole, so its
+    // fields may keep their poison up to there when nothing between reads it.
+    ir::mark_poison_carrying(*lowered->result);
     return lowered;
+}
+
+namespace {
+
+/// Calls `on_read(at, conditional)` for each `scalar(...)` read of `expr`, in
+/// evaluation order (`scalar_reads`). `E` is `Expr` or `const Expr`.
+template <typename E, typename OnRead>
+void walk_scalar_reads(E& expr, bool conditional, const OnRead& on_read) {
+    const auto walk = [&](auto& ptr, bool cond) {
+        if (ptr != nullptr) {
+            walk_scalar_reads(*ptr, cond, on_read);
+        }
+    };
+    // Before the visit: a read may replace the node it is.
+    if (const auto* call = std::get_if<CallExpr>(&expr.node);
+        call != nullptr && call->callee == "scalar") {
+        on_read(expr, conditional);
+        return;
+    }
+    std::visit(
+        [&](auto& node) {
+            using N = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<N, CallExpr>) {
+                // `fill_null(x, v)` reads `v` only where `x` is null, as
+                // `coalesce` reads its later arguments.
+                const bool lazy_tail = node.callee == "coalesce" ||
+                                       (node.callee == "fill_null" && node.args.size() == 2);
+                for (std::size_t i = 0; i < node.args.size(); ++i) {
+                    walk(node.args[i], conditional || (lazy_tail && i > 0));
+                }
+                for (auto& named : node.named_args) {
+                    walk(named.value, conditional);
+                }
+            } else if constexpr (std::is_same_v<N, BinaryExpr>) {
+                walk(node.left, conditional);
+                walk(node.right,
+                     conditional || node.op == BinaryOp::And || node.op == BinaryOp::Or);
+            } else if constexpr (std::is_same_v<N, UnaryExpr> || std::is_same_v<N, GroupExpr>) {
+                walk(node.expr, conditional);
+            } else if constexpr (std::is_same_v<N, CaseExpr>) {
+                walk(node.selector, conditional);
+                bool reached = conditional;
+                for (auto& arm : node.arms) {
+                    walk(arm.condition, reached);
+                    // Every arm after the first condition may not be reached.
+                    reached = true;
+                    walk(arm.value, true);
+                }
+                walk(node.else_value, true);
+            }
+        },
+        expr.node);
+}
+
+}  // namespace
+
+auto scalar_reads(const Expr& value) -> std::vector<ScalarRead> {
+    std::vector<ScalarRead> reads;
+    walk_scalar_reads(value, false, [&](const Expr& at, bool conditional) {
+        reads.push_back(
+            ScalarRead{.call = &std::get<CallExpr>(at.node), .conditional = conditional});
+    });
+    return reads;
+}
+
+auto scalar_read_tables(Expr& value) -> std::vector<Expr*> {
+    std::vector<Expr*> tables;
+    walk_scalar_reads(value, false, [&](Expr& at, bool) {
+        auto& call = std::get<CallExpr>(at.node);
+        tables.push_back(call.args.empty() ? nullptr : call.args.front().get());
+    });
+    return tables;
+}
+
+auto replace_scalar_reads(const Expr& value, std::span<const std::string> names) -> ExprPtr {
+    auto copy = clone_expr(value);
+    std::size_t next = 0;
+    walk_scalar_reads(*copy, false, [&](Expr& at, bool) {
+        at.node = IdentifierExpr{.name = names[next++], .lexical = true};
+    });
+    return copy;
 }
 
 auto is_builtin_enum_parameter(std::string_view callee, std::size_t index) -> bool {

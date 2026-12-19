@@ -1,0 +1,6 @@
+// panic_guarded_update_untouched with the poisoned row filtered away: `y`
+// and `z` carry its poison through the guarded update to the filter.
+let t = Table { x = [1, 2, 3] };
+let s = t[update { y = case { x == 2 => panic("bad"), else => x } }];
+
+s[where x > 0 update { z = y }][filter x != 2][select { a = coalesce(y, 99), z }];

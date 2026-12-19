@@ -1,0 +1,5 @@
+// An unguarded update's fields run in order: a field reads a column a
+// field before it adds, and one it replaced (with its new type).
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+t[update { y = x * 2, z = y + 1, x = Float64(x) / 2, w = x + 1, c = cumsum(y), d = lag(c, 1, default = 0) }]
+    [select { z, w, d }];

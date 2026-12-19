@@ -1,0 +1,7 @@
+// panic_resample_consumer keeping bucket [2ns, 4ns) and the later ones: lag on
+// [4ns, 6ns) reads the poisoned `s` of [2ns, 4ns).
+let t = as_timeframe(Table { ts = [1, 2, 3, 4, 5, 6], x = [1, 2, 3, 4, 5, 6] }, "ts")
+    [update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }];
+
+t[resample 2ns, select { s = sum(r), n = min(x) }][filter n >= 2]
+    [update { k = lag(s, 1, default = 0) + 1 }][select { k }];

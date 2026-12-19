@@ -1,0 +1,5 @@
+// rank in a filter ranks every row of the filter's input, not the rows it
+// keeps, alone and inside a conjunction.
+let t = Table { g = [1, 2, 1, 2, 1], x = [5, 3, 1, 4, 2] };
+t[filter rank(x) > 3];
+t[filter rank(x) <= 3 && g == 1][order { x asc }];

@@ -1,0 +1,5 @@
+// As panic_grouped_update_untaken_arm, with `s` projected away: the earlier
+// field `y` carries its poison to the filter rather than being collected
+// before the update because the aggregate reads it.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3], y = [1, 2, 3] };
+t[update { y = case { x == 2 => panic("grouped y"), else => x * 10 }, s = sum(case { x == 2 => 0, else => y }) }, by g][filter x != 2][select { x }][order { x asc }];

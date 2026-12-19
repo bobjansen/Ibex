@@ -1,0 +1,5 @@
+// A guarded window update (SPEC.md 5.3): the rolling sum reads every row of
+// its frame, the rejected ones included; only the rows the guard selects
+// are assigned, the others get null.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] }, "ts");
+t[window 2ns, where x > 1 update { s = rolling_sum(x) * 2 + lag(x, 1, default = 0), y = x }];

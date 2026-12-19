@@ -1,0 +1,5 @@
+// A grouped window lays its rows out one group at a time, the groups in the
+// order they first appear (g = 2 first here), not sorted by key: a later
+// `order { g asc }` must still sort them.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] }, "ts");
+t[window 2ns, update { s = sum(x) }, by g][order { g asc }];

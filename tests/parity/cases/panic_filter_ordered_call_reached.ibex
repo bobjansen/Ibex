@@ -1,0 +1,5 @@
+// cumsum(y) is poisoned from x == 2 on; a filter that keeps only x == 1
+// drops what it cannot decide.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter cumsum(y) > 0][filter x == 1][select { x }];

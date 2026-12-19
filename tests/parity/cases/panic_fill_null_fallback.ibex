@@ -1,0 +1,8 @@
+// fill_null reads its fallback only where its value is null, as coalesce
+// reads its second argument (SPEC.md 2.7, "Propagation"): row x == 2 uses
+// the poisoned fallback, which the filter drops; row x == 4's fallback is
+// poisoned too, but n is not null there, so it is unused.
+let t = Table { x = [1, 2, 3, 4], n = [null, null, 3, 4] };
+
+t[update { y = fill_null(n, case { x == 2 || x == 4 => panic("fallback"), else => 0 - x }) }]
+ [filter x != 2];

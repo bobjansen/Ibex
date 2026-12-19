@@ -1,0 +1,5 @@
+// As panic_update_by_key_overwritten, with the fields after the key
+// reading its new value, still within the groups the update was entered with.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+t[update { x = case { x == 99 => panic("never"), else => x } }]
+    [update { g = 0 * g + 10, s = sum(x) + g }, by g][select { g, s }];

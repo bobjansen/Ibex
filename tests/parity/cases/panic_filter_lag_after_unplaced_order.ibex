@@ -1,0 +1,6 @@
+// A sort on a key poisoned on one row puts that row first, its place
+// unknown. A lag after the sort reads where it is, so the query fails,
+// though the row itself reads the default and is dropped.
+let t = Table { x = [3, 1, 2, 4], y = [4, 3, 2, 1] };
+t[update { y = case { x == 2 => panic("p"), else => y } }][order { y }]
+    [filter lag(x, 1, default = 99) < x][select { x }];

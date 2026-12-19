@@ -1,0 +1,4 @@
+// A guarded update's fields read the input as it arrived: w reads the old
+// x and sums it over the whole group.
+let t = Table { g = [1, 2, 1, 2], x = [1, 2, 3, 4] };
+t[where x > 1 update { x = x * 10, w = x + sum(x) }, by g][order { w asc }];

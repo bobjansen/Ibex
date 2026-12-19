@@ -25,6 +25,17 @@ auto all_present(const SchemaInfo& input, const Operands&... operands) -> Nullab
     return result;
 }
 
+/// A float column or literal: a `%` with one is `fmod`, never null.
+auto float_operand(const Expr& operand, const SchemaInfo& input) -> bool {
+    if (const auto* literal = std::get_if<Literal>(&operand.node)) {
+        return std::holds_alternative<double>(literal->value);
+    }
+    const auto* ref = std::get_if<ColumnRef>(&operand.node);
+    const auto* field = ref != nullptr && !ref->lexical ? input.find(ref->name) : nullptr;
+    return field != nullptr && field->type.has_value() &&
+           (*field->type == ColumnType::Float64 || *field->type == ColumnType::Float32);
+}
+
 }  // namespace
 
 auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability {
@@ -59,13 +70,27 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
                                          : left;
     }
     if (const auto* bin = std::get_if<BinaryExpr>(&expr.node)) {
-        // Including Div: integer division by zero is an error and float
-        // division yields an infinity, so neither manufactures a null.
+        // `/` is a float division (an infinity, never a null). An integer `%`
+        // is null where its divisor is 0 (SPEC.md §3, Arithmetic Type Rules); a float one is
+        // `fmod`, never null.
+        if (bin->op == ArithmeticOp::Mod && !divisor_never_zero(*bin->right) &&
+            !float_operand(*bin->left, input) && !float_operand(*bin->right, input)) {
+            return Nullability::Maybe;
+        }
         return all_present(input, bin->left, bin->right);
     }
     if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
         if (call->callee == "__null") {
             return Nullability::Maybe;
+        }
+        // Registered as introducing nulls for a zero divisor: present when the
+        // divisor is a non-zero literal and both arguments are present.
+        if ((call->callee == "floordiv" || call->callee == "floormod") && call->args.size() == 2 &&
+            call->args[1] != nullptr && divisor_never_zero(*call->args[1])) {
+            return all_present(input, call->args[0], call->args[1]);
+        }
+        if (is_panic_call(expr)) {
+            return Nullability::Never;  // it yields no value at all, null or not
         }
         if (call->callee == "__case") {
             // Any nullable value arm (including explicit NULL) may be selected.
@@ -74,7 +99,19 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
                     return Nullability::Maybe;
                 }
             }
-            return Nullability::Never;
+            // The final else value follows the condition/value pairs.
+            return call->args.empty() ? Nullability::Maybe
+                                      : expr_nullability(*call->args.back(), input);
+        }
+        if (fn_kind(call->callee) == FnKind::Generator) {
+            // `rand_*`, `seq` and `rep` draw or tile values and never make a
+            // null of their own, so they are present when their arguments are
+            // (`rep` over a column with nulls repeats them).
+            Nullability result = Nullability::Never;
+            for (const auto& arg : call->args) {
+                result = weaker(result, expr_nullability(*arg, input));
+            }
+            return result;
         }
         // The registry is the authority on what a built-in does to nulls; this
         // pass only turns its answer into a lattice value. `nullopt` is an
@@ -108,10 +145,18 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
 }
 
 auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) -> Nullability {
-    if (agg.func == AggFunc::Count || agg.func == AggFunc::CountDistinct) {
-        // A count. Nothing it reads can make it absent, and a group with no
-        // present values counts zero rather than null.
+    if (agg.func == AggFunc::Count || agg.func == AggFunc::CountDistinct ||
+        agg.func == AggFunc::Sum) {
+        // A count or a sum. Nothing it reads can make it absent: a group with
+        // no present values counts, and sums to, zero rather than null.
         return Nullability::Never;
+    }
+    if (agg.func == AggFunc::SumOrNull) {
+        if (!grouped) {
+            return Nullability::Maybe;  // the input may be empty
+        }
+        const auto* field = input.find(agg.column.name);
+        return field == nullptr || field->may_be_null() ? Nullability::Maybe : Nullability::Never;
     }
     if (!grouped) {
         return Nullability::Maybe;
@@ -121,7 +166,6 @@ auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) 
         return Nullability::Maybe;
     }
     switch (agg.func) {
-        case AggFunc::Sum:
         case AggFunc::Min:
         case AggFunc::Max:
         case AggFunc::First:
@@ -147,6 +191,8 @@ auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) 
             return Nullability::Maybe;
         case AggFunc::Count:
         case AggFunc::CountDistinct:
+        case AggFunc::Sum:
+        case AggFunc::SumOrNull:
             break;  // handled above
     }
     return Nullability::Maybe;

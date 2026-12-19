@@ -14,8 +14,14 @@
 
 import "csv";
 
-let ohlcv = csv::read("examples/data/ohlcv.csv");
-let fund   = csv::read("examples/data/fundamentals.csv");
+let ohlcv = csv::read("examples/data/ohlcv.csv") as {
+    symbol: String, sector: String, date: String,
+    open: Float64, high: Float64, low: Float64, close: Float64, volume: Int64
+};
+let fund = csv::read("examples/data/fundamentals.csv") as {
+    symbol: String, market_cap_bn: Float64, beta: Float64,
+    pe_ratio: Float64, div_yield: Float64, analyst_rating: Float64
+};
 
 // ── 1. Enrich every row: daily return, intraday range, notional traded ────────
 let daily = ohlcv[update {

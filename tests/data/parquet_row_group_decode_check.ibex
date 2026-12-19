@@ -35,8 +35,8 @@ parquet::read("tests/data/parquet_row_group_decode_out.parquet")[
     select {
         rows = count(),
         k_total = sum(k),
-        k_lo = min(k),
-        k_hi = max(k),
+        k_lo = min(k, default = null),
+        k_hi = max(k, default = null),
         d_total = sum(d),
         day_first = sum(Int64(day == date"1994-01-01")),
         day_last = sum(Int64(day == date"1996-12-31")),

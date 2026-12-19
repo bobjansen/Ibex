@@ -129,6 +129,7 @@ auto chunked_agg_valid(ir::AggFunc func, const AggSlotCore& slot) -> bool {
         case ir::AggFunc::Mean:
             return slot.count > 0;
         case ir::AggFunc::Sum:
+        case ir::AggFunc::SumOrNull:
         case ir::AggFunc::Min:
         case ir::AggFunc::Max:
         case ir::AggFunc::First:
@@ -150,6 +151,7 @@ auto chunked_agg_valid(ir::AggFunc func, const AggSlotCore& slot) -> bool {
 auto chunked_agg_tracks_validity(ir::AggFunc func) -> bool {
     switch (func) {
         case ir::AggFunc::Sum:
+        case ir::AggFunc::SumOrNull:
         case ir::AggFunc::Mean:
         case ir::AggFunc::Min:
         case ir::AggFunc::Max:
@@ -1905,12 +1907,15 @@ class HashAggregateState final {
             const Task& task = tasks[t];
             const std::size_t c = task.column;
             if (task.validity) {
-                std::optional<ValidityBitmap> validity = parts[0].columns[c].validity;
+                for (const auto& part : parts) {
+                    part.columns[c].validity.expect_unpoisoned();
+                }
+                std::optional<ValidityBitmap> validity = parts[0].columns[c].validity.validity();
                 for (std::size_t p = 1; p < parts.size(); ++p) {
                     materialize_append_validity(validity, offsets[p], parts[p].columns[c].validity,
                                                 offsets[p + 1] - offsets[p]);
                 }
-                columns[c].validity = std::move(validity);
+                columns[c].validity = Nullness::fresh(std::move(validity));
                 return;
             }
             if (task.part != SIZE_MAX) {
@@ -7996,7 +8001,8 @@ class HashAggregateState final {
                     auto [column, validity] =
                         gather_entry_with_nulls(*agg_entries[a], idx.data(), n, std::nullopt);
                     block.values[a].column = std::make_shared<ColumnValue>(std::move(column));
-                    block.values[a].validity = std::move(validity);
+                    block.values[a].validity =
+                        Nullness::rebuilt_from(agg_entries[a]->validity, std::move(validity));
                 }
             });
             fan(n_ranges, [&](std::size_t r) {
@@ -8385,6 +8391,7 @@ class HashAggregateState final {
         };
         switch (func) {
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
                 for (std::size_t row = begin; row < end; ++row) {
                     if constexpr (HasNulls) {
                         if (!(*validity)[row])
@@ -8495,6 +8502,7 @@ class HashAggregateState final {
         };
         switch (func) {
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
                 for (std::size_t row = begin; row < end; ++row) {
                     if constexpr (HasNulls) {
                         if (!(*validity)[row])
@@ -9145,6 +9153,7 @@ class HashAggregateState final {
                 const double* data = std::get<Column<double>>(std::as_const(*entry.column)).data();
                 switch (func) {
                     case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull:
                         // has_value must track "saw a non-null value", not
                         // "the range was non-empty": sum over an all-null
                         // column is NULL, not 0.
@@ -9209,6 +9218,7 @@ class HashAggregateState final {
                     [&](const auto* data) {
                         switch (func) {
                             case ir::AggFunc::Sum:
+                            case ir::AggFunc::SumOrNull:
                                 each([&](std::size_t r) {
                                     slot.int_value += data[r];
                                     slot.mark_present();
@@ -9486,6 +9496,7 @@ class HashAggregateState final {
             case ir::AggFunc::Kurtosis:
                 return EmitSlot::F64;
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
                 return kind == ExprType::Double ? EmitSlot::F64 : EmitSlot::I64;
             case ir::AggFunc::Min:
             case ir::AggFunc::Max:
@@ -9599,6 +9610,7 @@ class HashAggregateState final {
                     column = Column<double>{};
                     break;
                 case ir::AggFunc::Sum:
+                case ir::AggFunc::SumOrNull:
                     if (plan_[i].kind == ExprType::Double) {
                         column = Column<double>{};
                     } else {
@@ -9971,6 +9983,7 @@ class HashAggregateState final {
                                      : slot.double_value / static_cast<double>(slot.count));
                         break;
                     case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull:
                         if (plan_[i].kind == ExprType::Double) {
                             put_d(g, slot.double_value);
                         } else {
@@ -10109,13 +10122,14 @@ class HashAggregateState final {
                 has_null = !bits[r];
             }
             if (has_null) {
-                out.columns[group_by_->size() + i].validity = std::move(agg_validity[i]);
+                out.columns[group_by_->size() + i].validity =
+                    Nullness::fresh(std::move(agg_validity[i]));
             }
         }
 
         for (std::size_t ci = 0; ci < group_by_->size() && ci < kMaxKeyColumns; ++ci) {
             if ((any_null_keys & (std::uint64_t{1} << ci)) != 0) {
-                out.columns[ci].validity = std::move(key_validity[ci]);
+                out.columns[ci].validity = Nullness::fresh(std::move(key_validity[ci]));
             }
         }
 
@@ -10707,7 +10721,8 @@ class DecimalAwareAggregateOperator final : public Operator {
             return false;
         }
         const auto& agg = aggregations_->front();
-        if (agg.func != ir::AggFunc::Sum && agg.func != ir::AggFunc::Mean) {
+        if (agg.func != ir::AggFunc::Sum && agg.func != ir::AggFunc::SumOrNull &&
+            agg.func != ir::AggFunc::Mean) {
             return false;
         }
         return std::ranges::any_of(chunk.columns, [&](const ColumnEntry& column) {
@@ -10764,7 +10779,7 @@ class DecimalAwareAggregateOperator final : public Operator {
         }
         const DecimalType type = input_type.value_or(DecimalType{});
         Table output;
-        if (agg.func == ir::AggFunc::Sum) {
+        if (agg.func == ir::AggFunc::Sum || agg.func == ir::AggFunc::SumOrNull) {
             Column<Decimal> result = make_decimal_column(decimal::sum_result_type(type));
             result.push_back(Decimal{sum});
             std::optional<ValidityBitmap> validity;
@@ -10772,7 +10787,7 @@ class DecimalAwareAggregateOperator final : public Operator {
                 validity.emplace(1, false);
             }
             output.add_column(agg.alias, ColumnValue{std::move(result)});
-            output.columns.back().validity = std::move(validity);
+            output.columns.back().validity = Nullness::fresh(std::move(validity));
         } else {
             Column<double> result;
             result.push_back(
@@ -10782,7 +10797,7 @@ class DecimalAwareAggregateOperator final : public Operator {
                 validity.emplace(1, false);
             }
             output.add_column(agg.alias, ColumnValue{std::move(result)});
-            output.columns.back().validity = std::move(validity);
+            output.columns.back().validity = Nullness::fresh(std::move(validity));
         }
         return table_to_chunk(std::move(output));
     }
@@ -11274,6 +11289,7 @@ class ChunkedSortedAggregateOperator final : public Operator {
         const auto valid = [&](std::size_t row) { return !has_nulls || (*entry.validity)[row]; };
         switch (func) {
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
                 for (std::size_t row = start; row < end; ++row) {
                     if (!valid(row)) {
                         continue;
@@ -11380,7 +11396,7 @@ class ChunkedSortedAggregateOperator final : public Operator {
             append_scalar(*out_columns_[i].column, open_key_[i]);
             auto& validity = out_columns_[i].validity;
             if (open_key_null_[i] && !validity.has_value()) {
-                validity = ValidityBitmap(pending_rows_, true);
+                validity = Nullness::fresh(ValidityBitmap(pending_rows_, true));
             }
             if (validity.has_value()) {
                 validity->push_back(!open_key_null_[i]);
@@ -11441,7 +11457,8 @@ class ChunkedSortedAggregateOperator final : public Operator {
                 }
             }
             if (has_null) {
-                out_columns_[group_by_->size() + i].validity = std::move(out_validity_[i]);
+                out_columns_[group_by_->size() + i].validity =
+                    Nullness::fresh(std::move(out_validity_[i]));
             }
         }
         Chunk out;

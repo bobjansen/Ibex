@@ -4,6 +4,7 @@
 #include <ibex/core/column.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
+#include <ibex/runtime/poison.hpp>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -89,4 +90,21 @@ TEST_CASE(":head of a lazy source decodes only the leading unit", "[repl][lazy]"
     // Asked for the three leading rows (a Parquet reader then reads only the
     // row group they lie in), never for the whole source.
     CHECK(*decoded == std::vector<std::size_t>{3});
+}
+
+TEST_CASE(":schema and :head name a column that holds poison", "[repl][poison]") {
+    ibex::runtime::ColumnEntry clean;
+    CHECK(ibex::repl::detail::poison_note(clean).empty());
+
+    ibex::runtime::ColumnEntry one;
+    one.validity.poison =
+        ibex::runtime::poison::make(ibex::runtime::PoisonSet{.rows = {4}, .sites = {0}});
+    CHECK(ibex::repl::detail::poison_note(one) ==
+          "1 poisoned row (first at row 4): reading it fails the query");
+
+    ibex::runtime::ColumnEntry several;
+    several.validity.poison =
+        ibex::runtime::poison::make(ibex::runtime::PoisonSet{.rows = {2, 7}, .sites = {0, 0}});
+    CHECK(ibex::repl::detail::poison_note(several) ==
+          "2 poisoned rows (first at row 2): reading them fails the query");
 }

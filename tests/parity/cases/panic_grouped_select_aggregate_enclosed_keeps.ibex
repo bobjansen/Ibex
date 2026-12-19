@@ -1,0 +1,4 @@
+// Group 1's result reads its poisoned sum.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }
+    [update { y = case { x == 2 => panic("enclosed y"), else => x * 10 } }];
+t[select { s = sum(y) > 0 }, by g];

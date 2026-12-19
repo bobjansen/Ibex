@@ -1,0 +1,6 @@
+// A nested rank and an aggregate in one field: each is a stage over every
+// row, then the sum of their columns. Ran whole, the aggregate evaluator
+// met the rank and failed unless poison optimizations were off.
+let t = Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+
+t[update { s = rank(x) + sum(x) }];

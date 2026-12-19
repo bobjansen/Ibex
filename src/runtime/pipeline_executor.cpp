@@ -59,6 +59,7 @@
 #include <ibex/runtime/morsel.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
@@ -1264,7 +1265,6 @@ class TwoPhaseFilterOperator final : public Operator {
         return std::optional<Chunk>{table_to_chunk(std::move(table.value()), ChunkIdentity{})};
     }
 
-   private:
     [[nodiscard]] auto run() -> std::expected<Table, std::string> {
         const std::size_t n_cols = layout_.output.columns.size();
         const bool has_strings = std::ranges::any_of(layout_.src_of_dst, [&](std::size_t src) {
@@ -1305,6 +1305,19 @@ class TwoPhaseFilterOperator final : public Operator {
             failure.has_value()) {
             return std::unexpected(std::move(*failure));
         }
+        // The rows' own state, kept with them: each morsel's at its offset.
+        if (!input_->row_state.empty()) {
+            std::vector<row_state::Part> parts;
+            parts.reserve(selections_.size());
+            for (std::size_t m = 0; m < selections_.size(); ++m) {
+                const auto range = morsel_range(m);
+                parts.push_back({.offset = 0,
+                                 .state = row_state::select_words(
+                                     input_->row_state, selections_[m].keep_words.data(),
+                                     selections_[m].keep_words.size(), range.begin, row_at_[m])});
+            }
+            layout_.output.row_state = row_state::concat(parts);
+        }
 
         // Identical rule to the serial filter: a row-local filter preserves
         // order and time index; a fused projection keeps each only when its
@@ -1342,6 +1355,7 @@ class TwoPhaseFilterOperator final : public Operator {
         return result;
     }
 
+   private:
     [[nodiscard]] static auto apply_metadata_only(const ir::Node& node, const Table& input)
         -> std::expected<Table, std::string> {
         switch (node.kind()) {
@@ -1550,6 +1564,32 @@ class TwoPhaseFilterOperator final : public Operator {
         --workers;
     }
     return workers < 2 ? 0 : workers;
+}
+
+[[nodiscard]] auto filter_clean_chunk(Table input, const ir::Expr& predicate,
+                                      const ScalarRegistry* scalars, const ExternRegistry* externs,
+                                      const ExecutionContext& exec)
+    -> std::expected<Table, std::string> {
+    // Reuse the pipeline's two-phase gather without materializing the rest of the stream.
+    if (!on_worker_pool_thread() && exec.can_fan_out() &&
+        is_worth_morselizing(exec, input.rows()) && is_range_native_expr(predicate)) {
+        const auto grain = morsel_grain(exec, input.rows());
+        const auto count = partitioned_morsel_count(input, grain);
+        const auto workers = morsel_worker_count(exec, count);
+        if (workers >= 2) {
+            auto layout = build_filter_output_layout(input, nullptr);
+            if (layout && filter_gather_is_thread_safe(input, layout->src_of_dst)) {
+                if (exec.parallel_stats != nullptr) {
+                    exec.parallel_stats->two_phase_filters.fetch_add(1, std::memory_order_relaxed);
+                }
+                TwoPhaseFilterOperator filter(std::make_unique<Table>(std::move(input)), predicate,
+                                              false, {}, scalars, std::move(*layout), grain, count,
+                                              workers, process_worker_pool());
+                return filter.run();
+            }
+        }
+    }
+    return filter_table(input, predicate, scalars, externs);
 }
 
 // Build one eligible row-local parallel-map chain as a morsel pipeline: materialize its

@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { x = [1, 2, 3, 4], gt = [false, false, false, true], both = [false, false, false, true], neg = [true, true, true, false], c = [0, 0, 0, 70] }[order { x asc }];

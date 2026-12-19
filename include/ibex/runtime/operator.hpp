@@ -66,6 +66,9 @@ struct Chunk {
     /// is empty.
     std::optional<std::size_t> logical_rows;
 
+    /// As `Table::row_state`, numbered from this chunk's first row.
+    RowState row_state;
+
     /// Position of this chunk in its source's emission order. When a chunked
     /// source partitions one immutable table into row ranges (see
     /// `PartitionedTableSource` / `TableRangeMorsel`), workers may produce those
@@ -82,8 +85,7 @@ struct Chunk {
     /// input by absolute index.
     std::size_t row_offset = 0;
 
-    void add_column(std::string name, ColumnValue column,
-                    std::optional<ValidityBitmap> validity = std::nullopt) {
+    void add_column(std::string name, ColumnValue column, Nullness validity = std::nullopt) {
         columns.push_back(ColumnEntry{
             .name = std::move(name),
             .column = std::make_shared<ColumnValue>(std::move(column)),
@@ -95,8 +97,7 @@ struct Chunk {
         columns.at(pos).column = std::make_shared<ColumnValue>(std::move(column));
     }
 
-    void replace_column(std::size_t pos, ColumnValue column,
-                        std::optional<ValidityBitmap> validity) {
+    void replace_column(std::size_t pos, ColumnValue column, Nullness validity) {
         auto& entry = columns.at(pos);
         entry.column = std::make_shared<ColumnValue>(std::move(column));
         entry.validity = std::move(validity);
@@ -151,6 +152,7 @@ class TableSourceOperator final : public Operator {
         Chunk chunk;
         chunk.columns = std::move(table_.columns);
         chunk.set_properties(table_.properties());
+        chunk.row_state = std::move(table_.row_state);
         // logical_rows is only meaningful for a column-less frame.
         if (chunk.columns.empty()) {
             chunk.logical_rows = table_.logical_rows;
@@ -201,6 +203,17 @@ inline void materialize_append_validity(std::optional<ValidityBitmap>& dst_valid
         dst_valid->append(*src_valid, src_rows);
     } else {
         dst_valid->resize(prev_rows + src_rows, true);
+    }
+}
+
+/// `materialize_append_validity`, for a column's whole null-ness: `src`'s
+/// poison is added to `poison`, the column's parts, which the caller turns
+/// into the column's poison with `poison::concat` once every chunk is in.
+inline void append_nullness(Nullness& dst, std::size_t prev_rows, const Nullness& src,
+                            std::size_t src_rows, std::vector<poison::Part>& poison) {
+    materialize_append_validity(dst, prev_rows, src, src_rows);
+    if (src.poison != nullptr) {
+        poison.push_back(poison::Part{.offset = prev_rows, .set = src.poison});
     }
 }
 
@@ -447,6 +460,19 @@ class MaterializeOperator {
         for (std::size_t i = 0; i < n_cols; ++i) {
             reserved[i] = column_size(*result.columns[i].column);
         }
+        // Each column's poison, chunk by chunk, built once at the end; the
+        // rows' own state likewise.
+        std::vector<std::vector<poison::Part>> poison_parts(n_cols);
+        std::vector<row_state::Part> state_parts;
+        if (!first.row_state.empty()) {
+            state_parts.push_back({.offset = 0, .state = std::move(first.row_state)});
+        }
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            if (result.columns[i].validity.poison != nullptr) {
+                poison_parts[i].push_back(
+                    poison::Part{.offset = 0, .set = result.columns[i].validity.poison});
+            }
+        }
 
         while (true) {
             // Per-chunk interruption boundary for streamed pipelines.
@@ -471,6 +497,10 @@ class MaterializeOperator {
                 // row count in `logical_rows`, not in any column; accumulate it
                 // across chunks so multi-chunk zero-column output reports the
                 // total rather than only the first chunk's count.
+                if (!chunk.row_state.empty()) {
+                    state_parts.push_back({.offset = result.logical_rows.value_or(0),
+                                           .state = std::move(chunk.row_state)});
+                }
                 result.logical_rows =
                     result.logical_rows.value_or(0) + chunk.logical_rows.value_or(0);
                 continue;
@@ -491,6 +521,9 @@ class MaterializeOperator {
             // capture it once for validity backfill. (`n_cols == 0` returned
             // above, so there is always a column 0 here.)
             const std::size_t prev_rows = column_size(*result.columns[0].column);
+            if (!chunk.row_state.empty()) {
+                state_parts.push_back({.offset = prev_rows, .state = std::move(chunk.row_state)});
+            }
             for (std::size_t i = 0; i < n_cols; ++i) {
                 const std::size_t src_rows = column_size(*chunk.columns[i].column);
                 auto& dst_col = result.mutable_column(i);
@@ -527,13 +560,17 @@ class MaterializeOperator {
                     std::visit([&](auto& dst) { dst.reserve(reserved[i]); }, dst_col);
                 }
                 append_column_values(dst_col, *chunk.columns[i].column);
-                materialize_append_validity(result.columns[i].validity, prev_rows,
-                                            chunk.columns[i].validity, src_rows);
+                append_nullness(result.columns[i].validity, prev_rows, chunk.columns[i].validity,
+                                src_rows, poison_parts[i]);
             }
             // `chunk` goes out of scope here, releasing its memory before
             // the next `child_->next()` call.
         }
 
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            result.columns[i].validity.poison = poison::concat(poison_parts[i]);
+        }
+        result.row_state = row_state::concat(state_parts);
         return result;
     }
 

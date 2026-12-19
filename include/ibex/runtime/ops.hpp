@@ -10,11 +10,13 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <expected>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -34,6 +36,8 @@ struct NamedArgExpr {
 struct TupleSource {
     std::vector<std::string> aliases;
     runtime::Table table;
+    /// `ir::TupleFieldSpec::carry_poison`, as the plan marked it.
+    bool carry_poison = false;
 };
 
 void set_scalars(const runtime::ScalarRegistry* scalars);
@@ -76,11 +80,21 @@ class ScalarScope {
 /// `column` empty means "the sole column". Used by deferred scalar `let`s.
 [[nodiscard]] auto scalar_of_table(const runtime::Table& table, const std::string& column,
                                    bool zero_rows_is_null) -> runtime::ScalarValue;
+/// The same with `scalar(.., default = d)`'s `d`, for an empty table.
+[[nodiscard]] auto scalar_of_table(const runtime::Table& table, const std::string& column,
+                                   bool zero_rows_is_null, const ir::Expr& fallback)
+    -> runtime::ScalarValue;
 
 /// Evaluate a scalar expression against the current scalar registry
-/// (set via set_scalars). Used by deferred scalar `let`s for the residual
-/// expression (a cast / coalesce over the extracted value).
+/// (set via set_scalars).
 [[nodiscard]] auto eval_scalar(const ir::Expr& expr) -> runtime::ScalarValue;
+
+/// A deferred scalar `let`'s expression over its `scalar(...)` reads, each
+/// evaluated only where the expression reaches it
+/// (`runtime::evaluate_with_scalar_sources`), against the current registry.
+[[nodiscard]] auto eval_scalar_with_sources(const ir::Expr& expr,
+                                            const std::vector<runtime::LazyScalarSource>& sources)
+    -> runtime::ScalarValue;
 
 /// A non-literal extern-call / row-count argument, resolved at run time from the
 /// scalar registry (a `scalar(...)` deferred `let`, or a `let` bound to a
@@ -254,7 +268,24 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 // ─── Core table operations ────────────────────────────────────────────────────
 //  These are the functions emitted by ibex_compile into the generated C++ file.
 
-[[nodiscard]] auto filter(const runtime::Table& t, ir::Expr pred) -> runtime::Table;
+/// `carry_row_poison`: keep a row whose predicate is poisoned as a poisoned
+/// row (the plan's `FilterNode::carry_row_poison`).
+[[nodiscard]] auto filter(const runtime::Table& t, ir::Expr pred, bool carry_row_poison = false)
+    -> runtime::Table;
+
+/// A fused filter and `head` (`tail`): the first (last) `count` rows `pred`
+/// keeps. Emitted for a predicate that holds a `panic`
+/// (`ir::predicate_evaluates_poison`), whose rows after the last one taken
+/// are never decided.
+/// The poison of `columns` of `t` (all of them and the row state when `all`,
+/// every column when `every_column`), collected where an operator reads them
+/// (the plan's `ir::CollectPoisonNode`).
+[[nodiscard]] auto collect_poison(runtime::Table t, const std::vector<std::string>& columns,
+                                  bool all, bool every_column = false) -> runtime::Table;
+[[nodiscard]] auto filter_head(const runtime::Table& t, ir::Expr pred, std::size_t count)
+    -> runtime::Table;
+[[nodiscard]] auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count)
+    -> runtime::Table;
 
 // ─── Predicate builders ───────────────────────────────────────────────────────
 //  Convenience factories for constructing boolean predicate expressions
@@ -294,8 +325,9 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 
 [[nodiscard]] auto distinct(const runtime::Table& t) -> runtime::Table;
 
-[[nodiscard]] auto order(const runtime::Table& t, const std::vector<ir::OrderKey>& keys)
-    -> runtime::Table;
+/// `unplaces`: a key may be poisoned (`ir::OrderNode::unplaces_poisoned_keys`).
+[[nodiscard]] auto order(const runtime::Table& t, const std::vector<ir::OrderKey>& keys,
+                         bool unplaces = false) -> runtime::Table;
 
 [[nodiscard]] auto head(const runtime::Table& t, std::size_t count,
                         const std::vector<std::string>& group_by = {}) -> runtime::Table;
@@ -306,12 +338,16 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 /// Fused order + head/tail. `keep_first=true` keeps the first `count` rows
 /// after sorting (Head(Order)); `keep_first=false` keeps the last (Tail(Order)).
 /// Runs a partial heap-select internally — O(n log count) vs. O(n log n).
+/// `carry_poison` is the plan's mark (`ir::TopKNode::carry_poison`).
 [[nodiscard]] auto top_k(const runtime::Table& t, const std::vector<ir::OrderKey>& keys,
                          std::size_t count, const std::vector<std::string>& group_by = {},
-                         bool keep_first = true) -> runtime::Table;
+                         bool keep_first = true, bool carry_poison = false) -> runtime::Table;
 
+/// `carry_poison` and `keys_may_hold_poison` are the plan's marks
+/// (`ir::AggregateNode`).
 [[nodiscard]] auto aggregate(const runtime::Table& t, const std::vector<std::string>& group_by,
-                             const std::vector<ir::AggSpec>& aggs) -> runtime::Table;
+                             const std::vector<ir::AggSpec>& aggs, bool carry_poison = false,
+                             bool keys_may_hold_poison = false) -> runtime::Table;
 
 [[nodiscard]] auto resample(const runtime::Table& t, ir::Duration duration,
                             const std::vector<std::string>& group_by,
@@ -320,9 +356,12 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 [[nodiscard]] auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields)
     -> runtime::Table;
 
+/// `carry_poison` is the plan's mark (`ir::UpdateNode::carry_poison`, a
+/// grouped update's).
 [[nodiscard]] auto update(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields,
                           const std::vector<TupleSource>& tuple_sources,
-                          const std::vector<std::string>& group_by) -> runtime::Table;
+                          const std::vector<std::string>& group_by, bool carry_poison = false)
+    -> runtime::Table;
 
 /// `where <guard> update { ... }`: the update applies only to rows where `guard`
 /// is true; the others keep their values. `tuple_sources` and `group_by` are as
@@ -349,9 +388,12 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 
 [[nodiscard]] auto columns(const runtime::Table& t) -> runtime::Table;
 
+/// `carry_poison` is the plan's mark (`ir::WindowNode::carry_poison`), as
+/// for `window_update`.
 [[nodiscard]] auto windowed_update(const runtime::Table& t, ir::Duration duration,
                                    const std::vector<ir::FieldSpec>& fields,
-                                   const std::vector<std::string>& group_by = {}) -> runtime::Table;
+                                   const std::vector<std::string>& group_by = {},
+                                   bool carry_poison = false) -> runtime::Table;
 
 /// A `window` clause with its `select` form (rolling aggregates projected to the
 /// time index, keys and the fields) and `aligned` grid windows. `windowed_update`
@@ -359,7 +401,15 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 [[nodiscard]] auto window_update(const runtime::Table& t, ir::Duration duration,
                                  const std::vector<ir::FieldSpec>& fields,
                                  const std::vector<std::string>& group_by, bool select_only,
-                                 bool aligned) -> runtime::Table;
+                                 bool aligned, bool carry_poison = false) -> runtime::Table;
+
+/// `window ..., where <guard> update { ... }`: `window_update` whose update
+/// applies only to the rows where `guard` is true (SPEC.md 5.3).
+[[nodiscard]] auto guarded_window_update(const runtime::Table& t, ir::Duration duration,
+                                         const std::vector<ir::FieldSpec>& fields,
+                                         const std::vector<std::string>& group_by, ir::Expr guard,
+                                         bool select_only, bool aligned, bool carry_poison = false)
+    -> runtime::Table;
 
 [[nodiscard]] auto melt(const runtime::Table& t, const std::vector<std::string>& id_cols,
                         const std::vector<std::string>& measure_cols) -> runtime::Table;
@@ -488,7 +538,32 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
                                        ir::MatchSelection take = ir::MatchSelection::All)
     -> runtime::Table;
 
+/// One operator of the chain `join_chain` runs over a join's output, built
+/// as `filter`, `project`, `rename` and `update` (no `by`, guard or tuple
+/// sources) build theirs over a whole table.
+struct ChainStep {
+    std::function<ir::NodePtr(ir::Builder&)> make;
+};
+[[nodiscard]] auto filter_step(ir::Expr pred, bool carry_row_poison = false) -> ChainStep;
+[[nodiscard]] auto project_step(std::vector<std::string> col_names) -> ChainStep;
+[[nodiscard]] auto rename_step(std::vector<ir::RenameSpec> renames) -> ChainStep;
+[[nodiscard]] auto update_step(std::vector<ir::FieldSpec> fields) -> ChainStep;
+
+/// A join that carries poisoned keys and the chunkwise operators above it
+/// (`ir::poison_join_below_chunkwise_chain`), `steps` bottom first, run as one
+/// plan: the rows the poisoned keys add pass through the chain a slice at a
+/// time, so only the rows it keeps accumulate. Such a join has no predicate,
+/// suffix, `expect`, `take` or `nulls equal`.
+[[nodiscard]] auto join_chain(const runtime::Table& left, const runtime::Table& right,
+                              ir::JoinKind kind, const std::vector<ir::JoinKey>& keys,
+                              const std::vector<ChainStep>& steps) -> runtime::Table;
+
 void print(const runtime::Table& t, std::ostream& out = std::cout);
+/// A program's scalar value, as the REPL prints a statement's.
+void print(const runtime::ScalarValue& value, std::ostream& out = std::cout);
+/// Collection of a statement's result: throws `panic: <message>` when a
+/// poisoned value reaches it, and returns the table otherwise.
+auto checked_result(runtime::Table t) -> runtime::Table;
 
 // ─── Stream helpers ───────────────────────────────────────────────────────────
 //  Used by the stream event loop generated by ibex_compile.
@@ -510,6 +585,7 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
 /// the scalar registry and never against a column of the same name.
 [[nodiscard]] auto lexical_ref(std::string name) -> ir::Expr;
 [[nodiscard]] auto int_lit(std::int64_t v) -> ir::Expr;
+[[nodiscard]] auto bool_lit(bool v) -> ir::Expr;
 [[nodiscard]] auto dbl_lit(double v) -> ir::Expr;
 [[nodiscard]] auto str_lit(std::string v) -> ir::Expr;
 [[nodiscard]] auto date_lit(Date v) -> ir::Expr;
@@ -527,10 +603,12 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
 
 // ─── Compound builders ────────────────────────────────────────────────────────
 
-[[nodiscard]] auto make_field(std::string alias, ir::Expr expr) -> ir::FieldSpec;
+/// `carry_poison` and `collect_first` are the `FieldSpec` marks
+/// `ir::mark_poison_carrying` set.
+[[nodiscard]] auto make_field(std::string alias, ir::Expr expr, bool carry_poison = false,
+                              std::vector<std::string> collect_first = {}) -> ir::FieldSpec;
 /// `paired` is the second column of `cov` / `corr` (`AggSpec::paired`).
 [[nodiscard]] auto make_agg(ir::AggFunc func, std::string col_name, std::string alias,
-                            double param = 0.0, bool is_count = false, std::string paired = {})
-    -> ir::AggSpec;
+                            double param = 0.0, std::string paired = {}) -> ir::AggSpec;
 
 }  // namespace ibex::ops

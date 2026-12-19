@@ -17,10 +17,12 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/interrupt.hpp>
+#include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -38,6 +40,7 @@
 #include <variant>
 #include <vector>
 
+#include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
 #include "join_internal.hpp"
 #include "model_internal.hpp"
@@ -77,10 +80,10 @@ auto map_column_from_scalars(const std::vector<ScalarValue>& values)
             }
             validity.push_back(true);
         }
-        return ComputedColumn{.column = ColumnValue{std::move(column)},
-                              .validity = any_null
-                                              ? std::optional<ValidityBitmap>{std::move(validity)}
-                                              : std::nullopt};
+        return ComputedColumn{
+            .column = ColumnValue{std::move(column)},
+            .validity = Nullness::fresh(
+                any_null ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt)};
     };
 
     for (const auto& value : values) {
@@ -110,7 +113,76 @@ auto map_column_from_scalars(const std::vector<ScalarValue>& values)
     return build.template operator()<std::int64_t>();
 }
 
+/// A tuple field's source table, checked against the table it updates: it
+/// binds by position, one source row per row of `rows`, and the tuple form
+/// one column per alias.
+auto tuple_source(const ir::TupleFieldSpec& tuple, std::size_t rows, const TableRegistry& registry,
+                  const ScalarRegistry* scalars, const ExternRegistry* externs,
+                  const ExecutionContext& exec) -> std::expected<Table, std::string> {
+    auto src = materialize_plan(*tuple.source, registry, scalars, externs, exec);
+    if (!src) {
+        return src;
+    }
+    const std::string form = tuple.aliases.empty() ? "update = expr" : "tuple assignment";
+    if (!src->columns.empty() && src->rows() != rows) {
+        return std::unexpected(form + ": the source has " + std::to_string(src->rows()) +
+                               " row(s), the table " + std::to_string(rows));
+    }
+    if (!tuple.aliases.empty() && src->columns.size() != tuple.aliases.size()) {
+        return std::unexpected(form + ": expected " + std::to_string(tuple.aliases.size()) +
+                               " column(s), got " + std::to_string(src->columns.size()));
+    }
+    return src;
+}
+
+/// The column the source's column `index` is assigned to: its alias, or for
+/// `update = expr` its own name.
+auto tuple_target(const ir::TupleFieldSpec& tuple, const Table& src, std::size_t index)
+    -> const std::string& {
+    return tuple.aliases.empty() ? src.columns[index].name : tuple.aliases[index];
+}
+
 }  // namespace
+
+// `where p update { (a, b) = u }` and `where p update = u`: the rows the
+// guard rejects keep their cell (null in a new column), the rows it leaves
+// undecided are poisoned, and an existing column keeps its kind, as for any
+// guarded field.
+auto field_guarded_tuples(Table input, const ir::UpdateNode& update, const TableRegistry& registry,
+                          const ScalarRegistry* scalars, const ExternRegistry* externs,
+                          const ExecutionContext& exec)
+    -> std::expected<FieldedUpdate, std::string> {
+    std::vector<ir::FieldSpec> fields;
+    fields.reserve(update.fields().size());
+    for (const auto& field : update.fields()) {
+        fields.push_back(field);
+    }
+    std::vector<std::string> hidden;
+    const std::size_t rows = input.rows();
+    for (std::size_t t = 0; t < update.tuple_fields().size(); ++t) {
+        const auto& tuple = update.tuple_fields()[t];
+        auto src = tuple_source(tuple, rows, registry, scalars, externs, exec);
+        if (!src) {
+            return std::unexpected(src.error());
+        }
+        for (std::size_t i = 0; i < src->columns.size(); ++i) {
+            auto name = "\x1ftuple_source_" + std::to_string(t) + "_" + std::to_string(i);
+            input.add_column_from(name, src->columns[i]);
+            fields.push_back(ir::FieldSpec{
+                .alias = tuple_target(tuple, *src, i),
+                .expr = ir::Expr{ir::ColumnRef{.name = name}},
+                .carry_poison = tuple.carry_poison,
+            });
+            hidden.push_back(std::move(name));
+        }
+    }
+    auto fielded = std::make_unique<ir::UpdateNode>(
+        update.id(), std::move(fields), std::vector<ir::TupleFieldSpec>{}, update.group_by());
+    fielded->set_guard(*update.guard());
+    fielded->set_carry_poison(update.carry_poison());
+    return FieldedUpdate{
+        .input = std::move(input), .update = std::move(fielded), .hidden = std::move(hidden)};
+}
 
 // NOLINTNEXTLINE(readability-function-size)
 auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
@@ -156,6 +228,20 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 return std::unexpected(child.error());
             }
             if (update.guard() != nullptr) {
+                if (!update.tuple_fields().empty()) {
+                    // Its tuple fields as the fields they are, before the route.
+                    auto fielded = field_guarded_tuples(std::move(child.value()), update, registry,
+                                                        scalars, externs, exec);
+                    if (!fielded) {
+                        return std::unexpected(std::move(fielded.error()));
+                    }
+                    auto output = apply_guarded_update(std::move(fielded->input), *fielded->update,
+                                                       scalars, externs, exec);
+                    if (!output) {
+                        return output;
+                    }
+                    return drop_hidden_columns(*output, fielded->hidden);
+                }
                 return apply_guarded_update(std::move(child.value()), update, scalars, externs,
                                             exec);
             }
@@ -196,33 +282,13 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 return result;
             }
             for (const auto& tspec : update.tuple_fields()) {
-                auto src = materialize_plan(*tspec.source, registry, scalars, externs, exec);
+                auto src = tuple_source(tspec, result->rows(), registry, scalars, externs, exec);
                 if (!src) {
                     return std::unexpected(src.error());
                 }
-                if (tspec.aliases.empty()) {
-                    // `update = expr`: merge all columns from the source table.
-                    for (const auto& entry : src->columns) {
-                        if (entry.validity) {
-                            result->add_column(entry.name, *entry.column, *entry.validity);
-                        } else {
-                            result->add_column(entry.name, *entry.column);
-                        }
-                    }
-                } else {
-                    if (src->columns.size() != tspec.aliases.size()) {
-                        return std::unexpected(
-                            "tuple assignment: expected " + std::to_string(tspec.aliases.size()) +
-                            " column(s), got " + std::to_string(src->columns.size()));
-                    }
-                    for (std::size_t i = 0; i < tspec.aliases.size(); ++i) {
-                        const auto& entry = src->columns[i];
-                        if (entry.validity) {
-                            result->add_column(tspec.aliases[i], *entry.column, *entry.validity);
-                        } else {
-                            result->add_column(tspec.aliases[i], *entry.column);
-                        }
-                    }
+                // Whole entries: a column's poison comes with it.
+                for (std::size_t i = 0; i < src->columns.size(); ++i) {
+                    result->add_column_from(tuple_target(tspec, *src, i), src->columns[i]);
                 }
             }
             return result;
@@ -382,11 +448,10 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     "window: only 'update' is currently supported inside a window block");
             }
             const auto& update_node = ir::node_cast<ir::UpdateNode>(child_node);
-            // Neither is applied by the windowed evaluators; dropping them quietly
-            // returned a table with the columns or rows the user asked for missing.
-            if (!update_node.tuple_fields().empty() || update_node.guard() != nullptr) {
-                return std::unexpected(
-                    "window: a window update does not support tuple fields or a `where` guard");
+            // Not applied by the windowed evaluators; dropping them quietly
+            // returned a table with the columns the user asked for missing.
+            if (!update_node.tuple_fields().empty()) {
+                return std::unexpected("window: a window update does not support tuple fields");
             }
             // Evaluate the source (grandchild) without the window context.
             auto source =
@@ -399,13 +464,33 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     "window requires a TimeFrame — use as_timeframe() to designate a timestamp "
                     "column");
             }
-            auto windowed =
-                update_node.group_by().empty()
-                    ? windowed_update_table(std::move(source.value()), update_node.fields(),
-                                            win.duration(), scalars, externs, exec, win.aligned())
-                    : grouped_windowed_update_table(std::move(source.value()), update_node.fields(),
-                                                    win.duration(), update_node.group_by(), scalars,
-                                                    externs, exec, win.aligned());
+            // The groups, decided once on the input (`ExecutionScope`), as every
+            // grouped operator decides them.
+            std::expected<Table, std::string> windowed;
+            if (update_node.guard() != nullptr ||
+                std::ranges::any_of(update_node.fields(), [](const ir::FieldSpec& field) {
+                    return ir::contains_rank(field.expr);
+                })) {
+                // Placed: its calls that read other rows first (a `rank`,
+                // which no window kernel runs, over its group), then the
+                // row-local rest, under the guard if there is one (SPEC.md
+                // 5.3).
+                return window_update_carrying_poison(*source, win, update_node, scalars, externs,
+                                                     exec);
+            }
+            if (update_node.group_by().empty()) {
+                windowed =
+                    windowed_update_table(std::move(source.value()), update_node.fields(),
+                                          win.duration(), scalars, externs, exec, win.aligned());
+            } else {
+                auto scope = ExecutionScope::grouped(*source, update_node.group_by(), exec);
+                if (!scope.has_value()) {
+                    return std::unexpected(std::move(scope.error()));
+                }
+                windowed = grouped_windowed_update_table(
+                    std::move(source.value()), update_node.fields(), win.duration(),
+                    update_node.group_by(), scalars, externs, exec, win.aligned(), *scope);
+            }
             if (!windowed.has_value() || !win.select_only()) {
                 return windowed;
             }
@@ -490,6 +575,23 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             sorted->set_properties(TableProperties::time_frame(atf.column()));
             return sorted;
         }
+        case ir::NodeKind::CollectPoison: {
+            // A key's poison, collected where its operator reads it.
+            const auto& collect = ir::node_cast<ir::CollectPoisonNode>(node);
+            if (node.children().empty() || node.children().front() == nullptr) {
+                return std::unexpected("collect_poison node missing child");
+            }
+            auto child =
+                materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+            if (!child.has_value()) {
+                return child;
+            }
+            if (auto error = collect_poison_node(*child, collect.columns(), collect.all(),
+                                                 collect.every_column())) {
+                return std::unexpected(std::move(*error));
+            }
+            return child;
+        }
         case ir::NodeKind::Ascribe: {
             const auto& asc = ir::node_cast<ir::AscribeNode>(node);
             auto child =
@@ -548,14 +650,19 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 return narrowed(t);
             }
             for (const auto& field : asc.schema()) {
-                const auto* col = t.find(field.name);
-                if (col == nullptr) {
+                const auto* entry = t.find_entry(field.name);
+                if (entry == nullptr) {
                     return std::unexpected("schema ascription: missing column '" + field.name +
                                            "'");
                 }
-                if (field.type.has_value() && !type_matches(*col, *field.type)) {
+                if (field.type.has_value() && !type_matches(*entry->column, *field.type)) {
                     return std::unexpected("schema ascription: column '" + field.name +
                                            "' has the wrong type");
+                }
+                if (field.nulls == ir::Nullability::Never) {
+                    if (auto error = non_null_error(*entry)) {
+                        return std::unexpected(std::move(*error));
+                    }
                 }
             }
             return narrowed(t);
@@ -784,11 +891,12 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                         }
                         auto& dst_col = dst.mutable_column(col);
                         append_value(dst_col, *src.columns[col].column, row);
+                        src.columns[col].validity.expect_unpoisoned();
                         const bool null = is_null(src.columns[col], row);
                         if (null) {
                             if (!dst.columns[col].validity.has_value()) {
                                 dst.columns[col].validity =
-                                    ValidityBitmap(column_size(dst_col) - 1, true);
+                                    Nullness::fresh(ValidityBitmap(column_size(dst_col) - 1, true));
                             }
                             dst.columns[col].validity->push_back(false);
                         } else if (dst.columns[col].validity.has_value()) {
@@ -807,7 +915,8 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     const std::size_t out_pos = out.columns.size() - 1;
                     append_value(out.mutable_column(out_pos), *entry.column, r);
                     if (is_null(entry, r)) {
-                        out.columns.back().validity = ValidityBitmap{false};
+                        out.columns.back().validity =
+                            Nullness::rebuilt_from(entry.validity, ValidityBitmap{false});
                     }
                 }
                 // A one-row slice inherits the time index only: a single row
@@ -1046,6 +1155,15 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                             "Table constructor: all columns must have the same length ('" +
                             result.columns[i].name + "' has " + std::to_string(len) +
                             " elements, expected " + std::to_string(n_rows) + ")");
+                    }
+                }
+            }
+            // A literal is a source: the testing hook poisons (or substitutes)
+            // its cells when an injection is set.
+            for (const auto& col : cn.columns()) {
+                if (!col.expr_node) {
+                    if (auto panic = inject_source_poison(result, col.name, cn.passes_poison())) {
+                        return std::unexpected(std::move(*panic));
                     }
                 }
             }

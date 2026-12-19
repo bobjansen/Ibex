@@ -1,0 +1,7 @@
+// A guarded merge from a bound table, the guard undecided on a row: melt,
+// which has no rule of its own, collects every column its input may hold
+// poisoned, the merged ones included whether or not the poison pass can
+// name them.
+let t = Table { x = [1, 2, 3], y = [10, 20, 30] };
+let u = Table { y = [7, 8, 9], w = [1, 1, 1] };
+t[where case { x == 2 => panic("p"), else => x } > 1 update = u][melt x];

@@ -1,0 +1,5 @@
+// As update_collects_earlier_field, grouped, with the key overwritten
+// before the collection: every field reads the groups decided on entering
+// the update (g = 1: x 1 and 2; g = 2: x 3), not the new keys.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] }[update { z = case { x == 2 => panic("p"), else => x } }];
+t[update { g = 10 * g, y = case { x == 2 => 0, else => z }, r = rank(y) }, by g][order { x asc }][select { g, x, r }];

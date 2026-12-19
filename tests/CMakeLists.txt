@@ -34,6 +34,8 @@ set(IBEX_TEST_SOURCES
     test_ir_cardinality.cpp
     test_ir_extern_sources.cpp
     test_ir_expr_predicates.cpp
+    test_ir_expression_staging.cpp
+    test_ir_poison_carrying.cpp
     test_ir_join_pushdown.cpp
     test_ir_count_distinct_reduction.cpp
     test_ir_join_semi_reduction.cpp
@@ -72,6 +74,14 @@ set(IBEX_TEST_SOURCES
     test_repl_lazy_head.cpp
     test_lower.cpp
     test_null_keys.cpp
+    test_panic.cpp
+    test_zero_divisor.cpp
+    test_default.cpp
+    test_no_answer.cpp
+    test_poison.cpp
+    test_poison_flow.cpp
+    test_row_reads.cpp
+    test_poison_join_cursor.cpp
     test_interpreter.cpp
     test_interrupt.cpp
     test_codegen.cpp
@@ -150,6 +160,7 @@ if(TARGET ibex_parquet)
     target_sources(ibex_tests PRIVATE test_parquet_bool_decode.cpp
                                       test_parquet_selected_runs.cpp
                                       test_parquet_dictionary_cache.cpp
+                                      test_parquet_footer_null_counts.cpp
                                       test_parquet_chunked_source.cpp
                                       test_parquet_int32_ingestion.cpp
                                       test_parquet_key_filter_estimate.cpp
@@ -336,4 +347,17 @@ if(TARGET ibex_eval_bin AND TARGET ibex_compile_bin AND NOT WIN32)
     # (`ctest -LE slow`) while CI's Release legs and pre-push runs still include
     # it via a plain `ctest`.
     set_tests_properties(ibex_parity_interpreter_vs_transpiled PROPERTIES LABELS "slow")
+    # Every deferred panic is raised by a collector, never by an operator that
+    # collects it itself (`operator_panic` aborts under IBEX_POISON_STRICT):
+    # over the parity corpus with and without plan rewrites (seconds), and
+    # over the poison unit tests but those that call the non-carrying
+    # evaluator directly ([collects]).
+    add_test(
+        NAME ibex_poison_strict_parity_cases
+        COMMAND "${CMAKE_COMMAND}" -E env
+            "BUILD_DIR=${PROJECT_BINARY_DIR}"
+            "${PROJECT_SOURCE_DIR}/tests/parity/run_poison_strict.sh"
+    )
+    add_test(NAME ibex_poison_strict_unit COMMAND ibex_tests "[poison]~[collects]")
+    set_tests_properties(ibex_poison_strict_unit PROPERTIES ENVIRONMENT "IBEX_POISON_STRICT=1")
 endif()

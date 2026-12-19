@@ -1,0 +1,5 @@
+// `scalar(t, c, default = panic(..))` fails when `t` has no row.
+let t = Table { x = [1, 2, 3] };
+let a = scalar(t[filter x > 5], x, default = panic("no row"));
+
+t[update { a = ^a }];

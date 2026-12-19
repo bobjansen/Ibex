@@ -7,6 +7,6 @@ let nullable = t[update { x = case { x == 1 => NULL, else => x } }];
 nullable[select {
     group,
     edge = first_null(x),  // NULL
-    present = first(x),   // 2
+    present = first(x, default = null),   // 2
     ending = last_null(x),  // 3
 }, by group];

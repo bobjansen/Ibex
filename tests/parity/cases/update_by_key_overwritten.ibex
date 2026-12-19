@@ -1,0 +1,5 @@
+// A grouped update's groups are decided as it is entered: a field that
+// overwrites the key does not move rows between groups for the fields
+// after it (g = 1 leaves the groups {1, 1} and {2}).
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+t[update { g = 1, s = sum(x), c = cumsum(x) }, by g][select { g, s, c }];

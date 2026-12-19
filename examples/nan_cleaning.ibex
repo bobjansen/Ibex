@@ -32,14 +32,14 @@ print(cleaned);
 // Aggregating the cleaned column skips the nulls, so the average is well-defined.
 print("aggregate over the cleaned column (nulls skipped):");
 cleaned[select {
-    avg_px = mean(px_finite),
+    avg_px = mean(px_finite, default = null),
     sum_px = sum(px_finite)
 }, by symbol, order symbol];
 
 // Same idea inline — clean inside the aggregate without a staging column.
 print("same, cleaning inline inside the aggregate:");
 dirty[select {
-    avg_px_direct = mean(null_if_nan(px))
+    avg_px_direct = mean(null_if_nan(px), default = null)
 }, by symbol, order symbol];
 
 // For contrast: aggregating the raw inputs (no NaN here) works directly.

@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { c = [0, 1] };

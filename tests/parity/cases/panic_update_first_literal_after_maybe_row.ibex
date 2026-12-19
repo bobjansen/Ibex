@@ -1,0 +1,7 @@
+// As panic_update_first_after_maybe_row with literal arguments: first(1)
+// returns x = 1's row before reaching the row that may not exist, as
+// first(1 + 0) does; a null literal is null in every row.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][update { s = first(1), n = first_null(1), u = first_null(Int64(null)) }, by g]
+    [filter x == 1][select { x, s, n, u }];

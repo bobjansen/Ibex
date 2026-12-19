@@ -6,6 +6,8 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/interop/arrow_c_data.hpp>
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/node.hpp>
+#include <ibex/ir/schema.hpp>
 
 #include <charconv>
 #include <chrono>
@@ -301,6 +303,9 @@ struct SessionState {
     SessionState() { register_first_party_backends(externs); }
 
     ibex::runtime::TableRegistry tables;
+    /// What the session's tables declare: each `let` the schema its plan
+    /// states (`ibex::repl::stated_table_schema`).
+    ibex::repl::DeclaredSchemas declared;
     robin_hood::unordered_set<std::string> table_externs;
     robin_hood::unordered_set<std::string> sink_externs;
     ibex::runtime::ExternRegistry externs;
@@ -576,6 +581,7 @@ auto session_from_capsule(PyObject* capsule) -> std::expected<SessionState*, std
 }
 
 auto eval_table_impl(const std::string& source, const ibex::runtime::TableRegistry& registry,
+                     const ibex::repl::DeclaredSchemas& declared,
                      const ibex::runtime::ScalarRegistry& scalars,
                      const std::vector<std::string>& plugin_search_paths,
                      std::vector<PythonUdf>& udfs)
@@ -607,6 +613,14 @@ auto eval_table_impl(const std::string& source, const ibex::runtime::TableRegist
             format_ibex_pyarrow_error("lowering error", lowered.error().message));
     }
 
+    // `lower()` does not look for calls with no answer (`lower_script` does),
+    // and its plan is already optimized: a bare `lag(y, 1)` must not reach the
+    // interpreter through here, even where a fused operator has hidden it.
+    if (const auto message = ibex::repl::script_no_answer_error(*expanded, registry, declared);
+        !message.empty()) {
+        return std::unexpected(format_ibex_pyarrow_error("lowering error", message));
+    }
+
     auto evaluated = ibex::runtime::interpret(*lowered.value(), registry, &scalars, &externs);
     if (!evaluated.has_value()) {
         return std::unexpected(format_ibex_pyarrow_error("runtime error", evaluated.error()));
@@ -635,6 +649,7 @@ auto merge_scalars(const ibex::runtime::ScalarRegistry& base,
 
 auto eval_table_in_session(SessionState& session, const std::string& source,
                            const ibex::runtime::TableRegistry& extra_tables,
+                           const ibex::repl::DeclaredSchemas& extra_declared,
                            const ibex::runtime::ScalarRegistry& extra_scalars,
                            std::vector<PythonUdf>& udfs)
     -> std::expected<std::shared_ptr<const ibex::runtime::Table>, std::string> {
@@ -689,6 +704,15 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
         }
 
         auto const runtime_registry = merge_registries(session.tables, extra_tables);
+        // A call's table shadows the session's of the same name, declaration
+        // and all.
+        auto runtime_declared = session.declared;
+        for (const auto& [name, table] : extra_tables) {
+            runtime_declared.erase(name);
+        }
+        for (const auto& [name, stated] : extra_declared) {
+            runtime_declared.insert_or_assign(name, stated);
+        }
         auto const runtime_scalars = merge_scalars({}, extra_scalars);
 
         // Surface every in-scope binding to the lowerer so static checks on
@@ -715,6 +739,13 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
                     "ibex_pyarrow sessions currently support only table-valued let bindings: " +
                         lowered.error().message));
             }
+            if (const auto message = ibex::repl::no_answer_error(*lowered.value(), runtime_registry,
+                                                                 runtime_declared);
+                !message.empty()) {
+                return std::unexpected(format_ibex_pyarrow_error("lowering error", message));
+            }
+            auto stated = ibex::repl::stated_table_schema(*lowered.value(), runtime_registry,
+                                                          runtime_declared);
             auto evaluated = ibex::runtime::interpret(*lowered.value(), runtime_registry,
                                                       &runtime_scalars, &session.externs);
             if (!evaluated.has_value()) {
@@ -722,6 +753,11 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
                     format_ibex_pyarrow_error("runtime error", evaluated.error()));
             }
             session.tables.insert_or_assign(let_stmt->name, std::move(*evaluated));
+            if (stated != nullptr) {
+                session.declared.insert_or_assign(let_stmt->name, std::move(stated));
+            } else {
+                session.declared.erase(let_stmt->name);
+            }
             continue;
         }
 
@@ -732,6 +768,11 @@ auto eval_table_in_session(SessionState& session, const std::string& source,
                 "lowering error",
                 "ibex_pyarrow sessions currently support only table-valued expressions: " +
                     lowered.error().message));
+        }
+        if (const auto message =
+                ibex::repl::no_answer_error(*lowered.value(), runtime_registry, runtime_declared);
+            !message.empty()) {
+            return std::unexpected(format_ibex_pyarrow_error("lowering error", message));
         }
         auto evaluated = ibex::runtime::interpret(*lowered.value(), runtime_registry,
                                                   &runtime_scalars, &session.externs);
@@ -1151,7 +1192,62 @@ auto normalize_table_like_to_column_dict(PyObject* table_like)
         "unsupported table binding object; expected dict, pyarrow table-like, or pandas DataFrame");
 }
 
-auto try_build_runtime_table_from_arrow(PyObject* table_like)
+/// What an Arrow schema declares about its columns: a field without the
+/// nullable flag (`nullable=False`) holds no null. That is the producer's
+/// statement, not an observation, so it may prove a call has an answer
+/// (SPEC.md 7.1); `checked_arrow_declaration` holds the data to it, as `as`
+/// does. nullptr when no field is declared non-null.
+auto arrow_declaration(const ArrowSchema& schema) -> std::shared_ptr<const ibex::ir::SchemaInfo> {
+    // ARROW_FLAG_NULLABLE; Ibex's Arrow header defines the structs only.
+    constexpr std::int64_t kArrowFlagNullable = 2;
+    std::vector<ibex::ir::SchemaField> fields;
+    bool any_non_null = false;
+    for (std::int64_t i = 0; i < schema.n_children; ++i) {
+        const ArrowSchema* field = schema.children[i];
+        if (field == nullptr || field->name == nullptr) {
+            return nullptr;
+        }
+        const bool nullable = (field->flags & kArrowFlagNullable) != 0;
+        any_non_null = any_non_null || !nullable;
+        fields.push_back(ibex::ir::SchemaField{
+            .name = field->name,
+            .type = std::nullopt,
+            .nulls = nullable ? ibex::ir::Nullability::Maybe : ibex::ir::Nullability::Never});
+    }
+    if (!any_non_null) {
+        return nullptr;
+    }
+    return std::make_shared<const ibex::ir::SchemaInfo>(
+        ibex::ir::SchemaInfo::known(std::move(fields)));
+}
+
+/// An error naming the first null in a column `declared` says holds none:
+/// Arrow does not enforce `nullable=False`, so the import does.
+auto checked_arrow_declaration(const ibex::runtime::Table& table,
+                               const ibex::ir::SchemaInfo& declared)
+    -> std::expected<void, std::string> {
+    for (const auto& entry : table.columns) {
+        const auto* field = declared.find(entry.name);
+        if (field == nullptr || !field->non_null() || !entry.validity.has_value()) {
+            continue;
+        }
+        const auto rows = ibex::runtime::column_size(*entry.column);
+        for (std::size_t row = 0; row < rows; ++row) {
+            if (ibex::runtime::is_null(entry, row)) {
+                return std::unexpected("column '" + entry.name +
+                                       "' is declared non-null by its Arrow schema "
+                                       "(nullable=False) but row " +
+                                       std::to_string(row) + " is null");
+            }
+        }
+    }
+    return {};
+}
+
+/// `declared`, when given, receives what the Arrow schema declares
+/// (`arrow_declaration`), and the data is checked against it.
+auto try_build_runtime_table_from_arrow(
+    PyObject* table_like, std::shared_ptr<const ibex::ir::SchemaInfo>* declared = nullptr)
     -> std::expected<std::optional<ibex::runtime::Table>, std::string> {
     OwnedPyObject arrow_source;
     Py_INCREF(table_like);
@@ -1256,21 +1352,42 @@ auto try_build_runtime_table_from_arrow(PyObject* table_like)
         return std::unexpected(message);
     }
 
+    // Read before the import, which releases the schema.
+    auto stated = declared != nullptr ? arrow_declaration(*schema) : nullptr;
     auto imported = ibex::interop::adopt_table_from_arrow(array, *schema);
     if (!imported) {
         return std::unexpected(imported.error());
     }
+    if (stated != nullptr) {
+        if (auto checked = checked_arrow_declaration(*imported, *stated); !checked) {
+            return std::unexpected(checked.error());
+        }
+        *declared = std::move(stated);
+    }
     return std::optional<ibex::runtime::Table>{std::move(*imported)};
 }
 
-auto build_runtime_table_from_python(PyObject* table_like)
+/// A table `bind_table` imported, held by its capsule: the table, and what
+/// its Arrow schema declared.
+struct BoundTable {
+    ibex::runtime::Table table;
+    std::shared_ptr<const ibex::ir::SchemaInfo> declared;
+};
+
+/// `declared`, when given, receives what the table's Arrow schema declares
+/// (nullptr for a dict, a pandas frame, or a schema that declares nothing).
+auto build_runtime_table_from_python(
+    PyObject* table_like, std::shared_ptr<const ibex::ir::SchemaInfo>* declared = nullptr)
     -> std::expected<ibex::runtime::Table, std::string> {
     if (PyCapsule_IsValid(table_like, "ibex_pyarrow.bound_table")) {
-        const auto* table = static_cast<const ibex::runtime::Table*>(
+        const auto* bound = static_cast<const BoundTable*>(
             PyCapsule_GetPointer(table_like, "ibex_pyarrow.bound_table"));
-        return *table;  // Shared column handles; no payload import/copy.
+        if (declared != nullptr) {
+            *declared = bound->declared;
+        }
+        return bound->table;  // Shared column handles; no payload import/copy.
     }
-    auto arrow_table = try_build_runtime_table_from_arrow(table_like);
+    auto arrow_table = try_build_runtime_table_from_arrow(table_like, declared);
     if (!arrow_table) {
         return std::unexpected(arrow_table.error());
     }
@@ -1323,7 +1440,10 @@ auto build_runtime_table_from_python(PyObject* table_like)
     return table;
 }
 
-auto build_table_registry_from_python(PyObject* tables_obj)
+/// `declared`, when given, receives what each table's Arrow schema declares,
+/// by name.
+auto build_table_registry_from_python(PyObject* tables_obj,
+                                      ibex::repl::DeclaredSchemas* declared = nullptr)
     -> std::expected<ibex::runtime::TableRegistry, std::string> {
     ibex::runtime::TableRegistry registry;
     if (tables_obj == nullptr || tables_obj == Py_None) {
@@ -1341,9 +1461,13 @@ auto build_table_registry_from_python(PyObject* tables_obj)
         if (!name.has_value()) {
             return std::unexpected(name.error());
         }
-        auto table = build_runtime_table_from_python(value);
+        std::shared_ptr<const ibex::ir::SchemaInfo> stated;
+        auto table = build_runtime_table_from_python(value, &stated);
         if (!table.has_value()) {
             return std::unexpected("while importing table '" + *name + "': " + table.error());
+        }
+        if (declared != nullptr && stated != nullptr) {
+            declared->insert_or_assign(*name, std::move(stated));
         }
         registry.emplace(*name, std::move(*table));
     }
@@ -2373,7 +2497,8 @@ PyObject* py_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
         return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
 
-    auto registry = build_table_registry_from_python(tables_obj);
+    ibex::repl::DeclaredSchemas declared;
+    auto registry = build_table_registry_from_python(tables_obj, &declared);
     if (!registry.has_value()) {
         return set_python_error_from_message(
             PyExc_RuntimeError, format_ibex_pyarrow_error("table import error", registry.error()));
@@ -2392,8 +2517,9 @@ PyObject* py_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
             format_ibex_pyarrow_error("plugin path error", plugin_paths.error()));
     }
 
-    auto evaluated = run_without_gil(
-        [&] { return eval_table_impl(source, *registry, *scalars, *plugin_paths, *udfs); });
+    auto evaluated = run_without_gil([&] {
+        return eval_table_impl(source, *registry, declared, *scalars, *plugin_paths, *udfs);
+    });
     if (reraise_udf_error(*udfs)) {
         return nullptr;
     }
@@ -2425,7 +2551,8 @@ PyObject* py_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
         return set_python_error_from_message(PyExc_RuntimeError, source.error());
     }
 
-    auto registry = build_table_registry_from_python(tables_obj);
+    ibex::repl::DeclaredSchemas declared;
+    auto registry = build_table_registry_from_python(tables_obj, &declared);
     if (!registry.has_value()) {
         return set_python_error_from_message(
             PyExc_RuntimeError, format_ibex_pyarrow_error("table import error", registry.error()));
@@ -2444,8 +2571,9 @@ PyObject* py_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwargs) {
             format_ibex_pyarrow_error("plugin path error", plugin_paths.error()));
     }
 
-    auto evaluated = run_without_gil(
-        [&] { return eval_table_impl(*source, *registry, *scalars, *plugin_paths, *udfs); });
+    auto evaluated = run_without_gil([&] {
+        return eval_table_impl(*source, *registry, declared, *scalars, *plugin_paths, *udfs);
+    });
     if (reraise_udf_error(*udfs)) {
         return nullptr;
     }
@@ -2477,7 +2605,8 @@ PyObject* py_session_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kw
         return set_python_error_from_message(PyExc_RuntimeError, session.error());
     }
 
-    auto extra_tables = build_table_registry_from_python(tables_obj);
+    ibex::repl::DeclaredSchemas extra_declared;
+    auto extra_tables = build_table_registry_from_python(tables_obj, &extra_declared);
     if (!extra_tables.has_value()) {
         return set_python_error_from_message(
             PyExc_RuntimeError,
@@ -2492,7 +2621,8 @@ PyObject* py_session_eval_table(PyObject* /*self*/, PyObject* args, PyObject* kw
     }
 
     auto evaluated = run_without_gil([&] {
-        return eval_table_in_session(**session, source, *extra_tables, *extra_scalars, *udfs);
+        return eval_table_in_session(**session, source, *extra_tables, extra_declared,
+                                     *extra_scalars, *udfs);
     });
     if (reraise_udf_error(*udfs)) {
         return nullptr;
@@ -2530,7 +2660,8 @@ PyObject* py_session_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwa
         return set_python_error_from_message(PyExc_RuntimeError, source.error());
     }
 
-    auto extra_tables = build_table_registry_from_python(tables_obj);
+    ibex::repl::DeclaredSchemas extra_declared;
+    auto extra_tables = build_table_registry_from_python(tables_obj, &extra_declared);
     if (!extra_tables.has_value()) {
         return set_python_error_from_message(
             PyExc_RuntimeError,
@@ -2545,7 +2676,8 @@ PyObject* py_session_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwa
     }
 
     auto evaluated = run_without_gil([&] {
-        return eval_table_in_session(**session, *source, *extra_tables, *extra_scalars, *udfs);
+        return eval_table_in_session(**session, *source, *extra_tables, extra_declared,
+                                     *extra_scalars, *udfs);
     });
     if (reraise_udf_error(*udfs)) {
         return nullptr;
@@ -2560,8 +2692,8 @@ PyObject* py_session_eval_file(PyObject* /*self*/, PyObject* args, PyObject* kwa
 // Complete pipelines use the same planning and lazy-reader path as the CLI
 // and R host. The older eval_table/session APIs retain their current behavior.
 void bound_table_destructor(PyObject* capsule) {
-    auto const* table = static_cast<ibex::runtime::Table*>(
-        PyCapsule_GetPointer(capsule, "ibex_pyarrow.bound_table"));
+    auto const* table =
+        static_cast<BoundTable*>(PyCapsule_GetPointer(capsule, "ibex_pyarrow.bound_table"));
     if (table != nullptr) {
         delete table;
     } else {
@@ -2571,11 +2703,14 @@ void bound_table_destructor(PyObject* capsule) {
 
 PyObject* py_bind_table(PyObject* /*self*/, PyObject* object) {
     try {
-        auto imported = build_runtime_table_from_python(object);
+        std::shared_ptr<const ibex::ir::SchemaInfo> declared;
+        auto imported = build_runtime_table_from_python(object, &declared);
         if (!imported.has_value()) {
             return set_python_error_from_message(PyExc_RuntimeError, imported.error());
         }
-        auto table = std::make_unique<ibex::runtime::Table>(std::move(*imported));
+        auto bound = std::make_unique<BoundTable>(
+            BoundTable{.table = std::move(*imported), .declared = std::move(declared)});
+        auto* table = &bound->table;
         // Apply Ibex's existing low-cardinality heuristic once at the input
         // boundary. Repeated queries reuse dictionary codes instead of copying
         // Arrow strings and hashing/gathering them again for every collection.
@@ -2603,9 +2738,10 @@ PyObject* py_bind_table(PyObject* /*self*/, PyObject* object) {
             }
         }
         PyObject* capsule =
-            PyCapsule_New(table.get(), "ibex_pyarrow.bound_table", bound_table_destructor);
+            PyCapsule_New(bound.get(), "ibex_pyarrow.bound_table", bound_table_destructor);
         if (capsule != nullptr) {
-            table.release();
+            // The capsule owns it now; its destructor deletes it.
+            static_cast<void>(bound.release());  // NOLINT(bugprone-unused-return-value)
         }
         return capsule;
     } catch (const std::exception& error) {
@@ -2627,7 +2763,8 @@ PyObject* py_execute_pipeline(PyObject* /*self*/, PyObject* args, PyObject* kwar
     if (!udfs.has_value()) {
         return set_python_error_from_message(PyExc_ValueError, udfs.error());
     }
-    auto tables = build_table_registry_from_python(tables_obj);
+    ibex::repl::DeclaredSchemas declared;
+    auto tables = build_table_registry_from_python(tables_obj, &declared);
     if (!tables.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, tables.error());
     }
@@ -2646,6 +2783,7 @@ PyObject* py_execute_pipeline(PyObject* /*self*/, PyObject* args, PyObject* kwar
         ibex::repl::ReplSession session(config, externs);
         ibex::repl::ReplSession::ExecuteOptions options;
         options.tables = std::move(*tables);
+        options.declared = std::move(declared);
         options.scalars = std::move(*scalars);
         options.render = false;
         options.plan_table_expressions = true;
@@ -2702,7 +2840,8 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
     if (PyCallable_Check(on_batch) == 0) {
         return set_python_error_from_message(PyExc_TypeError, "on_batch must be callable");
     }
-    auto tables = build_table_registry_from_python(tables_obj);
+    ibex::repl::DeclaredSchemas declared;
+    auto tables = build_table_registry_from_python(tables_obj, &declared);
     if (!tables.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, tables.error());
     }
@@ -2734,6 +2873,7 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
         ibex::repl::ReplSession session(config, externs);
         ibex::repl::ReplSession::ExecuteOptions options;
         options.tables = std::move(*tables);
+        options.declared = std::move(declared);
         options.scalars = std::move(*scalars);
         options.render = false;
         options.plan_table_expressions = true;
@@ -2836,7 +2976,8 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
     if (schema == nullptr) {
         return nullptr;
     }
-    auto tables = build_table_registry_from_python(tables_obj);
+    ibex::repl::DeclaredSchemas declared;
+    auto tables = build_table_registry_from_python(tables_obj, &declared);
     if (!tables) {
         return set_python_error_from_message(PyExc_RuntimeError, tables.error());
     }
@@ -2857,6 +2998,7 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
         ibex::repl::ReplSession session(config, externs);
         ibex::repl::ReplSession::ExecuteOptions options;
         options.tables = std::move(*tables);
+        options.declared = std::move(declared);
         options.scalars = std::move(*scalars);
         options.render = false;
         options.plan_table_expressions = true;

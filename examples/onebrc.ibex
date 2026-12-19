@@ -2,7 +2,7 @@
 import "csv";
 
 let measurements = csv::read("examples/measurements.txt", delimiter = ";", has_header = false)
-    [{ station = col1, temp = col2 }];
+    [{ station = col1, temp = col2 }] as { station: String, temp: Float64 };
 
 measurements[select {
     min_temp = min(temp),

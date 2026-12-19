@@ -1,0 +1,5 @@
+// An order-dependent call's argument is evaluated as a row expression with
+// its poison, then the call runs over it, then the expression around it
+// (SPEC.md 2.7). The only poisoned y (x == 2) is in an arm no row takes.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] };
+t[update { y = case { x == 2 => panic("ordered y"), else => x * 10 }, cs = cumsum(case { x == 2 => 0, else => y }), cp = cumprod(case { x == 2 => 0, else => y }), lg = lag(case { x == 2 => 0, else => y }, 1, default = 0), ld = lead(case { x == 2 => 0, else => y }, 1, default = 0), ff = fill_forward(case { x == 2 => null, else => y }), fb = fill_backward(case { x == 2 => 20, x == 1 => null, else => y }), e = cumsum(case { x == 2 => 0, else => y }) + 1 }][select { x, cs, cp, lg, ld, ff, fb, e }][order { x asc }];

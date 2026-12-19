@@ -1,0 +1,7 @@
+// The panic poisons r at x == 2, in group 1: sum(r) poisons every row of
+// group 1, so keeping x == 1 collects it.
+let t = Table { x = [1, 2, 3, 4, 5], g = [1, 1, 1, 2, 2] };
+
+t[update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }]
+ [update { s = sum(r) }, by g]
+ [filter x == 1];

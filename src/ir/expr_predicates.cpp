@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 
 #include <algorithm>
@@ -41,24 +42,76 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"__ibex_rolling_sum", {.kind = FnKind::Transform, .order_dependent = true}},
     {"__ibex_rolling_mean", {.kind = FnKind::Transform, .order_dependent = true}},
     {"rolling_sum", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_mean", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_min", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_max", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
+    {"rolling_mean",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_min",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_max",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
     {"rolling_count", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_median", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_std", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_ewma", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_quantile", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_skew", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"rolling_kurtosis", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
+    {"rolling_median",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_std",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
+    {"rolling_ewma",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_quantile",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::OneValue}},
+    {"rolling_skew",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
+    {"rolling_kurtosis",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
     {"rolling_first", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
     {"rolling_last", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
-    {"cumsum", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"cumprod", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"lag", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"lead", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"fill_forward", {.kind = FnKind::Transform, .order_dependent = true}},
-    {"fill_backward", {.kind = FnKind::Transform, .order_dependent = true}},
+    {"cumsum",
+     {.kind = FnKind::Transform,
+      .order_dependent = true,
+      .ordered_poison = OrderedPoison::Cumulative}},
+    {"cumprod",
+     {.kind = FnKind::Transform,
+      .order_dependent = true,
+      .ordered_poison = OrderedPoison::Cumulative}},
+    {"lag",
+     {.kind = FnKind::Transform,
+      .order_dependent = true,
+      .answer = AnswerRequirement::RowAtOffset,
+      .ordered_poison = OrderedPoison::Shift}},
+    {"lead",
+     {.kind = FnKind::Transform,
+      .order_dependent = true,
+      .answer = AnswerRequirement::RowAtOffset,
+      .ordered_poison = OrderedPoison::Shift}},
+    {"fill_forward",
+     {.kind = FnKind::Transform, .order_dependent = true, .ordered_poison = OrderedPoison::Fill}},
+    {"fill_backward",
+     {.kind = FnKind::Transform, .order_dependent = true, .ordered_poison = OrderedPoison::Fill}},
     {"window_start", {.kind = FnKind::Transform}},
     {"window_end", {.kind = FnKind::Transform}},
     {"rand_uniform", {.kind = FnKind::Generator}},
@@ -72,25 +125,29 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"rep", {.kind = FnKind::Generator}},
     {"seq", {.kind = FnKind::Generator}},
     {"sum", {.kind = FnKind::Aggregate}},
-    {"mean", {.kind = FnKind::Aggregate}},
-    {"min", {.kind = FnKind::Aggregate}},
-    {"max", {.kind = FnKind::Aggregate}},
-    {"sql_min", {.kind = FnKind::Aggregate}},
-    {"sql_max", {.kind = FnKind::Aggregate}},
+    {"sum_or_null", {.kind = FnKind::Aggregate}},
+    {"mean", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"min", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"max", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"sql_min", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"sql_max", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
     {"count", {.kind = FnKind::Aggregate}},
     {"count_distinct", {.kind = FnKind::Aggregate}},
-    {"first", {.kind = FnKind::Aggregate}},
-    {"last", {.kind = FnKind::Aggregate}},
-    {"first_null", {.kind = FnKind::Aggregate}},
-    {"last_null", {.kind = FnKind::Aggregate}},
-    {"median", {.kind = FnKind::Aggregate}},
-    {"std", {.kind = FnKind::Aggregate}},
-    {"ewma", {.kind = FnKind::Aggregate}},
-    {"quantile", {.kind = FnKind::Aggregate}},
-    {"skew", {.kind = FnKind::Aggregate}},
-    {"kurtosis", {.kind = FnKind::Aggregate}},
-    {"cov", {.kind = FnKind::Aggregate}},
-    {"corr", {.kind = FnKind::Aggregate}},
+    {"first",
+     {.kind = FnKind::Aggregate, .reads_in_order = true, .answer = AnswerRequirement::OneValue}},
+    {"last",
+     {.kind = FnKind::Aggregate, .reads_in_order = true, .answer = AnswerRequirement::OneValue}},
+    {"first_null", {.kind = FnKind::Aggregate, .reads_in_order = true}},
+    {"last_null", {.kind = FnKind::Aggregate, .reads_in_order = true}},
+    {"median", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"std", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
+    {"ewma",
+     {.kind = FnKind::Aggregate, .reads_in_order = true, .answer = AnswerRequirement::OneValue}},
+    {"quantile", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::OneValue}},
+    {"skew", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
+    {"kurtosis", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
+    {"cov", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
+    {"corr", {.kind = FnKind::Aggregate, .answer = AnswerRequirement::SeveralValues}},
     {"corr_or_nan", {.kind = FnKind::Aggregate}},
     {"abs", {.kind = FnKind::Scalar}},
     {"__interp", {.kind = FnKind::Scalar}},
@@ -99,6 +156,9 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     // a `case` ran serially outside every map kernel. A null condition falls
     // through to the next arm, so nulls are absorbed, as for `coalesce`.
     {"__case", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Absorbs}},
+    // `panic("message")` fails the query on the rows that reach it; it never
+    // yields a value, so it is row-local and may run on any subset of rows.
+    {"panic", {.kind = FnKind::Scalar}},
     {"acos", {.kind = FnKind::Scalar}},
     {"asin", {.kind = FnKind::Scalar}},
     {"atan", {.kind = FnKind::Scalar}},
@@ -112,8 +172,9 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"with_timezone", {.kind = FnKind::Transform}},
     {"in_timezone", {.kind = FnKind::Transform}},
     {"floor", {.kind = FnKind::Scalar}},
-    {"floordiv", {.kind = FnKind::Scalar}},
-    {"floormod", {.kind = FnKind::Scalar}},
+    // Null where the divisor is 0 as well as where an argument is null.
+    {"floordiv", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"floormod", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
     {"hour", {.kind = FnKind::Scalar}},
     {"is_nan", {.kind = FnKind::Scalar}},
     {"__ibex_nan_high_eq", {.kind = FnKind::Scalar}},
@@ -163,6 +224,15 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
     {"Float32", {.kind = FnKind::Scalar}},
     {"Float64", {.kind = FnKind::Scalar}},
     {"Decimal", {.kind = FnKind::Scalar}},
+    // The casts, null where they fail (`Int64(s, default = ..)`).
+    {"__ibex_try_Int", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Int32", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Int64", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Float32", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Float64", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Decimal", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_try_Date", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
+    {"__ibex_null_if_none", {.kind = FnKind::Scalar, .null_behavior = NullBehavior::Introduces}},
 });
 
 }  // namespace
@@ -205,6 +275,17 @@ auto scalar_null_behavior(std::string_view name) -> std::optional<NullBehavior> 
         return std::nullopt;
     }
     return info->null_behavior;
+}
+
+auto divisor_never_zero(const Expr& divisor) -> bool {
+    const auto* literal = std::get_if<Literal>(&divisor.node);
+    if (literal == nullptr) {
+        return false;
+    }
+    if (const auto* integer = std::get_if<std::int64_t>(&literal->value)) {
+        return *integer != 0;
+    }
+    return std::holds_alternative<double>(literal->value);
 }
 
 namespace {
@@ -255,6 +336,9 @@ auto every_call(const Expr& expr, OkCall ok) -> bool {
 template <typename BadKind>
 auto no_call_of_kind(const Expr& expr, BadKind bad) -> bool {
     return every_call(expr, [&](const CallExpr& call) {
+        if (call.callee == "__null" && call.args.empty()) {
+            return !bad(FnKind::Scalar);  // `null`: a constant
+        }
         const auto kind = fn_kind(call.callee);
         return kind.has_value() && !bad(*kind);
     });
@@ -262,13 +346,111 @@ auto no_call_of_kind(const Expr& expr, BadKind bad) -> bool {
 
 }  // namespace
 
-auto is_row_local_update_expr(const Expr& expr) -> bool {
-    return no_call_of_kind(
-        expr, [](FnKind k) { return k == FnKind::Transform || k == FnKind::Generator; });
+auto is_panic_call(const Expr& expr) -> bool {
+    const auto* call = std::get_if<CallExpr>(&expr.node);
+    if (call == nullptr || call->callee != "panic" || call->args.size() != 1 ||
+        !call->named_args.empty()) {
+        return false;
+    }
+    const auto* literal = std::get_if<Literal>(&call->args.front()->node);
+    return literal != nullptr && std::holds_alternative<std::string>(literal->value);
 }
 
+auto panic_message(const Expr& expr) -> std::string {
+    if (!is_panic_call(expr)) {
+        return {};
+    }
+    const auto& call = std::get<CallExpr>(expr.node);
+    return std::get<std::string>(std::get<Literal>(call.args.front()->node).value);
+}
+
+auto contains_panic(const Expr& expr) -> bool {
+    // Not `every_call`: that walk treats a RankExpr as disqualifying, and a
+    // rank holds no expression a panic could hide in.
+    return std::visit(
+        [](const auto& n) -> bool {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr>) {
+                return contains_panic(*n.left) || contains_panic(*n.right);
+            } else if constexpr (std::is_same_v<T, LogicalExpr>) {
+                return contains_panic(*n.left) || (n.right != nullptr && contains_panic(*n.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return contains_panic(*n.operand);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                return n.callee == "panic" ||
+                       std::ranges::any_of(n.args,
+                                           [](const auto& a) { return contains_panic(*a); }) ||
+                       std::ranges::any_of(
+                           n.named_args, [](const auto& na) { return contains_panic(*na.value); });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+namespace {
+auto expr_ptr_equal(const ExprPtr& a, const ExprPtr& b) -> bool;
+}  // namespace
+
+// NOLINTNEXTLINE(misc-no-recursion)
+auto expr_equal(const Expr& a, const Expr& b) -> bool {
+    if (a.node.index() != b.node.index()) {
+        return false;
+    }
+    return std::visit(
+        [&b](const auto& lhs) -> bool {
+            using T = std::decay_t<decltype(lhs)>;
+            const auto& rhs = std::get<T>(b.node);
+            if constexpr (std::is_same_v<T, ColumnRef>) {
+                return lhs.name == rhs.name && lhs.source == rhs.source &&
+                       lhs.lexical == rhs.lexical && lhs.side == rhs.side;
+            } else if constexpr (std::is_same_v<T, Literal>) {
+                return lhs.value == rhs.value;
+            } else if constexpr (std::is_same_v<T, CompareExpr>) {
+                return lhs.op == rhs.op && lhs.float_comparison == rhs.float_comparison &&
+                       expr_ptr_equal(lhs.left, rhs.left) && expr_ptr_equal(lhs.right, rhs.right);
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, LogicalExpr>) {
+                return lhs.op == rhs.op && expr_ptr_equal(lhs.left, rhs.left) &&
+                       expr_ptr_equal(lhs.right, rhs.right);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (lhs.callee != rhs.callee || lhs.args.size() != rhs.args.size() ||
+                    lhs.named_args.size() != rhs.named_args.size()) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < lhs.args.size(); ++i) {
+                    if (!expr_ptr_equal(lhs.args[i], rhs.args[i])) {
+                        return false;
+                    }
+                }
+                for (std::size_t i = 0; i < lhs.named_args.size(); ++i) {
+                    if (lhs.named_args[i].name != rhs.named_args[i].name ||
+                        !expr_ptr_equal(lhs.named_args[i].value, rhs.named_args[i].value)) {
+                        return false;
+                    }
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return lhs.negated == rhs.negated && expr_ptr_equal(lhs.operand, rhs.operand);
+            } else {
+                return false;  // RankExpr
+            }
+        },
+        a.node);
+}
+
+namespace {
+// NOLINTNEXTLINE(misc-no-recursion)
+auto expr_ptr_equal(const ExprPtr& a, const ExprPtr& b) -> bool {
+    if (a == nullptr || b == nullptr) {
+        return a == nullptr && b == nullptr;
+    }
+    return expr_equal(*a, *b);
+}
+}  // namespace
+
 auto is_subset_evaluable_expr(const Expr& expr) -> bool {
-    return no_call_of_kind(expr, [](FnKind k) { return k != FnKind::Scalar; });
+    return evaluation_needs(expr).row_local();
 }
 
 auto is_group_parallel_safe_expr(const Expr& expr) -> bool {
@@ -412,6 +594,58 @@ void collect_expr_column_refs(const Expr& expr, robin_hood::unordered_set<std::s
                 for (const auto& key : n.order_keys) {
                     out.insert(key.name);
                 }
+            }
+        },
+        expr.node);
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+// NOLINTNEXTLINE(misc-no-recursion)
+auto contains_rank(const Expr& expr) -> bool {
+    const auto in = [](const ExprPtr& arg) { return arg != nullptr && contains_rank(*arg); };
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, RankExpr>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                return std::ranges::any_of(node.args, in) ||
+                       std::ranges::any_of(node.named_args,
+                                           [&](const NamedArg& named) { return in(named.value); });
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                return in(node.left) || in(node.right);
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return in(node.operand);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+auto contains_aggregate_call(const Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                return is_aggregate_func(node.callee) ||
+                       std::ranges::any_of(node.args,
+                                           [](const ExprPtr& arg) {
+                                               return arg != nullptr &&
+                                                      contains_aggregate_call(*arg);
+                                           }) ||
+                       std::ranges::any_of(node.named_args, [](const NamedArg& named) {
+                           return named.value != nullptr && contains_aggregate_call(*named.value);
+                       });
+            } else if constexpr (std::is_same_v<T, BinaryExpr> || std::is_same_v<T, CompareExpr> ||
+                                 std::is_same_v<T, LogicalExpr>) {
+                return (node.left != nullptr && contains_aggregate_call(*node.left)) ||
+                       (node.right != nullptr && contains_aggregate_call(*node.right));
+            } else if constexpr (std::is_same_v<T, IsNullExpr>) {
+                return node.operand != nullptr && contains_aggregate_call(*node.operand);
+            } else {
+                return false;
             }
         },
         expr.node);

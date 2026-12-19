@@ -7,9 +7,11 @@
 #include <ibex/ir/pending_order.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <robin_hood.h>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ibex::ir {
@@ -112,6 +114,11 @@ class PendingOrderPass final : public OptimizationPass {
 };
 
 }  // namespace
+
+auto plan_rewrites_enabled() -> bool {
+    const char* value = std::getenv("IBEX_PLAN_REWRITES");
+    return value == nullptr || std::string_view(value) != "0";
+}
 
 auto is_elidable(const EffectSummary& effects) -> bool {
     return effects.is_pure();

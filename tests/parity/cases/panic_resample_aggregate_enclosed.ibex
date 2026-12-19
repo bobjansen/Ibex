@@ -1,0 +1,6 @@
+// Bucket [2ns, 4ns) holds the poisoned y; the expressions around its sum
+// do not read it.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }, "ts")
+    [update { y = case { x == 2 => panic("enclosed y"), else => x * 10 } }];
+t[resample 2ns, select { m = min(x), a = false && sum(y) > 0,
+    b = case { min(x) > 2 => sum(y), else => 0 } }][select { m, a, b }][order { m asc }];

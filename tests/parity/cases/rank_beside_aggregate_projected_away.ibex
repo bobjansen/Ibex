@@ -1,0 +1,5 @@
+// Without by, the field holding the poisoned sum is projected away: its
+// poison is never read.
+let t = Table { g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+
+t[update { s = rank(x) + sum(case { x == 2 => panic("p"), else => x }) }][select { x }];

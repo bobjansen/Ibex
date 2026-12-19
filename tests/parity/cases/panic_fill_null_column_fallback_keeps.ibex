@@ -1,0 +1,7 @@
+// panic_fill_null_column_fallback with n null at x == 2: the fallback there
+// is the poisoned `p`, which reaches the result.
+let t = Table { x = [1, 2, 3], n = [1, null, 3] };
+
+t[update { p = case { x == 2 => panic("p at 2"), else => x } }]
+ [update { z = fill_null(n, p) }]
+ [select { x, z }];

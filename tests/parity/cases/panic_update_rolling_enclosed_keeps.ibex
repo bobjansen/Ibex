@@ -1,0 +1,4 @@
+// The window of x == 3 holds the poisoned x == 2, and `+` reads it.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }
+    [update { y = case { x == 2 => panic("rolling y"), else => x * 10 } }];
+t[update { d = rolling_sum(y, 2) + 1 }][filter x == 3][select { x, d }];

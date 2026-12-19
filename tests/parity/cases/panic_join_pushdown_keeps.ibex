@@ -1,0 +1,6 @@
+// The filter is pushed below the join; x == 2 has y == 0 and a match, so the
+// join keeps its poisoned row and the count collects it.
+let t = Table { x = [1, 2, 3], y = [1, 0, 2] };
+let k = Table { x = [1, 2], w = [10, 20] };
+
+(t join k on x)[filter case { y == 0 => panic("y is 0"), else => true }][select { n = count() }];

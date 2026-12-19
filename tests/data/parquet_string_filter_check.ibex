@@ -40,7 +40,7 @@ fact[filter !like(text, "%tag3%")][
     select {
         rows = count(),
         id_total = sum(id),
-        lo = min(id),
-        hi = max(id)
+        lo = min(id, default = null),
+        hi = max(id, default = null)
     }
 ];

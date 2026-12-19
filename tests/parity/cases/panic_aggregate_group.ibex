@@ -1,0 +1,7 @@
+// The panic poisons x == 2, in group 1, so group 1's sum is poisoned (rule
+// P5). The filter keeps only group 0, so the query succeeds.
+let t = Table { x = [1, 2, 3, 4], g = [0, 1, 1, 0] };
+
+t[update { r = case { x == 2 => panic("x is 2"), else => x } }]
+ [select { s = sum(r), m = max(x) }, by g]
+ [filter m == 4];

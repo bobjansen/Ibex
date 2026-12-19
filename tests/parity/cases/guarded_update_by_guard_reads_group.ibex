@@ -1,0 +1,3 @@
+// The guard itself reads the group: x above its group's mean.
+let t = Table { g = [1, 2, 1, 2], x = [1, 2, 3, 4] };
+t[where x > mean(x) update { above = true }, by g][order { x asc }];

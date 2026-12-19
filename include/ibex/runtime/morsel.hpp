@@ -90,6 +90,12 @@ struct TableRangeMorsel {
     return out;
 }
 
+/// Rows `[begin, end)` of a column's null-ness: its validity and its poison.
+[[nodiscard]] inline auto slice_nullness(const Nullness& src, std::size_t begin, std::size_t end)
+    -> Nullness {
+    return Nullness(gather_validity(src, begin, end), poison::slice(src.poison, begin, end));
+}
+
 /// Materialize rows `[begin, end)` of `input` as a chunk stamped with its
 /// morsel identity (`sequence`, and `row_offset = begin`).
 ///
@@ -106,12 +112,13 @@ struct TableRangeMorsel {
         chunk.columns.push_back(ColumnEntry{
             .name = entry.name,
             .column = std::make_shared<ColumnValue>(gather_range(*entry.column, begin, end)),
-            .validity = gather_validity(entry.validity, begin, end),
+            .validity = slice_nullness(entry.validity, begin, end),
         });
     }
     if (input.columns.empty()) {
         chunk.logical_rows = end - begin;
     }
+    chunk.row_state = row_state::slice(input.row_state, begin, end);
     // A morsel is a contiguous row range: a `Subset`, under which all three
     // properties survive. `grouped_by` in particular must come along — it is the
     // hazard flag that stops an unpartitioned order-dependent call from reading

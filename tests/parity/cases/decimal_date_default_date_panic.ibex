@@ -1,0 +1,3 @@
+let t = Table { s = ["1.25", "x", null, "123456.789"], n = [1, 3000000000, null, 19000] };
+
+t[update { d = Date(n, default = panic("bad day")) }][filter n < 100000];

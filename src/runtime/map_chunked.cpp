@@ -14,6 +14,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -351,6 +352,15 @@ class ChunkedFilterTailOperator final : public Operator {
         Table out = std::move(buffered_.front());
         buffered_.pop_front();
         const std::size_t n_cols = out.columns.size();
+        std::vector<row_state::Part> state_parts;
+        state_parts.push_back({.offset = 0, .state = std::move(out.row_state)});
+        std::vector<std::vector<poison::Part>> poison_parts(n_cols);
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            if (out.columns[i].validity.poison != nullptr) {
+                poison_parts[i].push_back(
+                    poison::Part{.offset = 0, .set = out.columns[i].validity.poison});
+            }
+        }
         while (!buffered_.empty()) {
             Table& src_t = buffered_.front();
             if (src_t.columns.size() != n_cols) {
@@ -361,6 +371,7 @@ class ChunkedFilterTailOperator final : public Operator {
             // column after the first.
             const std::size_t dst_rows = out.rows();
             const std::size_t src_rows = src_t.rows();
+            state_parts.push_back({.offset = dst_rows, .state = std::move(src_t.row_state)});
             if (n_cols == 0) {
                 out.logical_rows = dst_rows + src_rows;
             }
@@ -372,11 +383,15 @@ class ChunkedFilterTailOperator final : public Operator {
                     return std::unexpected("tail: chunk schema mismatch (column type)");
                 }
                 append_validity(out.columns[i].validity, dst_rows, src_t.columns[i].validity,
-                                src_rows);
+                                src_rows, poison_parts[i]);
                 append_column_values(out.mutable_column(i), *src_t.columns[i].column);
             }
             buffered_.pop_front();
         }
+        for (std::size_t i = 0; i < n_cols; ++i) {
+            out.columns[i].validity.poison = poison::concat(poison_parts[i]);
+        }
+        out.row_state = row_state::concat(state_parts);
         return out;
     }
 
@@ -509,7 +524,8 @@ class ChunkedRenameOperator final : public Operator {
 
 /// Per-chunk update for row-local field expressions. `build_operator()` only
 /// routes here when all of the UpdateNode's field expressions are row-local
-/// (per `is_row_local_update_expr`) and there are no tuple_fields or
+/// (`evaluation_needs(...).row_local()`: no aggregate, which would reduce
+/// each chunk on its own) and there are no tuple_fields or
 /// group_by clauses — the subset where running `update_table` per chunk is
 /// equivalent to running it on the materialized table.
 class ChunkedUpdateOperator final : public Operator {
@@ -545,6 +561,40 @@ class ChunkedUpdateOperator final : public Operator {
     const ScalarRegistry* scalars_;
     const ExternRegistry* externs_;
     const ExecutionContext* exec_;
+};
+
+/// An unconditional `CollectPoisonNode`, chunk by chunk: collects the named
+/// columns (every column, for `all`) of each chunk its child passes on and
+/// drops the hidden columns it spent. Chunks arrive in row order, so the first
+/// poisoned chunk holds the poisoned row a whole-table collection reports.
+class ChunkedCollectPoisonOperator final : public Operator {
+   public:
+    ChunkedCollectPoisonOperator(OperatorPtr child, const std::vector<std::string>* columns,
+                                 bool all, bool every_column)
+        : child_(std::move(child)), columns_(columns), all_(all), every_column_(every_column) {}
+
+    [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
+        auto chunk_res = child_->next();
+        if (!chunk_res.has_value()) {
+            return std::unexpected(std::move(chunk_res.error()));
+        }
+        if (!chunk_res.value().has_value()) {
+            return std::optional<Chunk>{};
+        }
+        Chunk chunk = std::move(*chunk_res.value());
+        const auto identity = chunk_identity_of(chunk);
+        Table table = chunk_to_table(std::move(chunk));
+        if (auto error = collect_poison_node(table, *columns_, all_, every_column_)) {
+            return std::unexpected(std::move(*error));
+        }
+        return std::optional<Chunk>{table_to_chunk(std::move(table), identity)};
+    }
+
+   private:
+    OperatorPtr child_;
+    const std::vector<std::string>* columns_;
+    bool all_;
+    bool every_column_;
 };
 
 class ChunkedHeadOperator final : public Operator {
@@ -968,6 +1018,12 @@ auto build_physical_head(const ir::Node& node, const TableRegistry& registry,
     }
     return std::make_unique<ChunkedHeadOperator>(std::move(child_op.value()), *count,
                                                  &head.group_by());
+}
+
+auto make_collect_poison_operator(OperatorPtr child, const std::vector<std::string>* columns,
+                                  bool all, bool every_column) -> OperatorPtr {
+    return std::make_unique<ChunkedCollectPoisonOperator>(std::move(child), columns, all,
+                                                          every_column);
 }
 
 /// Build a `FilterHead` / `FilterTail` breaker (fused `Head(Filter(x))` /

@@ -1,0 +1,5 @@
+// A `panic` an arm reaches poisons the rows that take it, which here reach
+// the result.
+let t = Table { x = [1, 2, 3], v = ["bad", "2", "3"] };
+
+t[update { z = case { x == 1 => 42, else => Int64(v) + case { x == 3 => panic("x is 3"), else => x } } }];

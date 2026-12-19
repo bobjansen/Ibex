@@ -1,0 +1,7 @@
+// The predicate panics where y == 0 (x == 2 and x == 4). The filter keeps those
+// rows as poisoned rows; a projection, a sort and a row-local update carry them
+// to the filter that drops them, so the query succeeds.
+let t = Table { x = [1, 2, 3, 4, 5], y = [1, 0, 2, 0, 3] };
+
+t[filter case { y == 0 => panic("y is 0"), else => x > 1 }]
+ [select { x }][order { x desc }][update { w = x * 2 }][filter x != 2 && x != 4];

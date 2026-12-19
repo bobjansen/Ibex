@@ -1,0 +1,8 @@
+// A rolling call inside an expression runs first, poisoning the rows whose
+// window holds the poisoned y (x == 2, x == 3); the expression around it
+// then reads its result row by row (SPEC.md 2.7): `false && ..` is false,
+// and the case takes `0` on those rows.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }
+    [update { y = case { x == 2 => panic("rolling y"), else => x * 10 } }];
+t[update { a = false && rolling_sum(y, 2) > 0, c = case { x > 3 => rolling_sum(y, 2), else => 0 },
+    d = rolling_sum(y, 2) + 1 }][filter x != 2 && x != 3][select { x, a, c, d }][order { x asc }];

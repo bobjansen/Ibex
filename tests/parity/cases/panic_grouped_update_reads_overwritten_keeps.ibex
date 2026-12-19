@@ -1,0 +1,5 @@
+// As panic_grouped_update_reads_overwritten, but `s` is kept: row x == 1
+// shares its group with the poisoned row, so its `s` is poisoned and the
+// query fails although that row's own `y` is not.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3], y = [1, 2, 3] };
+t[update { y = case { x == 2 => panic("grouped y"), else => x * 10 }, s = sum(y) }, by g][filter x != 2][select { x, s }][order { x asc }];

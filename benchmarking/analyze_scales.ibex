@@ -11,7 +11,9 @@
 
 extern fn csv::read(path: String) -> DataFrame from "csv.hpp";
 
-let raw = csv::read("benchmarking/results/scales.csv");
+let raw = csv::read("benchmarking/results/scales.csv") as {
+    dataset_rows: Int64, framework: String, query: String, avg_ms: Float64
+};
 
 // Keep only execution-time rows (exclude ibex+parse).
 let ibex = raw[filter framework == "ibex"]

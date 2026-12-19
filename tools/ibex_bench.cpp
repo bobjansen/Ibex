@@ -3809,7 +3809,7 @@ int main(int argc, char** argv) {
                  R"(as_timeframe(tf_data, "ts")[window 1m, update { med = rolling_median(price) }])"},
             {.name = "tf_rolling_std_1m",
              .source =
-                 R"(as_timeframe(tf_data, "ts")[window 1m, update { s = rolling_std(price) }])"},
+                 R"(as_timeframe(tf_data, "ts")[window 1m, update { s = rolling_std(price, default = 0.0) }])"},
             {.name = "tf_rolling_ewma_1m",
              .source =
                  R"(as_timeframe(tf_data, "ts")[window 1m, update { e = rolling_ewma(price, 0.1) }])"},

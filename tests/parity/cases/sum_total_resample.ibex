@@ -1,0 +1,3 @@
+let ts = Table { ts = [1000000000, 2000000000, 3000000000, 5000000000], v = [1, null, null, 3] };
+
+as_timeframe(ts, "ts")[resample 2s, select { s = sum(v) }];

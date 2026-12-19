@@ -1,0 +1,5 @@
+// As aggregate_expression_logic_by, over each row's 2ns window: sums 10, 30,
+// 50, 70.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [10, 20, 30, 40] }, "ts");
+t[window 2ns, update { gt = sum(y) > 30, both = sum(y) > 30 && x > 3, neg = !(sum(y) > 30),
+    c = case { x > 3 => sum(y), else => 0 } }][select { x, gt, both, neg, c }][order { x asc }];

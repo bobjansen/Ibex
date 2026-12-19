@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/parser/lower.hpp>
@@ -92,6 +93,40 @@ TEST_CASE("schema: update adds derived columns with inferred types", "[ir][schem
     REQUIRE(names(s) == std::vector<std::string>{"a", "b", "c", "d", "e"});
     REQUIRE(type_of(s, "d") == ColumnType::Int64);  // copy of a
     REQUIRE(type_of(s, "e") == ColumnType::Int64);  // integer literal
+}
+
+TEST_CASE("schema: an unguarded update's fields read the fields before them", "[ir][schema]") {
+    // `z` reads the `a` the field before it wrote, a Float64, and `e` the
+    // column `d` it added.
+    auto s =
+        schema_of("t[update { a = Float64(a) / 2, z = a + 1, d = a, e = d }];", base_sources());
+    REQUIRE(s.is_known());
+    CHECK(type_of(s, "z") == ColumnType::Float64);
+    CHECK(type_of(s, "e") == ColumnType::Float64);
+    CHECK_FALSE(ibex::ir::check_column_refs(*lowered_of("t[update { d = a * 2, e = d + 1 }];"),
+                                            base_sources(), {}, true)
+                    .has_value());
+}
+
+TEST_CASE("schema: a guarded update's fields read its input", "[ir][schema]") {
+    const auto s =
+        schema_of("t[where a > 1 update { a = Float64(a) / 2, z = a + 1 }];", base_sources());
+    REQUIRE(s.is_known());
+    CHECK(type_of(s, "z") == ColumnType::Int64);
+    const auto error = ibex::ir::check_column_refs(
+        *lowered_of("t[where a > 1 update { d = a * 2, e = d + 1 }];"), base_sources(), {}, true);
+    CHECK(error.value_or("") == "update: column 'd' not found in input");
+}
+
+TEST_CASE("schema: a case takes its type from every value arm, else included", "[ir][schema]") {
+    // The else arm is the last argument: a panic arm leaves it the only typed one.
+    auto s = schema_of(
+        "t[update { d = case { a == 2 => panic(\"two\"), else => a }, "
+        "e = case { a == 2 => 1, else => b } }];",
+        base_sources());
+    REQUIRE(s.is_known());
+    REQUIRE(type_of(s, "d") == ColumnType::Int64);
+    REQUIRE(type_of(s, "e") == ColumnType::Float64);  // 1 and b: the numeric join
 }
 
 TEST_CASE("schema: rename relabels columns, keeping the rest", "[ir][schema]") {
@@ -698,6 +733,18 @@ TEST_CASE("schema: a source's nullability survives the row-shaping operators", "
     }
 }
 
+TEST_CASE("schema: nullable alternatives prevent a static non-null assertion", "[ir][schema]") {
+    for (const auto* query : {"t[update { b = case { a == 1 => 1.0, else => b } }]",
+                              "t[where a == 1 update { b = 1.0 }]"}) {
+        CAPTURE(query);
+        auto plan = lowered_of(std::string(query) + " as DataFrame<{ b: Float64 }>;");
+        REQUIRE(ibex::ir::check_ascriptions(*plan, nullable_sources()).has_value());
+        CHECK_FALSE(ibex::ir::node_cast<ibex::ir::AscribeNode>(*plan).checked());
+    }
+    auto present = schema_of("t[where a == 1 update { a = 2 }];", nullable_sources());
+    CHECK(nulls_of(present, "a") == Nullability::Never);
+}
+
 TEST_CASE("schema: a Table literal is null-free only without null elements", "[ir][schema]") {
     // `Never` here is a proof a later pass may fold `is null` against, so a
     // literal list written with `null` elements must not claim it.
@@ -816,13 +863,14 @@ TEST_CASE("schema: assigning over a column replaces its proof", "[ir][schema]") 
     CHECK(nulls_of(s, "a") == Nullability::Maybe);
 }
 
-TEST_CASE("schema: a grouped count is null-free and a grouped sum inherits", "[ir][schema]") {
+TEST_CASE("schema: a grouped count and a grouped sum are null-free", "[ir][schema]") {
     auto s = schema_of("t[select { c, n = count(), sa = sum(a), sb = sum(b) }, by c];",
                        nullable_sources());
     REQUIRE(s.is_known());
     CHECK(nulls_of(s, "n") == Nullability::Never);
     CHECK(nulls_of(s, "sa") == Nullability::Never);
-    CHECK(nulls_of(s, "sb") == Nullability::Maybe);
+    // A sum over no values is 0, so a nullable input does not make it null.
+    CHECK(nulls_of(s, "sb") == Nullability::Never);
     // The key column holds one of the values it grouped, so it carries that
     // column's own proof -- here, none.
     CHECK(nulls_of(s, "c") == Nullability::Maybe);
@@ -965,14 +1013,47 @@ TEST_CASE("schema: a semi join keeps the left's proofs and an anti join its key"
     CHECK(nulls_of(a, "lv") == Nullability::Never);
 }
 
-TEST_CASE("schema: an ascription asserts nothing and erases nothing", "[ir][schema]") {
-    // There is no surface syntax to ascribe nullability with, so the ascription
-    // adds no proof -- but it is an identity on the data, so it must not take
-    // away the one its input arrived with either.
-    auto s = schema_of("t as DataFrame<{ a: Int64, b: Float64 }>;", nullable_sources());
+TEST_CASE("schema: an ascription with `?` asserts nothing and erases nothing", "[ir][schema]") {
+    // `T?` makes no claim about nulls -- but the ascription is an identity on
+    // the data, so it must not take away the proof its input arrived with.
+    auto s = schema_of("t as DataFrame<{ a: Int64?, b: Float64? }>;", nullable_sources());
     REQUIRE(s.is_known());
     CHECK(nulls_of(s, "a") == Nullability::Never);
     CHECK(nulls_of(s, "b") == Nullability::Maybe);
+}
+
+TEST_CASE("schema: a parameter check preserves the time index and unique keys", "[ir][schema]") {
+    auto input = SchemaInfo::known(
+        {{.name = "ts", .type = ColumnType::Timestamp}, {.name = "x", .type = ColumnType::Int64}},
+        false, "ts");
+    input.add_unique_key({"ts"});
+    ibex::ir::Builder builder;
+    auto check =
+        builder.ascribe({{.name = "x", .type = ColumnType::Int64, .nulls = Nullability::Never}},
+                        /*open=*/false, /*narrows=*/false);
+    check->add_child(builder.scan("t"));
+    const auto result = ibex::ir::infer_schema(*check, {{"t", input}});
+    CHECK(result.time_index() == input.time_index());
+    CHECK(result.is_unique_within({"ts"}));
+    CHECK(nulls_of(result, "x") == Nullability::Never);
+}
+
+TEST_CASE("schema: an unmarked ascribed column is asserted non-null", "[ir][schema]") {
+    // Without `?` the ascription asserts the column holds no null, and checks
+    // it, so the column is proved whatever the input could say.
+    auto s = schema_of("t as DataFrame<{ a: Int64, b: Float64 }>;", nullable_sources());
+    REQUIRE(s.is_known());
+    CHECK(nulls_of(s, "a") == Nullability::Never);
+    CHECK(nulls_of(s, "b") == Nullability::Never);
+
+    // The assertion is settled before execution only where the input already
+    // proves it; `b` is not proved by `nullable_sources`, so the data is checked.
+    auto tree = lowered_of("t as DataFrame<{ a: Int64, b: Float64 }>;");
+    REQUIRE(ibex::ir::check_ascriptions(*tree, nullable_sources()).has_value());
+    CHECK_FALSE(static_cast<const ibex::ir::AscribeNode&>(*tree).checked());
+    auto proved = lowered_of("t as DataFrame<{ a: Int64 }>;");
+    REQUIRE(ibex::ir::check_ascriptions(*proved, nullable_sources()).has_value());
+    CHECK(static_cast<const ibex::ir::AscribeNode&>(*proved).checked());
 }
 
 TEST_CASE("schema: a literal column is null-free", "[ir][schema]") {
@@ -1195,7 +1276,7 @@ TEST_CASE("schema: a cross join preserves both sides' proofs", "[ir][schema]") {
 
 TEST_CASE("fuse_checked_ascriptions: a checked Ascribe(Scan) fuses into a bare Scan",
           "[ir][schema][fuse_checked_ascriptions]") {
-    auto tree = lowered_of("t as DataFrame<{ a: Int64, b: Float64 }>;");
+    auto tree = lowered_of("t as DataFrame<{ a: Int64?, b: Float64? }>;");
     REQUIRE(tree->kind() == ibex::ir::NodeKind::Ascribe);
     auto ok = ibex::ir::check_ascriptions(*tree, base_sources());
     REQUIRE(ok.has_value());
@@ -1238,7 +1319,7 @@ TEST_CASE("fuse_checked_ascriptions: a checked ascription over a non-Scan child 
     // bare source name -- here `base` is a Filter over the scan. The rule is
     // deliberately narrow to the direct Ascribe(Scan) shape, so this must
     // survive fusion unchanged even though the ascription itself is checked.
-    auto tree = lowered_of("t[filter a > 0] as DataFrame<{ a: Int64, b: Float64, c: String }>;");
+    auto tree = lowered_of("t[filter a > 0] as DataFrame<{ a: Int64?, b: Float64?, c: String? }>;");
     REQUIRE(tree->kind() == ibex::ir::NodeKind::Ascribe);
     auto ok = ibex::ir::check_ascriptions(*tree, base_sources());
     REQUIRE(ok.has_value());
@@ -1256,8 +1337,8 @@ TEST_CASE("fuse_checked_ascriptions: infer_schema is unchanged by fusion",
     // Highest-risk correctness surface: every schema-aware pass depends on
     // infer_schema, so a fused Scan must report byte-identical field names,
     // types and nullability to what the pre-fusion Ascribe(Scan) tree did.
-    auto pre = lowered_of("t as DataFrame<{ a: Int64, b: Float64 }>;");
-    auto post = lowered_of("t as DataFrame<{ a: Int64, b: Float64 }>;");
+    auto pre = lowered_of("t as DataFrame<{ a: Int64?, b: Float64? }>;");
+    auto post = lowered_of("t as DataFrame<{ a: Int64?, b: Float64? }>;");
     REQUIRE(ibex::ir::check_ascriptions(*post, nullable_sources()).has_value());
     post = ibex::ir::fuse_checked_ascriptions(std::move(post));
     REQUIRE(post->kind() == ibex::ir::NodeKind::Scan);
@@ -1271,5 +1352,16 @@ TEST_CASE("fuse_checked_ascriptions: infer_schema is unchanged by fusion",
         CHECK(type_of(before, name) == type_of(after, name));
         CAPTURE(name);
         CHECK(nulls_of(before, name) == nulls_of(after, name));
+    }
+}
+
+TEST_CASE("schema: the merge form checks its keys as the tuple form does", "[ir][schema]") {
+    // `update = expr` once dropped its `by`, so a missing key went unseen.
+    for (const char* source : {"t[where a > 1 update = u, by missing];",
+                               "t[where a > 1 update { (x) = u }, by missing];"}) {
+        INFO(source);
+        const auto error =
+            ibex::ir::check_column_refs(*lowered_of(source), base_sources(), {}, true);
+        CHECK(error.value_or("") == "by: column 'missing' not found in input");
     }
 }

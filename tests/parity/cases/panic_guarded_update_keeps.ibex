@@ -1,0 +1,8 @@
+// panic_guarded_update with row x == 4 kept: its guard is poisoned, so
+// whether its cell was updated is unknown, and it reaches the result.
+let t = Table { x = [1, 2, 3, 4, 5], n = [null, 2, 3, null, 5] };
+
+t[filter case { x == 5 => panic("row 5"), else => true }]
+ [where case { x == 4 => panic("guard at 4"), else => x > 0 }
+  update { n = fill_null(n, case { x == 1 => panic("bad"), else => x }) }]
+ [filter x != 1 && x != 5];

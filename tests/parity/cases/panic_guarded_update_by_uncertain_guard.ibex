@@ -1,0 +1,7 @@
+// The guard's own sum reads a row that may not exist (x == 2): the guard is
+// undecidable for group 1, which poisons the cells it assigns there. The
+// uncertain row itself is filtered away, so only the guard's stage can
+// raise the panic.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][where sum(x) > 1 update { s = x }, by g][filter x == 1][select { x, s }];

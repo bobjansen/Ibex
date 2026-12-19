@@ -1,0 +1,5 @@
+// The calls read the poisoned y of x == 2, in group 1; group 2 reads none.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }, "ts")
+    [update { y = case { x == 2 => panic("ordered y"), else => x * 10 } }];
+t[window 2ns, update { cs = cumsum(case { x == 3 => 0, else => y }) * 2, lg = lag(case { x == 3 => 0, else => y }, 1, default = 0) }, by g]
+    [filter g == 2][select { x, cs, lg }][order { x asc }];

@@ -1517,8 +1517,8 @@ class Adapter:
     def _floor_division(self, node, value, divide):
         """Polars' `//` and `%`: floor division, a remainder with the divisor's sign.
 
-        Integers use the native floordiv / floormod, with Polars' null for a
-        zero divisor added unless the divisor is a nonzero literal. Floats are
+        Integers use the native floordiv / floormod, which are null for a zero
+        divisor as Polars is. Floats are
         floor(x / y) and x - y * floor(x / y), which is exactly how Polars
         computes them (an fmod-based remainder differs in the last bits).
         """
@@ -1528,9 +1528,6 @@ class Adapter:
             # Every integer column is Int64 natively (Int32 possibly in compact
             # storage, which the kernel reads in place).
             expr = Expr("floordiv" if divide else "floormod", (left, right))
-            divisor = self.visitor.view_expression(value.right)
-            if not (type(divisor).__name__ == "Literal" and type(divisor.value) is int and divisor.value != 0):
-                expr = Expr("case", (right == ibex.lit(0), _null_literal(pl.Int64), expr))
             if result != pl.Int64:
                 expr = _wrap_integer(expr, result)
             return expr

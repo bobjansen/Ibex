@@ -1,0 +1,5 @@
+// As update_by_key_overwritten, with an unreachable panic making the
+// update carry poison: the groups are still the ones it was entered with.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+t[update { x = case { x == 99 => panic("never"), else => x } }]
+    [update { g = 1, s = sum(x), c = cumsum(x) }, by g][select { g, s, c }];

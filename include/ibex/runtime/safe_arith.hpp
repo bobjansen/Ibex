@@ -12,9 +12,11 @@ namespace ibex::runtime {
 
 // Integer division / modulo guarded against the two cases that are undefined
 // behaviour in C++ (and trap with SIGFPE on x86): division by zero, and the
-// INT_MIN / -1 overflow that a bare `b == 0` check misses. Ibex's defined result
-// is `x / 0 == 0`, `x % 0 == 0`, `INT_MIN / -1 == INT_MIN` (the two's-complement
-// wrap), and `INT_MIN % -1 == 0`.
+// INT_MIN / -1 overflow that a bare `b == 0` check misses: `INT_MIN / -1 ==
+// INT_MIN` (the two's-complement wrap) and `INT_MIN % -1 == 0`. A zero divisor
+// gives 0 here only as the placeholder under a null: Ibex's `x % 0` is null
+// (SPEC.md Section 3, Arithmetic Type Rules), and each evaluator clears the row's
+// validity itself, which a value-returning helper cannot.
 //
 // Single source of truth for guarded integer division: the vectorized
 // (`arith_into`), scalar-broadcast (`apply_int_op`), and fused numeric

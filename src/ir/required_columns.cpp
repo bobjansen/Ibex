@@ -3,6 +3,7 @@
 
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/required_columns.hpp>
 
 #include <map>
@@ -206,6 +207,11 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             // only as the predicate's marker.
             out.filters[&node].merge(need);
             ColumnDemand below = need;
+            // A filter that carries row poison makes the hidden column
+            // itself; its input need not have it.
+            if (node_cast<FilterNode>(node).carry_row_poison()) {
+                below.names.erase(std::string(kRowPoisonColumn));
+            }
             collect_refs(node_cast<FilterNode>(node).predicate(), below);
             visit_children(node, below, out);
             return;
@@ -313,8 +319,29 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
 
         case NodeKind::Order: {
             ColumnDemand below = need;
+            // A sort that unplaces rows makes the hidden column itself; its
+            // input need not have it.
+            if (node_cast<OrderNode>(node).unplaces_poisoned_keys()) {
+                below.names.erase(std::string(kUnplacedColumn));
+            }
             for (const auto& key : node_cast<OrderNode>(node).keys()) {
                 below.add(key.name);
+            }
+            visit_children(node, below, out);
+            return;
+        }
+
+        case NodeKind::CollectPoison: {
+            // Reads only the columns it collects (and those of its
+            // condition); one that collects every column reads them all.
+            const auto& collect = node_cast<CollectPoisonNode>(node);
+            if (collect.all() || collect.every_column()) {
+                visit_children_widened(node, out);
+                return;
+            }
+            ColumnDemand below = need;
+            for (const auto& name : collect.columns()) {
+                below.add(name);
             }
             visit_children(node, below, out);
             return;

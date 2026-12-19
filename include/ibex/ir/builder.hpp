@@ -24,8 +24,18 @@ class Builder {
    public:
     Builder() = default;
 
+    /// Duplicate a plan with fresh ids. Recompute execution-specific poison
+    /// marks on the copy once its sources are known.
+    [[nodiscard]] auto clone_node(const Node& node) -> NodePtr;
+
     [[nodiscard]] auto scan(std::string source_name) -> NodePtr {
         return std::make_unique<ScanNode>(next_id(), std::move(source_name));
+    }
+
+    [[nodiscard]] auto collect_poison(std::vector<std::string> columns, bool all,
+                                      bool every_column = false) -> NodePtr {
+        return std::make_unique<CollectPoisonNode>(next_id(), std::move(columns), all,
+                                                   every_column);
     }
 
     [[nodiscard]] auto filter(Expr predicate) -> NodePtr {

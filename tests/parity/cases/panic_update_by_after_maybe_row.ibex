@@ -1,0 +1,6 @@
+// The filter on y keeps x == 2 as a row that may not exist, in group 1.
+// A grouped sum carries it into its own group's rows only (SPEC.md 2.7):
+// group 2's sum is clean.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter y > 0][update { s = sum(x), c = cumsum(x) }, by g][filter g == 2][select { x, s, c }];

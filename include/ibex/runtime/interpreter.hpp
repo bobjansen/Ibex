@@ -14,6 +14,7 @@
 #include <ibex/runtime/aggregate_phase_policy.hpp>
 #include <ibex/runtime/join_threshold_policy.hpp>
 #include <ibex/runtime/operator_grain_policy.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -426,17 +427,111 @@ class ValidityBitmap {
     }
 };
 
+/// A column's null-ness: its validity bitmap (`nullopt`: every row is valid)
+/// and its poison (`nullptr`: none), which travel together.
+///
+/// Every poisoned row is also null in the bitmap (SPEC.md 7.1,
+/// "Poison values"), so code that knows nothing of poison reads a poisoned
+/// cell as a null and never its payload. What such code must not do is build
+/// a column's null-ness afresh from another column's bitmap, which would drop
+/// that column's poison. So a `Nullness` is never made implicitly from a bare
+/// bitmap: `Nullness::fresh` spells out "a kernel computed this validity",
+/// whose poison the caller applies by rule, and the helpers below (`slice`,
+/// `gather_nullness`, `append_nullness`) carry poison wherever rows move.
+class Nullness : public std::optional<ValidityBitmap> {
+   public:
+    using Base = std::optional<ValidityBitmap>;
+
+    PoisonPtr poison;
+
+    Nullness() = default;
+    // Implicit on purpose: `std::nullopt` spells "all valid".
+    // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions,misc-explicit-constructor,cppcoreguidelines-explicit-constructor)
+    Nullness(std::nullopt_t /*all_valid*/) noexcept {}
+    explicit Nullness(Base validity, PoisonPtr poisoned = nullptr) noexcept
+        : Base(std::move(validity)), poison(std::move(poisoned)) {}
+
+    /// Validity a kernel computed, with no poison of its own: the caller adds
+    /// the output's poison from its inputs by the function's rule.
+    [[nodiscard]] static auto fresh(Base validity) -> Nullness {
+        return Nullness(std::move(validity));
+    }
+    [[nodiscard]] static auto fresh(ValidityBitmap validity) -> Nullness {
+        return Nullness(Base(std::move(validity)));
+    }
+    [[nodiscard]] static auto fresh(const std::vector<bool>& validity) -> Nullness {
+        return fresh(ValidityBitmap(validity));
+    }
+
+    /// Validity an operator rebuilt from `source`'s, moving rows, without
+    /// carrying `source`'s poison yet. Fails loudly rather than drop poison:
+    /// every caller is a place the poison work (SPEC.md 7.1,
+    /// step 1b.3) still has to teach to carry it.
+    [[nodiscard]] static auto rebuilt_from(const Nullness& source, Base validity) -> Nullness {
+        source.expect_unpoisoned();
+        return Nullness(std::move(validity));
+    }
+    [[nodiscard]] static auto rebuilt_from(const Nullness& source, ValidityBitmap validity)
+        -> Nullness {
+        return rebuilt_from(source, Base(std::move(validity)));
+    }
+
+    /// All rows valid and none poisoned.
+    void reset() noexcept {
+        Base::reset();
+        poison.reset();
+    }
+
+    [[nodiscard]] auto validity() const noexcept -> const Base& { return *this; }
+    [[nodiscard]] auto poisoned() const noexcept -> bool { return poison != nullptr; }
+
+    /// Throws if poisoned: for an operator that moves rows and does not carry
+    /// poison yet (step 1b.3), so poison is never silently dropped.
+    void expect_unpoisoned() const {
+        if (poison != nullptr) {
+            throw std::logic_error("poison reached an operator that does not carry it yet");
+        }
+    }
+};
+
+/// The error an operator that cannot carry a poisoned column raises where it
+/// needs its values, naming the panic of its first poisoned row
+/// (`operator_panic`); nullopt when it holds no poison.
+[[nodiscard]] inline auto collect_poison(
+    const Nullness& nullness, std::source_location caller = std::source_location::current())
+    -> std::optional<std::string> {
+    if (nullness.poison == nullptr || nullness.poison->empty()) {
+        return std::nullopt;
+    }
+    return operator_panic(nullness.poison->sites.front(), caller);
+}
+
 struct ColumnEntry {
     std::string name;
     std::shared_ptr<ColumnValue> column;
     // Validity bitmap: true = valid (not null), false = null.
     // nullopt means every row is valid — the common case, with zero overhead.
-    std::optional<ValidityBitmap> validity;
+    Nullness validity;
 };
 
 /// Returns true if row `row` of `entry` is null.
 [[nodiscard]] inline auto is_null(const ColumnEntry& entry, std::size_t row) -> bool {
     return entry.validity.has_value() && !(*entry.validity)[row];
+}
+
+/// Shared by IR ascriptions and the statement interpreter's table declarations.
+[[nodiscard]] inline auto non_null_error(const ColumnEntry& entry) -> std::optional<std::string> {
+    if (entry.validity.has_value()) {
+        const auto& bits = *entry.validity;
+        for (std::size_t row = 0; row < bits.size(); ++row) {
+            if (!bits[row]) {
+                return "schema ascription: column '" + entry.name +
+                       "' is declared non-null but row " + std::to_string(row) +
+                       " is null; write `" + entry.name + ": T?` to allow nulls";
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 /// Returns the number of elements in a type-erased column. Every Column<T> move is
@@ -476,6 +571,11 @@ struct Table {
     /// added the count is derived from the columns as usual.
     std::optional<std::size_t> logical_rows;
 
+    /// Rows that may not exist or whose place is unknown (`RowState`). Moves
+    /// with the rows: an operator that slices, gathers or concatenates rows
+    /// moves it as it moves the columns.
+    RowState row_state;
+
     void add_column(std::string name, ColumnValue column);
     /// Add a column with an explicit validity bitmap (true = valid, false = null).
     void add_column(std::string name, ColumnValue column, ValidityBitmap validity);
@@ -501,6 +601,10 @@ struct Table {
     /// Used by zero-copy projection/rename to avoid deep-copying key columns.
     void add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
                            std::optional<ValidityBitmap> validity = std::nullopt);
+    /// As above, keeping `validity`'s poison: a `Nullness` would otherwise
+    /// slice to its bitmap and silently drop it.
+    void add_column_shared(std::string name, std::shared_ptr<ColumnValue> column,
+                           Nullness validity);
     /// Share `source`'s storage and validity under `name`. Takes the entry
     /// whole rather than its parts, so the two cannot be mismatched at a call
     /// site. Column metadata needs no help here -- it lives on the column
@@ -520,8 +624,32 @@ struct Table {
 using TableRegistry = robin_hood::unordered_map<std::string, Table>;
 using ScalarRegistry = robin_hood::unordered_map<std::string, ScalarValue>;
 
+/// One `scalar(...)` read of a deferred binding (ir::DeferredScalarSource):
+/// its value lands under `name`, evaluated only when the binding's
+/// expression reaches it.
+struct LazyScalarSource {
+    std::string name;
+    /// Types the read while it is not evaluated; nullopt: the source is
+    /// evaluated before anything else.
+    std::optional<NullScalar> null;
+    std::function<std::expected<ScalarValue, std::string>()> evaluate;
+};
+
+/// `value`, a binding's expression over `sources`, against `scalars`. A source
+/// is evaluated only where the expression reaches it: past the condition a
+/// `case` takes, where `&&` / `||` is not decided by its left side, and up to
+/// the first `coalesce` argument that is not null (`fill_null(x, v)`: `v`
+/// only where `x` is null). A condition or argument
+/// evaluated to decide that is not evaluated again.
+[[nodiscard]] auto evaluate_with_scalar_sources(const ir::Expr& value,
+                                                std::span<const LazyScalarSource> sources,
+                                                const ScalarRegistry* scalars,
+                                                const ExternRegistry* externs)
+    -> std::expected<ScalarValue, std::string>;
+
 /// Evaluate `bindings` in order against `tables` / `scalars`, inserting each
-/// result (including null) into `scalars`. See ir::DeferredScalarBinding.
+/// result (including null) into `scalars`. See ir::DeferredScalarBinding; a
+/// source is evaluated as `evaluate_with_scalar_sources` says.
 [[nodiscard]] auto materialize_deferred_scalar_bindings(
     std::span<const ir::DeferredScalarBinding> bindings, const TableRegistry& tables,
     ScalarRegistry& scalars, const ExternRegistry* externs) -> std::expected<void, std::string>;
@@ -989,6 +1117,22 @@ struct ParallelPipelineStats {
 };
 
 struct ExecutionContext {
+    /// Whether `interpret()` collects its result's poison (fails with the
+    /// panic of a poisoned value in it). False only where the result is an
+    /// intermediate table the caller passes on, such as each `ibex::ops` step
+    /// of a compiled program, which collects at its own result instead.
+    bool collect_poison = true;
+    /// Whether `interpret()` marks a copy of the plan for the poisoned
+    /// columns of the tables it scans (`ir::mark_poison_carrying` with them
+    /// as sources). False only where the caller marked the program as a
+    /// whole, as compiled programs do.
+    bool mark_scanned_poison = true;
+    /// Whether `interpret()` keeps its result's row state (`RowState`) for
+    /// the next step. True only for each
+    /// `ibex::ops` step of a compiled program, whose plan the compiler marked
+    /// as a whole: `checked_result` collects and strips it at the end.
+    bool keep_row_poison = false;
+
     /// Deferred lazy scans the whole-script driver installed for this query, or
     /// null when the query has none. Not owned: the driver keeps the registry
     /// alive for the whole `interpret()` call.
@@ -1275,6 +1419,28 @@ class ExternArgs;
     -> std::expected<Table, std::string>;
 
 /// Receives a query's result one chunk at a time; an error stops the query.
+/// Collection of a whole table (the result of a statement): the error of its
+/// first poisoned value in result order (lowest row, then leftmost column),
+/// or nullopt when it holds none.
+[[nodiscard]] auto collect_table_poison(const Table& table) -> std::optional<std::string>;
+/// `collect_table_poison` over the columns `names` of `table` only, or over
+/// all of them when `all` (an `ir::CollectPoisonNode`), or over every column
+/// but not the row state when `every_column`. A name `table` lacks holds no
+/// poison. `ir::kRowPoisonColumn` and `ir::kUnplacedColumn` name the two
+/// parts of its row state.
+[[nodiscard]] auto collect_columns_poison(const Table& table, const std::vector<std::string>& names,
+                                          bool all, bool every_column = false)
+    -> std::optional<std::string>;
+/// What an `ir::CollectPoisonNode` does: collects `columns` (all when `all`,
+/// every column when `every_column`) of `table` and clears the row state it
+/// collected.
+[[nodiscard]] auto collect_poison_node(Table& table, const std::vector<std::string>& columns,
+                                       bool all, bool every_column = false)
+    -> std::optional<std::string>;
+/// `table` without its row state, once that has been collected: the result
+/// a caller sees never has it.
+void clear_row_state(Table& table);
+
 using TableChunkSink = std::function<std::expected<void, std::string>(Table)>;
 
 /// `interpret()` that hands each result chunk to `sink` as it is produced
@@ -1336,6 +1502,21 @@ using Selection = ::ibex::detail::NoInitVector<std::size_t>;
                                   bool zero_rows_is_null = false)
     -> std::expected<ScalarValue, std::string>;
 
+/// `extract_scalar` with `scalar(.., default = d)`'s `d`: for an empty table,
+/// `fallback` evaluated (a `panic` fails with its message), which must have
+/// the column's type (an Int widens to a Float64 column). A null `fallback`
+/// is the column's null. Without a fallback, `extract_scalar`.
+[[nodiscard]] auto extract_scalar_or(const Table& table, const std::string& column,
+                                     bool zero_rows_is_null, const ir::Expr* fallback,
+                                     const ScalarRegistry* scalars, const ExternRegistry* externs)
+    -> std::expected<ScalarValue, std::string>;
+
+/// `value` as the default of `scalar(table, column, default = value)`: of
+/// the column's type (an Int widens to a Float64 column; a null is the
+/// column's null), or an error.
+[[nodiscard]] auto fit_scalar_default(const Table& table, const std::string& column,
+                                      ScalarValue value) -> std::expected<ScalarValue, std::string>;
+
 /// Row-wise scalar builtins (abs, sqrt, the transcendentals, ceil/floor/trunc,
 /// date parts, pmin/pmax, is_nan, casts) live in one registry shared by the
 /// table-expression evaluators. These expose that registry so a scalar-only
@@ -1362,6 +1543,11 @@ using Selection = ::ibex::detail::NoInitVector<std::size_t>;
 inline constexpr std::string_view kUntypedNullError =
     "NULL has no type here: give it one with a cast, `Int64(NULL)`, or a declaration, "
     "`let x: Int64 = NULL;`";
+
+/// The error for a `panic` outside the places that give it a type.
+inline constexpr std::string_view kUntypedPanicError =
+    "panic(...) has no type of its own: use it as a `case` value arm or as the last "
+    "argument of `coalesce`";
 
 /// The type `expr` would have as a scalar, as a null of that type: what
 /// `case { c => 1, else => NULL }` is when it takes the NULL arm. An error

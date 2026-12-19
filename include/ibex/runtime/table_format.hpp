@@ -24,6 +24,8 @@ namespace ibex::runtime {
 [[nodiscard]] auto format_float_mixed(double value) -> std::string;
 [[nodiscard]] auto quote_and_escape(std::string_view text) -> std::string;
 [[nodiscard]] auto format_cell(const ColumnEntry& entry, std::size_t row) -> std::string;
+/// A scalar as a statement's value is printed: `null` for any null.
+[[nodiscard]] auto format_scalar(const ScalarValue& value) -> std::string;
 
 // Render `table` as a boxed table: a `rows: N` header, then column headers and
 // data framed with `+`/`-`/`|`. Shows at most `max_rows` rows, followed by a

@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { b = [1, 4] }[order { b asc }];

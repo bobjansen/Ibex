@@ -559,11 +559,11 @@ TEST_CASE("A parallel pipeline rejects updates that are not row-local", "[runtim
     // reason a plain one does. They are kept because each would be *silently
     // wrong* rather than merely slow if some later change re-admitted updates
     // without re-checking row-locality — the aggregate case especially, which
-    // the looser `is_row_local_update_expr` accepts.
+    // is group-local, not row-local.
     const char* cases[] = {
         // Aggregate over the whole table: per morsel this becomes a per-morsel
-        // mean. `is_row_local_update_expr` (which routes the *serial* chunked
-        // update) accepts this, so the pipeline must apply the stricter test.
+        // mean; only a row-local update (`evaluation_needs(...).row_local()`)
+        // may run a chunk at a time.
         "df[update { d = price - mean(price) }];",
         "df[update { c = cumsum(price) }];",           // transform reads neighbours
         "df[update { r = rand_normal(0.0, 1.0) }];",   // generator
@@ -584,9 +584,12 @@ TEST_CASE("A parallel pipeline rejects lowered non-row-local expressions", "[run
     auto result = parser::lower(program);
     REQUIRE(result.has_value());
 
+    // Not a map step at all: a chunk at a time, even serially, the lag would
+    // start afresh in each chunk. The filter runs over its input whole.
     const auto plan = pipeline_of(**result);
     CHECK_FALSE(runs_over_morsels(plan));
-    CHECK(plan.serial_reason == runtime::physical::SerialOnlyReason::UnsupportedExpression);
+    CHECK(std::ranges::none_of(
+        plan.steps, [](const auto& step) { return step.node->kind() == ir::NodeKind::Filter; }));
 }
 
 TEST_CASE("Lowering optimizer elides dead pure preamble calls") {
@@ -1108,6 +1111,38 @@ write(Table { x = [1] }, "out");
     REQUIRE_FALSE(parser::lower_script(empty).has_value());
 }
 
+TEST_CASE("lower_script checks a resource fn body for calls without an answer",
+          "[parser][lower][resource]") {
+    // Both the earlier statement and the value of the body.
+    auto lowered = lower_resource_script(R"IBEX(
+fn digest(mutable db: Conn) -> DataFrame {
+    let d = load(db, "select 1");
+    d[select { lo = min(x) }, by g];
+    d[select { hi = max(x) }, by g];
+}
+let db = open("file:x");
+let s = digest(db);
+s;
+)IBEX");
+    // An error, naming every call, not just the first.
+    REQUIRE_FALSE(lowered.has_value());
+    CHECK(lowered.error().no_answer);
+    CHECK(lowered.error().message.starts_with("min(x) may have no answer"));
+    CHECK(lowered.error().message.find("\nmax(x) may have no answer") != std::string::npos);
+
+    auto stated = lower_resource_script(R"IBEX(
+fn digest(mutable db: Conn) -> DataFrame {
+    let d = load(db, "select 1");
+    d[select { lo = min(x, default = null) }, by g];
+    d[select { hi = max(x, default = null) }, by g];
+}
+let db = open("file:x");
+let s = digest(db);
+s;
+)IBEX");
+    REQUIRE(stated.has_value());
+}
+
 TEST_CASE("lower_script lowers a resource fn as a function of the program",
           "[parser][lower][resource]") {
     auto lowered = lower_resource_script(R"IBEX(
@@ -1287,7 +1322,7 @@ TEST_CASE("lower_script does not share a rebound name", "[parser][lower]") {
     auto program = require_parse(R"(
 let agg = t[select { b, s = sum(a) }, by { b }];
 let lo = agg[filter b == 1];
-let agg = t[select { b, s = max(a) }, by { b }];
+let agg = t[select { b, s = max(a, default = null) }, by { b }];
 let hi = agg[filter b == 2];
 let result = lo join hi on b suffix { "_lo", "_hi" };
 result;
@@ -2386,13 +2421,14 @@ TEST_CASE("Lower rejects unsupported correlated-subquery shapes") {
         REQUIRE_FALSE(result.has_value());
         REQUIRE(result.error().message.find("one whole side") != std::string::npos);
     }
-    SECTION("a count must be the whole selected column") {
-        // A key with no inner rows is patched from null to 0 only for a bare
-        // count; inside a larger expression the empty value would be guessed.
-        auto result = lower_filter("p_partkey == " +
-                                   subquery("ps_partkey == outer(p_partkey)", "n = count() + 1"));
+    SECTION("a value over no rows that cannot be evaluated is refused") {
+        // A key with no inner rows takes the selected expression's value over
+        // no rows; `&&` over a null need not be null, so it is not guessed.
+        auto result =
+            lower_filter("true == " + subquery("ps_partkey == outer(p_partkey)",
+                                               "b = min(ps_cost) > 0.0 && max(ps_cost) < 9.0"));
         REQUIRE_FALSE(result.has_value());
-        REQUIRE(result.error().message.find("whole selected column") != std::string::npos);
+        REQUIRE(result.error().message.find("is not known") != std::string::npos);
     }
     SECTION("a subquery is not allowed outside a filter") {
         auto result =

@@ -1,0 +1,5 @@
+// `default = panic(..)` on `lag`: group 2's first row has no previous row and
+// is kept, so the result fails.
+let t = Table { g = [1, 1, 2, 2, 2], x = [1, 2, 3, 4, 5] };
+
+t[update { l = lag(x, 1, default = panic("no previous row")) }, by g][filter x != 1];

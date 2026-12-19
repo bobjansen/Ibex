@@ -2814,7 +2814,7 @@ inline auto direct_column(parquet::arrow::FileReader& reader, const arrow::Field
             reader, leaf_index, selection, groups, out.compact_int32_output(), output_rows,
             validity, [](std::int32_t value) { return value; }));
         entry.column = std::make_shared<ibex::runtime::ColumnValue>(std::move(out));
-        entry.validity = std::move(validity).finish();
+        entry.validity = ibex::runtime::Nullness::fresh(std::move(validity).finish());
         return entry;
     }
 
@@ -3049,7 +3049,7 @@ inline auto direct_column(parquet::arrow::FileReader& reader, const arrow::Field
             throw std::runtime_error("parquet::read: unsupported column type for " + field.name());
     }
 
-    entry.validity = std::move(validity).finish();
+    entry.validity = ibex::runtime::Nullness::fresh(std::move(validity).finish());
     return entry;
 }
 
@@ -3393,15 +3393,34 @@ inline auto chunk_stats(const parquet::ColumnChunkMetaData& chunk, bool type_def
     return out;
 }
 
+/// A chunk's null count alone, for a column that is not an integer (a double,
+/// a string, a date): the encoded statistics carry it whatever the column's
+/// sort order, where `is_stats_set` and the typed statistics are withheld for
+/// an order Arrow does not define, and the null count does not depend on one.
+/// Without it a Polars-written float or string column never proved null-free,
+/// so every `as` that asserts one decoded the column to check. No min/max
+/// object is built, so it costs one thrift field read per chunk.
+inline auto chunk_null_count(const parquet::ColumnChunkMetaData& chunk)
+    -> ibex::parquet_stats::ChunkStats {
+    ibex::parquet_stats::ChunkStats out;
+    const auto encoded = chunk.encoded_statistics();
+    if (encoded != nullptr && encoded->has_null_count) {
+        out.present = true;
+        out.has_null_count = true;
+        out.null_count = static_cast<std::size_t>(encoded->null_count);
+    }
+    return out;
+}
+
 /// Footers with fewer column chunks than this are merged on the calling thread.
 inline constexpr std::size_t kParallelStatsMinChunks = 1024;
 
 /// Whole-file per-column statistics, read from the footer that is already in
 /// memory. No page is decoded.
 ///
-/// Only INT32/INT64 leaves are read. Every consumer wants a column's integer
-/// range (a null count is only ever read next to one), and no other physical
-/// type can produce one; reading the rest anyway decoded a statistics object
+/// Only INT32/INT64 leaves get a range (and the typed statistics object it
+/// needs); the other leaves get their null count alone, from the encoded
+/// statistics (`chunk_null_count`). Reading the rest in full decoded a statistics object
 /// per chunk for nothing -- 16 x 489 of them for PDS-H lineitem, ~11 ms of a
 /// query's serial start-up. Large footers are merged over row-group ranges on
 /// the worker pool and the partial merges combined (`ColumnStatsMerge`), which
@@ -3412,9 +3431,16 @@ inline auto read_column_stats(const parquet::FileMetaData& metadata,
     ibex::runtime::SourceColumnStats out;
     const auto* descr = metadata.schema();
     std::vector<int> leaves;
+    std::vector<char> null_only;  // parallel to `leaves`: read the null count alone
     for (int leaf = 0; leaf < descr->num_columns(); ++leaf) {
         const auto physical = descr->Column(leaf)->physical_type();
         if (physical != parquet::Type::INT64 && physical != parquet::Type::INT32) {
+            // No range for these, but a null count is still worth having.
+            // Only a flat top-level column: a struct's fields share a name.
+            if (arrow_schema.GetFieldByName(descr->Column(leaf)->path()->ToDotString())) {
+                leaves.push_back(leaf);
+                null_only.push_back(1);
+            }
             continue;
         }
         // A leaf's path is the Arrow field name only for flat schemas; nested
@@ -3434,6 +3460,7 @@ inline auto read_column_stats(const parquet::FileMetaData& metadata,
                 arrow::TimeUnit::NANO)
             continue;
         leaves.push_back(leaf);
+        null_only.push_back(0);
     }
     const auto groups = static_cast<std::size_t>(metadata.num_row_groups());
     if (leaves.empty() || groups == 0) {
@@ -3453,8 +3480,10 @@ inline auto read_column_stats(const parquet::FileMetaData& metadata,
         for (std::size_t group = begin; group < end; ++group) {
             const auto row_group = metadata.RowGroup(static_cast<int>(group));
             for (std::size_t k = 0; k < leaves.size(); ++k) {
-                merges[k].add(
-                    chunk_stats(*row_group->ColumnChunk(leaves[k]), type_defined[k] != 0));
+                const auto owned = row_group->ColumnChunk(leaves[k]);
+                const auto& chunk = *owned;
+                merges[k].add(null_only[k] != 0 ? chunk_null_count(chunk)
+                                                : chunk_stats(chunk, type_defined[k] != 0));
             }
         }
     };

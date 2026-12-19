@@ -1,0 +1,6 @@
+let t = Table { s = ["1", "x", null, "4.5", "7"], alt = [10, 20, 30, null, 50],
+                f = [1.0, 2.5, null, 4.0, 5.0] };
+
+t[update { a = Int64(s, default = alt), b = Float64(s, default = alt),
+           c = Int64(s, default = alt * 2 + 1), d = Int(f, default = alt),
+           e = Int64(s, default = Int64(alt, default = -1)) }];

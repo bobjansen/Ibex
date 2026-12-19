@@ -1,0 +1,6 @@
+// x is present on every row, so the fallback never needs to parse "bad".
+// Moving the filter below the update must not decide whether the query succeeds.
+let t = Table { x = [1, 2, 3], v = ["bad", "2", "3"] };
+
+t[update { z = coalesce(x, Int64(v)) }]
+ [filter x != 1];

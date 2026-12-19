@@ -1,0 +1,6 @@
+// A windowed update's groups are decided as it is entered: g = 1 does not
+// merge the groups for s, which a pass after it computes (s reads the g it
+// wrote), with an unreachable panic making the update carry poison.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4], ts = [1, 2, 3] };
+as_timeframe(t, "ts")[update { x = case { x == 99 => panic("never"), else => x } }]
+    [window 5ns, update { g = 1, s = sum(g) + sum(x) }, by g][select { x, s }];

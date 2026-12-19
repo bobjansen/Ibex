@@ -195,7 +195,8 @@ class TableProperties {
     /// It only FILLS IN a missing ordering; it never overwrites one. An operator
     /// that states an ordering knows something this cannot infer, and the
     /// exceptions are not rare enough to enumerate: `window`/`update` + `by`
-    /// leave the rows group-major, ordered (group keys..., time); `resample` +
+    /// leave the rows group-major, the groups in first-appearance order, and
+    /// state an empty ordering; `resample` +
     /// `by` interleaves the groups; and `order { symbol asc }` over a TimeFrame
     /// legitimately produces (symbol, ts), which is why sorting a TimeFrame by
     /// anything else is allowed at all. Overwriting any of those with "time

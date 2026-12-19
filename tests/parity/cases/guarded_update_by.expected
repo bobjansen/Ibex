@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { g = [1, 2, 1, 2], x = [1, 2, 3, 4], s = [Int64(null), 6, 4, 6], y = [Int64(null), 4, 6, 8], l = [Int64(null), 0, 1, 2] }[order { x asc }];

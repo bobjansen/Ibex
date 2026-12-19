@@ -1,0 +1,6 @@
+// As panic_join_payload_unmatched, but the row holding the poisoned payload
+// has a match: the ascription above the join reads it and fails.
+let s = Table { y = [1, 2, 3], w = [10, 20, 30] }[update { p = case { y == 2 => panic("matched p"), else => w } }];
+let k = Table { y = [1, 2], z = [100, 200] };
+
+(s join k on y)[select { y, p, z }] as DataFrame<{ y: Int64, p: Int64, z: Int64 }>;

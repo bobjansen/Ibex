@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Bob Jansen
 
 #include <ibex/core/decimal.hpp>
+#include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/format.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -238,6 +239,27 @@ void format_table(const Table& table, std::ostream& out, std::size_t max_rows) {
     std::ostringstream buffer;
     render_table(table, buffer, max_rows);
     out << buffer.view();
+}
+
+auto format_scalar(const ScalarValue& value) -> std::string {
+    return std::visit(
+        [](const auto& v) -> std::string {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, NullScalar>) {
+                return "null";
+            } else if constexpr (std::is_same_v<T, Date>) {
+                return format_date(v);
+            } else if constexpr (std::is_same_v<T, Timestamp>) {
+                return format_timestamp(v);
+            } else if constexpr (std::is_same_v<T, double>) {
+                return format_float_mixed(v);
+            } else if constexpr (std::is_same_v<T, DecimalValue>) {
+                return decimal::to_string(v);
+            } else {
+                return ibex::formatting::format("{}", v);
+            }
+        },
+        value);
 }
 
 }  // namespace ibex::runtime

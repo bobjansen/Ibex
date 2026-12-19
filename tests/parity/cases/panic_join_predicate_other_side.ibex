@@ -1,0 +1,9 @@
+// A join predicate reads `left(v)`, not the right side's `v`, which is
+// poisoned: the right `v` is not collected where the join reads its
+// predicate, and the projection drops it.
+let s = Table { x = [1, 2, 3], y = [1, 2, 3], v = [5, 5, 5] };
+let k = Table { y = [1, 2, 3], w = [10, 20, 30] }[update { v = case { w == 20 => panic("right v"), else => 0 } }];
+
+(s join k on left(y) == right(y) && left(v) < right(w) suffix { "", "_r" })
+ [select { x }]
+ [order { x asc }];

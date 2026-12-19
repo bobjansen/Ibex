@@ -146,7 +146,8 @@ auto polars_numeric_quantile(const ir::CallExpr& call, const Table& input,
             }
         }
     }
-    return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+    return ComputedColumn{.column = std::move(out),
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 
 auto polars_temporal_quantile(const ir::CallExpr& call, const Table& input,
@@ -215,6 +216,7 @@ auto polars_temporal_quantile(const ir::CallExpr& call, const Table& input,
             }
         }
     }
-    return ComputedColumn{.column = std::move(out), .validity = std::move(validity)};
+    return ComputedColumn{.column = std::move(out),
+                          .validity = Nullness::fresh(std::move(validity))};
 }
 }  // namespace ibex::runtime

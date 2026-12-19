@@ -1,0 +1,4 @@
+// As panic_unplaced_grouped_update_first, through a guarded update.
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[order y][where true update { s = first(x) }, by g][filter x == 4][select { x, s }];

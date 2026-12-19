@@ -12,9 +12,11 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/table_format.hpp>
 #include <ibex/runtime/table_properties.hpp>
@@ -45,6 +47,7 @@
 #include <variant>
 #include <vector>
 
+#include "execution_scope.hpp"
 #include "float_extrema.hpp"
 #include "interpreter_internal.hpp"
 #include "kernel_update.hpp"
@@ -518,9 +521,39 @@ auto to_numeric_column(const ColumnValue& src, ExprType want) -> std::optional<C
 // in interpreter_internal.hpp for why it must not be an inline header variable.
 std::atomic<std::uint64_t> g_column_kernel_splices{0};
 
+/// Whether `expr` calls floordiv/floormod anywhere.
+auto contains_floor_division(const ir::Expr& expr) -> bool {
+    return std::visit(
+        [](const auto& n) -> bool {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, ir::BinaryExpr> || std::is_same_v<T, ir::CompareExpr>) {
+                return contains_floor_division(*n.left) || contains_floor_division(*n.right);
+            } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
+                return contains_floor_division(*n.left) ||
+                       (n.right != nullptr && contains_floor_division(*n.right));
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                return contains_floor_division(*n.operand);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                return n.callee == "floordiv" || n.callee == "floormod" ||
+                       std::ranges::any_of(
+                           n.args, [](const auto& a) { return contains_floor_division(*a); }) ||
+                       std::ranges::any_of(n.named_args, [](const auto& na) {
+                           return contains_floor_division(*na.value);
+                       });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+/// `floor_nulls` is set when the spliced column may hold a floordiv/floormod
+/// zero-divisor null that `collect_expr_validity` would have to find: the
+/// floor kernel made nulls, or a floor call hides in another kernel's
+/// arguments.
 auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const ScalarRegistry* scalars,
                             std::vector<NumericUpdateNode>& nodes, std::vector<ColumnValue>& temps,
-                            RowRange range) -> std::optional<std::uint32_t> {
+                            RowRange range, bool& floor_nulls) -> std::optional<std::uint32_t> {
     const auto* call = std::get_if<ir::CallExpr>(&expr.node);
     if (call == nullptr || !call->named_args.empty()) {
         return std::nullopt;
@@ -567,7 +600,9 @@ auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const Scal
             case ScalarKernel::Like:
             case ScalarKernel::StringLength:
             case ScalarKernel::NumericCast:
-            case ScalarKernel::FloorDivMod:  // a zero divisor gives 0, not null
+            // A zero divisor's null, which `collect_expr_validity` adds for
+            // floordiv/floormod as it does for `%`.
+            case ScalarKernel::FloorDivMod:
                 return true;
             case ScalarKernel::FillNull:
             case ScalarKernel::Coalesce:
@@ -590,6 +625,20 @@ auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const Scal
     auto col = kernel(*kernel_call, input, input.rows(), ctx);
     if (!col.has_value()) {
         return std::nullopt;
+    }
+    // A floor kernel's validity carries its arguments' nulls too, so any
+    // validity counts; another kernel's arguments are searched for a floor call.
+    // (No kernel spliced today can hold one: a scalar kernel takes only columns
+    // and literals, and the column-only builtins have no kernel to splice. The
+    // search keeps a future one from hiding a floor null.)
+    const bool floor_argument =
+        std::ranges::any_of(kernel_call->args,
+                            [](const auto& arg) { return contains_floor_division(*arg); }) ||
+        std::ranges::any_of(kernel_call->named_args,
+                            [](const auto& arg) { return contains_floor_division(*arg.value); });
+    if (fn->scalar_kernel == ScalarKernel::FloorDivMod ? col->validity.has_value()
+                                                       : floor_argument) {
+        floor_nulls = true;
     }
     // No cast wrapper: keep the kernel's own numeric type; a bool result with no
     // cast is not a numeric leaf, so decline (the per-row path handles it).
@@ -626,16 +675,16 @@ auto try_splice_column_leaf(const ir::Expr& expr, const Table& input, const Scal
 auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
                                      const ScalarRegistry* scalars,
                                      std::vector<NumericUpdateNode>& nodes,
-                                     std::vector<ColumnValue>& temps, RowRange range)
-    -> std::optional<std::uint32_t> {
+                                     std::vector<ColumnValue>& temps, RowRange range,
+                                     bool& floor_nulls) -> std::optional<std::uint32_t> {
     if (const auto* bin = std::get_if<ir::BinaryExpr>(&expr.node)) {
-        auto left =
-            try_compile_numeric_update_expr(*bin->left, input, scalars, nodes, temps, range);
+        auto left = try_compile_numeric_update_expr(*bin->left, input, scalars, nodes, temps, range,
+                                                    floor_nulls);
         if (!left.has_value()) {
             return std::nullopt;
         }
-        auto right =
-            try_compile_numeric_update_expr(*bin->right, input, scalars, nodes, temps, range);
+        auto right = try_compile_numeric_update_expr(*bin->right, input, scalars, nodes, temps,
+                                                     range, floor_nulls);
         if (!right.has_value()) {
             return std::nullopt;
         }
@@ -664,8 +713,8 @@ auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
             return std::nullopt;
         }
 
-        auto child =
-            try_compile_numeric_update_expr(*call->args[0], input, scalars, nodes, temps, range);
+        auto child = try_compile_numeric_update_expr(*call->args[0], input, scalars, nodes, temps,
+                                                     range, floor_nulls);
         if (!child.has_value()) {
             return std::nullopt;
         }
@@ -687,7 +736,8 @@ auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
         if ((is_min || is_max) && call->args.size() >= 2 && call->named_args.empty()) {
             std::optional<std::uint32_t> acc;
             for (const auto& arg : call->args) {
-                auto a = try_compile_numeric_update_expr(*arg, input, scalars, nodes, temps, range);
+                auto a = try_compile_numeric_update_expr(*arg, input, scalars, nodes, temps, range,
+                                                         floor_nulls);
                 if (!a.has_value()) {
                     return std::nullopt;  // non-numeric arg (string/date/…): slow path
                 }
@@ -713,7 +763,7 @@ auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
         if (call->args.size() == 1 && call->named_args.empty()) {
             if (const auto fn = lookup_unary_math(call->callee); fn.has_value()) {
                 auto child = try_compile_numeric_update_expr(*call->args[0], input, scalars, nodes,
-                                                             temps, range);
+                                                             temps, range, floor_nulls);
                 if (!child.has_value()) {
                     return std::nullopt;
                 }
@@ -734,7 +784,7 @@ auto try_compile_numeric_update_expr(const ir::Expr& expr, const Table& input,
         // A column-kernel call (e.g. `Int64(like(col, "pat"))`): evaluate it once
         // into a numeric column leaf rather than dropping the whole enclosing
         // expression to the per-row evaluator.
-        return try_splice_column_leaf(expr, input, scalars, nodes, temps, range);
+        return try_splice_column_leaf(expr, input, scalars, nodes, temps, range, floor_nulls);
     }
 
     auto operand = resolve_fast_operand(expr, input, scalars);
@@ -1291,8 +1341,13 @@ void reset_column_kernel_splice_count() {
 }
 
 auto try_fast_update_numeric_expr(const ir::Expr& expr, const Table& input, RowRange range,
-                                  ExprType output_kind, const ScalarRegistry* scalars)
-    -> std::optional<ColumnValue> {
+                                  ExprType output_kind, const ScalarRegistry* scalars,
+                                  bool* floor_nulls) -> std::optional<ColumnValue> {
+    // Possible unless the compiled tree below proves otherwise: the paths
+    // before it can evaluate a floor call through a materialised argument.
+    if (floor_nulls != nullptr) {
+        *floor_nulls = true;
+    }
     const std::size_t rows = range.count;
     if (auto fast = try_fast_update_binary(expr, input, range, output_kind, scalars);
         fast.has_value()) {
@@ -1317,11 +1372,15 @@ auto try_fast_update_numeric_expr(const ir::Expr& expr, const Table& input, RowR
     // pointers into these; reserved so pushes never reallocate mid-compile.
     std::vector<ColumnValue> temps;
     temps.reserve(8);
-    auto root = try_compile_numeric_update_expr(expr, input, scalars, nodes, temps, range);
+    bool spliced_floor_nulls = false;
+    auto root = try_compile_numeric_update_expr(expr, input, scalars, nodes, temps, range,
+                                                spliced_floor_nulls);
     if (!root.has_value() || nodes[*root].type != output_kind) {
         return std::nullopt;
     }
-
+    if (floor_nulls != nullptr) {
+        *floor_nulls = spliced_floor_nulls;
+    }
     return eval_numeric_update_blocks(nodes, *root, rows, output_kind);
 }
 
@@ -1345,7 +1404,10 @@ auto try_write_compiled_numeric_update_expr(const ir::Expr& expr, const Table& i
     nodes.reserve(8);
     std::vector<ColumnValue> temps;
     temps.reserve(8);
-    const auto root = try_compile_numeric_update_expr(expr, input, scalars, nodes, temps, range);
+    // The caller searches the validity for floor-division nulls itself.
+    bool floor_nulls = true;
+    const auto root =
+        try_compile_numeric_update_expr(expr, input, scalars, nodes, temps, range, floor_nulls);
     if (!root.has_value() || nodes[*root].type != output_kind) {
         return false;
     }
@@ -1354,12 +1416,10 @@ auto try_write_compiled_numeric_update_expr(const ir::Expr& expr, const Table& i
 }
 
 // Append a computed field column, carrying its validity bitmap when present.
+// Its whole null-ness is kept: a field marked `carry_poison` brings poison.
 auto add_computed_column(Table& table, const std::string& alias, ComputedColumn col) -> void {
-    if (col.validity.has_value()) {
-        table.add_column(alias, std::move(col.column), std::move(*col.validity));
-    } else {
-        table.add_column(alias, std::move(col.column));
-    }
+    table.add_column(alias, std::move(col.column));
+    table.columns[table.index.at(alias)].validity = std::move(col.validity);
 }
 
 }  // namespace
@@ -1422,6 +1482,13 @@ auto windowed_update_table(Table input, const std::vector<ir::FieldSpec>& fields
     if (!exec.operator_grain_policy.valid()) {
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
+    }
+    if (collects_first(fields)) {
+        return run_collecting_first(
+            std::move(input), fields, [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                return windowed_update_table(std::move(table), segment, duration, scalars, externs,
+                                             exec, aligned);
+            });
     }
 
     Table output = std::move(input);
@@ -1616,38 +1683,6 @@ inline void clear_validity_bit(std::uint64_t* words, std::size_t bit) noexcept {
     const std::size_t workers = std::min({budget, pool_size, group_count});
     return workers < 2 ? 0 : workers;
 }
-
-/// Row indices bucketed by group, in CSR form.
-///
-/// CSR — "compressed sparse row", the sparse-matrix layout the name is
-/// borrowed from — means two arrays instead of a container per group: one flat
-/// buffer holding every element once, and an offsets array marking where each
-/// group's run begins. Group `g` owns `flat[offsets[g] .. offsets[g + 1])`,
-/// ascending, so `offsets` has one more entry than there are groups and the
-/// last one is the total. Reading a group is a pointer and a length; there is
-/// no per-group allocation and nothing to chase.
-///
-/// One flat buffer rather than a vector per group. The per-group vectors it
-/// replaces cost an allocation each, and — because a parallel scatter must
-/// write by index rather than append — could only be filled concurrently after
-/// a `resize` that value-initialised every element. Writing 16MB of zeroes to
-/// overwrite them immediately is what made the previous attempt at threading
-/// this slower than the serial loop it replaced.
-struct GroupedRows {
-    // Runtime-sized, deliberately uninitialised, filled by a parallel index
-    // scatter -- see the struct comment for why a resize-then-overwrite vector
-    // regressed this. `unique_ptr<T[]>` is the idiom for exactly that.
-    // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-    std::unique_ptr<std::size_t[]> flat;
-    std::vector<std::size_t> offsets;  // group_count + 1 entries
-
-    [[nodiscard]] auto group_count() const noexcept -> std::size_t {
-        return offsets.empty() ? 0 : offsets.size() - 1;
-    }
-    [[nodiscard]] auto operator[](std::size_t g) const noexcept -> std::span<const std::size_t> {
-        return {flat.get() + offsets[g], offsets[g + 1] - offsets[g]};
-    }
-};
 
 /// Assign every row a dense group id, writing them into `row_gid`, and return
 /// the group count. Ids are in order of first appearance, at any thread count.
@@ -1948,25 +1983,6 @@ struct GroupedRows {
     return out;
 }
 
-/// Immutable, table-global grouping state shared by grouped update stages.
-/// `row_gid_storage` owns one deterministic id per absolute input row; `rows`
-/// owns the CSR inverse mapping used by every later group-local reader and
-/// scatter.
-struct GroupedRowPlan {
-    // One uninitialised id per absolute input row, written once by
-    // `assign_group_ids`; `unique_ptr<T[]>` avoids the value-init a vector forces.
-    // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-    std::unique_ptr<std::uint32_t[]> row_gid_storage;
-    GroupedRows rows;
-
-    [[nodiscard]] auto row_gid(std::size_t count) const noexcept -> std::span<const std::uint32_t> {
-        return {row_gid_storage.get(), count};
-    }
-};
-
-/// Resolve group keys once and make their global row ownership explicit. No
-/// grouped kernel may assign ids independently per chunk: equal keys can recur
-/// in later chunks and must retain this same id.
 auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>& group_by,
                            const ExecutionContext& exec)
     -> std::expected<GroupedRowPlan, std::string> {
@@ -1975,7 +1991,7 @@ auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>&
     for (const auto& key : group_by) {
         const auto* column = input.find(key.name);
         if (column == nullptr) {
-            return std::unexpected("update + by: unknown group key '" + key.name +
+            return std::unexpected("by: unknown group key '" + key.name +
                                    "' (available: " + format_columns(input) + ")");
         }
         group_columns.push_back(column);
@@ -1990,6 +2006,70 @@ auto make_grouped_row_plan(const Table& input, const std::vector<ir::ColumnRef>&
     plan.rows = build_grouped_rows(plan.row_gid(row_count), group_count, exec);
     return plan;
 }
+
+}  // namespace
+
+auto ExecutionScope::grouped(const Table& table, const std::vector<ir::ColumnRef>& group_by,
+                             const ExecutionContext& exec)
+    -> std::expected<ExecutionScope, std::string> {
+    if (group_by.empty()) {
+        return whole(table.rows());
+    }
+    auto plan = make_grouped_row_plan(table, group_by, exec);
+    if (!plan) {
+        return std::unexpected(std::move(plan.error()));
+    }
+    ExecutionScope scope;
+    scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(*plan));
+    scope.rows_ = table.rows();
+    return scope;
+}
+
+auto ExecutionScope::whole(std::size_t rows) -> ExecutionScope {
+    GroupedRowPlan plan;
+    plan.row_gid_storage = make_owned_array<std::uint32_t>(rows);
+    plan.rows.flat = make_owned_array<std::size_t>(rows);
+    for (std::size_t r = 0; r < rows; ++r) {
+        plan.row_gid_storage[r] = 0;
+        plan.rows.flat[r] = r;
+    }
+    plan.rows.offsets = {0, rows};
+    ExecutionScope scope;
+    scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(plan));
+    scope.rows_ = rows;
+    return scope;
+}
+
+auto ExecutionScope::is_laid_out() const noexcept -> bool {
+    for (std::size_t r = 0; r < rows_; ++r) {
+        if (plan_->rows.flat[r] != r) {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto ExecutionScope::laid_out() const -> ExecutionScope {
+    if (is_laid_out()) {
+        return *this;
+    }
+    GroupedRowPlan plan;
+    plan.row_gid_storage = make_owned_array<std::uint32_t>(rows_);
+    plan.rows.flat = make_owned_array<std::size_t>(rows_);
+    plan.rows.offsets = plan_->rows.offsets;
+    for (std::size_t p = 0; p < partition_count(); ++p) {
+        for (std::size_t r = plan.rows.offsets[p]; r < plan.rows.offsets[p + 1]; ++r) {
+            plan.row_gid_storage[r] = static_cast<std::uint32_t>(p);
+            plan.rows.flat[r] = r;
+        }
+    }
+    ExecutionScope scope;
+    scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(plan));
+    scope.rows_ = rows_;
+    return scope;
+}
+
+namespace {
 
 /// The first grouped-native reduction slice.  It deliberately accepts only
 /// independent, bare numeric reductions: once a field can observe a preceding
@@ -2207,7 +2287,10 @@ auto compute_grouped_reduction_broadcast(const NativeGroupedReductionField& item
             if (item.reduction == NativeGroupedReduction::Mean && count != 0) {
                 accumulator /= static_cast<Result>(count);
             }
-            all_null[group] = count == 0 ? 1U : 0U;
+            // A sum over no values is 0 (SPEC §3), so only the others go null.
+            const bool is_sum = item.reduction == NativeGroupedReduction::SumInt ||
+                                item.reduction == NativeGroupedReduction::SumDouble;
+            all_null[group] = count == 0 && !is_sum ? 1U : 0U;
             for (const auto row : group_rows[group]) {
                 result[row] = accumulator;
             }
@@ -2584,7 +2667,11 @@ auto compute_grouped_ordered_column(const NativeGroupedOrderedCall& ordered,
                     } else {
                         const std::size_t source_local =
                             kind == NativeGroupedOrderedKind::Lag ? local - offset : local + offset;
-                        out[row] = in[indices[source_local]];
+                        const std::size_t source_row = indices[source_local];
+                        out[row] = in[source_row];
+                        if (!row_is_valid(source_row)) {
+                            invalid[row] = 1U;  // a null source row shifts as a null
+                        }
                     }
                 }
                 return;
@@ -2778,8 +2865,7 @@ auto lift_group_state(ir::Expr& expr, const Table& input, std::size_t& counter,
                     // A nested aggregate has no group to reduce over, and an
                     // order-dependent or unknown call inside the argument is
                     // exactly what the materialized evaluator still owns.
-                    if (!ir::is_row_local_update_expr(argument) ||
-                        expr_contains_aggregate_call(argument)) {
+                    if (!ir::evaluation_needs(argument).row_local()) {
                         return false;
                     }
                     if (const auto* ref = ir::as_column_ref(argument); ref != nullptr) {
@@ -2836,7 +2922,7 @@ auto plan_lifted_group_state(const ir::Expr& expr, const Table& input, ir::Expr&
     if (!lift_group_state(rewritten, input, counter, lifted) || lifted.empty()) {
         return false;
     }
-    return ir::is_row_local_update_expr(rewritten) && !expr_contains_aggregate_call(rewritten);
+    return ir::evaluation_needs(rewritten).row_local();
 }
 
 /// Return `table` without the staging columns named in `staged`. `Table` has no
@@ -2950,7 +3036,7 @@ auto broadcast_general_group_aggregates(const Table& staged,
             for_row_ranges(&exec, rows, [&](std::size_t lo, std::size_t hi) {
                 gather_validity_range(validity, *result->validity, indices, lo, hi);
             });
-            entry.validity = std::move(validity);
+            entry.validity = Nullness::rebuilt_from(result->validity, std::move(validity));
         }
         broadcast.push_back(std::move(entry));
     }
@@ -3141,7 +3227,7 @@ auto try_native_grouped_ordered_field(const Table& input, const std::vector<ir::
 /// materialized update into one group pass per field.
 [[nodiscard]] auto is_grouped_direct_field_candidate(const Table& input, const ir::FieldSpec& field)
     -> bool {
-    if (ir::is_row_local_update_expr(field.expr) && !expr_contains_aggregate_call(field.expr)) {
+    if (ir::evaluation_needs(field.expr).row_local()) {
         return true;
     }
     // A field mixing group state into row-local terms is admitted on exactly
@@ -3605,11 +3691,27 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
                                    ir::Duration duration,
                                    const std::vector<ir::ColumnRef>& group_by,
                                    const ScalarRegistry* scalars, const ExternRegistry* externs,
-                                   const ExecutionContext& exec, bool aligned)
+                                   const ExecutionContext& exec, bool aligned,
+                                   const ExecutionScope& scope)
     -> std::expected<Table, std::string> {
     if (!exec.operator_grain_policy.valid()) {
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
+    }
+    if (collects_first(fields) && !group_by.empty()) {
+        // Every segment over the groups decided on entering: the first lays
+        // the rows out group by group, and the rest read the scope laid out
+        // the same way.
+        std::optional<ExecutionScope> current;
+        return run_collecting_first(
+            std::move(input), fields, [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                const ExecutionScope& use = current.has_value() ? *current : scope;
+                auto ran =
+                    grouped_windowed_update_table(std::move(table), segment, duration, group_by,
+                                                  scalars, externs, exec, aligned, use);
+                current.emplace(use.laid_out());
+                return ran;
+            });
     }
 
     if (group_by.empty()) {
@@ -3625,34 +3727,18 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         }
     }
 
-    std::vector<const ColumnValue*> group_columns;
-    group_columns.reserve(group_by.size());
-    for (const auto& key : group_by) {
-        const auto* col = input.find(key.name);
-        if (col == nullptr) {
-            return std::unexpected("window + by: unknown group key '" + key.name +
-                                   "' (available: " + format_columns(input) + ")");
-        }
-        group_columns.push_back(col);
-    }
-    // Nulls in a group key form their own group; without this a null key would
-    // merge into the genuine zero/empty group.
-    const auto group_validity = collect_key_validity(input, group_by);
-
     const std::size_t rows = input.rows();
     if (rows == 0) {
         return windowed_update_table(std::move(input), fields, duration, scalars, externs, exec,
                                      aligned);
     }
-
-    // Bucket rows by group key — the row indices land in original
-    // (time-sorted) order within each group, which is the precondition the
-    // single-buffer rolling implementation relies on.
-    const auto row_gid_buf = make_owned_array<std::uint32_t>(rows);
-    const std::span<std::uint32_t> row_gid{row_gid_buf.get(), rows};
-    const std::size_t group_count =
-        assign_group_ids(group_columns, group_validity, rows, exec, row_gid);
-    const GroupedRows group_rows = build_grouped_rows(row_gid, group_count, exec);
+    // The groups the caller's scope decided (`ExecutionScope::grouped`): each
+    // group's rows in original (time-sorted) order, which is the
+    // precondition the single-buffer rolling implementation relies on.
+    if (scope.rows() != rows) {
+        return std::unexpected("window + by: the groups decided do not cover the rows");
+    }
+    const GroupedRows& group_rows = scope.plan().rows;
 
     // Every window kernel below — and the halo boundaries `build_window_tasks`
     // computes by binary search — reads each group's rows as a time-ascending
@@ -3684,9 +3770,8 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     // invisible to a test suite whose fixtures are all small.
     //
     // Legal because SPEC's ordering rules have a grouped update DROP the
-    // ordering constraint. The result is a well-formed TimeFrame keyed
-    // (group keys, time) -- strictly MORE than the old path recorded, since it
-    // claimed nothing at all.
+    // ordering constraint. The groups come out in first-appearance order, so
+    // the rows claim no sort order, only their grouping.
     //
     // The decision lives here, not in the planner: `group_count` is exact and
     // already computed, whereas `distinct_estimate` covers only integer columns
@@ -3707,17 +3792,28 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     const bool needs_permute = !std::ranges::is_sorted(perm);
     Table permuted;
     if (needs_permute) {
-        // The order this actually produces, asserted for the metadata: the
-        // group keys, then time within each group.
-        std::vector<ir::OrderKey> ordering;
-        ordering.reserve(group_by.size() + 1);
+        // The groups come out in the order they first appear, not sorted by
+        // their keys, so no sort order holds across the rows: the ordering
+        // claimed is empty (stated, so that the TimeFrame default of "time
+        // ascending", also false here, is not filled in). The layout itself,
+        // one run per group, is the grouping claim below.
+        permuted = permute_table_rows(input, perm, {}, exec);
+    }
+    std::vector<std::string> grouping;
+    if (group_rows.group_count() > 1) {
+        grouping.reserve(group_by.size());
         for (const auto& key : group_by) {
-            ordering.push_back(ir::OrderKey{.name = key.name, .ascending = true});
+            grouping.push_back(key.name);
         }
-        if (input.time_index().has_value()) {
-            ordering.push_back(ir::OrderKey{.name = *input.time_index(), .ascending = true});
-        }
-        permuted = permute_table_rows(input, perm, std::move(ordering), exec);
+    }
+    // A guarded window with only row-local assignments still needs the
+    // group layout, but has no window columns to evaluate or scatter.
+    if (fields.empty()) {
+        Table output = needs_permute ? std::move(permuted) : std::move(input);
+        apply_table_properties(output,
+                               TableProperties::recovered(output.ordering(), output.time_index(),
+                                                          std::move(grouping)));
+        return output;
     }
     const Table& slice_source = needs_permute ? permuted : input;
     // Task `g` owns rows [task_offset[g], task_offset[g + 1]) of `slice_source`,
@@ -4066,7 +4162,8 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         }
         const auto idx_it = output.index.find(written_field_names[f]);
         if (idx_it != output.index.end()) {
-            output.columns[idx_it->second].validity = std::move(output_validity[f]);
+            output.columns[idx_it->second].validity =
+                Nullness::fresh(std::move(output_validity[f]));
         }
     }
 
@@ -4177,10 +4274,11 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         }
     }
 
-    // State what the rows actually are: one contiguous run per group, ordered
-    // (group keys..., time). The permuting branch asserted exactly that when it
-    // built `permuted`; skipping the permutation means the input was ALREADY
-    // group-major, so its own ordering stands.
+    // State what the rows actually are: one contiguous run per group, in the
+    // order the groups first appear, each time-ascending. The permuting branch
+    // claims no sort order for that (the groups are not sorted by key);
+    // skipping the permutation means the input was ALREADY group-major and
+    // its rows did not move, so its own ordering stands.
     //
     // The grouping claim matters for the same reason: an unpartitioned lag/lead
     // downstream would read across a run boundary. It holds whether or not the
@@ -4192,13 +4290,6 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     // `normalize_time_index` consults it, so the ordering asserted here survives
     // instead of being rewritten to "time index ascending" (false for
     // group-major rows).
-    std::vector<std::string> grouping;
-    if (tasks.size() > 1) {
-        grouping.reserve(group_by.size());
-        for (const auto& key : group_by) {
-            grouping.push_back(key.name);
-        }
-    }
     // The fate applies the overwrite rule, exactly as the ungrouped update
     // does: a field that rewrites a column's values leaves it present but no
     // longer a valid key, so any ordering naming it is void. `Preserve` is the
@@ -4254,9 +4345,21 @@ auto has_shift_call(const ir::Expr& expr) -> bool {
 }
 
 auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
-                                   const ColumnEvalCtx& ctx, const ExecutionContext& exec)
+                                   const ColumnEvalCtx& ctx, const ExecutionContext& exec,
+                                   bool carry_poison = false)
     -> std::expected<ComputedColumn, std::string> {
     const std::size_t rows = table.rows();
+    if (carry_poison) {
+        // Its poison stays in the table, so it takes the one route that
+        // returns poison uncollected. Only a field holding a `panic` is
+        // marked, and that is never a hot path.
+        return evaluate_field_carrying(expr, table, RowRange::whole(rows), ctx);
+    }
+    if (input_poison(expr, table, RowRange::whole(rows)) != nullptr) {
+        // Unmarked, yet it reads poison: the direct kernels below would drop
+        // it, so the field evaluator collects it instead.
+        return evaluate_field(expr, table, RowRange::whole(rows), ctx);
+    }
     const PredicateInput direct_input(table);
     // `table` is the whole input, so a numeric tree may read a row's
     // neighbours here: `x - lag(x, 1)` reads x[r - 1] in place instead of first
@@ -4283,10 +4386,13 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
                     values = std::move(out);
                     window.doubles = std::get<Column<double>>(values).data();
                 }
-                if (kernel::write_direct_numeric_tree_range(*plan, RowRange::whole(rows), window)) {
+                bool zero_divisor = false;
+                if (kernel::write_direct_numeric_tree_range(*plan, RowRange::whole(rows), window,
+                                                            &zero_divisor)) {
                     return ComputedColumn{.column = std::move(values),
-                                          .validity = collect_expr_validity(expr, direct_input,
-                                                                            RowRange::whole(rows))};
+                                          .validity = Nullness::fresh(collect_expr_validity(
+                                              expr, direct_input, RowRange::whole(rows),
+                                              ctx.scalars, {.remainder = zero_divisor}))};
                 }
             }
         }
@@ -4313,7 +4419,7 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         Column<Categorical> categorical(route.categorical->dictionary, route.categorical->index,
                                         std::move(codes));
         return ComputedColumn{.column = ColumnValue{std::move(categorical)},
-                              .validity = std::move(*validity)};
+                              .validity = Nullness::fresh(std::move(*validity))};
     };
 
     // Nesting: the pipeline's fused FilterUpdateProject operator calls
@@ -4361,7 +4467,7 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         if (try_write_compiled_numeric_update_expr(expr, table, range, inferred.value(),
                                                    ctx.scalars, window.ints, window.doubles)) {
             direct_numeric_writer.store(true, std::memory_order_relaxed);
-            return collect_expr_validity(expr, PredicateInput(table), range);
+            return collect_expr_validity(expr, PredicateInput(table), range, ctx.scalars);
         }
         auto piece = evaluate_field(expr, table, range, ctx);
         if (!piece.has_value()) {
@@ -4421,6 +4527,12 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
     }
+    if (collects_first(fields)) {
+        return run_collecting_first(
+            std::move(input), fields, [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                return update_table(std::move(table), segment, scalars, externs, exec);
+            });
+    }
 
     Table output = std::move(input);
     if (output.time_index().has_value()) {
@@ -4433,8 +4545,44 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
             }
         }
     }
+    // Placement first (`place_update`): what a field reads of other rows
+    // becomes stages of their own, whether or not the field carries poison,
+    // and the kernels below run what that leaves.
+    std::vector<std::string> hidden;
+    std::vector<ir::FieldSpec> staged;
+    const bool placing = std::ranges::any_of(fields, [](const ir::FieldSpec& field) {
+        return !ir::evaluation_needs(field.expr).row_local();
+    });
+    if (placing) {
+        auto placed = place_update(ir::UpdateNode(ir::NodeId{0}, fields), false, scalars, externs);
+        staged = std::move(placed.fields);
+        hidden = std::move(placed.hidden);
+    }
+    const auto& placed_fields = placing ? staged : fields;
+    // An aggregate without `by` reads every row as one group (SPEC.md 7.5)
+    // and is broadcast to each, as a grouped update's is to its group's rows.
+    if (std::ranges::any_of(placed_fields, [](const ir::FieldSpec& field) {
+            return ir::evaluation_needs(field.expr).group;
+        })) {
+        std::expected<Table, std::string> grouped;
+        if (std::ranges::any_of(placed_fields,
+                                [](const ir::FieldSpec& field) { return field.carry_poison; })) {
+            ir::UpdateNode update(ir::NodeId{0}, placed_fields);
+            update.set_carry_poison(true);
+            grouped =
+                grouped_update_carrying_poison(std::move(output), update, scalars, externs, exec);
+        } else {
+            const auto scope = ExecutionScope::whole(output.rows());
+            grouped = grouped_update_table_with_plan(std::move(output), placed_fields, {},
+                                                     scope.plan(), scalars, externs, exec);
+        }
+        if (!grouped.has_value() || hidden.empty()) {
+            return grouped;
+        }
+        return drop_hidden_columns(*grouped, hidden);
+    }
     const std::size_t rows = output.rows();
-    for (const auto& field : fields) {
+    for (const auto& field : placed_fields) {
         if (const auto* rank = std::get_if<ir::RankExpr>(&field.expr.node)) {
             auto res = evaluate_rank_column(output, *rank, {}, exec);
             if (!res) {
@@ -4478,11 +4626,18 @@ auto update_table(Table input, const std::vector<ir::FieldSpec>& fields,
             field.expr, output,
             ColumnEvalCtx{
                 .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec},
-            exec);
+            exec, field.carry_poison);
         if (!col) {
             return std::unexpected(col.error());
         }
         add_computed_column(output, field.alias, std::move(*col));
+    }
+    if (!hidden.empty()) {
+        auto dropped = drop_hidden_columns(output, hidden);
+        if (!dropped) {
+            return std::unexpected(std::move(dropped.error()));
+        }
+        output = std::move(*dropped);
     }
     // A field that writes a sort key's values in place invalidates it as a key
     // even though the column stays present (the overwrite rule); the time index
@@ -4796,6 +4951,11 @@ auto try_fused_literal_guard(const Table& input, const ir::UpdateNode& update,
 
 namespace {
 
+auto guarded_update_is_parallel(const ExecutionContext& exec, std::size_t rows) -> bool {
+    return exec.can_fan_out() && !on_worker_pool_thread() && rows >= exec.parallel_min_rows &&
+           exec.compute_budget() >= 2 && process_worker_pool().size() >= 2;
+}
+
 /// The fused path of `apply_guarded_update` for Float64 fields the block tree
 /// computes: `where g update { y = f, ... }` evaluated a block of rows at a
 /// time, the guard for the block, then each value tree into its output, then
@@ -4944,7 +5104,8 @@ auto try_fused_guarded_tree(const Table& input, const ir::UpdateNode& update,
                     continue;
                 }
                 // Null rows of the value itself: a shift's edge.
-                const auto value_valid = collect_expr_validity(fp->field->expr, source, block);
+                const auto value_valid =
+                    collect_expr_validity(fp->field->expr, source, block, scalars);
                 for (std::size_t w = 0; w * kBits < len; ++w) {
                     const std::size_t base = w * kBits;
                     const std::size_t count = std::min(kBits, len - base);
@@ -5002,8 +5163,86 @@ auto try_fused_guarded_tree(const Table& input, const ir::UpdateNode& update,
 /// matching rows (gather/scatter); non-row-local fields (lag/rolling/rank/...)
 /// over the full table, then selected by the mask. Both produce the same result;
 /// row-locality only decides where the work happens.
-auto apply_guarded_update(Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
-                          const ExternRegistry* externs, const ExecutionContext& exec)
+namespace {
+
+/// A carrying guarded update's poison over `field`'s written column
+/// (`apply_guarded_update`): the field's own (`made`, numbered by `matched`
+/// when it ran on the matched rows alone) on the rows the guard takes, the
+/// guard's on the rows it leaves unknown, the old cell's on the rows it
+/// rejects. A field that does not carry collects what reaches it.
+auto lay_guarded_poison(Table& output, const ir::FieldSpec& field, const PoisonPtr& made,
+                        const std::vector<std::size_t>* matched, const std::uint8_t* matched_bytes,
+                        const PoisonPtr& guard_poison, const PoisonPtr& old_poison)
+    -> std::expected<void, std::string> {
+    std::vector<std::pair<PoisonRow, PanicSiteId>> rows;
+    if (made != nullptr) {
+        for (std::size_t i = 0; i < made->rows.size(); ++i) {
+            const std::size_t row = matched != nullptr ? (*matched)[made->rows[i]] : made->rows[i];
+            if (matched_bytes[row] != 0) {
+                rows.emplace_back(static_cast<PoisonRow>(row), made->sites[i]);
+            }
+        }
+    }
+    if (guard_poison != nullptr) {
+        for (std::size_t i = 0; i < guard_poison->rows.size(); ++i) {
+            rows.emplace_back(guard_poison->rows[i], guard_poison->sites[i]);
+        }
+    }
+    if (!field.carry_poison) {
+        if (!rows.empty()) {
+            std::ranges::sort(rows);
+            return std::unexpected(operator_panic(rows.front().second));
+        }
+        return {};
+    }
+    if (old_poison != nullptr) {
+        for (std::size_t i = 0; i < old_poison->rows.size(); ++i) {
+            const PoisonRow row = old_poison->rows[i];
+            const bool unknown = guard_poison != nullptr && guard_poison->site_of(row).has_value();
+            if (matched_bytes[row] == 0 && !unknown) {
+                rows.emplace_back(row, old_poison->sites[i]);
+            }
+        }
+    }
+    if (rows.empty()) {
+        return {};
+    }
+    std::ranges::sort(rows);
+    PoisonSet set;
+    for (const auto& [row, site] : rows) {
+        if (set.rows.empty() || set.rows.back() != row) {
+            set.rows.push_back(row);
+            set.sites.push_back(site);
+        }
+    }
+    const auto entry = std::ranges::find_if(
+        output.columns, [&](const ColumnEntry& e) { return e.name == field.alias; });
+    if (entry == output.columns.end()) {
+        return std::unexpected("guarded update: field '" + field.alias + "' missing");
+    }
+    auto& validity = entry->validity;
+    if (!validity.has_value()) {
+        validity.emplace(output.rows(), true);
+    }
+    for (const PoisonRow row : set.rows) {
+        validity->set(row, false);
+    }
+    validity.poison = poison::make(std::move(set));
+    return {};
+}
+
+}  // namespace
+
+namespace {
+
+/// `apply_guarded_update`, which runs it `optimistic` first when that may
+/// pay: the guard by the plain mask (parallel), the fused paths open. A field
+/// holding a `panic` still evaluates carrying poison, so one that reaches it
+/// comes back poisoned, not collected; the optimistic run then gives up (an
+/// error) and the update runs again carrying poison.
+auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
+                             const ScalarRegistry* scalars, const ExternRegistry* externs,
+                             const ExecutionContext& exec, bool optimistic)
     -> std::expected<Table, std::string> {
     if (!update.group_by().empty()) {
         return std::unexpected("guarded update (where ... update) does not support `by` yet");
@@ -5012,6 +5251,20 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         return std::unexpected(
             "guarded update (where ... update) does not support tuple-bound fields yet");
     }
+    // A field that carries poison is `case { guard => value, else => old }`
+    // (SPEC.md 2.7), still run on the rows the guard takes alone (SPEC.md
+    // 5.3): the guard is computed with its poison, a row it takes is one
+    // where it is true and not poisoned, each field runs on those rows by
+    // the subset route below, and its poison is laid over its column with
+    // the guard's poison where the guard is unknown and the old cell's where
+    // it rejects the row. The fused paths and speculation, which cannot
+    // carry poison, are skipped. Every other column, and the row state, is
+    // the input's.
+    const bool carrying =
+        !optimistic && (!input.row_state.empty() ||
+                        std::ranges::any_of(update.fields(), [](const ir::FieldSpec& field) {
+                            return field.carry_poison;
+                        }));
     const std::size_t n = input.rows();
 
     // Whether this update fans out. When it does not, every step below takes
@@ -5019,21 +5272,22 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     // selecting pays only when the rows are split across workers.
     // The budget is checked before the pool, so a serial query never creates
     // the pool just to ask its size.
-    const bool parallel = exec.can_fan_out() && !on_worker_pool_thread() &&
-                          n >= exec.parallel_min_rows && exec.compute_budget() >= 2 &&
-                          process_worker_pool().size() >= 2;
+    const bool parallel = guarded_update_is_parallel(exec, n);
 
     // `where x <op> c update { y = v }` -- a column compared with a literal,
     // a literal assigned -- over null-free columns of one numeric type: no
     // mask at all, one select per row (`y = x <op> c ? v : y`). The mask path
     // computes, copies and reads a mask, then merges validity, in four passes.
     // NaN compares false, as in the mask, so it keeps the old value.
-    if (auto fused = try_fused_literal_guard(input, update, exec, parallel); fused.has_value()) {
-        return std::move(*fused);
-    }
-    if (auto fused = try_fused_guarded_tree(input, update, scalars, exec, parallel);
-        fused.has_value()) {
-        return std::move(*fused);
+    if (!carrying) {
+        if (auto fused = try_fused_literal_guard(input, update, exec, parallel);
+            fused.has_value()) {
+            return std::move(*fused);
+        }
+        if (auto fused = try_fused_guarded_tree(input, update, scalars, exec, parallel);
+            fused.has_value()) {
+            return std::move(*fused);
+        }
     }
 
     // Mask: a row matches iff the predicate is true AND not null. The 3VL
@@ -5045,7 +5299,27 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     Mask whole_mask;
     ::ibex::detail::NoInitVector<std::uint8_t> range_mask;
     const std::uint8_t* matched_bytes = nullptr;
-    if (parallel && is_range_native_expr(*update.guard())) {
+    PoisonPtr guard_poison;
+    if (carrying) {
+        const ColumnEvalCtx ctx{
+            .scalars = scalars, .externs = externs, .window = std::nullopt, .exec = &exec};
+        auto guard = evaluate_field_carrying(*update.guard(), input, RowRange::whole(n), ctx);
+        if (!guard) {
+            return std::unexpected(std::move(guard.error()));
+        }
+        const auto* truth = std::get_if<Column<bool>>(&guard->column);
+        if (truth == nullptr) {
+            return std::unexpected("guarded update: the `where` predicate must be Bool");
+        }
+        guard_poison = guard->validity.poison;
+        range_mask.resize(n);
+        for (std::size_t row = 0; row < n; ++row) {
+            // A poisoned row is null in the guard, so it is not taken.
+            range_mask[row] = static_cast<std::uint8_t>(
+                (!guard->validity.has_value() || (*guard->validity)[row]) && (*truth)[row]);
+        }
+        matched_bytes = range_mask.data();
+    } else if (parallel && is_range_native_expr(*update.guard())) {
         range_mask.resize(n);
         std::mutex error_mutex;
         std::optional<std::string> error;
@@ -5103,7 +5377,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
     // column. Copy the required output column once and apply the mask directly.
     // Restrict this to a single assignment so the snapshot semantics of a
     // multi-field guarded update remain unchanged.
-    if (update.fields().size() == 1) {
+    if (!carrying && update.fields().size() == 1) {
         const auto& field = update.fields().front();
         const auto* literal = std::get_if<ir::Literal>(&field.expr.node);
         const ColumnEntry* old_entry = input.find_entry(field.alias);
@@ -5299,6 +5573,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         const ValidityBitmap* old_valid = old_entry != nullptr && old_entry->validity.has_value()
                                               ? &*old_entry->validity
                                               : nullptr;
+        const PoisonPtr old_poison = old_entry != nullptr ? old_entry->validity.poison : nullptr;
 
         // Evaluate the field. Subset-evaluable fields run on the matching rows
         // only, unless they are speculation-safe, in which case they run on
@@ -5321,7 +5596,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
             snapshot = std::move(subset_source);
         }
         const bool speculative =
-            parallel && subset_evaluable && is_speculation_safe(field.expr, *snapshot);
+            !carrying && parallel && subset_evaluable && is_speculation_safe(field.expr, *snapshot);
         const bool subset = subset_evaluable && !speculative;
 
         // Fused: plain Float64 arithmetic (speculation-safe, so it cannot fail
@@ -5331,7 +5606,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
         // to the old value (or 0 and null for a new column) while the block is
         // in cache: one pass, where the subset path builds a row index, gathers,
         // evaluates, copies the old column and scatters.
-        if (subset_evaluable && is_speculation_safe(field.expr, *snapshot) &&
+        if (!carrying && subset_evaluable && is_speculation_safe(field.expr, *snapshot) &&
             std::ranges::none_of(snapshot->columns,
                                  [](const ColumnEntry& e) { return e.validity.has_value(); }) &&
             (old_col == nullptr ||
@@ -5401,6 +5676,7 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
 
         std::shared_ptr<ColumnValue> new_vals;
         std::optional<ValidityBitmap> new_valid;
+        PoisonPtr made;  // carrying: the field's poison, by its rows' positions
         {
             if (subset && !sub.has_value()) {
                 if (snapshot->columns.empty()) {
@@ -5418,7 +5694,14 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
             }
             const ColumnEntry* e = upd->find_entry(field.alias);
             new_vals = e->column;
-            new_valid = e->validity;
+            if (carrying) {
+                made = e->validity.poison;
+            } else if (optimistic && e->validity.poisoned()) {
+                return std::unexpected("guarded update: a field reached a panic");
+            } else {
+                e->validity.expect_unpoisoned();
+            }
+            new_valid = e->validity.validity();
         }
 
         new_vals = preserve_categorical_target(old_entry, std::move(new_vals));
@@ -5762,8 +6045,82 @@ auto apply_guarded_update(Table input, const ir::UpdateNode& update, const Scala
 
         write_guarded_update(output, field.alias, *target, std::move(result_col),
                              std::move(result_valid));
+        if (carrying) {
+            if (auto laid =
+                    lay_guarded_poison(output, field, made, subset ? &need_matched_idx() : nullptr,
+                                       matched_bytes, guard_poison, old_poison);
+                !laid) {
+                return std::unexpected(std::move(laid.error()));
+            }
+        }
     }
     return output;
+}
+
+}  // namespace
+
+auto apply_guarded_update(Table input, const ir::UpdateNode& update, const ScalarRegistry* scalars,
+                          const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<Table, std::string> {
+    if (!update.group_by().empty()) {
+        return grouped_guarded_update(std::move(input), update, scalars, externs, exec);
+    }
+    // A native shift can read the original row positions directly while
+    // applying the guard. This executes the same full-input read as the
+    // staged path without writing the shift to a temporary column.
+    if (update.fields().size() == 1 && update.tuple_fields().empty() && update.guard() != nullptr &&
+        input.row_state.empty()) {
+        const auto& field = update.fields().front();
+        const auto* call = std::get_if<ir::CallExpr>(&field.expr.node);
+        if (call != nullptr && (call->callee == "lag" || call->callee == "lead") &&
+            call->args.size() == 2 && call->named_args.empty() && !field.carry_poison &&
+            field.collect_first.empty() && ir::evaluation_needs(*update.guard()).row_local() &&
+            !ir::contains_panic(*update.guard()) && !expr_calls_extern(*update.guard(), externs) &&
+            input_poison(*update.guard(), input, RowRange::whole(input.rows())) == nullptr) {
+            if (auto fused = try_fused_guarded_tree(input, update, scalars, exec,
+                                                    guarded_update_is_parallel(exec, input.rows()));
+                fused.has_value()) {
+                return std::move(*fused);
+            }
+        }
+    }
+
+    // What reads other rows is evaluated over the full table (SPEC.md 5.3):
+    // it runs first (`place_update`), and the guard and fields read its
+    // columns.
+    if (auto placed = place_update(update, false, scalars, externs); !placed.ahead.empty()) {
+        return guarded_update_in_stages(std::move(input), update, std::move(placed), scalars,
+                                        externs, exec, nullptr);
+    }
+    // A field marks the update carrying only because it holds a `panic`.
+    // When nothing else can bring poison (no row state, no poison in what the
+    // guard and fields read or in the old cells a rejected row keeps, no
+    // `panic` in the guard) and running a field twice is unobservable (no
+    // extern call), a run that reaches no `panic` is the plain update: it is
+    // tried first.
+    const auto reads_poison = [&](const ir::Expr& expr) {
+        return input_poison(expr, input, RowRange::whole(input.rows())) != nullptr;
+    };
+    const auto keeps_poison = [&](const ir::FieldSpec& field) {
+        const ColumnEntry* old = input.find_entry(field.alias);
+        return old != nullptr && old->validity.poisoned();
+    };
+    const bool optimistic =
+        poison_optimizations() && input.row_state.empty() && update.guard() != nullptr &&
+        !ir::contains_panic(*update.guard()) && !expr_calls_extern(*update.guard(), externs) &&
+        !reads_poison(*update.guard()) &&
+        std::ranges::any_of(update.fields(),
+                            [](const ir::FieldSpec& field) { return field.carry_poison; }) &&
+        std::ranges::none_of(update.fields(), [&](const ir::FieldSpec& field) {
+            return reads_poison(field.expr) || keeps_poison(field) ||
+                   expr_calls_extern(field.expr, externs);
+        });
+    if (optimistic) {
+        if (auto plain = apply_guarded_update_as(input, update, scalars, externs, exec, true)) {
+            return plain;
+        }
+    }
+    return apply_guarded_update_as(std::move(input), update, scalars, externs, exec, false);
 }
 
 namespace {
@@ -5776,10 +6133,11 @@ namespace {
 /// same rows again, and it retains the normal ordered field writer.
 [[nodiscard]] auto is_group_inert_update(const std::vector<ir::FieldSpec>& fields) -> bool {
     return std::ranges::all_of(fields, [](const ir::FieldSpec& field) {
-        return ir::is_row_local_update_expr(field.expr) &&
-               !expr_contains_aggregate_call(field.expr);
+        return ir::evaluation_needs(field.expr).row_local();
     });
 }
+
+}  // namespace
 
 /// Per-group update, over a grouping that has already been discovered: fields
 /// the native CSR protocols own are reduced and scattered by absolute row, and
@@ -5802,9 +6160,37 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         return std::unexpected(
             "operator grain policy requires positive grains and an ordered map band");
     }
+    if (collects_first(fields)) {
+        // Every segment over the groups decided on entering.
+        return run_collecting_first(
+            std::move(input), fields, [&](Table table, const std::vector<ir::FieldSpec>& segment) {
+                return grouped_update_table_with_plan(std::move(table), segment, group_by, grouped,
+                                                      scalars, externs, exec);
+            });
+    }
 
     if (is_group_inert_update(fields)) {
         return update_table(std::move(input), fields, scalars, externs, exec);
+    }
+    // Placement first (`place_update`): a field whose placement has stages
+    // runs as them, each over the groups, then its row-local residue; the
+    // kernels below see only what placement left whole (a call that is the
+    // whole field). Whether a field carries poison plays no part.
+    {
+        const auto placed = place_update(ir::UpdateNode(ir::NodeId{0}, fields, {}, group_by), false,
+                                         scalars, externs);
+        if (!placed.hidden.empty()) {
+            Table output = std::move(input);
+            for (const auto& field : placed.fields) {
+                auto next = grouped_update_table_with_plan(std::move(output), {field}, group_by,
+                                                           grouped, scalars, externs, exec);
+                if (!next.has_value()) {
+                    return next;
+                }
+                output = std::move(*next);
+            }
+            return drop_hidden_columns(output, placed.hidden);
+        }
     }
     const std::size_t rows = input.rows();
     const std::size_t group_count = grouped.rows.group_count();
@@ -6114,7 +6500,8 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         }
         const auto idx_it = output.index.find(written_field_names[f]);
         if (idx_it != output.index.end()) {
-            output.columns[idx_it->second].validity = std::move(output_validity[f]);
+            output.columns[idx_it->second].validity =
+                Nullness::fresh(std::move(output_validity[f]));
         }
     }
 
@@ -6237,8 +6624,6 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
     return output;
 }
 
-}  // namespace
-
 auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& child,
                                   const TableRegistry& registry, const ScalarRegistry* scalars,
                                   const ExternRegistry* externs, const ExecutionContext& exec)
@@ -6322,10 +6707,10 @@ auto try_reduce_grouped_endpoints(const ir::AggregateNode& agg, const ir::Node& 
     }
     if (auto pruned = prune_shared_endpoint_key(*input, fields, update.group_by(), exec))
         *input = std::move(*pruned);
-    auto grouped = make_grouped_row_plan(*input, update.group_by(), exec);
-    if (!grouped)
-        return std::unexpected(grouped.error());
-    const auto& rows = grouped->rows;
+    auto scope = ExecutionScope::grouped(*input, update.group_by(), exec);
+    if (!scope)
+        return std::unexpected(scope.error());
+    const auto& rows = scope->plan().rows;
     std::vector<std::size_t> first(rows.group_count());
     for (std::size_t g = 0; g < first.size(); ++g)
         first[g] = rows[g].front();
@@ -6392,12 +6777,12 @@ auto grouped_update_table(Table input, const std::vector<ir::FieldSpec>& fields,
     if (is_group_inert_update(fields)) {
         return update_table(std::move(input), fields, scalars, externs, exec);
     }
-    auto grouped = make_grouped_row_plan(input, group_by, exec);
-    if (!grouped.has_value()) {
-        return std::unexpected(std::move(grouped.error()));
+    auto scope = ExecutionScope::grouped(input, group_by, exec);
+    if (!scope.has_value()) {
+        return std::unexpected(std::move(scope.error()));
     }
-    return grouped_update_table_with_plan(std::move(input), fields, group_by, *grouped, scalars,
-                                          externs, exec);
+    return grouped_update_table_with_plan(std::move(input), fields, group_by, scope->plan(),
+                                          scalars, externs, exec);
 }
 
 }  // namespace ibex::runtime

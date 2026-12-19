@@ -1,0 +1,5 @@
+// As panic_ordered_interleaved_groups_dropped: x == 5's lag reads x == 3,
+// the previous row of group 1, whose y is poisoned.
+let t = Table { g = [1, 2, 1, 2, 1], x = [1, 2, 3, 4, 5] };
+let z = t[update { y = case { x == 3 => panic("p"), else => x * 10 } }];
+z[update { lg = lag(y, 1, default = 0) }, by g][filter x == 5][select { x, lg }];

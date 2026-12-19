@@ -5,6 +5,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -966,10 +967,47 @@ auto rbind_table(const std::vector<const Table*>& tables,
             for (const auto& [ti, r] : order) {
                 validity.push_back(!is_null(unified_tables[ti]->columns[col_pos[ti][ci]], r));
             }
+            // Each output row keeps its source row's poison.
+            PoisonSet poisoned;
+            for (std::size_t k = 0; k < order.size(); ++k) {
+                const auto& [ti, r] = order[k];
+                const auto& poison = unified_tables[ti]->columns[col_pos[ti][ci]].validity.poison;
+                if (poison == nullptr) {
+                    continue;
+                }
+                if (const auto site = poison->site_of(r)) {
+                    poisoned.rows.push_back(static_cast<runtime::PoisonRow>(k));
+                    poisoned.sites.push_back(*site);
+                }
+            }
             out.add_column(ref_entry.name, std::move(built), std::move(validity));
+            if (!poisoned.rows.empty()) {
+                out.columns.back().validity.poison = poison::make(std::move(poisoned));
+            }
         } else {
             out.add_column(ref_entry.name, std::move(built));
         }
+    }
+    // Each output row keeps its source row's state.
+    if (std::ranges::any_of(tables, [](const Table* t) { return !t->row_state.empty(); })) {
+        PoisonSet poisoned;
+        PoisonSet unplaced;
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            const auto& [ti, r] = order[k];
+            const RowState& state = tables[ti]->row_state;
+            for (auto [set, into] : {std::pair{state.poisoned.get(), &poisoned},
+                                     std::pair{state.unplaced.get(), &unplaced}}) {
+                if (set == nullptr) {
+                    continue;
+                }
+                if (const auto site = set->site_of(r)) {
+                    into->rows.push_back(static_cast<PoisonRow>(k));
+                    into->sites.push_back(*site);
+                }
+            }
+        }
+        out.row_state = {.poisoned = poison::make(std::move(poisoned)),
+                         .unplaced = poison::make(std::move(unplaced))};
     }
     return out;
 }

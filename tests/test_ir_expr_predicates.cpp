@@ -38,11 +38,11 @@ TEST_CASE("unknown functions are never assumed to be scalar", "[ir][functions]")
 
     const ir::Expr plugin_call{
         .node = ir::CallExpr{.callee = "plugin_smooth", .args = {}, .named_args = {}}};
-    CHECK_FALSE(ir::is_row_local_update_expr(plugin_call));
+    CHECK_FALSE(ir::is_subset_evaluable_expr(plugin_call));
     CHECK_FALSE(ir::is_subset_evaluable_expr(plugin_call));
 
     const ir::Expr scalar_call{.node = ir::CallExpr{.callee = "abs", .args = {}, .named_args = {}}};
-    CHECK(ir::is_row_local_update_expr(scalar_call));
+    CHECK(ir::is_subset_evaluable_expr(scalar_call));
     CHECK(ir::is_subset_evaluable_expr(scalar_call));
 }
 
@@ -66,7 +66,7 @@ TEST_CASE("a case expression is a row-local scalar", "[ir][functions]") {
     CHECK(ir::fn_kind("__case") == ir::FnKind::Scalar);
     CHECK(ir::scalar_null_behavior("__case") == ir::NullBehavior::Absorbs);
     const auto plain = make_case(col("v"));
-    CHECK(ir::is_row_local_update_expr(plain));
+    CHECK(ir::is_subset_evaluable_expr(plain));
     CHECK(ir::is_subset_evaluable_expr(plain));
     // Its arms are still checked: a case reading a neighbouring row is not
     // row-local just because `__case` itself is.
@@ -74,7 +74,7 @@ TEST_CASE("a case expression is a row-local scalar", "[ir][functions]") {
     lag_args.push_back(col("v"));
     const auto with_lag = make_case(ir::make_expr_ptr(ir::Expr{
         .node = ir::CallExpr{.callee = "lag", .args = std::move(lag_args), .named_args = {}}}));
-    CHECK_FALSE(ir::is_row_local_update_expr(with_lag));
+    CHECK_FALSE(ir::is_subset_evaluable_expr(with_lag));
     CHECK_FALSE(ir::is_subset_evaluable_expr(with_lag));
 }
 

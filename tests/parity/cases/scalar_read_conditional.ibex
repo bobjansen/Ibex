@@ -1,0 +1,15 @@
+// A `scalar(...)` read the expression may not reach runs only when it is
+// reached: each unreached read below would fail with its `default = panic`.
+// A `case` still has its arms' common type, the arm not taken included.
+let t = Table { x = [1, 2, 3], f = [1.0, 2.0, 3.0] };
+let a = case { scalar(t[filter x == 3], x) == 3 => 10,
+               else => scalar(t[filter x > 5], x, default = panic("unreached else")) };
+let b = case { scalar(t[filter x == 1], x) == 3 => scalar(t[filter x > 5], x, default = panic("unreached arm")),
+               else => scalar(t[filter x == 2], f) };
+let c = case { true => scalar(t[filter x == 1], x), else => scalar(t[filter x > 5], f, default = panic("unreached double")) };
+let d = false && scalar(t[filter x > 5], x, default = panic("unreached and")) == 1;
+let e = true || scalar(t[filter x > 5], x, default = panic("unreached or")) == 1;
+let g = coalesce(scalar(t[filter x == 1], x), scalar(t[filter x > 5], x, default = panic("unreached coalesce")));
+let h = coalesce(scalar(t[filter x > 5], x, default = null), scalar(t[filter x == 2], x));
+
+t[update { a = ^a, b = ^b, c = ^c, d = ^d, e = ^e, g = ^g, h = ^h }];

@@ -1,0 +1,5 @@
+// p is poisoned at x == 5: the top 4 by x desc include it.
+let t = Table { x = [1, 2, 3, 4, 5, 6, 7, 8], g = [1, 2, 1, 2, 1, 2, 1, 2] };
+
+t[update { p = case { x == 5 => panic("x is 5"), else => x * 10 } }]
+ [order { x desc }, head 4];

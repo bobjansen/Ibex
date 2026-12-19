@@ -6,9 +6,11 @@
 #include <ibex/core/column.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -90,6 +92,9 @@ auto build_filter_chunk_output_layout(const ChunkView& input,
     layout.src_of_dst.reserve(project->size());
     for (const auto& col : *project) {
         const auto position = input.find_column(col.name);
+        if (!position.has_value() && ir::is_optional_hidden_column(col.name)) {
+            continue;
+        }
         if (!position.has_value()) {
             return std::unexpected("select column not found: " + col.name);
         }
@@ -212,6 +217,12 @@ void gather_chunk_selection_into(Chunk& output, const ChunkView& input,
                                                     .begin = 0,
                                                     .count = selection.kept});
         }
+        // Poison travels with the same rows. Disjoint writers add theirs in
+        // any order; a parallel gather is serial when a source is poisoned
+        // (filter_gather_is_thread_safe).
+        poison::add(dst_entry.validity.poison,
+                    poison::select_words(src_entry.validity.poison, selection.keep_words.data(),
+                                         selection.keep_words.size(), row_base, 0));
     }
 }
 
@@ -226,6 +237,8 @@ auto filter_chunk_selection(const ChunkView& input, const FilterSelection& selec
     count_selected_chunk_chars(input, layout->src_of_dst, selection, row_base, chars);
     presize_filter_chunk_output(layout->output, input, layout->src_of_dst, selection.kept, chars);
     gather_chunk_selection_into(layout->output, input, layout->src_of_dst, selection, row_base);
+    layout->output.row_state = row_state::select_words(
+        input.row_state(), selection.keep_words.data(), selection.keep_words.size(), row_base, 0);
     if (layout->output.columns.empty()) {
         layout->output.logical_rows = selection.kept;
     }
@@ -346,6 +359,9 @@ auto project_chunk(const Chunk& input, const std::vector<ir::ColumnRef>& columns
             continue;
         }
         const auto position = view.find_column(column.name);
+        if (!position.has_value() && ir::is_optional_hidden_column(column.name)) {
+            continue;
+        }
         if (!position.has_value())
             return std::unexpected("select column not found: " + column.name);
         map.push_back({.source_position = *position, .name = column.name});
@@ -392,8 +408,15 @@ auto update_project_input_columns(const std::vector<ir::FieldSpec>& fields,
     robin_hood::unordered_set<std::string> update_outputs;
     robin_hood::unordered_set<std::string> needed;
     for (const auto& field : fields) {
+        // A column an earlier field wrote is that field's, not the input's.
+        robin_hood::unordered_set<std::string> reads;
+        ir::collect_expr_column_refs(field.expr, reads);
+        for (const auto& name : reads) {
+            if (!update_outputs.contains(name)) {
+                needed.insert(name);
+            }
+        }
         update_outputs.insert(field.alias);
-        ir::collect_expr_column_refs(field.expr, needed);
     }
     for (const auto& column : project_columns) {
         if (!update_outputs.contains(column.name)) {

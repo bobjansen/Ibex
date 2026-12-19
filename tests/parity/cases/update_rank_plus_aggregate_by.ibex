@@ -1,0 +1,5 @@
+// As update_rank_plus_aggregate, per group: g = 2 holds x = 1, 3 (sum 4),
+// g = 1 holds x = 2, 4 (sum 6).
+let t = Table { ts = [1, 2, 3, 4], g = [2, 1, 2, 1], x = [1, 2, 3, 4] };
+
+t[update { s = rank(x) + sum(x) }, by g];

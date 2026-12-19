@@ -1,0 +1,8 @@
+// Interleaved groups: group 1 is rows x = 1, 3, 5, group 2 rows x = 2, 4.
+// y is poisoned on x == 3. Within its group, lag on x == 5 and cumsum on
+// x == 3 and x == 5 read it; x == 4's lag reads x == 2, its own group's
+// previous row, not the row before it in the table.
+let t = Table { g = [1, 2, 1, 2, 1], x = [1, 2, 3, 4, 5] };
+let z = t[update { y = case { x == 3 => panic("p"), else => x * 10 } }];
+z[update { lg = lag(y, 1, default = 0), cs = cumsum(y) }, by g]
+ [filter x != 3 && x != 5][select { x, lg, cs }][order { x asc }];

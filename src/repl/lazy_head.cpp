@@ -19,6 +19,17 @@
 
 namespace ibex::repl::detail {
 
+auto poison_note(const runtime::ColumnEntry& entry) -> std::string {
+    const auto& poisoned = entry.validity.poison;
+    if (poisoned == nullptr || poisoned->empty()) {
+        return {};
+    }
+    return ibex::formatting::format(
+        "{} poisoned row{} (first at row {}): reading {} fails the query", poisoned->size(),
+        poisoned->size() == 1 ? "" : "s", poisoned->rows.front(),
+        poisoned->size() == 1 ? "it" : "them");
+}
+
 auto format_lazy_head(runtime::LazyTable& lazy, std::size_t count,
                       const runtime::ExecutionContext& exec)
     -> std::expected<std::string, std::string> {

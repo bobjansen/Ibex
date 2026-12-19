@@ -1,0 +1,8 @@
+// Under a guard an order-dependent call runs over the full table (SPEC.md
+// 5.3), its argument first, as a row expression with its poison; the
+// guarded field then reads the call's result on the rows it takes. The
+// poisoned y (x == 2) is in an arm no row takes.
+let t = Table { g = [1, 1, 2, 2], x = [1, 2, 3, 4], y = [1, 2, 3, 4] }
+    [update { y = case { x == 2 => panic("ordered y"), else => x * 10 } }];
+t[where x > 1 update { cs = cumsum(case { x == 2 => 0, else => y }), cp = cumprod(case { x == 2 => 0, else => y }), lg = lag(case { x == 2 => 0, else => y }, 1, default = 0) + 1, ld = lead(case { x == 2 => 0, else => y }, 1, default = 0), ff = fill_forward(case { x == 2 => null, else => y }), fb = fill_backward(case { x == 2 => null, else => y }) }]
+    [select { x, cs, cp, lg, ld, ff, fb }][order { x asc }];

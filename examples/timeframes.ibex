@@ -23,7 +23,7 @@ let tf = as_timeframe(ticks, "timestamp");
 
 // ── 2. Lag: previous tick's price ────────────────────────────────────────────
 //   lag(col, n) shifts a column n rows forward (fills first n rows with null).
-tf[update { prev_price = lag(price, 1) }];
+tf[update { prev_price = lag(price, 1, default = null) }];
 
 // ── 3. Rolling count over a 1-minute window ───────────────────────────────────
 //   Each row gets the number of ticks in the 60-second window ending at that row.
@@ -58,4 +58,4 @@ tf[resample 60m, select {
 
 // ── 8. As-of join: enrich ticks with latest 1-minute close ───────────────────
 let bars_1m = tf[resample 1m, select { close_1m = last(price) }];
-tf asof join bars_1m on ts;
+tf asof join bars_1m on timestamp;

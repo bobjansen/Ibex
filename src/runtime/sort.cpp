@@ -29,6 +29,7 @@
 #include <optional>
 #include <pdqsort.h>
 #include <robin_hood.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -567,10 +568,14 @@ auto gather_rows_parallel(const Table& input, const std::vector<Idx>& idx,
     // resized once workers hold pointers into it.
     Table output;
     output.columns.reserve(n_cols);
+    output.row_state = row_state::gather(input.row_state, std::span<const Idx>(idx));
     for (const auto& entry : input.columns) {
         output.add_column(entry.name, make_gather_column(*entry.column, rows));
         if (entry.validity.has_value()) {
-            output.columns.back().validity = ValidityBitmap(rows, false);
+            // Poison moves with its row (SPEC.md 7.1, 1b.3).
+            output.columns.back().validity =
+                Nullness(Nullness::Base(ValidityBitmap(rows, false)),
+                         poison::gather(entry.validity.poison, std::span<const Idx>(idx)));
         }
     }
 

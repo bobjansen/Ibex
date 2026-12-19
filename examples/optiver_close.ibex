@@ -23,21 +23,21 @@ let book = train[update {
 // 1. Which names are structurally wide, deep, and noisy?
 book[select {
     rows                 = count(),
-    avg_spread_bps       = mean(spread_bps),
-    avg_depth            = mean(depth),
-    avg_book_imbalance   = mean(book_imbalance),
-    avg_target           = mean(target),
-    mean_squared_target  = mean(target_sq)
+    avg_spread_bps       = mean(spread_bps, default = null),
+    avg_depth            = mean(depth, default = null),
+    avg_book_imbalance   = mean(book_imbalance, default = null),
+    avg_target           = mean(target, default = null),
+    mean_squared_target  = mean(target_sq, default = null)
 }, by stock_id]
 [order { mean_squared_target desc }];
 
 // 2. How does the closing auction evolve through the 10-second buckets?
 book[select {
-    avg_spread_bps       = mean(spread_bps),
-    avg_depth            = mean(depth),
-    avg_book_imbalance   = mean(book_imbalance),
-    avg_auction_imbalance = mean(auction_imbalance),
-    avg_target           = mean(target)
+    avg_spread_bps       = mean(spread_bps, default = null),
+    avg_depth            = mean(depth, default = null),
+    avg_book_imbalance   = mean(book_imbalance, default = null),
+    avg_auction_imbalance = mean(auction_imbalance, default = null),
+    avg_target           = mean(target, default = null)
 }, by seconds_in_bucket]
 [order { seconds_in_bucket asc }];
 
@@ -64,11 +64,11 @@ null_summary[update {
 
 // 4. Daily cross-section summary: dates with unusually large target dispersion.
 book[select {
-    avg_spread_bps       = mean(spread_bps),
-    avg_depth            = mean(depth),
-    avg_book_imbalance   = mean(book_imbalance),
-    avg_auction_imbalance = mean(auction_imbalance),
-    avg_target           = mean(target),
-    mean_squared_target  = mean(target_sq)
+    avg_spread_bps       = mean(spread_bps, default = null),
+    avg_depth            = mean(depth, default = null),
+    avg_book_imbalance   = mean(book_imbalance, default = null),
+    avg_auction_imbalance = mean(auction_imbalance, default = null),
+    avg_target           = mean(target, default = null),
+    mean_squared_target  = mean(target_sq, default = null)
 }, by date_id]
 [order { mean_squared_target desc }];

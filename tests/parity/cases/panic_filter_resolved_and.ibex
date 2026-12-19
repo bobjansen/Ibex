@@ -1,0 +1,9 @@
+// A filter whose predicate reads a poisoned column decides the row when the
+// rest of the predicate does: `x != 2 && y > 0` is false for x == 2 whether or
+// not y is poisoned (SPEC.md 7.1). So the predicate reads the poison whatever
+// operator consumes the filter -- here an aggregate, which does not take
+// row poison -- and the query counts rows 1 and 3.
+let t = Table { x = [1, 2, 3] };
+let s = t[update { y = case { x == 2 => panic("bad"), else => x } }];
+
+s[filter x != 2 && y > 0][select { n = count() }];

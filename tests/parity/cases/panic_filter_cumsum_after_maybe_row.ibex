@@ -1,0 +1,5 @@
+// As panic_filter_lag_after_maybe_row, with a running total: x = 4's
+// cumsum includes the row that may not exist.
+let t = Table { x = [3, 1, 2, 4] };
+t[filter case { x == 2 => panic("p"), else => true }]
+    [filter cumsum(x) > 6][select { x }];

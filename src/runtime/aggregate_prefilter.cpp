@@ -264,6 +264,7 @@ auto GroupPrefilter::resolve(const AggregatePrefilter& terms,
                 resolved.read = Read::Mean;
                 break;
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
             case ir::AggFunc::Min:
             case ir::AggFunc::Max:
                 if (kinds[agg] == ExprType::Int) {

@@ -1,0 +1,11 @@
+// A guarded update carries poison as its fields' `case` forms
+// (`case { guard => value, else => old }`, SPEC.md 2.7 "Propagation"): the
+// `panic` in a field poisons only the rows the guard takes, a `panic` in the
+// guard poisons the row's cell, and the filter drops both rows. A filter's
+// row poison passes through the update to the second filter, which drops it.
+let t = Table { x = [1, 2, 3, 4, 5], n = [null, 2, 3, null, 5] };
+
+t[filter case { x == 5 => panic("row 5"), else => true }]
+ [where case { x == 4 => panic("guard at 4"), else => x > 0 }
+  update { n = fill_null(n, case { x == 1 => panic("bad"), else => x }) }]
+ [filter x != 1 && x != 4 && x != 5];

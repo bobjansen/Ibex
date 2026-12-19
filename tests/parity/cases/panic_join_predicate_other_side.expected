@@ -1,0 +1,2 @@
+// Worked out by hand: left(v) = 5 < w for every row, and each y matches once.
+Table { x = [1, 2, 3] }[order { x asc }];

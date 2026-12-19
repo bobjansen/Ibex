@@ -13,6 +13,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -76,9 +77,11 @@ auto global_aggregate_of_empty(const std::vector<ColumnEntry>& empty_columns,
     row.reserve(empty_columns.size());
     for (const ColumnEntry& entry : empty_columns) {
         const auto spec = std::ranges::find(aggregations, entry.name, &ir::AggSpec::alias);
-        const bool counts = spec != aggregations.end() &&
-                            (spec->func == ir::AggFunc::Count ||
-                             spec->func == ir::AggFunc::CountDistinct || spec->is_count);
+        // A sum over no values is 0 (SPEC §3): like a count, it has an answer.
+        const bool counts =
+            spec != aggregations.end() &&
+            (spec->func == ir::AggFunc::Count || spec->func == ir::AggFunc::CountDistinct ||
+             spec->func == ir::AggFunc::Sum);
         // Copying the empty column keeps its type and metadata (a Decimal's
         // precision/scale, a Categorical's dictionary) for the one row added.
         ColumnValue column = *entry.column;
@@ -100,17 +103,95 @@ auto global_aggregate_of_empty(const std::vector<ColumnEntry>& empty_columns,
                         .column = std::make_shared<ColumnValue>(std::move(column)),
                         .validity = std::nullopt};
         if (!counts) {
-            out.validity = ValidityBitmap(1, false);
+            out.validity = Nullness::fresh(ValidityBitmap(1, false));
         }
         row.push_back(std::move(out));
     }
     return row;
 }
 
-// NOLINTNEXTLINE(readability-function-size)
+void zero_fill_sums(std::vector<ColumnEntry>& columns,
+                    const std::vector<ir::AggSpec>& aggregations) {
+    for (const ir::AggSpec& spec : aggregations) {
+        if (spec.func != ir::AggFunc::Sum) {
+            continue;
+        }
+        const auto entry = std::ranges::find(columns, spec.alias, &ColumnEntry::name);
+        if (entry == columns.end()) {
+            continue;
+        }
+        const std::optional<ValidityBitmap>& present = entry->validity.validity();
+        if (!present.has_value()) {
+            continue;
+        }
+        const ValidityBitmap& validity = *present;
+        const PoisonPtr& poison = entry->validity.poison;
+        const std::size_t rows = validity.size();
+        bool any_null = false;
+        bool any_poison = false;
+        for (std::size_t r = 0; r < rows; ++r) {
+            if (!validity[r]) {
+                if (poison != nullptr && poison->site_of(r).has_value()) {
+                    any_poison = true;
+                } else {
+                    any_null = true;
+                }
+            }
+        }
+        if (!any_null) {
+            continue;
+        }
+        ColumnValue column = *entry->column;
+        ValidityBitmap kept(rows, true);
+        std::visit(
+            [&](auto& col) {
+                using Col = std::decay_t<decltype(col)>;
+                using T = Col::value_type;
+                if constexpr (std::is_same_v<T, std::int64_t> || std::is_same_v<T, double> ||
+                              std::is_same_v<T, Decimal>) {
+                    for (std::size_t r = 0; r < rows; ++r) {
+                        if (validity[r]) {
+                            continue;
+                        }
+                        if (poison != nullptr && poison->site_of(r).has_value()) {
+                            kept.set(r, false);
+                        } else {
+                            col[r] = T{};
+                        }
+                    }
+                }
+            },
+            column);
+        entry->column = std::make_shared<ColumnValue>(std::move(column));
+        if (any_poison) {
+            entry->validity = Nullness(Nullness::Base(std::move(kept)), poison);
+        } else {
+            entry->validity.reset();
+        }
+    }
+}
+
+namespace {
+auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef>& group_by,
+                             const std::vector<ir::AggSpec>& aggregations,
+                             const ExecutionContext* exec) -> std::expected<Table, std::string>;
+}  // namespace
+
 auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group_by,
                      const std::vector<ir::AggSpec>& aggregations, const ExecutionContext* exec)
     -> std::expected<Table, std::string> {
+    auto result = aggregate_table_kernels(input, group_by, aggregations, exec);
+    if (result.has_value()) {
+        zero_fill_sums(result->columns, aggregations);
+    }
+    return result;
+}
+
+namespace {
+// NOLINTNEXTLINE(readability-function-size)
+auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef>& group_by,
+                             const std::vector<ir::AggSpec>& aggregations,
+                             const ExecutionContext* exec) -> std::expected<Table, std::string> {
     // sql_max differs from max only in how it ranks NaN, so over anything but
     // Float64 it is max, and the paths below meet it only on Float64.
     if (std::ranges::any_of(aggregations, [&](const ir::AggSpec& agg) {
@@ -269,10 +350,11 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
         }
 
         if (item.kind == ExprType::String &&
-            (agg.func == ir::AggFunc::Sum || agg.func == ir::AggFunc::Mean ||
-             agg.func == ir::AggFunc::Median || agg.func == ir::AggFunc::Stddev ||
-             agg.func == ir::AggFunc::Ewma || agg.func == ir::AggFunc::Quantile ||
-             agg.func == ir::AggFunc::Skew || agg.func == ir::AggFunc::Kurtosis)) {
+            (agg.func == ir::AggFunc::Sum || agg.func == ir::AggFunc::SumOrNull ||
+             agg.func == ir::AggFunc::Mean || agg.func == ir::AggFunc::Median ||
+             agg.func == ir::AggFunc::Stddev || agg.func == ir::AggFunc::Ewma ||
+             agg.func == ir::AggFunc::Quantile || agg.func == ir::AggFunc::Skew ||
+             agg.func == ir::AggFunc::Kurtosis)) {
             return std::unexpected("string aggregation not supported");
         }
 
@@ -313,8 +395,8 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                 numeric_only = false;
             }
         } else if (agg.func != ir::AggFunc::Count && agg.func != ir::AggFunc::Sum &&
-                   agg.func != ir::AggFunc::Mean && agg.func != ir::AggFunc::Min &&
-                   agg.func != ir::AggFunc::Max) {
+                   agg.func != ir::AggFunc::SumOrNull && agg.func != ir::AggFunc::Mean &&
+                   agg.func != ir::AggFunc::Min && agg.func != ir::AggFunc::Max) {
             numeric_only = false;
         }
         if (item.kind == ExprType::String) {
@@ -361,13 +443,13 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             }
             // These reducers skip null rows. FirstNull/LastNull below select
             // an edge row independently of its validity.
-            if ((agg.func == ir::AggFunc::Sum || agg.func == ir::AggFunc::Mean ||
-                 agg.func == ir::AggFunc::Min || agg.func == ir::AggFunc::Max ||
-                 agg.func == ir::AggFunc::SqlMax || agg.func == ir::AggFunc::First ||
-                 agg.func == ir::AggFunc::Last || agg.func == ir::AggFunc::Median ||
-                 agg.func == ir::AggFunc::Stddev || agg.func == ir::AggFunc::Ewma ||
-                 agg.func == ir::AggFunc::Quantile || agg.func == ir::AggFunc::Skew ||
-                 agg.func == ir::AggFunc::Kurtosis) &&
+            if ((agg.func == ir::AggFunc::Sum || agg.func == ir::AggFunc::SumOrNull ||
+                 agg.func == ir::AggFunc::Mean || agg.func == ir::AggFunc::Min ||
+                 agg.func == ir::AggFunc::Max || agg.func == ir::AggFunc::SqlMax ||
+                 agg.func == ir::AggFunc::First || agg.func == ir::AggFunc::Last ||
+                 agg.func == ir::AggFunc::Median || agg.func == ir::AggFunc::Stddev ||
+                 agg.func == ir::AggFunc::Ewma || agg.func == ir::AggFunc::Quantile ||
+                 agg.func == ir::AggFunc::Skew || agg.func == ir::AggFunc::Kurtosis) &&
                 agg_validity[i] != nullptr && !(*agg_validity[i])[row]) {
                 continue;
             }
@@ -498,6 +580,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                 }
                 switch (agg.func) {
                     case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull:
                         slot.int_value += value;
                         break;
                     case ir::AggFunc::Mean:
@@ -543,6 +626,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                 }
                 switch (agg.func) {
                     case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull:
                         slot.double_value += value;
                         break;
                     case ir::AggFunc::Mean:
@@ -621,6 +705,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
 
                 switch (item.func) {
                     case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull:
                         slot.int_value += value;
                         break;
                     case ir::AggFunc::Mean:
@@ -665,6 +750,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                 }
                 switch (item.func) {
                     case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull:
                         slot.double_value += value;
                         break;
                     case ir::AggFunc::Mean:
@@ -737,6 +823,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                     column = Column<double>{};
                     break;
                 case ir::AggFunc::Sum:
+                case ir::AggFunc::SumOrNull:
                 case ir::AggFunc::Min:
                 case ir::AggFunc::Max: {
                     const auto* input_col = input.find(agg.column.name);
@@ -745,7 +832,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                     }
                     if (std::holds_alternative<Column<double>>(*input_col)) {
                         column = Column<double>{};
-                    } else if (agg.func != ir::AggFunc::Sum &&
+                    } else if (agg.func != ir::AggFunc::Sum && agg.func != ir::AggFunc::SumOrNull &&
                                expr_type_for_column(*input_col) == ExprType::String) {
                         column = make_empty_like(*input_col);
                     } else {
@@ -798,6 +885,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
                     }
                     break;
                 case ir::AggFunc::Sum:
+                case ir::AggFunc::SumOrNull:
                 case ir::AggFunc::Min:
                 case ir::AggFunc::Max:
                 case ir::AggFunc::SqlMax:
@@ -875,6 +963,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             case ir::AggFunc::Mean:
                 return slot.count > 0;
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
             case ir::AggFunc::Min:
             case ir::AggFunc::Max:
             case ir::AggFunc::SqlMax:
@@ -1064,7 +1153,8 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             if (item.dbl_col != nullptr) {
                 const double* data = item.dbl_col->data();
                 switch (item.func) {
-                    case ir::AggFunc::Sum: {
+                    case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull: {
                         std::vector<double> acc(n_groups, 0.0);
                         for (std::size_t row = 0; row < rows; ++row) {
                             acc[gids[row]] += data[row];
@@ -1119,7 +1209,8 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             } else if (item.int_col != nullptr) {
                 const auto data = item.int_col->integer_view();
                 switch (item.func) {
-                    case ir::AggFunc::Sum: {
+                    case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull: {
                         std::vector<std::int64_t> acc(n_groups, 0);
                         for (std::size_t row = 0; row < rows; ++row) {
                             acc[gids[row]] += data[row];
@@ -1909,14 +2000,14 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
         std::vector<std::uint8_t> track_agg_validity(aggregations.size(), 0U);
         for (std::size_t i = 0; i < aggregations.size(); ++i) {
             const auto func = aggregations[i].func;
-            if (func == ir::AggFunc::Sum || func == ir::AggFunc::Mean || func == ir::AggFunc::Min ||
-                func == ir::AggFunc::Max || func == ir::AggFunc::SqlMax ||
-                func == ir::AggFunc::First || func == ir::AggFunc::Last ||
-                func == ir::AggFunc::FirstNull || func == ir::AggFunc::LastNull ||
-                func == ir::AggFunc::Median || func == ir::AggFunc::Stddev ||
-                func == ir::AggFunc::Ewma || func == ir::AggFunc::Quantile ||
-                func == ir::AggFunc::Skew || func == ir::AggFunc::Kurtosis ||
-                ir::agg_is_paired(func)) {
+            if (func == ir::AggFunc::Sum || func == ir::AggFunc::SumOrNull ||
+                func == ir::AggFunc::Mean || func == ir::AggFunc::Min || func == ir::AggFunc::Max ||
+                func == ir::AggFunc::SqlMax || func == ir::AggFunc::First ||
+                func == ir::AggFunc::Last || func == ir::AggFunc::FirstNull ||
+                func == ir::AggFunc::LastNull || func == ir::AggFunc::Median ||
+                func == ir::AggFunc::Stddev || func == ir::AggFunc::Ewma ||
+                func == ir::AggFunc::Quantile || func == ir::AggFunc::Skew ||
+                func == ir::AggFunc::Kurtosis || ir::agg_is_paired(func)) {
                 track_agg_validity[i] = 1U;
                 agg_validity_out[i].reserve(group_order.size());
             }
@@ -1962,7 +2053,8 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             if (out_it == output->index.end()) {
                 return std::unexpected("missing aggregate column in output");
             }
-            output->columns[out_it->second].validity = std::move(agg_validity_out[i]);
+            output->columns[out_it->second].validity =
+                Nullness::fresh(std::move(agg_validity_out[i]));
         }
 
         // A null key was appended as its payload; mark it null.
@@ -1980,7 +2072,7 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             if (out_it == output->index.end()) {
                 return std::unexpected("missing group-by column in output");
             }
-            output->columns[out_it->second].validity = std::move(valid);
+            output->columns[out_it->second].validity = Nullness::fresh(std::move(valid));
         }
 
         return output;
@@ -2721,12 +2813,13 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
             continue;
         }
         if (const auto pos = output->index.find(group_by[ci].name); pos != output->index.end()) {
-            output->columns[pos->second].validity = std::move(key_validity[ci]);
+            output->columns[pos->second].validity = Nullness::fresh(std::move(key_validity[ci]));
         }
     }
 
     return output;
 }
+}  // namespace
 
 auto parse_aggregate_func(std::string_view name) -> std::optional<ir::AggFunc> {
     // The registry (builtins() in expr.cpp) is the single name-to-AggFunc

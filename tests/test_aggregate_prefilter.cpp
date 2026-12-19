@@ -157,7 +157,7 @@ auto make_registry(bool null_values) -> runtime::TableRegistry {
     t.add_column("v", std::move(v));
     t.add_column("w", std::move(w));
     if (null_values) {
-        t.columns[4].validity = std::move(v_valid);
+        t.columns[4].validity = ibex::runtime::Nullness::fresh(std::move(v_valid));
     }
     runtime::TableRegistry registry;
     registry.emplace("t", std::move(t));

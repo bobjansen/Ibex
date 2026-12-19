@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { g = [2], x = [4], s = [0] };

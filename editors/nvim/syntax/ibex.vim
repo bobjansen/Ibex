@@ -38,7 +38,7 @@ syn keyword ibexClause      model map in where
 syn keyword ibexJoin        join left right outer semi anti cross asof on suffix
 
 " Other keywords.
-syn keyword ibexConditional case else
+syn keyword ibexConditional case else panic
 syn keyword ibexKeyword     as is not asc desc
 
 " Calls, namespaces (csv::read) and built-in enums (RoundMode::Bankers).

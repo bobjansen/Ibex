@@ -1,0 +1,4 @@
+// As panic_filter_ordered_call_reached, but x == 2 is kept.
+let t = Table { g = [1, 1, 2], x = [1, 2, 3] };
+let z = t[update { y = case { x == 2 => panic("p"), else => x * 10 } }];
+z[filter cumsum(y) > 0][filter x <= 2][select { x }];

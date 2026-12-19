@@ -1,5 +1,8 @@
 # Ibex analytics engine description
 
+[Deferred panics](deferred-panics.md) describes the target semantics and
+engine architecture, with worked examples and checks for implementations.
+
 `engine.tex` is an intentionally incomplete technical foundation, complementary
 to `SPEC.md`. It describes the inspected implementation and identifies questions
 for author review. `references.bib` contains the cited research literature.

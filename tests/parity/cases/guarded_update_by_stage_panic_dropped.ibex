@@ -1,0 +1,7 @@
+// A panic made inside a stage (the group's sum reads it) is carried to the
+// rows the guard takes in that group; a filter that drops the group drops
+// the panic with it (SPEC.md 2.7).
+let t = Table { g = [1, 1, 2], x = [1, 2, 4] };
+t[where x > 1 update {
+    s = sum(case { x == 1 => panic("p"), else => x })
+}, by g][filter g == 2][select { x, s }];

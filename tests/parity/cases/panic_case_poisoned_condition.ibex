@@ -1,0 +1,13 @@
+// A `case` row whose condition is poisoned takes no arm, neither this one
+// nor a later one: it is a poisoned null, so `Int64(v)` never sees "bad",
+// also under `coalesce` and under arithmetic. The filter drops that row.
+let t = Table { x = [1, 2, 3], v = ["bad", "2", "3"] };
+let s = t[update { p = case { x == 1 => panic("bad p"), else => x } }];
+
+s[update {
+    z = case { p > 0 => x, else => Int64(v) },
+    c = coalesce(case { p > 0 => x, else => Int64(v) }, 0),
+    w = x + case { p > 0 => x, else => Int64(v) }
+  }]
+ [filter x != 1]
+ [select { x, z, c, w }];

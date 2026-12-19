@@ -1062,8 +1062,8 @@ TEST_CASE("join: dense right bitmap never matches a null probe key (adopted bitm
     }
     runtime::Table lhs;
     lhs.add_column("id", std::move(left_ids));
-    lhs.columns[0].validity = runtime::ValidityBitmap::from_external(
-        bytes, bytes->data(), kOffset, static_cast<std::size_t>(kLeftRows));
+    lhs.columns[0].validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap::from_external(
+        bytes, bytes->data(), kOffset, static_cast<std::size_t>(kLeftRows)));
     runtime::Table rhs;
     rhs.add_column("id", std::move(right_ids));
     runtime::TableRegistry tables;
@@ -1183,11 +1183,11 @@ TEST_CASE("join: multi-key semi join preserves left row order when left side is 
 // declines and the test above is the one that runs.
 TEST_CASE("join: two-Int64-key semi and anti stream with null and duplicate keys", "[join]") {
     constexpr const char* kSemi =
-        "(lhs as DataFrame<{ id: Int64, bucket: Int64, lval: Int64 }>) semi join "
-        "(rhs as DataFrame<{ id: Int64, bucket: Int64 }>) on { id, bucket };";
+        "(lhs as DataFrame<{ id: Int64?, bucket: Int64?, lval: Int64 }>) semi join "
+        "(rhs as DataFrame<{ id: Int64?, bucket: Int64? }>) on { id, bucket };";
     constexpr const char* kAnti =
-        "(lhs as DataFrame<{ id: Int64, bucket: Int64, lval: Int64 }>) anti join "
-        "(rhs as DataFrame<{ id: Int64, bucket: Int64 }>) on { id, bucket };";
+        "(lhs as DataFrame<{ id: Int64?, bucket: Int64?, lval: Int64 }>) anti join "
+        "(rhs as DataFrame<{ id: Int64?, bucket: Int64? }>) on { id, bucket };";
     {
         // The fast path must fire, or both expectations below would be met by
         // the old materializing join and guard nothing.
@@ -2905,7 +2905,7 @@ let b = Table { k = [7, 8] };
                                   tables);
         REQUIRE(out.rows() == 1);
         CHECK(col_i64(out, "n") == std::vector<std::int64_t>{0});
-        CHECK(runtime::is_null(out.columns[out.index.at("s")], 0));
+        CHECK(col_i64(out, "s") == std::vector<std::int64_t>{0});  // sum of none
     }
 
     SECTION("the left side is already empty") {

@@ -1,0 +1,8 @@
+// `scalar(table, column)` collects only what it reads: the column, and the
+// rows that decide which row is read (SPEC.md 7.1, "Bindings"). The poisoned
+// y of the row it reads does not fail it.
+let t = Table { x = [1, 2, 3] };
+let s = t[update { y = case { x == 2 => panic("bad"), else => x } }];
+let a = scalar(s[filter x == 2], x);
+
+t[update { z = ^a }];

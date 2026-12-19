@@ -1,0 +1,4 @@
+// As panic_update_reads_overwritten, but the poisoned row is kept and only
+// `b`, computed from the poisoned `y`, reaches the result.
+let t = Table { x = [1, 2, 3], y = [1, 2, 3] };
+t[update { y = case { x == 2 => panic("overwritten y"), else => x * 10 }, b = y + 1 }][select { x, b }][order { x asc }];

@@ -1,0 +1,10 @@
+// An order-dependent field carries the poison of the rows it reads whatever
+// reads it later (SPEC.md 7.1, "Row-local expressions"). cumsum(r) is
+// poisoned from x == 2 on; the filter keeps x == 1 only, before the nested
+// ordered call reads `c`. The update collected `r` when a later operator
+// read `c` this way, and not when one only kept it.
+let t = Table { x = [1, 2, 3, 4] };
+let s = t[update { r = case { x == 2 => panic("x is 2"), else => x * 10 } }];
+
+s[update { c = cumsum(r) }][filter x == 1][update { k = lag(c, 1, default = 0) + 1 }]
+    [select { x, c, k }];

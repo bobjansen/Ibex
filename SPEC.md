@@ -115,7 +115,9 @@ In interactive mode:
   column demand pushed down, never decoded whole first.
 - A `let` of a table expression binds its **plan** and runs nothing. It is
   lowered and checked at the `let` (an unknown column is reported there, and
-  `:schema` answers without running it), and inlined into every statement that
+  `:schema` answers without running it, writing `T?` for a column the plan
+  does not prove free of nulls, and naming a column that holds poisoned rows),
+  and inlined into every statement that
   reads the name, so `let t = h[filter ...]; t[select ...]` is planned and
   streamed as one query. Each read runs it again; nothing is kept between
   statements. One exception, as a script shares it: when the rest of the same
@@ -178,7 +180,7 @@ filter select update  distinct order head tail by window
 rename resample melt  dcast  cov  corr  transpose
 join   left   right   outer   asof   on
 cross  semi   anti    suffix
-case   else    NULL
+case   else    NULL    panic
 import Stream
 asc    desc    as
 true   false
@@ -388,6 +390,9 @@ Postfix operators bind tighter than all prefix and infix operators.
 Join expressions (`A join B on key`, etc.) have **lower precedence** than all
 binary operators and associate **left**.
 
+A `?` directly after a scalar type in a schema field (`px: Float64?`) marks the
+column nullable (Section 3.6). It is not an operator and appears nowhere else.
+
 ### 2.6 Case Expressions
 
 `case` chooses the value from the first matching arm. A searched case uses a
@@ -410,7 +415,10 @@ case { side == "BUY" => 1, side == "SELL" => -1, else => NULL }
 ```
 
 `else` is required. Arms are evaluated in order and evaluation stops after the
-first true condition; a null condition does not match. `NULL` is a typed null
+first true condition; a null condition does not match. A row's later
+conditions and the values of arms it does not take are not evaluated for it,
+so they cannot fail on it; nor can the arguments of `coalesce` after the first
+non-null one, or the fallback of `fill_null(x, v)` where `x` is not null. `NULL` is a typed null
 value and may be used for a value arm when another arm establishes the result
 type. All non-`NULL` value arms must have the same type, apart from the usual
 `Int`/`Float` widening.
@@ -420,6 +428,217 @@ Anywhere else, give `NULL` its type with a cast: `Int64(NULL)`, `Float64(NULL)`,
 column value (`update { y = Int64(NULL) }`), an argument, or an element of a
 `Table { }` column literal, where an all-null column takes the typed null's
 type (`[Float64(NULL), Float64(NULL)]` is a Float64 column of nulls).
+
+### 2.7 `panic`
+
+`panic("message")` marks a value that must never be used. A row that reaches
+it gets a **poisoned** value instead of a result, and the query fails with the
+runtime error `panic: message` when a poisoned value is **collected**. It is
+the way to say "this cannot happen" where Ibex cannot prove it, and to choose
+failure over a silent null or infinity:
+
+```
+trades[update { ret = case { prev == 0.0 => panic("zero previous price"),
+                             else       => px / prev - 1.0 } }]
+quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
+```
+
+- **Where it may stand.** Like `NULL`, `panic` has no type of its own; it takes
+  the type of the other alternatives. It is accepted as a `case` value arm
+  (`else` included) and as the **last** argument of `coalesce`. Anywhere else
+  it is a type error, checked before any row runs. At least one `case` arm must
+  give a value that is not `NULL` or `panic`.
+- **What it yields.** A row reaches a `case` arm when it takes that arm, and the
+  last argument of `coalesce` when every other argument is null for that row.
+  Those rows, and only those, are poisoned. A query whose rows never reach a
+  `panic`, including one over no rows, runs as if it were not there, and the
+  result is never null on its account (`coalesce(x, panic("..."))` is a
+  never-null column).
+- **Propagation.** A value computed from a poisoned value is poisoned, unless
+  the computation does not depend on it: `false && p` is `false` and
+  `true || p` is `true`; an untaken `case` arm, a `coalesce` argument after
+  the first non-null one and the fallback of `fill_null(x, v)` where `x` is
+  not null are not used. Every pure row-local function propagates poison this
+  way; only the exceptions under *Collection* collect it. A filter keeps a row whose predicate is
+  poisoned, as a poisoned row.
+- **Collection.** The query fails when a poisoned value (or a poisoned row)
+  reaches the result, a sink, an extern call, an export, a place a value must
+  be present (`scalar`, a row count, a window size), or a key (see *Keys*
+  and *Sort keys* below). A poisoned value that is filtered away, projected
+  away, or never read does not fail the query.
+- **The message** is a string literal. When several poisoned values are
+  collected, the one reported is the first in result order. Whether a query
+  fails does not depend on the plan (see *Plan rewrites*); which of several
+  poisoned values it reports may.
+- **Where poison travels.** A poisoned value is carried, not collected, by the
+  operators below; every other use of one is a collection point.
+  - *Row-local expressions* (`update` fields, and `filter` predicates). A
+    field may read a poisoned column through any pure row-local expression:
+    arithmetic, comparisons, `&&` / `||` / `!`, `is null`, `coalesce`,
+    `case`, `fill_null` and every built-in scalar function, nested in one
+    another and holding `panic` at any depth; and, at the top of the field,
+    `lag`, `lead`, `cumsum`, `cumprod`, `fill_forward` and `fill_backward`.
+    A guarded update's field is `case { guard => value, else => old }`: a
+    poisoned guard poisons the cell, and a row the guard rejects keeps its
+    old cell, poison and all. What its guard and fields read of other rows
+    (ordered, rolling and aggregate calls, `rank`) is computed first, over
+    every row (per group under `by`), and carries as a grouped `update`
+    does; the field then reads it row-locally. A tuple field (`(a, b) = expr`, and
+    `update = expr`) binds its source's columns with their poison; since it
+    binds them by position, a source row that may not exist or whose place
+    is unknown is collected. Under a guard, each column it assigns is a
+    guarded field reading the source's column, so the two forms carry
+    poison alike and as any guarded field does.
+  - *`filter`.* The predicate may read poison or hold a `panic`. A row whose
+    predicate is poisoned is kept, as a poisoned row; one the rest of the
+    predicate decides is not (`x != 2 && y > 0` drops the row with x == 2
+    whether or not its `y` is poisoned), whatever operator comes next.
+    `select`, `rename`,
+    `order`, `rbind`, an ungrouped row-local `update`, a later `filter` (one that is
+    false or null for the row drops it, its poison with it) and joins carry
+    a poisoned row: an inner join's either side, the preserved side of a
+    left, right, semi, anti or asof join (a row without a match is dropped
+    with its poison). `head`, `tail` and top-k collect it when they keep it
+    (were the row missing, the next one would take its place), and only
+    then: `t[filter p][head 2][filter x == 3]` fails when a row with a
+    poisoned `p` is among the two taken. Any other operator collects it
+    where it reads it.
+  - *Aggregates* (`select`, `update`, `resample` buckets). An
+    aggregate that reads a poisoned value produces a poisoned result; in an
+    `update`, that result is broadcast to every row of its group, and an
+    expression around the aggregate reads it row by row with the usual
+    propagation: in `(sum(y) > 0) && x > 2` a row with `x <= 2` is `false`
+    whatever the sum. The
+    values it reads are its argument's, a row expression with the usual
+    propagation: in `sum(case { x == 2 => 0, else => y })` a poisoned `y`
+    on a row taking `0` is not read. A poisoned row likewise poisons its
+    group's result of each aggregation that reads it: `count()` does not
+    read it; `first` and `last` read only rows up to the one they return;
+    `first_null` and `last_null` only the group's first and last row. An
+    order-dependent call (`lag`, `lead`, `cumsum`, `cumprod`,
+    `fill_forward`, `fill_backward`), grouped or not, reads its argument
+    the same way, and poisons the rows of its result that read a poisoned
+    value of it: every row from it on for `cumsum` and `cumprod`, the row
+    it shifts to for `lag` and `lead`, and for the fills the poisoned row
+    and the nulls it would fill. Under `by`, only rows of its group. Under
+    `where` or a `window` clause the call still runs over every row (§5.3),
+    so a row the guard takes may read a poisoned row it does not. In a
+    `filter` predicate it runs over every row of the filter's input, before
+    the predicate decides any. The
+    expression around the call then reads the call's result. This
+    holds when the poisoned column is written by an earlier field of the
+    same `update`: in `update { y = case { x == 2 => panic(".."), else => x },
+    s = sum(y) }, by g`, `s` is poisoned on every row of the group holding
+    `x == 2`. Dropping both `y` and `s` or keeping only other groups succeeds.
+    Dropping only `s` leaves the poisoned cell in `y`. Filtering out the row
+    with `x == 2` leaves `s` poisoned on the remaining rows of its group. A
+    later field that reads the earlier field's column through a call with no
+    carrying rule (`rank`, an extern call's argument) collects that column
+    right before it runs, as if the two fields were two `update`s: in
+    `update { y = case { x == 2 => 0, else => z }, r = rank(y) }` a poisoned
+    `y` fails the query, and a poisoned `z` on the row the `case` maps to
+    `0` does not.
+  - *Windows.* Rolling calls (`rolling_sum(r, 3)`, `rolling_mean(r, 5s)`) and
+    `window` clauses poison a row when its window holds a poisoned row (an
+    aligned window: its bucket; a call with no window of its own in a
+    `window` clause uses the clause's). As with an aggregate, an expression
+    around a rolling call reads its result row by row: `false &&
+    rolling_sum(r, 3) > 0` is `false`.
+  - *Row movers.* `order`, `head`, `tail`, top-k (`order` then `head`) and
+    `rbind` move each row's poison with it.
+  - *Sort keys.* A row whose `order` key is poisoned has no known place: it
+    is *unplaced*, put before the other rows (in their input order), which
+    are sorted. `select`,
+    `rename`, `filter` (which may drop it), `rbind`, an `update` (grouped or
+    guarded too) whose results do not depend on the rows' order, and a
+    later `order` (its place among the rows its new keys tie with is still
+    unknown) keep it unplaced. An aggregate whose results do not depend on
+    the rows' order takes it like any other row; one with `first`, `last`,
+    `first_null`, `last_null` or `ewma` collects it, as do `head`, `tail`,
+    top-k, an `update` with an order-dependent call (`lag`, `cumsum`, a
+    rolling call, `rank`, an extern) in its guard or a field, every other
+    operator and the result. So `t[order y][filter x != 2]` and
+    `t[order y][update { s = sum(x) }, by g][filter x != 2]` succeed when
+    only the row with `x == 2` has a poisoned `y`, and
+    `t[order y][update { s = sum(x) }, by g][head 1]` fails.
+  - *Keys.* The group keys of a grouped `update`, of `head`/`tail` and of
+    top-k, top-k's sort keys, and `distinct`'s columns are collected where
+    that operator reads them, so only for the rows that reach it: a
+    `filter` between the `panic` and the key that drops the poisoned rows
+    lets the query succeed. A row whose `select ... by` key is poisoned is
+    in an unknown group: any group that agrees with it on its other keys
+    (each result of those groups is poisoned), or a group of its own, which
+    may not exist. That group is a poisoned row with its unknown keys and
+    its results poisoned; it is unplaced, put before the other groups. So
+    `t[select { n = count() }, by { y, g }][filter g == 2]` succeeds when
+    the row with a poisoned `y` has `g == 1`, and fails when it has
+    `g == 2`, whatever a later operator reads: each poisoned value is
+    collected where that operator reads it. The keys of `resample` are
+    collected where it reads them; join keys, see *Joins*.
+  - *Joins.* An output row takes the poison of the input rows it is built
+    from. A row whose key is poisoned, on a side whose rows an inner, left,
+    semi or anti equijoin keeps (with no predicate, match selection,
+    assertion or suffix clause, and null keys matching nothing), may match
+    any row of the other side that agrees with it on its other keys: it
+    becomes one row that may not exist per such distinct key, with that key
+    (the matches); a left join also keeps it unmatched, a poisoned row unless
+    nothing agrees; a semi join keeps it once, poisoned, if anything agrees;
+    an anti join keeps it, poisoned if anything agrees. Its key cell stays
+    poisoned where the key is not known. Two rows of an inner join whose
+    keys are both poisoned and agree where both are known give one output
+    row that may not exist, its unknown keys poisoned, unplaced (see *Sort
+    keys*). So `(s join k on y)[filter x != 2]` succeeds when only the row
+    with `x == 2` has a poisoned `y`. Every other join collects a poisoned
+    key where it reads it, as it does the columns a join predicate reads.
+  - *Bindings.* A `let` binding and a function's table argument hold their
+    table's poison; each later read collects only the poison it reaches,
+    through the operators above. A read that is not a table expression
+    (such as `scalar(...)` or printing the binding) collects what it reads.
+- **Consequences.** A poisoned row that such a `filter` drops, a column
+  `select` drops, or a group a later `filter` drops does not fail the query,
+  and `filter y != 0 && case { y == 0 => panic("..."), else => x / y > 1 }`
+  keeps exactly the rows where `y != 0`. Collection points include an
+  extern call's argument, a grouping, top-k or join key (see *Keys*), `distinct` (it
+  compares every column it keeps), an unplaced row reaching an operator that
+  depends on where rows are, and a poisoned row reaching an operator not
+  listed above. A `filter` followed by `head n` (`tail n`) collects a row
+  whose predicate is poisoned only when it would be among the `n` rows
+  taken, fused or not, even when a later operator would drop it.
+- **Plan rewrites.** Merging filters, moving a filter below an `update` or a
+  join, and fusing it with `head`/`tail` never change whether a query fails.
+  A `panic` whose poison is collected where it is computed (an extern
+  call's argument) fails for every row that reaches it, and the same rows
+  reach it in every plan: no filter and no key restriction is moved below
+  an `update` that collects one. A `panic` whose poison is carried needs no
+  such care: the rows a filter drops take their poison with them, below the
+  `update` or above it. Where an operator collects
+  a column is decided by that operator alone, never by what consumes its
+  result: a column a later operator reads (a key, a join predicate's
+  column, a `filter`'s) is collected where that operator reads it, so a
+  `filter` between them that drops the poisoned rows lets the query
+  succeed.
+- **Operator contracts.** Each operator decides from its inputs and its own
+  arguments alone, never from what reads its result, what it *carries* (cell
+  poison by column, poisoned rows, unplaced rows), what it needs *present
+  before* it (collected over the rows that reach it) and what it collects
+  *after* itself. Adding an operator above another never changes how the
+  one below treats its input.
+
+  | Operator | Carries | Collects before it | Collects after it |
+  |---|---|---|---|
+  | Row-local `update`, `filter` | Cells through its expressions; a `filter`'s undecided rows as poisoned rows; all three kinds through | An extern call's arguments, at the call, on the rows that reach it | — |
+  | `select`, `rename`, `rbind`, `order` | All three kinds, each with its row; `order` makes a row with a poisoned key unplaced | — | — |
+  | `head`, `tail`, top-k | Cells of the rows kept | Unplaced rows; group keys; top-k's sort keys | Poisoned rows it keeps |
+  | `distinct` | — | Every column it keeps (it compares them all); poisoned and unplaced rows | — |
+  | `select ... by` | Cells into the results that read them; poisoned rows into their group's results; a poisoned key as candidate groups (see *Keys*) | Unplaced rows, for an order-dependent result | — |
+  | Grouped `update`, `window`, rolling calls, `resample` | Cells and poisoned rows into the rows whose group, prefix, offset or frame reads them | Group keys; `resample`'s keys; unplaced rows, where order matters | — |
+  | Joins | Payload cells and poisoned rows of the kept sides; a carried key as candidate matches (see *Joins*) | Its predicate's columns, each on its side; keys it does not carry | — |
+  | Any other operator (`as`, `melt`, `dcast`, `map`, a guarded update reading other rows through a call no stage describes (an extern), table functions, models, streams) | — | Every cell its input may hold poisoned; poisoned and unplaced rows | — |
+  | Result, sink, export, extern argument, `scalar`, row count, window size | — | What it reads | — |
+
+  A poisoned value the table does not list as collected travels on; this
+  is why a `filter` placed anywhere between it and the operator that reads
+  it can save the query.
 
 ---
 
@@ -496,6 +715,25 @@ is a fractional value for a `String → Int` cast (`Int64("3.9")`). Null stays
 null. This is the idiom for reading a typed value out of a text column, such as
 the `value` column of `args::parse` (Section 12.1).
 
+**`default =` on a cast.** `Int64`, `Int32`, `Int`, `Float64`, `Float32`,
+`Decimal` and `Date` take a named argument `default` (after the precision
+and scale for `Decimal`), the value where the cast has no answer: a string
+that does not parse, a `Float` or `Decimal` that is not whole for an `Int`
+cast, a value that does not fit a `Decimal(p, s)`, an `Int` day count out of
+`Date`'s range. A null input is not a failure and stays null. The default is
+an expression of the cast's type, evaluated per row, so it may read other
+columns (an integer widens to `Float64` or `Decimal`); `null` (the failures
+become null); or `panic("message")`, which poisons only the rows that fail
+(§2.7). A row that parses never reads the default, so a panic or poison in
+the default reaches only the rows that fail:
+
+```
+csv[update { qty = Int64(qty_text, default = 0) }]
+csv[update { px = Float64(px_text, default = panic("bad price")) }]
+csv[update { fee = Decimal(fee_text, 10, 2, default = 0) }]
+csv[update { qty = Int64(qty_text, default = Int64(alt_qty_text, default = panic("no qty"))) }]
+```
+
 **Bool → Int casts** map `false` to `0` and `true` to `1`, which is what makes a
 predicate countable: `sum(Int64(price > vwap))` counts the rows above VWAP. (A
 null stays null, as with every scalar function.)
@@ -550,8 +788,12 @@ Mixed `Int64`/`Float64` arithmetic promotes to `Float64`. Division is the one
 operator with a fixed result type: `a / b` yields `Float64` regardless of
 operand types — `20 / 8` is `2.5`, and division by zero follows IEEE 754
 (`inf` / `-inf` / `nan`), never a trap. Only `%` stays integral for `Int64`
-operands (`x % 0` is `0` by the safe-arithmetic rule); it truncates, so its
-result takes the dividend's sign (`-7 % 3` is `-1`).
+operands; it truncates, so its result takes the dividend's sign (`-7 % 3` is
+`-1`). An integer `x % 0` has no value: the row is null, as in Polars, so
+`filter x % d == 0` never keeps a row where `d` is `0`, and
+`coalesce(x % d, fallback)` names the answer for one. `%` is therefore nullable
+unless its divisor is a non-zero literal (or a `Float64`, whose `%` is `fmod`
+and gives `nan`). `INT_MIN % -1` is `0`.
 
 For integer division use `floordiv(a, b)`, and `floormod(a, b)` for the
 remainder that goes with it, as Python's and Polars' `//` and `%`: the quotient
@@ -559,7 +801,7 @@ rounds toward minus infinity and the remainder takes the divisor's sign, so
 `floordiv(-7, 3)` is `-3`, `floormod(-7, 3)` is `2`, and
 `a == b * floordiv(a, b) + floormod(a, b)`. They are exact over the whole
 `Int64` range, unlike a `Float64` round trip through `/`. A zero divisor gives
-`0`, as for `%`, and `floordiv(min, -1)` wraps to `min`. (`//` itself is not an
+null, as for `%`, and `floordiv(min, -1)` wraps to `min`. (`//` itself is not an
 operator: it starts a comment.) These rules hold
 identically on every evaluation path, including aggregate-broadcast
 expressions such as `sum(x*x) / sum(x)`.
@@ -783,15 +1025,15 @@ Nulls arise from:
 - **`dcast`** — missing pivot combinations are filled with null
 - **`melt`** — a null measure value in the input produces a null `value` cell
 - **Aggregate functions** — every value-bearing aggregate returns null for a
-  group with no valid observations (`sum`, `mean`, `first`, `last`, …, plus
-  `std` on fewer than 2 non-null values); `count` never does
+  group with no valid observations (`mean`, `min`, `first`, `last`, …, plus
+  `std` on fewer than 2 non-null values); `count` and `sum` never do
 
 #### Aggregate Functions and Null
 
 Aggregate functions skip null rows by default:
 
 ```
-sum(col)    // sums only non-null values; returns null for an all-null group
+sum(col)    // sums only non-null values; 0 (not null) for a group with none
 count()     // counts all rows regardless of null
 count(col)  // counts only the non-null values of col; 0 (not null) if there are none
 count_distinct(col)  // counts the distinct non-null values of col; 0 (not null) if there are none
@@ -822,7 +1064,7 @@ explicitly with `Float64(x)`, which states the rounding rather than hiding it.
 
 A null aggregate result behaves like any other null downstream: it broadcasts
 as null in an `update ... by` field (including compound expressions such as
-`sum(x) / count()`), and extracting it with `scalar()` yields a **null scalar**
+`max(x) / count()`), and extracting it with `scalar()` yields a **null scalar**
 (Section 6.7, Section 12.2).
 
 IEEE floating-point `NaN`, `+Inf`, and `-Inf` values are **not** null. They are
@@ -880,6 +1122,8 @@ clause.
 | `fill_backward(col)`     | NOCB — carry the next valid value backward; trailing nulls stay null |
 
 All three functions accept any column type and return the same type as `col`.
+`fill_forward` and `fill_backward` read neighbouring rows; their argument may
+be any row expression, evaluated first: `fill_forward(px * fx)`.
 
 **`fill_null(col, value)`** — constant fill:
 
@@ -993,6 +1237,28 @@ permitted in the input and never kept. An ascription with no fields
 let trades = csv::read("trades.csv") as DataFrame<{ date: Date, px: Float64 }>;
 ```
 
+**Nullability.** A field type may end in `?` (`px: Float64?`): the column may
+hold nulls. A field written **without** `?` asserts that the column holds no
+null, and the assertion is checked: a null in such a column is an error that
+names the column and the first row (`schema ascription: column 'px' is declared
+non-null but row 17 is null`), the same as a missing or wrong-type column. A
+source whose metadata already counts no nulls in the column (a Parquet footer's
+`null_count`) settles the check without reading the data, and an input that is
+already proved null-free needs no check. What the check buys is a proof: a
+column declared without `?` is never null for everything downstream, so a call
+over it that would otherwise need `default =` does not (Section 7.1). Write `?`
+for a column that really can be null, and for one you do not want checked.
+
+```
+let trades = csv::read("trades.csv") as DataFrame<{ date: Date, px: Float64? }>;
+trades[select { hi = max(px, default = null) }, by date];   // px may be null
+```
+
+The same applies wherever a table type is declared: a typed `let`, a function's
+parameter and return types, and a reader's declared return schema. Of these a
+reader's declaration is checked like an ascription: its columns are checked
+against the data at the call unless the source's metadata settles it.
+
 The purpose is to recover a statically known schema at a boundary where it would
 otherwise be unknown. Sources such as `csv::read` produce a `DataFrame` with an
 implementation-inferred (statically unknown) schema; ascribing a schema lets the
@@ -1024,7 +1290,9 @@ columns), so a call like `read_typed(...)[select { typo }]` is checked
 statically against the declared columns. Like an ascription, the declaration
 also **narrows** the call's result to the listed columns, `*` or not: a column
 the reader yields beyond its declaration cannot be named, so it is not kept.
-The declaration is trusted rather than checked against the data.
+The declaration's column names and types are trusted rather than checked
+against the data; its nullability is not: a column declared without `?` is
+checked for nulls, as in an ascription.
 
 The runtime check and the narrowing are enforced on every execution path: the
 REPL statement by statement, the whole-script planner, and generated C++ (the
@@ -1175,6 +1443,7 @@ primary         = IDENT [ "(" [ arg_list ] ")" ]
                 | IDENT "::" IDENT                 (* enum member, Section 3.7 *)
                 | "Table" "{" [ table_col_def { "," table_col_def } [ "," ] ] "}"
                 | case_expr
+                | panic_expr                     (* Section 2.7 *)
                 | "^" IDENT                      (* scope escape *)
                 | outer_capture
                 | join_side_ref
@@ -1211,6 +1480,8 @@ array_lit       = "[" [ expr { "," expr } [ "," ] ] "]" ;
 case_expr       = "case" [ expr ] "{" [ case_match { "," case_match } "," ]
                   "else" "=>" expr [ "," ] "}" ;
 case_match      = expr "=>" expr ;
+
+panic_expr      = "panic" "(" STRING ")" ;    (* Section 2.7 *)
 
 arg_list        = arg { "," arg } [ "," ] ;
 
@@ -1637,6 +1908,13 @@ If `name` matches an existing column, it is replaced. If `name` is new, it is
 appended. The output schema is the input schema with the specified
 modifications.
 
+Fields are evaluated in order, each over the columns as the fields before it
+left them: in `update { y = x * 2, z = y + 1 }` the field `z` reads the `y` the
+first field adds, and in `update { x = Float64(x) / 2, w = x + 1 }` the field
+`w` reads the new, `Float64` `x`. This holds with `by` and `window` too. A
+guarded update (`where … update`, below) is the exception: its fields all read
+the rows as they arrived.
+
 `update` supports the same compile-time `map` form as `select`:
 
 ```
@@ -1668,8 +1946,10 @@ be added in a single assignment using a tuple on the left-hand side:
 trades[update { (delta, gamma) = compute_greeks() }]
 ```
 
-The RHS must return exactly as many columns as there are names in the tuple.
-Each name is bound to the corresponding column by position. Mixed regular and
+The RHS must return exactly as many columns as there are names in the tuple,
+and one row per row of the table. Each name is bound to the corresponding
+column by position, and each source row to the row in the same position; a
+source with another column or row count is an error. Mixed regular and
 tuple fields are allowed in the same block:
 
 ```
@@ -1733,6 +2013,13 @@ an ordinary `update`. Consequences that follow directly:
 - A row where `C` evaluates to `null` is treated as **non-matching** (not
   updated), consistent with SQL `UPDATE … WHERE` and with `filter`'s 3VL rules
   (Section 3.5).
+- **Tuple fields and `update = expr`** under a guard assign each column of
+  their source as a guarded field that reads that column: the source has one
+  row per row of the table — every row, not only those the guard selects —
+  and a matching row takes the source's cell in its own position. So
+  `t[where p update { (a, b) = u }]` and `t[where p update = u]`, `u` holding
+  exactly `a` and `b`, give the same table, nulls, errors and poison, and an
+  existing column widens or keeps its kind as under any guarded field.
 
 **Composition.** The guard binds to exactly the `update` it prefixes and does
 not affect other clauses in the pipeline. `where … update` combines with `by`
@@ -1750,9 +2037,14 @@ a clause-leading `where … update` is a runtime row guard, while a `where` insi
 a `map { ... }` body filters expansions at compile time.
 
 *Current implementation status:* the guarded update supports plain field
-assignments (including non-row-local fields like `lag`/`rolling_*`). Combining a
-guard with `by` (grouped), tuple-LHS fields, or the `update = expr` merge form is
-not yet implemented and is a compile/run error.
+assignments (including non-row-local fields like `lag`/`rolling_*`) and `by`:
+the groups are decided once, from the input, and what reads other rows — in the
+guard or a field, `rank` and aggregates inside an expression included — reads
+its whole group. Under `window`, aggregates and rolling calls read each
+row's range (Section 9.3). Tuple fields and the `update = expr` merge form
+combine with a guard (and `by`). An extern call that reads other rows under
+a guard with `by` or `window`, tuple fields under `window`, and tuple fields
+with `by` but no guard are not yet implemented and are a compile/run error.
 
 **`update = expr`**
 
@@ -2603,31 +2895,6 @@ Exact times match by default. Append `strict` immediately after the `on` key
 or key list to exclude all rows at the left time. A left row with no eligible
 right row has null right payloads.
 
-Same-name join expressions are **syntactic sugar** for the built-in join
-functions:
-
-- `A join B on key` → `inner_join(A, B, key)`
-- `A left join B on key` → `left_join(A, B, key)`
-- `A right join B on key` → `right_join(A, B, key)`
-- `A outer join B on key` → `outer_join(A, B, key)`
-- `A semi join B on key` → `semi_join(A, B, key)`
-- `A anti join B on key` → `anti_join(A, B, key)`
-- `A cross join B` → `cross_join(A, B)`
-- `A asof join B on time` → `asof_join(A, B, time, tolerance = 0s)`
-- `A join B on { k1, k2 }` → `inner_join(A, B, k1, k2)`
-- `A left join B on { k1, k2 }` → `left_join(A, B, k1, k2)`
-- `A right join B on { k1, k2 }` → `right_join(A, B, k1, k2)`
-- `A outer join B on { k1, k2 }` → `outer_join(A, B, k1, k2)`
-- `A semi join B on { k1, k2 }` → `semi_join(A, B, k1, k2)`
-- `A anti join B on { k1, k2 }` → `anti_join(A, B, k1, k2)`
-- `A asof join B on { time }` → `asof_join(A, B, time, tolerance = 0s)`
-- `A asof join B on { time, k1, k2 }` → `asof_join(A, B, time, k1, k2, tolerance = 0s)`
-
-Mapped-key forms lower to the same join operator with explicit left/right key
-pairs; the function shorthand accepts only common-name identifiers.
-
-For non-zero as-of tolerances, use the function forms directly (Section 11.3).
-
 ---
 
 ### 5.7 Scalar Subqueries
@@ -2684,22 +2951,29 @@ single row. That is also why a source used by both the outer query and the
 subquery should be bound once (`let partsupp = parquet::read(...)`) and named
 twice — one binding is one read.
 
-**Empty inputs.** A subquery over no rows has the value its aggregate has over
-no rows (Section 7.1): `0` for `count()`, `count(col)` and `count_distinct(col)`,
-null for every other aggregate. That holds both for an uncorrelated subquery
-whose input is empty and for an outer row whose captured key matches no inner
-row. A comparison against null is never true, so such a row is dropped. A
-comparison against a count of `0` is an ordinary comparison:
+**Empty inputs.** A subquery over no rows has the value its selected
+expression has over no rows (Section 7.1), each aggregate in it taking its
+own: `0` for `count()`, `count(col)`, `count_distinct(col)` and `sum(col)`,
+its `default =` where it has one, and null otherwise. So
+`select { m = max(w, default = 0) + 1 }` is `1` and
+`select { m = max(w) + 1 }` is null. That holds both for an uncorrelated
+subquery whose input is empty and for an outer row whose captured key matches
+no inner row. A comparison against null is never true, so such a row is
+dropped. A comparison against a count of `0` is an ordinary comparison:
 
 ```ibex
 // Parts nobody supplies: kept, because their count is 0, not null.
 part[filter 0 == scalar(supply[filter ps_partkey == outer(p_partkey), select { n = count() }])]
 ```
 
-This is SQL's scalar-subquery behaviour. A count must be the whole selected
-column: `select { n = count() + 1 }` is rejected, because a key with no inner
-rows reaches the decorrelated plan as a missing group, and only a bare count's
-value over no rows is known there.
+This is SQL's scalar-subquery behaviour, except that a sum over no rows is `0`
+(SQL's is null). A key with no inner rows reaches the decorrelated plan as a
+missing group, so its value is computed from the expression: arithmetic,
+comparisons and null-propagating functions over a null are null, `coalesce`
+takes its first argument that is not, and `is_null` answers. An expression
+whose value over no rows this cannot decide (an `&&` or `||` over a null, a
+function that handles null itself, a column read outside an aggregate) is
+rejected; give each aggregate a `default =` instead.
 
 **Result schema.** The subquery's value is not a column of the result. A filter
 yields the rows it kept, never a wider table. Naming the columns that stay is
@@ -2725,6 +2999,15 @@ from a one-row table (Section 12). Arity tells the two apart.
 A subquery whose aggregate is null (no rows, or only null values, for anything
 but a count) yields a **null scalar** (Section 6.7); in `filter … == scalar(…)`
 the comparison is then null and the row is dropped (Section 3), matching SQL.
+
+Per outer row the subquery is one ungrouped aggregate, so it always has one
+row: over no matching inner rows a count is 0 and an aggregate with
+`default = d` (§7.1) is `d`, as it would be on its own. `scalar()` here
+takes no `default` of its own; put it on the aggregate:
+
+```
+t[filter v >= scalar(u[filter k == outer(k), select { m = max(w, default = 0) }])]
+```
 
 ### 5.8 Exists Subqueries
 
@@ -2969,7 +3252,8 @@ The following built-in functions are **aggregate functions**. They consume a
 
 | Function              | Input              | Output     | Notes |
 |-----------------------|--------------------|------------|-------|
-| `sum(col)`            | `Series<Numeric>`  | Same numeric type | Returns null for an all-null group. |
+| `sum(col)`            | `Series<Numeric>`  | Same numeric type | Sums the **non-null** values; `0` of the result type (not null) for a group with none, as an empty sum is. |
+| `sum_or_null(col)`    | `Series<Numeric>`  | Same numeric type | As `sum`, but returns null when the group has no non-null values, including an empty ungrouped input. |
 | `mean(col)`           | `Series<Numeric>`  | `Float64`  | |
 | `min(col)`            | `Series<T>`        | `T`        | `T` is numeric, `Date`, `Timestamp` or `String` (including categorical). Strings compare byte-wise, i.e. by UTF-8 code point, so `"Z" < "a"`; dates and timestamps chronologically. |
 | `max(col)`            | `Series<T>`        | `T`        | As `min`. Over Float64 both skip NaN unless every value is NaN. |
@@ -2992,14 +3276,101 @@ The following built-in functions are **aggregate functions**. They consume a
 
 **Empty input.** Without `by`, the whole input is one group, even when it has
 no rows: the result is always exactly one row. Over no rows `count()`,
-`count(col)` and `count_distinct(col)` are `0` and every other aggregate is
-null, and expressions over them follow from that (`mean(x) / 7.0` is null).
-With `by`, groups come from the rows that exist, so an empty input has no
-groups and the result has no rows. This is SQL's rule.
+`count(col)`, `count_distinct(col)` and `sum(col)` are `0`; `sum_or_null(col)`
+and every other nullable aggregate are null, and expressions over them follow
+from that (`mean(x) / 7.0` is null). With `by`, groups come from the rows that
+exist, so an empty input has no groups and the result has no rows. `sum_or_null`
+matches SQL's null-on-empty `SUM`; `sum` retains Ibex's total semantics.
 
 ```
-t[filter false, select { n = count(), m = mean(v) }]   // 1 row: n = 0, m = null
+t[filter false, select { n = count(), s = sum(v), m = mean(v) }]   // 1 row: n = 0, s = 0, m = null
 t[filter false, select { n = count() }, by g]           // 0 rows
+```
+
+**`default =`.** An aggregate that can have no answer (an empty or all-null
+group, too few values for a statistic, a constant side of `corr`) takes a
+named argument `default`, the value it gives there instead of null:
+`mean`, `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `median`,
+`quantile`, `std`, `skew`, `kurtosis`, `cov`, `corr` and `ewma`. It is not a
+null filler: these aggregates skip nulls, so they are null exactly when they
+have no answer, and `f(x, default = d)` is `coalesce(f(x), d)`. The default is
+one of:
+
+- a constant of the aggregate's result type (an integer literal widens to a
+  `Float64` or `Decimal` result); the result is then never null;
+- `null`, which keeps the aggregate's own null and says so;
+- `panic("message")`, which poisons each group with no answer (§2.7): the
+  query fails only if such a group is collected.
+
+```
+t[select { lo = min(px, default = 0.0), sd = std(r, default = 0.0) }, by sym]
+t[select { first_fill = first(px, default = panic("no price")) }, by sym]
+```
+
+It applies wherever the aggregate stands: grouped or not, in `select`,
+`update` and `resample`. `count`, `count()`, `count_distinct` and `sum` always
+have an answer and refuse one; `first_null`, `last_null`, `corr_or_nan` and the other
+built-ins refuse it too (not yet supported), rather than ignore it. `lag`/`lead`
+(§9.4), the rolling functions (§9.3), the casts (§3) and `scalar()` (§12.2)
+take their own.
+
+**When a default is needed.** A call to a function that can have no answer
+needs `default =` unless the compiler proves it always has one. For now a
+call that needs one and has none is an **error**, reported with every such
+call of the script, before anything runs. The proofs are:
+
+| The call | Has an answer when |
+|---|---|
+| `min`, `max`, `sql_min`, `sql_max`, `first`, `last`, `mean`, `median`, `quantile`, `ewma` | its column is never null (§6.7: a literal, a `coalesce` with a present fallback, a column a `filter` proved present, a generator such as `rand_normal`, `seq` or `rep` over present arguments, a column declared without `?` in a schema (Section 3.6), ...) **and** its group is never empty |
+| the same, as `rolling_*` | its column is never null (a window holds its own row) |
+| `std`, `skew`, `kurtosis`, `cov` | ungrouped, every column it reads is never null, and the input provably has at least 2 (3, 4, 2) rows (a `Table(n)` or literal table, through operators that keep every row) |
+| `corr`, the same per group, and the rolling forms | never proved: a group's size is unknown, and `corr` has no answer for a constant side |
+| `lag`, `lead` | never proved: the edge rows have no row at the offset |
+
+A group is never empty under `by` and `resample` (each group or bucket is
+made by its rows), in an `update` (the row's own group holds it), and
+ungrouped when the input provably has at least one row: a literal table with
+rows, an ungrouped aggregate, or either of those through operators that keep
+every row (`update`, `order`, `select` of columns, `rename`, a left join's
+left side). A `filter` or a scanned source proves no row, so an ungrouped
+aggregate of a table read from a file needs a default, as `SELECT min(x) FROM t`
+is null over an empty `t`.
+
+A proof comes from the program, never from the data. That a file's footer
+counts no nulls in a column, or that a table bound earlier has no null or has
+rows, is true of this file today; the next one may differ, and a script that
+runs today must not be rejected tomorrow for it. Such facts still let the
+engine skip work (the `?` check above), but whether a script is accepted
+depends only on what it states: a schema (`as`, a typed `let`, an `extern`
+declaration's or a function's table type, or the Arrow schema of a table a
+host passes in, where a field with `nullable=False` is declared without `?`)
+and what its own operators prove (a literal table, a filter, a generator).
+Arrow does not enforce `nullable=False`, so the import does: a null in such a
+field is an error that names the column and the row. A table bound by `let` carries what its
+expression states into the statements that read it. The same script is then
+accepted or rejected alike in the REPL, as a script and by `ibex_compile`, and
+a column declared without `?` that turns out to hold a null fails where the
+declaration is checked, naming the column and the row.
+
+```
+let t = parquet::read("prices.parquet");                     // no nulls today
+t[select { m = min(px) }, by sym]                            // error: px may be null
+let p = parquet::read("prices.parquet") as { sym: String, px: Float64 };
+p[select { m = min(px) }, by sym]                            // proved, and checked
+```
+
+A call states its fallback with `default =` (a value, `null` or `panic`), or
+by standing inside a `coalesce` with a later argument. And a call that is a
+direct operand of a comparison which is a top-level conjunct of a `filter`
+(joined to the rest only by `&&`, with no `!`, `||` or `case` above it) needs
+none: no answer is null there, and the row does not match.
+
+```
+t[select { m = min(px) }, by sym]                            // error: px may be null
+t[filter !is_null(px)][select { m = min(px) }, by sym]       // proved
+t[select { m = min(px, default = null) }, by sym]            // stated
+t[filter px > lag(px, 1)]                                    // a top-level comparison
+t[update { up = px > lag(px, 1) }]                           // error
 ```
 
 All other functions (user-defined externs, built-in scalars) are **scalar
@@ -3061,9 +3432,27 @@ When `by` and `update` are both present, expressions in `update` are evaluated
 df[update { group_avg = mean(price) }, by symbol]
 ```
 
-Each row receives the `mean(price)` of its group. The aggregation
-well-formedness rule (Section 7.2) applies identically: all column references
-must be group keys or inside aggregate functions.
+Each row receives the `mean(price)` of its group. Unlike `select` (Section
+7.2), an `update` keeps every row, so an expression may read a row's own
+columns around an aggregate: `update { dev = price - mean(price) }, by symbol`
+subtracts each row's group mean from its own price.
+
+Without `by`, an aggregate in an `update` treats the whole input as one group,
+as in `select` (Section 7.5), and its result is broadcast to every row:
+
+```
+df[update { share = qty / sum(qty) }]
+```
+
+A guarded update's aggregate reads every row of its group, the rows its guard
+rejects included (Section 5.3). An aggregate in a `filter` predicate is an
+error.
+
+The groups are decided once, from the rows as the update receives them. Its
+fields still run in order (Section 5.3), so a field reads the values the
+fields before it produced, a new key value included, but no field moves a row
+to another group: in `update { g = 1, s = sum(x) }, by g` each row's `s` is
+the sum over its original group `g`, not over the whole table.
 
 ### 7.5 Ungrouped Aggregation
 
@@ -3350,6 +3739,17 @@ Note this differs from SQL's `RANGE BETWEEN INTERVAL … PRECEDING AND CURRENT
 ROW`, which is closed on both ends; it matches the pandas and Polars default
 (`closed="right"`).
 
+**A guard.** `where <guard> update` works in a window as anywhere else
+(Section 5.3): every rolling call and aggregate, in the guard or a field, reads
+its row's whole range, including rows the guard rejects. Only the rows the
+guard selects are assigned. In the guard or an assignment, `rank(x)` ranks
+the whole group (the whole input without `by`). For example, `sum(rank(x))`
+sums those ranks over each row's range.
+
+```
+tf[window 5m, where price > 0 update { avg_5m = rolling_mean(price) }]
+```
+
 **`aligned`.** Adding `aligned` snaps the window to a fixed epoch-aligned grid
 instead: for a row at time `t` the range becomes `[floor(t / duration) · duration,
 t]`. Its left edge *is* closed, unlike the sliding form above — a row landing
@@ -3389,7 +3789,7 @@ window argument (below); `lag` and `lead` do not.
 | `rolling_max(col)`         | Maximum within window                                               |
 | `rolling_count()`          | Row count within window                                             |
 | `rolling_median(col)`      | Median within window (`Float64`); O(n log w) via sliding two-heap  |
-| `rolling_std(col)`         | Sample standard deviation within window (`Float64`; 0.0 when fewer than 2 rows) |
+| `rolling_std(col)`         | Sample standard deviation within window (`Float64`; null when fewer than 2 non-null values) |
 | `rolling_ewma(col, alpha)` | EWMA within window (`Float64`); skips nulls and returns null if no non-null values remain; `alpha` is a numeric literal |
 | `rolling_quantile(col, p)` | Quantile `p` within window (`Float64`); `p` is a numeric literal    |
 | `rolling_skew(col)`        | Sample skewness within window (`Float64`)                           |
@@ -3409,6 +3809,19 @@ while it remains in the window; the result recovers after it expires.
 For Decimal inputs, `rolling_sum` returns `Decimal(38, s)`; `rolling_min`,
 `rolling_max`, `rolling_first`, and `rolling_last` preserve `Decimal(p, s)`.
 The statistical rolling functions still require an explicit `Float64` cast.
+
+**`default =` on the rolling functions.** `rolling_mean`,
+`rolling_min`, `rolling_max`, `rolling_median`, `rolling_std`,
+`rolling_ewma`, `rolling_quantile`, `rolling_skew` and `rolling_kurtosis` take
+`default =` as the aggregates do (§7.1): the value for a window with no answer
+(no non-null value, or too few for the statistic), so `f(.., default = d)` is
+`coalesce(f(..), d)`. `rolling_count`, `rolling_first` and `rolling_last`
+always have an answer and refuse it, as does `rolling_sum`, which is `0` for a
+window with no non-null value.
+
+```
+t[window 5m, update { sd = rolling_std(r, default = 0.0) }]
+```
 
 **Window bounds.** `window_start()` and `window_end()` return the *nominal*
 bounds of the window a row belongs to (as `Timestamp`, or `Date` for a Date time
@@ -3453,14 +3866,18 @@ duration window (`5s`) requires a `TimeFrame`. Interpreter only for now; the
 transpiler does not yet emit per-call windows.
 
 **Composition.** Rolling, shift, cumulative, and fill functions produce a
-column and compose inside arithmetic and scalar calls like any other value:
-`price - rolling_mean(price, 20)`, `(close - lag(close, 1)) / lag(close, 1)`,
-`cumsum(qty) * px`. A rolling call nested inside a larger expression inherits
+column and compose inside arithmetic, comparisons, `&&`/`||`/`!`, `case` and
+scalar calls like any other value: `price - rolling_mean(price, 20)`,
+`(close - lag(close, 1)) / lag(close, 1)`, `cumsum(qty) * px`,
+`case { sum(qty) > 0 => sum(px * qty) / sum(qty), else => null }`. A rolling call nested inside a larger expression inherits
 the enclosing `window` clause. Its column argument may itself be a row-local
 expression, such as `sum(price * volume) / sum(volume)` for a rolling VWAP.
 
-The same aggregate arithmetic is valid in `resample`: it is evaluated once per
-bucket, so `sum(price * volume) / sum(volume)` produces a bucketed VWAP.
+The same aggregate expressions are valid in `resample` and in `select` with
+`by`: evaluated once per bucket or group, `sum(price * volume) / sum(volume)`
+produces a bucketed VWAP, and `sum(qty) > 100 && min(px) > 0` a flag per
+bucket. Outside an aggregate call such an expression reads only literals,
+scalars and (with `by`) the group keys.
 
 **Positional shift (no `window` required):**
 
@@ -3469,11 +3886,24 @@ bucket, so `sum(price * volume) / sum(volume)` produces a bucketed VWAP.
 | `lag(col, n)`      | Value `n` rows before current, by index order |
 | `lead(col, n)`     | Value `n` rows after current, by index order  |
 
-`n` may be an integer literal or any scalar expression that evaluates to a
-non-negative `Int64`. In `update`, if the offset exceeds the available range,
-the result is the type's default value (0 for numerics, empty string for
-`String`, epoch for `Date` and `Timestamp`). In `filter`, out-of-range shifted
-values are treated as null, so comparisons involving them do not match.
+The shifted value may be any row expression, evaluated first and then
+shifted: `lag(px * qty, 1)`. `n` may be an integer literal or any scalar
+expression that evaluates to a non-negative `Int64`. Where the offset row is past the edge (of the table, or
+of the row's group under `by`), the result is null; so is a shifted null. In
+`filter`, a comparison with a null does not match.
+
+`lag` and `lead` take a named argument `default`, the value for the rows past
+the edge only: a null in the offset row is an answer and stays null. It is a
+constant of the column's type, `null` (the plain edge null), or
+`panic("message")`, which poisons only the edge rows (§2.7):
+
+```
+t[update { prev = lag(px, 1, default = 0.0) }, by sym]
+t[update { prev = lag(px, 1, default = panic("no previous price")) }, by sym]
+```
+
+A per-row default such as the current row's own value is spelled with
+`coalesce`: `coalesce(lag(px, 1), px)` (which also fills shifted nulls).
 
 `lag` and `lead` use the current row order. If an explicit ordering is needed,
 apply `order` in a preceding block:
@@ -3491,7 +3921,8 @@ For `TimeFrame`, the current row order is the time-index ordering.
 | `cumsum(col)`   | Running sum: result[i] = col[0] + col[1] + ... + col[i]           |
 | `cumprod(col)`  | Running product: result[i] = col[0] * col[1] * ... * col[i]       |
 
-`cumsum` accepts `Int`, `Float`, and Decimal columns. Decimal cumulative sums
+The argument may be any row expression, evaluated first:
+`cumsum(price * qty)`. `cumsum` accepts `Int`, `Float`, and Decimal columns. Decimal cumulative sums
 return `Decimal(38, s)` and check every prefix for overflow. `cumprod` accepts
 `Int` and `Float`; Decimal multiplication changes scale at every step, so
 Decimal `cumprod` is not defined. The functions are valid in both `select` and
@@ -3573,9 +4004,10 @@ trades[select { wavg = weighted_mean(price, qty) }, by symbol];
 The aggregate-UDF inference is implicit (no `agg fn` keyword): the lowerer
 selects the aggregate path only when the body actually contains an aggregate.
 A Series-parameter UDF with a purely scalar body still inlines via the
-ordinary scalar-UDF path. Aggregate UDFs are not allowed inside `update` or
-`filter` (using one there raises the same "aggregate function not allowed
-here" diagnostic as an inline `sum(...)` would).
+ordinary scalar-UDF path. An aggregate UDF in an `update` behaves as an
+inline aggregate does there: per group with `by`, over every row without, and
+broadcast to each row (Section 7.4). Like an inline `sum(...)`, it is an error
+in a `filter` predicate.
 
 Call sites may use positional arguments, named arguments, or a mix where all
 positional arguments come first:
@@ -3604,8 +4036,8 @@ accepted wherever the callee declares its parameters: user-defined functions,
 `kafka::recv(brokers = ..., topic = ...)`). A callee with no declaration cannot
 take named arguments; passing them is a compile-time error. The exceptions are
 the few built-ins that document their own named parameters (such as `rank`'s
-sort flags and `rep`'s `times` / `length_out`); these are described with the
-respective built-in.
+sort flags, `rep`'s `times` / `length_out`, and the aggregates' `default`,
+§7.1); these are described with the respective built-in.
 
 ### 10.1 Function Effect Annotations
 
@@ -4419,32 +4851,22 @@ the form a correlated/uncorrelated subquery takes in a `filter` predicate
 (Section 5.7); as a plain value expression it is the way to read an optional
 lookup that may match nothing.
 
-### 12.3 Join Functions
+In a scalar `let` (and at the REPL), either form takes a named argument
+`default`, the value when the table has **no row**: a literal of the column's
+type (an integer widens to a `Float64` column), `null`, or
+`panic("message")`, which fails the binding. A null cell is an answer and
+stays null, and more than one row stays an error.
 
 ```
-inner_join(left: DataFrame<A>, right: DataFrame<B>, key1, ..., keyN) -> DataFrame<A ∪ B>
-left_join(left: DataFrame<A>, right: DataFrame<B>, key1, ..., keyN) -> DataFrame<A ∪ B>
-right_join(left: DataFrame<A>, right: DataFrame<B>, key1, ..., keyN) -> DataFrame<A ∪ B>
-outer_join(left: DataFrame<A>, right: DataFrame<B>, key1, ..., keyN) -> DataFrame<A ∪ B>
-asof_join(left: TimeFrame<A>, right: TimeFrame<B>, key1, ..., keyN, tolerance: Duration) -> TimeFrame<A ∪ B>
+let fee = scalar(fees[filter venue == "XNAS"], rate, default = 0.0);
+let n   = scalar(t[filter x > 5], x, default = panic("no match"));
 ```
 
-Function-form key arguments are unqualified identifiers naming columns present
-in **both** input schemas. Join-expression syntax additionally supports mapped
-pairs (`on { left_key = right_key }`). The output schema is the union of both
-input schemas: same-name key columns appear once, while differently named key
-columns both remain present.
+### 12.3 Joining tables
 
-The `DataFrame`-returning joins make no promise about output row order
-(Section 5.6). `asof_join` returns a `TimeFrame` and therefore emits in
-ascending time-index order.
-
-`asof_join` is valid only on `TimeFrame` operands. The final argument is a
-duration literal specifying the maximum time difference for a match. Both
-Function-form operands must share the same time-index column name. A mapped
-as-of join expression may instead pair differently named time-index columns.
-Additional key arguments apply equality matching in addition to the time-based
-match. Join expressions (Section 5.5) always pass a tolerance of `0s`.
+Use a join expression such as `orders left join customers on customer_id`.
+See [Join Expressions](#56-join-expressions) for join kinds, key mappings,
+and time matching.
 
 ### 12.4 Ordering
 
@@ -4541,7 +4963,7 @@ extern implementations. The recommended path for custom scalar logic is
 | `byte_length(s)` | `String -> Int64` (UTF-8 byte count, see below) |
 | `substring(s, start[, len])` | `(String, Int[, Int]) -> String` (0-based codepoint slice, see below) |
 | `is_null(x)` / `is_not_null(x)` | `Any -> Bool` (tests the value's null bit; never null itself) |
-| `coalesce(a, b, ...)` | `T{1+} -> T` (first non-null argument per row; args share one type) |
+| `coalesce(a, b, ...)` | `T{2+} -> T` (first non-null argument per row; args share one type) |
 | `year(t)`       | `Date|Timestamp -> Int32`          |
 | `month(t)`      | `Date|Timestamp -> Int32`          |
 | `day(t)`        | `Date|Timestamp -> Int32`          |
@@ -4736,7 +5158,15 @@ Rules:
 - `rank(order { ... })` ranks on a lexicographic multi-key ordering.
 - When `rank(order { ... })` is used, sort direction must be expressed per key;
   `ascending = ...` is a compile-time error in that form.
-- `rank(...)` is valid in `update`, including grouped `update ... , by ...`.
+- `rank(...)` is valid in `update`, including grouped `update ... , by ...`
+  and an update under a `window` clause, and in a `filter` predicate. Under
+  `window` it ranks over its group (or the whole input), not over a row's
+  frame.
+- `rank(...)` may be nested in a larger expression (`rank(x) + 1`,
+  `rank(x) <= 3 && y > 0`), an aggregate's argument included (`sum(rank(x))`):
+  it is computed first, over the whole input (or its group), and the
+  expression reads its value, as with `lag` and the rolling calls nested in an
+  expression (Section 9.4).
 - `rank(...)` is not valid in `select`.
 - Without `by`, ranks are computed over the whole input table.
 - With `by`, ranks reset independently within each group.

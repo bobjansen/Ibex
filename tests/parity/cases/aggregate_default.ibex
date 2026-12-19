@@ -1,0 +1,5 @@
+let t = Table { g = [1, 1, 2, 3], x = [1, 2, null, 7], f = [1.5, 2.5, null, 4.0],
+                d = [decimal"1.25", decimal"2.50", null, decimal"3.00"] };
+
+t[select { m = min(x, default = 0), s = std(f, default = -1.0), q = median(f, default = 0),
+           a = mean(x, default = null), e = min(d, default = 0) }, by g][order { g }];

@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { x = [1, 3], v = ["bad", "3"], n = [10, 3], a = [null, 3], m = [null, null] };

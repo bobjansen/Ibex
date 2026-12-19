@@ -32,30 +32,30 @@ tf[window 1m, update { ticks_1m = rolling_count() }];
 
 // ── 4. Rolling sum and mean over a 5-minute window ───────────────────────────
 tf[window 5m, update { price_sum_5m = rolling_sum(price) }];
-tf[window 5m, update { price_mean_5m = rolling_mean(price, default = null) }];
+tf[window 5m, update { price_mean_5m = rolling_mean(price) }];
 
 // ── 5. Combine: multiple rolling ops in one pass ──────────────────────────────
 tf[window 5m, update {
     price_sum_5m  = rolling_sum(price),
-    price_mean_5m = rolling_mean(price, default = null)
+    price_mean_5m = rolling_mean(price)
 }];
 
 // ── 6. OHLC bars: resample 1-second ticks into 1-minute bars ─────────────────
 tf[resample 1m, select {
-    open  = first(price, default = null),
-    high  = max(price, default = null),
-    low   = min(price, default = null),
-    close = last(price, default = null)
+    open  = first(price),
+    high  = max(price),
+    low   = min(price),
+    close = last(price)
 }];
 
 // ── 7. OHLC bars: resample 1-second ticks into 60-minute bars ─────────────────
 tf[resample 60m, select {
-    open  = first(price, default = null),
-    high  = max(price, default = null),
-    low   = min(price, default = null),
-    close = last(price, default = null)
+    open  = first(price),
+    high  = max(price),
+    low   = min(price),
+    close = last(price)
 }];
 
 // ── 8. As-of join: enrich ticks with latest 1-minute close ───────────────────
-let bars_1m = tf[resample 1m, select { close_1m = last(price, default = null) }];
-tf asof join bars_1m on ts;
+let bars_1m = tf[resample 1m, select { close_1m = last(price) }];
+tf asof join bars_1m on timestamp;

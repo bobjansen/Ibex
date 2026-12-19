@@ -10,12 +10,14 @@
 // e.g. from a conda env, works too.
 import "adbc";
 
-adbc::read(
+let measurements = adbc::read(
     "sqlite",
     "/tmp/measurements_1m.sqlite",
     "select station, temp from measurements"
-)[select {
-    min_temp = min(temp, default = null),
-    avg_temp = mean(temp, default = null),
-    max_temp = max(temp, default = null)
+) as { station: String, temp: Float64 };
+
+measurements[select {
+    min_temp = min(temp),
+    avg_temp = mean(temp),
+    max_temp = max(temp)
 }, by station, order station];

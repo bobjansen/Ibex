@@ -44,14 +44,16 @@ let pl_fw      = scalar(args[filter name == "polars", select { value }]);
 let commit_sel = coalesce(scalar(args[filter name == "commit", select { value }]), "");
 
 // history.tsv and the per-run *.tsv files are tab-separated.
-let raw0 = csv::read(path, delimiter = "\t");
+let raw0 = csv::read(path, delimiter = "\t") as {
+    commit: String, scale_factor: Int64, framework: String, query: String, min_ms: Float64
+};
 let raw = raw0[filter { commit_sel == "" || commit == commit_sel }];
 
 // Collapse every run / re-measure for this scale factor to one number per query.
 let ibex = raw[filter framework == ibex_fw && scale_factor == sf]
-              [select { ibex_ms = min(min_ms, default = null) }, by query];
+              [select { ibex_ms = min(min_ms) }, by query];
 let polars = raw[filter framework == pl_fw && scale_factor == sf]
-                [select { polars_ms = min(min_ms, default = null) }, by query];
+                [select { polars_ms = min(min_ms) }, by query];
 
 let cmp = (ibex join polars on {query})
             [update {

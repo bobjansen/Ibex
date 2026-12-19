@@ -22,7 +22,9 @@
 
 import "csv";
 
-let ticks = csv::read("examples/quant_demo/data/ticks.csv");
+let ticks = csv::read("examples/quant_demo/data/ticks.csv") as {
+    ts: Int64, symbol: String, price: Float64, size: Int64
+};
 let reference_raw = csv::read("examples/quant_demo/data/reference.csv");
 
 // Promote both to TimeFrames so the asof join is type-checked.
@@ -33,17 +35,20 @@ let reference  = as_timeframe(reference_raw, "ts");
 //   The same expression runs in the streaming variant; resample triggers the
 //   TimeBucket stream kind that emits one row per closed minute.
 let bars = tick_stream[resample 1m, by symbol, select {
-    open  = first(price, default = null),
-    high  = max(price, default = null),
-    low   = min(price, default = null),
-    close = last(price, default = null),
+    open  = first(price),
+    high  = max(price),
+    low   = min(price),
+    close = last(price),
     bar_size = sum(size)
 }];
 bars;
 
 // ── 2. Asof-join the per-symbol reference table ─────────────────────────────
 //   Every bar gets its symbol's sector and (assumed-stationary) vol regime.
-let enriched = bars asof join reference on {ts, symbol};
+let enriched = (bars asof join reference on {ts, symbol}) as TimeFrame<{
+    ts: Timestamp, symbol: String, open: Float64, high: Float64, low: Float64,
+    close: Float64, bar_size: Int64, sector: String?, vol_regime: Float64?
+}>;
 enriched;
 
 // ── 3a. Per-symbol rolling features (5-bar window) ─────────────────────────
@@ -51,7 +56,7 @@ enriched;
 //   AAPL's mean never includes NVDA bars. (Implemented 2026-04-28; before
 //   that the rolling pooled across groups.)
 let with_rolling = enriched[window 5m, by symbol, update {
-    rmean5 = rolling_mean(close, default = null)
+    rmean5 = rolling_mean(close)
 }];
 
 // ── 3b. Bar-level features built on top of the rolling state ────────────────

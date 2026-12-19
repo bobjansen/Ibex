@@ -2,10 +2,10 @@
 import "csv";
 
 let measurements = csv::read("examples/measurements.txt", delimiter = ";", has_header = false)
-    [{ station = col1, temp = col2 }];
+    [{ station = col1, temp = col2 }] as { station: String, temp: Float64 };
 
 measurements[select {
-    min_temp = min(temp, default = null),
-    avg_temp = mean(temp, default = null),
-    max_temp = max(temp, default = null)
+    min_temp = min(temp),
+    avg_temp = mean(temp),
+    max_temp = max(temp)
 }, by station, order station];

@@ -1,11 +1,23 @@
 {
-  "latest": "202611141137-630e94d407f114fb",
+  "latest": "202612192304-4afafcd3a7ebf7a3",
   "runs": [
+    {
+      "id": "202612192304-4afafcd3a7ebf7a3",
+      "generated": "2026-12-19 23:04 UTC",
+      "commit": "h2o + PDS-H 007443f5, in-memory b5d61821",
+      "url": "benchmark-history/202612192304-4afafcd3a7ebf7a3/index.html"
+    },
     {
       "id": "202611141137-630e94d407f114fb",
       "generated": "2026-11-14 11:37 UTC",
       "commit": "h2o + PDS-H 838ae244, in-memory 950fafc1",
       "url": "benchmark-history/202611141137-630e94d407f114fb/index.html"
+    },
+    {
+      "id": "202611141137-3f9d8b1470b95d19",
+      "generated": "2026-11-14 11:37 UTC",
+      "commit": "h2o + PDS-H 838ae244, in-memory 950fafc1",
+      "url": "benchmark-history/202611141137-3f9d8b1470b95d19/index.html"
     },
     {
       "id": "202611081517-ae23dadcd0d81017",

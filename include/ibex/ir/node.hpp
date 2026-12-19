@@ -399,6 +399,7 @@ struct TupleFieldSpec {
 /// See SPEC.md Section 7.1 (Aggregate Functions).
 enum class AggFunc : std::uint8_t {
     Sum,
+    SumOrNull,
     Mean,
     Min,
     Max,
@@ -427,8 +428,9 @@ enum class AggFunc : std::uint8_t {
 
 /// The DSL name of each aggregate function. `sql_min` follows `min`, which
 /// it is (NaN already ranks highest), so `aggregate_name(Min)` gives "min".
-inline constexpr std::array<std::pair<std::string_view, AggFunc>, 21> kAggregateNames{{
+inline constexpr std::array<std::pair<std::string_view, AggFunc>, 22> kAggregateNames{{
     {"sum", AggFunc::Sum},
+    {"sum_or_null", AggFunc::SumOrNull},
     {"mean", AggFunc::Mean},
     {"min", AggFunc::Min},
     {"max", AggFunc::Max},

@@ -129,6 +129,7 @@ auto chunked_agg_valid(ir::AggFunc func, const AggSlotCore& slot) -> bool {
         case ir::AggFunc::Mean:
             return slot.count > 0;
         case ir::AggFunc::Sum:
+        case ir::AggFunc::SumOrNull:
         case ir::AggFunc::Min:
         case ir::AggFunc::Max:
         case ir::AggFunc::First:
@@ -150,6 +151,7 @@ auto chunked_agg_valid(ir::AggFunc func, const AggSlotCore& slot) -> bool {
 auto chunked_agg_tracks_validity(ir::AggFunc func) -> bool {
     switch (func) {
         case ir::AggFunc::Sum:
+        case ir::AggFunc::SumOrNull:
         case ir::AggFunc::Mean:
         case ir::AggFunc::Min:
         case ir::AggFunc::Max:
@@ -8389,6 +8391,7 @@ class HashAggregateState final {
         };
         switch (func) {
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
                 for (std::size_t row = begin; row < end; ++row) {
                     if constexpr (HasNulls) {
                         if (!(*validity)[row])
@@ -8499,6 +8502,7 @@ class HashAggregateState final {
         };
         switch (func) {
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
                 for (std::size_t row = begin; row < end; ++row) {
                     if constexpr (HasNulls) {
                         if (!(*validity)[row])
@@ -9149,6 +9153,7 @@ class HashAggregateState final {
                 const double* data = std::get<Column<double>>(std::as_const(*entry.column)).data();
                 switch (func) {
                     case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull:
                         // has_value must track "saw a non-null value", not
                         // "the range was non-empty": sum over an all-null
                         // column is NULL, not 0.
@@ -9213,6 +9218,7 @@ class HashAggregateState final {
                     [&](const auto* data) {
                         switch (func) {
                             case ir::AggFunc::Sum:
+                            case ir::AggFunc::SumOrNull:
                                 each([&](std::size_t r) {
                                     slot.int_value += data[r];
                                     slot.mark_present();
@@ -9490,6 +9496,7 @@ class HashAggregateState final {
             case ir::AggFunc::Kurtosis:
                 return EmitSlot::F64;
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
                 return kind == ExprType::Double ? EmitSlot::F64 : EmitSlot::I64;
             case ir::AggFunc::Min:
             case ir::AggFunc::Max:
@@ -9603,6 +9610,7 @@ class HashAggregateState final {
                     column = Column<double>{};
                     break;
                 case ir::AggFunc::Sum:
+                case ir::AggFunc::SumOrNull:
                     if (plan_[i].kind == ExprType::Double) {
                         column = Column<double>{};
                     } else {
@@ -9975,6 +9983,7 @@ class HashAggregateState final {
                                      : slot.double_value / static_cast<double>(slot.count));
                         break;
                     case ir::AggFunc::Sum:
+                    case ir::AggFunc::SumOrNull:
                         if (plan_[i].kind == ExprType::Double) {
                             put_d(g, slot.double_value);
                         } else {
@@ -10712,7 +10721,8 @@ class DecimalAwareAggregateOperator final : public Operator {
             return false;
         }
         const auto& agg = aggregations_->front();
-        if (agg.func != ir::AggFunc::Sum && agg.func != ir::AggFunc::Mean) {
+        if (agg.func != ir::AggFunc::Sum && agg.func != ir::AggFunc::SumOrNull &&
+            agg.func != ir::AggFunc::Mean) {
             return false;
         }
         return std::ranges::any_of(chunk.columns, [&](const ColumnEntry& column) {
@@ -10769,7 +10779,7 @@ class DecimalAwareAggregateOperator final : public Operator {
         }
         const DecimalType type = input_type.value_or(DecimalType{});
         Table output;
-        if (agg.func == ir::AggFunc::Sum) {
+        if (agg.func == ir::AggFunc::Sum || agg.func == ir::AggFunc::SumOrNull) {
             Column<Decimal> result = make_decimal_column(decimal::sum_result_type(type));
             result.push_back(Decimal{sum});
             std::optional<ValidityBitmap> validity;
@@ -11279,6 +11289,7 @@ class ChunkedSortedAggregateOperator final : public Operator {
         const auto valid = [&](std::size_t row) { return !has_nulls || (*entry.validity)[row]; };
         switch (func) {
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
                 for (std::size_t row = start; row < end; ++row) {
                     if (!valid(row)) {
                         continue;

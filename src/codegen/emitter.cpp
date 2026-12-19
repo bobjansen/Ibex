@@ -2359,6 +2359,8 @@ auto Emitter::emit_agg_func(ir::AggFunc func) -> std::string {
     switch (func) {
         case ir::AggFunc::Sum:
             return "Sum";
+        case ir::AggFunc::SumOrNull:
+            return "SumOrNull";
         case ir::AggFunc::Mean:
             return "Mean";
         case ir::AggFunc::Min:

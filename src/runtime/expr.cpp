@@ -2550,8 +2550,8 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
             if (name == "count" || name == "count_distinct") {
                 return ExprType::Int;
             }
-            if (name == "sum" || name == "min" || name == "max" || name == "first" ||
-                name == "last" || name == "first_null" || name == "last_null" ||
+            if (name == "sum" || name == "sum_or_null" || name == "min" || name == "max" ||
+                name == "first" || name == "last" || name == "first_null" || name == "last_null" ||
                 name == "sql_min" || name == "sql_max") {
                 // Type-preserving reductions.
                 if (a.empty()) {

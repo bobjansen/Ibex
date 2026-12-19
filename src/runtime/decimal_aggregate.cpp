@@ -172,6 +172,7 @@ auto aggregate_decimal_column(const ir::AggSpec& agg, const ColumnEntry& entry,
 
     switch (agg.func) {
         case ir::AggFunc::Sum:
+        case ir::AggFunc::SumOrNull:
         case ir::AggFunc::Mean: {
             // The sum is exact; its type is Decimal(38, s), so the only
             // overflow is past 38 digits -- an error, never a wrap.
@@ -246,7 +247,7 @@ auto aggregate_decimal_column(const ir::AggSpec& agg, const ColumnEntry& entry,
             for (std::size_t g = 0; g < groups; ++g) {
                 seen[g] = counts[g] > 0 ? 1 : 0;
             }
-            if (agg.func == ir::AggFunc::Sum) {
+            if (agg.func == ir::AggFunc::Sum || agg.func == ir::AggFunc::SumOrNull) {
                 return decimal_result(decimal::sum_result_type(in_type), sums, seen);
             }
             // Mean: the quotient of the exact sum, formed in decimal and only

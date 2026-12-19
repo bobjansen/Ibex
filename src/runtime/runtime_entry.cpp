@@ -188,6 +188,7 @@ auto aggregate_is_streamable(const ir::AggregateNode& agg) -> bool {
         switch (spec.func) {
             case ir::AggFunc::Count:
             case ir::AggFunc::Sum:
+            case ir::AggFunc::SumOrNull:
             case ir::AggFunc::Min:
             case ir::AggFunc::Max:
             case ir::AggFunc::Mean:

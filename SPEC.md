@@ -3253,6 +3253,7 @@ The following built-in functions are **aggregate functions**. They consume a
 | Function              | Input              | Output     | Notes |
 |-----------------------|--------------------|------------|-------|
 | `sum(col)`            | `Series<Numeric>`  | Same numeric type | Sums the **non-null** values; `0` of the result type (not null) for a group with none, as an empty sum is. |
+| `sum_or_null(col)`    | `Series<Numeric>`  | Same numeric type | As `sum`, but returns null when the group has no non-null values, including an empty ungrouped input. |
 | `mean(col)`           | `Series<Numeric>`  | `Float64`  | |
 | `min(col)`            | `Series<T>`        | `T`        | `T` is numeric, `Date`, `Timestamp` or `String` (including categorical). Strings compare byte-wise, i.e. by UTF-8 code point, so `"Z" < "a"`; dates and timestamps chronologically. |
 | `max(col)`            | `Series<T>`        | `T`        | As `min`. Over Float64 both skip NaN unless every value is NaN. |
@@ -3275,12 +3276,11 @@ The following built-in functions are **aggregate functions**. They consume a
 
 **Empty input.** Without `by`, the whole input is one group, even when it has
 no rows: the result is always exactly one row. Over no rows `count()`,
-`count(col)`, `count_distinct(col)` and `sum(col)` are `0` and every other
-aggregate is null, and expressions over them follow from that (`mean(x) / 7.0`
-is null). With `by`, groups come from the rows that exist, so an empty input
-has no groups and the result has no rows. This is SQL's rule, except that
-SQL's `SUM` of no rows is null: Ibex's is 0, the sum of nothing, so that a
-total never needs a fallback.
+`count(col)`, `count_distinct(col)` and `sum(col)` are `0`; `sum_or_null(col)`
+and every other nullable aggregate are null, and expressions over them follow
+from that (`mean(x) / 7.0` is null). With `by`, groups come from the rows that
+exist, so an empty input has no groups and the result has no rows. `sum_or_null`
+matches SQL's null-on-empty `SUM`; `sum` retains Ibex's total semantics.
 
 ```
 t[filter false, select { n = count(), s = sum(v), m = mean(v) }]   // 1 row: n = 0, s = 0, m = null

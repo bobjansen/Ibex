@@ -113,10 +113,11 @@
     <h2>Aggregates and time functions</h2>
     <article class="card">
       <h3>Aggregate functions</h3>
-      <p>Use these inside <code>select { ... }</code> (often with <code>by</code>), e.g. <code>df[select { x = sum(col) }, by key]</code>. Nulls are skipped. <code>count</code> and <code>sum</code> always have an answer (<code>0</code> for a group with no values). The others have none for a group with no values (or, for the statistics, too few), so they take <code>default =</code>: a value (<code>min(px, default = 0.0)</code>), <code>null</code>, or <code>panic("...")</code>. A call that can have no answer, states none and is not proved to have one is an error.</p>
+      <p>Use these inside <code>select { ... }</code> (often with <code>by</code>), e.g. <code>df[select { x = sum(col) }, by key]</code>. Nulls are skipped. <code>count</code> and <code>sum</code> always have an answer (<code>0</code> for a group with no values); <code>sum_or_null</code> returns null when there are no non-null values. The others have none for a group with no values (or, for the statistics, too few), so they take <code>default =</code>: a value (<code>min(px, default = 0.0)</code>), <code>null</code>, or <code>panic("...")</code>. A call that can have no answer, states none and is not proved to have one is an error.</p>
       <table class="function-table">
         <tbody>
           <tr><td><code>sum(col)</code></td><td>Sum of non-null values; <code>0</code> for a group with none.</td></tr>
+          <tr><td><code>sum_or_null(col)</code></td><td>Sum of non-null values; null for an empty or all-null group.</td></tr>
           <tr><td><code>mean(col)</code></td><td>Arithmetic mean of non-null values.</td></tr>
           <tr><td><code>min(col)</code></td><td>Minimum non-null value (numbers, text, dates and timestamps).</td></tr>
           <tr><td><code>max(col)</code></td><td>Maximum non-null value.</td></tr>

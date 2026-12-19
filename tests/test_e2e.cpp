@@ -1020,6 +1020,39 @@ TEST_CASE("E2E: global aggregation without group-by", "[e2e]") {
     CHECK(col_i64(out, "total") == std::vector<std::int64_t>{150});
 }
 
+TEST_CASE("E2E: sum_or_null preserves SQL empty-sum nulls", "[e2e][aggregate]") {
+    runtime::Table t;
+    t.add_column("g", Column<std::int64_t>{1, 1, 2});
+    t.add_column("v", Column<std::int64_t>{10, 20, 30},
+                 runtime::ValidityBitmap{false, false, true});
+    runtime::TableRegistry tables;
+    tables.emplace("t", std::move(t));
+
+    auto grouped = run("t[select { s = sum_or_null(v) }, by g];", tables);
+    REQUIRE(grouped.rows() == 2);
+    const auto* sums = grouped.find_entry("s");
+    REQUIRE(sums != nullptr);
+    CHECK(runtime::is_null(*sums, 0));
+    CHECK_FALSE(runtime::is_null(*sums, 1));
+    CHECK(col_i64(grouped, "s")[1] == 30);
+
+    auto updated = run("t[update { s = sum_or_null(v) }, by g];", tables);
+    REQUIRE(updated.rows() == 3);
+    CHECK(runtime::is_null(*updated.find_entry("s"), 0));
+    CHECK(runtime::is_null(*updated.find_entry("s"), 1));
+    CHECK(col_i64(updated, "s")[2] == 30);
+
+    auto all_null = run("t[filter g == 1, select { s = sum_or_null(v) }];", tables);
+    REQUIRE(all_null.rows() == 1);
+    REQUIRE(all_null.find_entry("s") != nullptr);
+    CHECK(runtime::is_null(*all_null.find_entry("s"), 0));
+
+    auto empty = run("t[filter false, select { s = sum_or_null(v) }];", tables);
+    REQUIRE(empty.rows() == 1);
+    REQUIRE(empty.find_entry("s") != nullptr);
+    CHECK(runtime::is_null(*empty.find_entry("s"), 0));
+}
+
 TEST_CASE("E2E: count without group-by", "[e2e]") {
     auto tables = make_trades();
     auto out = run("trades[select { n = count() }];", tables);

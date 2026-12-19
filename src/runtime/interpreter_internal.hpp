@@ -841,6 +841,7 @@ inline auto agg_finalize_kurtosis(const AggSlotCore& slot, double m2, double m4)
     switch (func) {
         case ir::AggFunc::Count:
         case ir::AggFunc::Sum:
+        case ir::AggFunc::SumOrNull:
         case ir::AggFunc::Mean:
         case ir::AggFunc::Min:
         case ir::AggFunc::Max:
@@ -890,6 +891,7 @@ inline void agg_combine(AggSlotCore& dst, const AggSlotCore& src, ir::AggFunc fu
             dst.count += src.count;
             return;
         case ir::AggFunc::Sum:
+        case ir::AggFunc::SumOrNull:
             if (kind == ExprType::Int) {
                 dst.int_value += src.int_value;
             } else {

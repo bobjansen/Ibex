@@ -316,6 +316,7 @@ auto agg_result_type(const AggSpec& agg, const SchemaInfo& input) -> std::option
             // Always produce a Float64 result.
             return ColumnType::Float64;
         case AggFunc::Sum:
+        case AggFunc::SumOrNull:
         case AggFunc::Min:
         case AggFunc::Max:
         case AggFunc::First:

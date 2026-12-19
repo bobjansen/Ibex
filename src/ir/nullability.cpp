@@ -151,6 +151,13 @@ auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) 
         // no present values counts, and sums to, zero rather than null.
         return Nullability::Never;
     }
+    if (agg.func == AggFunc::SumOrNull) {
+        if (!grouped) {
+            return Nullability::Maybe;  // the input may be empty
+        }
+        const auto* field = input.find(agg.column.name);
+        return field == nullptr || field->may_be_null() ? Nullability::Maybe : Nullability::Never;
+    }
     if (!grouped) {
         return Nullability::Maybe;
     }
@@ -185,6 +192,7 @@ auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) 
         case AggFunc::Count:
         case AggFunc::CountDistinct:
         case AggFunc::Sum:
+        case AggFunc::SumOrNull:
             break;  // handled above
     }
     return Nullability::Maybe;

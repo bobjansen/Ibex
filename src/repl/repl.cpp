@@ -2076,6 +2076,10 @@ constexpr auto kBuiltinDocs = std::to_array<BuiltinDoc>({
      .signature = "sum(col) -> same numeric type",
      .summary = "Aggregate sum over each group.",
      .example = "trades[select { total = sum(price) }, by symbol]"},
+    {.name = "sum_or_null",
+     .signature = "sum_or_null(col) -> same numeric type, nullable",
+     .summary = "Aggregate sum over non-null values; null when there are none.",
+     .example = "trades[select { total = sum_or_null(price) }, by symbol]"},
     {.name = "count",
      .signature = "count() -> Int64  |  count(col) -> Int64",
      .summary = "count() counts rows in the group; count(col) counts its non-null values "

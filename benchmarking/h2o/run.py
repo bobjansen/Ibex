@@ -91,7 +91,7 @@ def groupby_questions(nas: bool):
     def ibex_sum(name):
         if not nas:
             return f"sum({name})"
-        return f"case {{ count({name}) > 0 => sum({name}), else => null }}"
+        return f"sum_or_null({name})"
 
     def total(name):
         return pl.when(pl.col(name).count() > 0).then(pl.col(name).sum()).otherwise(None).alias(name)

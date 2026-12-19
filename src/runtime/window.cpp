@@ -1911,6 +1911,7 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
         for (const auto& agg : aggregations) {
             switch (agg.func) {
                 case ir::AggFunc::Sum:
+                case ir::AggFunc::SumOrNull:
                 case ir::AggFunc::Mean:
                 case ir::AggFunc::Min:
                 case ir::AggFunc::Max:
@@ -2067,7 +2068,8 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
                                             for (std::size_t j = lo + 1; j < hi; ++j)
                                                 v = fold_max(v, src[j]);
                                             break;
-                                        case ir::AggFunc::Sum: {
+                                        case ir::AggFunc::Sum:
+                                        case ir::AggFunc::SumOrNull: {
                                             T sum = T{};
                                             for (std::size_t j = lo; j < hi; ++j)
                                                 sum += src[j];
@@ -2131,6 +2133,7 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
         for (const auto& agg : aggregations) {
             switch (agg.func) {
                 case ir::AggFunc::Sum:
+                case ir::AggFunc::SumOrNull:
                 case ir::AggFunc::Mean:
                 case ir::AggFunc::Min:
                 case ir::AggFunc::Max:

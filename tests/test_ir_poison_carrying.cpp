@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Bob Jansen
+
 // Unit tests for the forward poison pass (`ir::mark_poison_carrying`): what
 // it collects where, read off the marked plan.
 

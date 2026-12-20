@@ -1115,6 +1115,84 @@ extern "C" SEXP ibex_c_session_table_info(SEXP session_sexp, SEXP name_sexp) {
     return *info;
 }
 
+extern "C" SEXP ibex_c_session_erase(SEXP session_sexp, SEXP name_sexp) {
+    auto session = session_from_sexp(session_sexp);
+    auto name = scalar_string(name_sexp, "'name'");
+    if (session.has_value() && name.has_value()) {
+        static_cast<void>((*session)->repl->erase(*name));
+    }
+    return R_NilValue;
+}
+
+namespace {
+
+struct JoinRepeats {
+    std::int64_t left = 0;
+    std::int64_t right = 0;
+};
+
+auto join_repeats(RSession& session, const std::string& binding, const std::string& left_name,
+                  const std::string& right_name, bool both)
+    -> std::expected<JoinRepeats, std::string> {
+    auto table = session.repl->table_binding(binding);
+    if (!table.has_value()) {
+        return std::unexpected(table.error());
+    }
+    const auto* left_entry = table->find_entry(left_name);
+    const auto* right_entry = table->find_entry(right_name);
+    using Positions = ibex::Column<std::int64_t>;
+    const auto* left = left_entry ? std::get_if<Positions>(left_entry->column.get()) : nullptr;
+    const auto* right = right_entry ? std::get_if<Positions>(right_entry->column.get()) : nullptr;
+    if (left == nullptr || right == nullptr) {
+        return std::unexpected("Missing Int64 row positions in a materialized left join");
+    }
+
+    // Observed pairs arrive ordered by left position, then by right position.
+    // The positions are one-based; 0 means no repeated row on that side.
+    JoinRepeats repeats;
+    std::int64_t previous_left = 0;
+    robin_hood::unordered_flat_set<std::int64_t> seen_right;
+    for (std::size_t row = 0; row < table->rows(); ++row) {
+        if (ibex::runtime::is_null(*right_entry, row)) {
+            continue;
+        }
+        const auto left_row = (*left)[row];
+        if (repeats.left == 0 && left_row == previous_left) {
+            repeats.left = left_row;
+        }
+        previous_left = left_row;
+        if (both && repeats.right == 0 && !seen_right.insert((*right)[row]).second) {
+            repeats.right = (*right)[row];
+        }
+        if (repeats.left != 0 && (!both || repeats.right != 0)) {
+            break;
+        }
+    }
+    return repeats;
+}
+
+}  // namespace
+
+extern "C" SEXP ibex_c_session_join_repeats(SEXP session_sexp, SEXP name_sexp, SEXP left_sexp,
+                                            SEXP right_sexp, SEXP both_sexp) {
+    auto session = session_from_sexp(session_sexp);
+    auto name = scalar_string(name_sexp, "'name'");
+    auto left = scalar_string(left_sexp, "'left'");
+    auto right = scalar_string(right_sexp, "'right'");
+    if (!session.has_value() || !name.has_value() || !left.has_value() || !right.has_value()) {
+        Rf_error("Invalid join diagnostics arguments");
+    }
+    auto repeats = join_repeats(**session, *name, *left, *right, Rf_asLogical(both_sexp) == TRUE);
+    if (!repeats.has_value()) {
+        Rf_error("%s", repeats.error().c_str());
+    }
+    SEXP out = PROTECT(Rf_allocVector(REALSXP, 2));
+    REAL(out)[0] = static_cast<double>(repeats->left);
+    REAL(out)[1] = static_cast<double>(repeats->right);
+    UNPROTECT(1);
+    return out;
+}
+
 /// Infer the schema of a rendered lazy-plan query without executing it.
 ///
 namespace {

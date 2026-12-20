@@ -90,6 +90,8 @@ with local dplyr, including duplicate pairs, null keys, renamed groups, empty
 inputs, and unmatched rows. Default equality `left_join()` now also executes
 natively when the right keys are provably unique. Tests cover local composite
 keys, lazy uniqueness from distinct and grouped summaries, and invalidation
-when a later mutate overwrites a key. Unproven default joins use local dplyr
-to preserve its warning. Other relationships and match selection remain
-follow-ups.
+when a later mutate overwrites a key. Default joins with unknown right-key
+uniqueness now reuse the ordered native pairs to report dplyr match warnings
+at execution. Tests cover both warning modes, disconnected duplicate matches,
+missing keys, pruned results, branch reuse, and cleanup when warning handling
+stops execution. Other relationships and match selection remain follow-ups.

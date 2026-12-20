@@ -4,6 +4,7 @@
 ibex_dplyr_state <- new.env(parent = emptyenv())
 ibex_dplyr_state$binding_id <- 0L
 ibex_dplyr_state$capture_id <- 0
+ibex_dplyr_state$join_id <- 0
 ibex_dplyr_state$default_session <- NULL
 
 ibex_quote_identifier <- function(name) {
@@ -395,7 +396,7 @@ ibex_plan_names <- function(x) {
     names
 }
 
-ibex_compile_plan <- function(x, redact = FALSE) {
+ibex_compile_plan <- function(x, redact = FALSE, observe = NULL) {
     scalars <- x$captured_scalars
     ids <- names(scalars)
     bindings <- character(length(ids))
@@ -404,15 +405,16 @@ ibex_compile_plan <- function(x, redact = FALSE) {
         candidates <- sprintf("__ibex_dplyr_scalar_%04d", seq_len(length(ids) + length(occupied)))
         bindings <- head(setdiff(candidates, occupied), length(ids))
     }
-    code <- ibex_render_steps(x, stats::setNames(bindings, ids), redact)
-    list(code = code, scalars = stats::setNames(scalars, bindings))
+    bound <- stats::setNames(scalars, bindings)
+    code <- ibex_render_steps(x, stats::setNames(bindings, ids), redact, observe, bound)
+    list(code = code, scalars = bound)
 }
 
 ibex_render_window <- function(window) {
     paste0("window ", window$duration, if (isTRUE(window$aligned)) " aligned" else "")
 }
 
-ibex_render_steps <- function(x, captures, redact) {
+ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NULL) {
     ibex_assert_live(x)
     if (!is.null(x$pending_window)) {
         rlang::abort("window() must be followed by mutate() or summarise() before execution.",
@@ -457,7 +459,7 @@ ibex_render_steps <- function(x, captures, redact) {
             distinct = paste0(code, "[distinct { ", paste(vapply(step$names, ibex_quote_identifier, character(1)), collapse = ", "), " }]"),
             join = paste0(
                 "(", code, ibex_join_operator(step$join_kind),
-                sub(";$", "", ibex_render_steps(step$right, captures, redact)),
+                sub(";$", "", ibex_render_steps(step$right, captures, redact, observe, scalars)),
                 # A cross join has no keys, and Ibex has no spelling for an
                 # empty `on`. Every other kind carries at least one.
                 if (length(step$keys)) {
@@ -493,6 +495,9 @@ ibex_render_steps <- function(x, captures, redact) {
             ),
             rlang::abort(paste0("Unknown ibex lazy-plan step: ", step$kind))
         )
+        if (!is.null(observe) && !is.null(step$join_diagnostic)) {
+            code <- observe(code, step$join_diagnostic, scalars)
+        }
     }
     paste0(code, ";")
 }
@@ -607,6 +612,51 @@ ibex_collect_reusing <- function(x, reusable, format) {
     tibble::as_tibble(columns)
 }
 
+ibex_warn_join_repeats <- function(rows, both) {
+    if (rows[[1L]] == 0 || (both && rows[[2L]] == 0)) return(invisible(NULL))
+    if (both) {
+        message <- c(
+            "Detected an unexpected many-to-many relationship between `x` and `y`.",
+            i = sprintf("Row %.0f of `x` matches multiple rows in `y`.", rows[[1L]]),
+            i = sprintf("Row %.0f of `y` matches multiple rows in `x`.", rows[[2L]]),
+            i = 'If a many-to-many relationship is expected, set `relationship = "many-to-many"` to silence this warning.'
+        )
+        class <- "dplyr_warning_join_relationship_many_to_many"
+    } else {
+        message <- c(
+            "Each row in `x` is expected to match at most 1 row in `y`.",
+            i = sprintf("Row %.0f of `x` matches multiple rows.", rows[[1L]]),
+            i = 'If multiple matches are expected, set `multiple = "all"` to silence this warning.'
+        )
+        class <- "dplyr_warning_join_matches_multiple"
+    }
+    rlang::warn(message, class = c(class, "dplyr_warning_join", "dplyr_warning"))
+}
+
+# Materialize observed pairs at their join boundary so a downstream filter,
+# projection or slice cannot remove the evidence before the warning is checked.
+# Keep the intermediate in the native session and scan it once for repeats.
+ibex_execute_plan <- function(x, execute) {
+    bindings <- new.env(parent = emptyenv())
+    on.exit({
+        for (binding in as.list(bindings)) .Call(ibex_c_session_erase, x$session, binding)
+    })
+    observe <- function(code, diagnostic, scalars) {
+        binding <- bindings[[diagnostic$id]]
+        if (!is.null(binding)) return(binding)
+        binding <- ibex_new_binding_name(x$session, "observed_join")
+        bindings[[diagnostic$id]] <- binding
+        session_eval(x$session, paste0("let ", binding, " = collect(", code, ");"),
+                     scalars = if (length(scalars)) scalars else NULL)
+        rows <- .Call(ibex_c_session_join_repeats, x$session, binding,
+                      diagnostic$positions[[1L]], diagnostic$positions[[2L]], diagnostic$both)
+        ibex_warn_join_repeats(rows, diagnostic$both)
+        binding
+    }
+    query <- ibex_compile_plan(x, observe = observe)
+    execute(query, length(bindings) > 0L)
+}
+
 collect.ibex_tbl <- function(x, ..., format = c("tibble", "data.frame", "nanoarrow")) {
     format <- match.arg(format)
     ibex_assert_live(x)
@@ -617,14 +667,13 @@ collect.ibex_tbl <- function(x, ..., format = c("tibble", "data.frame", "nanoarr
         }
     }
     native_format <- if (identical(format, "nanoarrow")) "nanoarrow" else "data.frame"
-    query <- ibex_compile_plan(x)
     result <- tryCatch(
-        session_eval(
+        ibex_execute_plan(x, function(query, observed) session_eval(
             x$session,
             query$code,
             scalars = if (length(query$scalars)) query$scalars else NULL,
             format = native_format
-        ),
+        )),
         error = function(e) {
             rlang::abort("Ibex failed while executing a lazy dplyr query.", parent = e, class = "ibex_execution_error")
         }
@@ -641,12 +690,12 @@ collect.ibex_tbl <- function(x, ..., format = c("tibble", "data.frame", "nanoarr
 compute.ibex_tbl <- function(x, name = NULL, temporary = TRUE, ...) {
     ibex_assert_live(x)
     binding <- ibex_new_binding_name(x$session, "compute")
-    query <- ibex_compile_plan(x)
-    session_eval(
-        x$session,
-        paste0("let ", binding, " = ", sub(";$", "", query$code), ";"),
-        scalars = if (length(query$scalars)) query$scalars else NULL
-    )
+    ibex_execute_plan(x, function(query, observed) {
+        code <- sub(";$", "", query$code)
+        if (observed) code <- paste0("collect(", code, ")")
+        session_eval(x$session, paste0("let ", binding, " = ", code, ";"),
+                     scalars = if (length(query$scalars)) query$scalars else NULL)
+    })
     info <- ibex_table_info(x$session, binding)
     new_ibex_tbl(
         session = x$session,
@@ -1750,7 +1799,7 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
 }
 
 ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
-                             na_matches, multiple, unmatched, relationship) {
+                             na_matches, multiple, unmatched, relationship, multiple_default = TRUE) {
     many_to_many <- identical(relationship, "many-to-many")
     default_left <- identical(kind, "left") && is.null(relationship) && inherits(by, "dplyr_join_by")
     ordered_join <- many_to_many || default_left
@@ -1845,15 +1894,13 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     step_suffix <- if (length(overlap)) suffix else NULL
     groups <- if (filtering) x$groups else character()
     positions <- character()
+    diagnostic <- NULL
     if (ordered_join) {
         key_types <- x$schema$types[match(left_keys, x$schema$names)]
         right_types <- y$schema$types[match(right_keys, y$schema$names)]
         if (!identical(unname(key_types), unname(right_types)) ||
             !all(key_types %in% c("Int64", "Float64", "Bool", "String"))) {
             ibex_unsupported("Ordered native joins require matching primitive key types.")
-        }
-        if (default_left && !ibex_join_unique_right(y, right_keys, host_right, null_match)) {
-            ibex_unsupported("Default native left_join(join_by()) requires unique right keys.")
         }
         if (!is.character(suffix) || length(suffix) != 2L || anyNA(suffix)) {
             ibex_unsupported("Native joins require two character suffixes.")
@@ -1867,9 +1914,17 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         groups <- intersect(x$groups, c(output$left, setdiff(output$right, right_keys[mapped])))
         occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y), output$left, output$right))
         candidates <- sprintf("__ibex_join_row_%04d", seq_len(length(occupied) + 2L))
-        positions <- head(setdiff(candidates, occupied), if (default_left) 1L else 2L)
+        modern_warning <- utils::packageVersion("dplyr") >= "1.1.1"
+        unique_right <- default_left && ibex_join_unique_right(y, right_keys, host_right, null_match)
+        observe <- default_left && !unique_right && (modern_warning || multiple_default)
+        positions <- head(setdiff(candidates, occupied), if (unique_right) 1L else 2L)
         x <- ibex_join_add_position(x, positions[[1L]])
-        if (!default_left) y <- ibex_join_add_position(y, positions[[2L]])
+        if (length(positions) == 2L) y <- ibex_join_add_position(y, positions[[2L]])
+        if (observe) {
+            ibex_dplyr_state$join_id <- ibex_dplyr_state$join_id + 1
+            diagnostic <- list(id = as.character(ibex_dplyr_state$join_id),
+                               positions = positions, both = modern_warning)
+        }
     }
     schema <- if (filtering) {
         # The left columns, unchanged. Only the row count is unknown, and
@@ -1890,7 +1945,8 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         # Null left positions sort last, so unmatched right rows follow all
         # left rows and keep their original right encounter order.
         joined <- ibex_append_step(joined, list(kind = "order", names = positions,
-                                               descending = rep(FALSE, length(positions))))
+                                               descending = rep(FALSE, length(positions)),
+                                               join_diagnostic = diagnostic))
         joined$time_index <- NULL
     }
     if (!length(positions) && (!any(mapped) || filtering)) return(joined)
@@ -1953,7 +2009,8 @@ left_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", "
     ibex_with_fallback(x, "left_join", function() {
         ibex_native_join(x, y, "left", by, copy, suffix, ..., keep = keep,
                          na_matches = na_matches, multiple = multiple,
-                         unmatched = unmatched, relationship = relationship)
+                         unmatched = unmatched, relationship = relationship,
+                         multiple_default = is.null(replay_multiple))
     }, function(local) {
         rlang::inject(ibex_replay_join(dplyr::left_join, local, y, by = by, copy = copy,
                                      suffix = suffix, ..., keep = keep, na_matches = na_matches,

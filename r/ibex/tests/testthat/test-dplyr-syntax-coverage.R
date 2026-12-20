@@ -8,6 +8,15 @@ compare_native_syntax <- function(input, run, query, convert = identity) {
     expect_identical(dplyr::collect(lazy), expected)
 }
 
+capture_join_warnings <- function(expr) {
+    messages <- character()
+    value <- withCallingHandlers(expr, dplyr_warning_join = function(warning) {
+        messages <<- c(messages, gsub("[[:space:]]+", " ", conditionMessage(warning)))
+        invokeRestart("muffleWarning")
+    })
+    list(value = value, messages = messages)
+}
+
 test_that("reducers use the R empty and all-missing defaults for doubles", {
     for (x in list(numeric(), c(NA_real_, NaN), c(NA_real_, NaN, 3, 1))) {
         compare_native_syntax(tibble::tibble(x = x), function(data) {
@@ -118,7 +127,7 @@ test_that("first and last use typed defaults when no values remain", {
     }
 })
 
-test_that("mutating join_by falls back at the boundary with dplyr relationship semantics", {
+test_that("mutating join_by reports implicit multiplicity and honors explicit many-to-many", {
     skip_if(utils::packageVersion("dplyr") < "1.1.4")
     left <- tibble::tibble(key = c("b", "b", "a"), x = c(3, 2, 1))
     right <- tibble::tibble(key = c("b", "b"), y = c(9, 8))
@@ -126,13 +135,11 @@ test_that("mutating join_by falls back at the boundary with dplyr relationship s
     expect_warning(local <- dplyr::left_join(left, right, by = by), "many-to-many")
     expect_no_warning(explicit <- dplyr::left_join(left, right, by = by, relationship = "many-to-many"))
     expect_identical(explicit, local)
-    expect_error(dplyr::left_join(ibex_tbl(left, fallback = "error"), right, by = by),
-                 class = "ibex_translation_error")
-    expect_warning(
-        fallback <- dplyr::left_join(ibex_tbl(left, fallback = "collect"), right, by = by),
-        "many-to-many"
-    )
-    expect_identical(fallback, local)
+    expect_no_warning(lazy <- dplyr::left_join(ibex_tbl(left, fallback = "error"), right, by = by))
+    expect_s3_class(lazy, "ibex_tbl")
+    expect_warning(observed <- dplyr::collect(lazy), "many-to-many",
+                   class = "dplyr_warning_join_relationship_many_to_many")
+    expect_identical(observed, local)
     expect_no_warning(
         native <- dplyr::left_join(ibex_tbl(left, fallback = "error"), right,
                                   by = by, relationship = "many-to-many")
@@ -248,8 +255,11 @@ test_that("default left join_by stays native with unique local composite keys", 
     native <- run(ibex_tbl(left, fallback = "error"), peer, "never")
     expect_s3_class(native, "ibex_tbl")
     expect_identical(dplyr::collect(native), run(left, peer, "never"))
-    expect_error(run(ibex_tbl(left, fallback = "error"), peer, "na"),
-                 class = "ibex_translation_error")
+    native <- run(ibex_tbl(left, fallback = "error"), peer, "na")
+    expect_s3_class(native, "ibex_tbl")
+    observed <- capture_join_warnings(dplyr::collect(native))
+    expected <- capture_join_warnings(run(left, peer, "na"))
+    expect_identical(observed, expected)
 })
 
 test_that("default left join_by uses uniqueness proved by an unevaluated right plan", {
@@ -275,31 +285,83 @@ test_that("default left join_by uses uniqueness proved by an unevaluated right p
     expect_s3_class(native, "ibex_tbl")
     expect_identical(dplyr::collect(native), join_mapped(left, aggregate(right)))
 
-    # Replacing a key after deduplication can invalidate the uniqueness proof.
-    expect_error(join(x, dplyr::mutate(right_branch(y), k = "b")),
-                 "requires unique right keys")
-    expect_error(join_mapped(x, y), "requires unique right keys")
+    # Replacing a key after deduplication invalidates the uniqueness proof.
+    changed <- function(x) dplyr::mutate(right_branch(x), k = "b")
+    for (run in list(
+        function(x, y) join(x, changed(y)),
+        join_mapped
+    )) {
+        native <- run(x, y)
+        expect_s3_class(native, "ibex_tbl")
+        expect_identical(capture_join_warnings(dplyr::collect(native)),
+                         capture_join_warnings(run(left, right)))
+    }
 })
 
-test_that("default left join_by replays dplyr when right uniqueness is unknown", {
-    left <- tibble::tibble(k = c("b", "a"))
-    right <- tibble::tibble(k = c("b", "b"), v = c(1, 2))
-    run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(k))
-    expect_error(run(ibex_tbl(left, fallback = "error")), class = "ibex_translation_error")
-    if (utils::packageVersion("dplyr") == "1.1.0") {
-        expect_warning(expected <- run(left), "matches multiple rows")
-        expect_warning(
-            expect_warning(replayed <- run(ibex_tbl(left, fallback = "warn")),
-                           class = "ibex_fallback_warning"),
-            "matches multiple rows"
-        )
-        expect_identical(replayed, expected)
-        expect_warning(replayed <- run(ibex_tbl(left, fallback = "collect")), "matches multiple rows")
-    } else {
-        expected <- run(left)
-        expect_warning(replayed <- run(ibex_tbl(left, fallback = "warn")), class = "ibex_fallback_warning")
-        expect_identical(replayed, expected)
-        expect_no_warning(replayed <- run(ibex_tbl(left, fallback = "collect")))
+
+test_that("default left join_by diagnoses actual matches at execution", {
+    fixtures <- list(
+        list(x = c("b", "a", "missing"), y = c("b", "b", "z")),
+        list(x = c("b", "b", "a"), y = c("b", "a", "a")),
+        list(x = c("b", "a"), y = c("z", "z")),
+        list(x = c(NA, NA, "a"), y = c(NA, NA, "a")),
+        list(x = character(), y = c("b", "b"))
+    )
+    for (fixture in fixtures) {
+        left <- tibble::tibble(k = fixture$x, row = as.double(seq_along(fixture$x)))
+        right <- tibble::tibble(k = fixture$y, value = as.double(seq_along(fixture$y)))
+        for (matches in c("na", "never")) {
+            run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(k), na_matches = matches)
+            expected <- capture_join_warnings(run(left))
+            expect_no_warning(native <- run(ibex_tbl(left, fallback = "error")))
+            expect_s3_class(native, "ibex_tbl")
+            expect_identical(capture_join_warnings(dplyr::collect(native)), expected)
+        }
     }
-    expect_identical(replayed, expected)
+
+    left <- tibble::tibble(k = c("b", "a", "b"))
+    right <- tibble::tibble(k = c("b", "b", "a"), value = c(1, 2, 3))
+    run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(k), multiple = "all")
+    native <- run(ibex_tbl(left, fallback = "error"))
+    expect_identical(capture_join_warnings(dplyr::collect(native)), capture_join_warnings(run(left)))
+})
+
+test_that("join warnings survive downstream pruning and compute detaches its result", {
+    left <- tibble::tibble(k = c("b", "b", "a"))
+    right <- tibble::tibble(k = c("b", "b", "a"), value = c(1, 2, 3))
+    run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(k))
+    expected <- capture_join_warnings(run(left))
+    query <- run(ibex_tbl(left, fallback = "error"))
+    expect_no_warning(invisible(capture.output(dplyr::show_query(query))))
+    pruned <- query |> dplyr::filter(k == "a") |> dplyr::select(k)
+    expect_identical(capture_join_warnings(dplyr::collect(pruned)),
+                     list(value = tibble::tibble(k = "a"), messages = expected$messages))
+    empty <- dplyr::slice_head(query, n = 0L)
+    expect_identical(capture_join_warnings(dplyr::collect(empty)),
+                     list(value = expected$value[0, ], messages = expected$messages))
+
+    computed <- capture_join_warnings(dplyr::compute(query))
+    expect_identical(computed$messages, expected$messages)
+    expect_no_warning(result <- dplyr::collect(computed$value))
+    expect_identical(result, expected$value)
+
+    # Reusing a branch in the same execution reuses the observed join.
+    reused <- dplyr::semi_join(query, query, by = dplyr::join_by(k))
+    expect_identical(capture_join_warnings(dplyr::collect(reused)), expected)
+})
+
+test_that("join diagnostics release their temporary binding even if a warning stops collection", {
+    left <- tibble::tibble(k = c("b", "b"))
+    right <- tibble::tibble(k = c("b", "b"), v = c(1, 2))
+    x <- ibex_tbl(left, fallback = "error")
+    native <- dplyr::left_join(x, right, by = dplyr::join_by(k))
+    binding <- sprintf("__ibex_dplyr_observed_join_%08d", ibex:::ibex_dplyr_state$binding_id + 1L)
+    expect_error(
+        withCallingHandlers(dplyr::collect(native), dplyr_warning_join = function(warning) {
+            stop("Stopped during join warning")
+        }),
+        "Stopped during join warning"
+    )
+    expect_error(session_table_schema(x$session, binding), "no table binding")
+    expect_length(capture_join_warnings(dplyr::collect(native))$messages, 1L)
 })

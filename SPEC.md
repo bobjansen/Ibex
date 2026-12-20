@@ -6099,8 +6099,9 @@ The native backend covers schema-driven select, rename and relocate, grouped
 mutate and aggregate filters, ungrouped rank filters, constant shifts in
 mutate, grouping, supported reductions, arrange, head, ungrouped tail,
 distinct, count, tally, and equality joins. Filtering joins also accept
-equality-only `join_by()`. A default `left_join()` accepts it when right-key
-uniqueness can be established. Mutating equality joins also accept it when
+equality-only `join_by()`. Default `left_join()` also accepts it and reports
+dplyr's match warnings when `collect()` or `compute()` evaluates the join.
+Mutating equality joins also accept it when
 `relationship = "many-to-many"` is explicit and the keys have matching
 primitive types. That form preserves encounter order and surviving left
 grouping names. `ibex_read_parquet()` is a lazy constructor for local

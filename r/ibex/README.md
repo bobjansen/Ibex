@@ -31,11 +31,11 @@ Grouped `mutate()` can combine columns with group reductions, and grouped
 `filter()` evaluates aggregate predicates against the input to the whole verb.
 An ungrouped filter also accepts supported rank predicates. Native shifts
 accept constant offsets in `mutate()`. Ungrouped `slice_tail()` uses the current
-row order. Filtering joins accept equality `join_by()` conditions, and
-`left_join()` also accepts them when the right keys are unique. Ribex can
-check a local right data frame supplied directly or derive uniqueness from
-supported lazy operations such as `distinct()` and grouped `summarise()`.
-Mutating equality joins with explicit `relationship = "many-to-many"` accept
+row order. Filtering joins and default `left_join()` accept equality
+`join_by()` conditions. If right-key uniqueness is unknown, the left join
+checks its matched pairs for dplyr's multiplicity warning during
+`collect()` or `compute()`. Mutating equality joins with explicit
+`relationship = "many-to-many"` accept
 matching primitive keys. These native forms preserve encounter order and
 grouping columns still present in the result. Each input can carry its own
 scalar captures.

@@ -287,6 +287,46 @@ test_that("median and sd propagate NA per group like R", {
     )
 })
 
+test_that("joins on a unique bound right side order by the left row number alone", {
+    left <- tibble::tibble(id = c(3L, 1L, 2L, 1L, 9L), v = c(30, 10, 20, 11, 90))
+    unique_right <- tibble::tibble(id = c(1L, 2L, 3L), w = c(5, 6, 7))
+    repeated_right <- tibble::tibble(id = c(1L, 1L, 2L), w = c(5, 6, 7))
+    lt <- ibex_tbl(left, fallback = "error")
+    row_numbers <- function(query) {
+        rendered <- paste(capture.output(dplyr::show_query(query)), collapse = "\n")
+        lengths(regmatches(rendered, gregexpr("= cumsum(1)", rendered, fixed = TRUE)))
+    }
+    for (join in list(dplyr::inner_join, dplyr::left_join)) {
+        for (relationship in list("many-to-many", NULL)) {
+            if (is.null(relationship) && !identical(join, dplyr::left_join)) next
+            run <- function(right) {
+                rhs <- ibex_tbl(right, fallback = "error")
+                if (is.null(relationship)) join(lt, rhs, by = "id")
+                else join(lt, rhs, by = "id", relationship = relationship)
+            }
+            unique_query <- run(unique_right)
+            if (!is.null(relationship)) expect_identical(row_numbers(unique_query), 1L)
+            expect_equal(dplyr::collect(unique_query),
+                         if (is.null(relationship)) join(left, unique_right, by = "id")
+                         else join(left, unique_right, by = "id", relationship = relationship))
+            if (!is.null(relationship)) {
+                repeated <- run(repeated_right)
+                expect_identical(row_numbers(repeated), 2L)
+                expect_equal(dplyr::collect(repeated),
+                             join(left, repeated_right, by = "id", relationship = relationship))
+            }
+        }
+    }
+    # Under na_matches = "never" a null key never matches, so only the complete
+    # tuples must be distinct; by default two NAs match each other and repeat.
+    nulls <- tibble::tibble(id = c(1L, NA, NA), w = c(5, 6, 7))
+    expect_identical(row_numbers(dplyr::inner_join(
+        lt, ibex_tbl(nulls, fallback = "error"), by = "id", na_matches = "never",
+        relationship = "many-to-many")), 1L)
+    expect_identical(row_numbers(dplyr::inner_join(
+        lt, ibex_tbl(nulls, fallback = "error"), by = "id", relationship = "many-to-many")), 2L)
+})
+
 test_that("nullable aggregate semantics require explicit na.rm", {
     input <- tibble::tibble(g = c("a", "a"), x = c(1, NA_real_))
 
@@ -961,4 +1001,24 @@ test_that("filtering after a mutate still returns the filtered rows", {
     expect_identical(nrow(collected), 2L)
     expect_identical(collected$v, c(2.5, 3.5))
     expect_identical(collected$w, c(5, 7))
+})
+
+test_that("ordered joins accept Categorical keys and match dplyr", {
+    left <- tibble::tibble(k = c("b", "a", NA, "c", "a", "b"), x = 1:6)
+    right_unique <- tibble::tibble(k = c("a", "b", NA, "d"), y = c(10, 20, 30, 40))
+    right_dup <- tibble::tibble(k = c("a", "b", "a", NA, "b"), y = c(1, 2, 3, 4, 5))
+    for (right in list(right_unique, right_dup)) {
+        l <- ibex_tbl(left, fallback = "error", categorical_strings = TRUE)
+        r <- ibex_tbl(right, fallback = "error", categorical_strings = TRUE)
+        for (na in c("na", "never")) {
+            for (verb in list(dplyr::inner_join, dplyr::left_join)) {
+                got <- dplyr::collect(verb(l, r, by = "k", na_matches = na,
+                                           relationship = "many-to-many"))
+                want <- verb(left, right, by = "k", na_matches = na,
+                             relationship = "many-to-many")
+                got$k <- as.character(got$k)
+                expect_equal(as.data.frame(got), as.data.frame(want), ignore_attr = TRUE)
+            }
+        }
+    }
 })

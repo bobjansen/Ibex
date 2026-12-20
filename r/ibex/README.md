@@ -37,7 +37,7 @@ Filtering joins and default `left_join()` accept equality `join_by()` conditions
 checks its matched pairs for dplyr's multiplicity warning during
 `collect()` or `compute()`. Mutating equality joins with explicit
 `relationship = "many-to-many"` accept
-matching primitive keys. Inner and left equality joins also support
+matching primitive or Categorical keys. Inner and left equality joins also support
 `multiple = "first"` and `"last"` in the right input's encounter order.
 Inner and left joins also support numeric and temporal inequalities and
 directional `closest()` with all best-key ties. Eligible non-null integer,

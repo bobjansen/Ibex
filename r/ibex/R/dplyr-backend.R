@@ -124,6 +124,11 @@ new_ibex_tbl <- function(session, source, schema, generation, steps = list(), gr
             captured_scalars = captured_scalars,
             fallback_policy = fallback_policy,
             host_bound = FALSE,
+            # Key-uniqueness answers for this binding, filled by
+            # `ibex_source_keys_unique`. One environment per `new_ibex_tbl`
+            # call, so it never outlives the binding it describes; derived
+            # tables copy the reference and share the answers.
+            unique_cache = new.env(parent = emptyenv()),
             generation = generation,
             display_name = display_name %||% source
         ),
@@ -906,6 +911,14 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         code <- if (null_matches) ibex_fragment("(", null, " || ", matches, ")") else
             ibex_fragment("(!", null, " && (", matches, "))")
         return(ibex_expr_result(code, "Bool", FALSE, value$aggregate, value$refs,
+                                value$rank, value$ordered))
+    }
+
+    if (identical(operator, "^") && length(expr) == 3L &&
+        identical(expr[[3]], 2)) {
+        value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
+        return(ibex_expr_result(ibex_fragment("(", value$code, " * ", value$code, ")"),
+                                value$type, value$nullable, value$aggregate, value$refs,
                                 value$rank, value$ordered))
     }
 
@@ -2013,7 +2026,7 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
 
     # Inspect only a data frame supplied to this join. Its values are the ones
     # just bound into the session, even for an R object mutable by reference.
-    if (is.null(host)) return(FALSE)
+    if (is.null(host)) return(ibex_source_keys_unique(x, keys, null_match))
     columns <- unclass(host)[keys]
     primitive <- vapply(columns, function(column) {
         is.atomic(column) && !is.object(column) && is.null(dim(column)) &&
@@ -2023,6 +2036,36 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
     data <- as.data.frame(columns, optional = TRUE)
     if (null_match == "never") data <- data[stats::complete.cases(data), , drop = FALSE]
     dplyr::n_distinct(data) == nrow(data)
+}
+
+# Whether the keys, named as the bound source names them, hold no repeated
+# tuple in the source binding itself. Asked of Ibex once per binding and key
+# set: a table bound from R is a snapshot, so the answer cannot go stale, and
+# the join that needs it is otherwise forced to rebuild dplyr's match order with
+# a second row number and a two-key sort of the whole result.
+#
+# Under `null_match = "never"` a tuple with a null never matches, so only the
+# complete tuples have to be distinct.
+ibex_source_keys_unique <- function(x, keys, null_match) {
+    cache <- x$unique_cache
+    if (is.null(cache) || !length(keys) || !all(keys %in% x$source_names)) return(FALSE)
+    id <- paste(c(null_match, keys), collapse = "\r")
+    known <- cache[[id]]
+    if (!is.null(known)) return(known)
+    quoted <- vapply(keys, ibex_quote_identifier, character(1))
+    base <- x$source
+    if (identical(null_match, "never")) {
+        base <- paste0(base, "[filter ", paste0("!is_null(", quoted, ")", collapse = " && "), "]")
+    }
+    count <- function(code) {
+        as.numeric(session_eval(x$session, paste0(code, "[select { n = count() }];"))$n[[1L]])
+    }
+    answer <- tryCatch(
+        count(base) == count(paste0(base, "[distinct { ", paste(quoted, collapse = ", "), " }]")),
+        error = function(e) FALSE
+    )
+    cache[[id]] <- answer
+    answer
 }
 
 ibex_join_diagnostic <- function(positions, both) {
@@ -2222,7 +2265,13 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         (!is.null(relationship) && !many_to_many)) {
         ibex_unsupported("Native joins require equality keys and supported join options.")
     }
-    host_right <- if (default_left && inherits(y, "data.frame")) y else NULL
+    # With a right side that holds each key tuple once, a left row has at most
+    # one match, so the left row number alone fixes dplyr's output order. That
+    # holds for any inner or left join that reconstructs the order (an explicit
+    # `relationship = "many-to-many"` included); right and full joins also emit
+    # unmatched right rows and still need the right encounter order.
+    unique_right_applies <- kind %in% c("inner", "left") && (default_left || many_to_many)
+    host_right <- if (unique_right_applies && inherits(y, "data.frame")) y else NULL
     if (!inherits(y, "ibex_tbl")) y <- ibex_tbl(y, session = x$session, fallback = x$fallback_policy)
     if (!identical(x$session, y$session)) ibex_unsupported("Native joins require both inputs to use the same Ibex session.")
     join_scalars <- c(x$captured_scalars, y$captured_scalars)
@@ -2310,7 +2359,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         key_types <- x$schema$types[match(left_keys, x$schema$names)]
         right_types <- y$schema$types[match(right_keys, y$schema$names)]
         if (!identical(unname(key_types), unname(right_types)) ||
-            !all(key_types %in% c("Int64", "Float64", "Bool", "String"))) {
+            !all(key_types %in% c("Int64", "Float64", "Bool", "String", "Categorical"))) {
             ibex_unsupported("Ordered native joins require matching primitive key types.")
         }
         if (!is.character(suffix) || length(suffix) != 2L || anyNA(suffix)) {
@@ -2326,7 +2375,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y), output$left, output$right))
         candidates <- sprintf("__ibex_join_row_%04d", seq_len(length(occupied) + 2L))
         modern_warning <- utils::packageVersion("dplyr") >= "1.1.1"
-        unique_right <- default_left && ibex_join_unique_right(y, right_keys, host_right, null_match)
+        unique_right <- unique_right_applies && ibex_join_unique_right(y, right_keys, host_right, null_match)
         observe <- default_left && !unique_right && (modern_warning || multiple_default)
         positions <- head(setdiff(candidates, occupied), if (unique_right) 1L else 2L)
         x <- ibex_join_add_int(x, positions[[1L]])

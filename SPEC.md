@@ -45,16 +45,24 @@ trades[{ symbol, price }] // trades[select { symbol, price }]
 
 ### 1.2 Clause Ordering
 
-Clause order within a block is **semantically insignificant**. The compiler
-normalizes all blocks to the canonical evaluation order:
+Clause order within a block is **semantically insignificant**. For a legal
+combination of clauses (Section 5.2), the stages below run in this order.
 
-1. `filter` — row selection (relational σ)
-2. `by` — grouping key computation
-3. `select`, `update`, or `distinct` — column projection / mutation (relational π or ε)
-4. `rename` — column renaming (relational ρ)
-5. `order` — row ordering (relational τ)
-6. `window` — temporal windowing (relational ω)
-7. `head` / `tail` — keep the first / last `n` rows (globally or per group)
+1. `filter` reads the input columns and restricts the rows.
+2. `rename` changes the names visible to subsequent stages.
+3. `select`, `distinct`, or `update` reads the surviving columns under those
+   names and produces the next schema. A `by` clause supplies grouping keys to
+   the stage it groups.
+4. `order` sorts the rows using the columns available at this stage. With
+   `resample`, the sort instead runs on the emitted bars.
+5. `window`, `resample`, `melt`, `dcast`, matrix clauses and `model` run at
+   their respective stages, in that order. When `select` specifies a rolling
+   or resample result, or supplies columns to `melt` or `dcast`, the consuming
+   stage interprets that list as part of its own operation.
+6. `head` or `tail` limits the final rows, using the final row order and,
+   when grouped, the applicable `by` keys.
+
+A standalone `map { ... }` block has one stage.
 
 The following two expressions are equivalent:
 
@@ -357,13 +365,16 @@ storage.
 |------------|------------------------------|---------------|
 | 1          | `\|\|`                       | Left          |
 | 2          | `&&`                         | Left          |
-| 3          | `==`  `!=`                   | None          |
-| 4          | `<`  `<=`  `>`  `>=`         | None          |
+| 3          | `==`  `!=`                   | Left          |
+| 4          | `<`  `<=`  `>`  `>=`         | Left          |
 | 5          | `+`  `-`                     | Left          |
 | 6          | `*`  `/`  `%`                | Left          |
 
-Non-associative operators cannot be chained: `a < b < c` is a parse error.
-Use `a < b && b < c`.
+Equality and relational chains associate left. For example,
+`a < b < c` means `(a < b) < c`, with the usual type checks on both
+comparisons. Use `a < b && b < c` to test an interval. A trailing `is null`
+or `is not null` applies to the whole relational expression and binds more
+tightly than equality (Section 3.5).
 
 Arithmetic operators are defined for numeric operands. `Date - Date` is also
 defined and returns an `Int64` day delta, which is useful with `lag`/`lead` for
@@ -383,8 +394,9 @@ calendar-adjacent row checks.
 
 | Form          | Meaning              |
 |---------------|----------------------|
-| `expr(args)`  | Function call        |
+| `name(args)`  | Function call        |
 | `expr[clauses]` | DataFrame block   |
+| `expr as schema` | Schema ascription |
 
 Postfix operators bind tighter than all prefix and infix operators.
 Join expressions (`A join B on key`, etc.) have **lower precedence** than all
@@ -604,14 +616,16 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
   listed above. A `filter` followed by `head n` (`tail n`) collects a row
   whose predicate is poisoned only when it would be among the `n` rows
   taken, fused or not, even when a later operator would drop it.
-- **Plan rewrites.** Merging filters, moving a filter below an `update` or a
-  join, and fusing it with `head`/`tail` never change whether a query fails.
-  A `panic` whose poison is collected where it is computed (an extern
-  call's argument) fails for every row that reaches it, and the same rows
-  reach it in every plan: no filter and no key restriction is moved below
-  an `update` that collects one. A `panic` whose poison is carried needs no
-  such care: the rows a filter drops take their poison with them, below the
-  `update` or above it. Where an operator collects
+- **Plan rewrites.** An optimization must preserve the result and whether the
+  query fails. Moving a filter must preserve the dependencies of surviving
+  results and the poison observed at collection points. For a pure row-local
+  update, removing a row can remove the poison carried only by that row.
+  Aggregates, ordered calls, windows and joins can carry poison from a
+  discarded row to a surviving result. For example,
+  `t[update { s = sum(case { x == 2 => panic("x is 2"), else => x }) }][filter x == 3]`
+  fails if both rows exist. Moving the filter before the update would remove
+  a row the surviving sum reads. Fusing a filter with `head` or `tail` must
+  preserve which poisoned rows the limit collects. Where an operator collects
   a column is decided by that operator alone, never by what consumes its
   result: a column a later operator reads (a key, a join predicate's
   column, a `filter`'s) is collected where that operator reads it, so a
@@ -805,6 +819,12 @@ null, as for `%`, and `floordiv(min, -1)` wraps to `min`. (`//` itself is not an
 operator: it starts a comment.) These rules hold
 identically on every evaluation path, including aggregate-broadcast
 expressions such as `sum(x*x) / sum(x)`.
+
+Ordinary integer `+`, `-`, `*` and unary negation produce `Int64`,
+including for `Int32` operands. When the mathematical result fits, that is
+the result. Overflow behavior is unspecified. The same limit applies to integer
+accumulation in `sum`, `sum_or_null`, `cumsum` and `cumprod`. The specific
+`floordiv` and remainder edge cases above have defined results.
 
 Decimal result types are fixed statically from the operand types
 (`Decimal(p1, s1)` and `Decimal(p2, s2)`; an `Int64` operand counts as
@@ -1355,6 +1375,7 @@ statement       = let_stmt
                 | extern_decl
                 | namespace_decl
                 | using_decl
+                | import_decl
                 | expr_stmt ;
 
 (* Section 11.7. "namespace" and "using" are contextual: keywords only at the
@@ -1363,6 +1384,7 @@ qualified_name  = IDENT { "::" IDENT } ;
 namespace_decl  = "namespace" qualified_name "{"
                   { fn_decl | extern_decl | namespace_decl } "}" ;
 using_decl      = "using" qualified_name ";" ;
+import_decl     = "import" ( STRING_LIT | IDENT ) ";" ;
 
 let_stmt        = "let" [ "mut" ] IDENT [ ":" type ] "=" expr ";" ;
 assign_stmt     = IDENT "=" expr ";" ;
@@ -1385,15 +1407,17 @@ type            = scalar_type
                                                 and extern fn signatures only *)
 
 scalar_type     = "Int" | "Int32" | "Int64" | "Float32" | "Float64"
-                | "Bool"  | "String" | "Date" | "Timestamp" ;
+                | "Bool"  | "String" | "Date" | "Timestamp"
+                | "Decimal" "(" INT_LIT "," INT_LIT ")" ;
 
 type_ctor       = "Series" | "DataFrame" | "TimeFrame" ;
 
 type_arg        = scalar_type
                 | schema_type ;
 
-schema_type     = "{" schema_field { "," schema_field } [ "," ] "}" ;
-schema_field    = IDENT ":" scalar_type ;
+schema_type     = "{" [ "*" | schema_field { "," schema_field } [ "," [ "*" ] ] ] "}" ;
+schema_field    = col_name ":" scalar_type [ "?" ] ;
+table_type      = ( "DataFrame" | "TimeFrame" ) [ "<" schema_type ">" ] ;
 
 (* --- Expressions --- *)
 
@@ -1401,22 +1425,22 @@ expr            = primary
                 | unary_op expr
                 | expr binary_op expr
                 | expr "[" clause_list "]"
-                | expr "join" expr "on" join_keys [ join_suffix ] [ join_nulls ] [ join_expect ] [ join_take ]
-                | expr "left" "join" expr "on" join_keys [ join_suffix ] [ join_nulls ] [ join_expect ] [ join_take ]
-                | expr "right" "join" expr "on" join_keys [ join_suffix ] [ join_nulls ] [ join_expect ] [ join_take ]
-                | expr "outer" "join" expr "on" join_keys [ join_suffix ] [ join_nulls ] [ join_expect ] [ join_take ]
-                | expr "asof" "join" expr "on" join_keys [ join_suffix ] [ join_nulls ] [ join_expect ] [ join_take ]
+                | expr "as" ( table_type | schema_type )
+                | expr "is" [ "not" ] "null"
+                | expr pair_join expr "on" join_keys join_options [ join_take ]
+                | expr membership_join expr "on" join_keys join_options
+                | expr time_join expr "on" join_keys [ "strict" ] join_options [ join_take ]
                 | expr "cross" "join" expr [ join_suffix ]
-                | expr "join" expr "on" expr [ join_suffix ]
-                | expr "left" "join" expr "on" expr [ join_suffix ]
-                | expr "right" "join" expr "on" expr [ join_suffix ]
-                | expr "outer" "join" expr "on" expr [ join_suffix ]
-                | expr "semi" "join" expr "on" expr [ join_suffix ]
-                | expr "anti" "join" expr "on" expr [ join_suffix ] ;
+                | expr ( pair_join | membership_join ) expr "on" expr [ join_suffix ] ;
+
+pair_join       = [ "left" | "right" | "outer" ] "join" ;
+membership_join = ( "semi" | "anti" ) "join" ;
+time_join       = [ "forward" ] "asof" "join" | "nearest" "join" ;
+join_options    = [ join_suffix ] [ join_nulls ] [ join_expect ] ;
 
 (* Collision renaming — Section 5.6. Both suffixes are always named; an empty
    string leaves that side alone, and two empty strings are rejected. *)
-join_suffix     = "suffix" "{" STRING "," STRING [ "," ] "}" ;
+join_suffix     = "suffix" "{" STRING_LIT "," STRING_LIT [ "," ] "}" ;
 
 (* Null key matching — Section 5.6. Governs equijoin keys, so it is available
    only on the `on join_keys` forms; on a cross join or a pure predicate join
@@ -1426,7 +1450,7 @@ join_nulls      = "nulls" ( "equal" | "never" ) ;
 
 (* Declared cardinality — Section 5.6. The left term is how many LEFT rows may
    match one right row, the right term how many RIGHT rows may match one left
-   row. Checked against the emitted pairs, so it applies to every join kind.
+   row. Section 5.6 defines which matches are counted.
    `expect`, `n` and the sides are matched in this position only and are not
    reserved words. *)
 join_expect     = "expect" multiplicity ":" multiplicity ;
@@ -1442,6 +1466,8 @@ primary         = IDENT [ "(" [ arg_list ] ")" ]
                 | [ "::" ] qualified_name "(" [ arg_list ] ")"  (* Section 11.7 *)
                 | IDENT "::" IDENT                 (* enum member, Section 3.7 *)
                 | "Table" "{" [ table_col_def { "," table_col_def } [ "," ] ] "}"
+                | QUOTED_IDENT
+                | stream_expr
                 | case_expr
                 | panic_expr                     (* Section 2.7 *)
                 | "^" IDENT                      (* scope escape *)
@@ -1449,7 +1475,7 @@ primary         = IDENT [ "(" [ arg_list ] ")" ]
                 | join_side_ref
                 | literal
                 | array_lit
-                | schema_lit
+                | "{" expr "}"
                 | "(" expr ")" ;
 
 (* Correlated scalar subquery — Section 5.7. The subquery is the one-argument
@@ -1481,14 +1507,16 @@ case_expr       = "case" [ expr ] "{" [ case_match { "," case_match } "," ]
                   "else" "=>" expr [ "," ] "}" ;
 case_match      = expr "=>" expr ;
 
-panic_expr      = "panic" "(" STRING ")" ;    (* Section 2.7 *)
+panic_expr      = "panic" "(" STRING_LIT ")" ;    (* Section 2.7 *)
 
 arg_list        = arg { "," arg } [ "," ] ;
 
 arg             = expr
                 | IDENT "=" expr ;    (* named argument *)
 
-schema_lit      = "{" schema_field { "," schema_field } [ "," ] "}" ;
+stream_expr     = "Stream" "{" stream_field { "," stream_field } [ "," ] "}" ;
+stream_field    = ( "source" | "sink" ) "=" expr
+                | "transform" "=" "[" clause_list "]" ;
 
 (* --- Block Clauses --- *)
 
@@ -1499,11 +1527,14 @@ clause          = filter_clause
                 | implicit_select_clause
                 | distinct_clause
                 | update_clause
+                | rename_clause
+                | map_clause
                 | order_clause
                 | head_clause
                 | tail_clause
                 | by_clause
                 | window_clause
+                | resample_clause
                 | melt_clause
                 | dcast_clause
                 | cov_clause
@@ -1517,31 +1548,32 @@ select_clause   = "select" field_or_list ;
 
 implicit_select_clause = field_or_list ;
 
-distinct_clause = "distinct" field_or_list ;
-
-update_clause   = [ guard ] "update" field_or_list ;
+distinct_clause = "distinct" plain_fields ;
+rename_clause   = "rename" plain_fields ;
+map_clause      = "map" "{" assignment { "," assignment } [ "," ] "}" ;
 
 guard           = "where" expr ;   (* row guard: scopes the update to matching rows *)
 
 order_clause    = "order"
                 | "order" order_keys ;
 
-head_clause     = "head" INT_LIT ;
-tail_clause     = "tail" INT_LIT ;
+head_clause     = "head" expr ;
+tail_clause     = "tail" expr ;
 
 order_keys      = order_key
-                | "{" order_key { "," order_key } [ "," ] "}" ;
+                | "{" [ order_key { "," order_key } [ "," ] ] "}" ;
 
-order_key       = IDENT [ "asc" | "desc" ] ;
+order_key       = col_name [ "asc" | "desc" | "asc_nulls_first" | "desc_nulls_first" ] ;
 
-by_clause       = "by" IDENT
-                | "by" "{" field_list "}" ;
+by_clause       = "by" col_name
+                | "by" "{" field { "," field } [ "," ] "}" ;
 
 window_clause   = "window" DURATION_LIT [ "aligned" ] ;
+resample_clause = "resample" DURATION_LIT [ "aligned" ] ;
 
-melt_clause     = "melt" field_or_list ;
+melt_clause     = "melt" plain_fields ;
 
-dcast_clause    = "dcast" IDENT ;
+dcast_clause    = "dcast" col_name ;
 
 cov_clause      = "cov" ;
 
@@ -1551,7 +1583,7 @@ transpose_clause = "transpose" ;
 
 model_clause    = "model" "{" formula { "," model_param } [ "," ] "}" ;
 
-formula         = IDENT "~" formula_rhs ;
+formula         = [ col_name ] "~" formula_rhs ;
 
 formula_rhs     = formula_terms ;
 
@@ -1566,16 +1598,15 @@ formula_term    = IDENT { ":" IDENT }
 
 model_param     = IDENT "=" expr ;
 
-field_or_list   = field
-                | "{" field_list "}" ;
-
+field_or_list   = field | "{" [ field_list ] "}" ;
+plain_fields    = field | "{" field { "," field } [ "," ] "}" ;
 field_list      = field_item { "," field_item } [ "," ] ;
 
-field_item      = field
-                | tuple_field ;
-
-field           = col_name "=" expr
-                | col_name ;
+field_item      = field | tuple_field | map_field ;
+field           = assignment | col_name ;
+assignment      = col_name "=" expr ;
+map_field       = "map" map_binding { "," map_binding } [ guard ] "=>" assignment ;
+map_binding     = ( IDENT | "(" IDENT "," IDENT [ "," ] ")" ) "in" IDENT ;
 
 tuple_field     = "(" col_name { "," col_name } [ "," ] ")" "=" expr ;
 
@@ -1583,9 +1614,6 @@ col_name        = IDENT | QUOTED_IDENT ;
 
 update_clause   = [ guard ] "update" field_or_list
                 | [ guard ] "update" "=" expr ;      (* merge-all form *)
-                                                     (* guard = "where" expr; scopes the
-                                                        update to matching rows, leaving
-                                                        the rest unchanged *)
 
 join_keys       = IDENT
                 | "{" join_key { "," join_key } [ "," ] "}" ;
@@ -1630,12 +1658,11 @@ binary_op       = "+" | "-" | "*" | "/" | "%"
 (* --- Literals --- *)
 
 literal         = INT_LIT | FLOAT_LIT | STRING_LIT
-                | BOOL_LIT | DURATION_LIT ;
+                | BOOL_LIT | DURATION_LIT | "NULL" ;
 ```
 
-Every comma-separated list delimited by `()`, `[]`, or `{}` permits one
-optional trailing comma. This is useful for multi-line source and never
-changes the parse meaning.
+An optional trailing comma is shown as `[ "," ]` where the production
+allows one.
 
 ### 4.1 Disambiguation Rules
 
@@ -1651,14 +1678,12 @@ resolve all ambiguities in a recursive-descent or Pratt parser:
    token is `(`, consume it and parse `arg_list`. Otherwise the primary is a
    bare identifier.
 
-3. **Schema literal vs. field list.** Both use `{ ... }`. They appear in
-   different grammatical positions: `schema_lit` is a primary expression;
-   field lists appear only after `select`, `update`, or `by`. Within `{ ... }`,
-   the token after the first `IDENT` disambiguates: `:` indicates a schema
-   field; `=`, `,`, or `}` indicates a field list entry.
+3. **Braces.** A brace group in expression position groups one expression.
+   After `as`, braces introduce a schema. In clause positions, braces can
+   introduce a field list, including an implicit projection.
 
 4. **`by` clause form.** After `by`, if the next token is `{`, parse a field
-   list. Otherwise, parse a single `IDENT`.
+   list. Otherwise, parse a single column name.
 
 5. **Block vs. other postfix.** `[` after an expression always begins a
    clause list. There is no array indexing in Ibex.
@@ -1701,8 +1726,12 @@ Block expressions may be chained:
 df[filter price > 100.0][select { symbol, price }]
 ```
 
-This is equivalent to a single block with both clauses. The single-block form
-is preferred.
+Each block consumes the preceding block's result, including its schema and
+row order. This example is equivalent to
+`df[filter price > 100.0, select { symbol, price }]`. Merging blocks preserves
+behavior only when the combined clauses are legal and their canonical order
+preserves the original operations' semantics. For example, `df[head 1][filter p]`
+tests the first row, while `df[head 1, filter p]` takes the first matching row.
 
 ### 5.2 Clause Constraints
 
@@ -1721,18 +1750,18 @@ Within a single block:
 | C8 | `head` and `tail` are **mutually exclusive**. |
 | C9 | At most **one** `by` clause. |
 | C10 | At most **one** `window` clause. |
-| C11 | `by` requires either `select`, `update`, `head`, or `tail`. |
+| C11 | `by` requires `select`, `update`, `head`, `tail`, `resample`, or `dcast`. |
 | C12 | `window` requires the operand to be a `TimeFrame`. |
 | C13 | At most **one** `rename` clause. |
 | C14 | `rename` is mutually compatible with `filter`, `select`, `update`, `distinct`, `order`, `head`, `tail`, and `by`. |
 | C15 | At most **one** `melt` clause. |
 | C16 | At most **one** `dcast` clause. |
 | C17 | `melt` and `dcast` are **mutually exclusive**. |
-| C18 | `melt` and `dcast` are mutually exclusive with `distinct`, `update`, `order`, `window`, and `resample`. |
+| C18 | `melt` and `dcast` are mutually exclusive with `distinct`, `update`, `rename`, `window`, and `resample`. `melt` is also mutually exclusive with `by`. |
 | C19 | `melt` may combine with `select` (to specify measure columns). |
-| C20 | `dcast` may combine with `select` (to specify the value column) and `by` (to specify row keys). |
+| C20 | `dcast` requires `select` (to specify the value column) and `by` (to specify row keys). |
 | C21 | At most **one** of `cov`, `corr`, `transpose` per block. |
-| C22 | `cov`, `corr`, and `transpose` are mutually exclusive with each other and with `select`, `update`, `by`, `distinct`, `melt`, `dcast`, `window`, and `resample`. |
+| C22 | `cov`, `corr`, and `transpose` are mutually exclusive with each other and with `select`, `update`, `by`, `distinct`, `rename`, `melt`, `dcast`, `window`, and `resample`. |
 | C23 | `cov` and `corr` silently drop non-numeric columns; at least one numeric column must remain. |
 | C24 | `transpose` requires all data columns to share the same type (error on mixed types). |
 | C25 | At most **one** `map { }` clause, and it must be the **only** clause of the block. |
@@ -2124,9 +2153,9 @@ It is a **runtime error** if any `old_name` does not exist in the input
 schema. Renaming a column to a name already in the schema is a compile-time
 error.
 
-`rename` is compatible with all other clauses. When combined with `select`,
-the `rename` is applied first (in canonical evaluation order), so the
-`select` clause sees the renamed names:
+See Section 5.2 for clause compatibility. The canonical evaluation order
+(Section 1.2) applies `rename` before `select`, so the projection uses the
+new names:
 
 ```
 trades[filter price > 15, rename p = price, select p]
@@ -2197,13 +2226,12 @@ Preservation rules (normative minimums):
 - `order` always sets the ordering constraint to its key list (or schema order
   if no keys are provided).
 
-For `TimeFrame`, ordering by the time index (ascending) is a no-op that
-preserves the sortedness invariant. Ordering by any other key list is also
-permitted — it reshuffles the rows (e.g. grouping resampled bars by `symbol`) —
-and the time index is appended as an implicit final tiebreaker, so each
-leading-key group stays time-ascending and grouped `window`/rolling operators
-downstream remain correct. The result keeps its `TimeFrame` designation with
-the multi-key ordering constraint. A bare `order` (no keys) on a `TimeFrame`
+For a `TimeFrame`, ordering by the time index ascending establishes global
+time order. It may skip the sort when the input already has that order. A sort
+with non-time keys retains the time index. When the index is absent from the
+explicit key list, the sort uses it ascending as the final tiebreaker. When
+the index is explicit, its stated position and direction apply. The resulting
+`TimeFrame` carries the actual ordering constraint (Section 9.5). A bare `order` (no keys) on a `TimeFrame`
 remains a compile-time error, since an all-column sort has no meaning under the
 time-sorted invariant.
 
@@ -2346,7 +2374,7 @@ let wide2 = long[dcast variable, select value, by symbol];
 // wide2 has the same data as wide (column order may differ)
 ```
 
-### 5.3 Matrix Operation Clauses
+### Matrix Operation Clauses
 
 #### `cov` — Covariance Matrix
 
@@ -2758,10 +2786,12 @@ customer": any number of orders may share a customer, and each order matches at
 most one. The four forms are `n:n` (the default, asserting nothing), `n:1`,
 `1:n` and `1:1`.
 
-- It is checked against the pairs the join actually emits, so one rule covers
-  every join kind. A violation names the offending row and which side it is on.
-- An unmatched row matched nothing, so it can never violate a declaration —
-  only a row that matched more than once can.
+- For inner and outer equijoins, count the matched pairs before `take`.
+  Unmatched rows and their null padding contribute zero pairs. For time-indexed
+  joins, count the pairs selected by the time-matching rule, before any
+  `take` clause. A violation names the offending row and its side.
+- Semi and anti joins accept `expect`, but their membership result contains no
+  matched pairs to count. The declaration is vacuous for these two join kinds.
 - Because it is checked, the optimizer may rely on it. `expect n:1` says each
   left row appears at most once in the output, which is what keeps a left-side
   uniqueness proof valid there — the same standing as a schema ascription, and
@@ -2795,9 +2825,8 @@ trades join quotes[order { ts asc }] on symbol take first
 - `take` chooses pairs; it never changes which rows a join preserves. On a
   `right` or `outer` join, a right row whose every match was taken by other left
   rows is emitted null-padded, exactly as an unmatched right row is.
-- `expect` describes how the inputs match, so it is checked **before** `take`
-  drops anything. Otherwise `take first` would satisfy every `expect n:1` by
-  construction.
+- `expect` uses the match counts defined above. For example, a left row with
+  two right matches violates `expect n:1` even with `take first`.
 - `take` is an error where there is nothing to choose: a join with no keys, or
   a `semi`/`anti` join, which emits each left row at most once already.
 
@@ -2866,11 +2895,10 @@ its chosen strategy already produces that order, rather than sorting afterwards
 (Section 5.3, ordering constraints).
 
 The time-indexed joins (`asof join`, `forward asof join`, and `nearest join`)
-return a `TimeFrame`, and a `TimeFrame` is
-sorted by definition (Section 9.1), so its output is in ascending time-index
-order. Turning any other join's result into a `TimeFrame` goes through
-`as_timeframe`, which sorts if the rows are not already ordered — the invariant
-is established by that conversion, not by the join.
+preserve the left input's order and return a `TimeFrame` in ascending time-index
+order. Both inputs must already be globally ordered by their time indexes.
+For other joins, `as_timeframe` establishes global time order by sorting its
+input when necessary.
 
 The `on` list must contain one or more unqualified key entries. An unmapped
 entry must be present under that name in both inputs; a mapped entry's left name
@@ -2880,9 +2908,11 @@ kind, and so do floating-point widths. Ibex never picks a common type for keys
 of different kinds — cast one side. The check runs as soon as both input
 schemas are known, before any data is read, and the error names the side, the
 key and both types.
-`asof join` requires both operands to be `TimeFrame`s and the `on` list must
-pair their respective time-index columns. The same requirements apply to
-`forward asof join` and `nearest join`. Additional pairs are equality keys.
+All three time-indexed joins require `TimeFrame` operands with globally
+nondecreasing time indexes. An input with a decreasing timestamp is a runtime
+error, even if its timestamps increase within each equality-key group. The
+`on` list must pair the two time-index columns. Additional pairs are equality
+keys.
 Each left row selects at most one right row within its group:
 
 | Form | Right row selected |
@@ -3776,8 +3806,9 @@ tf[select { open  = first(price), high = max(price),
 epoch-aligned, so it has no additional effect there. Empty grid buckets (no
 ticks) simply produce no rows — there is no gap-filling.
 
-**Constraint.** `window` is valid only when the operand is a `TimeFrame`
-(constraint C8). Using `window` on a `DataFrame` is a compile-time error.
+**Constraint.** `window` requires a `TimeFrame` (constraint C12) with
+nondecreasing time within each window partition (Section 9.5). Using `window`
+on a `DataFrame` is a compile-time error.
 
 ### 9.4 Temporal Functions
 
@@ -3918,7 +3949,10 @@ apply `order` in a preceding block:
 logs[order id][filter num == lag(num, 1) && num == lag(num, 2)]
 ```
 
-For `TimeFrame`, the current row order is the time-index ordering.
+These calls also use encounter order on a `TimeFrame`. For example, after
+`tf[order { symbol, ts }]`, an ungrouped `lag` can read the last row of one
+symbol when evaluating the first row of the next. Use `by symbol` to apply
+the offset separately to each symbol.
 
 **Cumulative functions (no `window` required):**
 
@@ -3942,20 +3976,21 @@ tf[update { cp = cumprod(returns) }]
 
 ### 9.5 Sortedness Invariant
 
-A `TimeFrame` guarantees ascending order by its time index by construction. Any
-operation that would silently violate this (e.g., updating the index column) is
-a compile-time error.
+Construction via `as_timeframe` establishes global ascending time-index order.
+Updating the index column is a compile-time error.
 
 ```
 tf[update { timestamp = timestamp + 1s }]  // ERROR: cannot mutate time index
 ```
 
-This invariant is represented as an ordering constraint on the time index
-column in ascending order, preserved across all TimeFrame operations — with one
-explicit exception: an `order` clause with non-time keys deliberately reorders
-the rows (see §5.3). The time index is retained as the final tiebreaker, so
-each leading-key group remains time-ascending; a subsequent `window`/rolling
-clause must therefore be grouped (`by`) on those leading keys to be meaningful.
+An explicit `order` can retain the `TimeFrame` designation while changing
+its row order (Section 5.3). When an ascending time index follows leading
+sort keys, each group of those leading keys has ascending time order.
+Duration-based windows and rolling calls require nondecreasing timestamps
+within each partition they read. Use `by`
+on the leading keys for the corresponding partitions, or restore global time
+order with a preceding `order` on the time index. Without `by`, the partition
+is the whole input. Row-offset calls use the current encounter order.
 
 ---
 
@@ -5750,13 +5785,13 @@ Highest precedence at top.
 
 | Level | Category     | Operators                         | Assoc. |
 |-------|--------------|-----------------------------------|--------|
-| 9     | Postfix      | `()` call, `[]` block             | Left   |
+| 9     | Postfix      | `()` call by name, `[]` block, `as` ascription | Left   |
 | 8     | Scope escape | `^` IDENT                         | —      |
 | 7     | Unary        | `-` `!`                           | Right  |
 | 6     | Mult.        | `*` `/` `%`                       | Left   |
 | 5     | Additive     | `+` `-`                           | Left   |
-| 4     | Relational   | `<` `<=` `>` `>=`                 | None   |
-| 3     | Equality     | `==` `!=`                         | None   |
+| 4     | Relational   | `<` `<=` `>` `>=`, then `is [not] null` | Left for binary operators |
+| 3     | Equality     | `==` `!=`                         | Left   |
 | 2     | Logical AND  | `&&`                              | Left   |
 | 1     | Logical OR   | `\|\|`                            | Left   |
 | 0     | Join         | `join` `left join` `right join` `outer join` `semi join` `anti join` `cross join` `asof join` `forward asof join` `nearest join` | Left   |
@@ -5810,7 +5845,8 @@ namespace  using   (only at the start of a statement, followed by a name —
 
 ## Appendix C: Grammar Railroad Summary
 
-For implementors. The core parsing loop:
+This summary illustrates selected parser branches. Section 4 defines the
+grammar and disambiguation rules.
 
 ```
 parse_statement:
@@ -5823,7 +5859,7 @@ parse_statement:
              → otherwise → expr_stmt
 
 parse_expr (Pratt):
-    NUD: IDENT, "^" IDENT, literal, schema_lit, "(", unary_op, "Stream" → stream_expr
+    NUD: IDENT, "^" IDENT, literal, "{", "(", unary_op, "Stream" → stream_expr
     LED: binary_op, join_form, "[" (block), "(" (call — only after IDENT NUD)
 
 parse_clause:
@@ -5857,9 +5893,6 @@ join_form:
     expr "left" "join" expr "on" IDENT
     expr "asof" "join" expr "on" IDENT
 ```
-
-The parser is fully deterministic with 1-token lookahead after consuming the
-leading token of each production.
 
 ---
 

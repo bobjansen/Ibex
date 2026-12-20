@@ -21,7 +21,9 @@ collection and `fallback = "collect"` makes it silent.
 | `slice_tail` | Constant non-negative `n` on ungrouped tables | `prop`, negative counts, and grouping |
 | `distinct` | Existing selected columns; all columns by default | Computed/renamed keys and subset `.keep_all = TRUE` |
 | `count`, `tally` | Lower to native grouping, aggregate, and optional ordering | Same restrictions as `group_by`, `summarise`, and `arrange` |
-| joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys, same-named or mapped (`by = c(a = "b")`), otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; scalar captures on either input survive the join | `join_by()` and non-equality conditions, `na_matches = "na"` on a floating-point key, `keep`, multiplicity and relationship options, a mapped key whose name also occurs in the other input, and `nest_join`, which needs a list column Ibex has no representation for |
+| joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys, same-named or mapped (`by = c(a = "b")`), otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; scalar captures on either input survive the join | `join_by()` and non-equality conditions, `na_matches = "na"` on a floating-point key, `keep`, multiplicity and other relationship options, a mapped key whose name also occurs in the other input, and `nest_join`, which needs a list column Ibex has no representation for |
+| default `left_join()` with `join_by()` | Equality keys of matching Int64, Float64, Bool, or String types when the right matchable tuples are provably unique | Duplicate matchable tuples, unproven lazy right inputs, and the same option and suffix restrictions as the ordered mutating joins |
+| ordered mutating joins | `inner_join`, `left_join`, `right_join` and `full_join` with `relationship = "many-to-many"`, `multiple = "all"`, and equality-only `join_by()` or character keys of matching Int64, Float64, Bool, or String types | Other explicit relationships, pair selection, key coercion, and suffixes that require repeated name repair |
 | `cross_join` | The Cartesian product, with `suffix`; it takes no `by` or `na_matches`, and every name both inputs hold is a collision, since no key folds two columns into one | `copy = TRUE`, and a collision under an empty suffix |
 | filtering joins | `semi_join` and `anti_join` with character keys or equality-only `join_by()` and the same `na_matches` rules; they return the left columns unchanged and keep the input's grouping, since no column can be renamed or gain nulls | `copy = TRUE` and the key restrictions above, with mapped keys allowed even when the name occurs in the other input |
 
@@ -144,6 +146,18 @@ scalar registry and appear as typed, redacted placeholders in `show_query()`;
 their values are never interpolated into source.
 
 ## Ordering, grouping, and lifecycle
+
+Explicit many-to-many equality joins preserve the left input's encounter order
+and the right input's encounter order within each left row. Right and full joins
+append unmatched right rows in encounter order. Grouping survives for original
+left grouping names that still appear after suffixing and key projection.
+Default `left_join()` with equality `join_by()` preserves left encounter order
+when the right keys are unique. The proof can use a local data frame supplied
+directly, a right input with at most one row, or a supported lazy operation
+that establishes uniqueness, such as `distinct()` on the keys.
+When `na_matches = "never"`, the local check ignores right tuples containing a
+missing key. Joins with unproven uniqueness use fallback so local dplyr can
+issue any many-to-many warning.
 
 An in-memory source starts with observable encounter order. Filters and
 row-local updates preserve it, projections retain it only while every ordering

@@ -31,8 +31,14 @@ Grouped `mutate()` can combine columns with group reductions, and grouped
 `filter()` evaluates aggregate predicates against the input to the whole verb.
 An ungrouped filter also accepts supported rank predicates. Native shifts
 accept constant offsets in `mutate()`. Ungrouped `slice_tail()` uses the current
-row order. Filtering joins accept equality `join_by()` conditions. Each join
-input can carry its own scalar captures.
+row order. Filtering joins accept equality `join_by()` conditions, and
+`left_join()` also accepts them when the right keys are unique. Ribex can
+check a local right data frame supplied directly or derive uniqueness from
+supported lazy operations such as `distinct()` and grouped `summarise()`.
+Mutating equality joins with explicit `relationship = "many-to-many"` accept
+matching primitive keys. These native forms preserve encounter order and
+grouping columns still present in the result. Each input can carry its own
+scalar captures.
 
 The R bridge keeps `NA` distinct from `NaN`. Native numeric reductions use R's
 zero for an empty sum and NaN for an empty mean. Floating-point minimum and

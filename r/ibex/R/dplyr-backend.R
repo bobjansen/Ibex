@@ -1645,25 +1645,9 @@ ibex_join_operator <- function(kind) {
       cross = " cross join ")[[kind]]
 }
 
-# How dplyr's joins map onto Ibex's (SPEC.md 5.6). Ibex's contract is its own;
-# where dplyr differs, the adapter either reconstructs dplyr's behaviour or
-# falls back, never returns a differently-shaped answer.
-#
-# - Taken from dplyr, natively: named key mappings (`on { a = b }`), with the
-#   right key dropped afterwards as dplyr does; filtering joins as their own
-#   kinds; `.x`/`.y` passed through as an explicit `suffix`.
-# - Declined by Ibex, mapped explicitly here: `na_matches = "na"` is not Ibex's
-#   default (three-valued logic), so it is spelled `nulls equal`; automatic
-#   suffixing is not Ibex's either, so the suffix is always passed.
-# - Not reconstructed yet: dplyr's left row order (Ibex promises none; an
-#   explicit `order` on the plan would supply it), the grouping across a
-#   mutating join (dropped below), and vctrs common-type coercion of keys
-#   (Ibex rejects keys of different kinds rather than picking a common type).
-#
-# `semi join` and `anti join` return the left columns only. That one fact is
-# what makes them the simplest kinds to translate -- no right columns means no
-# collision, so no suffix; the output schema is the input's; and the grouping
-# survives, because every column it names is still there under its own name.
+# Filtering joins preserve left grouping because their output columns match
+# the left input. Mutating joins with explicit many-to-many semantics restore
+# dplyr's order and grouping using private row positions.
 ibex_join_is_filtering <- function(kind) kind %in% c("semi", "anti")
 
 # dplyr's `na_matches` and Ibex's `nulls` clause ask the same question of
@@ -1713,14 +1697,76 @@ ibex_join_schema <- function(x, y, keys, suffix) {
     schema
 }
 
+ibex_join_add_position <- function(x, name) {
+    schema <- x$schema
+    schema$names <- c(schema$names, name)
+    schema$types <- c(schema$types, "Int64")
+    schema$categorical <- c(schema$categorical, FALSE)
+    schema$timezone <- c(schema$timezone, NA_character_)
+    ibex_append_step(x, list(kind = "update", fields = list(
+        list(name = name, code = ibex_call("cumsum", list("1")))
+    )), schema = schema)
+}
+
+# A right tuple may match at most one row when the plan deduplicates a subset
+# of its keys. Walk back through steps that preserve those key values.
+ibex_join_unique_right <- function(x, keys, host, null_match) {
+    if (!is.na(x$schema$rows) && x$schema$rows <= 1) return(TRUE)
+    for (step in rev(x$steps)) {
+        if (step$kind == "distinct") return(all(step$names %in% keys))
+        if (step$kind == "aggregate") {
+            outputs <- vapply(step$fields, `[[`, character(1), "name")
+            return(is.null(step$window) && !anyDuplicated(outputs) && all(step$groups %in% keys))
+        }
+        if (step$kind == "rename") {
+            new <- vapply(step$mappings, `[[`, character(1), "new")
+            old <- vapply(step$mappings, `[[`, character(1), "old")
+            matched <- match(keys, new, nomatch = 0L)
+            keys[matched > 0L] <- old[matched]
+        } else if (step$kind == "project") {
+            fields <- vapply(step$fields, `[[`, character(1), "name")
+            if (!all(vapply(keys, function(key) {
+                identical(step$fields[[match(key, fields)]]$code, ibex_quote_identifier(key))
+            }, logical(1)))) return(FALSE)
+        } else if (step$kind == "update") {
+            if (any(keys %in% vapply(step$fields, `[[`, character(1), "name"))) return(FALSE)
+        } else if (!step$kind %in% c("order", "filter", "slice", "timeframe")) {
+            return(FALSE)
+        }
+    }
+
+    # Inspect only a data frame supplied to this join. Its values are the ones
+    # just bound into the session, even for an R object mutable by reference.
+    if (is.null(host)) return(FALSE)
+    columns <- unclass(host)[keys]
+    primitive <- vapply(columns, function(column) {
+        is.atomic(column) && !is.object(column) && is.null(dim(column)) &&
+            typeof(column) %in% c("character", "integer", "double", "logical")
+    }, logical(1))
+    if (!all(primitive)) return(FALSE)
+    data <- as.data.frame(columns, optional = TRUE)
+    if (null_match == "never") data <- data[stats::complete.cases(data), , drop = FALSE]
+    dplyr::n_distinct(data) == nrow(data)
+}
+
 ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                              na_matches, multiple, unmatched, relationship) {
+    many_to_many <- identical(relationship, "many-to-many")
+    default_left <- identical(kind, "left") && is.null(relationship) && inherits(by, "dplyr_join_by")
+    ordered_join <- many_to_many || default_left
+    if (many_to_many) {
+        local_join <- utils::getS3method("left_join", "data.frame", envir = asNamespace("dplyr"))
+        if (!"relationship" %in% names(formals(local_join))) {
+            ibex_unsupported("The installed dplyr version does not support relationship.")
+        }
+    }
     dots <- rlang::list2(...)
     if (length(dots) || isTRUE(copy) || !(is.null(keep) || identical(keep, FALSE)) ||
         !identical(multiple, "all") || !identical(unmatched, "drop") ||
-        !is.null(relationship)) {
-        ibex_unsupported("Native joins currently require simple equality keys and default join options.")
+        (!is.null(relationship) && !ordered_join)) {
+        ibex_unsupported("Native joins require equality keys and supported join options.")
     }
+    host_right <- if (default_left && inherits(y, "data.frame")) y else NULL
     if (!inherits(y, "ibex_tbl")) y <- ibex_tbl(y, session = x$session, fallback = x$fallback_policy)
     if (!identical(x$session, y$session)) ibex_unsupported("Native joins require both inputs to use the same Ibex session.")
     join_scalars <- c(x$captured_scalars, y$captured_scalars)
@@ -1734,9 +1780,9 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     if (!cross) {
         if (is.null(by)) by <- intersect(x$schema$names, y$schema$names)
         if (inherits(by, "dplyr_join_by")) {
-            if (!ibex_join_is_filtering(kind) || !length(by$condition) ||
+            if (!(ibex_join_is_filtering(kind) || ordered_join) || !length(by$condition) ||
                 !all(by$condition == "==" & by$filter == "none")) {
-                ibex_unsupported("Native join_by() currently supports equality conditions in filtering joins.")
+                ibex_unsupported("Native join_by() requires equality conditions and a supported join shape.")
             }
             by <- stats::setNames(by$y, by$x)
         }
@@ -1785,7 +1831,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     overlap <- if (filtering) character() else {
         intersect(setdiff(x$schema$names, folded), setdiff(y$schema$names, folded))
     }
-    if (length(overlap) && (length(suffix) != 2L || any(!nzchar(suffix)))) {
+    if (length(overlap) && (length(suffix) != 2L || anyNA(suffix) || any(!nzchar(suffix)))) {
         ibex_unsupported("Native joins require two non-empty suffixes.")
     }
     # Ibex rejects a `nulls` clause on a join with no equality keys, rather
@@ -1797,6 +1843,34 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     # Only emit the clause when something actually collides: Ibex accepts it
     # either way, but a clause with nothing to rename is noise in the plan.
     step_suffix <- if (length(overlap)) suffix else NULL
+    groups <- if (filtering) x$groups else character()
+    positions <- character()
+    if (ordered_join) {
+        key_types <- x$schema$types[match(left_keys, x$schema$names)]
+        right_types <- y$schema$types[match(right_keys, y$schema$names)]
+        if (!identical(unname(key_types), unname(right_types)) ||
+            !all(key_types %in% c("Int64", "Float64", "Bool", "String"))) {
+            ibex_unsupported("Ordered native joins require matching primitive key types.")
+        }
+        if (default_left && !ibex_join_unique_right(y, right_keys, host_right, null_match)) {
+            ibex_unsupported("Default native left_join(join_by()) requires unique right keys.")
+        }
+        if (!is.character(suffix) || length(suffix) != 2L || anyNA(suffix)) {
+            ibex_unsupported("Native joins require two character suffixes.")
+        }
+        output <- ibex_join_output_names(x, y, folded, step_suffix)
+        if (anyDuplicated(c(output$left, output$right))) {
+            ibex_unsupported("Native joins cannot resolve collisions between suffixed columns.")
+        }
+        # dplyr reconstructs grouping from the original names still present
+        # in the result. A suffix can remove a grouping column from that set.
+        groups <- intersect(x$groups, c(output$left, setdiff(output$right, right_keys[mapped])))
+        occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y), output$left, output$right))
+        candidates <- sprintf("__ibex_join_row_%04d", seq_len(length(occupied) + 2L))
+        positions <- head(setdiff(candidates, occupied), if (default_left) 1L else 2L)
+        x <- ibex_join_add_position(x, positions[[1L]])
+        if (!default_left) y <- ibex_join_add_position(y, positions[[2L]])
+    }
     schema <- if (filtering) {
         # The left columns, unchanged. Only the row count is unknown, and
         # nullability is re-derived from the plan like every other verb's.
@@ -1810,22 +1884,18 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         x,
         list(kind = "join", join_kind = kind, right = y, keys = left_keys,
              right_keys = right_keys, suffix = step_suffix, null_match = null_match),
-        # A filtering join drops rows and touches nothing else, so it keeps the
-        # grouping it was handed -- the columns naming it all survive. The
-        # other kinds cannot promise that, since a group column may be
-        # suffixed or gain nulls.
-        schema = schema, groups = if (filtering) x$groups else character(),
-        ordering = NULL, scalars = join_scalars
+        schema = schema, groups = groups, ordering = NULL, scalars = join_scalars
     )
-    if (!any(mapped) || filtering) {
-        return(joined)
+    if (ordered_join) {
+        # Null left positions sort last, so unmatched right rows follow all
+        # left rows and keep their original right encounter order.
+        joined <- ibex_append_step(joined, list(kind = "order", names = positions,
+                                               descending = rep(FALSE, length(positions))))
+        joined$time_index <- NULL
     }
-    # dplyr merges a mapped pair into one column under the left name; Ibex
-    # keeps both, deliberately, because for an unmatched row they differ. A
-    # projection reconciles the two. The gate above guarantees these names are
-    # unsuffixed, so they can be matched literally.
+    if (!length(positions) && (!any(mapped) || filtering)) return(joined)
     ibex_join_merge_mapped_keys(joined, left_keys[mapped], right_keys[mapped],
-                                merge = kind %in% c("right", "full"))
+                               merge = kind %in% c("right", "full"), drop = positions)
 }
 
 # The projection that turns Ibex's two key columns back into dplyr's one.
@@ -1837,8 +1907,8 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
 # holds the value dplyr reports. So the merged column is `coalesce(left,
 # right)`, which is precisely what the core does for itself when a same-name
 # key folds; a mapped pair asks the frontend to do it instead.
-ibex_join_merge_mapped_keys <- function(x, left_keys, right_keys, merge) {
-    keep <- setdiff(x$schema$names, right_keys)
+ibex_join_merge_mapped_keys <- function(x, left_keys, right_keys, merge, drop = character()) {
+    keep <- setdiff(x$schema$names, c(right_keys, drop))
     positions <- match(keep, x$schema$names)
     schema <- lapply(x$schema[c("names", "types", "categorical", "timezone")],
                      function(values) values[positions])
@@ -1877,14 +1947,18 @@ left_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", "
                                keep = NULL, na_matches = c("na", "never"), multiple = "all",
                                unmatched = "drop", relationship = NULL) {
     na_matches <- match.arg(na_matches)
+    # Let local dplyr supply its own default for multiple. Older releases
+    # warned on one-to-many matches when the caller omitted this option.
+    replay_multiple <- if (!missing(multiple)) list(multiple = multiple)
     ibex_with_fallback(x, "left_join", function() {
         ibex_native_join(x, y, "left", by, copy, suffix, ..., keep = keep,
                          na_matches = na_matches, multiple = multiple,
                          unmatched = unmatched, relationship = relationship)
     }, function(local) {
-        ibex_replay_join(dplyr::left_join, local, y, by = by, copy = copy, suffix = suffix, ...,
-                         keep = keep, na_matches = na_matches, multiple = multiple,
-                         unmatched = unmatched, relationship = relationship)
+        rlang::inject(ibex_replay_join(dplyr::left_join, local, y, by = by, copy = copy,
+                                     suffix = suffix, ..., keep = keep, na_matches = na_matches,
+                                     !!!replay_multiple, unmatched = unmatched,
+                                     relationship = relationship))
     })
 }
 

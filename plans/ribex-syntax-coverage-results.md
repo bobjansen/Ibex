@@ -81,3 +81,15 @@ Rscript --vanilla -e 'testthat::test_package("ibex", stop_on_failure = TRUE)'
 
 The dplyr 1.1.0 lane uses vctrs 0.6.5 because its local dplyr oracle still calls
 `vec_is_vector()`. The modern vctrs in the 1.1.4 lane has removed that API.
+
+## Mutating equality join follow-up
+
+With explicit `relationship = "many-to-many"`, mutating equality joins now
+execute natively for matching primitive keys. Tests compare all four join kinds
+with local dplyr, including duplicate pairs, null keys, renamed groups, empty
+inputs, and unmatched rows. Default equality `left_join()` now also executes
+natively when the right keys are provably unique. Tests cover local composite
+keys, lazy uniqueness from distinct and grouped summaries, and invalidation
+when a later mutate overwrites a key. Unproven default joins use local dplyr
+to preserve its warning. Other relationships and match selection remain
+follow-ups.

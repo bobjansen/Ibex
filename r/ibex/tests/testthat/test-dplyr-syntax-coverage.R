@@ -134,8 +134,172 @@ test_that("mutating join_by falls back at the boundary with dplyr relationship s
     )
     expect_identical(fallback, local)
     expect_no_warning(
-        fallback <- dplyr::left_join(ibex_tbl(left, fallback = "collect"), right,
-                                    by = by, relationship = "many-to-many")
+        native <- dplyr::left_join(ibex_tbl(left, fallback = "error"), right,
+                                  by = by, relationship = "many-to-many")
     )
-    expect_identical(fallback, explicit)
+    expect_s3_class(native, "ibex_tbl")
+    expect_no_warning(result <- dplyr::collect(native))
+    expect_identical(result, explicit)
+})
+
+test_that("explicit many-to-many equality joins preserve pair order and grouping", {
+    skip_if(utils::packageVersion("dplyr") < "1.1.4")
+    left <- tibble::tibble(
+        key = c("b", NA, "a", "b", "left"), value = c(2, 1, 5, 4, 3),
+        `__ibex_join_row_0001` = letters[1:5]
+    )
+    right <- tibble::tibble(
+        id = c("b", "right", NA, "a", "b"), value = c(6, 9, 8, 7, 5),
+        `__ibex_join_row_0002` = letters[6:10]
+    )
+    run <- function(x, y, join, match) {
+        x <- dplyr::filter(x, value > 0) |>
+            dplyr::arrange(dplyr::desc(value)) |>
+            dplyr::group_by(key, value)
+        y <- dplyr::filter(y, value > 4) |> dplyr::arrange(value)
+        join(x, y, by = dplyr::join_by(key == id), na_matches = match,
+             suffix = c(".left", ".right"), relationship = "many-to-many")
+    }
+    for (join in list(dplyr::inner_join, dplyr::left_join, dplyr::right_join, dplyr::full_join)) {
+        for (match in c("na", "never")) {
+            expected <- run(left, right, join, match)
+            x <- ibex_tbl(left, fallback = "error")
+            y <- ibex_tbl(right, session = x$session, fallback = "error")
+            lazy <- run(x, y, join, match)
+            expect_s3_class(lazy, "ibex_tbl")
+            expect_output(dplyr::show_query(lazy), "cumsum.*join.*cumsum.*order.*select")
+            expect_identical(dplyr::collect(lazy), expected)
+        }
+    }
+
+    for (data in list(left[0, ], left)) {
+        for (peer in list(right[0, ], right)) {
+            expected <- run(data, peer, dplyr::full_join, "na")
+            native <- run(ibex_tbl(data, fallback = "error"), peer, dplyr::full_join, "na")
+            expect_identical(dplyr::collect(native), expected)
+        }
+    }
+})
+
+test_that("new mutating join shapes keep unsupported coercion and suffixes at the verb boundary", {
+    skip_if(utils::packageVersion("dplyr") < "1.1.4")
+    left <- tibble::tibble(k = "a", value = 2, value.x = 4)
+    right <- tibble::tibble(k = "a", value = 3)
+    run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(k), relationship = "many-to-many")
+    expect_error(run(ibex_tbl(left, fallback = "error")), class = "ibex_translation_error")
+    expect_warning(observed <- run(ibex_tbl(left, fallback = "warn")), class = "ibex_fallback_warning")
+    expect_identical(observed, run(left))
+    expect_no_warning(observed <- run(ibex_tbl(left, fallback = "collect")))
+    expect_identical(observed, run(left))
+
+    expect_error(
+        dplyr::inner_join(ibex_tbl(tibble::tibble(k = 1L), fallback = "error"),
+                          tibble::tibble(k = 1), by = dplyr::join_by(k),
+                          na_matches = "never", relationship = "many-to-many"),
+        class = "ibex_translation_error"
+    )
+})
+
+test_that("an ordered full join drops the TimeFrame index when right-only rows pad it", {
+    skip_if(utils::packageVersion("dplyr") < "1.1.4")
+    input <- tibble::tibble(
+        timestamp = as.POSIXct(c(4, 1, 3), origin = "1970-01-01", tz = "UTC"),
+        k = c("b", "a", "b")
+    )
+    right <- tibble::tibble(k = c("b", "c"), y = c(4, 9))
+    run <- function(x) {
+        dplyr::full_join(x, right, by = dplyr::join_by(k), relationship = "many-to-many")
+    }
+    source <- as_timeframe(ibex_tbl(input, fallback = "error"), timestamp)
+    native <- run(source)
+    expect_s3_class(native, "ibex_tbl")
+    expect_null(native$time_index)
+    expect_identical(dplyr::collect(native), run(dplyr::arrange(input, timestamp)))
+})
+
+test_that("default left join_by stays native with unique local composite keys", {
+    left <- tibble::tibble(
+        key = c("b", "a", "b", "missing", NA_character_),
+        region = c("south", "north", "south", "north", "north"),
+        value = c(1, 2, 3, 4, 5)
+    )
+    right <- tibble::tibble(
+        id = c("b", NA_character_, "b", "a"),
+        zone = c("north", "north", "south", "north"),
+        value = c(10, 20, 30, 40)
+    )
+    run <- function(x, y, matches) {
+        dplyr::group_by(x, region) |>
+            dplyr::left_join(y, by = dplyr::join_by(key == id, region == zone),
+                             na_matches = matches)
+    }
+    for (matches in c("na", "never")) {
+        for (peer in list(right, right[0, ])) {
+            expected <- run(left, peer, matches)
+            lazy <- run(ibex_tbl(left, fallback = "error"), peer, matches)
+            expect_s3_class(lazy, "ibex_tbl")
+            expect_output(dplyr::show_query(lazy), "cumsum.*left join.*on.*order.*select")
+            expect_identical(dplyr::collect(lazy), expected)
+        }
+    }
+
+    # Repeated missing tuples cannot match under na_matches = "never".
+    peer <- rbind(right, right[2L, ])
+    native <- run(ibex_tbl(left, fallback = "error"), peer, "never")
+    expect_s3_class(native, "ibex_tbl")
+    expect_identical(dplyr::collect(native), run(left, peer, "never"))
+    expect_error(run(ibex_tbl(left, fallback = "error"), peer, "na"),
+                 class = "ibex_translation_error")
+})
+
+test_that("default left join_by uses uniqueness proved by an unevaluated right plan", {
+    left <- tibble::tibble(k = c("b", "a", "b", "missing"))
+    right <- tibble::tibble(key = c("b", "a", "b"), v = c(1, 2, 3))
+    right_branch <- function(x) {
+        dplyr::distinct(x, key) |>
+            dplyr::rename(k = key) |>
+            dplyr::filter(k != "unused") |>
+            dplyr::select(k)
+    }
+    join <- function(x, y) dplyr::left_join(x, y, by = dplyr::join_by(k))
+    x <- ibex_tbl(left, fallback = "error")
+    y <- ibex_tbl(right, session = x$session, fallback = "error")
+    native <- join(x, right_branch(y))
+    expect_s3_class(native, "ibex_tbl")
+    expect_output(dplyr::show_query(native), "left join.*distinct")
+    expect_identical(dplyr::collect(native), join(left, right_branch(right)))
+
+    aggregate <- function(x) dplyr::summarise(x, total = sum(v), .by = key)
+    join_mapped <- function(x, y) dplyr::left_join(x, y, by = dplyr::join_by(k == key))
+    native <- join_mapped(x, aggregate(y))
+    expect_s3_class(native, "ibex_tbl")
+    expect_identical(dplyr::collect(native), join_mapped(left, aggregate(right)))
+
+    # Replacing a key after deduplication can invalidate the uniqueness proof.
+    expect_error(join(x, dplyr::mutate(right_branch(y), k = "b")),
+                 "requires unique right keys")
+    expect_error(join_mapped(x, y), "requires unique right keys")
+})
+
+test_that("default left join_by replays dplyr when right uniqueness is unknown", {
+    left <- tibble::tibble(k = c("b", "a"))
+    right <- tibble::tibble(k = c("b", "b"), v = c(1, 2))
+    run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(k))
+    expect_error(run(ibex_tbl(left, fallback = "error")), class = "ibex_translation_error")
+    if (utils::packageVersion("dplyr") == "1.1.0") {
+        expect_warning(expected <- run(left), "matches multiple rows")
+        expect_warning(
+            expect_warning(replayed <- run(ibex_tbl(left, fallback = "warn")),
+                           class = "ibex_fallback_warning"),
+            "matches multiple rows"
+        )
+        expect_identical(replayed, expected)
+        expect_warning(replayed <- run(ibex_tbl(left, fallback = "collect")), "matches multiple rows")
+    } else {
+        expected <- run(left)
+        expect_warning(replayed <- run(ibex_tbl(left, fallback = "warn")), class = "ibex_fallback_warning")
+        expect_identical(replayed, expected)
+        expect_no_warning(replayed <- run(ibex_tbl(left, fallback = "collect")))
+    }
+    expect_identical(replayed, expected)
 })

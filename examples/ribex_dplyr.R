@@ -52,3 +52,19 @@ minimum_size <- 8L
 active <- ibex_tbl(trades, fallback = "error") |> filter(size >= minimum_size)
 eligible <- ibex_tbl(trades, fallback = "error") |> filter(price >= minimum_price)
 print(collect(semi_join(active, eligible, by = join_by(symbol))))
+
+# A unique right lookup stays native with the default relationship.
+sectors <- tibble(ticker = c("AAPL", "GOOG", "MSFT"), sector = rep("Technology", 3))
+print(collect(left_join(
+    ibex_tbl(trades, fallback = "error"), sectors, by = join_by(symbol == ticker)
+)))
+
+# Preserve encounter order while keeping every matching pair.
+if (utils::packageVersion("dplyr") >= "1.1.4") {
+    labels <- tibble(ticker = c("MSFT", "AAPL", "MSFT"), venue = c("X", "Y", "Z"))
+    all_matches <- left_join(
+        ibex_tbl(trades, fallback = "error"), labels,
+        by = join_by(symbol == ticker), relationship = "many-to-many"
+    )
+    print(collect(all_matches))
+}

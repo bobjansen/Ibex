@@ -67,8 +67,13 @@ reports nullability, categorical encoding, time zone, ordering, and time-index
 metadata. Operator metadata propagation remains the authority after execution.
 
 Ibex null is the native representation of R `NA`. IEEE `NaN` remains a present
-floating-point value. Consequently, translated `is.na(x)` tests Ibex nulls and
-does not include `NaN`; use `is.nan(x)` when that distinction matters.
+floating-point value. Ribex translates `is.na(x)` to match both, and
+`is.nan(x)` to match only `NaN` and return false for `NA`. A filter using
+`!is.na(x)` still proves that the retained values of `x` are non-null.
+Native `%in%` returns only true or false. A candidate `NA` matches a null
+cell, and a candidate `NaN` matches a floating-point NaN. Numeric and logical
+values can be compared together. Membership requiring coercion between
+numeric and text values uses dplyr fallback.
 
 The same distinction bounds `na_matches = "na"`, dplyr's default. It maps to
 Ibex's `nulls equal`, which matches null keys to each other — but dplyr also

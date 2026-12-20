@@ -117,6 +117,19 @@ features need the structure and avoid a second evaluator or a second schema
 checker. Use the pinned cases to demonstrate parity before migrating any
 existing translation.
 
+### Missing values and grouping
+
+Ribex now matches R's `is.na()` and `is.nan()` results for supported atomic
+columns, including mixed floating-point `NA` and `NaN`. Regression cases cover
+filtering before a grouped reduction and using the predicates as grouping keys.
+The native nullability proof for `filter(!is.na(x))` still feeds later verbs.
+
+Native `%in%` on supported candidate vectors now returns a non-missing
+logical and matches `NA` and `NaN` to separate entries. Tests cover negation
+and grouping on the result. Membership that requires coercion between text
+and numeric values still uses dplyr fallback. Verify group retention and
+ordering on empty results and factor keys as grouped slicing support expands.
+
 ## 4. Extend lazy dplyr translation in small slices
 
 At the baseline, the adapter rejected aggregate predicates, limited grouped

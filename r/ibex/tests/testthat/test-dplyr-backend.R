@@ -394,8 +394,8 @@ test_that("column nullability is inferred by Ibex for the whole plan", {
     # bitmap holds no nulls.
     expect_identical(query$schema$nullable, c(FALSE, TRUE))
 
-    # A filter proves the columns its predicate had to read. Both spellings
-    # reach it -- `!is.na(x)` lowers to `!is_null(x)`, not to `is_not_null(x)`.
+    # A filter proves the columns its predicate had to read, including the
+    # null check inside the translated `!is.na(x)` predicate.
     expect_identical(dplyr::filter(query, !is.na(x))$schema$nullable, c(FALSE, FALSE))
     expect_identical(dplyr::filter(query, x > 0)$schema$nullable, c(FALSE, FALSE))
 

@@ -866,21 +866,46 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (length(expr) != 3L) ibex_unsupported("`%in%` requires a value and a vector of candidates.", expr)
         value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
         candidates <- tryCatch(rlang::eval_bare(expr[[3]], quo_env), error = function(e) e)
-        if (inherits(candidates, "error") || !is.atomic(candidates) || is.object(candidates)) {
-            ibex_unsupported("Native `%in%` requires an atomic candidate vector.", expr)
+        if (inherits(candidates, "error") || is.object(candidates) ||
+            !(is.null(candidates) || typeof(candidates) %in% c("logical", "integer", "double", "character")) ||
+            !is.null(dim(candidates))) {
+            ibex_unsupported("Native `%in%` requires an ordinary atomic candidate vector.", expr)
         }
-        if (!length(candidates)) return(ibex_expr_result("false", "Bool", FALSE, FALSE, value$refs))
-        non_missing <- candidates[!is.na(candidates)]
-        comparisons <- lapply(seq_along(non_missing), function(i) {
-            candidate <- ibex_capture_scalar(state, non_missing[[i]], expr[[3]])
+        nan_candidates <- is.nan(candidates)
+        present <- candidates[!is.na(candidates)]
+        numeric_value <- value$type %in% c("Int64", "Float64")
+        compatible <- ((numeric_value || value$type == "Bool") &&
+                           (is.numeric(candidates) || is.logical(candidates))) ||
+            (value$type %in% c("String", "Categorical") && is.character(candidates))
+        if ((length(present) || any(nan_candidates)) && !compatible) {
+            ibex_unsupported("Native `%in%` requires compatible value and candidate types.", expr)
+        }
+        if (numeric_value && is.logical(present)) present <- as.integer(present)
+        if (value$type == "Bool" && is.numeric(present)) {
+            logical_values <- c(FALSE, TRUE)
+            present <- logical_values[logical_values %in% present]
+        }
+        comparisons <- lapply(present, function(element) {
+            candidate <- ibex_capture_scalar(state, element, expr[[3]])
             ibex_fragment("(", value$code, " == ", candidate$code, ")")
         })
-        if (anyNA(candidates)) comparisons <- c(comparisons, list(ibex_call("is_null", list(value$code))))
-        if (!length(comparisons)) return(ibex_expr_result("false", "Bool", FALSE, FALSE, value$refs))
-        return(ibex_expr_result(
-            ibex_fragment("(", list(kind = "fragment", parts = comparisons, sep = " || "), ")"),
-            "Bool", value$nullable, value$aggregate, value$refs, value$rank, value$ordered
-        ))
+        if (value$type == "Float64" && any(nan_candidates)) {
+            comparisons <- c(comparisons, list(ibex_call("is_nan", list(value$code))))
+        }
+        null <- ibex_call("is_null", list(value$code))
+        null_matches <- any(is.na(candidates) & !nan_candidates)
+        if (!length(comparisons)) {
+            return(ibex_expr_result(if (null_matches) null else "false", "Bool", FALSE,
+                                    null_matches && value$aggregate, value$refs,
+                                    null_matches && value$rank, null_matches && value$ordered))
+        }
+        matches <- list(kind = "fragment", parts = comparisons, sep = " || ")
+        # Either guard makes membership total. The conjunction also lets
+        # filter inference prove the tested expression was present.
+        code <- if (null_matches) ibex_fragment("(", null, " || ", matches, ")") else
+            ibex_fragment("(!", null, " && (", matches, "))")
+        return(ibex_expr_result(code, "Bool", FALSE, value$aggregate, value$refs,
+                                value$rank, value$ordered))
     }
 
     if (!is.null(operator) && operator %in% c("+", "-", "*", "/", "%%", "==", "!=", "<", "<=", ">", ">=", "&", "|")) {
@@ -888,6 +913,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
             if (operator == "+") return(value)
             value$code <- ibex_fragment("(-", value$code, ")")
+            value$negated_code <- NULL
             return(value)
         }
         if (length(expr) != 3L) ibex_unsupported("Operator has unsupported arity.", expr)
@@ -900,7 +926,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     if (identical(operator, "!")) {
         if (length(expr) != 2L) ibex_unsupported("`!` has unsupported arity.", expr)
         value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
-        value$code <- ibex_fragment("(!", value$code, ")")
+        value$code <- value$negated_code %||% ibex_fragment("(!", value$code, ")")
+        value$negated_code <- NULL
         value$type <- "Bool"
         return(value)
     }
@@ -1113,7 +1140,16 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     if (identity == "base::is.na") {
         if (length(codes) != 1L) ibex_unsupported("`is.na()` requires one argument.", expr)
-        return(ibex_expr_result(ibex_call("is_null", codes), "Bool", FALSE, aggregate, refs, rank, ordered))
+        null <- ibex_call("is_null", codes)
+        result <- ibex_expr_result(null, "Bool", FALSE, aggregate, refs, rank, ordered)
+        if (translated[[1]]$type == "Float64") {
+            nan <- ibex_call("is_nan", codes)
+            result$code <- ibex_fragment("(", null, " || ", nan, ")")
+            # Leave the null check as a separate conjunct so schema inference
+            # can still prove that filter(!is.na(x)) removes x's nulls.
+            result$negated_code <- ibex_fragment("(!", null, " && !", nan, ")")
+        }
+        return(result)
     }
     if (identity == "base::as.Date") {
         # Ibex's `Date()` cast truncates an instant to its UTC calendar day,
@@ -1131,7 +1167,15 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     if (identity == "base::is.nan") {
         if (length(codes) != 1L) ibex_unsupported("`is.nan()` requires one argument.", expr)
-        return(ibex_expr_result(ibex_call("is_nan", codes), "Bool", nullable, aggregate, refs, rank, ordered))
+        type <- translated[[1]]$type
+        if (!type %in% c("Float64", "Int64", "Bool", "String", "Categorical", "Date", "Timestamp")) {
+            ibex_unsupported("`is.nan()` requires a supported input type.", expr)
+        }
+        code <- if (type == "Float64") {
+            ibex_call("coalesce", list(ibex_call("is_nan", codes), "false"))
+        } else "false"
+        return(ibex_expr_result(code, "Bool", FALSE, aggregate && type == "Float64",
+                                refs, rank, ordered))
     }
     fn <- switch(fn, ceiling = "ceil", fn)
     arity <- switch(fn, abs = c(1L), log = c(1L), sqrt = c(1L), exp = c(1L), ceil = c(1L), floor = c(1L), trunc = c(1L), pmin = 2:1000, pmax = 2:1000, coalesce = 2:1000, integer())

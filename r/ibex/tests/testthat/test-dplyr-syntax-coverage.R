@@ -55,6 +55,70 @@ test_that("every predicate sees the original rows and helpers do not leak", {
     }, "mean.*by")
 })
 
+test_that("missing-value predicates distinguish NA and NaN like R", {
+    input <- tibble::tibble(
+        g = c("b", "a", "a", "b", "a", "b"),
+        x = c(NA_real_, NaN, 0, NaN, Inf, -Inf),
+        label = c("a", NA_character_, "c", "d", "e", "f")
+    )
+    for (data in list(input, input[0, ])) {
+        compare_native_syntax(data, function(x) {
+            dplyr::mutate(x, missing = is.na(x), nan = is.nan(x),
+                          non_nan = !is.nan(x), label_nan = is.nan(label))
+        }, "is_null.*is_nan.*coalesce")
+        compare_native_syntax(data, function(x) {
+            dplyr::filter(x, is.na(x), .by = g)
+        }, "is_null.*is_nan")
+        compare_native_syntax(data, function(x) {
+            dplyr::filter(x, !is.nan(x))
+        }, "coalesce.*is_nan")
+    }
+    finite <- tibble::tibble(g = c("b", "a", "a", "b", "b"), x = c(NA, NaN, 1, 2, 4))
+    compare_native_syntax(finite, function(x) {
+        dplyr::filter(x, !is.na(x)) |> dplyr::summarise(avg = mean(x), .by = g)
+    }, "is_null.*is_nan.*mean")
+    compare_native_syntax(input, function(x) {
+        dplyr::mutate(x, missing = is.na(x), nan = is.nan(x)) |>
+            dplyr::group_by(missing, nan) |>
+            dplyr::slice_tail(n = 1L)
+    }, "is_null.*is_nan.*tail")
+})
+
+test_that("membership is total and matches NA and NaN separately", {
+    input <- tibble::tibble(
+        g = c("b", "a", "a", "b", "a", "b"),
+        x = c(NA_real_, NaN, 0, 1, Inf, -Inf),
+        label = c("NA", NA_character_, "NaN", "a", "b", "c"),
+        flag = c(TRUE, NA, FALSE, TRUE, NA, FALSE)
+    )
+    choices <- c(NA_real_, NaN, 1)
+    for (data in list(input, input[0, ])) {
+        compare_native_syntax(data, function(x) {
+            dplyr::mutate(x,
+                          no_missing = x %in% c(0, Inf),
+                          with_na = x %in% c(1, NA_real_),
+                          with_nan = x %in% c(0, NaN),
+                          with_both = x %in% choices,
+                          only_na = x %in% NA_real_,
+                          only_nan = x %in% NaN,
+                          empty = x %in% numeric(0),
+                          missing_label = label %in% c("NA", "NaN", NA_character_),
+                          logical_match = flag %in% c(TRUE, NA),
+                          logical_numeric = flag %in% c(0, 2, NaN, NA))
+        }, "is_null.*is_nan")
+        compare_native_syntax(data, function(x) {
+            dplyr::filter(x, !(x %in% c(NaN, -Inf)), .by = g)
+        }, "is_null.*is_nan")
+    }
+    compare_native_syntax(input, function(x) {
+        dplyr::filter(x, x %in% c(0, 1)) |> dplyr::summarise(avg = mean(x), .by = g)
+    }, "is_null.*mean")
+    compare_native_syntax(input, function(x) {
+        dplyr::mutate(x, member = x %in% c(NA_real_, NaN, 1)) |>
+            dplyr::group_by(member) |> dplyr::slice_tail(n = 1L)
+    }, "is_null.*is_nan.*tail")
+})
+
 test_that("rank filters use ties and original rows with NA and NaN", {
     input <- tibble::tibble(id = letters[1:6], score = c(1, 1, 2, 3, NaN, NA_real_))
     compare_native_syntax(input, function(x) {
@@ -185,6 +249,7 @@ test_that("unsupported variants replay the current verb under each fallback poli
     input <- tibble::tibble(g = c("a", "b", "a"), x = c(2, 1, 6))
     operations <- list(
         function(x) dplyr::slice_tail(x, prop = .5),
+        function(x) dplyr::filter(x, x %in% c("2", NA_character_)),
         function(x) dplyr::mutate(x, shifted = dplyr::lag(x, order_by = dplyr::desc(g))),
         function(x) dplyr::mutate(x, g = "all", shifted = dplyr::lag(x, order_by = x), .by = g),
         function(x) dplyr::semi_join(x, tibble::tibble(y = c(2, 3)), by = dplyr::join_by(x < y))

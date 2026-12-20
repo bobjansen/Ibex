@@ -65,6 +65,27 @@ test_that("rank filters use ties and original rows with NA and NaN", {
     }, "rank.*count")
 })
 
+test_that("grouped rank filters preserve ties, missing values and encounter order", {
+    input <- tibble::tibble(
+        id = letters[1:12],
+        g = rep(c("b", "a", NA_character_), 4),
+        score = c(9, 2, NaN, 9, 7, NA, 4, NaN, 3, 10, NA, 3)
+    )
+    for (data in list(input, input[0, ])) {
+        compare_native_syntax(data, function(x) {
+            dplyr::filter(x, id != "j", dplyr::min_rank(dplyr::desc(score)) <= 2L,
+                          .by = g)
+        }, "rank.*ascending = false.*by")
+        compare_native_syntax(data, function(x) {
+            dplyr::group_by(x, g) |>
+                dplyr::filter(dplyr::dense_rank(score) <= 2L, score >= mean(score, na.rm = TRUE))
+        }, "rank.*mean.*by")
+        compare_native_syntax(data, function(x) {
+            dplyr::filter(x, dplyr::cume_dist(score) <= 0.75, .by = g)
+        }, "rank.*count.*by")
+    }
+})
+
 test_that("lag and lead broadcast within groups and accept typed scalar defaults", {
     input <- tibble::tibble(g = c("b", "a", "b", "c", "a"), x = c(2, 4, 2, NA_real_, 5))
     for (data in list(input, input[0, ])) {
@@ -102,7 +123,6 @@ test_that("unsupported variants replay the current verb under each fallback poli
     operations <- list(
         function(x) dplyr::slice_tail(x, prop = .5),
         function(x) dplyr::mutate(x, shifted = dplyr::lag(x, order_by = g)),
-        function(x) dplyr::filter(x, dplyr::min_rank(x) < 2, .by = g),
         function(x) dplyr::semi_join(x, tibble::tibble(y = c(2, 3)), by = dplyr::join_by(x < y))
     )
     for (run in operations) {

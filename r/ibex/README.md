@@ -29,7 +29,7 @@ an ordinary local tibble and never silently re-enters Ibex. See
 
 Grouped `mutate()` can combine columns with group reductions, and grouped
 `filter()` evaluates aggregate predicates against the input to the whole verb.
-An ungrouped filter also accepts supported rank predicates. Native shifts
+Grouped and ungrouped filters also accept supported rank predicates. Native shifts
 accept constant offsets in `mutate()`. Ungrouped `slice_tail()` uses the current
 row order. Filtering joins and default `left_join()` accept equality
 `join_by()` conditions. If right-key uniqueness is unknown, the left join

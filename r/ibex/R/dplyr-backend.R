@@ -825,7 +825,7 @@ ibex_call_identity <- function(head, env) {
         coalesce = dplyr::coalesce, between = dplyr::between, first = dplyr::first,
         last = dplyr::last, n = dplyr::n, min_rank = dplyr::min_rank,
         dense_rank = dplyr::dense_rank, row_number = dplyr::row_number,
-        cume_dist = dplyr::cume_dist, lag = dplyr::lag, lead = dplyr::lead,
+        cume_dist = dplyr::cume_dist, desc = dplyr::desc, lag = dplyr::lag, lead = dplyr::lead,
         as.Date = base::as.Date
     )
     rolling <- c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max",
@@ -838,7 +838,7 @@ ibex_call_identity <- function(head, env) {
     if (!identical(resolved, known[[name]])) return(NULL)
     if (name %in% rolling) return(paste0("ibex::", name))
     paste0(if (name %in% c("coalesce", "between", "first", "last", "n",
-                      "min_rank", "dense_rank", "row_number", "cume_dist", "lag", "lead")) "dplyr" else "base", "::", name)
+                      "min_rank", "dense_rank", "row_number", "cume_dist", "desc", "lag", "lead")) "dplyr" else "base", "::", name)
 }
 
 ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggregate = FALSE) {
@@ -991,7 +991,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (length(args) != 1L || any(nzchar(arg_names))) {
             ibex_unsupported("Native rank helpers require exactly one column.", expr)
         }
-        value <- ibex_translate_expr(args[[1]], quo_env, x, context, state, inside_aggregate)
+        key <- args[[1]]
+        descending <- is.call(key) && length(key) == 2L &&
+            identical(ibex_call_identity(key[[1]], quo_env), "dplyr::desc")
+        if (descending) key <- key[[2]]
+        value <- ibex_translate_expr(key, quo_env, x, context, state, inside_aggregate)
         if (!is.list(value$code) || !identical(value$code$kind, "column")) {
             ibex_unsupported("Native rank helpers require a column name.", expr)
         }
@@ -1000,13 +1004,33 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                          "dplyr::min_rank" = "min", "dplyr::dense_rank" = "dense",
                          "dplyr::row_number" = "first", "dplyr::cume_dist" = "max")
         column <- value$code
-        code <- ibex_call("rank", list(column, method = method))
         floating <- value$type == "Float64"
+        if (descending) {
+            if (context != "filter" || !value$type %in% c("Int64", "Float64")) {
+                ibex_unsupported("Native descending rank in filter() requires a numeric column.", expr)
+            }
+            if (floating) {
+                # Descending Ibex rank would put NaN ahead of numeric values.
+                # Make NaN a null before the rank so it consumes no position.
+                key_name <- column$name
+                helper <- state$rank_keys[[key_name]]
+                if (is.null(helper)) {
+                    occupied <- c(ibex_plan_names(x), unlist(state$rank_keys, use.names = FALSE))
+                    candidates <- sprintf("__ibex_rank_key_%04d", seq_len(length(occupied) + 1L))
+                    helper <- setdiff(candidates, occupied)[[1]]
+                    state$rank_keys[[key_name]] <- helper
+                }
+                column <- list(kind = "column", name = helper)
+            }
+        }
+        options <- list(column, method = method)
+        if (descending) options$ascending <- "false"
+        code <- ibex_call("rank", options)
         if (cumulative) {
-            present <- if (floating) ibex_call("null_if_nan", list(column)) else column
+            present <- if (floating && !descending) ibex_call("null_if_nan", list(column)) else column
             code <- ibex_fragment("(", code, " / ", ibex_call("count", list(present)), ")")
         }
-        if (floating) {
+        if (floating && !descending) {
             code <- ibex_fragment("(case { ", ibex_call("is_nan", list(column)),
                                   " => null, else => ", code, " })")
         }
@@ -1109,6 +1133,7 @@ ibex_translate_quosure <- function(quo, x, context, state) {
 ibex_state <- function(x) {
     state <- new.env(parent = emptyenv())
     state$scalars <- x$captured_scalars
+    state$rank_keys <- list()
     state
 }
 
@@ -1306,29 +1331,42 @@ filter.ibex_tbl <- function(.data, ..., .by = NULL, .preserve = FALSE) {
         if (!length(translated)) return(.data)
         has_aggregate <- any(vapply(translated, `[[`, logical(1), "aggregate"))
         has_ordered <- any(vapply(translated, `[[`, logical(1), "ordered"))
-        if (has_ordered && (length(groups) || has_aggregate ||
-                            !all(vapply(translated, function(x) !x$ordered || x$rank, logical(1))))) {
-            ibex_unsupported("Native filter() supports rank without grouping or aggregate predicates.")
+        if (has_ordered &&
+            !all(vapply(translated, function(x) !x$ordered || x$rank, logical(1)))) {
+            ibex_unsupported("Native filter() supports rank as an ordered predicate.")
         }
         predicates <- lapply(translated, `[[`, "code")
         schema <- .data$schema
         schema$rows <- NA_real_
-        if (!has_aggregate) {
+        if (!has_aggregate && !length(state$rank_keys) && !(has_ordered && length(groups))) {
             return(ibex_append_step(.data, list(kind = "filter", predicates = predicates),
                                     schema = schema, scalars = state$scalars))
         }
         # A filter's predicates all observe the same input. Stage their
         # conjunction together before applying any row selection.
-        occupied <- ibex_plan_names(.data)
+        out <- .data
+        if (length(state$rank_keys)) {
+            fields <- lapply(names(state$rank_keys), function(name) {
+                list(name = state$rank_keys[[name]],
+                     code = ibex_call("null_if_nan", list(list(kind = "column", name = name))))
+            })
+            key_schema <- .data$schema
+            key_schema$names <- c(key_schema$names, unlist(state$rank_keys, use.names = FALSE))
+            key_schema$types <- c(key_schema$types, rep("Float64", length(fields)))
+            key_schema$categorical <- c(key_schema$categorical, rep(FALSE, length(fields)))
+            key_schema$timezone <- c(key_schema$timezone, rep(NA_character_, length(fields)))
+            out <- ibex_append_step(out, list(kind = "update", fields = fields), schema = key_schema)
+        }
+        occupied <- ibex_plan_names(out)
         candidates <- sprintf("__ibex_filter_%04d", seq_len(length(occupied) + 1L))
         helper <- setdiff(candidates, occupied)[[1]]
         staged <- list(kind = "fragment", parts = predicates, sep = " && ")
-        intermediate <- schema
-        intermediate$names <- c(schema$names, helper)
-        intermediate$types <- c(schema$types, "Bool")
-        intermediate$categorical <- c(schema$categorical, FALSE)
-        intermediate$timezone <- c(schema$timezone, NA_character_)
-        out <- ibex_append_step(.data, list(kind = "update", groups = groups,
+        intermediate <- out$schema
+        intermediate$names <- c(intermediate$names, helper)
+        intermediate$types <- c(intermediate$types, "Bool")
+        intermediate$categorical <- c(intermediate$categorical, FALSE)
+        intermediate$timezone <- c(intermediate$timezone, NA_character_)
+        out <- ibex_append_step(out, list(kind = "update", groups = groups,
                                            fields = list(list(name = helper, code = staged))),
                                 schema = intermediate, scalars = state$scalars)
         out <- ibex_append_step(out, list(kind = "filter", predicates = list(

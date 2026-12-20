@@ -143,8 +143,9 @@ captures, schema inference and verb-boundary fallback as each slice widens.
    filters, use native grouped predicates when available, or test a grouped
    update into a private column followed by filter and projection. Verify
    the helper does not leak and all predicates in one verb see the original
-   rows. Track grouped rank in filter, explicit order context and clause-based
-   rolling filters against [the core follow-ups](non-row-local-filter-plan.md).
+   rows. Ribex now uses this staged update for grouped rank filters. Track direct
+   grouped predicates, explicit order context and clause-based rolling filters
+   against [the core follow-ups](non-row-local-filter-plan.md).
 3. **Ordered operations.** Add a narrow translation for dplyr `lag()` and
    `lead()` in mutate with a supported constant offset and typed scalar
    default. Test grouping, ties, short groups, offsets outside the group,

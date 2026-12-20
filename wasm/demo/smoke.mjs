@@ -28,7 +28,8 @@ assert.deepEqual(decimals.results[0].rows, [["1234567890123456789012345678901234
 
 const edges = run("null-preserving edge reducers", `Table { x = [1, 2, 3] }
 [update { x = case { x == 2 => x, else => NULL } }]
-[select { f = first_null(x), l = last_null(x), nf = first(x), nl = last(x) }];`);
+[select { f = first_null(x), l = last_null(x),
+          nf = first(x, default = null), nl = last(x, default = null) }];`);
 assert.deepEqual(edges.results[0].rows, [[null, null, 2, 2]]);
 
 const regex = run("native string functions", `Table { s = ["　ab12 ", "é", ""] }

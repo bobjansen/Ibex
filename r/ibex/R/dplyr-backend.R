@@ -821,7 +821,8 @@ ibex_call_identity <- function(head, env) {
         abs = base::abs, log = base::log, sqrt = base::sqrt, exp = base::exp,
         ceiling = base::ceiling, floor = base::floor, trunc = base::trunc,
         pmin = base::pmin, pmax = base::pmax, sum = base::sum, mean = base::mean,
-        min = base::min, max = base::max, is.na = base::is.na, is.nan = base::is.nan,
+        min = base::min, max = base::max, median = stats::median, cor = stats::cor, sd = stats::sd,
+        is.na = base::is.na, is.nan = base::is.nan,
         coalesce = dplyr::coalesce, between = dplyr::between, first = dplyr::first,
         last = dplyr::last, n = dplyr::n, min_rank = dplyr::min_rank,
         dense_rank = dplyr::dense_rank, row_number = dplyr::row_number,
@@ -838,7 +839,7 @@ ibex_call_identity <- function(head, env) {
     if (!identical(resolved, known[[name]])) return(NULL)
     if (name %in% rolling) return(paste0("ibex::", name))
     paste0(if (name %in% c("coalesce", "between", "first", "last", "n",
-                      "min_rank", "dense_rank", "row_number", "cume_dist", "desc", "lag", "lead")) "dplyr" else "base", "::", name)
+                      "min_rank", "dense_rank", "row_number", "cume_dist", "desc", "lag", "lead")) "dplyr" else if (name %in% c("median", "cor", "sd")) "stats" else "base", "::", name)
 }
 
 ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggregate = FALSE) {
@@ -1080,7 +1081,21 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                 value$nullable || floating, aggregate = cumulative,
                                 refs = value$refs, rank = TRUE))
     }
-    if (identity %in% c("base::sum", "base::mean", "base::min", "base::max", "dplyr::first", "dplyr::last")) {
+    if (identity == "stats::cor") {
+        if (context != "aggregate" || length(args) != 2L || any(nzchar(arg_names))) {
+            ibex_unsupported("Native cor() requires two columns in summarise().", expr)
+        }
+        left <- ibex_translate_expr(args[[1]], quo_env, x, context, state, TRUE)
+        right <- ibex_translate_expr(args[[2]], quo_env, x, context, state, TRUE)
+        if (!all(c(left$type, right$type) %in% c("Int64", "Float64")) ||
+            left$ordered || right$ordered || left$aggregate || right$aggregate) {
+            ibex_unsupported("Native cor() requires two numeric row columns.", expr)
+        }
+        code <- ibex_call("corr", list(left$code, right$code, default = "null"))
+        return(ibex_expr_result(code, "Float64", TRUE, TRUE, c(left$refs, right$refs)))
+    }
+    if (identity %in% c("base::sum", "base::mean", "base::min", "base::max",
+                        "stats::median", "stats::sd", "dplyr::first", "dplyr::last")) {
         fn <- sub(".*::", "", identity)
         value_args <- args[arg_names == "" | is.na(arg_names)]
         if (length(value_args) != 1L) ibex_unsupported(paste0("`", fn, "()` requires one data argument."), expr)
@@ -1098,12 +1113,13 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             value$aggregate) {
             ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
         }
-        if (value$nullable && !na_rm) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `", na_name, " = TRUE` for native execution."), expr)
+        if (value$nullable && !na_rm && !fn %in% c("median", "sd")) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `", na_name, " = TRUE` for native execution."), expr)
         if (na_rm && value$type == "Float64") {
             value$code <- ibex_call("null_if_nan", list(value$code))
         }
         type <- if (fn == "mean") "Float64" else value$type
         fallback <- switch(fn, sum = list(), mean = list(default = "0.0 / 0.0"),
+                           median = list(default = "0.0 / 0.0"), sd = list(default = "null"),
                            min = list(default = if (type == "Float64") "1.0 / 0.0" else "null"),
                            max = list(default = if (type == "Float64") "-1.0 / 0.0" else "null"),
                            list(default = "null"))
@@ -1116,12 +1132,33 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (length(default_index)) {
             fallback$default <- ibex_translate_default(args[[default_index]], type, quo_env, state, expr)
         }
-        code <- ibex_call(fn, c(list(value$code), fallback))
+        code <- ibex_call(if (fn == "sd") "std" else fn, c(list(value$code), fallback))
         if (fn %in% c("min", "max") && type == "Float64" && !na_rm) {
             nan <- ibex_fragment("case { ", ibex_call("is_nan", list(value$code)),
                                  " => 1, else => 0 }")
             code <- ibex_fragment("(case { ", ibex_call("sum", list(nan)),
                                   " > 0 => 0.0 / 0.0, else => ", code, " })")
+        }
+        if (fn == "median" && !na_rm && value$nullable) {
+            missing <- ibex_fragment("case { ", ibex_call("is_null", list(value$code)),
+                                     " => 1, else => ",
+                                     if (value$type == "Float64") {
+                                         ibex_fragment("case { ", ibex_call("is_nan", list(value$code)),
+                                                       " => 1, else => 0 }")
+                                     } else {
+                                         "0"
+                                     },
+                                     " }")
+            missing_count <- ibex_call("sum", list(missing))
+            nan_count <- if (value$type == "Float64") {
+                ibex_call("sum", list(ibex_fragment("case { ",
+                    ibex_call("is_nan", list(value$code)), " => 1, else => 0 }")))
+            } else {
+                "0"
+            }
+            code <- ibex_fragment("(case { ", missing_count, " > 0 && ", nan_count,
+                                  " == 0 => null, ", nan_count, " > 0 => 0.0 / 0.0, else => ",
+                                  code, " })")
         }
         return(ibex_expr_result(code, type, TRUE, TRUE, value$refs))
     }

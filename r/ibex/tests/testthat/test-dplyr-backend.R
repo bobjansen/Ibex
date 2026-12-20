@@ -271,6 +271,22 @@ test_that("fallback is visible, one-way, and policy controlled", {
     )
 })
 
+test_that("median and sd propagate NA per group like R", {
+    input <- tibble::tibble(
+        g = c("a", "a", "b", "b", "c", "c", "c"),
+        x = c(1, NA, 3, 5, 2, NaN, 4)
+    )
+    query <- function(data) {
+        data |>
+            dplyr::group_by(g) |>
+            dplyr::summarise(m = median(x), s = sd(x), .groups = "drop")
+    }
+    expect_equal(
+        dplyr::collect(query(ibex_tbl(input, fallback = "error"))),
+        query(input)
+    )
+})
+
 test_that("nullable aggregate semantics require explicit na.rm", {
     input <- tibble::tibble(g = c("a", "a"), x = c(1, NA_real_))
 

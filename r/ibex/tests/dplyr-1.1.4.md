@@ -1,7 +1,7 @@
 # Upstream dplyr conformance pilot
 
 Source is [dplyr 1.1.4](https://github.com/tidyverse/dplyr/tree/74de24448833278fc03c8ba5f455aa7c888295b8/tests/testthat)
-(commit `74de24448833278fc03c8ba5f455aa7c888295b8`, MIT, copyright the dplyr authors). The required pilot also runs under dplyr 1.1.0.
+(commit `74de24448833278fc03c8ba5f455aa7c888295b8`, MIT, copyright the dplyr authors). CI runs the required pilot under dplyr 1.1.0 and 1.2.1.
 
 | Source file and case | Adaptation |
 |---|---|

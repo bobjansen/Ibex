@@ -1,5 +1,7 @@
 # ibex dplyr compatibility
 
+CI tests dplyr 1.1.0 and 1.2.1. The development lockfile uses 1.2.1.
+
 This table describes the native `ibex_tbl` MVP. “Fallback” means the complete
 native prefix is collected once and the current verb is replayed by local
 dplyr. The default in-memory policy warns; `fallback = "error"` prohibits that

@@ -22,7 +22,7 @@ jobs:
     strategy:
       matrix:
         # Minimum supported release and the version pinned by renv.lock.
-        dplyr: ["1.1.0", "1.1.4"]
+        dplyr: ["1.1.0", "1.2.1"]
     steps:
       - uses: actions/checkout@v6
 

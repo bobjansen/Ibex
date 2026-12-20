@@ -1,0 +1,6 @@
+// One trade can match several quotes at the chosen time.
+let trades = as_timeframe(Table { ts = [1, 3, 5], symbol = ["A", "A", "A"] }, "ts");
+let quotes = as_timeframe(Table {
+    ts = [2, 2, 2, 4], symbol = ["A", "B", "A", "A"], bid = [10, 20, 11, 12]
+}, "ts");
+trades asof join quotes on { ts, symbol } ties all;

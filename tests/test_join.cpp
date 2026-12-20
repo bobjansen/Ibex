@@ -557,6 +557,16 @@ TEST_CASE("join: directional time matches handle duplicate quotes and ties", "[j
           std::vector<std::int64_t>{11, 11, 13, 13, 14, 14});
     CHECK(matches("trades nearest join quotes on t strict;") ==
           std::vector<std::int64_t>{11, 13, 13, 13, 14, 14});
+    CHECK(matches("trades asof join quotes on t ties all;") ==
+          std::vector<std::int64_t>{0, 10, 11, 10, 11, 12, 13, 12, 13, 14});
+    CHECK(matches("trades forward asof join quotes on t ties all;") ==
+          std::vector<std::int64_t>{10, 11, 10, 11, 12, 13, 14, 14, 0});
+    CHECK(matches("trades nearest join quotes on t ties all;") ==
+          std::vector<std::int64_t>{10, 11, 10, 11, 12, 13, 12, 13, 14, 14});
+    CHECK(matches("trades nearest join quotes on t strict ties all;") ==
+          std::vector<std::int64_t>{10, 11, 12, 13, 12, 13, 12, 13, 14, 14});
+    CHECK(interpret_error("trades asof join quotes on t ties all expect n:1;", tables)
+              .find("matches more than one row on the right") != std::string::npos);
 }
 
 TEST_CASE("join: asof join time-only key (no equality keys)", "[join][asof]") {
@@ -2969,7 +2979,7 @@ TEST_CASE("join: a parallel asof join gives the serial, row-order answer",
     Column<std::int64_t> rkey;
     Column<std::int64_t> rrow;
     for (std::size_t i = 0; i < kRight; ++i) {
-        rts.push_back(Timestamp{static_cast<std::int64_t>((i * 3) / 2) * 10});  // ties
+        rts.push_back(Timestamp{static_cast<std::int64_t>(i / 9) * 10});  // interleaved ties
         rsym.push_back("S" + std::to_string(i % 7));
         rkey.push_back(static_cast<std::int64_t>(i % 7));
         rrow.push_back(static_cast<std::int64_t>(i));
@@ -3057,6 +3067,46 @@ TEST_CASE("join: a parallel asof join gives the serial, row-order answer",
                 }
             }
             CHECK(wrong == 0);
+        }
+    }
+
+    for (const auto& [src, by_key] :
+         {std::pair{"lhs asof join rhs_t on ts ties all;", false},
+          std::pair{"lhs asof join rhs_s on {ts, symbol} ties all;", true},
+          std::pair{"lhs asof join rhs_k on {ts, key} ties all;", true}}) {
+        INFO(src);
+        for (const auto* exec : {&serial, &parallel}) {
+            auto out = run(src, *exec);
+            REQUIRE(out.has_value());
+            CHECK(out->time_index() == std::optional<std::string>{"ts"});
+            const auto* matched = out->find_entry("rrow");
+            REQUIRE(matched != nullptr);
+            const auto& values = std::get<Column<std::int64_t>>(*matched->column);
+            const auto& want = by_key ? want_key : want_time;
+            std::size_t row = 0;
+            std::size_t wrong = 0;
+            for (std::size_t l = 0; l < kLeft; ++l) {
+                if (!want[l].has_value()) {
+                    REQUIRE(row < out->rows());
+                    wrong += runtime::is_null(*matched, row++) ? 0U : 1U;
+                    continue;
+                }
+                const auto last = static_cast<std::size_t>(*want[l]);
+                auto first = last;
+                while (first > 0 && rts[first - 1] == rts[last]) {
+                    --first;
+                }
+                for (auto r = first; r <= last; ++r) {
+                    if (!by_key || rkey[r] == lkey[l]) {
+                        REQUIRE(row < out->rows());
+                        wrong +=
+                            !runtime::is_null(*matched, row) && values[row] == rrow[r] ? 0U : 1U;
+                        ++row;
+                    }
+                }
+            }
+            CHECK(wrong == 0);
+            CHECK(row == out->rows());
         }
     }
 

@@ -1429,7 +1429,7 @@ expr            = primary
                 | expr "is" [ "not" ] "null"
                 | expr pair_join expr "on" join_keys join_options [ join_take ]
                 | expr membership_join expr "on" join_keys join_options
-                | expr time_join expr "on" join_keys [ "strict" ] join_options [ join_take ]
+                | expr time_join expr "on" join_keys [ "strict" ] [ "ties" "all" ] join_options [ join_take ]
                 | expr "cross" "join" expr [ join_suffix ]
                 | expr ( pair_join | membership_join ) expr "on" expr [ join_suffix ] ;
 
@@ -2913,7 +2913,7 @@ nondecreasing time indexes. An input with a decreasing timestamp is a runtime
 error, even if its timestamps increase within each equality-key group. The
 `on` list must pair the two time-index columns. Additional pairs are equality
 keys.
-Each left row selects at most one right row within its group:
+By default each left row selects at most one right row within its group:
 
 | Form | Right row selected |
 |---|---|
@@ -2924,6 +2924,14 @@ Each left row selects at most one right row within its group:
 Exact times match by default. Append `strict` immediately after the `on` key
 or key list to exclude all rows at the left time. A left row with no eligible
 right row has null right payloads.
+
+Add `ties all` after the key list or after `strict` to return every right
+row at the chosen timestamp in its equality group. The chosen timestamp
+follows the same direction and strictness rules, including the later
+timestamp preference for an equidistant nearest match. For each left row,
+tied right rows appear in encounter order. The join retains an unmatched
+left row once, with null right payloads. Cardinality declarations count the
+expanded pairs. `ties all` requires all selected matches to be retained.
 
 ---
 

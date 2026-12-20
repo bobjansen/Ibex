@@ -887,6 +887,14 @@ class Parser {
                 advance();
                 asof.allow_exact = false;
             }
+            if (kind == JoinKind::Asof && check(TokenKind::Identifier) && peek().lexeme == "ties") {
+                advance();
+                if (!check(TokenKind::Identifier) || peek().lexeme != "all") {
+                    return fail_expr(peek(), "expected 'all' after 'ties' in asof join");
+                }
+                advance();
+                asof.all_ties = true;
+            }
             // `suffix { "_l", "_r" }` trails the key/predicate clause, and is
             // available on a cross join too, which has no `on` to trail.
             std::optional<JoinSuffix> suffix;
@@ -961,6 +969,10 @@ class Parser {
                                         "`take` chooses among a row's matches, but a semi or anti "
                                         "join emits each left row at most once already");
                     return nullptr;
+                }
+                if (asof.all_ties && *parsed != MatchSelection::All) {
+                    return fail_expr(previous(),
+                                     "'ties all' cannot be combined with match selection");
                 }
                 take = parsed;
             }

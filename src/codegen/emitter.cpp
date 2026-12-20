@@ -1943,7 +1943,7 @@ auto Emitter::emit_join_suffix(const ir::JoinSuffixPolicy& suffix, ir::NullMatch
                                 : asof.direction == AsofDirection::Forward ? "Forward"
                                                                            : "Backward";
         tail_arg += std::string(", ibex::AsofOptions{ibex::AsofDirection::") + direction + ", " +
-                    (asof.allow_exact ? "true}" : "false}");
+                    (asof.allow_exact ? "true" : "false") + (asof.all_ties ? ", true}" : "}");
     }
     const std::string null_arg = null_match == ir::NullMatch::Equal
                                      ? ", ibex::ir::NullMatch::Equal"

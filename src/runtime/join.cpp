@@ -707,6 +707,10 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
         return std::unexpected("join requires at least one key");
     }
 
+    if (asof.all_ties && (kind != ir::JoinKind::Asof || take != ir::MatchSelection::All)) {
+        return std::unexpected("'ties all' requires an asof join without match selection");
+    }
+
     // Asof preconditions run before per-key column validation: a typical
     // "forgot as_timeframe" mistake produces a Timestamp-vs-Int mismatch on
     // the time key, but the actionable diagnosis is "promote the other side",
@@ -2108,7 +2112,35 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                 const auto time_at = [&](std::size_t r) {
                     return time_value_to_int(right_times[r]);
                 };
+                // The directional cursor still picks the same timestamp. For ties
+                // all, link the equal-time runs within each right equality group so
+                // a cursor's chosen row can expand directly to the whole run.
+                struct TiedRows {
+                    std::size_t first = kNull;
+                    std::size_t next = kNull;
+                };
+                std::vector<TiedRows> ties(asof.all_ties ? n_right : 0);
+                const auto link_ties = [&](std::size_t size, const auto& row_at) {
+                    if (size == 0) {
+                        return;
+                    }
+                    std::size_t previous = row_at(0);
+                    ties[previous].first = previous;
+                    for (std::size_t i = 1; i < size; ++i) {
+                        const std::size_t row = row_at(i);
+                        if (time_at(row) == time_at(previous)) {
+                            ties[row].first = ties[previous].first;
+                            ties[previous].next = row;
+                        } else {
+                            ties[row].first = row;
+                        }
+                        previous = row;
+                    }
+                };
                 if (left_eq_keys.empty()) {
+                    if (asof.all_ties) {
+                        link_ties(n_right, std::identity{});
+                    }
                     // Independent left ranges start at the first possible exact match
                     // and then walk the sorted right input.
                     for_fixed_ranges(
@@ -2172,6 +2204,12 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                                             buckets.emplace_back();
                                         }
                                         buckets[it->second].push_back(r);
+                                    }
+                                    if (asof.all_ties) {
+                                        for (const auto& rows : buckets) {
+                                            link_ties(rows.size(),
+                                                      [&](std::size_t i) { return rows[i]; });
+                                        }
                                     }
                                     // per-key merge cursors advance through `pos`.
                                     // NOLINTNEXTLINE(misc-const-correctness)
@@ -2271,6 +2309,11 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                                         }
                                         const std::size_t rb = right_rows.begin[g];
                                         const std::size_t re = right_rows.begin[g + 1];
+                                        if (asof.all_ties) {
+                                            link_ties(re - rb, [&](std::size_t i) {
+                                                return right_rows.rows[rb + i];
+                                            });
+                                        }
                                         AsofCursor cursor;
                                         for (std::size_t k = left_rows.begin[g];
                                              k < left_rows.begin[g + 1]; ++k) {
@@ -2318,6 +2361,12 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                         right_groups[group].push_back(r);
                     }
 
+                    if (asof.all_ties) {
+                        for (const auto& [key, rows] : right_groups) {
+                            link_ties(rows.size(), [&](std::size_t i) { return rows[i]; });
+                        }
+                    }
+
                     robin_hood::unordered_map<Key, AsofCursor, KeyHash, KeyEqIeee> right_pos;
                     right_pos.reserve(right_groups.size());
 
@@ -2347,11 +2396,30 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                     }
                 }
 
-                materialize_left_identity(right_idx);
-                // One output row per left row, in left order: a `Preserve` with respect
-                // to the left input. So the left's ordering and group-major claim carry
-                // over too, not just its time index -- each surviving only if the column
-                // naming it is still present after the join's column merge.
+                if (asof.all_ties) {
+                    std::vector<std::size_t> left_pairs;
+                    std::vector<std::size_t> right_pairs;
+                    left_pairs.reserve(n_left);
+                    right_pairs.reserve(n_left);
+                    for (std::size_t l = 0; l < n_left; ++l) {
+                        const std::size_t match = right_idx[l];
+                        if (match == kNull) {
+                            left_pairs.push_back(l);
+                            right_pairs.push_back(kNull);
+                        } else {
+                            for (auto r = ties[match].first; r != kNull; r = ties[r].next) {
+                                left_pairs.push_back(l);
+                                right_pairs.push_back(r);
+                            }
+                        }
+                    }
+                    materialize(left_pairs, right_pairs);
+                } else {
+                    materialize_left_identity(right_idx);
+                }
+                // Consecutive repetitions of a left row retain its ordering,
+                // time index and group boundaries, just like the identity path.
+                // Keep only claims whose columns survive the join.
                 apply_table_properties(output, TableProperties::derive(
                                                    table_properties_of(left),
                                                    [&](const std::string& name) -> KeyFate {

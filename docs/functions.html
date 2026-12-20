@@ -76,6 +76,7 @@
           <tr><td><code>a anti join b on id</code></td><td>Keep each row of a that has no match. Return only columns from a.</td></tr>
           <tr><td><code>a cross join b</code></td><td>Pair every row of a with every row of b.</td></tr>
           <tr><td><code>a asof join b on ts</code></td><td>For each row of TimeFrame a, take the last row of TimeFrame b at or before its time.</td></tr>
+          <tr><td><code>a asof join b on ts ties all</code></td><td>Keep every right row at the chosen time.</td></tr>
           <tr><td><code>a forward asof join b on ts</code></td><td>Take the first right row at or after the left time.</td></tr>
           <tr><td><code>a nearest join b on ts</code></td><td>Take the closest right row in time. A tie goes to the later time.</td></tr>
         </tbody>

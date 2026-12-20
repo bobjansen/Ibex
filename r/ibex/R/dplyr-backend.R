@@ -931,9 +931,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         fn <- sub("dplyr::", "", identity, fixed = TRUE)
         matched <- tryCatch(match.call(getExportedValue("dplyr", fn), expr),
                             error = function(e) NULL)
-        if (is.null(matched) || is.null(matched$x) || !is.null(matched$order_by) ||
-            length(matched$...) || any(!arg_names %in% c("", "x", "n", "default"))) {
-            ibex_unsupported("Native lag() and lead() accept x, n and default.", expr)
+        if (is.null(matched) || is.null(matched$x) ||
+            length(matched$...) || any(!arg_names %in% c("", "x", "n", "default", "order_by"))) {
+            ibex_unsupported("Native lag() and lead() accept x, n, default and order_by.", expr)
         }
         value <- ibex_translate_expr(matched$x, quo_env, x, context, state)
         offset <- matched$n %||% 1L
@@ -946,10 +946,25 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             ibex_unsupported("Native lag() and lead() require an atomic row expression.", expr)
         }
         default <- ibex_translate_default(matched$default, value$type, quo_env, state, expr)
-        return(ibex_expr_result(
-            ibex_call(fn, list(value$code, as.character(as.integer(offset)), default = default)),
-            value$type, TRUE, refs = value$refs, ordered = TRUE
-        ))
+        code <- ibex_call(fn, list(value$code, as.character(as.integer(offset)), default = default))
+        if (!is.null(matched$order_by)) {
+            key <- ibex_translate_expr(matched$order_by, quo_env, x, context, state)
+            if (!is.list(key$code) || !identical(key$code$kind, "column") ||
+                !key$code$name %in% x$schema$names ||
+                !key$type %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp")) {
+                ibex_unsupported("Native shift order_by requires a supported column.", expr)
+            }
+            if (!is.null(x$time_index) || !is.null(x$pending_window)) {
+                ibex_unsupported("Native shift order_by requires a table without a TimeFrame index.", expr)
+            }
+            occupied <- c(ibex_plan_names(x), state$mutate_name, names(state$ordered_shifts))
+            candidates <- sprintf("__ibex_shift_%04d", seq_len(length(occupied) + 1L))
+            helper <- setdiff(candidates, occupied)[[1]]
+            state$ordered_shifts[[helper]] <- list(code = code, type = value$type, key = key)
+            return(ibex_expr_result(list(kind = "column", name = helper), value$type,
+                                    refs = c(value$refs, key$refs)))
+        }
+        return(ibex_expr_result(code, value$type, refs = value$refs, ordered = TRUE))
     }
     if (startsWith(identity, "ibex::")) {
         fn <- sub(".*::", "", identity)
@@ -1134,6 +1149,7 @@ ibex_state <- function(x) {
     state <- new.env(parent = emptyenv())
     state$scalars <- x$captured_scalars
     state$rank_keys <- list()
+    state$ordered_shifts <- list()
     state
 }
 
@@ -1377,6 +1393,34 @@ filter.ibex_tbl <- function(.data, ..., .by = NULL, .preserve = FALSE) {
     }, replay)
 }
 
+# Materialize each shift in its own order, then evaluate the enclosing
+# expression in encounter order, including any ordinary lag or lead calls.
+ibex_stage_ordered_shifts <- function(x, shifts, output_name, scalars) {
+    occupied <- c(ibex_plan_names(x), names(shifts), output_name)
+    candidates <- sprintf("__ibex_shift_order_%04d",
+                          seq_len(length(occupied) + 1L + length(shifts)))
+    private <- setdiff(candidates, occupied)
+    position <- private[[1L]]
+    ordering <- x$ordering
+    x <- ibex_add_private_field(x, position, ibex_call("cumsum", list("1")),
+                                "Int64", scalars = scalars)
+    for (i in seq_along(shifts)) {
+        shift <- shifts[[i]]
+        key <- shift$key$code$name
+        if (shift$key$type == "Float64") {
+            # dplyr interleaves NA and NaN in original order at the end.
+            key <- private[[i + 1L]]
+            x <- ibex_add_private_field(x, key, ibex_call("null_if_nan", list(shift$key$code)),
+                                        "Float64")
+        }
+        x <- ibex_append_step(x, list(kind = "order", names = c(key, position),
+                                      descending = c(FALSE, FALSE)), ordering = NULL)
+        x <- ibex_add_private_field(x, names(shifts)[[i]], shift$code, shift$type, by = x$groups)
+    }
+    ibex_append_step(x, list(kind = "order", names = position, descending = FALSE),
+                     ordering = ordering)
+}
+
 ibex_mutate_impl <- function(.data, dots, keep = "all", before = NULL, after = NULL,
                              verb = "mutate", replay = NULL, by = NULL) {
     if (is.null(replay)) {
@@ -1395,8 +1439,19 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = NULL, after = N
             name <- names(dots)[[i]]
             if (!nzchar(name)) ibex_unsupported("Every native mutate expression must be named.", rlang::quo_get_expr(dots[[i]]))
             state <- ibex_state(out)
+            state$mutate_name <- name
             translated <- ibex_translate_quosure(dots[[i]], out, "update", state)
             step_groups <- if (translated$aggregate || translated$ordered) out$groups else character()
+            has_ordered_shifts <- length(state$ordered_shifts) > 0L
+            if (has_ordered_shifts) {
+                # dplyr keeps the groups from the start of the verb even if an
+                # earlier field has overwritten a grouping column.
+                if (any(names(dots)[seq_len(i - 1L)] %in% out$groups)) {
+                    ibex_unsupported("Native shift order_by requires unchanged grouping keys.")
+                }
+                output_names <- unique(c(out$schema$names, name))
+                out <- ibex_stage_ordered_shifts(out, state$ordered_shifts, name, state$scalars)
+            }
             schema <- out$schema
             pos <- match(name, schema$names)
             if (is.na(pos)) {
@@ -1412,6 +1467,17 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = NULL, after = N
             ordering <- out$ordering
             if (!is.null(ordering) && name %in% ordering$name) ordering <- NULL
             out <- ibex_append_step(out, list(kind = "update", fields = list(list(name = name, code = translated$code)), groups = step_groups, window = ibex_take_window(out)), schema, ordering = ordering, scalars = state$scalars)
+            if (has_ordered_shifts) {
+                positions <- match(output_names, schema$names)
+                schema[c("names", "types", "categorical", "timezone")] <- lapply(
+                    schema[c("names", "types", "categorical", "timezone")],
+                    function(column) column[positions]
+                )
+                fields <- lapply(output_names, function(column) {
+                    list(name = column, code = ibex_quote_identifier(column))
+                })
+                out <- ibex_append_step(out, list(kind = "project", fields = fields), schema = schema)
+            }
         }
         out$pending_window <- NULL
         # Grouping supplied per-call does not outlive the call.
@@ -1790,15 +1856,21 @@ ibex_join_schema <- function(x, y, keys, suffix) {
     schema
 }
 
-ibex_join_add_int <- function(x, name, code = ibex_call("cumsum", list("1")),
-                              by = character()) {
+ibex_add_private_field <- function(x, name, code, type, by = character(),
+                                   scalars = x$captured_scalars) {
     schema <- x$schema
     schema$names <- c(schema$names, name)
-    schema$types <- c(schema$types, "Int64")
+    schema$types <- c(schema$types, type)
     schema$categorical <- c(schema$categorical, FALSE)
     schema$timezone <- c(schema$timezone, NA_character_)
     ibex_append_step(x, list(kind = "update", groups = by,
-                             fields = list(list(name = name, code = code))), schema = schema)
+                             fields = list(list(name = name, code = code))),
+                     schema = schema, scalars = scalars)
+}
+
+ibex_join_add_int <- function(x, name, code = ibex_call("cumsum", list("1")),
+                              by = character()) {
+    ibex_add_private_field(x, name, code, "Int64", by = by)
 }
 
 # A right tuple may match at most one row when the plan deduplicates a subset

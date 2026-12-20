@@ -98,6 +98,49 @@ test_that("lag and lead broadcast within groups and accept typed scalar defaults
     }
 })
 
+test_that("ordered shifts restore input order and keep missing keys stable", {
+    input <- tibble::tibble(
+        g = c("b", "a", "b", "b", "a", "a", "b", "c", "a"),
+        x = c(4, 3, 5, NA_real_, 1, 2, 8, 9, 6),
+        time = c(NA_real_, 1, NaN, 0, NA, 1, -Inf, 1, NaN),
+        label = c("z", "z", "a", "ä", NA, "A", "A", "c", "a"),
+        `__ibex_shift_order_0001` = as.double(seq_len(9L))
+    )
+    for (data in list(input, input[0, ])) {
+        compare_native_syntax(data, function(x) {
+            dplyr::mutate(
+                x,
+                `__ibex_shift_0001` = dplyr::lag(x, order_by = time, default = -1),
+                x = dplyr::lead(x, n = 2L, order_by = label, default = 0) +
+                    dplyr::lag(x, order_by = time, default = 0) +
+                    dplyr::lag(x, default = 0),
+                check = dplyr::lag(x, order_by = time),
+                .by = g
+            )
+        }, "cumsum.*null_if_nan.*order.*lag.*order.*select")
+        compare_native_syntax(data, function(x) {
+            dplyr::group_by(x, g) |>
+                dplyr::transmute(before = dplyr::lag(x, order_by = time))
+        }, "order.*lag.*by.*order.*select")
+    }
+    compare_native_syntax(input, function(x) {
+        dplyr::arrange(x, label) |> dplyr::mutate(after = dplyr::lead(x, order_by = time))
+    }, "order.*lead.*order.*select")
+})
+
+test_that("ordered shifts accept logical and temporal keys and earlier mutate fields", {
+    input <- tibble::tibble(
+        value = c(3, 5, 4, 2),
+        date = as.Date(c(2, 1, 1, NA), origin = "1970-01-01"),
+        timestamp = as.POSIXct(c(3, 1, 2, NA), origin = "1970-01-01", tz = "UTC")
+    )
+    compare_native_syntax(input, function(x) {
+        dplyr::mutate(x, key = value > 3, logical_shift = dplyr::lag(value, order_by = key),
+                      date_shift = dplyr::lead(value, order_by = .data$date),
+                      time_shift = dplyr::lag(value, order_by = timestamp, n = 0L))
+    }, "order.*lag.*order.*lead.*order.*lag")
+})
+
 test_that("tail uses encounter order, clips counts and preserves zero-column height", {
     input <- tibble::tibble(x = c(3, NA, 1, 2))
     for (data in list(input, input[0, ], tibble::tibble(.rows = 4))) {
@@ -122,7 +165,8 @@ test_that("unsupported variants replay the current verb under each fallback poli
     input <- tibble::tibble(g = c("a", "b", "a"), x = c(2, 1, 6))
     operations <- list(
         function(x) dplyr::slice_tail(x, prop = .5),
-        function(x) dplyr::mutate(x, shifted = dplyr::lag(x, order_by = g)),
+        function(x) dplyr::mutate(x, shifted = dplyr::lag(x, order_by = dplyr::desc(g))),
+        function(x) dplyr::mutate(x, g = "all", shifted = dplyr::lag(x, order_by = x), .by = g),
         function(x) dplyr::semi_join(x, tibble::tibble(y = c(2, 3)), by = dplyr::join_by(x < y))
     )
     for (run in operations) {

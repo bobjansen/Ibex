@@ -149,8 +149,8 @@ captures, schema inference and verb-boundary fallback as each slice widens.
 3. **Ordered operations.** Add a narrow translation for dplyr `lag()` and
    `lead()` in mutate with a supported constant offset and typed scalar
    default. Test grouping, ties, short groups, offsets outside the group,
-   and encounter order. Treat `order_by` as a separate increment because
-   it must restore original row positions. Follow with constant non-negative
+   and encounter order. Column `order_by` now uses an input row position to
+   break ordering ties and restore encounter order. Follow with constant non-negative
    `slice_tail(n = ...)` using Ibex `tail` when order and grouping agree;
    handle `prop`, negative counts and per-call groups separately.
 4. **Joins.** Start with equality-only `join_by()` that uses the existing

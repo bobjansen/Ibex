@@ -38,6 +38,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang-18 cmake ninja-build libcurl4-openssl-dev libuv1-dev
           Rscript --vanilla -e 'install.packages(c("remotes", "nanoarrow", "rlang", "tibble", "tidyselect", "vctrs", "testthat"), repos = "https://cloud.r-project.org")'
+          # vctrs 0.7 made vec_is_vector() defunct. dplyr 1.1.0 still calls it.
+          if [ "${{ matrix.dplyr }}" = "1.1.0" ]; then
+            Rscript --vanilla -e 'remotes::install_version("vctrs", version = "0.6.5", upgrade = "never", repos = "https://cloud.r-project.org")'
+          fi
           Rscript --vanilla -e 'remotes::install_version("dplyr", version = "${{ matrix.dplyr }}", upgrade = "never", repos = "https://cloud.r-project.org")'
 
       - name: Build Ibex libraries for ibex
@@ -52,6 +56,8 @@ jobs:
             -DIBEX_BUILD_PARQUET=OFF \
             -DIBEX_BUILD_LIGHTGBM=OFF
           cmake --build build-ibex --parallel 2
+          test -f build-ibex/tools/csv.ibex
+          test -f build-ibex/tools/csv.so
 
       - name: Install and test ibex
         env:
@@ -61,8 +67,13 @@ jobs:
           # Do not switch to the repository's unpopulated renv library here.
           RENV_CONFIG_AUTOLOADER_ENABLED: "false"
         run: |
-          R CMD INSTALL r/ibex
-          Rscript --vanilla -e 'testthat::test_package("ibex")'
+          R CMD INSTALL --install-tests r/ibex
+          Rscript --vanilla -e '
+            files <- list.files(system.file("tests", package = "ibex"),
+                                pattern = "^test-.*[.]R$", recursive = TRUE)
+            stopifnot("No installed ibex test files found" = length(files) > 0L)
+            testthat::test_package("ibex", stop_on_failure = TRUE)
+          '
 
   build-and-test:
     strategy:

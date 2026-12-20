@@ -77,7 +77,7 @@ test_that("a scalar result comes back as a length-1 vector of its type", {
 test_that("a null scalar comes back as the NA of its type", {
     sess <- create_session()
     session_eval(sess, "let t = Table { a = [1] }[update { v = case { a > 5 => 1.5, else => NULL } }];")
-    session_eval(sess, "let m = scalar(t[select { m = max(v) }], m);")
+    session_eval(sess, "let m = scalar(t[select { m = max(v, default = null) }], m);")
     expect_identical(session_eval(sess, "m;"), NA_real_)
     expect_identical(session_eval(sess, "String(NULL);"), NA_character_)
     expect_identical(session_eval(sess, "let b: Bool = NULL; b;"), NA)

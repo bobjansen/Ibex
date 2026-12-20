@@ -217,6 +217,21 @@ TEST_CASE("Arrow C Data export maps categoricals to dictionary arrays", "[intero
     array.release(&array);
 }
 
+TEST_CASE("Arrow C Data preserves the height of a column-less table", "[interop][arrow]") {
+    ibex::runtime::Table table;
+    table.logical_rows = 5;
+    ArrowArray array{};
+    ArrowSchema schema{};
+    REQUIRE(ibex::interop::export_table_to_arrow(table, &array, &schema));
+
+    const auto imported = ibex::interop::import_table_from_arrow(array, schema);
+    ibex::interop::release_arrow_array(&array);
+    ibex::interop::release_arrow_schema(&schema);
+    REQUIRE(imported);
+    CHECK(imported->columns.empty());
+    CHECK(imported->rows() == 5);
+}
+
 TEST_CASE("Arrow C Data import round-trips values, validity, and table metadata",
           "[interop][arrow]") {
     ibex::runtime::Table table;

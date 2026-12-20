@@ -191,9 +191,9 @@ test_that("poorman cases outside native ibex support are classified separately",
         class = "ibex_translation_error"
     )
 
-    # Source: inst/tinytest/test_slice.R @ c9eb1f1 — tail slicing.
+    # Source: inst/tinytest/test_slice.R @ c9eb1f1 — proportional tail slicing.
     expect_error(
-        dplyr::slice_tail(ibex_tbl(input, fallback = "error"), n = 1L),
+        dplyr::slice_tail(ibex_tbl(input, fallback = "error"), prop = 0.5),
         class = "ibex_translation_error"
     )
 

@@ -7,20 +7,21 @@ collection and `fallback = "collect"` makes it silent.
 
 | Area | Native contract | Falls back or errors |
 |---|---|---|
-| Sources | In-memory data frames, tibbles, and nanoarrow-compatible tables; ordered schema and row count are read without a query | Session-resident/plugin sources are not public constructors yet |
+| Sources | In-memory data frames, tibbles, nanoarrow-compatible tables, and local Parquet via `ibex_read_parquet()` with the plugin available | Other session-resident and plugin sources have no dplyr constructor |
 | Time series | `as_timeframe(timestamp)` promotes Timestamp, Date, or Int64-nanosecond data; `window("5m")` applies to the next native `mutate()` or `summarise()`; rolling helpers and `window_start()` / `window_end()` translate lazily; `resample("1m", close = last(price), .by = symbol)` produces fixed bars | A missing/nullable index, invalid duration, local evaluation of a rolling marker, or resampling without a TimeFrame |
 | `select`, `rename`, `relocate` | tidyselect is resolved against the stored schema in R; non-syntactic names are quoted centrally | A column name containing the Ibex template marker `${` is rejected until the lexer can quote it unambiguously |
-| `filter` | Arithmetic, comparison, `%in%` with an atomic candidate vector, `&`, `|`, `!`, registered scalar functions, `between()`, `is.na()`, and `is.nan()`; `.by` | `.preserve = TRUE`, unknown/masked calls, R recycling, and unsupported captures |
-| `mutate`, `transmute` | Named sequential fields, row-local registered expressions, captured length-one scalars; grouped aggregates broadcast with Ibex `by`; `min_rank(x)`, `dense_rank(x)`, `row_number(x)`, and `cume_dist(x)`; `.by` | `.keep` other than `"all"`, placement options, unknown/masked calls, arbitrary R closures, and unsupported rank helpers |
+| `filter` | Arithmetic, comparison, `%in%` with an atomic candidate vector, `&`, `|`, `!`, registered scalar functions, `between()`, `is.na()`, and `is.nan()`; aggregate predicates with `.by` or existing groups; ungrouped rank predicates | `.preserve = TRUE`, unknown/masked calls, R recycling, grouped rank, rank mixed with aggregate predicates, and unsupported captures |
+| `mutate`, `transmute` | Named sequential fields, row-local registered expressions, captured length-one scalars; grouped aggregates broadcast with Ibex `by`; `min_rank(x)`, `dense_rank(x)`, `row_number(x)`, and `cume_dist(x)`; `lag()` and `lead()` with a literal non-negative offset and a supported scalar default; `.by` | `.keep` other than `"all"`, placement options, unknown/masked calls, arbitrary R closures, unsupported rank helpers, and shift `order_by` |
 | `group_by`, `ungroup` | Existing columns, `.add`, `.drop = TRUE`; grouping remains lazy metadata | Computed grouping expressions and `.drop = FALSE` |
 | `summarise` | `sum`, `mean`, `min`, `max`, `first`, `last`, and `n`; `.groups = "drop"`, `"drop_last"`, or `"keep"`; `.by` | Non-scalar summaries and unsupported aggregates |
 | `arrange` | Column names and registered `dplyr::desc(column)`; `.by_group` | Computed sort expressions and masked `desc()` |
-| `slice_head`, `head` | Constant non-negative `n`, including current groups | `prop`, `by`, and `slice_tail` |
+| `slice_head`, `head` | Constant non-negative `n`, including current groups | `prop` and `by` |
+| `slice_tail` | Constant non-negative `n` on ungrouped tables | `prop`, negative counts, and grouping |
 | `distinct` | Existing selected columns; all columns by default | Computed/renamed keys and subset `.keep_all = TRUE` |
 | `count`, `tally` | Lower to native grouping, aggregate, and optional ordering | Same restrictions as `group_by`, `summarise`, and `arrange` |
-| joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys, same-named or mapped (`by = c(a = "b")`), otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; a captured scalar on one side survives the join | `join_by()` and non-equality conditions, `na_matches = "na"` on a floating-point key, `keep`, multiplicity and relationship options, a mapped key whose name also occurs in the other input, captured scalars on *both* sides, and `nest_join`, which needs a list column Ibex has no representation for |
+| joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys, same-named or mapped (`by = c(a = "b")`), otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; scalar captures on either input survive the join | `join_by()` and non-equality conditions, `na_matches = "na"` on a floating-point key, `keep`, multiplicity and relationship options, a mapped key whose name also occurs in the other input, and `nest_join`, which needs a list column Ibex has no representation for |
 | `cross_join` | The Cartesian product, with `suffix`; it takes no `by` or `na_matches`, and every name both inputs hold is a collision, since no key folds two columns into one | `copy = TRUE`, and a collision under an empty suffix |
-| filtering joins | `semi_join` and `anti_join` under the same key and `na_matches` rules; they return the left columns unchanged and keep the input's grouping, since no column can be renamed or gain nulls | `copy = TRUE` and the key restrictions above, except that a mapped key cannot collide here |
+| filtering joins | `semi_join` and `anti_join` with character keys or equality-only `join_by()` and the same `na_matches` rules; they return the left columns unchanged and keep the input's grouping, since no column can be renamed or gain nulls | `copy = TRUE` and the key restrictions above, with mapped keys allowed even when the name occurs in the other input |
 
 ## Types and missing values
 
@@ -101,10 +102,10 @@ ordering (see below), so a pipeline that depends on group order should end in
 
 A captured scalar — an R value that reached the plan through the scalar
 registry — is carried across a join, so a `filter(x > threshold)` before an
-`inner_join()` stays native. Both inputs are evaluated in one scalar
-environment, and captures are named per table counting from one, so two sides
-that each captured something claim the same name for different values. That
-case falls back; anything with captures on at most one side does not.
+`inner_join()` stays native. Both inputs are evaluated in one scalar environment.
+Independent captures receive distinct rendered names, and a shared capture
+keeps one binding when the same plan is reused. Display redacts values only
+at scalar references.
 
 Ibex aggregates skip nulls. For a nullable input, native aggregate translation
 therefore requires an explicit `na.rm = TRUE` (or `na_rm = TRUE` for
@@ -126,10 +127,14 @@ that matched — proves its key, while `anti_join` keeps exactly the rows that
 did not and cannot. A plan the core cannot describe falls back to assuming
 every column nullable, which only ever costs native execution.
 
-All-null and empty inputs can still differ: Ibex returns null
-for value-bearing aggregates, while some R aggregates return a sentinel such as
-zero or infinity. Pipelines that require R's empty-input sentinel should use
-local dplyr.
+With `na.rm = TRUE`, floating-point reductions translate NaN to null before
+aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.
+Floating-point `min()` and `max()` return the corresponding infinity when no
+values remain. Integer extrema that might need a floating-point infinity use
+local dplyr. `first()` and `last()` accept a supported scalar `default` and
+`na_rm = TRUE`; potentially nullable input with `na_rm = FALSE` uses local
+dplyr so leading or trailing missing values keep their positions. Ibex's
+rolling helpers use a null default for partial rolling statistics.
 
 Ibex does not implement R vector recycling. Only columns and supported
 length-one scalar captures are translated. Captured values cross through the

@@ -175,7 +175,7 @@ warn_int64_precision <- function(data, schema) {
 }
 
 normalize_table_binding <- function(value) {
-    if (is.null(value) || inherits(value, "data.frame")) {
+    if (is.null(value) || (inherits(value, "data.frame") && length(value))) {
         return(value)
     }
 

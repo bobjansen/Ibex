@@ -1,6 +1,6 @@
 # Ribex syntax coverage
 
-Status: proposed. Baseline: `ce98740d`. The last R-package change in this
+Status: implemented for the verified slices in [the results](ribex-syntax-coverage-results.md). Baseline: `ce98740d`. The last R-package change in this
 baseline is `069bd661`; subsequent core work includes staged filter predicates,
 ordered and grouped update expressions, guarded tuple and merge updates,
 nullable `sum`, and the language and grammar clarifications in SPEC.md.
@@ -34,10 +34,12 @@ execution support.
 
 Use tiny R-bound fixtures alongside inline tables. Keep most coverage in the
 session tests, with a small file-evaluation and one-shot smoke test for shared
-entry-point plumbing. Keep core failures with core parity tests. Fix confirmed
-R-only failures at the binding, schema or result-conversion seam, reusing the
-shared evaluator. Exercise namespace/plugin cases in a job with the requisite
-plugin present; document which packaged plugins and external plugins each
+entry-point plumbing. Use core parity tests for shared interpreter and
+transpiler semantics. Put REPL-specific regressions in the core REPL suite,
+including cross-call bindings, recovery after an error, and effect handling.
+Fix confirmed R-only failures at the binding, schema or result-conversion
+seam, reusing the shared evaluator. Exercise namespace/plugin cases in a job
+with the requisite plugin present; document which packaged and external plugins each
 installation can load. Inventory result types the bridge cannot represent
 before promising wider type support.
 
@@ -47,12 +49,75 @@ the package tests from an installed package with tests included
 (`R CMD INSTALL --install-tests r/ibex` followed by
 `Rscript --vanilla -e 'testthat::test_package("ibex", stop_on_failure = TRUE)'`).
 Set `IBEX_ROOT` and `IBEX_BUILD_DIR` to the checkout and its matching build
-and use an isolated R library. Check that the CI lane discovers and runs the
-R tests, since its installation command currently omits `--install-tests`.
+and use an isolated R library. Before recording the baseline, update both
+dplyr CI lanes to install with `--install-tests`, fail explicitly if no
+installed test files are discovered, and run the suite with
+`stop_on_failure = TRUE`. The test runner can return successfully when no
+installed tests are found.
 Verify the packaged configure path against the same source revision before
 making any compatibility claim.
 
-## 2. Extend lazy dplyr translation in small slices
+## 2. Use upstream dplyr for new conformance coverage
+
+Keep the existing [Poorman-derived tests](../r/ibex/tests/testthat/test-poorman-conformance.R)
+as a fast native regression suite with their
+[provenance and attribution](../r/ibex/tests/poorman-c9eb1f1.md).
+They already use local dplyr as the oracle, require an `ibex_tbl` before
+collection, and exercise declined cases separately. Move new compatibility
+coverage to dplyr proper. Its fixtures and assertions can expose combinations
+of grouping, ordering, type coercion and missing values that the current
+Poorman selection does not exercise.
+
+- Start with the dplyr 1.1.4 source revision and matching package version
+  already in the R CI matrix. Pin the source revision, selected cases, and
+  expected native passes. Keep the existing 1.1.0 package test lane and add
+  a matching upstream selection there only if version differences warrant it.
+- Pilot selected filter, mutate, summarise, window, slice and join cases.
+  Run the original test with a local tibble first. Reuse its fixtures and
+  assertions wherever the input and collection boundaries can be injected.
+  Where upstream constructs or inspects local tibbles inside a test, use a
+  small explicitly attributed adaptation with the source case ID and
+  adaptation recorded. Cover only the public data-frame behavior applicable
+  to a lazy backend. There is no need to intercept dplyr globally.
+- Run the same verb sequence on an `ibex_tbl` with `fallback = "error"`.
+  Check the lazy class before collection and compare results, diagnostics
+  and observable order at the appropriate boundary. Record native passes,
+  translation declines, wrong answers or wrong errors, and out-of-scope
+  cases separately. Keep type and order differences visible. Record any
+  intentional bridge type conversion exactly where the case encounters it.
+- Promote a small clean selection to required CI coverage. Fail on any
+  required case that starts declining, takes fallback, or changes its
+  answer. Keep a wider opt-in survey for prioritization and keep its raw
+  reports in ignored storage. The first deliverable is the pinned pilot
+  and its baseline, before widening translation.
+
+## 3. Introduce structured expressions at the translation boundary
+
+Keep the immutable verb steps and shared REPL. Build structured expressions
+inside the R adapter and render them only when handing a query to schema
+inference, execution or `show_query()`. Start with column references, typed
+capture references, and calls with named arguments. Represent whether an
+expression reads one row, a group or the full input, and carry the order
+requirements that affect its result. Let core inference supply authoritative
+types and nullability where it can describe the plan. Keep function identity
+and dplyr argument and fallback rules in the R layer.
+
+Pilot the representation on two concrete changes. A grouped filter needs
+the correct input scope for every predicate and may need a temporary column
+that is removed after filtering. A join with captures on both sides needs
+distinct binding identities and render-time name allocation, including when
+both branches came from the same source. Test branch reuse, identifiers
+that collide with generated names, and redacted display alongside execution.
+Reserve generated names against the plan's columns and other bindings.
+
+Use the same rendering path for execution and display, with redaction at
+scalar rendering. Decide whether the whole verb is supported before
+executing the native prefix. Migrate other expression shapes as their
+features need the structure and avoid a second evaluator or a second schema
+checker. Use the pinned cases to demonstrate parity before migrating any
+existing translation.
+
+## 4. Extend lazy dplyr translation in small slices
 
 The adapter currently rejects aggregate predicates, limits grouped mutate
 expressions that mix an aggregate with non-key columns, and sends
@@ -91,10 +156,13 @@ captures, schema inference and verb-boundary fallback as each slice widens.
    key mapping. Then evaluate `relationship` against `expect` and
    `multiple = "first"/"last"` against ordered `take`. Check cardinality
    before pair selection, preserved unmatched rows, and dplyr's input order.
+   Use the pinned dplyr release to check that an unexpected many-to-many
+   equality match with default options emits a warning and that explicit
+   `relationship = "many-to-many"` suppresses it while preserving the rows.
    Compare key coercion, output names and grouping before enabling any new
    shape. Keep inequality and rolling joins as separate follow-ups with
-   explicit tie, ordering and null-match fixtures. Resolve two-sided scalar
-   name collisions separately if they block those fixtures.
+   explicit tie, ordering and null-match fixtures. Use the structured capture
+   pilot for two-sided scalar bindings.
 
 SPEC.md sections 2.7, 3.5–3.6, 5.6–5.8, 6.5, 7 and 9 are the core
 contracts. Use explicit R helpers only for Ibex-specific behavior that has a
@@ -102,7 +170,32 @@ clear R-facing use, such as the existing rolling helpers. Raw evaluation
 already exposes native syntax such as guarded tuple/merge updates and
 `panic`.
 
-## 3. Acceptance and documentation
+## 5. Reuse the Polars adapter work
+
+- [Python lowering](../python/ibex/_lower.py) already emits explicit null
+  defaults for partial reductions and shifts and controls rank ties and
+  null placement. Reuse its Ibex call shapes as starting fixtures for the
+  defaults and ordered-operation slices. Derive the expected results from
+  dplyr for NA, NaN, empty inputs and tie methods.
+- [Polars window lowering](../python/ibex_polars/_adapter.py) stages window
+  fields and tracks order through grouped operations. Compare the generated
+  plan shapes when Ribex needs a temporary update for a filter or needs to
+  restore row positions after an ordered operation. Include the Polars
+  zero-column slice/row-count regression when checking R tail and projection
+  paths that admit zero-column inputs.
+- [Native Polars as-of lowering](../python/ibex_polars/_asof.py) covers
+  backward, forward and nearest strategies. Use its preconditions and tests
+  to scope a later dplyr rolling-join slice. In particular, TimeFrame
+  promotion sorts, so validate the dplyr match and tie rules before allowing
+  that sort and preserve left row identity where required.
+- Follow the [Polars conformance harness](../python/conformance/README.md)
+  pattern at R scale. Pin small native-required comparisons against each
+  dplyr version in CI, record declines separately from wrong answers, and
+  compare row order wherever dplyr promises it. A decline enters the work
+  queue by its first blocker. A wrong answer gets a regression test and
+  either a semantic fix or a narrower admission rule.
+
+## 6. Acceptance and documentation
 
 - Each raw syntax case in the inventory has a recorded outcome and a
   regression check at the layer that owns its behavior. Session tests cover

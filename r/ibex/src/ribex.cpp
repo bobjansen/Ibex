@@ -1117,6 +1117,37 @@ extern "C" SEXP ibex_c_session_table_info(SEXP session_sexp, SEXP name_sexp) {
 
 /// Infer the schema of a rendered lazy-plan query without executing it.
 ///
+namespace {
+
+auto inferred_type_name(ibex::ir::ColumnType type) -> const char* {
+    using ibex::ir::ColumnType;
+    switch (type) {
+        case ColumnType::Int32:
+            return "Int32";
+        case ColumnType::Int64:
+            return "Int64";
+        case ColumnType::Float32:
+            return "Float32";
+        case ColumnType::Float64:
+            return "Float64";
+        case ColumnType::Bool:
+            return "Bool";
+        case ColumnType::String:
+            return "String";
+        case ColumnType::Date:
+            return "Date";
+        case ColumnType::Timestamp:
+            return "Timestamp";
+        case ColumnType::Categorical:
+            return "Categorical";
+        case ColumnType::Decimal:
+            return "Decimal";
+    }
+    return nullptr;
+}
+
+}  // namespace
+
 /// Deliberately total: every way this can fail to reach a Known schema returns
 /// NULL rather than an error, because the caller's fallback -- assume every
 /// column nullable -- is sound for all of them.
@@ -1152,22 +1183,27 @@ extern "C" SEXP ibex_c_session_infer_schema(SEXP session_sexp, SEXP query_sexp,
     }
 
     const auto column_count = static_cast<R_xlen_t>(schema->fields().size());
-    SEXP out = PROTECT(Rf_allocVector(VECSXP, 2));
-    SEXP out_names = PROTECT(Rf_allocVector(STRSXP, 2));
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, 3));
+    SEXP out_names = PROTECT(Rf_allocVector(STRSXP, 3));
     SET_STRING_ELT(out_names, 0, Rf_mkChar("names"));
     SET_STRING_ELT(out_names, 1, Rf_mkChar("nullable"));
+    SET_STRING_ELT(out_names, 2, Rf_mkChar("types"));
     Rf_setAttrib(out, R_NamesSymbol, out_names);
 
     SEXP names = PROTECT(Rf_allocVector(STRSXP, column_count));
     SEXP nullable = PROTECT(Rf_allocVector(LGLSXP, column_count));
+    SEXP types = PROTECT(Rf_allocVector(STRSXP, column_count));
     for (R_xlen_t i = 0; i < column_count; ++i) {
         const auto& field = schema->fields()[static_cast<std::size_t>(i)];
         SET_STRING_ELT(names, i, Rf_mkCharCE(field.name.c_str(), CE_UTF8));
+        const auto* type = field.type ? inferred_type_name(*field.type) : nullptr;
+        SET_STRING_ELT(types, i, type ? Rf_mkChar(type) : NA_STRING);
         LOGICAL(nullable)[i] = field.non_null() ? FALSE : TRUE;
     }
     SET_VECTOR_ELT(out, 0, names);
     SET_VECTOR_ELT(out, 1, nullable);
-    UNPROTECT(4);
+    SET_VECTOR_ELT(out, 2, types);
+    UNPROTECT(5);
     return out;
 }
 

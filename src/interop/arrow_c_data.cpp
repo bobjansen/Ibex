@@ -1701,6 +1701,9 @@ auto import_table_impl(const ArrowArray& array, const ArrowSchema& schema,
     }
 
     runtime::Table table;
+    if (schema.n_children == 0) {
+        table.logical_rows = static_cast<std::size_t>(array.length);
+    }
     for (std::int64_t i = 0; i < schema.n_children; ++i) {
         const ArrowSchema* child_schema = schema.children[i];
         const ArrowArray* child_array = array.children[i];

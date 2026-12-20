@@ -27,6 +27,18 @@ returns a tibble. Unsupported calls follow the constructor's explicit
 an ordinary local tibble and never silently re-enters Ibex. See
 `inst/dplyr-compatibility.md` for the exact native surface and semantic notes.
 
+Grouped `mutate()` can combine columns with group reductions, and grouped
+`filter()` evaluates aggregate predicates against the input to the whole verb.
+An ungrouped filter also accepts supported rank predicates. Native shifts
+accept constant offsets in `mutate()`. Ungrouped `slice_tail()` uses the current
+row order. Filtering joins accept equality `join_by()` conditions. Each join
+input can carry its own scalar captures.
+
+The R bridge keeps `NA` distinct from `NaN`. Native numeric reductions use R's
+zero for an empty sum and NaN for an empty mean. Floating-point minimum and
+maximum use positive and negative infinity respectively when no values remain.
+See the compatibility matrix for integer endpoints and missing-value rules.
+
 Time-series plans stay lazy too. Promote a timestamp (or Date / integer-nanosecond)
 column with `as_timeframe()`, use `window()` immediately before `mutate()` or
 `summarise()`, and use `resample()` for fixed, epoch-aligned bars:
@@ -161,7 +173,7 @@ session_eval(sess, '
 ')
 
 summary <- session_eval(sess, '
-  train[select { avg_sepal = mean(Sepal_Length) }, by Species];
+  train[select { avg_sepal = mean(Sepal_Length, default = null) }, by Species];
 ')
 
 ggplot(summary, aes(Species, avg_sepal)) + geom_col()
@@ -193,7 +205,7 @@ let iris = csv::read("data/iris.csv");
 ```
 
 ```{ibex, session="demo", assign="summary"}
-iris[select { avg_sepal = mean(Sepal_Length) }, by Species, order Species];
+iris[select { avg_sepal = mean(Sepal_Length, default = null) }, by Species, order Species];
 ```
 
 ```{r}

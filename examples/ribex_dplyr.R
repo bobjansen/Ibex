@@ -35,3 +35,20 @@ show_query(query)
 # Execute the plan in Ibex and return the result as a tibble.
 result <- collect(query)
 print(result)
+
+# Use complete groups for reductions and shifts, then keep the last surviving rows.
+recent_active <- ibex_tbl(trades, fallback = "error") |>
+    mutate(
+        centered_price = price - mean(price),
+        previous_price = lag(price, default = 0),
+        .by = symbol
+    ) |>
+    filter(size >= mean(size), .by = symbol) |>
+    slice_tail(n = 2L)
+print(collect(recent_active))
+
+# Each input can capture its own scalar before an equality filtering join.
+minimum_size <- 8L
+active <- ibex_tbl(trades, fallback = "error") |> filter(size >= minimum_size)
+eligible <- ibex_tbl(trades, fallback = "error") |> filter(price >= minimum_price)
+print(collect(semi_join(active, eligible, by = join_by(symbol))))

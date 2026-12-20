@@ -6095,23 +6095,25 @@ Data. A read-only native schema endpoint exposes ordered column names, types,
 nullability, categoricals, time zones, ordering, time index, and row count
 without evaluating a user-visible query.
 
-The native MVP covers schema-driven select/rename/relocate, registered scalar
-filter and mutate expressions, grouping metadata, the core aggregates, arrange,
-head/slice-head, distinct, count, and tally. Function translation is based on
-registered R function identity, not spelling: a masked function named `mean`,
-for example, is not passed through as an Ibex call. Arbitrary R closures are not
-runtime kernels.
+The native backend covers schema-driven select, rename and relocate, grouped
+mutate and aggregate filters, ungrouped rank filters, constant shifts in
+mutate, grouping, supported reductions, arrange, head, ungrouped tail,
+distinct, count, tally, and equality joins. Filtering joins also accept
+equality-only `join_by()`. `ibex_read_parquet()` is a lazy constructor for local
+Parquet files when the plugin is installed. Translation checks registered R
+function identity so masked functions retain their local behavior.
 
 Unsupported expressions are decided at the verb boundary. `fallback = "error"`
 rejects them before executing the native prefix. `"warn"` collects that prefix
 once, emits one warning naming the boundary, and replays the complete current
 verb in local dplyr; `"collect"` does the same without a warning. The returned
-local tibble never silently re-enters Ibex. Native joins and an explicit
-main-R-thread vector UDF barrier remain follow-up work.
+local tibble never silently re-enters Ibex. Relationship and match-selection
+options, inequality and rolling dplyr joins, and R vector UDFs use local dplyr.
 
-R `NA` maps to Ibex null, but IEEE `NaN` remains a present value. Ibex
-aggregates skip nulls, so nullable aggregate inputs require explicit
-`na.rm = TRUE` for native translation. Empty/all-null aggregate sentinels,
-factor empty groups (`.drop = FALSE`), R vector recycling, computed group keys,
-and other behavior without a documented Ibex equivalent fall back or error.
-The package ships a versioned compatibility matrix with the full contract.
+R `NA` maps to Ibex null, while IEEE `NaN` remains a present value at the
+bridge. Native reductions with explicit missing-value removal handle both
+forms. Empty sums return zero, empty means use NaN, and empty floating-point
+extrema use the corresponding infinity. Integer extrema that may require
+infinity and operations requiring factor empty groups (`.drop = FALSE`),
+vector recycling, or computed grouping keys use local dplyr. The package
+ships a versioned compatibility matrix with the full contract.

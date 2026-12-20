@@ -149,23 +149,33 @@ test_that("a join carries a captured scalar from either side", {
     )
 })
 
-test_that("a join declines when both sides captured a scalar", {
-    # Both sides name their captures from one upwards, so the two claim the
-    # same name for different values. Renaming one side means rewriting the
-    # references inside its rendered plan, which is not done yet -- so this
-    # falls back rather than binding the wrong value.
-    low <- 1L
-    high <- 4L
-    session <- ibex_tbl(sales())$session
-    left <- dplyr::filter(ibex_tbl(sales(), fallback = "error", session = session), units > low)
-    right <- dplyr::filter(
-        ibex_tbl(tibble::tibble(region = c("north", "south"), cap = c(9L, 9L)),
-                 fallback = "error", session = session),
-        cap > high
+test_that("a join allocates captures for reused and independent branches", {
+    input <- tibble::tibble(
+        key = c("b", "a", "c"), score = c(1, 10, 100),
+        `__ibex_dplyr_scalar_0001` = c(3, 5, 6),
+        `^__ibex_dplyr_scalar_0002` = c(4, 5, 6)
     )
+    low <- 2.5
+    high <- 42.5
+    base <- ibex_tbl(input, fallback = "error")
+    shared <- dplyr::filter(base, score > low)
+    left <- dplyr::filter(shared, `__ibex_dplyr_scalar_0001` > 0)
+    right <- dplyr::filter(shared, score > high)
+    query <- dplyr::semi_join(left, right, by = dplyr::join_by(key))
+    expect_s3_class(query, "ibex_tbl")
+    rendered <- paste(capture.output(dplyr::show_query(query)), collapse = "\n")
+    expect_match(rendered, "^__ibex_dplyr_scalar_0003<numeric>", fixed = TRUE)
+    expect_false(grepl("42.5", rendered, fixed = TRUE))
+    local_shared <- dplyr::filter(input, score > low)
+    expected <- dplyr::semi_join(
+        dplyr::filter(local_shared, `__ibex_dplyr_scalar_0001` > 0),
+        dplyr::filter(local_shared, score > high), by = dplyr::join_by(key)
+    )
+    expect_identical(dplyr::collect(query), expected)
+    expect_identical(dplyr::collect(shared), local_shared)
 
-    expect_error(
-        dplyr::inner_join(left, right, by = "region"),
-        "captured scalars from both inputs"
-    )
+    literal_name <- dplyr::filter(base, `^__ibex_dplyr_scalar_0002` > low)
+    rendered <- paste(capture.output(dplyr::show_query(literal_name)), collapse = "\n")
+    expect_match(rendered, "`^__ibex_dplyr_scalar_0002`", fixed = TRUE)
+    expect_identical(dplyr::collect(literal_name), input)
 })

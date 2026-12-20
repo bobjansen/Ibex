@@ -3,6 +3,7 @@
 
 ibex_dplyr_state <- new.env(parent = emptyenv())
 ibex_dplyr_state$binding_id <- 0L
+ibex_dplyr_state$capture_id <- 0
 ibex_dplyr_state$default_session <- NULL
 
 ibex_quote_identifier <- function(name) {
@@ -111,6 +112,7 @@ new_ibex_tbl <- function(session, source, schema, generation, steps = list(), gr
         list(
             session = session,
             source = source,
+            source_names = schema$names,
             source_frame = source_frame,
             time_index = time_index,
             pending_window = pending_window,
@@ -326,62 +328,91 @@ ibex_append_step <- function(x, step, schema = x$schema, groups = x$groups,
     x$groups <- groups
     x$ordering <- ordering
     x$captured_scalars <- scalars
-    x$schema$nullable <- ibex_infer_nullable(x)
+    x$schema <- ibex_infer_plan_schema(x)
     x
 }
 
-# Ask Ibex which columns of the plan built so far can hold nulls.
-#
-# Every verb routes through `ibex_append_step`, so this is the single place the
-# answer is produced -- deliberately, because the alternative is what this
-# replaced: a nullability rule written out again in each verb, which is a second
-# implementation of the core's propagation that can only ever drift from it.
-# Ibex's rules are also strictly better than the ones that were here, since they
-# see the whole plan rather than one step: a `filter` proves the columns its
-# predicate had to read, and an inner join proves its key columns, neither of
-# which a per-verb rule can express.
-#
-# Nothing here can fail loudly. Ibex returns NULL for a plan it cannot lower or
-# whose schema is Unknown, and every column is then assumed nullable, which is
-# what the adapter assumed before asking.
-ibex_infer_nullable <- function(x) {
-    unproven <- rep(TRUE, length(x$schema$names))
-    inferred <- tryCatch(
+# Use the core's proofs when it can describe the plan. Match by name so a
+# missing field cannot transfer a type or nullability proof to another column.
+ibex_infer_plan_schema <- function(x) {
+    schema <- x$schema
+    schema$nullable <- rep(TRUE, length(schema$names))
+    inferred <- tryCatch({
+        query <- ibex_compile_plan(x)
         .Call(
-            ibex_c_session_infer_schema,
-            x$session,
-            ibex_render_plan(x),
-            names(x$captured_scalars) %||% character()
-        ),
-        error = function(e) NULL
-    )
-    if (is.null(inferred)) {
-        return(unproven)
+            ibex_c_session_infer_schema, x$session, query$code,
+            names(query$scalars) %||% character()
+        )
+    }, error = function(e) NULL)
+    if (!is.null(inferred)) {
+        pos <- match(schema$names, inferred$names)
+        schema$nullable <- ifelse(is.na(pos), TRUE, inferred$nullable[pos])
+        types <- inferred$types[pos]
+        known <- !is.na(types)
+        schema$types[known] <- types[known]
+        schema$categorical[known] <- types[known] == "Categorical"
     }
-    # Align by name rather than by position, and keep the conservative answer
-    # for anything Ibex did not describe. The two column lists agree today; a
-    # disagreement means the adapter and the core read the plan differently,
-    # and silently pairing them off by index would turn that into a wrong
-    # proof about the wrong column.
-    pos <- match(x$schema$names, inferred$names)
-    ifelse(is.na(pos), TRUE, inferred$nullable[pos])
+    schema
 }
 
-ibex_render_fields <- function(fields) {
+ibex_render_expr <- function(expr, captures, redact) {
+    if (is.character(expr)) return(expr)
+    render <- function(x) ibex_render_expr(x, captures, redact)
+    switch(expr$kind,
+        column = ibex_quote_identifier(expr$name),
+        capture = {
+            binding <- captures[[expr$id]]
+            paste0("^", binding, if (redact) paste0("<", expr$r_class, ">") else "")
+        },
+        call = {
+            args <- vapply(expr$args, render, character(1))
+            named <- nzchar(names(expr$args) %||% rep("", length(args)))
+            args[named] <- paste0(names(args)[named], " = ", args[named])
+            paste0(expr$name, "(", paste(args, collapse = ", "), ")")
+        },
+        fragment = paste(vapply(expr$parts, render, character(1)), collapse = expr$sep)
+    )
+}
+
+ibex_render_fields <- function(fields, captures, redact) {
     paste(vapply(fields, function(field) {
-        if (identical(field$code, ibex_quote_identifier(field$name))) {
-            field$code
-        } else {
-            paste0(ibex_quote_identifier(field$name), " = ", field$code)
-        }
+        name <- ibex_quote_identifier(field$name)
+        code <- ibex_render_expr(field$code, captures, redact)
+        if (identical(code, name)) code else paste0(name, " = ", code)
     }, character(1)), collapse = ", ")
+}
+
+# Allocate once across the whole query so copied branches share their original
+# captures and independent branches never shadow one another's bindings.
+ibex_plan_names <- function(x) {
+    names <- c(x$source, x$source_names, x$schema$names, x$groups)
+    for (step in x$steps) {
+        names <- c(names, step$names, step$groups,
+                   vapply(step$fields, `[[`, character(1), "name"),
+                   unlist(step$mappings, use.names = FALSE))
+        if (identical(step$kind, "join")) names <- c(names, ibex_plan_names(step$right))
+    }
+    names
+}
+
+ibex_compile_plan <- function(x, redact = FALSE) {
+    scalars <- x$captured_scalars
+    ids <- names(scalars)
+    bindings <- character(length(ids))
+    if (length(ids)) {
+        occupied <- ibex_plan_names(x)
+        candidates <- sprintf("__ibex_dplyr_scalar_%04d", seq_len(length(ids) + length(occupied)))
+        bindings <- head(setdiff(candidates, occupied), length(ids))
+    }
+    code <- ibex_render_steps(x, stats::setNames(bindings, ids), redact)
+    list(code = code, scalars = stats::setNames(scalars, bindings))
 }
 
 ibex_render_window <- function(window) {
     paste0("window ", window$duration, if (isTRUE(window$aligned)) " aligned" else "")
 }
 
-ibex_render_plan <- function(x, redact = FALSE) {
+ibex_render_steps <- function(x, captures, redact) {
     ibex_assert_live(x)
     if (!is.null(x$pending_window)) {
         rlang::abort("window() must be followed by mutate() or summarise() before execution.",
@@ -391,42 +422,42 @@ ibex_render_plan <- function(x, redact = FALSE) {
     for (step in x$steps) {
         code <- switch(
             step$kind,
-            filter = paste0(code, "[filter ", paste(step$predicates, collapse = " && "), "]"),
-            project = paste0(code, "[select { ", ibex_render_fields(step$fields), " }]"),
+            filter = paste0(code, "[filter ", paste(vapply(step$predicates, ibex_render_expr, character(1), captures, redact), collapse = " && "), "]"),
+            project = paste0(code, "[select { ", ibex_render_fields(step$fields, captures, redact), " }]"),
             rename = paste0(code, "[rename { ", paste(vapply(step$mappings, function(mapping) {
                 paste0(ibex_quote_identifier(mapping$new), " = ", ibex_quote_identifier(mapping$old))
             }, character(1)), collapse = ", "), " }]"),
             update = paste0(
                 code, "[", if (!is.null(step$window)) paste0(ibex_render_window(step$window), ", ") else "",
-                "update { ", ibex_render_fields(step$fields), " }",
+                "update { ", ibex_render_fields(step$fields, captures, redact), " }",
                 if (length(step$groups)) paste0(", by { ", paste(vapply(step$groups, ibex_quote_identifier, character(1)), collapse = ", "), " }") else "",
                 "]"
             ),
             aggregate = paste0(
                 code, "[", if (!is.null(step$window)) paste0(ibex_render_window(step$window), ", ") else "",
-                "select { ", ibex_render_fields(step$fields), " }",
+                "select { ", ibex_render_fields(step$fields, captures, redact), " }",
                 if (length(step$groups)) paste0(", by { ", paste(vapply(step$groups, ibex_quote_identifier, character(1)), collapse = ", "), " }") else "",
                 "]"
             ),
             timeframe = paste0("as_timeframe(", code, ", ", ibex_quote_string(step$index), ")"),
             resample = paste0(
                 code, "[resample ", step$duration, if (isTRUE(step$aligned)) " aligned" else "",
-                ", select { ", ibex_render_fields(step$fields), " }",
+                ", select { ", ibex_render_fields(step$fields, captures, redact), " }",
                 if (length(step$groups)) paste0(", by { ", paste(vapply(step$groups, ibex_quote_identifier, character(1)), collapse = ", "), " }") else "",
                 "]"
             ),
             order = paste0(code, "[order { ", paste(vapply(seq_along(step$names), function(i) {
                 paste(ibex_quote_identifier(step$names[[i]]), if (step$descending[[i]]) "desc" else "asc")
             }, character(1)), collapse = ", "), " }]"),
-            head = paste0(
-                code, "[head ", step$n,
+            slice = paste0(
+                code, "[", step$direction, " ", step$n,
                 if (length(step$groups)) paste0(", by { ", paste(vapply(step$groups, ibex_quote_identifier, character(1)), collapse = ", "), " }") else "",
                 "]"
             ),
             distinct = paste0(code, "[distinct { ", paste(vapply(step$names, ibex_quote_identifier, character(1)), collapse = ", "), " }]"),
             join = paste0(
                 "(", code, ibex_join_operator(step$join_kind),
-                sub(";$", "", ibex_render_plan(step$right)),
+                sub(";$", "", ibex_render_steps(step$right, captures, redact)),
                 # A cross join has no keys, and Ibex has no spelling for an
                 # empty `on`. Every other kind carries at least one.
                 if (length(step$keys)) {
@@ -463,12 +494,11 @@ ibex_render_plan <- function(x, redact = FALSE) {
             rlang::abort(paste0("Unknown ibex lazy-plan step: ", step$kind))
         )
     }
-    if (redact && length(x$captured_scalars)) {
-        for (scalar in names(x$captured_scalars)) {
-            code <- gsub(paste0("\\^", scalar, "\\b"), paste0("^", scalar, "<", class(x$captured_scalars[[scalar]])[[1]], ">"), code)
-        }
-    }
     paste0(code, ";")
+}
+
+ibex_render_plan <- function(x, redact = FALSE) {
+    ibex_compile_plan(x, redact)$code
 }
 
 show_query.ibex_tbl <- function(x, ...) {
@@ -486,7 +516,7 @@ print.ibex_tbl <- function(x, ..., n = NULL, width = NULL) {
         columns <- paste0(x$schema$names, " <", x$schema$types, ifelse(x$schema$nullable, "?", ""), ">")
         cat("# Columns: ", paste(columns, collapse = ", "), "\n", sep = "")
     }
-    cat("# Query: ", ibex_render_plan(x, redact = TRUE), "\n", sep = "")
+    cat("# Query: ", ibex_compile_plan(x, redact = TRUE)$code, "\n", sep = "")
     invisible(x)
 }
 
@@ -587,11 +617,12 @@ collect.ibex_tbl <- function(x, ..., format = c("tibble", "data.frame", "nanoarr
         }
     }
     native_format <- if (identical(format, "nanoarrow")) "nanoarrow" else "data.frame"
+    query <- ibex_compile_plan(x)
     result <- tryCatch(
         session_eval(
             x$session,
-            ibex_render_plan(x),
-            scalars = if (length(x$captured_scalars)) x$captured_scalars else NULL,
+            query$code,
+            scalars = if (length(query$scalars)) query$scalars else NULL,
             format = native_format
         ),
         error = function(e) {
@@ -610,10 +641,11 @@ collect.ibex_tbl <- function(x, ..., format = c("tibble", "data.frame", "nanoarr
 compute.ibex_tbl <- function(x, name = NULL, temporary = TRUE, ...) {
     ibex_assert_live(x)
     binding <- ibex_new_binding_name(x$session, "compute")
+    query <- ibex_compile_plan(x)
     session_eval(
         x$session,
-        paste0("let ", binding, " = ", sub(";$", "", ibex_render_plan(x)), ";"),
-        scalars = if (length(x$captured_scalars)) x$captured_scalars else NULL
+        paste0("let ", binding, " = ", sub(";$", "", query$code), ";"),
+        scalars = if (length(query$scalars)) query$scalars else NULL
     )
     info <- ibex_table_info(x$session, binding)
     new_ibex_tbl(
@@ -677,22 +709,51 @@ ibex_capture_scalar <- function(state, value, expr) {
         !inherits(value, c("Date", "POSIXct"))) {
         ibex_unsupported("Captured value has no Ibex scalar representation.", expr)
     }
-    name <- sprintf("__ibex_dplyr_scalar_%04d", length(state$scalars) + 1L)
-    state$scalars[[name]] <- value
-    list(code = paste0("^", name), type = if (inherits(value, "Date")) "Date" else if (inherits(value, "POSIXct")) "Timestamp" else if (is.logical(value)) "Bool" else if (is.integer(value)) "Int64" else if (is.double(value)) "Float64" else "String", nullable = FALSE, aggregate = FALSE, refs = character())
+    ibex_dplyr_state$capture_id <- ibex_dplyr_state$capture_id + 1
+    id <- as.character(ibex_dplyr_state$capture_id)
+    state$scalars[[id]] <- value
+    type <- if (inherits(value, "Date")) "Date" else if (inherits(value, "POSIXct")) "Timestamp" else if (is.logical(value)) "Bool" else if (is.integer(value)) "Int64" else if (is.double(value)) "Float64" else "String"
+    ibex_expr_result(list(kind = "capture", id = id, r_class = class(value)[[1]]), type, FALSE)
+}
+
+ibex_fragment <- function(..., sep = "") {
+    list(kind = "fragment", parts = list(...), sep = sep)
+}
+
+ibex_call <- function(name, args) {
+    list(kind = "call", name = name, args = args)
+}
+
+ibex_translate_default <- function(default, type, env, state, expr) {
+    if (is.null(default)) return("null")
+    scalar <- tryCatch(rlang::eval_bare(default, env), error = function(e) NULL)
+    if (length(scalar) != 1L || is.object(scalar)) {
+        ibex_unsupported("The default must be a scalar of the input type.", expr)
+    }
+    if (is.na(scalar)) {
+        if (!is.nan(scalar) && typeof(scalar) %in% c("logical", switch(
+            type, Int64 = "integer", Float64 = c("integer", "double"),
+            Bool = "logical", String = "character"
+        ))) return("null")
+    } else {
+        if (type == "Float64" && is.integer(scalar)) scalar <- as.double(scalar)
+        capture <- ibex_capture_scalar(state, scalar, expr)
+        if (identical(capture$type, type)) return(capture$code)
+    }
+    ibex_unsupported("The default must be a scalar of the input type.", expr)
 }
 
 ibex_expr_result <- function(code, type = "Unknown", nullable = TRUE, aggregate = FALSE,
-                             refs = character(), rank = FALSE) {
+                             refs = character(), rank = FALSE, ordered = rank) {
     list(code = code, type = type, nullable = nullable, aggregate = aggregate,
-         refs = unique(refs), rank = rank)
+         refs = unique(refs), rank = rank, ordered = ordered)
 }
 
 ibex_column_expr <- function(name, x) {
     pos <- match(name, x$schema$names)
     if (is.na(pos)) ibex_unsupported(paste0("Unknown column `", name, "`."), as.name(name))
     ibex_expr_result(
-        ibex_quote_identifier(name), x$schema$types[[pos]], x$schema$nullable[[pos]], FALSE, name
+        list(kind = "column", name = name), x$schema$types[[pos]], x$schema$nullable[[pos]], FALSE, name
     )
 }
 
@@ -710,7 +771,8 @@ ibex_call_identity <- function(head, env) {
         coalesce = dplyr::coalesce, between = dplyr::between, first = dplyr::first,
         last = dplyr::last, n = dplyr::n, min_rank = dplyr::min_rank,
         dense_rank = dplyr::dense_rank, row_number = dplyr::row_number,
-        cume_dist = dplyr::cume_dist, as.Date = base::as.Date
+        cume_dist = dplyr::cume_dist, lag = dplyr::lag, lead = dplyr::lead,
+        as.Date = base::as.Date
     )
     rolling <- c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max",
                  "rolling_count", "rolling_median", "rolling_std", "rolling_ewma",
@@ -721,7 +783,8 @@ ibex_call_identity <- function(head, env) {
     resolved <- tryCatch(rlang::eval_bare(head, env), error = function(e) NULL)
     if (!identical(resolved, known[[name]])) return(NULL)
     if (name %in% rolling) return(paste0("ibex::", name))
-    paste0(if (name %in% c("coalesce", "between", "first", "last", "n")) "dplyr" else "base", "::", name)
+    paste0(if (name %in% c("coalesce", "between", "first", "last", "n",
+                      "min_rank", "dense_rank", "row_number", "cume_dist", "lag", "lead")) "dplyr" else "base", "::", name)
 }
 
 ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggregate = FALSE) {
@@ -754,15 +817,15 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         }
         if (!length(candidates)) return(ibex_expr_result("false", "Bool", FALSE, FALSE, value$refs))
         non_missing <- candidates[!is.na(candidates)]
-        comparisons <- vapply(seq_along(non_missing), function(i) {
+        comparisons <- lapply(seq_along(non_missing), function(i) {
             candidate <- ibex_capture_scalar(state, non_missing[[i]], expr[[3]])
-            paste0("(", value$code, " == ", candidate$code, ")")
-        }, character(1))
-        if (anyNA(candidates)) comparisons <- c(comparisons, paste0("is_null(", value$code, ")"))
+            ibex_fragment("(", value$code, " == ", candidate$code, ")")
+        })
+        if (anyNA(candidates)) comparisons <- c(comparisons, list(ibex_call("is_null", list(value$code))))
         if (!length(comparisons)) return(ibex_expr_result("false", "Bool", FALSE, FALSE, value$refs))
         return(ibex_expr_result(
-            paste0("(", paste(comparisons, collapse = " || "), ")"),
-            "Bool", value$nullable, value$aggregate, value$refs
+            ibex_fragment("(", list(kind = "fragment", parts = comparisons, sep = " || "), ")"),
+            "Bool", value$nullable, value$aggregate, value$refs, value$rank, value$ordered
         ))
     }
 
@@ -770,7 +833,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (length(expr) == 2L && operator %in% c("+", "-")) {
             value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
             if (operator == "+") return(value)
-            value$code <- paste0("(-", value$code, ")")
+            value$code <- ibex_fragment("(-", value$code, ")")
             return(value)
         }
         if (length(expr) != 3L) ibex_unsupported("Operator has unsupported arity.", expr)
@@ -778,12 +841,12 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         right <- ibex_translate_expr(expr[[3]], quo_env, x, context, state, inside_aggregate)
         rendered <- switch(operator, "%%" = "%", "&" = "&&", "|" = "||", operator)
         type <- if (operator %in% c("==", "!=", "<", "<=", ">", ">=", "&", "|")) "Bool" else if (operator == "/" || "Float64" %in% c(left$type, right$type)) "Float64" else left$type
-        return(ibex_expr_result(paste0("(", left$code, " ", rendered, " ", right$code, ")"), type, left$nullable || right$nullable, left$aggregate || right$aggregate, c(left$refs, right$refs)))
+        return(ibex_expr_result(ibex_fragment("(", left$code, " ", rendered, " ", right$code, ")"), type, left$nullable || right$nullable, left$aggregate || right$aggregate, c(left$refs, right$refs), left$rank || right$rank, left$ordered || right$ordered))
     }
     if (identical(operator, "!")) {
         if (length(expr) != 2L) ibex_unsupported("`!` has unsupported arity.", expr)
         value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
-        value$code <- paste0("(!", value$code, ")")
+        value$code <- ibex_fragment("(!", value$code, ")")
         value$type <- "Bool"
         return(value)
     }
@@ -805,7 +868,34 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
 
     if (identity %in% c("dplyr::n")) {
         if (length(args)) ibex_unsupported("`n()` takes no arguments.", expr)
-        return(ibex_expr_result("count()", "Int64", FALSE, TRUE))
+        return(ibex_expr_result(ibex_call("count", list()), "Int64", FALSE, TRUE))
+    }
+    if (identity %in% c("dplyr::lag", "dplyr::lead")) {
+        if (!identical(context, "update") || inside_aggregate) {
+            ibex_unsupported("Native lag() and lead() require a mutate field.", expr)
+        }
+        fn <- sub("dplyr::", "", identity, fixed = TRUE)
+        matched <- tryCatch(match.call(getExportedValue("dplyr", fn), expr),
+                            error = function(e) NULL)
+        if (is.null(matched) || is.null(matched$x) || !is.null(matched$order_by) ||
+            length(matched$...) || any(!arg_names %in% c("", "x", "n", "default"))) {
+            ibex_unsupported("Native lag() and lead() accept x, n and default.", expr)
+        }
+        value <- ibex_translate_expr(matched$x, quo_env, x, context, state)
+        offset <- matched$n %||% 1L
+        if (!is.numeric(offset) || length(offset) != 1L || is.na(offset) ||
+            offset < 0 || offset > .Machine$integer.max || offset != trunc(offset)) {
+            ibex_unsupported("Native lag() and lead() require a non-negative literal offset.", expr)
+        }
+        if (value$aggregate || value$ordered ||
+            !value$type %in% c("Int64", "Float64", "Bool", "String")) {
+            ibex_unsupported("Native lag() and lead() require an atomic row expression.", expr)
+        }
+        default <- ibex_translate_default(matched$default, value$type, quo_env, state, expr)
+        return(ibex_expr_result(
+            ibex_call(fn, list(value$code, as.character(as.integer(offset)), default = default)),
+            value$type, TRUE, refs = value$refs, ordered = TRUE
+        ))
     }
     if (startsWith(identity, "ibex::")) {
         fn <- sub(".*::", "", identity)
@@ -831,61 +921,106 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                 if (is.integer(literal)) "Int64" else "Float64", FALSE
             )
         }
-        codes <- vapply(translated, `[[`, character(1), "code")
+        codes <- lapply(translated, `[[`, "code")
         nullable <- any(vapply(translated, `[[`, logical(1), "nullable"))
         refs <- unlist(lapply(translated, `[[`, "refs"), use.names = FALSE)
         type <- if (fn %in% c("rolling_mean", "rolling_median", "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis")) "Float64" else if (fn == "rolling_count") "Int64" else if (fn %in% c("window_start", "window_end")) "Timestamp" else if (length(translated)) translated[[1]]$type else "Unknown"
-        return(ibex_expr_result(paste0(fn, "(", paste(codes, collapse = ", "), ")"), type, nullable, FALSE, refs))
+        if (fn %in% c("rolling_mean", "rolling_min", "rolling_max", "rolling_median",
+                      "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew",
+                      "rolling_kurtosis")) {
+            codes$default <- "null"
+            nullable <- TRUE
+        }
+        return(ibex_expr_result(ibex_call(fn, codes), type, nullable, FALSE, refs, ordered = TRUE))
     }
     if (identity %in% c("dplyr::min_rank", "dplyr::dense_rank", "dplyr::row_number", "dplyr::cume_dist")) {
         if (length(args) != 1L || any(nzchar(arg_names))) {
             ibex_unsupported("Native rank helpers require exactly one column.", expr)
         }
         value <- ibex_translate_expr(args[[1]], quo_env, x, context, state, inside_aggregate)
-        if (value$aggregate) ibex_unsupported("Rank helpers cannot rank an aggregate.", expr)
-        rank_spec <- switch(
-            identity,
-            "dplyr::min_rank" = "method = min",
-            "dplyr::dense_rank" = "method = dense",
-            "dplyr::row_number" = "method = first",
-            "dplyr::cume_dist" = "method = max, pct = true"
-        )
-        return(ibex_expr_result(
-            paste0("rank(", value$code, ", ", rank_spec, ")"),
-            if (identity == "dplyr::cume_dist") "Float64" else "Int64",
-            value$nullable, FALSE, value$refs, rank = TRUE
-        ))
+        if (!is.list(value$code) || !identical(value$code$kind, "column")) {
+            ibex_unsupported("Native rank helpers require a column name.", expr)
+        }
+        cumulative <- identity == "dplyr::cume_dist"
+        method <- switch(identity,
+                         "dplyr::min_rank" = "min", "dplyr::dense_rank" = "dense",
+                         "dplyr::row_number" = "first", "dplyr::cume_dist" = "max")
+        column <- value$code
+        code <- ibex_call("rank", list(column, method = method))
+        floating <- value$type == "Float64"
+        if (cumulative) {
+            present <- if (floating) ibex_call("null_if_nan", list(column)) else column
+            code <- ibex_fragment("(", code, " / ", ibex_call("count", list(present)), ")")
+        }
+        if (floating) {
+            code <- ibex_fragment("(case { ", ibex_call("is_nan", list(column)),
+                                  " => null, else => ", code, " })")
+        }
+        return(ibex_expr_result(code, if (cumulative) "Float64" else "Int64",
+                                value$nullable || floating, aggregate = cumulative,
+                                refs = value$refs, rank = TRUE))
     }
     if (identity %in% c("base::sum", "base::mean", "base::min", "base::max", "dplyr::first", "dplyr::last")) {
         fn <- sub(".*::", "", identity)
         value_args <- args[arg_names == "" | is.na(arg_names)]
         if (length(value_args) != 1L) ibex_unsupported(paste0("`", fn, "()` requires one data argument."), expr)
         value <- ibex_translate_expr(value_args[[1]], quo_env, x, context, state, TRUE)
-        na_index <- which(arg_names %in% c("na.rm", "na_rm"))
-        na_rm <- if (length(na_index)) tryCatch(isTRUE(rlang::eval_bare(args[[na_index[[1]]]], quo_env)), error = function(e) FALSE) else FALSE
-        allowed_named <- c("", "na.rm", "na_rm")
-        if (any(!arg_names %in% allowed_named)) ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
-        if (value$nullable && !na_rm) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `na.rm = TRUE` for native execution."), expr)
+        na_name <- if (fn %in% c("first", "last")) "na_rm" else "na.rm"
+        endpoints <- fn %in% c("first", "last")
+        default_index <- which(arg_names == "default")
+        allowed <- c("", na_name, if (endpoints) "default")
+        na_index <- which(arg_names == na_name)
+        na_rm <- if (length(na_index)) {
+            tryCatch(rlang::eval_bare(args[[na_index[[1]]]], quo_env), error = function(e) NULL)
+        } else FALSE
+        if (length(na_index) > 1L || length(default_index) > 1L || !is.logical(na_rm) || length(na_rm) != 1L ||
+            is.na(na_rm) || any(!arg_names %in% allowed) || value$ordered ||
+            value$aggregate) {
+            ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
+        }
+        if (value$nullable && !na_rm) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `", na_name, " = TRUE` for native execution."), expr)
+        if (na_rm && value$type == "Float64") {
+            value$code <- ibex_call("null_if_nan", list(value$code))
+        }
         type <- if (fn == "mean") "Float64" else value$type
-        # Every one but the total `sum` can have no answer (an empty group, or
-        # one with nothing present); R's answer there is a missing value.
-        fallback <- if (fn == "sum") "" else ", default = null"
-        return(ibex_expr_result(paste0(fn, "(", value$code, fallback, ")"), type, TRUE, TRUE, value$refs))
+        fallback <- switch(fn, sum = list(), mean = list(default = "0.0 / 0.0"),
+                           min = list(default = if (type == "Float64") "1.0 / 0.0" else "null"),
+                           max = list(default = if (type == "Float64") "-1.0 / 0.0" else "null"),
+                           list(default = "null"))
+        if (fn %in% c("min", "max") && type != "Float64" &&
+            (value$nullable || context == "aggregate") &&
+            !(context == "aggregate" && !is.na(x$schema$rows) && x$schema$rows > 0 &&
+              !value$nullable)) {
+            ibex_unsupported("Native min() and max() cannot use infinity as an integer default.", expr)
+        }
+        if (length(default_index)) {
+            fallback$default <- ibex_translate_default(args[[default_index]], type, quo_env, state, expr)
+        }
+        code <- ibex_call(fn, c(list(value$code), fallback))
+        if (fn %in% c("min", "max") && type == "Float64" && !na_rm) {
+            nan <- ibex_fragment("case { ", ibex_call("is_nan", list(value$code)),
+                                 " => 1, else => 0 }")
+            code <- ibex_fragment("(case { ", ibex_call("sum", list(nan)),
+                                  " > 0 => 0.0 / 0.0, else => ", code, " })")
+        }
+        return(ibex_expr_result(code, type, TRUE, TRUE, value$refs))
     }
 
     translated <- lapply(args, function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate))
-    codes <- vapply(translated, `[[`, character(1), "code")
+    codes <- lapply(translated, `[[`, "code")
     nullable <- any(vapply(translated, `[[`, logical(1), "nullable"))
     aggregate <- any(vapply(translated, `[[`, logical(1), "aggregate"))
     refs <- unlist(lapply(translated, `[[`, "refs"), use.names = FALSE)
+    rank <- any(vapply(translated, `[[`, logical(1), "rank"))
+    ordered <- any(vapply(translated, `[[`, logical(1), "ordered"))
     fn <- sub(".*::", "", identity)
     if (identity == "dplyr::between") {
         if (length(codes) != 3L || any(nzchar(arg_names))) ibex_unsupported("`between()` requires three unnamed arguments.", expr)
-        return(ibex_expr_result(paste0("(", codes[[1]], " >= ", codes[[2]], " && ", codes[[1]], " <= ", codes[[3]], ")"), "Bool", nullable, aggregate, refs))
+        return(ibex_expr_result(ibex_fragment("(", codes[[1]], " >= ", codes[[2]], " && ", codes[[1]], " <= ", codes[[3]], ")"), "Bool", nullable, aggregate, refs, rank, ordered))
     }
     if (identity == "base::is.na") {
         if (length(codes) != 1L) ibex_unsupported("`is.na()` requires one argument.", expr)
-        return(ibex_expr_result(paste0("is_null(", codes[[1]], ")"), "Bool", FALSE, aggregate, refs))
+        return(ibex_expr_result(ibex_call("is_null", codes), "Bool", FALSE, aggregate, refs, rank, ordered))
     }
     if (identity == "base::as.Date") {
         # Ibex's `Date()` cast truncates an instant to its UTC calendar day,
@@ -899,18 +1034,18 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (!translated[[1]]$type %in% c("Timestamp", "Date")) {
             ibex_unsupported(paste0("`as.Date()` needs a Timestamp or Date column, not ", translated[[1]]$type, "."), expr)
         }
-        return(ibex_expr_result(paste0("Date(", codes[[1]], ")"), "Date", nullable, aggregate, refs))
+        return(ibex_expr_result(ibex_call("Date", codes), "Date", nullable, aggregate, refs, rank, ordered))
     }
     if (identity == "base::is.nan") {
         if (length(codes) != 1L) ibex_unsupported("`is.nan()` requires one argument.", expr)
-        return(ibex_expr_result(paste0("is_nan(", codes[[1]], ")"), "Bool", nullable, aggregate, refs))
+        return(ibex_expr_result(ibex_call("is_nan", codes), "Bool", nullable, aggregate, refs, rank, ordered))
     }
     fn <- switch(fn, ceiling = "ceil", fn)
     arity <- switch(fn, abs = c(1L), log = c(1L), sqrt = c(1L), exp = c(1L), ceil = c(1L), floor = c(1L), trunc = c(1L), pmin = 2:1000, pmax = 2:1000, coalesce = 2:1000, integer())
     if (!length(arity) || !length(codes) %in% arity || any(nzchar(arg_names))) ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
     out_nullable <- if (fn == "coalesce") all(vapply(translated, `[[`, logical(1), "nullable")) else nullable
     out_type <- if (fn %in% c("log", "sqrt", "exp")) "Float64" else translated[[1]]$type
-    ibex_expr_result(paste0(fn, "(", paste(codes, collapse = ", "), ")"), out_type, out_nullable, aggregate, refs)
+    ibex_expr_result(ibex_call(fn, codes), out_type, out_nullable, aggregate, refs, rank, ordered)
 }
 
 ibex_translate_quosure <- function(quo, x, context, state) {
@@ -1109,20 +1244,44 @@ filter.ibex_tbl <- function(.data, ..., .by = NULL, .preserve = FALSE) {
     dots <- rlang::enquos(...)
     by <- rlang::enquo(.by)
     replay <- function(local) dplyr::filter(local, !!!dots, .by = !!by, .preserve = .preserve)
-    # `.by` is resolved for its checks, then discarded: a predicate with no
-    # aggregate in it asks the same question of a row whatever group the row is
-    # in, so grouping cannot change which rows survive. The aggregate case is
-    # the one where `.by` would matter, and native filter refuses it below.
-    ibex_resolve_by(.data, by)
+    groups <- ibex_resolve_by(.data, by) %||% .data$groups
     ibex_with_fallback(.data, "filter", function() {
         if (isTRUE(.preserve)) ibex_unsupported("`.preserve = TRUE` is not a native filter option.")
         state <- ibex_state(.data)
         translated <- lapply(dots, ibex_translate_quosure, x = .data, context = "filter", state = state)
         if (!length(translated)) return(.data)
-        if (any(vapply(translated, `[[`, logical(1), "aggregate"))) ibex_unsupported("Aggregate expressions are not valid in native filter().")
+        has_aggregate <- any(vapply(translated, `[[`, logical(1), "aggregate"))
+        has_ordered <- any(vapply(translated, `[[`, logical(1), "ordered"))
+        if (has_ordered && (length(groups) || has_aggregate ||
+                            !all(vapply(translated, function(x) !x$ordered || x$rank, logical(1))))) {
+            ibex_unsupported("Native filter() supports rank without grouping or aggregate predicates.")
+        }
+        predicates <- lapply(translated, `[[`, "code")
         schema <- .data$schema
         schema$rows <- NA_real_
-        ibex_append_step(.data, list(kind = "filter", predicates = vapply(translated, `[[`, character(1), "code")), schema = schema, scalars = state$scalars)
+        if (!has_aggregate) {
+            return(ibex_append_step(.data, list(kind = "filter", predicates = predicates),
+                                    schema = schema, scalars = state$scalars))
+        }
+        # A filter's predicates all observe the same input. Stage their
+        # conjunction together before applying any row selection.
+        occupied <- ibex_plan_names(.data)
+        candidates <- sprintf("__ibex_filter_%04d", seq_len(length(occupied) + 1L))
+        helper <- setdiff(candidates, occupied)[[1]]
+        staged <- list(kind = "fragment", parts = predicates, sep = " && ")
+        intermediate <- schema
+        intermediate$names <- c(schema$names, helper)
+        intermediate$types <- c(schema$types, "Bool")
+        intermediate$categorical <- c(schema$categorical, FALSE)
+        intermediate$timezone <- c(schema$timezone, NA_character_)
+        out <- ibex_append_step(.data, list(kind = "update", groups = groups,
+                                           fields = list(list(name = helper, code = staged))),
+                                schema = intermediate, scalars = state$scalars)
+        out <- ibex_append_step(out, list(kind = "filter", predicates = list(
+            list(kind = "column", name = helper)
+        )))
+        fields <- lapply(schema$names, function(name) list(name = name, code = ibex_quote_identifier(name)))
+        ibex_append_step(out, list(kind = "project", fields = fields), schema = schema)
     }, replay)
 }
 
@@ -1145,10 +1304,7 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = NULL, after = N
             if (!nzchar(name)) ibex_unsupported("Every native mutate expression must be named.", rlang::quo_get_expr(dots[[i]]))
             state <- ibex_state(out)
             translated <- ibex_translate_quosure(dots[[i]], out, "update", state)
-            if (length(out$groups) && translated$aggregate && !all(translated$refs %in% out$groups)) {
-                ibex_unsupported("Grouped mutate expressions may only reference grouping keys outside aggregate calls.", rlang::quo_get_expr(dots[[i]]))
-            }
-            step_groups <- if (length(out$groups) && (translated$aggregate || translated$rank)) out$groups else character()
+            step_groups <- if (translated$aggregate || translated$ordered) out$groups else character()
             schema <- out$schema
             pos <- match(name, schema$names)
             if (is.na(pos)) {
@@ -1362,52 +1518,48 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
     }, replay)
 }
 
-slice_head.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
-    dots <- list(...)
+ibex_slice_ends <- function(.data, dots, n, prop, by, direction) {
     n_missing <- missing(n)
     prop_missing <- missing(prop)
-    by_quo <- rlang::enquo(by)
+    verb <- paste0("slice_", direction)
+    slice <- getExportedValue("dplyr", verb)
     replay <- function(local) {
-        if (!rlang::quo_is_null(by_quo)) {
-            if (!n_missing) return(dplyr::slice_head(local, !!!dots, n = n, by = !!by_quo))
-            if (!prop_missing) return(dplyr::slice_head(local, !!!dots, prop = prop, by = !!by_quo))
-            return(dplyr::slice_head(local, !!!dots, by = !!by_quo))
-        }
-        if (!n_missing) return(dplyr::slice_head(local, !!!dots, n = n))
-        if (!prop_missing) return(dplyr::slice_head(local, !!!dots, prop = prop))
-        dplyr::slice_head(local, !!!dots)
+        args <- dots
+        if (!n_missing) args$n <- n
+        if (!prop_missing) args$prop <- prop
+        if (!rlang::quo_is_null(by)) args$by <- by
+        rlang::inject(slice(local, !!!args))
     }
-    ibex_with_fallback(.data, "slice_head", function() {
-        if (length(dots) || !prop_missing || !rlang::quo_is_null(by_quo)) ibex_unsupported("Native slice_head() supports only a constant `n` and existing grouping.")
+    ibex_with_fallback(.data, verb, function() {
+        if (length(dots) || !prop_missing || !rlang::quo_is_null(by) ||
+            (direction == "tail" && length(.data$groups))) {
+            ibex_unsupported(paste0("Native ", verb, "() requires a constant `n` and supported grouping."))
+        }
         count <- if (n_missing) 1L else n
-        if (!is.numeric(count) || length(count) != 1L || is.na(count) || count < 0 || count != as.integer(count)) ibex_unsupported("`n` must be one non-negative integer.")
+        if (!is.numeric(count) || length(count) != 1L || is.na(count) ||
+            count < 0 || count > .Machine$integer.max || count != trunc(count)) {
+            ibex_unsupported("`n` must be one non-negative integer.")
+        }
         schema <- .data$schema
-        if (!is.na(schema$rows) && !length(.data$groups)) schema$rows <- min(schema$rows, count) else schema$rows <- NA_real_
-        ibex_append_step(.data, list(kind = "head", n = as.integer(count), groups = .data$groups), schema = schema)
+        if (!is.na(schema$rows) && !length(.data$groups)) {
+            schema$rows <- min(schema$rows, count)
+        } else {
+            schema$rows <- NA_real_
+        }
+        ibex_append_step(.data, list(kind = "slice", direction = direction,
+                                    n = as.integer(count), groups = .data$groups),
+                         schema = schema)
     }, replay)
+}
+
+slice_head.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
+    ibex_slice_ends(.data, list(...), n, prop, rlang::enquo(by), "head")
 }
 
 head.ibex_tbl <- function(x, n = 6L, ...) slice_head(x, n = n)
 
 slice_tail.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
-    dots <- list(...)
-    n_missing <- missing(n)
-    prop_missing <- missing(prop)
-    by_quo <- rlang::enquo(by)
-    condition <- structure(
-        list(message = "slice_tail() is not in the native MVP.", expression = "slice_tail()"),
-        class = c("ibex_unsupported", "error", "condition")
-    )
-    ibex_fallback(.data, "slice_tail", condition, function(local) {
-        if (!rlang::quo_is_null(by_quo)) {
-            if (!n_missing) return(dplyr::slice_tail(local, !!!dots, n = n, by = !!by_quo))
-            if (!prop_missing) return(dplyr::slice_tail(local, !!!dots, prop = prop, by = !!by_quo))
-            return(dplyr::slice_tail(local, !!!dots, by = !!by_quo))
-        }
-        if (!n_missing) return(dplyr::slice_tail(local, !!!dots, n = n))
-        if (!prop_missing) return(dplyr::slice_tail(local, !!!dots, prop = prop))
-        dplyr::slice_tail(local, !!!dots)
-    })
+    ibex_slice_ends(.data, list(...), n, prop, rlang::enquo(by), "tail")
 }
 
 distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
@@ -1460,21 +1612,11 @@ count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL, .drop =
     result
 }
 
-ibex_join_fallback <- function(x, y, verb, by, copy, suffix, ..., keep = NULL,
-                               na_matches = c("na", "never"), multiple = "all",
-                               unmatched = "drop", relationship = NULL) {
-    na_matches <- match.arg(na_matches)
-    condition <- structure(
-        list(message = paste0(verb, "() is not in the native MVP."), expression = paste0(verb, "()")),
-        class = c("ibex_unsupported", "error", "condition")
-    )
-    ibex_fallback(x, verb, condition, function(local) {
-        right <- if (inherits(y, "ibex_tbl")) collect(y) else y
-        join <- getExportedValue("dplyr", verb)
-        join(local, right, by = by, copy = copy, suffix = suffix, ..., keep = keep,
-             na_matches = na_matches, multiple = multiple,
-             unmatched = unmatched, relationship = relationship)
-    })
+ibex_replay_join <- function(join, local, y, ..., relationship) {
+    right <- if (inherits(y, "ibex_tbl")) collect(y) else y
+    # dplyr 1.1.0 predates relationship and rejects it even when NULL.
+    if (is.null(relationship)) return(join(local, right, ...))
+    join(local, right, ..., relationship = relationship)
 }
 
 # Ibex suffixes both sides of a collision and leaves everything else alone,
@@ -1554,7 +1696,7 @@ ibex_join_null_match <- function(x, y, left_keys, right_keys, na_matches) {
 # Every kind emits the left input's columns first and folds a same-named key
 # into one column, so the output names do not depend on the kind. Which of
 # them can hold a null does, and that answer comes back from Ibex itself --
-# see `ibex_infer_nullable()`.
+# see `ibex_infer_plan_schema()`.
 #
 # `keys` here is the folded set only. A mapped pair (`on { a = b }`) folds
 # nothing and keeps both columns, so `b` is an ordinary right column as far as
@@ -1581,18 +1723,8 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     }
     if (!inherits(y, "ibex_tbl")) y <- ibex_tbl(y, session = x$session, fallback = x$fallback_policy)
     if (!identical(x$session, y$session)) ibex_unsupported("Native joins require both inputs to use the same Ibex session.")
-    # A join renders the right input's plan inside the left one, so the result
-    # is evaluated with a single scalar environment and needs both sides'
-    # captures in it. They can be merged whenever their names are distinct.
-    #
-    # Names are handed out per table, counting from one, so two sides that both
-    # captured something claim the same names for different values. Renaming
-    # one side means rewriting the references inside its rendered plan, which
-    # is the part not done yet -- so that case, and only that case, declines.
-    if (length(intersect(names(x$captured_scalars), names(y$captured_scalars)))) {
-        ibex_unsupported("Native joins cannot yet merge captured scalars from both inputs.")
-    }
     join_scalars <- c(x$captured_scalars, y$captured_scalars)
+    join_scalars <- join_scalars[!duplicated(names(join_scalars))]
     # A cross join pairs every row with every row, so it has no keys to derive
     # and `cross_join()` has no `by` argument to derive them from. Every other
     # kind needs at least one key, which is what the block below insists on.
@@ -1601,8 +1733,14 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     right_keys <- character()
     if (!cross) {
         if (is.null(by)) by <- intersect(x$schema$names, y$schema$names)
+        if (inherits(by, "dplyr_join_by")) {
+            if (!ibex_join_is_filtering(kind) || !length(by$condition) ||
+                !all(by$condition == "==" & by$filter == "none")) {
+                ibex_unsupported("Native join_by() currently supports equality conditions in filtering joins.")
+            }
+            by <- stats::setNames(by$y, by$x)
+        }
         if (!is.character(by) || !length(by)) {
-            # `join_by()` and its non-equality conditions land here too.
             ibex_unsupported("Native joins currently require character `by` keys.")
         }
         # dplyr writes a mapped pair as `c(left = "right")` and an unmapped one
@@ -1729,10 +1867,9 @@ inner_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", 
                          na_matches = na_matches, multiple = multiple,
                          unmatched = unmatched, relationship = relationship)
     }, function(local) {
-        right <- if (inherits(y, "ibex_tbl")) collect(y) else y
-        dplyr::inner_join(local, right, by = by, copy = copy, suffix = suffix, ...,
-                          keep = keep, na_matches = na_matches, multiple = multiple,
-                          unmatched = unmatched, relationship = relationship)
+        ibex_replay_join(dplyr::inner_join, local, y, by = by, copy = copy, suffix = suffix, ...,
+                         keep = keep, na_matches = na_matches, multiple = multiple,
+                         unmatched = unmatched, relationship = relationship)
     })
 }
 
@@ -1745,8 +1882,7 @@ left_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", "
                          na_matches = na_matches, multiple = multiple,
                          unmatched = unmatched, relationship = relationship)
     }, function(local) {
-        right <- if (inherits(y, "ibex_tbl")) collect(y) else y
-        dplyr::left_join(local, right, by = by, copy = copy, suffix = suffix, ...,
+        ibex_replay_join(dplyr::left_join, local, y, by = by, copy = copy, suffix = suffix, ...,
                          keep = keep, na_matches = na_matches, multiple = multiple,
                          unmatched = unmatched, relationship = relationship)
     })
@@ -1761,10 +1897,9 @@ right_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", 
                          na_matches = na_matches, multiple = multiple,
                          unmatched = unmatched, relationship = relationship)
     }, function(local) {
-        right <- if (inherits(y, "ibex_tbl")) collect(y) else y
-        dplyr::right_join(local, right, by = by, copy = copy, suffix = suffix, ...,
-                          keep = keep, na_matches = na_matches, multiple = multiple,
-                          unmatched = unmatched, relationship = relationship)
+        ibex_replay_join(dplyr::right_join, local, y, by = by, copy = copy, suffix = suffix, ...,
+                         keep = keep, na_matches = na_matches, multiple = multiple,
+                         unmatched = unmatched, relationship = relationship)
     })
 }
 
@@ -1780,8 +1915,7 @@ full_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", "
                          na_matches = na_matches, multiple = multiple,
                          unmatched = "drop", relationship = relationship)
     }, function(local) {
-        right <- if (inherits(y, "ibex_tbl")) collect(y) else y
-        dplyr::full_join(local, right, by = by, copy = copy, suffix = suffix, ...,
+        ibex_replay_join(dplyr::full_join, local, y, by = by, copy = copy, suffix = suffix, ...,
                          keep = keep, na_matches = na_matches, multiple = multiple,
                          relationship = relationship)
     })

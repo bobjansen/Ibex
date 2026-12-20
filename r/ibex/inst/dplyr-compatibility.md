@@ -17,8 +17,7 @@ collection and `fallback = "collect"` makes it silent.
 | `group_by`, `ungroup` | Existing columns, `.add`, `.drop = TRUE`; grouping remains lazy metadata | Computed grouping expressions and `.drop = FALSE` |
 | `summarise` | `sum`, `mean`, `min`, `max`, `first`, `last`, and `n`; `.groups = "drop"`, `"drop_last"`, or `"keep"`; `.by` | Non-scalar summaries and unsupported aggregates |
 | `arrange` | Column names and registered `dplyr::desc(column)`; `.by_group` | Computed sort expressions and masked `desc()` |
-| `slice_head`, `head` | Constant non-negative `n`, including current groups | `prop` and `by` |
-| `slice_tail` | Constant non-negative `n` on ungrouped tables | `prop`, negative counts, and grouping |
+| `slice_head`, `slice_tail`, `head` | Constant non-negative `n`. The two slice verbs support existing groups in key order and per-call `by` groups in first-seen order | `prop`, negative counts, grouped TimeFrames, and persistent factor grouping that needs factor-level order |
 | `distinct` | Existing selected columns; all columns by default | Computed/renamed keys and subset `.keep_all = TRUE` |
 | `count`, `tally` | Lower to native grouping, aggregate, and optional ordering | Same restrictions as `group_by`, `summarise`, and `arrange` |
 | joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys, same-named or mapped (`by = c(a = "b")`), otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; scalar captures on either input survive the join | `join_by()` and non-equality conditions, `na_matches = "na"` on a floating-point key, `keep`, multiplicity and other relationship options, a mapped key whose name also occurs in the other input, and `nest_join`, which needs a list column Ibex has no representation for |

@@ -1236,12 +1236,12 @@ ibex_select_positions <- function(x, quos, strict = TRUE) {
 # through the fallback: each is a mistake in the call, not a limit of the
 # translation, so falling back would collect the whole input only for local
 # dplyr to raise the same error against it.
-ibex_resolve_by <- function(x, by) {
+ibex_resolve_by <- function(x, by, arg = ".by") {
     if (rlang::quo_is_null(by)) {
         return(NULL)
     }
     if (length(x$groups)) {
-        rlang::abort("Can't supply `.by` when `.data` is a grouped data frame.")
+        rlang::abort(paste0("Can't supply `", arg, "` when `.data` is a grouped data frame."))
     }
     positions <- tidyselect::eval_select(by, data = ibex_schema_proxy(x))
     names <- x$schema$names[unname(positions)]
@@ -1689,24 +1689,54 @@ ibex_slice_ends <- function(.data, dots, n, prop, by, direction) {
         rlang::inject(slice(local, !!!args))
     }
     ibex_with_fallback(.data, verb, function() {
-        if (length(dots) || !prop_missing || !rlang::quo_is_null(by) ||
-            (direction == "tail" && length(.data$groups))) {
-            ibex_unsupported(paste0("Native ", verb, "() requires a constant `n` and supported grouping."))
+        if (length(dots) || !prop_missing) {
+            ibex_unsupported(paste0("Native ", verb, "() requires a constant `n`."))
         }
+        local_groups <- ibex_resolve_by(.data, by, arg = "by")
+        groups <- local_groups %||% .data$groups
         count <- if (n_missing) 1L else n
         if (!is.numeric(count) || length(count) != 1L || is.na(count) ||
             count < 0 || count > .Machine$integer.max || count != trunc(count)) {
             ibex_unsupported("`n` must be one non-negative integer.")
         }
         schema <- .data$schema
-        if (!is.na(schema$rows) && !length(.data$groups)) {
-            schema$rows <- min(schema$rows, count)
-        } else {
-            schema$rows <- NA_real_
+        step <- list(kind = "slice", direction = direction, n = as.integer(count), groups = groups)
+        if (!length(groups) || count == 0) {
+            schema$rows <- if (count == 0) 0 else min(schema$rows, count)
+            return(ibex_append_step(.data, step, schema = schema))
         }
-        ibex_append_step(.data, list(kind = "slice", direction = direction,
-                                    n = as.integer(count), groups = .data$groups),
-                         schema = schema)
+        if (!is.null(.data$time_index)) {
+            ibex_unsupported("Native grouped slicing requires a table without a TimeFrame index.")
+        }
+        if (is.null(local_groups) && any(schema$categorical[match(groups, schema$names)])) {
+            ibex_unsupported("Native grouped slicing cannot order groups by factor levels.")
+        }
+
+        # Ibex slices each group in encounter order. dplyr then emits the
+        # groups in key order for group_by(), or first-seen order for by.
+        occupied <- ibex_plan_names(.data)
+        candidates <- sprintf("__ibex_slice_%04d", seq_len(length(occupied) + 2L))
+        private <- head(setdiff(candidates, occupied), 2L)
+        position <- private[[1L]]
+        out <- ibex_add_private_field(.data, position, ibex_call("cumsum", list("1")), "Int64")
+        order_keys <- groups
+        ordering <- data.frame(name = groups, descending = FALSE)
+        if (!is.null(local_groups)) {
+            first_in_group <- ibex_call("min", list(list(kind = "column", name = position),
+                                                    default = "null"))
+            out <- ibex_add_private_field(out, private[[2L]], first_in_group, "Int64", by = groups)
+            order_keys <- private[[2L]]
+            ordering <- NULL
+        }
+        staged_schema <- out$schema
+        staged_schema$rows <- NA_real_
+        out <- ibex_append_step(out, step, schema = staged_schema)
+        out <- ibex_append_step(out, list(kind = "order", names = c(order_keys, position),
+                                         descending = rep(FALSE, length(order_keys) + 1L)),
+                                ordering = ordering)
+        fields <- lapply(schema$names, function(name) list(name = name, code = ibex_quote_identifier(name)))
+        schema$rows <- NA_real_
+        ibex_append_step(out, list(kind = "project", fields = fields), schema = schema)
     }, replay)
 }
 

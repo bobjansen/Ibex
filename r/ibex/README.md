@@ -31,9 +31,9 @@ Grouped `mutate()` can combine columns with group reductions, and grouped
 `filter()` evaluates aggregate predicates against the input to the whole verb.
 Grouped and ungrouped filters also accept supported rank predicates. Native shifts
 accept constant offsets and a supported column as `order_by` in `mutate()`.
-Ungrouped `slice_tail()` uses the current
-row order. Filtering joins and default `left_join()` accept equality
-`join_by()` conditions. If right-key uniqueness is unknown, the left join
+`slice_head()` and `slice_tail()` select rows in encounter order within each
+group, with dplyr's group ordering for both existing and per-call groups.
+Filtering joins and default `left_join()` accept equality `join_by()` conditions. If right-key uniqueness is unknown, the left join
 checks its matched pairs for dplyr's multiplicity warning during
 `collect()` or `compute()`. Mutating equality joins with explicit
 `relationship = "many-to-many"` accept

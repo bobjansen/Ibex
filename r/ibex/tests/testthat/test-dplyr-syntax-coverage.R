@@ -150,6 +150,26 @@ test_that("tail uses encounter order, clips counts and preserves zero-column hei
     }
 })
 
+test_that("grouped head and tail use dplyr's group order and retain row order within groups", {
+    input <- tibble::tibble(
+        g = c("b", "a", "b", "a", "b", "b", "a", "b", "ä"),
+        h = c(NA_real_, 1, NaN, 1, NA, NaN, 1, NA, 0),
+        `__ibex_slice_0001` = letters[1:9]
+    )
+    for (slice in list(dplyr::slice_head, dplyr::slice_tail)) {
+        for (n in c(1L, 2L, 9L)) {
+            compare_native_syntax(input, function(x) {
+                dplyr::group_by(x, g, h) |> slice(n = n)
+            }, "by.*order.*select")
+            compare_native_syntax(input, function(x) {
+                slice(x, n = n, by = c(g, h))
+            }, "min.*by.*order.*select")
+        }
+        compare_native_syntax(input[0, ], function(x) slice(x, by = g), "by.*order")
+        compare_native_syntax(input, function(x) slice(x, n = 0, by = g), "(head|tail) 0")
+    }
+})
+
 test_that("filtering join_by equality preserves order, grouping and missing key rules", {
     input <- tibble::tibble(k = c("c", NA, "b", "a", "b"), v = c(4, 3, 2, 1, 0))
     right <- tibble::tibble(key = c("b", "b", NA))

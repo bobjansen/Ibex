@@ -52,7 +52,7 @@ changes.
 | Grouped rank filter | Wrong answer from using whole-input rank | Native pass via grouped update and filter |
 | Min rank with both NA and NaN | Wrong answer on NaN | Native pass |
 | Lag with `order_by` | Translation decline | Native for supported columns via stable sort and encounter-order restoration |
-| Grouped tail | Translation decline | Translation decline because dplyr returns groups in group order |
+| Grouped tail | Translation decline | Native for supported groups, emitted in dplyr group order |
 | Constant and zero-column tail | Translation decline | Native pass |
 | Empty floating mean | Wrong answer, typed NA instead of NaN | Native pass |
 | Filtering equality `join_by()` | Translation decline | Native pass |

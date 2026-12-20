@@ -119,11 +119,11 @@ existing translation.
 
 ## 4. Extend lazy dplyr translation in small slices
 
-The adapter currently rejects aggregate predicates, limits grouped mutate
-expressions that mix an aggregate with non-key columns, and sends
-`slice_tail()` to fallback. The filter path resolves `.by` for validation
-and then discards it. Keep the existing function-identity checks, typed scalar
-captures, schema inference and verb-boundary fallback as each slice widens.
+At the baseline, the adapter rejected aggregate predicates, limited grouped
+mutate expressions that mixed an aggregate with non-key columns, and sent
+`slice_tail()` to fallback. The filter path validated `.by` without using it in
+the query. Keep the existing function-identity checks, typed scalar captures,
+schema inference and verb-boundary fallback as each slice widens.
 
 1. **Defaults and missing values.** Audit existing aggregate and rolling
    translations against empty/all-null inputs, nullable inputs containing both
@@ -150,9 +150,20 @@ captures, schema inference and verb-boundary fallback as each slice widens.
    `lead()` in mutate with a supported constant offset and typed scalar
    default. Test grouping, ties, short groups, offsets outside the group,
    and encounter order. Column `order_by` now uses an input row position to
-   break ordering ties and restore encounter order. Follow with constant non-negative
-   `slice_tail(n = ...)` using Ibex `tail` when order and grouping agree;
-   handle `prop`, negative counts and per-call groups separately.
+   break ordering ties and restore encounter order. Ordered-shift follow-ups:
+   - Support computed `order_by` keys, including `desc(column)`, by staging
+     a row-aligned sort key for each shift.
+   - Support TimeFrames while preserving the original index and duration-window
+     context after the temporary sort.
+   - Snapshot the original grouping keys before a mutate overwrites them so
+     later shifts still use the groups defined at verb entry.
+
+   Native `slice_head()` and `slice_tail()` with a constant non-negative
+   `n` now cover persistent and per-call groups on supported regular tables.
+   Persistent groups emit rows in key order and per-call groups in first-seen
+   order, with encounter order inside each group. Proportions, negative counts,
+   factor-level ordering for persistent groups, and grouped TimeFrames remain
+   slicing follow-ups.
 4. **Joins.** Start with equality-only `join_by()` that uses the existing
    key mapping. Then evaluate `relationship` against `expect` and
    `multiple = "first"/"last"` against ordered `take`. Check cardinality

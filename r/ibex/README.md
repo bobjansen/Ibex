@@ -36,7 +36,9 @@ row order. Filtering joins and default `left_join()` accept equality
 checks its matched pairs for dplyr's multiplicity warning during
 `collect()` or `compute()`. Mutating equality joins with explicit
 `relationship = "many-to-many"` accept
-matching primitive keys. These native forms preserve encounter order and
+matching primitive keys. Inner and left equality joins also support
+`multiple = "first"` and `"last"` in the right input's encounter order.
+These native forms preserve encounter order and
 grouping columns still present in the result. Each input can carry its own
 scalar captures.
 

@@ -365,3 +365,87 @@ test_that("join diagnostics release their temporary binding even if a warning st
     expect_error(session_table_schema(x$session, binding), "no table binding")
     expect_length(capture_join_warnings(dplyr::collect(native))$messages, 1L)
 })
+
+test_that("native first and last use right encounter order and preserve left output order", {
+    left <- tibble::tibble(
+        key = c("b", "missing", "b", "a", NA),
+        group = c("x", "x", "x", "x", "y"),
+        value = c(4, 2, 1, 5, 3),
+        `__ibex_join_row_0001` = letters[1:5]
+    )
+    right <- tibble::tibble(
+        id = c("b", "b", "a", NA, "b", NA, "b"),
+        bucket = c("x", "x", "x", "y", "x", "y", "unused"),
+        value = c(9, 2, 4, 7, 9, 7, 0),
+        tag = letters[1:7],
+        `__ibex_join_row_0002` = letters[8:14]
+    )
+    run <- function(x, y, join, multiple, matches) {
+        x <- dplyr::arrange(x, value) |> dplyr::group_by(group)
+        y <- dplyr::arrange(y, value)
+        join(x, y, by = dplyr::join_by(key == id, group == bucket),
+             multiple = multiple, na_matches = matches, suffix = c(".left", ".right"))
+    }
+    for (join in list(dplyr::inner_join, dplyr::left_join)) {
+        for (multiple in c("first", "last")) {
+            for (matches in c("na", "never")) {
+                x <- ibex_tbl(left, fallback = "error")
+                y <- ibex_tbl(right, session = x$session, fallback = "error")
+                expect_no_warning(expected <- run(left, right, join, multiple, matches))
+                expect_no_warning(lazy <- run(x, y, join, multiple, matches))
+                expect_s3_class(lazy, "ibex_tbl")
+                expect_output(dplyr::show_query(lazy), paste("take", multiple))
+                expect_no_warning(result <- dplyr::collect(lazy))
+                expect_identical(result, expected)
+            }
+        }
+    }
+})
+
+test_that("native first and last support empty inputs and character keys", {
+    left <- tibble::tibble(id = c("b", "b", "a"), label = c("x", "y", "z"))
+    right <- tibble::tibble(key = c("b", "b", "c"), value = c(9, 8, 7))
+    for (join in list(dplyr::inner_join, dplyr::left_join)) {
+        for (multiple in c("first", "last")) {
+            for (x in list(left, left[0, ])) {
+                for (y in list(right, right[0, ])) {
+                    run <- function(input) join(input, y, by = c(id = "key"), multiple = multiple)
+                    native <- run(ibex_tbl(x, fallback = "error"))
+                    expect_s3_class(native, "ibex_tbl")
+                    expect_identical(dplyr::collect(native), run(x))
+                }
+            }
+        }
+    }
+    if (utils::packageVersion("dplyr") >= "1.1.4") {
+        run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(id == key),
+                                           multiple = "last", relationship = "many-to-many")
+        native <- run(ibex_tbl(left, fallback = "error"))
+        expect_s3_class(native, "ibex_tbl")
+        expect_identical(dplyr::collect(native), run(left))
+    }
+})
+
+test_that("unsupported match selection keeps all three fallback policies", {
+    left <- tibble::tibble(k = c("b", "a"))
+    right <- tibble::tibble(k = c("b", "b"), v = c(1, 2))
+    run <- function(x) dplyr::right_join(x, right, by = dplyr::join_by(k), multiple = "last")
+    expected <- run(left)
+    expect_error(run(ibex_tbl(left, fallback = "error")), class = "ibex_translation_error")
+    expect_warning(observed <- run(ibex_tbl(left, fallback = "warn")), class = "ibex_fallback_warning")
+    expect_identical(observed, expected)
+    expect_no_warning(observed <- run(ibex_tbl(left, fallback = "collect")))
+    expect_identical(observed, expected)
+})
+
+test_that("a downstream predicate cannot change which match first or last selects", {
+    left <- tibble::tibble(k = c("b", "b", "a"))
+    right <- tibble::tibble(k = c("b", "b", "a"), value = c(1, 2, 3))
+    for (multiple in c("first", "last")) {
+        run <- function(x) {
+            dplyr::left_join(x, right, by = dplyr::join_by(k), multiple = multiple) |>
+                dplyr::filter(value == 2)
+        }
+        expect_identical(dplyr::collect(run(ibex_tbl(left, fallback = "error"))), run(left))
+    }
+})

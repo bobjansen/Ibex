@@ -491,6 +491,7 @@ ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NUL
                 # and saying it is what tells the core to withdraw the key's
                 # non-null proof, since a null key now matches.
                 if (identical(step$null_match, "equal")) " nulls equal" else "",
+                if (!is.null(step$take)) paste(" take", step$take) else "",
                 ")"
             ),
             rlang::abort(paste0("Unknown ibex lazy-plan step: ", step$kind))
@@ -1801,8 +1802,12 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
 ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                              na_matches, multiple, unmatched, relationship, multiple_default = TRUE) {
     many_to_many <- identical(relationship, "many-to-many")
-    default_left <- identical(kind, "left") && is.null(relationship) && inherits(by, "dplyr_join_by")
-    ordered_join <- many_to_many || default_left
+    all_matches <- identical(multiple, "all")
+    select_match <- kind %in% c("inner", "left") && !is.null(by) &&
+        (identical(multiple, "first") || identical(multiple, "last"))
+    default_left <- all_matches && identical(kind, "left") &&
+        is.null(relationship) && inherits(by, "dplyr_join_by")
+    ordered_join <- many_to_many || default_left || select_match
     if (many_to_many) {
         local_join <- utils::getS3method("left_join", "data.frame", envir = asNamespace("dplyr"))
         if (!"relationship" %in% names(formals(local_join))) {
@@ -1811,8 +1816,8 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     }
     dots <- rlang::list2(...)
     if (length(dots) || isTRUE(copy) || !(is.null(keep) || identical(keep, FALSE)) ||
-        !identical(multiple, "all") || !identical(unmatched, "drop") ||
-        (!is.null(relationship) && !ordered_join)) {
+        !(all_matches || select_match) || !identical(unmatched, "drop") ||
+        (!is.null(relationship) && !many_to_many)) {
         ibex_unsupported("Native joins require equality keys and supported join options.")
     }
     host_right <- if (default_left && inherits(y, "data.frame")) y else NULL
@@ -1920,6 +1925,12 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         positions <- head(setdiff(candidates, occupied), if (unique_right) 1L else 2L)
         x <- ibex_join_add_position(x, positions[[1L]])
         if (length(positions) == 2L) y <- ibex_join_add_position(y, positions[[2L]])
+        if (select_match) {
+            # take uses the right input's declared order. Recording positions
+            # after its existing verbs makes that order the right encounter order.
+            y <- ibex_append_step(y, list(kind = "order", names = positions[[2L]],
+                                          descending = FALSE))
+        }
         if (observe) {
             ibex_dplyr_state$join_id <- ibex_dplyr_state$join_id + 1
             diagnostic <- list(id = as.character(ibex_dplyr_state$join_id),
@@ -1938,14 +1949,16 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     joined <- ibex_append_step(
         x,
         list(kind = "join", join_kind = kind, right = y, keys = left_keys,
-             right_keys = right_keys, suffix = step_suffix, null_match = null_match),
+             right_keys = right_keys, suffix = step_suffix, null_match = null_match,
+             take = if (select_match) multiple else NULL),
         schema = schema, groups = groups, ordering = NULL, scalars = join_scalars
     )
     if (ordered_join) {
         # Null left positions sort last, so unmatched right rows follow all
         # left rows and keep their original right encounter order.
-        joined <- ibex_append_step(joined, list(kind = "order", names = positions,
-                                               descending = rep(FALSE, length(positions)),
+        result_order <- if (select_match) positions[[1L]] else positions
+        joined <- ibex_append_step(joined, list(kind = "order", names = result_order,
+                                               descending = rep(FALSE, length(result_order)),
                                                join_diagnostic = diagnostic))
         joined$time_index <- NULL
     }

@@ -68,3 +68,10 @@ if (utils::packageVersion("dplyr") >= "1.1.4") {
     )
     print(collect(all_matches))
 }
+
+# Choose the last right-hand row for each matching ticker.
+preferred_venue <- tibble(ticker = c("AAPL", "MSFT", "MSFT"), venue = c("Y", "X", "Z"))
+print(collect(left_join(
+    ibex_tbl(trades, fallback = "error"), preferred_venue,
+    by = join_by(symbol == ticker), multiple = "last"
+)))

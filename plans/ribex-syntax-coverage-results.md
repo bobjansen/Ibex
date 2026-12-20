@@ -56,7 +56,7 @@ changes.
 | Constant and zero-column tail | Translation decline | Native pass |
 | Empty floating mean | Wrong answer, typed NA instead of NaN | Native pass |
 | Filtering equality `join_by()` | Translation decline | Native pass |
-| Mutating `multiple = "first"` | Translation decline | Translation decline pending stable pair ordering and unmatched-row parity |
+| Mutating `multiple = "first"` | Translation decline | Native for inner and left equality joins |
 
 Local dplyr 1.1.4 warns on a many-to-many equality match with default
 options and suppresses that warning with an explicit many-to-many
@@ -94,4 +94,8 @@ when a later mutate overwrites a key. Default joins with unknown right-key
 uniqueness now reuse the ordered native pairs to report dplyr match warnings
 at execution. Tests cover both warning modes, disconnected duplicate matches,
 missing keys, pruned results, branch reuse, and cleanup when warning handling
-stops execution. Other relationships and match selection remain follow-ups.
+stops execution. Inner and left equality joins also translate
+`multiple = "first"` and `"last"` to ordered `take`. Tests cover right-side
+sorts and ties, unmatched left rows, missing keys, and filters after match
+selection. Other relationships and right or full join match selection remain
+follow-ups.

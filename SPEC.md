@@ -6112,8 +6112,10 @@ Unsupported expressions are decided at the verb boundary. `fallback = "error"`
 rejects them before executing the native prefix. `"warn"` collects that prefix
 once, emits one warning naming the boundary, and replays the complete current
 verb in local dplyr; `"collect"` does the same without a warning. The returned
-local tibble never silently re-enters Ibex. Other explicit relationships and match-selection
-options, inequality and rolling dplyr joins, and R vector UDFs use local dplyr.
+local tibble never silently re-enters Ibex. Equality inner and left joins can
+select the first or last right match in encounter order. Other explicit
+relationships and match-selection options, inequality and rolling dplyr joins,
+and R vector UDFs use local dplyr.
 
 R `NA` maps to Ibex null, while IEEE `NaN` remains a present value at the
 bridge. Native reductions with explicit missing-value removal handle both

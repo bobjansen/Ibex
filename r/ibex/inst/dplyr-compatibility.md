@@ -24,6 +24,7 @@ collection and `fallback = "collect"` makes it silent.
 | joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys, same-named or mapped (`by = c(a = "b")`), otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; scalar captures on either input survive the join | `join_by()` and non-equality conditions, `na_matches = "na"` on a floating-point key, `keep`, multiplicity and other relationship options, a mapped key whose name also occurs in the other input, and `nest_join`, which needs a list column Ibex has no representation for |
 | default `left_join()` with `join_by()` | Equality keys of matching Int64, Float64, Bool, or String types. Duplicate matches are checked at execution. | Key coercion, unsupported join options, and suffixes that require repeated name repair |
 | ordered mutating joins | `inner_join`, `left_join`, `right_join` and `full_join` with `relationship = "many-to-many"`, `multiple = "all"`, and equality-only `join_by()` or character keys of matching Int64, Float64, Bool, or String types | Other explicit relationships, pair selection, key coercion, and suffixes that require repeated name repair |
+| single-match inner and left joins | Explicit equality keys with `multiple = "first"` or `"last"` and the default relationship or `relationship = "many-to-many"` | Match selection in right and full joins, other relationships, and the same key and suffix restrictions as ordered mutating joins |
 | `cross_join` | The Cartesian product, with `suffix`; it takes no `by` or `na_matches`, and every name both inputs hold is a collision, since no key folds two columns into one | `copy = TRUE`, and a collision under an empty suffix |
 | filtering joins | `semi_join` and `anti_join` with character keys or equality-only `join_by()` and the same `na_matches` rules; they return the left columns unchanged and keep the input's grouping, since no column can be renamed or gain nulls | `copy = TRUE` and the key restrictions above, with mapped keys allowed even when the name occurs in the other input |
 
@@ -160,7 +161,10 @@ the native session, and reuses the result for downstream verbs. `collect()`
 and `compute()` emit the corresponding dplyr warning even if a later verb
 discards the matching rows. One execution checks a reused join branch once.
 Dplyr 1.1.0 uses its older multiple-match warning. Newer releases warn when
-both sides have rows that match multiple rows.
+both sides have rows that match multiple rows. For inner and left equality
+joins, `multiple = "first"` or `"last"` selects one right row per matching left
+row in the right input's current encounter order. Left joins keep unmatched
+left rows.
 
 An in-memory source starts with observable encounter order. Filters and
 row-local updates preserve it, projections retain it only while every ordering

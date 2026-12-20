@@ -75,3 +75,18 @@ print(collect(left_join(
     ibex_tbl(trades, fallback = "error"), preferred_venue,
     by = join_by(symbol == ticker), multiple = "last"
 )))
+
+# Match every band containing the price.
+bands <- tibble(low = c(0, 100, 200), high = c(100, 200, 400), band = c("low", "mid", "high"))
+print(collect(left_join(
+    ibex_tbl(trades, fallback = "error"), bands,
+    by = join_by(price >= low, price < high)
+)))
+
+# Keep all quotes tied at the latest eligible time.
+events <- tibble(event = as.Date(c("2026-01-03", "2026-01-01")))
+quotes <- tibble(quote = as.Date(c("2026-01-02", "2026-01-02")), venue = c("X", "Y"))
+print(collect(left_join(
+    ibex_tbl(events, fallback = "error"), quotes,
+    by = join_by(closest(event >= quote)), multiple = "all"
+)))

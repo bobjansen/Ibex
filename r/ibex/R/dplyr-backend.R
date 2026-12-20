@@ -462,7 +462,9 @@ ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NUL
                 sub(";$", "", ibex_render_steps(step$right, captures, redact, observe, scalars)),
                 # A cross join has no keys, and Ibex has no spelling for an
                 # empty `on`. Every other kind carries at least one.
-                if (length(step$keys)) {
+                if (!is.null(step$predicate)) {
+                    paste0(" on ", ibex_render_expr(step$predicate, captures, redact))
+                } else if (length(step$keys)) {
                     paste0(" on { ",
                            paste(vapply(seq_along(step$keys), function(i) {
                                left <- step$keys[[i]]
@@ -482,6 +484,8 @@ ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NUL
                 # Ibex refuses a non-key collision without this clause, and its
                 # two-suffix form is exactly dplyr's `suffix` argument, so the
                 # names come out right without a rename pass afterwards.
+                if (isTRUE(step$strict_asof)) " strict" else "",
+                if (isTRUE(step$all_ties)) " ties all" else "",
                 if (length(step$suffix) == 2L) {
                     paste0(" suffix { ", ibex_quote_string(step$suffix[[1]]), ", ",
                            ibex_quote_string(step$suffix[[2]]), " }")
@@ -1692,7 +1696,8 @@ ibex_join_operator <- function(kind) {
     c(inner = " join ", left = " left join ",
       right = " right join ", full = " outer join ",
       semi = " semi join ", anti = " anti join ",
-      cross = " cross join ")[[kind]]
+      cross = " cross join ",
+      asof = " asof join ", forward_asof = " forward asof join ")[[kind]]
 }
 
 # Filtering joins preserve left grouping because their output columns match
@@ -1747,15 +1752,15 @@ ibex_join_schema <- function(x, y, keys, suffix) {
     schema
 }
 
-ibex_join_add_position <- function(x, name) {
+ibex_join_add_int <- function(x, name, code = ibex_call("cumsum", list("1")),
+                              by = character()) {
     schema <- x$schema
     schema$names <- c(schema$names, name)
     schema$types <- c(schema$types, "Int64")
     schema$categorical <- c(schema$categorical, FALSE)
     schema$timezone <- c(schema$timezone, NA_character_)
-    ibex_append_step(x, list(kind = "update", fields = list(
-        list(name = name, code = ibex_call("cumsum", list("1")))
-    )), schema = schema)
+    ibex_append_step(x, list(kind = "update", groups = by,
+                             fields = list(list(name = name, code = code))), schema = schema)
 }
 
 # A right tuple may match at most one row when the plan deduplicates a subset
@@ -1799,6 +1804,182 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
     dplyr::n_distinct(data) == nrow(data)
 }
 
+ibex_join_diagnostic <- function(positions, both) {
+    ibex_dplyr_state$join_id <- ibex_dplyr_state$join_id + 1
+    list(id = as.character(ibex_dplyr_state$join_id), positions = positions, both = both)
+}
+
+ibex_predicate_join_term <- function(left, right, op, type, match_nulls) {
+    l <- ibex_call("left", list(ibex_quote_identifier(left)))
+    r <- ibex_call("right", list(ibex_quote_identifier(right)))
+    compare <- ibex_fragment("(", l, " ", op, " ", r, ")")
+    equal_missing <- match_nulls && op %in% c("==", "<=", ">=")
+    if (type == "Float64") {
+        l_nan <- ibex_call("is_nan", list(l))
+        r_nan <- ibex_call("is_nan", list(r))
+        compare <- ibex_fragment("((!", l_nan, " && !", r_nan, ") && ", compare, ")")
+        if (equal_missing) {
+            compare <- ibex_fragment("(", compare, " || (", l_nan, " && ", r_nan, "))")
+        }
+    }
+    if (equal_missing) {
+        compare <- ibex_fragment("(", compare, " || (", ibex_call("is_null", list(l)),
+                                 " && ", ibex_call("is_null", list(r)), "))")
+    }
+    compare
+}
+
+# One suffix pass covers ordinary collisions. Reject names needing further
+# repair at the verb boundary so local dplyr can allocate those names.
+ibex_predicate_join_names <- function(left, right, by, suffix) {
+    equi <- by$condition == "=="
+    left_eq <- by$x[equi]
+    right_eq <- by$y[equi]
+    left_collision <- !left %in% left_eq & left %in% setdiff(right, right_eq)
+    right_collision <- right %in% left & !right %in% right_eq
+    mapped <- left_eq != right_eq
+    if (any(left_eq[mapped] %in% right) || any(right_eq[mapped] %in% left)) {
+        ibex_unsupported("Native predicate joins require mapped equality keys to have distinct input names.")
+    }
+    left_out <- left
+    right_out <- right
+    left_out[left_collision] <- paste0(left[left_collision], suffix[[1L]])
+    right_out[right_collision] <- paste0(right[right_collision], suffix[[2L]])
+    keep_right <- !right %in% right_eq
+    renamed <- c(left_out[left_collision], right_out[right_collision])
+    if (any(renamed %in% c(left, right)) ||
+        anyDuplicated(c(left_out, right_out[keep_right]))) {
+        ibex_unsupported("Native predicate joins cannot resolve collisions between suffixed columns.")
+    }
+    list(left = left_out, right = right_out[keep_right], keep_right = keep_right)
+}
+
+# Use private time columns for promotion, since as_timeframe converts Int64
+# indices to timestamps. Sort by saved row position within each tied time.
+ibex_join_promote_time <- function(x, source, index, position) {
+    schema <- x$schema
+    from <- match(source, schema$names)
+    schema$names <- c(schema$names, index)
+    schema$types <- c(schema$types, schema$types[[from]])
+    schema$categorical <- c(schema$categorical, FALSE)
+    schema$timezone <- c(schema$timezone, schema$timezone[[from]])
+    x <- ibex_append_step(x, list(kind = "update", fields = list(
+        list(name = index, code = ibex_quote_identifier(source))
+    )), schema = schema)
+    x <- ibex_append_step(x, list(kind = "order", names = c(index, position),
+                                  descending = c(FALSE, FALSE)))
+    schema <- x$schema
+    at <- match(index, schema$names)
+    if (schema$types[[at]] == "Int64") schema$types[[at]] <- "Timestamp"
+    ibex_append_step(x, list(kind = "timeframe", index = index), schema = schema)
+}
+
+ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scalars,
+                                       keep, all_matches, multiple_default) {
+    if (!kind %in% c("inner", "left") || !is.null(keep) || !all_matches) {
+        ibex_unsupported("Native inequality and rolling joins support inner and left joins with default keep and all matches.")
+    }
+    if (!is.character(suffix) || length(suffix) != 2L || anyNA(suffix)) {
+        ibex_unsupported("Native joins require two character suffixes.")
+    }
+    left_names <- x$schema$names
+    right_names <- y$schema$names
+    left_pos <- match(by$x, left_names)
+    right_pos <- match(by$y, right_names)
+    equi <- by$condition == "=="
+    rolling <- which(by$filter != "none")
+    valid_filter <- ifelse(by$condition %in% c(">", ">="), "max", "min")
+    if (anyNA(left_pos) || anyNA(right_pos) ||
+        !all(by$condition %in% c("==", "<", "<=", ">", ">=")) ||
+        length(rolling) > 1L ||
+        (length(rolling) && (sum(!equi) != 1L || !all(by$filter[rolling] == valid_filter[rolling]))) ||
+        any(by$x[equi] %in% by$x[!equi]) || any(by$y[equi] %in% by$y[!equi]) ||
+        anyDuplicated(by$x[equi]) || anyDuplicated(by$y[equi])) {
+        ibex_unsupported("Native predicate joins require comparisons between existing columns and at most one closest() comparison alongside equality keys.")
+    }
+    types <- unname(x$schema$types[left_pos])
+    if (!identical(types, unname(y$schema$types[right_pos])) ||
+        !all(types[!equi] %in% c("Int64", "Float64", "Date", "Timestamp")) ||
+        !all(types[equi] %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp"))) {
+        ibex_unsupported("Native predicate joins require matching key types and numeric or temporal inequality keys.")
+    }
+
+    output <- ibex_predicate_join_names(left_names, right_names, by, suffix)
+    groups <- intersect(x$groups, c(output$left, output$right))
+    # TimeFrame indices cannot be missing. IEEE as-of grouping also cannot
+    # pair NaN equality keys, so retain the predicate path for that case.
+    indexed <- length(rolling) && sum(equi) <= 64L &&
+        types[rolling] %in% c("Int64", "Date", "Timestamp") &&
+        isFALSE(x$schema$nullable[left_pos[rolling]]) && isFALSE(y$schema$nullable[right_pos[rolling]]) &&
+        !(na_matches == "na" && "Float64" %in% types[equi])
+    occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y), output$left, output$right))
+    candidates <- sprintf("__ibex_join_col_%04d", seq_len(length(occupied) + length(right_names) + 5L))
+    reserved <- head(setdiff(candidates, occupied), length(right_names) + 5L)
+    positions <- reserved[1:2]
+    rank <- reserved[[3L]]
+    time <- reserved[4:5]
+    aliases <- reserved[-(1:5)]
+    y_schema <- y$schema
+    y_schema$names <- aliases
+    y <- ibex_append_step(y, list(kind = "rename", mappings = Map(
+        function(new, old) list(new = new, old = old), aliases, right_names
+    )), schema = y_schema, groups = character(), ordering = NULL)
+    x <- ibex_join_add_int(x, positions[[1L]])
+    y <- ibex_join_add_int(y, positions[[2L]])
+    if (indexed) {
+        x <- ibex_join_promote_time(x, by$x[[rolling]], time[[1L]], positions[[1L]])
+        y <- ibex_join_promote_time(y, aliases[right_pos[rolling]], time[[2L]], positions[[2L]])
+        step <- list(kind = "join", join_kind = if (by$filter[rolling] == "max") "asof" else "forward_asof",
+                     right = y, keys = c(time[[1L]], by$x[equi]),
+                     right_keys = c(time[[2L]], aliases[right_pos[equi]]),
+                     null_match = if (na_matches == "na") "equal" else "never",
+                     strict_asof = by$condition[rolling] %in% c("<", ">"), all_ties = TRUE)
+    } else {
+        terms <- Map(function(l, r, op, type) {
+            ibex_predicate_join_term(l, r, op, type, identical(na_matches, "na"))
+        }, by$x, aliases[right_pos], by$condition, types)
+        step <- list(kind = "join", join_kind = kind, right = y, keys = character(),
+                     predicate = list(kind = "fragment", parts = terms, sep = " && "))
+    }
+    joined <- ibex_append_step(x, step, schema = ibex_join_schema(x, y, character(), NULL),
+                                groups = character(), ordering = NULL, scalars = scalars)
+    diagnostic <- NULL
+    if (length(rolling)) {
+        if (indexed && kind == "inner") {
+            # The core's directional join pads left-only rows. The private
+            # right position distinguishes padding from a matched null payload.
+            test <- ibex_fragment("!is_null(", ibex_quote_identifier(positions[[2L]]), ")")
+            joined <- ibex_append_step(joined, list(kind = "filter", predicates = list(test)))
+        }
+        if (!indexed) {
+            # Ties take the same rank. A null rank retains the padded row or a
+            # matched missing key.
+            key <- ibex_quote_identifier(aliases[right_pos[rolling]])
+            direction <- if (by$filter[rolling] == "max") " desc" else ""
+            code <- ibex_fragment("rank(", key, direction, ", method = min)")
+            joined <- ibex_join_add_int(joined, rank, code, by = positions[[1L]])
+            test <- ibex_fragment("(is_null(", ibex_quote_identifier(rank), ") || ",
+                                  ibex_quote_identifier(rank), " == 1)")
+            joined <- ibex_append_step(joined, list(kind = "filter", predicates = list(test)))
+        }
+        if (multiple_default && utils::packageVersion("dplyr") < "1.1.1") {
+            diagnostic <- ibex_join_diagnostic(positions, both = FALSE)
+        }
+    }
+    joined <- ibex_append_step(joined, list(kind = "order", names = positions,
+                                           descending = c(FALSE, FALSE), join_diagnostic = diagnostic))
+    joined$time_index <- NULL
+    inputs <- c(left_names, aliases[output$keep_right])
+    names <- c(output$left, output$right)
+    fields <- Map(function(name, input) list(name = name, code = ibex_quote_identifier(input)),
+                  names, inputs)
+    pos <- match(inputs, joined$schema$names)
+    schema <- lapply(joined$schema[c("types", "categorical", "timezone")], function(v) v[pos])
+    schema$names <- names
+    schema$rows <- NA_real_
+    ibex_append_step(joined, list(kind = "project", fields = fields), schema = schema, groups = groups)
+}
+
 ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                              na_matches, multiple, unmatched, relationship, multiple_default = TRUE) {
     many_to_many <- identical(relationship, "many-to-many")
@@ -1825,6 +2006,10 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     if (!identical(x$session, y$session)) ibex_unsupported("Native joins require both inputs to use the same Ibex session.")
     join_scalars <- c(x$captured_scalars, y$captured_scalars)
     join_scalars <- join_scalars[!duplicated(names(join_scalars))]
+    if (inherits(by, "dplyr_join_by") && any(by$condition != "==")) {
+        return(ibex_native_predicate_join(x, y, kind, by, suffix, na_matches, join_scalars,
+                                          keep, all_matches, multiple_default))
+    }
     # A cross join pairs every row with every row, so it has no keys to derive
     # and `cross_join()` has no `by` argument to derive them from. Every other
     # kind needs at least one key, which is what the block below insists on.
@@ -1923,8 +2108,8 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         unique_right <- default_left && ibex_join_unique_right(y, right_keys, host_right, null_match)
         observe <- default_left && !unique_right && (modern_warning || multiple_default)
         positions <- head(setdiff(candidates, occupied), if (unique_right) 1L else 2L)
-        x <- ibex_join_add_position(x, positions[[1L]])
-        if (length(positions) == 2L) y <- ibex_join_add_position(y, positions[[2L]])
+        x <- ibex_join_add_int(x, positions[[1L]])
+        if (length(positions) == 2L) y <- ibex_join_add_int(y, positions[[2L]])
         if (select_match) {
             # take uses the right input's declared order. Recording positions
             # after its existing verbs makes that order the right encounter order.
@@ -1932,9 +2117,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                                           descending = FALSE))
         }
         if (observe) {
-            ibex_dplyr_state$join_id <- ibex_dplyr_state$join_id + 1
-            diagnostic <- list(id = as.character(ibex_dplyr_state$join_id),
-                               positions = positions, both = modern_warning)
+            diagnostic <- ibex_join_diagnostic(positions, both = modern_warning)
         }
     }
     schema <- if (filtering) {
@@ -2001,14 +2184,17 @@ inner_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", 
                                 keep = NULL, na_matches = c("na", "never"), multiple = "all",
                                 unmatched = "drop", relationship = NULL) {
     na_matches <- match.arg(na_matches)
+    replay_multiple <- if (!missing(multiple)) list(multiple = multiple)
     ibex_with_fallback(x, "inner_join", function() {
         ibex_native_join(x, y, "inner", by, copy, suffix, ..., keep = keep,
                          na_matches = na_matches, multiple = multiple,
-                         unmatched = unmatched, relationship = relationship)
+                         unmatched = unmatched, relationship = relationship,
+                         multiple_default = is.null(replay_multiple))
     }, function(local) {
-        ibex_replay_join(dplyr::inner_join, local, y, by = by, copy = copy, suffix = suffix, ...,
-                         keep = keep, na_matches = na_matches, multiple = multiple,
-                         unmatched = unmatched, relationship = relationship)
+        rlang::inject(ibex_replay_join(dplyr::inner_join, local, y, by = by, copy = copy,
+                                     suffix = suffix, ..., keep = keep, na_matches = na_matches,
+                                     !!!replay_multiple, unmatched = unmatched,
+                                     relationship = relationship))
     })
 }
 

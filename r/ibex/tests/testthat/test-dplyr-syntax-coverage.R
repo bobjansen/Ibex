@@ -449,3 +449,143 @@ test_that("a downstream predicate cannot change which match first or last select
         expect_identical(dplyr::collect(run(ibex_tbl(left, fallback = "error"))), run(left))
     }
 })
+
+test_that("native inequality joins handle compound predicates and missing pairs", {
+    left <- tibble::tibble(
+        group = c("b", "a", "a", "a", "a", NA),
+        time = c(2, 4, NaN, NA, 1, 2),
+        label = letters[1:6],
+        `__ibex_join_col_0001` = rep("user", 6)
+    )
+    right <- tibble::tibble(
+        key = c("b", "a", "a", "a", "a", NA),
+        time = c(1, 3, NaN, NA, 4, 1),
+        endpoint = c(3, 5, NaN, NA, 5, 3),
+        label = letters[7:12]
+    )
+    clauses <- list(
+        dplyr::join_by(group == key, time >= time),
+        dplyr::join_by(group == key, time > time),
+        dplyr::join_by(group == key, between(time, time, endpoint))
+    )
+    for (join in list(dplyr::inner_join, dplyr::left_join)) {
+        for (by in clauses) {
+            for (matches in c("na", "never")) {
+                run <- function(x) {
+                    dplyr::group_by(x, group, label) |>
+                        join(right, by = by, na_matches = matches, suffix = c(".l", ".r"))
+                }
+                lazy <- run(ibex_tbl(left, fallback = "error"))
+                expect_s3_class(lazy, "ibex_tbl")
+                expect_output(dplyr::show_query(lazy), "on .*left.*right")
+                expect_identical(capture_join_warnings(dplyr::collect(lazy)),
+                                 capture_join_warnings(run(left)))
+            }
+        }
+    }
+})
+
+test_that("native rolling joins retain all ties in both directions", {
+    left <- tibble::tibble(
+        g = c("b", "a", "a", "a", "a", "b", "absent"),
+        time = c(2, 2, NaN, NA, 0, 3, 4),
+        tag = letters[1:7]
+    )
+    right <- tibble::tibble(
+        g = c("a", "b", "a", "a", "a", "a", "b", "a", "a"),
+        time = c(0, 3, 2, 1, 2, NA, 3, NaN, 3),
+        id = letters[8:16]
+    )
+    clauses <- list(
+        dplyr::join_by(g, closest(time >= time)),
+        dplyr::join_by(g, closest(time > time)),
+        dplyr::join_by(g, closest(time <= time)),
+        dplyr::join_by(g, closest(time < time))
+    )
+    for (join in list(dplyr::inner_join, dplyr::left_join)) {
+        for (by in clauses) {
+            for (matches in c("na", "never")) {
+                run <- function(x, y) join(x, y, by = by, na_matches = matches)
+                x <- ibex_tbl(left, fallback = "error")
+                y <- ibex_tbl(right, session = x$session, fallback = "error")
+                expect_no_warning(lazy <- run(x, y))
+                expect_s3_class(lazy, "ibex_tbl")
+                expect_output(dplyr::show_query(lazy), "rank.*method = min")
+                expect_identical(capture_join_warnings(dplyr::collect(lazy)),
+                                 capture_join_warnings(run(left, right)))
+            }
+        }
+    }
+})
+
+test_that("rolling joins support temporal keys and decide closest before downstream filters", {
+    left <- tibble::tibble(day = as.Date("2024-01-01") + c(4, 0, 3))
+    right <- tibble::tibble(start = as.Date("2024-01-01") + c(1, 3, 3),
+                           label = c("older", "recent", "tie"))
+    run <- function(x, y) {
+        dplyr::left_join(x, y, by = dplyr::join_by(closest(day >= start)),
+                         multiple = "all") |>
+            dplyr::filter(label != "recent")
+    }
+    for (peer in list(right, right[0, ])) {
+        lazy <- run(ibex_tbl(left, fallback = "error"), peer)
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_identical(dplyr::collect(lazy), run(left, peer))
+    }
+})
+
+test_that("unsupported inequality options still use the configured verb fallback", {
+    left <- tibble::tibble(time = c(2, 3))
+    right <- tibble::tibble(time = c(2, 1), value = c(8, 7))
+    run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(time >= time), multiple = "first")
+    expect_error(run(ibex_tbl(left, fallback = "error")), class = "ibex_translation_error")
+    expect_warning(observed <- run(ibex_tbl(left, fallback = "warn")), class = "ibex_fallback_warning")
+    expect_identical(observed, run(left))
+    expect_no_warning(observed <- run(ibex_tbl(left, fallback = "collect")))
+    expect_identical(observed, run(left))
+})
+
+test_that("indexed closest joins keep all ties and restore independent input orders", {
+    origin <- as.Date("2026-01-01")
+    left <- tibble::tibble(
+        key = c("b", "a", "missing", "a", "b", NA),
+        day = origin + c(4, 3, 5, 1, 2, 4),
+        id = letters[1:6]
+    )
+    right <- tibble::tibble(
+        symbol = c("a", "b", "a", NA, "a", "b", "a", NA, "b"),
+        ts = origin + c(3, 3, 2, 3, 2, 3, 3, 3, 5),
+        id = letters[7:15]
+    )
+    predicates <- list(
+        dplyr::join_by(key == symbol, closest(day >= ts)),
+        dplyr::join_by(key == symbol, closest(day > ts)),
+        dplyr::join_by(key == symbol, closest(day <= ts)),
+        dplyr::join_by(key == symbol, closest(day < ts))
+    )
+    for (join in list(dplyr::inner_join, dplyr::left_join)) {
+        for (by in predicates) {
+            for (matches in c("na", "never")) {
+                run <- function(x, y) join(x, y, by = by, na_matches = matches)
+                x <- ibex_tbl(left, fallback = "error")
+                y <- ibex_tbl(right, session = x$session, fallback = "error")
+                native <- run(x, y)
+                expect_s3_class(native, "ibex_tbl")
+                expect_output(dplyr::show_query(native), "asof join.*ties all")
+                expect_identical(capture_join_warnings(dplyr::collect(native)),
+                                 capture_join_warnings(run(left, right)))
+            }
+        }
+    }
+})
+
+test_that("indexed closest uses private timestamps for integer ordering keys", {
+    left <- tibble::tibble(k = c(3L, 1L, 3L))
+    right <- tibble::tibble(key = c(2L, 2L), value = c("a", "b"))
+    run <- function(x) dplyr::left_join(x, right, by = dplyr::join_by(closest(k >= key)),
+                                        multiple = "all")
+    native <- run(ibex_tbl(left, fallback = "error"))
+    expect_output(dplyr::show_query(native), "asof join.*ties all")
+    expected <- dplyr::mutate(run(left), k = as.double(k), key = as.double(key))
+    expect_identical(dplyr::collect(native), expected)
+})

@@ -367,9 +367,9 @@ in active plans to `plans/done/...` paths refer to that history.
   `nulls equal` decline in `physical_plan.cpp`; the dplyr mapping at the top
   of the join helpers in `r/ibex/R/dplyr-backend.R`; its benchmarking method
   in `MEASURING.md`. Left, none scheduled:
-  - time-domain joins beyond `asof join` with a tolerance: direction, tie
-    behaviour, interval/overlap joins (as compound inequalities over the
-    theta path), all keeping the time-index ordering;
+  - [all rows tied at the chosen as-of key](asof-all-ties-plan.md) are
+    available in the materialized kernel. Streaming expanded results and
+    additional time-domain joins remain follow-ups;
   - the equivalence-class key model (only when a query needs a mapped key
     under a Right/Outer join, or a right key read above a Left join);
   - letting `expect n:1` bias the build side (needs a threshold and a paired

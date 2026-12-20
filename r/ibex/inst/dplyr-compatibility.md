@@ -25,6 +25,7 @@ collection and `fallback = "collect"` makes it silent.
 | default `left_join()` with `join_by()` | Equality keys of matching Int64, Float64, Bool, or String types. Duplicate matches are checked at execution. | Key coercion, unsupported join options, and suffixes that require repeated name repair |
 | ordered mutating joins | `inner_join`, `left_join`, `right_join` and `full_join` with `relationship = "many-to-many"`, `multiple = "all"`, and equality-only `join_by()` or character keys of matching Int64, Float64, Bool, or String types | Other explicit relationships, pair selection, key coercion, and suffixes that require repeated name repair |
 | single-match inner and left joins | Explicit equality keys with `multiple = "first"` or `"last"` and the default relationship or `relationship = "many-to-many"` | Match selection in right and full joins, other relationships, and the same key and suffix restrictions as ordered mutating joins |
+| inequality and rolling joins | `inner_join()` and `left_join()` with `join_by()` comparisons on matching Int64, Float64, Date, or Timestamp inequality keys, optional equality terms, and at most one directional `closest()` alongside equality terms | Other join kinds, key coercion, explicit `keep`, single-match options, and suffixes that require repeated name repair |
 | `cross_join` | The Cartesian product, with `suffix`; it takes no `by` or `na_matches`, and every name both inputs hold is a collision, since no key folds two columns into one | `copy = TRUE`, and a collision under an empty suffix |
 | filtering joins | `semi_join` and `anti_join` with character keys or equality-only `join_by()` and the same `na_matches` rules; they return the left columns unchanged and keep the input's grouping, since no column can be renamed or gain nulls | `copy = TRUE` and the key restrictions above, with mapped keys allowed even when the name occurs in the other input |
 
@@ -165,6 +166,14 @@ both sides have rows that match multiple rows. For inner and left equality
 joins, `multiple = "first"` or `"last"` selects one right row per matching left
 row in the right input's current encounter order. Left joins keep unmatched
 left rows.
+
+A rolling `closest()` join keeps every eligible right row at the best key,
+in right encounter order. The adapter uses `ties all` with the indexed as-of
+operator for eligible non-null Int64, Date, and Timestamp keys. It sorts
+private time columns and restores encounter order using saved row positions.
+Float64 and potentially nullable time keys use the native predicate path
+and keep every pair ranked first. That search can be quadratic in the input
+sizes.
 
 An in-memory source starts with observable encounter order. Filters and
 row-local updates preserve it, projections retain it only while every ordering

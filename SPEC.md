@@ -6113,9 +6113,13 @@ rejects them before executing the native prefix. `"warn"` collects that prefix
 once, emits one warning naming the boundary, and replays the complete current
 verb in local dplyr; `"collect"` does the same without a warning. The returned
 local tibble never silently re-enters Ibex. Equality inner and left joins can
-select the first or last right match in encounter order. Other explicit
-relationships and match-selection options, inequality and rolling dplyr joins,
-and R vector UDFs use local dplyr.
+select the first or last right match in encounter order. Inner and left
+`join_by()` also support numeric and temporal comparisons and one
+directional `closest()` with optional equality terms. The R adapter uses
+indexed as-of matching with `ties all` for eligible non-null Int64, Date,
+and Timestamp keys. Other supported keys use a predicate join and rank
+eligible matches to keep all ties at the best key. Unsupported relationships, match-selection options, and R vector
+UDFs use local dplyr.
 
 R `NA` maps to Ibex null, while IEEE `NaN` remains a present value at the
 bridge. Native reductions with explicit missing-value removal handle both

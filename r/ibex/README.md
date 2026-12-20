@@ -38,6 +38,9 @@ checks its matched pairs for dplyr's multiplicity warning during
 `relationship = "many-to-many"` accept
 matching primitive keys. Inner and left equality joins also support
 `multiple = "first"` and `"last"` in the right input's encounter order.
+Inner and left joins also support numeric and temporal inequalities and
+directional `closest()` with all best-key ties. Eligible non-null integer,
+Date, and timestamp keys use indexed as-of matching.
 These native forms preserve encounter order and
 grouping columns still present in the result. Each input can carry its own
 scalar captures.

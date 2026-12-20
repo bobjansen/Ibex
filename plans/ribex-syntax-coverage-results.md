@@ -99,3 +99,13 @@ stops execution. Inner and left equality joins also translate
 sorts and ties, unmatched left rows, missing keys, and filters after match
 selection. Other relationships and right or full join match selection remain
 follow-ups.
+
+## Inequality and rolling follow-up
+
+Native inner and left joins cover numeric and temporal inequality predicates,
+including comparison conjunctions, and directional `closest()` alongside
+optional equality keys. The rolling translation ranks native candidate pairs
+per left row and keeps all ties at the best right key. The predicate path can
+scan a quadratic number of pairs. The
+[indexed as-of mode for all ties](asof-all-ties-plan.md) now handles eligible
+non-null integer, Date, and timestamp keys.

@@ -1038,3 +1038,69 @@ test_that("Categorical collection keeps codes, levels, nulls and column order", 
     expect_identical(nrow(dplyr::collect(dplyr::filter(query, n > 10L))), 0L)
     expect_identical(dplyr::collect(dplyr::select(query, a))$a, got$a)
 })
+
+test_that("grouped slice_head and slice_tail order by the group keys alone", {
+    set.seed(11)
+    input <- tibble::tibble(g = sample(c(5L, 1L, 3L, 2L, 4L), 400, TRUE),
+                            h = sample(c("b", "a"), 400, TRUE),
+                            v = sample(c(1, 2, 3, NA), 400, TRUE), i = seq_len(400))
+    query <- ibex_tbl(input, fallback = "error")
+    for (slice in list(dplyr::slice_head, dplyr::slice_tail)) {
+        ranked <- function(x) dplyr::arrange(x, dplyr::desc(v))
+        got <- query |> ranked() |> dplyr::group_by(g, h) |> slice(n = 2L) |> dplyr::ungroup()
+        want <- input |> ranked() |> dplyr::group_by(g, h) |> slice(n = 2L) |> dplyr::ungroup()
+        # Ties in `v` must keep encounter order, so compare every column, `i` included.
+        expect_equal(dplyr::collect(got), want)
+        expect_false(grepl("__ibex_slice", ibex_compile_plan(got)$code, fixed = TRUE))
+    }
+    # `by =` orders groups by first appearance, which does need the position.
+    by_got <- query |> dplyr::arrange(dplyr::desc(v)) |> dplyr::slice_head(n = 2L, by = g)
+    by_want <- input |> dplyr::arrange(dplyr::desc(v)) |> dplyr::slice_head(n = 2L, by = g)
+    expect_equal(dplyr::collect(by_got), by_want)
+})
+
+test_that("slice_min and slice_max without ties match dplyr and run natively", {
+    set.seed(5)
+    input <- tibble::tibble(
+        g = sample(c("b", "a", "c"), 60, TRUE), h = sample(1:2, 60, TRUE),
+        v = sample(c(1, 2, 3, 3, NA, NaN), 60, TRUE), w = sample(c(5L, 7L, NA), 60, TRUE),
+        i = seq_len(60)
+    )
+    query <- ibex_tbl(input, fallback = "error")
+    for (verb in c("slice_min", "slice_max")) {
+        slice <- getExportedValue("dplyr", verb)
+        for (n in c(1L, 2L, 70L)) {
+            for (na_rm in c(FALSE, TRUE)) {
+                for (col in c("v", "w")) {
+                    label <- paste(verb, n, na_rm, col)
+                    order_by <- rlang::sym(col)
+                    got <- slice(query, !!order_by, n = n, with_ties = FALSE, na_rm = na_rm)
+                    want <- slice(input, !!order_by, n = n, with_ties = FALSE, na_rm = na_rm)
+                    expect_equal(dplyr::collect(got), want, info = label)
+                    got_g <- query |> dplyr::group_by(g, h) |>
+                        slice(!!order_by, n = n, with_ties = FALSE, na_rm = na_rm)
+                    want_g <- input |> dplyr::group_by(g, h) |>
+                        slice(!!order_by, n = n, with_ties = FALSE, na_rm = na_rm)
+                    expect_equal(dplyr::collect(got_g), want_g, info = paste(label, "grouped"))
+                }
+            }
+        }
+        for (column in c("v", "w")) {
+            order_by <- rlang::expr(dplyr::desc(!!rlang::sym(column)))
+            expect_equal(dplyr::collect(slice(query, !!order_by, n = 3L, with_ties = FALSE)),
+                         slice(input, !!order_by, n = 3L, with_ties = FALSE))
+        }
+    }
+    # `by` and kept ties are not native; the local replay still matches dplyr.
+    expect_error(slice_min(query, v, n = 1L, by = g, with_ties = FALSE),
+                 class = "ibex_translation_error")
+    collecting <- ibex_tbl(input, fallback = "collect")
+    expect_equal(dplyr::collect(suppressWarnings(
+        slice_min(collecting, w, n = 1L, by = g, with_ties = FALSE))),
+        dplyr::slice_min(input, w, n = 1L, by = g, with_ties = FALSE))
+    # Ties kept: the row count depends on the data, so it is not native.
+    expect_error(slice_max(query, v, n = 2L), class = "ibex_translation_error")
+    local <- ibex_tbl(input, fallback = "collect")
+    expect_equal(dplyr::collect(suppressWarnings(slice_max(local, v, n = 2L))),
+                 dplyr::slice_max(input, v, n = 2L))
+})

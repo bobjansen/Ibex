@@ -33,6 +33,9 @@ Grouped and ungrouped filters also accept supported rank predicates. Native shif
 accept constant offsets and a supported column as `order_by` in `mutate()`.
 `slice_head()` and `slice_tail()` select rows in encounter order within each
 group, with dplyr's group ordering for both existing and per-call groups.
+`slice_min()` and `slice_max()` run natively with `with_ties = FALSE`, a constant `n`
+and a column (or `desc(column)`) to rank by, for ungrouped and `group_by()` data; kept
+ties and `by =` replay locally.
 Filtering joins and default `left_join()` accept equality `join_by()` conditions. If right-key uniqueness is unknown, the left join
 checks its matched pairs for dplyr's multiplicity warning during
 `collect()` or `compute()`. Mutating equality joins with explicit

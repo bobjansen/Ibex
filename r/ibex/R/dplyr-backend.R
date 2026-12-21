@@ -1808,26 +1808,33 @@ ibex_slice_ends <- function(.data, dots, n, prop, by, direction) {
 
         # Ibex slices each group in encounter order. dplyr then emits the
         # groups in key order for group_by(), or first-seen order for by.
+        if (is.null(local_groups)) {
+            # Key order only needs a stable sort on the keys: the slice keeps
+            # its rows in encounter order and `order` is stable, so each group's
+            # rows stay in encounter order. No per-row position is needed, and
+            # computing one cost as much as the slice itself on 1e7 rows.
+            schema$rows <- NA_real_
+            out <- ibex_append_step(.data, step, schema = schema)
+            return(ibex_append_step(out, list(kind = "order", names = groups,
+                                              descending = rep(FALSE, length(groups))),
+                                    ordering = data.frame(name = groups, descending = FALSE)))
+        }
+        # First-seen order needs each group's first position, so rows carry one.
         occupied <- ibex_plan_names(.data)
         candidates <- sprintf("__ibex_slice_%04d", seq_len(length(occupied) + 2L))
         private <- head(setdiff(candidates, occupied), 2L)
         position <- private[[1L]]
         out <- ibex_add_private_field(.data, position, ibex_call("cumsum", list("1")), "Int64")
-        order_keys <- groups
-        ordering <- data.frame(name = groups, descending = FALSE)
-        if (!is.null(local_groups)) {
-            first_in_group <- ibex_call("min", list(list(kind = "column", name = position),
-                                                    default = "null"))
-            out <- ibex_add_private_field(out, private[[2L]], first_in_group, "Int64", by = groups)
-            order_keys <- private[[2L]]
-            ordering <- NULL
-        }
+        first_in_group <- ibex_call("min", list(list(kind = "column", name = position),
+                                                default = "null"))
+        out <- ibex_add_private_field(out, private[[2L]], first_in_group, "Int64", by = groups)
+        order_keys <- private[[2L]]
         staged_schema <- out$schema
         staged_schema$rows <- NA_real_
         out <- ibex_append_step(out, step, schema = staged_schema)
         out <- ibex_append_step(out, list(kind = "order", names = c(order_keys, position),
                                          descending = rep(FALSE, length(order_keys) + 1L)),
-                                ordering = ordering)
+                                ordering = NULL)
         fields <- lapply(schema$names, function(name) list(name = name, code = ibex_quote_identifier(name)))
         schema$rows <- NA_real_
         ibex_append_step(out, list(kind = "project", fields = fields), schema = schema)
@@ -1842,6 +1849,94 @@ head.ibex_tbl <- function(x, n = 6L, ...) slice_head(x, n = n)
 
 slice_tail.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
     ibex_slice_ends(.data, list(...), n, prop, rlang::enquo(by), "tail")
+}
+
+# slice_min() and slice_max() with `with_ties = FALSE` are a stable arrange with
+# missing values last, then the first `n` rows of each group -- the two verbs
+# that already translate. Ties keep encounter order, as dplyr's sequential
+# ranking does. With ties kept, the row count depends on the data, so that form
+# replays locally.
+ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_rm, verb) {
+    n_missing <- missing(n)
+    prop_missing <- missing(prop)
+    slice <- getExportedValue("dplyr", verb)
+    replay <- function(local) {
+        args <- dots
+        if (!n_missing) args$n <- n
+        if (!prop_missing) args$prop <- prop
+        if (!rlang::quo_is_null(by)) args$by <- by
+        rlang::inject(slice(local, order_by = !!order_by, !!!args,
+                            with_ties = with_ties, na_rm = na_rm))
+    }
+    ibex_with_fallback(.data, verb, function() {
+        if (length(dots) || !prop_missing) {
+            ibex_unsupported(paste0("Native ", verb, "() requires a constant `n`."))
+        }
+        if (!rlang::quo_is_null(by)) {
+            # With `by`, dplyr orders groups by first appearance in the input,
+            # not in the ranked rows this composition would see.
+            ibex_unsupported(paste0("Native ", verb, "() does not support `by`."))
+        }
+        if (!identical(with_ties, FALSE)) {
+            ibex_unsupported(paste0("Native ", verb, "() requires `with_ties = FALSE`."))
+        }
+        if (!isTRUE(na_rm) && !identical(na_rm, FALSE)) {
+            ibex_unsupported("`na_rm` must be TRUE or FALSE.")
+        }
+        if (rlang::quo_is_missing(order_by)) ibex_unsupported("`order_by` is required.")
+        expr <- rlang::quo_get_expr(order_by)
+        env <- rlang::quo_get_env(order_by)
+        column <- expr
+        flipped <- FALSE
+        if (is.call(column) && length(column) == 2L &&
+            identical(ibex_call_identity(column[[1]], env), "dplyr::desc")) {
+            column <- column[[2]]
+            flipped <- TRUE
+        }
+        if (!is.symbol(column) || !as.character(column) %in% .data$schema$names) {
+            ibex_unsupported(paste0("Native ", verb, "() accepts a column name or desc(column)."))
+        }
+        name <- as.character(column)
+        descending <- xor(identical(verb, "slice_max"), flipped)
+        input <- .data
+        if (isTRUE(na_rm)) {
+            input <- rlang::inject(dplyr::filter(
+                input, !!rlang::new_quosure(rlang::expr(!is.na(!!column)), baseenv())))
+        }
+        # R ranks NaN with NA, after every number and in encounter order; Ibex
+        # ranks a NaN as a number above the rest. A float key therefore sorts
+        # through a copy with NaN turned into null (dropped by `na_rm` instead).
+        sort_name <- name
+        original <- .data$schema$names
+        if (!isTRUE(na_rm) && identical(input$schema$types[match(name, input$schema$names)], "Float64")) {
+            occupied <- ibex_plan_names(input)
+            sort_name <- setdiff(sprintf("__ibex_rank_%04d", seq_len(length(occupied) + 1L)), occupied)[[1]]
+            input <- ibex_add_private_field(
+                input, sort_name, ibex_call("null_if_nan", list(list(kind = "column", name = name))),
+                "Float64")
+        }
+        key <- rlang::sym(sort_name)
+        ranked <- rlang::new_quosure(
+            if (descending) rlang::call2("desc", key, .ns = "dplyr") else key, env)
+        sorted <- rlang::inject(dplyr::arrange(input, !!ranked))
+        args <- list()
+        if (!n_missing) args$n <- n
+        sliced <- rlang::inject(dplyr::slice_head(sorted, !!!args))
+        if (identical(sort_name, name)) return(sliced)
+        rlang::inject(dplyr::select(sliced, !!!rlang::syms(original)))
+    }, replay)
+}
+
+slice_min.ibex_tbl <- function(.data, order_by, ..., n, prop, by = NULL,
+                               with_ties = TRUE, na_rm = FALSE) {
+    ibex_slice_ranked(.data, rlang::enquo(order_by), list(...), n, prop, rlang::enquo(by),
+                      with_ties, na_rm, "slice_min")
+}
+
+slice_max.ibex_tbl <- function(.data, order_by, ..., n, prop, by = NULL,
+                               with_ties = TRUE, na_rm = FALSE) {
+    ibex_slice_ranked(.data, rlang::enquo(order_by), list(...), n, prop, rlang::enquo(by),
+                      with_ties, na_rm, "slice_max")
 }
 
 distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {

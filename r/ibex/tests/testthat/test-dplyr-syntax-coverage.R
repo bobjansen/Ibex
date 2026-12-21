@@ -224,7 +224,7 @@ test_that("grouped head and tail use dplyr's group order and retain row order wi
         for (n in c(1L, 2L, 9L)) {
             compare_native_syntax(input, function(x) {
                 dplyr::group_by(x, g, h) |> slice(n = n)
-            }, "by.*order.*select")
+            }, "by.*order")
             compare_native_syntax(input, function(x) {
                 slice(x, n = n, by = c(g, h))
             }, "min.*by.*order.*select")

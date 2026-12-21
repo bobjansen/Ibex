@@ -671,6 +671,13 @@ auto gather_rows_parallel(const Table& input, const std::vector<Idx>& idx,
     return sorted;
 }
 
+auto has_nullable_key(const Table& input, const std::vector<ir::OrderKey>& keys) -> bool {
+    return std::ranges::any_of(keys, [&](const ir::OrderKey& key) {
+        const auto* entry = input.find_entry(key.name);
+        return entry != nullptr && entry->validity.has_value();
+    });
+}
+
 auto order_table_resolved(const Table& input, const std::vector<ir::OrderKey>& resolved_keys,
                           const ExecutionContext& exec) -> std::expected<Table, std::string> {
     std::size_t rows = input.rows();
@@ -729,6 +736,43 @@ auto order_table_resolved(const Table& input, const std::vector<ir::OrderKey>& r
                 },
                 *column);
             if (already_sorted) {
+                Table output = input;
+                output.set_properties(input.properties().with_ordering(resolved_keys));
+                return output;
+            }
+        }
+    }
+
+    // The general counterpart: several keys, in either direction, nullable or
+    // not, over Int64/Date/Timestamp columns that are already in lexicographic
+    // order -- a join output ordered by (left row, right row), a table sorted
+    // by (key, time), a left join whose right row number has nulls. A sorted
+    // input sorts to itself, so one scan replaces building the flat keys and
+    // the radix passes. A single key lands here only when it is nullable; the
+    // null-free single key was handled above.
+    if (resolved_keys.size() > 1 || has_nullable_key(input, resolved_keys)) {
+        std::vector<IntegerKeyReader> readers;
+        readers.reserve(resolved_keys.size());
+        for (const auto& key : resolved_keys) {
+            const auto* entry = input.find_entry(key.name);
+            auto reader = entry == nullptr ? std::nullopt : IntegerKeyReader::make(*entry, key);
+            if (!reader.has_value()) {
+                readers.clear();
+                break;
+            }
+            readers.push_back(*reader);
+        }
+        if (!readers.empty()) {
+            std::atomic<bool> sorted{true};
+            for_row_ranges(&exec, rows, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t i = std::max<std::size_t>(begin, 1); i < end; ++i) {
+                    if (row_precedes_previous(readers, i)) {
+                        sorted.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+            if (sorted.load()) {
                 Table output = input;
                 output.set_properties(input.properties().with_ordering(resolved_keys));
                 return output;

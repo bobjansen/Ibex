@@ -205,21 +205,6 @@ class ChunkedOrderOperator final : public Operator {
         if (rows == 0) {
             return true;
         }
-        // Every comparison below reads the key's VALUE, and a null cell holds
-        // its type's zero — so a null would be judged against a real zero and,
-        // worse, judged in the wrong place: nulls sort last, and a column whose
-        // values happen to ascend would be declared already sorted with its
-        // nulls still at the front. The real sort knows where nulls go, so a
-        // nullable key gives up the shortcut rather than answer wrongly. This
-        // is the same guard the materialized `order_table_resolved` applies to
-        // its own pre-sorted check.
-        for (const auto& key : resolved_keys_) {
-            for (const auto& column : chunk.columns) {
-                if (column.name == key.name && column.validity.has_value()) {
-                    return false;
-                }
-            }
-        }
         // Index of each key within this chunk's column list.
         std::vector<std::size_t> key_idx;
         key_idx.reserve(resolved_keys_.size());
@@ -237,10 +222,39 @@ class ChunkedOrderOperator final : public Operator {
             key_idx.push_back(found);
         }
 
-        // Boundary check against last row of previous chunk.
+        // Every scalar and typed-column comparison below reads the key's VALUE,
+        // and a null cell holds its type's zero -- so a null would be judged
+        // against a real zero, and in the wrong place: nulls sort last, and a
+        // column whose values happen to ascend would be declared already sorted
+        // with its nulls still at the front. Int64, Date and Timestamp keys are
+        // read through `IntegerKeyReader`, which ranks nulls the way the sort
+        // does. Any other nullable key gives up the shortcut rather than answer
+        // wrongly, as the materialized `order_table_resolved` does.
+        const bool nullable = std::ranges::any_of(
+            key_idx, [&](std::size_t i) { return chunk.columns[i].validity.has_value(); });
+        std::vector<IntegerKeyReader> readers;
+        readers.reserve(key_idx.size());
+        for (std::size_t k = 0; k < key_idx.size(); ++k) {
+            auto reader = IntegerKeyReader::make(chunk.columns[key_idx[k]], resolved_keys_[k]);
+            if (!reader.has_value()) {
+                readers.clear();
+                break;
+            }
+            readers.push_back(*reader);
+        }
+        const bool typed = readers.size() == key_idx.size();
+        if (nullable && !typed) {
+            return false;
+        }
+
+        // Boundary check against last row of previous chunk. Typed keys compare
+        // the remembered cells, which know about nulls; the scalars below do not.
         if (!prev_last_.empty()) {
-            const auto cmp = compare_keys_cross(prev_last_, chunk, 0, key_idx);
-            if (cmp > 0) {
+            if (typed && !prev_cells_.empty()) {
+                if (row_precedes_cells(readers, 0, prev_cells_)) {
+                    return false;
+                }
+            } else if (compare_keys_cross(prev_last_, chunk, 0, key_idx) > 0) {
                 return false;
             }
         }
@@ -249,7 +263,13 @@ class ChunkedOrderOperator final : public Operator {
         // to avoid the per-row scalar_from_column + variant dispatch cost
         // (which dominates pre-sorted runs: a 2M-row scan goes from ~10 ms
         // with scalars to ~0.5 ms with typed compare).
-        if (resolved_keys_.size() == 1) {
+        if (typed && (nullable || resolved_keys_.size() > 1)) {
+            for (std::size_t r = 1; r < rows; ++r) {
+                if (row_precedes_previous(readers, r)) {
+                    return false;
+                }
+            }
+        } else if (resolved_keys_.size() == 1) {
             const bool asc = resolved_keys_[0].ascending;
             const auto& col_var = *chunk.columns[key_idx[0]].column;
             bool sorted = true;
@@ -333,7 +353,9 @@ class ChunkedOrderOperator final : public Operator {
             return {};
         }
         prev_last_.clear();
+        prev_cells_.clear();
         prev_last_.reserve(resolved_keys_.size());
+        std::vector<IntegerKeyReader> readers;
         for (const auto& key : resolved_keys_) {
             std::size_t found = chunk.columns.size();
             for (std::size_t i = 0; i < chunk.columns.size(); ++i) {
@@ -346,6 +368,14 @@ class ChunkedOrderOperator final : public Operator {
                 return std::unexpected("order column not found in chunk: " + key.name);
             }
             prev_last_.push_back(scalar_from_column(*chunk.columns[found].column, rows - 1));
+            if (auto reader = IntegerKeyReader::make(chunk.columns[found], key)) {
+                readers.push_back(*reader);
+            }
+        }
+        if (readers.size() == resolved_keys_.size()) {
+            for (const auto& reader : readers) {
+                prev_cells_.push_back(key_cell(reader, rows - 1));
+            }
         }
         return {};
     }
@@ -439,6 +469,8 @@ class ChunkedOrderOperator final : public Operator {
     std::vector<Chunk> buffered_;
     std::vector<ir::OrderKey> resolved_keys_;
     std::vector<ScalarValue> prev_last_;
+    // The same row as `prev_last_`, for keys read as raw integers; empty otherwise.
+    std::vector<KeyCell> prev_cells_;
     std::size_t emit_idx_ = 0;
     std::optional<Table> sorted_result_;
     bool still_sorted_ = true;

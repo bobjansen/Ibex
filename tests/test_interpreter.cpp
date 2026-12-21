@@ -1076,6 +1076,71 @@ TEST_CASE("Interpret order matches a stable sort on large inputs, serial and par
           }));
 }
 
+TEST_CASE("Interpret multi-key order on already-sorted and nearly-sorted input") {
+    // Rows sorted by (a, b) with ties on a: the pre-sorted scan returns them
+    // unchanged. Swapping one pair of tied-`a` rows breaks the second key only,
+    // which the scan must notice.
+    Column<std::int64_t> a{1, 1, 1, 2, 2, 3};
+    Column<std::int64_t> b{1, 2, 2, 1, 5, 0};
+    Column<std::int64_t> id{0, 1, 2, 3, 4, 5};
+    const auto run = [&](Column<std::int64_t> bb, Column<std::int64_t> ids) {
+        runtime::Table t;
+        t.add_column("a", a);
+        t.add_column("b", std::move(bb));
+        t.add_column("id", std::move(ids));
+        runtime::TableRegistry registry;
+        registry.emplace("t", std::move(t));
+        auto ir = require_ir("t[order { a, b }];");
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE(result.has_value());
+        const auto& got = std::get<Column<std::int64_t>>(*result->find("id"));
+        std::vector<std::int64_t> out;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            out.push_back(got[i]);
+        }
+        return out;
+    };
+    CHECK(run(b, id) == std::vector<std::int64_t>{0, 1, 2, 3, 4, 5});
+    CHECK(run(Column<std::int64_t>{3, 2, 2, 1, 5, 0}, id) ==
+          std::vector<std::int64_t>{1, 2, 0, 3, 4, 5});
+    CHECK(run(Column<std::int64_t>{1, 2, 2, 5, 1, 0}, id) ==
+          std::vector<std::int64_t>{0, 1, 2, 4, 3, 5});
+}
+
+TEST_CASE("Interpret nullable multi-key order on already-sorted and nearly-sorted input") {
+    // Nulls rank after every value. Row 4's null `b` is stored as zero, which a
+    // scan that ignored validity would call out of order after a 5; row 3's
+    // would look sorted ahead of a 1.
+    const auto run = [&](std::vector<std::int64_t> bs, std::vector<bool> valid) {
+        Column<std::int64_t> a{1, 1, 1, 2, 2, 2};
+        Column<std::int64_t> id{0, 1, 2, 3, 4, 5};
+        runtime::Table t;
+        t.add_column("a", a);
+        t.add_column("b", Column<std::int64_t>{std::move(bs)}, runtime::ValidityBitmap(valid));
+        t.add_column("id", std::move(id));
+        runtime::TableRegistry registry;
+        registry.emplace("t", std::move(t));
+        auto ir = require_ir("t[order { a, b }];");
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE(result.has_value());
+        const auto& got = std::get<Column<std::int64_t>>(*result->find("id"));
+        std::vector<std::int64_t> out;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            out.push_back(got[i]);
+        }
+        return out;
+    };
+    // Sorted: values then null under each `a`.
+    CHECK(run({1, 5, 0, 2, 7, 0}, {true, true, false, true, true, false}) ==
+          std::vector<std::int64_t>{0, 1, 2, 3, 4, 5});
+    // A null ahead of a value under the same `a`.
+    CHECK(run({1, 0, 5, 2, 7, 0}, {true, false, true, true, true, false}) ==
+          std::vector<std::int64_t>{0, 2, 1, 3, 4, 5});
+    // A value after a null under the second `a`, with the zero looking smallest.
+    CHECK(run({1, 5, 0, 0, 7, 3}, {true, true, false, false, true, true}) ==
+          std::vector<std::int64_t>{0, 1, 2, 5, 4, 3});
+}
+
 TEST_CASE("Interpret order descending") {
     runtime::Table table;
     table.add_column("price", Column<std::int64_t>{10, 30, 20});

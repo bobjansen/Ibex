@@ -1747,6 +1747,135 @@ inline auto double_to_sortable_u64(double value) -> std::uint64_t {
                    (std::uint64_t{1} << 63));
 }
 
+/// One Int64, Date or Timestamp order key read in place, for checking that
+/// rows are already in key order without boxing each cell into a scalar or
+/// building flat keys. Null cells hold their type's zero, so nullness is read
+/// from the validity bitmap and ranked the way the sort ranks it: after every
+/// value by default, before every value for a `*_nulls_first` key, whichever
+/// the direction.
+struct IntegerKeyReader {
+    IntegerView ints;
+    const Timestamp* timestamps = nullptr;
+    const Date* dates = nullptr;
+    const ValidityBitmap* validity = nullptr;
+    bool ascending = true;
+    bool nulls_first = false;
+
+    /// nullopt when the column is not Int64, Date or Timestamp.
+    [[nodiscard]] static auto make(const ColumnEntry& entry, const ir::OrderKey& key)
+        -> std::optional<IntegerKeyReader> {
+        IntegerKeyReader reader;
+        reader.ascending = key.ascending;
+        reader.nulls_first = key.nulls_first;
+        if (entry.validity.poison != nullptr) {
+            return std::nullopt;
+        }
+        if (entry.validity.has_value()) {
+            reader.validity = &*entry.validity;
+        }
+        const bool supported = std::visit(
+            [&](const auto& col) {
+                using ColT = std::decay_t<decltype(col)>;
+                if constexpr (std::is_same_v<ColT, Column<Timestamp>>) {
+                    reader.timestamps = col.data();
+                    return true;
+                } else if constexpr (std::is_same_v<ColT, Column<std::int64_t>>) {
+                    reader.ints = col.integer_view();
+                    return true;
+                } else if constexpr (std::is_same_v<ColT, Column<Date>>) {
+                    reader.dates = col.data();
+                    return true;
+                } else {
+                    return false;
+                }
+            },
+            *entry.column);
+        return supported ? std::optional{reader} : std::nullopt;
+    }
+
+    [[nodiscard]] auto at(std::size_t row) const noexcept -> std::int64_t {
+        if (timestamps != nullptr) {
+            return timestamps[row].nanos;
+        }
+        return dates != nullptr ? static_cast<std::int64_t>(dates[row].days) : ints[row];
+    }
+    [[nodiscard]] auto is_null(std::size_t row) const noexcept -> bool {
+        return validity != nullptr && !(*validity)[row];
+    }
+};
+
+/// One row's value on one key, remembered so the next chunk's first row can be
+/// compared against it.
+struct KeyCell {
+    std::int64_t value = 0;
+    bool null = false;
+};
+
+[[nodiscard]] inline auto key_cell(const IntegerKeyReader& reader, std::size_t row) noexcept
+    -> KeyCell {
+    return reader.is_null(row) ? KeyCell{.value = 0, .null = true}
+                               : KeyCell{.value = reader.at(row), .null = false};
+}
+
+/// Whether `now` sorts strictly before `before` on a key. Equal cells do not:
+/// a stable sort leaves them where they are.
+[[nodiscard]] inline auto key_cell_precedes(const IntegerKeyReader& reader, KeyCell now,
+                                            KeyCell before, bool& decided) noexcept -> bool {
+    decided = true;
+    if (now.null || before.null) {
+        if (now.null && before.null) {
+            decided = false;
+            return false;
+        }
+        // A null is above every value unless the key puts nulls first.
+        return now.null ? reader.nulls_first : !reader.nulls_first;
+    }
+    if (now.value == before.value) {
+        decided = false;
+        return false;
+    }
+    return reader.ascending ? now.value < before.value : now.value > before.value;
+}
+
+/// Whether row `row` sorts strictly before the remembered `before` row, the
+/// first key on which they differ deciding.
+[[nodiscard]] inline auto row_precedes_cells(const std::vector<IntegerKeyReader>& readers,
+                                             std::size_t row,
+                                             const std::vector<KeyCell>& before) noexcept -> bool {
+    for (std::size_t k = 0; k < readers.size(); ++k) {
+        bool decided = false;
+        const bool precedes =
+            key_cell_precedes(readers[k], key_cell(readers[k], row), before[k], decided);
+        if (decided) {
+            return precedes;
+        }
+    }
+    return false;
+}
+
+/// Whether row `row` sorts strictly before row `row - 1` under `readers`.
+[[nodiscard]] inline auto row_precedes_previous(const std::vector<IntegerKeyReader>& readers,
+                                                std::size_t row) noexcept -> bool {
+    for (const auto& reader : readers) {
+        if (reader.validity == nullptr) {
+            // The common case: nothing to rank but the values themselves.
+            const std::int64_t current = reader.at(row);
+            const std::int64_t previous = reader.at(row - 1);
+            if (current == previous) {
+                continue;
+            }
+            return reader.ascending ? current < previous : current > previous;
+        }
+        bool decided = false;
+        const bool precedes =
+            key_cell_precedes(reader, key_cell(reader, row), key_cell(reader, row - 1), decided);
+        if (decided) {
+            return precedes;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] auto order_table(const Table& input, const std::vector<ir::OrderKey>& keys,
                                const ExecutionContext& exec) -> std::expected<Table, std::string>;
 

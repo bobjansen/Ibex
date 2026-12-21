@@ -4658,6 +4658,47 @@ auto run_extern_serial(const std::string& source, const runtime::ExternRegistry&
     return std::move(*result);
 }
 
+/// A chunked (a, b, id) source with id numbering the rows across chunks; a
+/// nullopt `b` is a null cell.
+using TwoKeyRow = std::pair<std::int64_t, std::optional<std::int64_t>>;
+
+void register_two_key_chunks(runtime::ExternRegistry& externs,
+                             std::vector<std::vector<TwoKeyRow>> parts) {
+    externs.register_chunked_table("two_key_chunks", [parts](const runtime::ExternArgs&) {
+        std::vector<runtime::Chunk> chunks;
+        std::int64_t next_id = 0;
+        for (const auto& part : parts) {
+            std::vector<std::int64_t> a;
+            std::vector<std::int64_t> b;
+            std::vector<std::int64_t> id;
+            std::vector<bool> valid;
+            bool any_null = false;
+            for (const auto& [x, y] : part) {
+                a.push_back(x);
+                b.push_back(y.value_or(0));
+                valid.push_back(y.has_value());
+                any_null = any_null || !y.has_value();
+                id.push_back(next_id++);
+            }
+            runtime::Chunk chunk;
+            for (auto [name, values] :
+                 {std::pair{"a", a}, std::pair{"b", b}, std::pair{"id", id}}) {
+                runtime::ColumnEntry entry;
+                entry.name = name;
+                entry.column =
+                    std::make_shared<runtime::ColumnValue>(Column<std::int64_t>{std::move(values)});
+                if (any_null && std::string_view{name} == "b") {
+                    entry.validity = runtime::Nullness::fresh(valid);
+                }
+                chunk.columns.push_back(std::move(entry));
+            }
+            chunks.push_back(std::move(chunk));
+        }
+        return std::expected<runtime::OperatorPtr, std::string>{
+            std::make_unique<VectorSource>(std::move(chunks))};
+    });
+}
+
 }  // namespace
 
 TEST_CASE("top-k ranked in place takes the stable sort's head and tail rows",
@@ -5418,4 +5459,64 @@ TEST_CASE("generic grouping never reads a categorical null payload",
         CHECK(runtime::is_null(*a, row) == (row % 2 == 0));
         CHECK(n[row] == 2);
     }
+}
+
+TEST_CASE("chunked multi-key order of integer keys matches a stable sort",
+          "[runtime][chunked][order]") {
+    using Rows = std::vector<std::vector<TwoKeyRow>>;
+    const auto check = [&](const char* order, Rows parts) {
+        const auto query =
+            std::string{
+                "extern fn two_key_chunks() -> DataFrame from \"x.hpp\"; "
+                "two_key_chunks()[order { "} +
+            order + " }];";
+        INFO(query);
+        const bool b_desc = std::string_view{order}.find("b desc") != std::string_view::npos;
+        std::vector<std::tuple<std::int64_t, std::optional<std::int64_t>, std::int64_t>> rows;
+        std::int64_t id = 0;
+        for (const auto& part : parts) {
+            for (const auto& [a, b] : part) {
+                rows.emplace_back(a, b, id++);
+            }
+        }
+        // Nulls rank after every value, whichever the direction.
+        std::ranges::stable_sort(rows, [&](const auto& l, const auto& r) {
+            if (std::get<0>(l) != std::get<0>(r)) {
+                return std::get<0>(l) < std::get<0>(r);
+            }
+            const auto& lb = std::get<1>(l);
+            const auto& rb = std::get<1>(r);
+            if (lb.has_value() != rb.has_value()) {
+                return rb.has_value() ? false : true;
+            }
+            if (!lb.has_value()) {
+                return false;
+            }
+            return b_desc ? *lb > *rb : *lb < *rb;
+        });
+        std::vector<std::int64_t> want;
+        for (const auto& row : rows) {
+            want.push_back(std::get<2>(row));
+        }
+        runtime::ExternRegistry externs;
+        register_two_key_chunks(externs, std::move(parts));
+        CHECK(int_column(run_extern_serial(query, externs), "id") == want);
+    };
+    // Sorted within and across chunks, with ties on the first key.
+    check("a, b", {{{1, 1}, {1, 2}, {2, 1}}, {{2, 1}, {2, 5}, {3, 0}}});
+    // The second key goes back inside a chunk, under a tied first key.
+    check("a, b", {{{1, 2}, {1, 1}, {2, 1}}, {{2, 5}, {3, 0}}});
+    // The first chunk ends after the next chunk begins.
+    check("a, b", {{{1, 1}, {2, 9}}, {{2, 3}, {3, 0}}});
+    // Nulls last within a tie: already in order, so nothing may move.
+    check("a, b", {{{1, 1}, {1, std::nullopt}, {2, 4}}, {{2, 5}, {2, std::nullopt}}});
+    // A null before a value is out of order, though its stored zero is smaller.
+    check("a, b", {{{1, std::nullopt}, {1, 1}, {2, 4}}, {{2, 5}}});
+    // A null ends one chunk and a value follows it under the same first key.
+    check("a, b", {{{1, 1}, {2, std::nullopt}}, {{2, 3}, {3, 0}}});
+    // A null ends one chunk and the next begins with another null.
+    check("a, b", {{{1, 1}, {2, std::nullopt}}, {{2, std::nullopt}, {3, 0}}});
+    // Descending keeps nulls last, so the sorted rows still need no moves.
+    check("a, b desc", {{{1, 9}, {1, 2}, {1, std::nullopt}}, {{2, 5}, {2, std::nullopt}}});
+    check("a, b desc", {{{1, std::nullopt}, {1, 2}}, {{2, 5}}});
 }

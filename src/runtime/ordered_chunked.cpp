@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -35,6 +36,7 @@
 #include <optional>
 #include <ranges>
 #include <robin_hood.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -476,19 +478,56 @@ class ChunkedOrderOperator final : public Operator {
     bool still_sorted_ = true;
 };
 
+// Ribex lowers !is.na(x) to !is_null(x) for non-floats and to
+// !is_null(x) && !is_nan(x) for Float64. Only fuse tests of the sort key itself.
+auto missing_key_filter(const ir::Expr& predicate, const std::string& key) -> std::optional<bool> {
+    const auto not_null = [&](const ir::Expr& expr) {
+        const auto* logical = std::get_if<ir::LogicalExpr>(&expr.node);
+        const bool negated = logical != nullptr && logical->op == ir::LogicalOp::Not;
+        const auto& test = negated ? *logical->left : expr;
+        const auto* null = std::get_if<ir::IsNullExpr>(&test.node);
+        const auto* column = null != nullptr ? ir::as_column_ref(*null->operand) : nullptr;
+        return column != nullptr && column->name == key && null->negated != negated;
+    };
+    if (not_null(predicate)) {
+        return false;
+    }
+    const auto* both = std::get_if<ir::LogicalExpr>(&predicate.node);
+    if (both == nullptr || both->op != ir::LogicalOp::And || !not_null(*both->left)) {
+        return std::nullopt;
+    }
+    const auto* negation = std::get_if<ir::LogicalExpr>(&both->right->node);
+    if (negation == nullptr || negation->op != ir::LogicalOp::Not) {
+        return std::nullopt;
+    }
+    const auto* call = std::get_if<ir::CallExpr>(&negation->left->node);
+    if (call == nullptr || call->callee != "is_nan" || call->args.size() != 1) {
+        return std::nullopt;
+    }
+    const auto* column = ir::as_column_ref(*call->args.front());
+    return column != nullptr && column->name == key ? std::optional{true} : std::nullopt;
+}
+
 class ChunkedOrderedLimitOperator final : public Operator {
    public:
     enum class KeepMode : std::uint8_t { First, Last };
 
     ChunkedOrderedLimitOperator(OperatorPtr child, const std::vector<ir::OrderKey>* keys,
                                 std::size_t count, const std::vector<ir::ColumnRef>* group_by,
-                                KeepMode keep_mode, ExecutionContext exec)
+                                KeepMode keep_mode, ExecutionContext exec,
+                                const ir::Expr* missing_filter = nullptr, bool drop_nan = false,
+                                const ScalarRegistry* scalars = nullptr,
+                                const ExternRegistry* externs = nullptr)
         : child_(std::move(child)),
           keys_(keys),
           count_(count),
           group_by_(group_by),
           keep_mode_(keep_mode),
-          exec_(std::move(exec)) {}
+          exec_(std::move(exec)),
+          missing_filter_(missing_filter),
+          drop_nan_(drop_nan),
+          scalars_(scalars),
+          externs_(externs) {}
 
     [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
         if (emitted_) {
@@ -505,6 +544,17 @@ class ChunkedOrderedLimitOperator final : public Operator {
             }
 
             Table t = chunk_to_table(std::move(*chunk_res.value()));
+            if (missing_filter_ != nullptr) {
+                const auto* key = t.find_entry(keys_->front().name);
+                if (key == nullptr || key->validity.poison != nullptr ||
+                    (drop_nan_ && !std::holds_alternative<Column<double>>(*key->column))) {
+                    auto filtered = filter_table(t, *missing_filter_, scalars_, externs_);
+                    if (!filtered.has_value()) {
+                        return std::unexpected(std::move(filtered.error()));
+                    }
+                    t = std::move(*filtered);
+                }
+            }
             if (!empty_template_.has_value()) {
                 const std::vector<std::size_t> idx;
                 empty_template_ = gather_rows(t, idx);
@@ -526,6 +576,29 @@ class ChunkedOrderedLimitOperator final : public Operator {
     }
 
    private:
+    struct MissingKeys {
+        const ValidityBitmap* validity = nullptr;
+        const double* nan_values = nullptr;
+
+        [[nodiscard]] auto active() const -> bool {
+            return validity != nullptr || nan_values != nullptr;
+        }
+
+        [[nodiscard]] auto excludes(std::size_t row) const -> bool {
+            return (validity != nullptr && !(*validity)[row]) ||
+                   (nan_values != nullptr && std::isnan(nan_values[row]));
+        }
+    };
+
+    auto missing_keys(const ColumnEntry& key) const -> MissingKeys {
+        if (missing_filter_ == nullptr) {
+            return {};
+        }
+        const auto* floats = drop_nan_ ? std::get_if<Column<double>>(key.column.get()) : nullptr;
+        return {.validity = key.validity.has_value() ? &*key.validity : nullptr,
+                .nan_values = floats != nullptr ? floats->data() : nullptr};
+    }
+
     /// An ungrouped top-k fed many small chunks (a morsel pipeline emits
     /// ~13k-row chunks) would rank every row serially: each chunk is below
     /// the per-chunk fan-out floor. Such chunks are held, up to one row range
@@ -608,7 +681,13 @@ class ChunkedOrderedLimitOperator final : public Operator {
                                   .rank = FastRank::make(part.key_columns, *keys_,
                                                          keep_mode_ == KeepMode::First)};
                 ranked.reload(count_);
+                const auto missing = part.key_columns.empty()
+                                         ? MissingKeys{}
+                                         : missing_keys(*part.key_columns.front());
                 for (std::size_t row = 0; row < rows; ++row) {
+                    if (missing.excludes(row)) {
+                        continue;
+                    }
                     const std::size_t sequence = part.base + row;
                     if (heap.size() == count_ &&
                         !(ranked.loaded ? ranked.rank->preferred(row, sequence)
@@ -1076,7 +1155,9 @@ class ChunkedOrderedLimitOperator final : public Operator {
         // One reference, so the check and the dereference are visibly the
         // same optional (bugprone-unchecked-optional-access).
         const std::optional<ValidityBitmap>& key_bitmap = key_columns.front()->validity;
-        const ValidityBitmap* key_validity = key_bitmap.has_value() ? &*key_bitmap : nullptr;
+        const auto missing = missing_keys(*key_columns.front());
+        const ValidityBitmap* key_validity =
+            missing_filter_ == nullptr && key_bitmap.has_value() ? &*key_bitmap : nullptr;
         // `chunk.rows()` is a std::visit over the column variant, and this loop
         // runs once per input row — it measured as ~15% of a top-k query while
         // sitting in the loop CONDITION. `key_column[row]` likewise re-tests
@@ -1104,7 +1185,7 @@ class ChunkedOrderedLimitOperator final : public Operator {
                             return key_at(r);
                         }
                     },
-                    ascending, group_key_cols, rows, key_validity);
+                    ascending, group_key_cols, rows, key_validity, missing);
             }
         }
         // A null key ranks by its null-ness, which only the boxed path's
@@ -1142,6 +1223,9 @@ class ChunkedOrderedLimitOperator final : public Operator {
                 const std::size_t begin = std::min(rows, r * grain);
                 const std::size_t end = std::min(rows, begin + grain);
                 for (std::size_t row = begin; row < end; ++row) {
+                    if (missing.excludes(row)) {
+                        continue;
+                    }
                     const auto code = static_cast<std::size_t>(cat.code_at(row));
                     std::vector<Entry>& heap = heaps[code];
                     if (first_row[code] == kNoRow) {
@@ -1184,25 +1268,36 @@ class ChunkedOrderedLimitOperator final : public Operator {
             return std::nullopt;
         }
 
-        // Ungrouped, across workers: each fixed row range keeps its own heap,
-        // then the range heaps merge into this one. A row's rank is (key,
-        // sequence), a strict total order, so the winners do not depend on
-        // which rows a heap saw first; sequences are the serial ones.
-        const std::size_t workers =
-            group_by_->empty() ? group_barrier_worker_count(exec_, rows) : 0;
-        if (workers >= 2) {
+        // Ungrouped ranges share the same ranking loop, whether they run
+        // directly or on workers. Their sequence numbers refer to source rows.
+        if (group_by_->empty()) {
             const std::size_t base = next_sequence_;
-            const std::size_t grain = (rows + workers - 1) / workers;
-            std::vector<std::vector<Entry>> local(workers);
-            auto batch = process_worker_pool().submit(workers, [&](std::size_t r) {
-                std::vector<Entry>& heap = local[r];
-                const std::size_t begin = std::min(rows, r * grain);
-                const std::size_t end = std::min(rows, begin + grain);
+            const bool keep_first = keep_mode_ == KeepMode::First;
+            const bool prefer_lower = ascending == keep_first;
+            const auto rank_range = [&]<bool DropNaN>(std::vector<Entry>& heap, std::size_t begin,
+                                                      std::size_t end) {
+                T bound{};
+                if constexpr (DropNaN) {
+                    if (heap.size() == count_) {
+                        bound = std::get<T>(heap.front().key.values.front());
+                    }
+                }
                 for (std::size_t row = begin; row < end; ++row) {
-                    const std::size_t sequence = base + row;
                     const T key = key_at(row);
-                    if (heap.size() == count_ &&
-                        !single_key_better(key, sequence, heap.front(), ascending)) {
+                    const std::size_t sequence = base + row;
+                    if (heap.size() == count_) {
+                        if constexpr (DropNaN) {
+                            // IEEE comparisons reject NaN. Equal challengers
+                            // arrive later, so only a tail replaces on ties.
+                            const bool better = prefer_lower ? key < bound : key > bound;
+                            if (!better && (keep_first || key != bound)) {
+                                continue;
+                            }
+                        } else if (!single_key_better(key, sequence, heap.front(), ascending)) {
+                            continue;
+                        }
+                    }
+                    if (missing.excludes(row)) {
                         continue;
                     }
                     Entry entry;
@@ -1211,10 +1306,33 @@ class ChunkedOrderedLimitOperator final : public Operator {
                     entry.sequence = sequence;
                     entry.row = snapshot_row(chunk, row);
                     push_entry(heap, std::move(entry));
+                    if constexpr (DropNaN) {
+                        bound = std::get<T>(heap.front().key.values.front());
+                    }
                 }
+            };
+            const auto rank = [&](std::vector<Entry>& heap, std::size_t begin, std::size_t end) {
+                if constexpr (std::is_same_v<T, double>) {
+                    if (drop_nan_) {
+                        rank_range.template operator()<true>(heap, begin, end);
+                        return;
+                    }
+                }
+                rank_range.template operator()<false>(heap, begin, end);
+            };
+            next_sequence_ += rows;
+            const std::size_t workers = group_barrier_worker_count(exec_, rows);
+            if (workers < 2) {
+                rank(heap_, 0, rows);
+                return std::nullopt;
+            }
+            const std::size_t grain = (rows + workers - 1) / workers;
+            std::vector<std::vector<Entry>> local(workers);
+            auto batch = process_worker_pool().submit(workers, [&](std::size_t r) {
+                const std::size_t begin = std::min(rows, r * grain);
+                rank(local[r], begin, std::min(rows, begin + grain));
             });
             batch.wait();
-            next_sequence_ += rows;
             for (auto& heap : local) {
                 for (auto& entry : heap) {
                     if (heap_.size() == count_ && !entry_preferred(entry, heap_.front())) {
@@ -1227,13 +1345,11 @@ class ChunkedOrderedLimitOperator final : public Operator {
         }
         for (std::size_t row = 0; row < rows; ++row) {
             const std::size_t sequence = next_sequence_++;
-            const T key = key_at(row);
-
-            std::vector<Entry>* heap = &heap_;
-            if (!group_by_->empty()) {
-                heap = resolve_group_heap(chunk, group_key_cols, row);
+            if (missing.excludes(row)) {
+                continue;
             }
-
+            const T key = key_at(row);
+            auto* heap = resolve_group_heap(chunk, group_key_cols, row);
             if (heap->size() == count_ &&
                 !single_key_better(key, sequence, heap->front(), ascending)) {
                 continue;
@@ -1340,7 +1456,7 @@ class ChunkedOrderedLimitOperator final : public Operator {
     /// into `int_index` for good.
     template <typename K, typename IntKey>
     void prepare_pod_dense(PodPartition<K>& part, const KeyCol& key0, const IntKey& int_key,
-                           std::size_t rows) {
+                           std::size_t rows, std::span<const std::uint32_t> selected) {
         constexpr std::uint64_t kMaxCells = std::uint64_t{1} << 26;
         if (pod_dense_retired_ || (!pod_dense_ && !part.sizes.empty())) {
             pod_dense_retired_ = true;
@@ -1348,12 +1464,19 @@ class ChunkedOrderedLimitOperator final : public Operator {
         }
         std::int64_t lo = std::numeric_limits<std::int64_t>::max();
         std::int64_t hi = std::numeric_limits<std::int64_t>::min();
-        for (std::size_t row = 0; row < rows; ++row) {
-            if (!key0.is_null(row)) {
-                const std::int64_t v = int_key(row);
-                lo = std::min(lo, v);
-                hi = std::max(hi, v);
+        const auto bounds = [&](const auto& indices) {
+            for (const std::size_t row : indices) {
+                if (!key0.is_null(row)) {
+                    const std::int64_t v = int_key(row);
+                    lo = std::min(lo, v);
+                    hi = std::max(hi, v);
+                }
             }
+        };
+        if (selected.empty()) {
+            bounds(std::views::iota(std::size_t{0}, rows));
+        } else {
+            bounds(selected);
         }
         if (lo > hi) {
             return;  // every key null: nothing to place yet
@@ -1439,7 +1562,8 @@ class ChunkedOrderedLimitOperator final : public Operator {
     template <typename K, typename KeyAt>
     auto process_grouped_pod(const Table& chunk, const KeyAt& key_at, bool ascending,
                              const std::vector<KeyCol>& group_key_cols, std::size_t rows,
-                             const ValidityBitmap* key_validity) -> std::optional<std::string> {
+                             const ValidityBitmap* key_validity, MissingKeys missing)
+        -> std::optional<std::string> {
         if (!pod_active_) {
             // One integer key, read as its raw value; fixed for the stream,
             // since a group must be found by the same index in every chunk.
@@ -1472,7 +1596,8 @@ class ChunkedOrderedLimitOperator final : public Operator {
 
         // Every row's key hash, once. A lone non-null Categorical hashes per
         // dictionary entry, exactly as `hash_key_row` hashes its text.
-        std::vector<std::uint64_t> hashes(rows);
+        const bool need_hashes = !pod_int_key_ || n_parts > 1;
+        std::vector<std::uint64_t> hashes(need_hashes ? rows : 0);
         const auto run_ranges = [&](const auto& body) {
             if (workers < 2) {
                 body(std::size_t{0}, rows);
@@ -1515,13 +1640,16 @@ class ChunkedOrderedLimitOperator final : public Operator {
         // every chunk.
         constexpr std::uint64_t kNullHash = 0x9e3779b97f4a7c15ULL;
         if (pod_int_key_) {
-            run_ranges([&](std::size_t begin, std::size_t end) {
-                for (std::size_t row = begin; row < end; ++row) {
-                    hashes[row] = key0.is_null(row)
-                                      ? kNullHash
-                                      : robin_hood::hash<std::int64_t>{}(int_key(row));
-                }
-            });
+            // The lone integer partition probes directly with the group key.
+            if (need_hashes) {
+                run_ranges([&](std::size_t begin, std::size_t end) {
+                    for (std::size_t row = begin; row < end; ++row) {
+                        hashes[row] = key0.is_null(row)
+                                          ? kNullHash
+                                          : robin_hood::hash<std::int64_t>{}(int_key(row));
+                    }
+                });
+            }
         } else if (group_key_cols.size() == 1 && group_key_cols.front().kind == KeyCol::Kind::Cat &&
                    group_key_cols.front().validity == nullptr) {
             const auto& cat = *group_key_cols.front().cat;
@@ -1580,10 +1708,19 @@ class ChunkedOrderedLimitOperator final : public Operator {
             carried_nulls.resize(rows);
         }
         if (n_parts == 1) {
-            for (std::size_t row = 0; row < rows; ++row) {
-                part_rows[row] = static_cast<std::uint32_t>(row);
+            if (missing.active()) {
+                std::size_t kept = 0;
+                for (std::size_t row = 0; row < rows; ++row) {
+                    if (!missing.excludes(row)) {
+                        part_rows[kept++] = static_cast<std::uint32_t>(row);
+                    }
+                }
+                part_begin[1] = kept;
+            } else {
+                // NOLINTNEXTLINE(modernize-use-ranges): Apple libc++ lacks ranges::iota.
+                std::iota(part_rows.begin(), part_rows.end(), std::uint32_t{0});
+                part_begin[1] = rows;
             }
-            part_begin[1] = rows;
         } else {
             const std::size_t ranges = std::max<std::size_t>(workers, 1);
             const std::size_t grain = (rows + ranges - 1) / ranges;
@@ -1601,7 +1738,9 @@ class ChunkedOrderedLimitOperator final : public Operator {
                 const std::size_t end = std::min(rows, begin + grain);
                 std::size_t* local = counts.data() + (r * n_parts);
                 for (std::size_t row = begin; row < end; ++row) {
-                    ++local[part_of(hashes[row])];
+                    if (!missing.excludes(row)) {
+                        ++local[part_of(hashes[row])];
+                    }
                 }
             });
             std::size_t total = 0;
@@ -1619,6 +1758,9 @@ class ChunkedOrderedLimitOperator final : public Operator {
                 const std::size_t end = std::min(rows, begin + grain);
                 std::size_t* next = counts.data() + (r * n_parts);
                 for (std::size_t row = begin; row < end; ++row) {
+                    if (missing.excludes(row)) {
+                        continue;
+                    }
                     const std::size_t at = next[part_of(hashes[row])]++;
                     part_rows[at] = static_cast<std::uint32_t>(row);
                     if (carry) {
@@ -1632,8 +1774,14 @@ class ChunkedOrderedLimitOperator final : public Operator {
                 }
             });
         }
+        if (part_begin[n_parts] == 0) {
+            return std::nullopt;
+        }
         if (pod_int_key_ && n_parts == 1) {
-            prepare_pod_dense(parts.front(), key0, int_key, rows);
+            const auto selected =
+                missing.active() ? std::span<const std::uint32_t>{part_rows}.first(part_begin[1])
+                                 : std::span<const std::uint32_t>{};
+            prepare_pod_dense(parts.front(), key0, int_key, part_begin[1], selected);
         } else {
             pod_dense_retired_ = true;
         }
@@ -2256,6 +2404,8 @@ class ChunkedOrderedLimitOperator final : public Operator {
         // As above: `rows()` visits the column variant, so it does not belong
         // in a per-row loop condition.
         const std::size_t rows = chunk.rows();
+        const auto missing =
+            key_columns.empty() ? MissingKeys{} : missing_keys(*key_columns.front());
         // Most rows lose to a full heap's worst entry. Ranking the row in place
         // first skips building a boxed Key (a heap-allocated vector) for each
         // of them. `order { a, b }, head 100` over 2M rows: 88 ms boxed, 26 ms
@@ -2279,6 +2429,9 @@ class ChunkedOrderedLimitOperator final : public Operator {
                     .heap = &heap,
                     .rank = FastRank::make(key_columns, *keys_, keep_mode_ == KeepMode::First)};
                 for (std::size_t row = begin; row < end; ++row) {
+                    if (missing.excludes(row)) {
+                        continue;
+                    }
                     const std::size_t sequence = base + row;
                     if (heap.size() == count_ &&
                         !(ranked.loaded
@@ -2310,6 +2463,10 @@ class ChunkedOrderedLimitOperator final : public Operator {
             return std::nullopt;
         }
         for (std::size_t row = 0; row < rows; ++row) {
+            if (missing.excludes(row)) {
+                ++next_sequence_;
+                continue;
+            }
             std::vector<Entry>* heap = &heap_;
             if (!group_by_->empty()) {
                 heap = resolve_group_heap(chunk, group_key_cols, row);
@@ -2389,6 +2546,10 @@ class ChunkedOrderedLimitOperator final : public Operator {
     std::size_t next_sequence_ = 0;
     std::vector<Entry> heap_;
     ExecutionContext exec_;
+    const ir::Expr* missing_filter_;
+    bool drop_nan_;
+    const ScalarRegistry* scalars_;
+    const ExternRegistry* externs_;
     /// `accept_chunk`'s held small chunks and the row count that flushes
     /// them; zero when batches are off (grouped, or no workers to fan to).
     std::optional<std::size_t> batch_rows_;
@@ -2750,6 +2911,22 @@ auto build_physical_topk(const ir::Node& node, const TableRegistry& registry,
             return std::unexpected(std::move(kept.error()));
         }
         return make_table_source(std::move(*kept));
+    }
+    const auto& child = *topk.children().front();
+    if (topk.keys().size() == 1 && child.kind() == ir::NodeKind::Filter &&
+        child.children().size() == 1) {
+        const auto& filter = ir::node_cast<ir::FilterNode>(child);
+        const auto drop_nan = missing_key_filter(filter.predicate(), topk.keys().front().name);
+        if (drop_nan.has_value() && !filter.carry_row_poison()) {
+            auto input = build_operator(*child.children().front(), registry, scalars, externs, exec,
+                                        model_out);
+            if (!input.has_value()) {
+                return std::unexpected(std::move(input.error()));
+            }
+            return std::make_unique<ChunkedOrderedLimitOperator>(
+                std::move(*input), &topk.keys(), topk.count(), &topk.group_by(), keep, exec,
+                &filter.predicate(), *drop_nan, scalars, externs);
+        }
     }
     if (auto late = try_late_topk(topk, registry, scalars, externs, exec, model_out)) {
         return std::move(*late);

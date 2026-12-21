@@ -47,9 +47,12 @@ auto predicate_input(const ChunkView& view) -> PredicateInput {
         }};
 }
 
-auto is_chunk_predicate_native(const ir::Expr& expr) -> bool {
+// A Chunk enables the Float64 is_nan mask path. The shape-only query is also
+// used by update kernels, where calls nested in value expressions need the
+// general evaluator. Only logical operators recurse through mask evaluation.
+auto is_chunk_predicate_native(const ir::Expr& expr, const Chunk* chunk = nullptr) -> bool {
     return std::visit(
-        [](const auto& node) -> bool {
+        [chunk](const auto& node) -> bool {
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, ir::ColumnRef> || std::is_same_v<T, ir::Literal>) {
                 return true;
@@ -58,10 +61,25 @@ auto is_chunk_predicate_native(const ir::Expr& expr) -> bool {
                 return is_chunk_predicate_native(*node.left) &&
                        is_chunk_predicate_native(*node.right);
             } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
-                return is_chunk_predicate_native(*node.left) &&
-                       (node.right == nullptr || is_chunk_predicate_native(*node.right));
+                return is_chunk_predicate_native(*node.left, chunk) &&
+                       (node.right == nullptr || is_chunk_predicate_native(*node.right, chunk));
             } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
                 return is_chunk_predicate_native(*node.operand);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                if (chunk == nullptr || node.callee != "is_nan" || node.args.size() != 1) {
+                    return false;
+                }
+                const auto* ref = ir::as_column_ref(*node.args.front());
+                if (ref == nullptr) {
+                    return false;
+                }
+                for (const auto& entry : chunk->columns) {
+                    if (entry.name == ref->name) {
+                        return std::holds_alternative<Column<double>>(*entry.column) &&
+                               entry.validity.poison == nullptr;
+                    }
+                }
+                return false;
             } else {
                 return false;
             }
@@ -303,7 +321,7 @@ auto filter_chunk(Chunk input, const ir::Expr& predicate, const ScalarRegistry* 
     const std::size_t row_offset = input.row_offset;
     if ((route == FilterChunkRoute::NativePredicate &&
          supports_native_chunk_predicate(predicate)) ||
-        is_chunk_predicate_native(predicate)) {
+        is_chunk_predicate_native(predicate, &input)) {
         return filter_chunk_range_native(input, predicate, nullptr, 0, scalars);
     }
     return chunk_from_filtered(
@@ -319,7 +337,7 @@ auto filter_project_chunk(Chunk input, const ir::Expr& predicate,
     const std::size_t row_offset = input.row_offset;
     if ((route == FilterChunkRoute::NativePredicate &&
          supports_native_chunk_predicate(predicate)) ||
-        is_chunk_predicate_native(predicate)) {
+        is_chunk_predicate_native(predicate, &input)) {
         return filter_chunk_range_native(input, predicate, &columns, 0, scalars);
     }
     return chunk_from_filtered(filter_project_table(chunk_to_table(std::move(input)), predicate,
@@ -332,7 +350,7 @@ auto filter_limit_chunk(Chunk input, const ir::Expr& predicate, std::size_t row_
     -> std::expected<Chunk, std::string> {
     const std::uint64_t sequence = input.sequence;
     const std::size_t row_offset = input.row_offset;
-    if (is_chunk_predicate_native(predicate)) {
+    if (is_chunk_predicate_native(predicate, &input)) {
         return filter_chunk_range_native(input, predicate, nullptr, row_limit, scalars);
     }
     return chunk_from_filtered(filter_table_limit(chunk_to_table(std::move(input)), predicate,

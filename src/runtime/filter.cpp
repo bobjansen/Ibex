@@ -2913,6 +2913,32 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                 }
                 return m;
             } else {
+                if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                    // `is_nan(<Float64 column>)`, read straight off the column:
+                    // no Table is needed, so a chunk predicate can use it, and
+                    // no Bool column is built only to be unpacked again. A null
+                    // input stays null. A column carrying poison takes the
+                    // general path below, which keeps it on its rows.
+                    if (node.callee == "is_nan" && node.args.size() == 1) {
+                        const auto* ref = ir::as_column_ref(*node.args.front());
+                        const auto* entry = ref == nullptr ? nullptr : input.find(ref->name);
+                        const auto* values = entry == nullptr
+                                                 ? nullptr
+                                                 : std::get_if<Column<double>>(entry->column.get());
+                        if (values != nullptr && entry->validity.poison == nullptr) {
+                            Mask m;
+                            m.value.resize(n);
+                            const double* data = values->data();
+                            for (std::size_t i = 0; i < n; ++i) {
+                                m.value[i] = std::isnan(data[rows.begin + i]) ? 1 : 0;
+                            }
+                            m.apply_validity(
+                                entry->validity.has_value() ? &*entry->validity : nullptr,
+                                rows.begin, n);
+                            return m;
+                        }
+                    }
+                }
                 // ColumnRef, Literal, BinaryExpr, CallExpr, RankExpr are not
                 // structurally boolean (compare/logical/is-null), but may still
                 // evaluate to a Bool-typed column — e.g. a bare boolean column

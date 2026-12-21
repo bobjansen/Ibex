@@ -4699,6 +4699,52 @@ void register_two_key_chunks(runtime::ExternRegistry& externs,
     });
 }
 
+/// A chunked (x, id, g) source: x is Float64 with NaN and null cells, id numbers
+/// the rows across chunks. `nulls[i]` marks row i of the whole source null.
+void register_float_chunks(runtime::ExternRegistry& externs, std::vector<double> values,
+                           std::vector<bool> nulls, std::size_t chunk_rows) {
+    externs.register_chunked_table("float_chunks", [values, nulls,
+                                                    chunk_rows](const runtime::ExternArgs&) {
+        std::vector<runtime::Chunk> chunks;
+        for (std::size_t begin = 0; begin < values.size(); begin += chunk_rows) {
+            const std::size_t end = std::min(values.size(), begin + chunk_rows);
+            std::vector<double> x(values.begin() + static_cast<std::ptrdiff_t>(begin),
+                                  values.begin() + static_cast<std::ptrdiff_t>(end));
+            std::vector<bool> valid;
+            std::vector<std::int64_t> id;
+            std::vector<std::int64_t> group;
+            bool any_null = false;
+            for (std::size_t i = begin; i < end; ++i) {
+                valid.push_back(!nulls[i]);
+                any_null = any_null || nulls[i];
+                id.push_back(static_cast<std::int64_t>(i));
+                group.push_back(static_cast<std::int64_t>(i % 3));
+            }
+            runtime::Chunk chunk;
+            runtime::ColumnEntry x_entry;
+            x_entry.name = "x";
+            x_entry.column = std::make_shared<runtime::ColumnValue>(Column<double>{std::move(x)});
+            if (any_null) {
+                x_entry.validity = runtime::Nullness::fresh(valid);
+            }
+            runtime::ColumnEntry id_entry;
+            id_entry.name = "id";
+            id_entry.column =
+                std::make_shared<runtime::ColumnValue>(Column<std::int64_t>{std::move(id)});
+            chunk.columns.push_back(std::move(x_entry));
+            chunk.columns.push_back(std::move(id_entry));
+            runtime::ColumnEntry group_entry;
+            group_entry.name = "g";
+            group_entry.column =
+                std::make_shared<runtime::ColumnValue>(Column<std::int64_t>{std::move(group)});
+            chunk.columns.push_back(std::move(group_entry));
+            chunks.push_back(std::move(chunk));
+        }
+        return std::expected<runtime::OperatorPtr, std::string>{
+            std::make_unique<VectorSource>(std::move(chunks))};
+    });
+}
+
 }  // namespace
 
 TEST_CASE("top-k ranked in place takes the stable sort's head and tail rows",
@@ -5519,4 +5565,66 @@ TEST_CASE("chunked multi-key order of integer keys matches a stable sort",
     // Descending keeps nulls last, so the sorted rows still need no moves.
     check("a, b desc", {{{1, 9}, {1, 2}, {1, std::nullopt}}, {{2, 5}, {2, std::nullopt}}});
     check("a, b desc", {{{1, std::nullopt}, {1, 2}}, {{2, 5}}});
+}
+
+TEST_CASE("chunked is_nan filters read the Float64 column directly",
+          "[runtime][chunked][filter][nulls][nan]") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    // Rows: value, null?   A null cell holds 0 and a NaN row is not null.
+    const std::vector<double> values{1.0, nan, 0.0, nan, 2.0, 0.0, 3.0, nan, 0.0, 4.0};
+    const std::vector<bool> nulls{false, false, true,  false, false,
+                                  true,  false, false, false, false};
+    const auto ids = [&](const char* predicate, std::size_t chunk_rows) {
+        runtime::ExternRegistry externs;
+        register_float_chunks(externs, values, nulls, chunk_rows);
+        const auto query =
+            std::string{
+                "extern fn float_chunks() -> DataFrame from \"x.hpp\"; "
+                "float_chunks()[filter "} +
+            predicate + "];";
+        return int_column(run_extern_serial(query, externs), "id");
+    };
+    for (const std::size_t chunk_rows : {std::size_t{10}, std::size_t{3}, std::size_t{1}}) {
+        INFO("chunk rows " << chunk_rows);
+        // is_nan of a null is null, which a filter drops.
+        CHECK(ids("is_nan(x)", chunk_rows) == std::vector<std::int64_t>{1, 3, 7});
+        // Its negation is null there too, so the null rows (2 and 5) stay out.
+        CHECK(ids("!is_nan(x)", chunk_rows) == std::vector<std::int64_t>{0, 4, 6, 8, 9});
+        // R's !is.na(): neither null nor NaN.
+        CHECK(ids("!is_null(x) && !is_nan(x)", chunk_rows) ==
+              std::vector<std::int64_t>{0, 4, 6, 8, 9});
+        // false AND null is false and true OR null is true.
+        CHECK(ids("is_null(x) || is_nan(x)", chunk_rows) ==
+              std::vector<std::int64_t>{1, 2, 3, 5, 7});
+    }
+}
+
+TEST_CASE("chunked top-k skips missing sort keys while keeping stable ties",
+          "[runtime][chunked][topk][nulls][nan]") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const std::vector<double> values{3.0, nan, 0.0, 3.0, 2.0, 0.0, 4.0, -inf, nan, inf};
+    const std::vector<bool> nulls{false, false, true,  false, false,
+                                  true,  false, false, false, false};
+    for (const std::size_t chunk_rows : {std::size_t{10}, std::size_t{3}, std::size_t{1}}) {
+        INFO("chunk rows " << chunk_rows);
+        runtime::ExternRegistry externs;
+        register_float_chunks(externs, values, nulls, chunk_rows);
+        const std::string input =
+            "extern fn float_chunks() -> DataFrame from \"x.hpp\"; "
+            "float_chunks()[filter !is_null(x) && !is_nan(x)]";
+        const auto ids = [&](const char* rank) {
+            return int_column(run_extern_serial(input + rank, externs), "id");
+        };
+        CHECK(ids("[order x desc][head 4];") == std::vector<std::int64_t>{9, 6, 0, 3});
+        CHECK(ids("[order x desc][tail 3];") == std::vector<std::int64_t>{3, 4, 7});
+        CHECK(ids("[order x][head 2, by g];") == std::vector<std::int64_t>{7, 4, 0, 3});
+        CHECK(ids("[order x][tail 1, by g];") == std::vector<std::int64_t>{4, 9});
+        CHECK(ids("[order x][head 0];").empty());
+        const auto null_only = run_extern_serial(
+            "extern fn float_chunks() -> DataFrame from \"x.hpp\"; "
+            "float_chunks()[filter !is_null(x)][order x desc][head 2];",
+            externs);
+        CHECK(int_column(null_only, "id") == std::vector<std::int64_t>{1, 8});
+    }
 }

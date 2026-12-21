@@ -135,6 +135,71 @@ full-answer validation. The AWS TSVs in the sections after them predate it.
 They cannot be used as inputs to the current website generator; their
 original checksum passes are not upgraded retroactively.
 
+## Ribex size and core comparison
+
+`ribex.R` runs the ten group-by questions on unsorted, zero-NA fixtures
+and the five joins. K defaults to 100. Pass a fourth argument of `1e1`
+or `2e0` for the website's K=10 and K=2 group-by fixtures. It compares
+Ribex, native Ibex, and data.table after loading and binding the inputs.
+Ribex runs with fallback set to error.
+Its q8 uses grouped `slice_max(..., with_ties = FALSE, na_rm = TRUE)`.
+
+Use the same CPU set for all engines. Set `IBEX_CORES` and `OMP_NUM_THREADS`
+to its size. The runner sets the data.table budget to match. It records five
+timed samples after one warmup, reports the minimum and median, and checks
+complete results against data.table outside timing.
+
+Generate the stock 10M fixtures with `gen_data.sh`. The upstream join
+generator starts at 10M, so `ribex_join_subset.R` derives a 1M probe and
+large lookup from it, maintaining the matches of the selected probe rows.
+The small and medium lookups stay at 10 and 10,000 rows. The 1M group-by
+fixture comes directly from the upstream generator.
+
+For example, on a machine where CPUs 0, 2, …, 14 are distinct physical
+cores, run the following from the repository root with Ribex installed
+against the Release runtime. Replace the CPU list to suit the machine.
+
+```sh
+cmake --build build-release -j 6
+export IBEX_PLUGIN_PATHS="$PWD/build-release/tools"
+export H2O_DATA_DIR="$PWD/benchmarking/data/h2o"
+for rows in 1e6 1e7; do
+  test -f "$H2O_DATA_DIR/G1_${rows}_1e2_0_0.csv" ||
+    benchmarking/h2o/gen_data.sh groupby "$rows" 1e2 0 0
+done
+test -f "$H2O_DATA_DIR/J1_1e7_NA_0_0.csv" ||
+  benchmarking/h2o/gen_data.sh join 1e7 0 0
+test -f "$H2O_DATA_DIR/J1_1e6_NA_0_0.csv" ||
+  Rscript --vanilla benchmarking/h2o/ribex_join_subset.R "$H2O_DATA_DIR" "$H2O_DATA_DIR"
+
+for rows in 1e6 1e7; do
+  for cores in 1 8; do
+    cpus=0
+    if [ "$cores" -eq 8 ]; then cpus=0,2,4,6,8,10,12,14; fi
+    for task in groupby join; do
+      IBEX_CORES="$cores" OMP_NUM_THREADS="$cores" taskset -c "$cpus" \
+        Rscript --vanilla benchmarking/h2o/ribex.R "$task" "$rows" \
+        "benchmarking/results/ribex-h2o/$task-$rows-$cores.tsv"
+    done
+  done
+done
+```
+
+For the website's group-by cardinality sweep, generate the stock 10M
+fixtures with `gen_data.sh groupby 1e7 1e1 0 0` and
+`gen_data.sh groupby 1e7 2e0 0 0` if needed. Run both at 1 and 8 cores,
+passing K after the output path. For example, on one core:
+
+```sh
+IBEX_CORES=1 OMP_NUM_THREADS=1 taskset -c 0 \
+  Rscript --vanilla benchmarking/h2o/ribex.R groupby 1e7 \
+  benchmarking/results/ribex-h2o/groupby-1e7-1-k2.tsv 2e0
+```
+
+The timing and core settings match the website's H2O protocol. This local
+comparison checks full results against data.table. Ribex includes collection
+to R, while the native Ibex query materializes its result in Ibex.
+
 ## Results: 2026-11-14, AWS r7i.4xlarge, 1 and 8 physical cores, 1e7 rows
 
 Ibex `838ae244`, Polars 2.0.0 (streaming), DuckDB 2.0.0, on one clean

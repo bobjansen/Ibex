@@ -877,6 +877,21 @@ void collect_buffer_addresses(const ArrowArray& array, const std::string& path,
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
 
+extern "C" SEXP ibex_c_int64_precision_risk(SEXP column_sexp) {
+    if (TYPEOF(column_sexp) != REALSXP) {
+        return Rf_ScalarLogical(FALSE);
+    }
+    constexpr double limit = 0x1p53;
+    const double* values = REAL(column_sexp);
+    const R_xlen_t size = XLENGTH(column_sexp);
+    for (R_xlen_t i = 0; i < size; ++i) {
+        if (std::abs(values[i]) >= limit && std::isfinite(values[i])) {
+            return Rf_ScalarLogical(TRUE);
+        }
+    }
+    return Rf_ScalarLogical(FALSE);
+}
+
 extern "C" SEXP ibex_c_arrow_buffer_addresses(SEXP array_sexp) {
     if (TYPEOF(array_sexp) != EXTPTRSXP || !Rf_inherits(array_sexp, "nanoarrow_array")) {
         Rf_error("'array' must be a nanoarrow_array");

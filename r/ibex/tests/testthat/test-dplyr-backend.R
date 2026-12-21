@@ -1022,3 +1022,19 @@ test_that("ordered joins accept Categorical keys and match dplyr", {
         }
     }
 })
+
+test_that("Categorical collection keeps codes, levels, nulls and column order", {
+    input <- tibble::tibble(a = c("b", NA, "a", "b", "c"), n = 1:5, g = c("x", "x", NA, "y", "y"),
+                            d = as.Date("2024-01-01") + 0:4)
+    query <- ibex_tbl(input, fallback = "error", categorical_strings = TRUE)
+    got <- dplyr::collect(query)
+    expect_named(got, c("a", "n", "g", "d"))
+    expect_s3_class(got$a, "factor")
+    expect_s3_class(got$g, "factor")
+    expect_identical(as.character(got$a), input$a)
+    expect_identical(as.character(got$g), input$g)
+    expect_identical(got$d, input$d)
+    expect_equal(got$n, as.numeric(input$n))
+    expect_identical(nrow(dplyr::collect(dplyr::filter(query, n > 10L))), 0L)
+    expect_identical(dplyr::collect(dplyr::select(query, a))$a, got$a)
+})

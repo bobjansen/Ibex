@@ -113,27 +113,42 @@ as_ibex_result <- function(payload, format) {
 # against 17ms for the factor it already had the parts for, and throws away the
 # encoding on the way.
 #
-# So name the ptype rather than letting it be inferred: `factor()` for the
-# dictionary columns, and the inferred ptype for every other column, which is
-# the same conversion `as.data.frame()` would have chosen for them.
+# Asking nanoarrow for `factor()` avoids the per-row strings but is slow when
+# the dictionary is large: a column of 10M distinct values took 7.5s, against
+# 1.5s to convert the same dictionary as plain character. So assemble each
+# factor from its parts: the codes as integers, the dictionary as character.
+# Every other column keeps the conversion `as.data.frame()` would have chosen.
 convert_ibex_array <- function(array, schema) {
     children <- schema$children
     if (!length(children)) {
         return(as.data.frame(array))
     }
     is_dictionary <- vapply(children, function(child) !is.null(child$dictionary), logical(1))
-    if (!any(is_dictionary)) {
+    if (!any(is_dictionary) || array$offset != 0L) {
         return(as.data.frame(array))
     }
 
-    ptype <- lapply(seq_along(children), function(i) {
-        if (is_dictionary[[i]]) factor() else nanoarrow::infer_nanoarrow_ptype(children[[i]])
+    columns <- lapply(seq_along(children), function(i) {
+        child <- array$children[[i]]
+        if (is_dictionary[[i]]) {
+            dictionary_to_factor(child, children[[i]])
+        } else {
+            nanoarrow::convert_array(child, to = nanoarrow::infer_nanoarrow_ptype(children[[i]]))
+        }
     })
-    names(ptype) <- names(children)
-    nanoarrow::convert_array(
-        array,
-        to = structure(ptype, class = "data.frame", row.names = integer(0))
-    )
+    names(columns) <- names(children)
+    structure(columns, class = "data.frame", row.names = c(NA_integer_, -as.integer(array$length)))
+}
+
+# Codes are zero-based in Arrow and one-based in R; a null code stays NA.
+dictionary_to_factor <- function(child, child_schema) {
+    codes <- nanoarrow::nanoarrow_schema_modify(child_schema, list(dictionary = NULL))
+    indices <- nanoarrow::nanoarrow_array_modify(child, list(dictionary = NULL))
+    nanoarrow::nanoarrow_array_set_schema(indices, codes, validate = FALSE)
+    out <- nanoarrow::convert_array(indices, to = integer()) + 1L
+    attr(out, "levels") <- nanoarrow::convert_array(child$dictionary, to = character())
+    class(out) <- "factor"
+    out
 }
 
 # R has no 64-bit integer vector, so an Ibex Int64 column reaches R as a
@@ -155,15 +170,13 @@ warn_int64_precision <- function(data, schema) {
     if (!is.data.frame(data) || !length(children) || length(children) != length(data)) {
         return(data)
     }
-    limit <- 2^53
     lossy <- vapply(seq_along(children), function(i) {
         # "l" is Arrow's format string for int64. Timestamps are int64 too but
         # spell themselves differently, and nanoarrow already warns for those.
         if (!identical(children[[i]]$format, "l")) {
             return(FALSE)
         }
-        column <- data[[i]]
-        is.numeric(column) && any(is.finite(column) & abs(column) >= limit)
+        .Call(ibex_c_int64_precision_risk, data[[i]])
     }, logical(1))
     if (any(lossy)) {
         rlang::warn(paste0(

@@ -296,8 +296,12 @@ test_that("joins on a unique bound right side order by the left row number alone
         rendered <- paste(capture.output(dplyr::show_query(query)), collapse = "\n")
         lengths(regmatches(rendered, gregexpr("= cumsum(1)", rendered, fixed = TRUE)))
     }
+    supports_relationship <- "relationship" %in% names(formals(utils::getS3method(
+        "left_join", "data.frame", envir = asNamespace("dplyr")
+    )))
+    relationships <- if (supports_relationship) list("many-to-many", NULL) else list(NULL)
     for (join in list(dplyr::inner_join, dplyr::left_join)) {
-        for (relationship in list("many-to-many", NULL)) {
+        for (relationship in relationships) {
             if (is.null(relationship) && !identical(join, dplyr::left_join)) next
             run <- function(right) {
                 rhs <- ibex_tbl(right, fallback = "error")
@@ -319,12 +323,14 @@ test_that("joins on a unique bound right side order by the left row number alone
     }
     # Under na_matches = "never" a null key never matches, so only the complete
     # tuples must be distinct; by default two NAs match each other and repeat.
-    nulls <- tibble::tibble(id = c(1L, NA, NA), w = c(5, 6, 7))
-    expect_identical(row_numbers(dplyr::inner_join(
-        lt, ibex_tbl(nulls, fallback = "error"), by = "id", na_matches = "never",
-        relationship = "many-to-many")), 1L)
-    expect_identical(row_numbers(dplyr::inner_join(
-        lt, ibex_tbl(nulls, fallback = "error"), by = "id", relationship = "many-to-many")), 2L)
+    if (supports_relationship) {
+        nulls <- tibble::tibble(id = c(1L, NA, NA), w = c(5, 6, 7))
+        expect_identical(row_numbers(dplyr::inner_join(
+            lt, ibex_tbl(nulls, fallback = "error"), by = "id", na_matches = "never",
+            relationship = "many-to-many")), 1L)
+        expect_identical(row_numbers(dplyr::inner_join(
+            lt, ibex_tbl(nulls, fallback = "error"), by = "id", relationship = "many-to-many")), 2L)
+    }
 })
 
 test_that("nullable aggregate semantics require explicit na.rm", {
@@ -1004,6 +1010,7 @@ test_that("filtering after a mutate still returns the filtered rows", {
 })
 
 test_that("ordered joins accept Categorical keys and match dplyr", {
+    skip_if(utils::packageVersion("dplyr") < "1.1.1", "dplyr lacks relationship support")
     left <- tibble::tibble(k = c("b", "a", NA, "c", "a", "b"), x = 1:6)
     right_unique <- tibble::tibble(k = c("a", "b", NA, "d"), y = c(10, 20, 30, 40))
     right_dup <- tibble::tibble(k = c("a", "b", "a", NA, "b"), y = c(1, 2, 3, 4, 5))
@@ -1103,4 +1110,62 @@ test_that("slice_min and slice_max without ties match dplyr and run natively", {
     local <- ibex_tbl(input, fallback = "collect")
     expect_equal(dplyr::collect(suppressWarnings(slice_max(local, v, n = 2L))),
                  dplyr::slice_max(input, v, n = 2L))
+})
+
+test_that("rename_with uses the schema and preserves grouping and ordering", {
+    input <- tibble::tibble(group = c("b", "a"), value = c(2, 1), keep = c(TRUE, FALSE))
+    rx <- dplyr::arrange(dplyr::group_by(ibex_tbl(input, fallback = "error"), group), value)
+    rename <- function(x) dplyr::rename_with(x, paste0, !keep, " renamed")
+    got <- rename(rx)
+    expect_s3_class(got, "ibex_tbl")
+    expect_identical(got$ordering$name, "value renamed")
+    expect_identical(dplyr::group_vars(got), "group renamed")
+    expect_equal(dplyr::collect(got), rename(dplyr::arrange(dplyr::group_by(input, group), value)))
+    expect_identical(dplyr::rename_with(rx, toupper, tidyselect::any_of("missing")), rx)
+    expect_error(dplyr::rename_with(rx, function(names) rep("keep", length(names)), !keep), "unique")
+})
+
+test_that("add_count and add_tally retain rows and restore grouping", {
+    input <- tibble::tibble(g = c("b", "a", "b", "a"), h = c(1, 1, 1, 2), w = c(1, NA, 2, NaN))
+    rx <- ibex_tbl(input, fallback = "error")
+    if (utils::packageVersion("dplyr") >= "1.2.0") {
+        expect_equal(dplyr::collect(dplyr::add_tally(rx)), dplyr::add_tally(input))
+        expect_equal(dplyr::collect(dplyr::add_tally(rx, wt = w)), dplyr::add_tally(input, wt = w))
+    }
+    expect_equal(dplyr::collect(dplyr::add_count(rx, g)), dplyr::add_count(input, g))
+    counted <- function(x) {
+        increment <- 2
+        dplyr::add_count(dplyr::group_by(x, g), h, wt = w + increment,
+                         sort = TRUE, name = "total weight")
+    }
+    got <- counted(rx)
+    expect_s3_class(got, "ibex_tbl")
+    expect_identical(dplyr::group_vars(got), "g")
+    expect_equal(dplyr::collect(got), counted(input))
+    expect_error(dplyr::add_count(rx, bucket = h + 1), class = "ibex_translation_error")
+    replay <- ibex_tbl(input, fallback = "collect")
+    expect_equal(dplyr::add_count(replay, bucket = h + 1),
+                 dplyr::add_count(input, bucket = h + 1))
+})
+
+test_that("filter_out drops only true predicates and preserves group semantics", {
+    skip_if(utils::packageVersion("dplyr") < "1.2.0")
+    input <- tibble::tibble(g = c("b", "b", "b", "a", "a", "a"),
+                            x = c(1, 3, NA, 2, NaN, 4), keep = c(TRUE, TRUE, TRUE, NA, FALSE, TRUE))
+    rx <- ibex_tbl(input, fallback = "error")
+    variants <- list(
+        function(x) dplyr::filter_out(x, x > 1, keep),
+        function(x) dplyr::filter_out(x, NA),
+        function(x) dplyr::filter_out(x, x > 1 | keep),
+        function(x) dplyr::filter_out(x, x > mean(x, na.rm = TRUE), .by = g),
+        function(x) dplyr::filter_out(dplyr::group_by(x, g), x > mean(x, na.rm = TRUE)),
+        function(x) dplyr::filter_out(x)
+    )
+    for (variant in variants) {
+        got <- variant(rx)
+        expect_s3_class(got, "ibex_tbl")
+        expect_equal(dplyr::collect(got), variant(input))
+    }
+    replay <- ibex_tbl(input, fallback = "collect")
+    expect_equal(dplyr::filter_out(replay, grepl("^b", g)), dplyr::filter_out(input, grepl("^b", g)))
 })

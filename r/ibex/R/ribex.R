@@ -337,6 +337,9 @@ register_knitr_engines <- function() {
 }
 
 .onLoad <- function(libname, pkgname) {
+    if ("filter_out" %in% getNamespaceExports("dplyr")) {
+        registerS3method("filter_out", "ibex_tbl", filter_out.ibex_tbl, envir = asNamespace("dplyr"))
+    }
     if (requireNamespace("knitr", quietly = TRUE)) {
         register_knitr_engines()
     }

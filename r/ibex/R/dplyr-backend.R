@@ -296,6 +296,8 @@ ibex_read_parquet <- function(path, session = ibex_default_session(), name = NUL
 
 names.ibex_tbl <- function(x) x$schema$names
 
+tbl_vars.ibex_tbl <- function(x) names(x)
+
 dim.ibex_tbl <- function(x) {
     rows <- x$schema$rows
     c(if (is.na(rows)) NA_integer_ else as.integer(rows), length(x$schema$names))
@@ -848,6 +850,10 @@ ibex_call_identity <- function(head, env) {
 }
 
 ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggregate = FALSE) {
+    if (rlang::is_quosure(expr)) {
+        return(ibex_translate_expr(rlang::quo_get_expr(expr), rlang::quo_get_env(expr),
+                                   x, context, state, inside_aggregate))
+    }
     if (is.atomic(expr) && length(expr) == 1L) {
         return(ibex_capture_scalar(state, expr, expr))
     }
@@ -1384,6 +1390,20 @@ select.ibex_tbl <- function(.data, ...) {
 rename.ibex_tbl <- function(.data, ...) {
     quos <- rlang::enquos(...)
     positions <- tidyselect::eval_rename(rlang::expr(c(!!!quos)), data = ibex_schema_proxy(.data))
+    ibex_rename_positions(.data, positions)
+}
+
+rename_with.ibex_tbl <- function(.data, .fn, .cols = tidyselect::everything(), ...) {
+    ibex_assert_live(.data)
+    # dplyr can resolve the selection and run the name function on a zero-row
+    # schema proxy. It also checks return length and duplicate names.
+    proxy <- tibble::as_tibble(ibex_schema_proxy(.data), .name_repair = "minimal")
+    renamed <- dplyr::rename_with(proxy, .fn, !!rlang::enquo(.cols), ...)
+    changed <- which(names(proxy) != names(renamed))
+    ibex_rename_positions(.data, stats::setNames(changed, names(renamed)[changed]))
+}
+
+ibex_rename_positions <- function(.data, positions) {
     if (!length(positions)) return(.data)
     new_names <- .data$schema$names
     new_names[unname(positions)] <- names(positions)
@@ -1430,15 +1450,30 @@ relocate.ibex_tbl <- function(.data, ..., .before = NULL, .after = NULL) {
 }
 
 filter.ibex_tbl <- function(.data, ..., .by = NULL, .preserve = FALSE) {
-    dots <- rlang::enquos(...)
-    by <- rlang::enquo(.by)
-    replay <- function(local) dplyr::filter(local, !!!dots, .by = !!by, .preserve = .preserve)
+    ibex_filter(.data, rlang::enquos(...), rlang::enquo(.by), .preserve, "filter")
+}
+
+filter_out.ibex_tbl <- function(.data, ..., .by = NULL, .preserve = FALSE) {
+    ibex_filter(.data, rlang::enquos(...), rlang::enquo(.by), .preserve, "filter_out")
+}
+
+ibex_filter <- function(.data, dots, by, .preserve, verb) {
+    replay <- function(local) {
+        filter <- getExportedValue("dplyr", verb)
+        filter(local, !!!dots, .by = !!by, .preserve = .preserve)
+    }
     groups <- ibex_resolve_by(.data, by) %||% .data$groups
-    ibex_with_fallback(.data, "filter", function() {
+    exclude <- identical(verb, "filter_out")
+    ibex_with_fallback(.data, verb, function() {
         if (isTRUE(.preserve)) ibex_unsupported("`.preserve = TRUE` is not a native filter option.")
         state <- ibex_state(.data)
-        translated <- lapply(dots, ibex_translate_quosure, x = .data, context = "filter", state = state)
-        if (!length(translated)) return(.data)
+        translated <- lapply(dots, function(quo) {
+            if (exclude && identical(rlang::quo_get_expr(quo), NA)) {
+                return(ibex_expr_result("false", "Bool", FALSE))
+            }
+            ibex_translate_quosure(quo, .data, "filter", state)
+        })
+        if (!length(translated) && !exclude) return(.data)
         has_aggregate <- any(vapply(translated, `[[`, logical(1), "aggregate"))
         has_ordered <- any(vapply(translated, `[[`, logical(1), "ordered"))
         if (has_ordered &&
@@ -1446,8 +1481,20 @@ filter.ibex_tbl <- function(.data, ..., .by = NULL, .preserve = FALSE) {
             ibex_unsupported("Native filter() supports rank as an ordered predicate.")
         }
         predicates <- lapply(translated, `[[`, "code")
+        if (exclude) {
+            if (!all(vapply(translated, function(x) identical(x$type, "Bool"), logical(1)))) {
+                ibex_unsupported("Native filter_out() requires logical predicates.")
+            }
+            # Drop only a TRUE conjunction. A missing predicate keeps the row.
+            if (length(predicates)) {
+                combined <- list(kind = "fragment", parts = predicates, sep = " && ")
+                predicates <- list(ibex_fragment("!", ibex_call("coalesce", list(combined, "false"))))
+            } else {
+                predicates <- list("false")
+            }
+        }
         schema <- .data$schema
-        schema$rows <- NA_real_
+        schema$rows <- if (exclude && !length(translated)) 0 else NA_real_
         if (!has_aggregate && !length(state$rank_keys) && !(has_ordered && length(groups))) {
             return(ibex_append_step(.data, list(kind = "filter", predicates = predicates),
                                     schema = schema, scalars = state$scalars))
@@ -1956,18 +2003,21 @@ distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
     }, replay)
 }
 
+ibex_tally_quosure <- function(wt) {
+    if (rlang::quo_is_null(wt)) {
+        return(rlang::new_quosure(rlang::expr(dplyr::n()), baseenv()))
+    }
+    rlang::new_quosure(rlang::expr(base::sum(!!rlang::quo_get_expr(wt), na.rm = TRUE)),
+                       rlang::quo_get_env(wt))
+}
+
 tally.ibex_tbl <- function(x, wt = NULL, sort = FALSE, name = NULL) {
     wt <- rlang::enquo(wt)
     output <- name %||% "n"
     if (output %in% x$schema$names) {
         while (output %in% x$schema$names) output <- paste0(output, "n")
     }
-    aggregate <- if (rlang::quo_is_null(wt)) {
-        rlang::new_quosure(rlang::expr(dplyr::n()), rlang::caller_env())
-    } else {
-        rlang::new_quosure(rlang::expr(base::sum(!!rlang::quo_get_expr(wt), na.rm = TRUE)), rlang::quo_get_env(wt))
-    }
-    dots <- stats::setNames(list(aggregate), output)
+    dots <- stats::setNames(list(ibex_tally_quosure(wt)), output)
     # tally() follows summarise()'s default grouping contract: each tally
     # consumes the last grouping key while retaining any preceding keys.
     result <- rlang::inject(summarise(x, !!!dots, .groups = "drop_last"))
@@ -1987,6 +2037,47 @@ count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL, .drop =
     result <- tally(grouped, wt = {{ wt }}, sort = sort, name = name)
     if (inherits(result, "ibex_tbl")) result$groups <- original_groups
     result
+}
+
+add_count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL,
+                               .drop) {
+    ibex_assert_live(x)
+    dots <- rlang::enquos(...)
+    weights <- rlang::enquo(wt)
+    if (!missing(.drop)) {
+        # Let the installed dplyr version handle the retired argument.
+        invisible(dplyr::add_count(tibble::tibble(), .drop = .drop))
+    }
+    groups <- x$groups
+    replay <- function(local) {
+        dplyr::add_count(local, !!!dots, wt = !!weights, sort = sort, name = name)
+    }
+    ibex_with_fallback(x, "add_count", function() {
+        if (any(nzchar(names(dots))) ||
+            !all(vapply(dots, function(quo) is.symbol(rlang::quo_get_expr(quo)), logical(1)))) {
+            ibex_unsupported("Native add_count() accepts existing grouping columns.")
+        }
+        grouped <- rlang::inject(group_by(x, !!!dots, .add = TRUE))
+        column <- name
+        if (is.null(column)) {
+            column <- "n"
+            while (column %in% names(grouped)) column <- paste0(column, "n")
+            if (column != "n") {
+                rlang::inform(c(sprintf("Storing counts in `%s`, as `n` already present in input", column),
+                                i = 'Use `name = "new_name"` to pick a new name.'))
+            }
+        } else if (!rlang::is_string(column) || !nzchar(column)) {
+            rlang::abort("`name` must be a non-empty string.")
+        }
+        fields <- stats::setNames(list(ibex_tally_quosure(weights)), column)
+        result <- rlang::inject(mutate(grouped, !!!fields))
+        if (sort) result <- dplyr::arrange(result, dplyr::desc(!!rlang::sym(column)))
+        if (inherits(result, "ibex_tbl")) {
+            result$groups <- groups
+            return(result)
+        }
+        dplyr::group_by(result, !!!rlang::syms(groups))
+    }, replay)
 }
 
 ibex_replay_join <- function(join, local, y, ..., relationship) {

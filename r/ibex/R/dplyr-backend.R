@@ -830,7 +830,7 @@ ibex_call_identity <- function(head, env) {
         pmin = base::pmin, pmax = base::pmax, sum = base::sum, mean = base::mean,
         min = base::min, max = base::max, median = stats::median, cor = stats::cor, sd = stats::sd,
         is.na = base::is.na, is.nan = base::is.nan,
-        coalesce = dplyr::coalesce, between = dplyr::between, first = dplyr::first,
+        coalesce = dplyr::coalesce, between = dplyr::between, if_else = dplyr::if_else, first = dplyr::first,
         last = dplyr::last, n = dplyr::n, min_rank = dplyr::min_rank,
         dense_rank = dplyr::dense_rank, row_number = dplyr::row_number,
         cume_dist = dplyr::cume_dist, desc = dplyr::desc, lag = dplyr::lag, lead = dplyr::lead,
@@ -845,8 +845,87 @@ ibex_call_identity <- function(head, env) {
     resolved <- tryCatch(rlang::eval_bare(head, env), error = function(e) NULL)
     if (!identical(resolved, known[[name]])) return(NULL)
     if (name %in% rolling) return(paste0("ibex::", name))
-    paste0(if (name %in% c("coalesce", "between", "first", "last", "n",
+    paste0(if (name %in% c("coalesce", "between", "if_else", "first", "last", "n",
                       "min_rank", "dense_rank", "row_number", "cume_dist", "desc", "lag", "lead")) "dplyr" else if (name %in% c("median", "cor", "sd")) "stats" else "base", "::", name)
+}
+
+ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggregate) {
+    matched <- tryCatch(match.call(dplyr::if_else, expr), error = function(e) NULL)
+    if (is.null(matched) || !all(c("condition", "true", "false") %in% names(matched)) ||
+        any(!names(matched)[-1L] %in% c("condition", "true", "false", "missing")) ||
+        is.null(matched$true) || is.null(matched$false)) {
+        ibex_unsupported("Native if_else() requires condition, true and false, with optional missing.", expr)
+    }
+
+    # R comparisons with NaN produce NA. An IEEE comparison inside the case
+    # would send those rows to the false branch instead of the missing arm.
+    previous <- state$null_float_comparison
+    state$null_float_comparison <- TRUE
+    on.exit(state$null_float_comparison <- previous)
+    translate <- function(arg) ibex_translate_expr(arg, quo_env, x, context, state)
+    condition <- translate(matched$condition)
+    if (!identical(condition$type, "Bool")) {
+        ibex_unsupported("Native if_else() requires a logical condition.", expr)
+    }
+    branch <- function(arg) {
+        if (is.null(arg)) return(ibex_expr_result("null"))
+        if (is.atomic(arg) && length(arg) == 1L && is.na(arg) && !is.nan(arg)) {
+            type <- switch(typeof(arg), integer = "Int64", double = "Float64",
+                           character = "String", logical = "Unknown", "Unsupported")
+            return(ibex_expr_result("null", type))
+        }
+        translate(arg)
+    }
+    branches <- list(branch(matched$true), branch(matched$false), branch(matched$missing))
+    values <- c(list(condition), branches)
+    if (any(vapply(values, function(value) value$aggregate || value$rank || value$ordered,
+                   logical(1)))) {
+        ibex_unsupported("Native if_else() requires row-local expressions.", expr)
+    }
+    branch_refs <- unlist(lapply(branches, `[[`, "refs"), use.names = FALSE)
+    if (!length(condition$refs) && length(branch_refs)) {
+        ibex_unsupported("Native if_else() cannot recycle a column against a scalar condition.", expr)
+    }
+
+    types <- setdiff(unique(vapply(branches, `[[`, character(1), "type")), "Unknown")
+    type <- if (length(types) && all(types %in% c("Int64", "Float64"))) {
+        if ("Float64" %in% types) "Float64" else "Int64"
+    } else if (length(types) == 1L && types %in% c("Bool", "String")) {
+        types
+    } else {
+        ibex_unsupported("Native if_else() requires compatible numeric, logical or character branches.", expr)
+    }
+    codes <- lapply(branches, function(value) {
+        if (identical(value$code, "null")) return("null")
+        if (type == "Float64" && value$type == "Int64") {
+            return(ibex_call("Float64", list(value$code)))
+        }
+        value$code
+    })
+    if (all(vapply(codes, identical, logical(1), "null"))) {
+        ibex_unsupported("Native if_else() needs a non-null arm to establish its type.", expr)
+    }
+    code <- ibex_fragment("case { ", ibex_call("is_null", list(condition$code)),
+                          " => ", codes[[3L]], ", ", condition$code, " => ", codes[[1L]],
+                          ", else => ", codes[[2L]], " }")
+    nullable <- branches[[1L]]$nullable || branches[[2L]]$nullable ||
+        (condition$nullable && branches[[3L]]$nullable)
+    refs <- if (!inside_aggregate) c(condition$refs, branch_refs)
+    ibex_expr_result(code, type, nullable, refs = refs)
+}
+
+ibex_null_nan_operand <- function(value) {
+    if (value$type != "Float64") return(value)
+    kind <- if (is.list(value$code)) value$code$kind else NULL
+    # Captures already reject NA and NaN. The native null_if_nan kernel
+    # accepts a column name, so computed Float64 operands need local R.
+    if (identical(kind, "capture")) return(value)
+    if (!identical(kind, "column")) {
+        ibex_unsupported("Native if_else() comparisons require Float64 operands to be columns or scalars.")
+    }
+    value$code <- ibex_call("null_if_nan", list(value$code))
+    value$nullable <- TRUE
+    value
 }
 
 ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggregate = FALSE) {
@@ -939,6 +1018,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (length(expr) != 3L) ibex_unsupported("Operator has unsupported arity.", expr)
         left <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
         right <- ibex_translate_expr(expr[[3]], quo_env, x, context, state, inside_aggregate)
+        if (isTRUE(state$null_float_comparison) && operator %in% c("==", "!=", "<", "<=", ">", ">=")) {
+            left <- ibex_null_nan_operand(left)
+            right <- ibex_null_nan_operand(right)
+        }
         rendered <- switch(operator, "%%" = "%", "&" = "&&", "|" = "||", operator)
         type <- if (operator %in% c("==", "!=", "<", "<=", ">", ">=", "&", "|")) "Bool" else if (operator == "/" || "Float64" %in% c(left$type, right$type)) "Float64" else left$type
         return(ibex_expr_result(ibex_fragment("(", left$code, " ", rendered, " ", right$code, ")"), type, left$nullable || right$nullable, left$aggregate || right$aggregate, c(left$refs, right$refs), left$rank || right$rank, left$ordered || right$ordered))
@@ -967,6 +1050,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     args <- as.list(expr)[-1]
     arg_names <- names(args) %||% rep("", length(args))
 
+    if (identity == "dplyr::if_else") {
+        return(ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate))
+    }
     if (identity %in% c("dplyr::n")) {
         if (length(args)) ibex_unsupported("`n()` takes no arguments.", expr)
         return(ibex_expr_result(ibex_call("count", list()), "Int64", FALSE, TRUE))
@@ -1183,6 +1269,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
 
     translated <- lapply(args, function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate))
+    if (identity == "dplyr::between" && isTRUE(state$null_float_comparison)) {
+        translated <- lapply(translated, ibex_null_nan_operand)
+    }
     codes <- lapply(translated, `[[`, "code")
     nullable <- any(vapply(translated, `[[`, logical(1), "nullable"))
     aggregate <- any(vapply(translated, `[[`, logical(1), "aggregate"))

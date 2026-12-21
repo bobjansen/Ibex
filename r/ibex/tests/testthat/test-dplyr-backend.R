@@ -1169,3 +1169,31 @@ test_that("filter_out drops only true predicates and preserves group semantics",
     replay <- ibex_tbl(input, fallback = "collect")
     expect_equal(dplyr::filter_out(replay, grepl("^b", g)), dplyr::filter_out(input, grepl("^b", g)))
 })
+
+test_that("if_else uses a typed case and handles missing conditions", {
+    input <- tibble::tibble(flag = c(TRUE, FALSE, NA, TRUE),
+                            x = c(2, 0, NA_real_, NaN), value = c(3L, 4L, 5L, 6L))
+    rx <- ibex_tbl(input, fallback = "error")
+    apply <- function(tbl) {
+        threshold <- 1
+        dplyr::mutate(tbl,
+            label = dplyr::if_else(flag, "yes", "no", missing = "unknown"),
+            optional_label = dplyr::if_else(flag, "yes", "no"),
+            typed_missing = dplyr::if_else(flag, value, NA_real_),
+            promoted = dplyr::if_else(false = x, condition = flag, true = value),
+            from_compare = dplyr::if_else(x > threshold, "large", "small", "unknown"),
+            from_between = dplyr::if_else(dplyr::between(x, 1, 3), "inside", "outside", "unknown"),
+            branch_comparison = dplyr::if_else(flag, x != 1, FALSE),
+            scalar = dplyr::if_else(TRUE, "a", "b"))
+    }
+    got <- apply(rx)
+    expect_s3_class(got, "ibex_tbl")
+    expect_equal(dplyr::collect(got), apply(input))
+    expect_equal(dplyr::collect(dplyr::filter(rx, dplyr::if_else(flag, x > 0, FALSE))),
+                 dplyr::filter(input, dplyr::if_else(flag, x > 0, FALSE)))
+    expect_error(dplyr::mutate(rx, bad = dplyr::if_else(TRUE, x, 0)),
+                 class = "ibex_translation_error")
+    replay <- ibex_tbl(input, fallback = "collect")
+    expect_equal(dplyr::mutate(replay, v = dplyr::if_else(flag, 1, 2, ptype = double())),
+                 dplyr::mutate(input, v = dplyr::if_else(flag, 1, 2, ptype = double())))
+})

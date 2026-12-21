@@ -67,6 +67,9 @@ test_that("poorman select arrange and grouping cases execute natively", {
     poorman_dplyr_oracle(input, function(data) {
         dplyr::group_by(data, g) |> dplyr::arrange(x, .by_group = TRUE)
     })
+
+    # Source: inst/tinytest/test_group_by.R @ c9eb1f1 — computed grouping columns.
+    poorman_dplyr_oracle(input, function(data) dplyr::group_by(data, bucket = x * 2L))
 })
 
 test_that("poorman summarise distinct count and tally cases execute natively", {
@@ -178,12 +181,6 @@ test_that("poorman-derived equality joins execute natively", {
 
 test_that("poorman cases outside native ibex support are classified separately", {
     input <- tibble::tibble(g = c("a", "a", "b"), x = 1:3, y = 4:6)
-
-    # Source: inst/tinytest/test_group_by.R @ c9eb1f1 — computed grouping columns.
-    expect_error(
-        dplyr::group_by(ibex_tbl(input, fallback = "error"), bucket = x * 2L),
-        class = "ibex_translation_error"
-    )
 
     # Source: inst/tinytest/test_distinct.R @ c9eb1f1 — .keep_all on a subset.
     expect_error(

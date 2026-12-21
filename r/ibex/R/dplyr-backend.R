@@ -810,9 +810,10 @@ ibex_expr_result <- function(code, type = "Unknown", nullable = TRUE, aggregate 
          refs = unique(refs), rank = rank, ordered = ordered)
 }
 
-ibex_column_expr <- function(name, x) {
+ibex_column_expr <- function(name, x, state) {
     pos <- match(name, x$schema$names)
     if (is.na(pos)) ibex_unsupported(paste0("Unknown column `", name, "`."), as.name(name))
+    if (!is.null(state$used_columns)) state$used_columns <- union(state$used_columns, name)
     ibex_expr_result(
         list(kind = "column", name = name), x$schema$types[[pos]], x$schema$nullable[[pos]], FALSE, name
     )
@@ -917,13 +918,15 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
 ibex_null_nan_operand <- function(value) {
     if (value$type != "Float64") return(value)
     kind <- if (is.list(value$code)) value$code$kind else NULL
-    # Captures already reject NA and NaN. The native null_if_nan kernel
-    # accepts a column name, so computed Float64 operands need local R.
+    # Captures already reject NA and NaN. Use the column kernel for direct
+    # references and a scalar case for computed values.
     if (identical(kind, "capture")) return(value)
-    if (!identical(kind, "column")) {
-        ibex_unsupported("Native if_else() comparisons require Float64 operands to be columns or scalars.")
+    if (identical(kind, "column")) {
+        value$code <- ibex_call("null_if_nan", list(value$code))
+    } else {
+        value$code <- ibex_fragment("(case { ", ibex_call("is_nan", list(value$code)),
+                                    " => null, else => ", value$code, " })")
     }
-    value$code <- ibex_call("null_if_nan", list(value$code))
     value$nullable <- TRUE
     value
 }
@@ -939,7 +942,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     if (is.symbol(expr)) {
         name <- as.character(expr)
         if (name %in% x$schema$names) {
-            result <- ibex_column_expr(name, x)
+            result <- ibex_column_expr(name, x, state)
             if (inside_aggregate) result$refs <- character()
             return(result)
         }
@@ -1039,7 +1042,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (!is.symbol(root) || !as.character(root) %in% c(".data", ".env")) ibex_unsupported("Only `.data` and `.env` pronouns are translated.", expr)
         key <- if (operator == "$") as.character(expr[[3]]) else tryCatch(rlang::eval_bare(expr[[3]], quo_env), error = function(e) NULL)
         if (!is.character(key) || length(key) != 1L) ibex_unsupported("Pronoun subscripts must resolve to one string.", expr)
-        if (as.character(root) == ".data") return(ibex_column_expr(key, x))
+        if (as.character(root) == ".data") return(ibex_column_expr(key, x, state))
         value <- tryCatch(rlang::env_get(quo_env, key, inherit = TRUE), error = function(e) e)
         if (inherits(value, "error")) ibex_unsupported(paste0("Unknown `.env` value `", key, "`."), expr)
         return(ibex_capture_scalar(state, value, expr))
@@ -1651,69 +1654,84 @@ ibex_stage_ordered_shifts <- function(x, shifts, output_name, scalars) {
                      ordering = ordering)
 }
 
-ibex_mutate_impl <- function(.data, dots, keep = "all", before = NULL, after = NULL,
-                             verb = "mutate", replay = NULL, by = NULL) {
-    if (is.null(replay)) {
-        replay <- function(local) dplyr::mutate(local, !!!dots, .keep = keep, .before = !!before, .after = !!after)
+ibex_mutate_columns <- function(x, original, changed, used, keep, before, after) {
+    columns <- x$schema$names
+    if (!rlang::quo_is_null(before) || !rlang::quo_is_null(after)) {
+        # Resolve placement against the post-mutation schema, including any
+        # columns that retention will subsequently drop.
+        proxy <- tibble::as_tibble(ibex_schema_proxy(x), .name_repair = "minimal")
+        added <- setdiff(columns, original)
+        columns <- names(dplyr::relocate(proxy, tidyselect::all_of(added),
+                                         .before = !!before, .after = !!after))
     }
-    # `.by` seeds the working copy's grouping, not `.data`'s: the table handed
-    # to the fallback must stay ungrouped, or `collect()` would hand local dplyr
-    # a grouped frame and `.by` would be an error there rather than a replay.
-    ibex_with_fallback(.data, verb, function() {
-        before_supplied <- !is.null(before) && !rlang::quo_is_null(before)
-        after_supplied <- !is.null(after) && !rlang::quo_is_null(after)
-        if (!identical(keep, "all") || before_supplied || after_supplied) ibex_unsupported("Native mutate() currently requires `.keep = \"all\"` and appends new columns.")
-        out <- .data
-        if (!is.null(by)) out$groups <- by
-        for (i in seq_along(dots)) {
-            name <- names(dots)[[i]]
-            if (!nzchar(name)) ibex_unsupported("Every native mutate expression must be named.", rlang::quo_get_expr(dots[[i]]))
-            state <- ibex_state(out)
-            state$mutate_name <- name
-            translated <- ibex_translate_quosure(dots[[i]], out, "update", state)
-            step_groups <- if (translated$aggregate || translated$ordered) out$groups else character()
-            has_ordered_shifts <- length(state$ordered_shifts) > 0L
-            if (has_ordered_shifts) {
-                # dplyr keeps the groups from the start of the verb even if an
-                # earlier field has overwritten a grouping column.
-                if (any(names(dots)[seq_len(i - 1L)] %in% out$groups)) {
-                    ibex_unsupported("Native shift order_by requires unchanged grouping keys.")
-                }
-                output_names <- unique(c(out$schema$names, name))
-                out <- ibex_stage_ordered_shifts(out, state$ordered_shifts, name, state$scalars)
+    if (keep == "all") return(columns)
+    retained <- switch(keep, used = used, unused = setdiff(original, used), none = character())
+    intersect(columns, c(changed, x$groups, retained))
+}
+
+ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL),
+                             after = rlang::quo(NULL), by = NULL, null_float_comparison = FALSE) {
+    out <- .data
+    if (!is.null(by)) out$groups <- by
+    track_usage <- keep %in% c("used", "unused")
+    used_columns <- character()
+    for (i in seq_along(dots)) {
+        name <- names(dots)[[i]]
+        state <- ibex_state(out)
+        state$mutate_name <- name
+        state$null_float_comparison <- null_float_comparison
+        if (track_usage) state$used_columns <- character()
+        translated <- ibex_translate_quosure(dots[[i]], out, "update", state)
+        if (track_usage) used_columns <- union(used_columns, state$used_columns)
+        if (identical(translated$code, list(kind = "column", name = name))) next
+        step_groups <- if (translated$aggregate || translated$ordered) out$groups else character()
+        has_ordered_shifts <- length(state$ordered_shifts) > 0L
+        if (has_ordered_shifts) {
+            # dplyr keeps the groups from the start of the verb even if an
+            # earlier field has overwritten a grouping column.
+            if (any(names(dots)[seq_len(i - 1L)] %in% out$groups)) {
+                ibex_unsupported("Native shift order_by requires unchanged grouping keys.")
             }
-            schema <- out$schema
-            pos <- match(name, schema$names)
-            if (is.na(pos)) {
-                schema$names <- c(schema$names, name)
-                schema$types <- c(schema$types, translated$type)
-                schema$categorical <- c(schema$categorical, FALSE)
-                schema$timezone <- c(schema$timezone, NA_character_)
-            } else {
-                schema$types[[pos]] <- translated$type
-                schema$categorical[[pos]] <- FALSE
-                schema$timezone[[pos]] <- NA_character_
-            }
-            ordering <- out$ordering
-            if (!is.null(ordering) && name %in% ordering$name) ordering <- NULL
-            out <- ibex_append_step(out, list(kind = "update", fields = list(list(name = name, code = translated$code)), groups = step_groups, window = ibex_take_window(out)), schema, ordering = ordering, scalars = state$scalars)
-            if (has_ordered_shifts) {
-                positions <- match(output_names, schema$names)
-                schema[c("names", "types", "categorical", "timezone")] <- lapply(
-                    schema[c("names", "types", "categorical", "timezone")],
-                    function(column) column[positions]
-                )
-                fields <- lapply(output_names, function(column) {
-                    list(name = column, code = ibex_quote_identifier(column))
-                })
-                out <- ibex_append_step(out, list(kind = "project", fields = fields), schema = schema)
-            }
+            output_names <- unique(c(out$schema$names, name))
+            out <- ibex_stage_ordered_shifts(out, state$ordered_shifts, name, state$scalars)
         }
-        out$pending_window <- NULL
-        # Grouping supplied per-call does not outlive the call.
-        if (!is.null(by)) out$groups <- character()
-        out
-    }, replay)
+        schema <- out$schema
+        pos <- match(name, schema$names)
+        if (is.na(pos)) {
+            schema$names <- c(schema$names, name)
+            schema$types <- c(schema$types, translated$type)
+            schema$categorical <- c(schema$categorical, FALSE)
+            schema$timezone <- c(schema$timezone, NA_character_)
+        } else {
+            schema$types[[pos]] <- translated$type
+            schema$categorical[[pos]] <- FALSE
+            schema$timezone[[pos]] <- NA_character_
+        }
+        ordering <- out$ordering
+        if (!is.null(ordering) && name %in% ordering$name) ordering <- NULL
+        out <- ibex_append_step(out, list(kind = "update", fields = list(list(name = name, code = translated$code)), groups = step_groups, window = ibex_take_window(out)), schema, ordering = ordering, scalars = state$scalars)
+        if (has_ordered_shifts) {
+            positions <- match(output_names, schema$names)
+            schema[c("names", "types", "categorical", "timezone")] <- lapply(
+                schema[c("names", "types", "categorical", "timezone")],
+                function(column) column[positions]
+            )
+            fields <- lapply(output_names, function(column) {
+                list(name = column, code = ibex_quote_identifier(column))
+            })
+            out <- ibex_append_step(out, list(kind = "project", fields = fields), schema = schema)
+        }
+    }
+    out$pending_window <- NULL
+    columns <- ibex_mutate_columns(out, .data$schema$names, names(dots), used_columns,
+                                   keep, before, after)
+    # Per-call keys participate in retention and disappear from the grouping metadata.
+    if (!is.null(by)) out$groups <- character()
+    if (!identical(columns, out$schema$names)) {
+        if (!length(columns)) ibex_unsupported("Native mutate() requires at least one output column.")
+        out <- rlang::inject(select(out, tidyselect::all_of(!!columns)))
+    }
+    out
 }
 
 mutate.ibex_tbl <- function(.data, ..., .by = NULL, .keep = c("all", "used", "unused", "none"), .before = NULL, .after = NULL) {
@@ -1721,41 +1739,52 @@ mutate.ibex_tbl <- function(.data, ..., .by = NULL, .keep = c("all", "used", "un
     by <- rlang::enquo(.by)
     before <- rlang::enquo(.before)
     after <- rlang::enquo(.after)
-    keep <- match.arg(.keep)
+    keep <- rlang::arg_match(.keep)
     by_cols <- ibex_resolve_by(.data, by)
-    ibex_mutate_impl(
-        .data, dots, keep, before, after, by = by_cols,
-        replay = function(local) dplyr::mutate(local, !!!dots, .by = !!by, .keep = keep, .before = !!before, .after = !!after)
-    )
+    replay <- function(local) {
+        dplyr::mutate(local, !!!dots, .by = !!by, .keep = keep, .before = !!before, .after = !!after)
+    }
+    ibex_with_fallback(.data, "mutate", function() {
+        ibex_mutate_impl(.data, rlang::exprs_auto_name(dots), keep, before, after, by = by_cols)
+    }, replay)
 }
 
 transmute.ibex_tbl <- function(.data, ...) {
     dots <- rlang::enquos(...)
-    out <- ibex_mutate_impl(
-        .data,
-        dots,
-        verb = "transmute",
-        replay = function(local) dplyr::transmute(local, !!!dots)
-    )
-    if (!inherits(out, "ibex_tbl")) return(out)
-    keep <- unique(c(out$groups, names(dots)))
-    rlang::inject(select(out, !!!rlang::syms(keep)))
+    replay <- function(local) dplyr::transmute(local, !!!dots)
+    ibex_with_fallback(.data, "transmute", function() {
+        named <- rlang::exprs_auto_name(dots)
+        out <- ibex_mutate_impl(.data, named)
+        keep <- unique(c(out$groups, names(named)))
+        if (!length(keep)) ibex_unsupported("Native transmute() requires at least one output column.")
+        rlang::inject(select(out, tidyselect::all_of(!!keep)))
+    }, replay)
+}
+
+ibex_group_by_impl <- function(x, dots, add, drop = TRUE) {
+    if (!isTRUE(drop)) ibex_unsupported("`.drop = FALSE` cannot be represented by native grouping.")
+    original_groups <- x$groups
+    named <- rlang::exprs_auto_name(dots)
+    keys <- names(named) %||% character()
+    if (any(nzchar(names(dots))) || !all(vapply(dots, rlang::quo_is_symbol, logical(1)))) {
+        # dplyr evaluates computed keys on the whole input, even with .add.
+        pending_window <- x$pending_window
+        x$groups <- character()
+        x$pending_window <- NULL
+        x <- ibex_mutate_impl(x, named, null_float_comparison = TRUE)
+        x$pending_window <- pending_window
+    }
+    if (any(!keys %in% x$schema$names)) ibex_unsupported("group_by() references an unknown column.")
+    x$groups <- if (isTRUE(add)) union(original_groups, keys) else unique(keys)
+    x
 }
 
 group_by.ibex_tbl <- function(.data, ..., .add = FALSE, .drop = TRUE) {
     ibex_assert_live(.data)
-    dots <- rlang::enquos(...)
+    dots <- rlang::enquos(..., .ignore_empty = "all")
     replay <- function(local) dplyr::group_by(local, !!!dots, .add = .add, .drop = .drop)
     ibex_with_fallback(.data, "group_by", function() {
-        if (!isTRUE(.drop)) ibex_unsupported("`.drop = FALSE` cannot be represented by native grouping.")
-        names <- vapply(dots, function(quo) {
-            expr <- rlang::quo_get_expr(quo)
-            if (!is.symbol(expr)) ibex_unsupported("Native group_by() currently accepts existing columns only.", expr)
-            as.character(expr)
-        }, character(1))
-        if (any(!names %in% .data$schema$names)) ibex_unsupported("group_by() references an unknown column.")
-        .data$groups <- if (isTRUE(.add)) unique(c(.data$groups, names)) else unique(names)
-        .data
+        ibex_group_by_impl(.data, dots, .add, .drop)
     }, replay)
 }
 
@@ -2142,11 +2171,7 @@ add_count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL,
         dplyr::add_count(local, !!!dots, wt = !!weights, sort = sort, name = name)
     }
     ibex_with_fallback(x, "add_count", function() {
-        if (any(nzchar(names(dots))) ||
-            !all(vapply(dots, function(quo) is.symbol(rlang::quo_get_expr(quo)), logical(1)))) {
-            ibex_unsupported("Native add_count() accepts existing grouping columns.")
-        }
-        grouped <- rlang::inject(group_by(x, !!!dots, .add = TRUE))
+        grouped <- ibex_group_by_impl(x, dots, add = TRUE)
         column <- name
         if (is.null(column)) {
             column <- "n"

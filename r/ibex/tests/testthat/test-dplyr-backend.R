@@ -1142,10 +1142,10 @@ test_that("add_count and add_tally retain rows and restore grouping", {
     expect_s3_class(got, "ibex_tbl")
     expect_identical(dplyr::group_vars(got), "g")
     expect_equal(dplyr::collect(got), counted(input))
-    expect_error(dplyr::add_count(rx, bucket = h + 1), class = "ibex_translation_error")
+    expect_error(dplyr::add_count(rx, bucket = as.factor(h)), class = "ibex_translation_error")
     replay <- ibex_tbl(input, fallback = "collect")
-    expect_equal(dplyr::add_count(replay, bucket = h + 1),
-                 dplyr::add_count(input, bucket = h + 1))
+    expect_equal(dplyr::add_count(replay, bucket = as.factor(h)),
+                 dplyr::add_count(input, bucket = as.factor(h)))
 })
 
 test_that("filter_out drops only true predicates and preserves group semantics", {
@@ -1182,6 +1182,7 @@ test_that("if_else uses a typed case and handles missing conditions", {
             typed_missing = dplyr::if_else(flag, value, NA_real_),
             promoted = dplyr::if_else(false = x, condition = flag, true = value),
             from_compare = dplyr::if_else(x > threshold, "large", "small", "unknown"),
+            from_computed = dplyr::if_else(x + 1 > threshold, "large", "small", "unknown"),
             from_between = dplyr::if_else(dplyr::between(x, 1, 3), "inside", "outside", "unknown"),
             branch_comparison = dplyr::if_else(flag, x != 1, FALSE),
             scalar = dplyr::if_else(TRUE, "a", "b"))
@@ -1196,4 +1197,65 @@ test_that("if_else uses a typed case and handles missing conditions", {
     replay <- ibex_tbl(input, fallback = "collect")
     expect_equal(dplyr::mutate(replay, v = dplyr::if_else(flag, 1, 2, ptype = double())),
                  dplyr::mutate(input, v = dplyr::if_else(flag, 1, 2, ptype = double())))
+})
+
+test_that("mutate retains columns and places only new ones", {
+    input <- tibble::tibble(g = c("b", "a", "b"), x = c(1, 2, 4), w = c(2, 3, 5),
+                            spare = c(TRUE, FALSE, TRUE))
+    rx <- ibex_tbl(input, fallback = "error")
+    column <- "x"
+    apply <- function(tbl, keep) {
+        dplyr::mutate(tbl, y = .data[[column]] + sum(w), x = y + 1, z = y * 2,
+                      .by = g, .keep = keep, .before = c(spare, x))
+    }
+    for (keep in c("all", "used", "unused", "none")) {
+        got <- apply(rx, keep)
+        expect_s3_class(got, "ibex_tbl")
+        expect_identical(dplyr::group_vars(got), character())
+        expect_equal(dplyr::collect(got), apply(input, keep))
+    }
+    place <- function(tbl) {
+        tbl |>
+            dplyr::group_by(g) |>
+            dplyr::mutate(y = sum(w), .keep = "used", .after = c(spare, g))
+    }
+    expect_equal(dplyr::collect(place(rx)), place(input))
+    expect_equal(dplyr::collect(dplyr::mutate(rx, y = x + 1, .after = y)),
+                 dplyr::mutate(input, y = x + 1, .after = y))
+    expect_error(dplyr::mutate(rx, y = x, .before = g, .after = g), "both")
+    replay <- ibex_tbl(input, fallback = "collect")
+    expect_equal(dplyr::mutate(replay, .keep = "none"), dplyr::mutate(input, .keep = "none"))
+})
+
+test_that("computed group keys are evaluated on the whole input in sequence", {
+    input <- tibble::tibble(g = c("a", "a", "b", "b"), x = c(1, 2, 3, 10))
+    rx <- ibex_tbl(input, fallback = "error")
+    apply <- function(tbl, add) {
+        tbl |>
+            dplyr::group_by(g) |>
+            dplyr::group_by(shifted = x + 1, bucket = shifted > mean(shifted, na.rm = TRUE),
+                            x > 2, .add = add)
+    }
+    for (add in c(FALSE, TRUE)) {
+        got <- apply(rx, add)
+        expected <- apply(input, add)
+        expect_s3_class(got, "ibex_tbl")
+        expect_identical(dplyr::group_vars(got), dplyr::group_vars(expected))
+        expect_equal(dplyr::collect(got), expected)
+        expect_equal(dplyr::collect(dplyr::summarise(got, n = dplyr::n(), .groups = "drop")),
+                     dplyr::summarise(expected, n = dplyr::n(), .groups = "drop"))
+    }
+    expect_equal(dplyr::collect(dplyr::group_by(rx, .data$g, alias = x)),
+                 dplyr::group_by(input, .data$g, alias = x))
+    expect_equal(dplyr::collect(dplyr::count(rx, bucket = x > 2)),
+                 dplyr::count(input, bucket = x > 2))
+    expect_equal(dplyr::collect(dplyr::add_count(rx, bucket = x > 2)),
+                 dplyr::add_count(input, bucket = x > 2))
+    missing <- tibble::tibble(x = c(1, 2, NaN, NA_real_))
+    check_missing <- function(tbl) dplyr::group_by(tbl, direct = x > 1, computed = x + 1 > 2)
+    expect_equal(dplyr::collect(check_missing(ibex_tbl(missing, fallback = "error"))),
+                 check_missing(missing))
+    replay <- ibex_tbl(input, fallback = "collect")
+    expect_equal(dplyr::group_by(replay, bucket = as.factor(x)),
+                 dplyr::group_by(input, bucket = as.factor(x)))
 })

@@ -5628,3 +5628,26 @@ TEST_CASE("chunked top-k skips missing sort keys while keeping stable ties",
         CHECK(int_column(null_only, "id") == std::vector<std::int64_t>{1, 8});
     }
 }
+
+TEST_CASE("chunked joins distinguish short string keys by contents and length",
+          "[runtime][chunked][join]") {
+    const std::string with_zero("a\0", 2);
+    runtime::Table left;
+    runtime::ValidityBitmap validity(7, true);
+    validity.set(5, false);
+    left.add_column("key",
+                    Column<std::string>{std::vector<std::string>{"a", with_zero, "", "1234567",
+                                                                 "12345678", "a", "missing"}},
+                    std::move(validity));
+    left.add_column("l", Column<std::int64_t>{0, 1, 2, 3, 4, 5, 6});
+
+    runtime::Table right;
+    right.add_column(
+        "key", Column<std::string>{std::vector<std::string>{with_zero, "a", "", "1234567", "a"}});
+    right.add_column("r", Column<std::int64_t>{11, 12, 13, 14, 15});
+
+    const runtime::TableRegistry registry{{"lhs", std::move(left)}, {"rhs", std::move(right)}};
+    const auto joined = run("(lhs join rhs on key)[order { l, r }];", registry);
+    CHECK(int_column(joined, "l") == std::vector<std::int64_t>{0, 0, 1, 2, 3});
+    CHECK(int_column(joined, "r") == std::vector<std::int64_t>{12, 15, 11, 13, 14});
+}

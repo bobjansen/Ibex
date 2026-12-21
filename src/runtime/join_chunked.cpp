@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -250,6 +251,28 @@ struct DenseRangeHeads {
     }
 };
 
+// A length byte followed by up to seven value bytes. Length distinguishes
+// embedded zeroes and trailing zeroes. A probe can load eight bytes from the
+// slab when they are available and mask off the bytes beyond the value.
+constexpr std::size_t kMaxPackedString = 7;
+
+auto pack_short_string(const char* data, std::size_t size, std::size_t remaining) -> std::uint64_t {
+    if (size == 0) {
+        return 0;
+    }
+    std::uint64_t bytes = 0;
+    if (remaining >= sizeof(bytes)) {
+        std::memcpy(&bytes, data, sizeof(bytes));
+    } else {
+        std::memcpy(&bytes, data, size);
+    }
+    if constexpr (std::endian::native == std::endian::big) {
+        bytes = std::byteswap(bytes);
+    }
+    const auto mask = (std::uint64_t{1} << (size * 8)) - 1;
+    return (static_cast<std::uint64_t>(size) << 56U) | (bytes & mask);
+}
+
 /// Everything a hash build produces and a hash probe consumes: the chained
 /// index over one side's key column, plus what the probe needs to interpret it.
 ///
@@ -295,6 +318,7 @@ struct JoinHashIndex {
     PartitionedHeads<Decimal> dec_heads;
     DecimalType dec_type{};
     PartitionedHeads<std::string_view, StringViewHash, StringViewEq> string_heads;
+    robin_hood::unordered_flat_map<std::uint64_t, std::size_t> short_string_heads;
 
     /// Two-fixed-width-int-key path: both key values pack into one struct,
     /// injective with no knowledge of their domains -- same trick as the
@@ -652,6 +676,25 @@ auto build_join_hash_index(const Table& build_side, const std::string& key_name,
                 index.string_heads, n,
                 [c_str](std::size_t r) { return std::string_view{(*c_str)[r]}; }, is_null,
                 index.chain_next, index.unique);
+            // Keep the normal index for categorical and swapped probes.
+            // A second index fits in cache for small builds whose keys all pack.
+            constexpr std::size_t kMaxPackedBuildRows = 1U << 16;
+            if (n <= kMaxPackedBuildRows) {
+                const auto short_keys = [](const auto& part) {
+                    return std::ranges::all_of(part, [](const auto& entry) {
+                        return entry.first.size() <= kMaxPackedString;
+                    });
+                };
+                if (std::ranges::all_of(index.string_heads.parts, short_keys)) {
+                    index.short_string_heads.reserve(n);
+                    for (const auto& part : index.string_heads.parts) {
+                        for (const auto& [value, head] : part) {
+                            index.short_string_heads.try_emplace(
+                                pack_short_string(value.data(), value.size(), value.size()), head);
+                        }
+                    }
+                }
+            }
         } else {
             return std::unexpected("inner join: build-side key type mismatch");
         }
@@ -1533,8 +1576,30 @@ struct JoinProbe {
                         li, ri);
                 }
             } else if (const auto* c_str = std::get_if<Column<std::string>>(key)) {
-                li_identity = probe_scalar(
-                    index().string_heads, n, [&](std::size_t i) { return (*c_str)[i]; }, li, ri);
+                const auto& packed = index().short_string_heads;
+                if (packed.empty()) {
+                    li_identity = probe_scalar(
+                        index().string_heads, n, [&](std::size_t i) { return (*c_str)[i]; }, li,
+                        ri);
+                } else {
+                    const auto* offsets = c_str->offsets_data();
+                    const auto* chars = c_str->chars_data();
+                    const std::uint32_t end = offsets[n];
+                    li_identity = probe_resolved(
+                        n,
+                        [&](std::size_t row) {
+                            const std::uint32_t start = offsets[row];
+                            const std::uint32_t size = offsets[row + 1] - start;
+                            if (size > kMaxPackedString) {
+                                return kNil;
+                            }
+                            const auto packed_key =
+                                size == 0 ? 0 : pack_short_string(chars + start, size, end - start);
+                            const auto hit = packed.find(packed_key);
+                            return hit == packed.end() ? kNil : hit->second;
+                        },
+                        li, ri);
+                }
             } else {
                 return std::unexpected("inner join: left key type mismatch");
             }

@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ibex | R benchmarks</title>
+  <meta name="description" content="Ribex and data.table on H2O group-by and join queries across row counts, core counts, and group cardinalities." />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./code-copy.js" defer></script>
+  <style>
+    .r-benchmarks .bench tbody th { border-bottom: 1px solid var(--line); font-weight: 500; color: inherit; }
+    .r-benchmarks .bench td.best { font-weight: 700; color: var(--accent); background: rgba(10, 127, 121, .08); }
+    .r-benchmarks .controls { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; margin-bottom: 1rem; }
+    .r-benchmarks .controls[hidden] { display: none; }
+    .r-benchmarks .controls label { display: grid; gap: .3rem; font-weight: 600; }
+    .r-benchmarks select { font: inherit; color: inherit; background: var(--paper, #fff); border: 1px solid var(--line); border-radius: .5rem; padding: .5rem; max-width: 100%; }
+    .r-benchmarks .result { margin-bottom: .65rem; }
+    .r-benchmarks .result summary { cursor: pointer; font-weight: 600; }
+    .r-benchmarks .result .bench-wrap { margin-top: .75rem; }
+  </style>
+</head>
+<body>
+<main class="page r-benchmarks">
+  <nav class="nav" aria-label="Main navigation">
+    <a class="nav-logo" href="./index.html">Ibex</a>
+    <div class="nav-links">
+      <a class="nav-link" href="./docs.html">Docs</a>
+      <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
+      <a class="nav-link active" href="./r-benchmarks.html" aria-current="page">R benchmarks</a>
+      <a class="nav-link" href="https://github.com/bobjansen/Ibex/tree/main/r/ibex">R package ↗</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <p class="eyebrow">H2O db-benchmark</p>
+    <h1>Ribex and data.table benchmarks</h1>
+    <p class="section-sub">Ribex runs dplyr queries in Ibex and collects the results back into R.
+      This comparison covers ten group-by queries and five joins on 1M and 10M rows,
+      with one or eight physical cores.</p>
+    <div class="cta-row">
+      <a class="button primary" href="#install">Install Ribex</a>
+      <a class="button" href="#queries">Explore query timings</a>
+      <a class="button" href="#method">Measurement method</a>
+    </div>
+  </header>
+
+  <section class="section" aria-labelledby="overview">
+    <h2 id="overview">Results across sizes and core counts</h2>
+    <p class="section-sub">Ribex won all 80 group-by comparisons and all 10 eight-core join comparisons.
+      On one core it won 7 of 10 joins. All measured answers matched the data.table reference.</p>
+    <div class="card bench-wrap" tabindex="0" role="region" aria-label="Benchmark summary">
+      <table class="bench">
+        <thead><tr><th scope="col">Dataset</th><th scope="col">Cores</th><th scope="col">Ribex (s)</th><th scope="col">data.table (s)</th><th scope="col">Geomean ratio</th><th scope="col">Ribex wins</th></tr></thead>
+        <tbody>
+            <tr><th scope="row">Group-by · 1M rows · K=100</th><td>1</td><td>0.208</td><td>0.529</td><td>0.38×</td><td>10/10</td></tr>
+            <tr><th scope="row">Group-by · 1M rows · K=100</th><td>8</td><td>0.121</td><td>0.410</td><td>0.35×</td><td>10/10</td></tr>
+            <tr><th scope="row">Group-by · 10M rows · K=100</th><td>1</td><td>1.764</td><td>6.273</td><td>0.20×</td><td>10/10</td></tr>
+            <tr><th scope="row">Group-by · 10M rows · K=100</th><td>8</td><td>0.740</td><td>3.193</td><td>0.18×</td><td>10/10</td></tr>
+            <tr><th scope="row">Group-by · 10M rows · K=10</th><td>1</td><td>2.378</td><td>8.299</td><td>0.22×</td><td>10/10</td></tr>
+            <tr><th scope="row">Group-by · 10M rows · K=10</th><td>8</td><td>0.895</td><td>4.779</td><td>0.16×</td><td>10/10</td></tr>
+            <tr><th scope="row">Group-by · 10M rows · K=2</th><td>1</td><td>3.869</td><td>13.275</td><td>0.27×</td><td>10/10</td></tr>
+            <tr><th scope="row">Group-by · 10M rows · K=2</th><td>8</td><td>1.552</td><td>12.489</td><td>0.16×</td><td>10/10</td></tr>
+            <tr><th scope="row">Join · 1M rows</th><td>1</td><td>0.309</td><td>0.378</td><td>0.84×</td><td>3/5</td></tr>
+            <tr><th scope="row">Join · 1M rows</th><td>8</td><td>0.164</td><td>0.295</td><td>0.56×</td><td>5/5</td></tr>
+            <tr><th scope="row">Join · 10M rows</th><td>1</td><td>3.137</td><td>5.058</td><td>0.67×</td><td>4/5</td></tr>
+            <tr><th scope="row">Join · 10M rows</th><td>8</td><td>1.191</td><td>3.566</td><td>0.36×</td><td>5/5</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="bench-note">Totals sum the fastest sample per query. The geometric mean gives equal weight
+      to each Ribex/data.table time ratio. A ratio below 1 favors Ribex.</p>
+    <p>At 10M rows, q3 emits 100,000 groups at K=100, about 1M at K=10, and 4.32M at K=2.
+      The top-two query q8 grows from 200,000 to 7.29M output rows. At K=2 on eight cores,
+      q8 took 343 ms in Ribex and 938 ms in data.table.</p>
+  </section>
+
+  <section class="section" aria-labelledby="install">
+    <h2 id="install">Install the latest Ribex</h2>
+    <p class="section-sub">Run this in R or RStudio to install the R package from Ibex’s main branch on GitHub.</p>
+    <pre><code>if (!requireNamespace("remotes", quietly = TRUE)) {
+  install.packages("remotes", repos = "https://cloud.r-project.org")
+}
+remotes::install_github("bobjansen/Ibex", ref = "main", subdir = "r/ibex")</code></pre>
+    <p>The installation builds Ibex from source. You’ll need R 4.4 or newer, CMake 3.26 or newer,
+      a C++23 toolchain with <code>&lt;format&gt;</code> support, <code>curl</code>, and <code>tar</code>.</p>
+    <p>To check the installation, run:</p>
+    <pre><code>ibex::eval_ibex('Table { x = [1, 2, 3] };')</code></pre>
+    <p><a href="https://github.com/bobjansen/Ibex/blob/main/r/ibex/README.md">R package installation details and examples</a></p>
+  </section>
+
+  <section class="section" aria-labelledby="queries">
+    <h2 id="queries">Per-query timings</h2>
+    <p class="section-sub">Times are in milliseconds. Bold marks the faster R engine. Native Ibex is shown
+      for context and materializes its result inside Ibex.</p>
+    <div class="controls" id="query-controls" hidden>
+      <label>Dataset
+        <select id="dataset">
+        <option value="groupby-1000000-100">Group-by · 1M rows · K=100</option>
+        <option value="groupby-10000000-100">Group-by · 10M rows · K=100</option>
+        <option value="groupby-10000000-10">Group-by · 10M rows · K=10</option>
+        <option value="groupby-10000000-2">Group-by · 10M rows · K=2</option>
+        <option value="join-1000000-0">Join · 1M rows</option>
+        <option value="join-10000000-0">Join · 10M rows</option>
+        </select>
+      </label>
+      <label>Physical cores
+        <select id="cores"><option value="1">1</option><option value="8" selected>8</option></select>
+      </label>
+    </div>
+      <details class="card result" data-dataset="groupby-1000000-100" data-cores="1">
+        <summary>Group-by · 1M rows · K=100 · 1 core</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Group-by · 1M rows · K=100, 1 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Sum by id1</th><td class=best>3</td><td>15</td><td>1</td></tr>
+                <tr><th scope="row">q2 · Sum by id1 and id2</th><td class=best>8</td><td>20</td><td>5</td></tr>
+                <tr><th scope="row">q3 · Sum and mean by id3</th><td class=best>9</td><td>20</td><td>7</td></tr>
+                <tr><th scope="row">q4 · Means by id4</th><td class=best>7</td><td>19</td><td>4</td></tr>
+                <tr><th scope="row">q5 · Sums by id6</th><td class=best>13</td><td>19</td><td>10</td></tr>
+                <tr><th scope="row">q6 · Median and SD by id4 and id5</th><td class=best>27</td><td>34</td><td>25</td></tr>
+                <tr><th scope="row">q7 · Max minus min by id3</th><td class=best>13</td><td>26</td><td>10</td></tr>
+                <tr><th scope="row">q8 · Largest two values per id6</th><td class=best>20</td><td>80</td><td>14</td></tr>
+                <tr><th scope="row">q9 · Squared correlation by id2 and id4</th><td class=best>17</td><td>162</td><td>9</td></tr>
+                <tr><th scope="row">q10 · Sum and count by all six keys</th><td class=best>91</td><td>134</td><td>73</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="groupby-1000000-100" data-cores="8">
+        <summary>Group-by · 1M rows · K=100 · 8 cores</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Group-by · 1M rows · K=100, 8 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Sum by id1</th><td class=best>3</td><td>8</td><td>1</td></tr>
+                <tr><th scope="row">q2 · Sum by id1 and id2</th><td class=best>5</td><td>12</td><td>3</td></tr>
+                <tr><th scope="row">q3 · Sum and mean by id3</th><td class=best>6</td><td>14</td><td>4</td></tr>
+                <tr><th scope="row">q4 · Means by id4</th><td class=best>4</td><td>13</td><td>2</td></tr>
+                <tr><th scope="row">q5 · Sums by id6</th><td class=best>8</td><td>11</td><td>6</td></tr>
+                <tr><th scope="row">q6 · Median and SD by id4 and id5</th><td class=best>15</td><td>29</td><td>13</td></tr>
+                <tr><th scope="row">q7 · Max minus min by id3</th><td class=best>7</td><td>28</td><td>4</td></tr>
+                <tr><th scope="row">q8 · Largest two values per id6</th><td class=best>17</td><td>57</td><td>12</td></tr>
+                <tr><th scope="row">q9 · Squared correlation by id2 and id4</th><td class=best>12</td><td>166</td><td>7</td></tr>
+                <tr><th scope="row">q10 · Sum and count by all six keys</th><td class=best>44</td><td>72</td><td>27</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="groupby-10000000-100" data-cores="1">
+        <summary>Group-by · 10M rows · K=100 · 1 core</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Group-by · 10M rows · K=100, 1 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Sum by id1</th><td class=best>15</td><td>151</td><td>13</td></tr>
+                <tr><th scope="row">q2 · Sum by id1 and id2</th><td class=best>36</td><td>210</td><td>33</td></tr>
+                <tr><th scope="row">q3 · Sum and mean by id3</th><td class=best>80</td><td>538</td><td>76</td></tr>
+                <tr><th scope="row">q4 · Means by id4</th><td class=best>45</td><td>197</td><td>42</td></tr>
+                <tr><th scope="row">q5 · Sums by id6</th><td class=best>101</td><td>478</td><td>96</td></tr>
+                <tr><th scope="row">q6 · Median and SD by id4 and id5</th><td class=best>196</td><td>443</td><td>194</td></tr>
+                <tr><th scope="row">q7 · Max minus min by id3</th><td class=best>109</td><td>684</td><td>99</td></tr>
+                <tr><th scope="row">q8 · Largest two values per id6</th><td class=best>171</td><td>1,117</td><td>156</td></tr>
+                <tr><th scope="row">q9 · Squared correlation by id2 and id4</th><td class=best>104</td><td>497</td><td>63</td></tr>
+                <tr><th scope="row">q10 · Sum and count by all six keys</th><td class=best>907</td><td>1,958</td><td>771</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="groupby-10000000-100" data-cores="8">
+        <summary>Group-by · 10M rows · K=100 · 8 cores</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Group-by · 10M rows · K=100, 8 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Sum by id1</th><td class=best>6</td><td>60</td><td>3</td></tr>
+                <tr><th scope="row">q2 · Sum by id1 and id2</th><td class=best>17</td><td>80</td><td>13</td></tr>
+                <tr><th scope="row">q3 · Sum and mean by id3</th><td class=best>44</td><td>155</td><td>36</td></tr>
+                <tr><th scope="row">q4 · Means by id4</th><td class=best>14</td><td>106</td><td>11</td></tr>
+                <tr><th scope="row">q5 · Sums by id6</th><td class=best>50</td><td>127</td><td>44</td></tr>
+                <tr><th scope="row">q6 · Median and SD by id4 and id5</th><td class=best>57</td><td>362</td><td>54</td></tr>
+                <tr><th scope="row">q7 · Max minus min by id3</th><td class=best>53</td><td>405</td><td>45</td></tr>
+                <tr><th scope="row">q8 · Largest two values per id6</th><td class=best>89</td><td>349</td><td>86</td></tr>
+                <tr><th scope="row">q9 · Squared correlation by id2 and id4</th><td class=best>37</td><td>528</td><td>25</td></tr>
+                <tr><th scope="row">q10 · Sum and count by all six keys</th><td class=best>373</td><td>1,021</td><td>225</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="groupby-10000000-10" data-cores="1">
+        <summary>Group-by · 10M rows · K=10 · 1 core</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Group-by · 10M rows · K=10, 1 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Sum by id1</th><td class=best>15</td><td>155</td><td>13</td></tr>
+                <tr><th scope="row">q2 · Sum by id1 and id2</th><td class=best>21</td><td>211</td><td>18</td></tr>
+                <tr><th scope="row">q3 · Sum and mean by id3</th><td class=best>160</td><td>803</td><td>122</td></tr>
+                <tr><th scope="row">q4 · Means by id4</th><td class=best>43</td><td>201</td><td>41</td></tr>
+                <tr><th scope="row">q5 · Sums by id6</th><td class=best>236</td><td>622</td><td>224</td></tr>
+                <tr><th scope="row">q6 · Median and SD by id4 and id5</th><td class=best>160</td><td>425</td><td>158</td></tr>
+                <tr><th scope="row">q7 · Max minus min by id3</th><td class=best>238</td><td>1,998</td><td>164</td></tr>
+                <tr><th scope="row">q8 · Largest two values per id6</th><td class=best>518</td><td>1,261</td><td>437</td></tr>
+                <tr><th scope="row">q9 · Squared correlation by id2 and id4</th><td class=best>85</td><td>312</td><td>53</td></tr>
+                <tr><th scope="row">q10 · Sum and count by all six keys</th><td class=best>902</td><td>2,311</td><td>761</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="groupby-10000000-10" data-cores="8">
+        <summary>Group-by · 10M rows · K=10 · 8 cores</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Group-by · 10M rows · K=10, 8 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Sum by id1</th><td class=best>5</td><td>67</td><td>4</td></tr>
+                <tr><th scope="row">q2 · Sum by id1 and id2</th><td class=best>8</td><td>64</td><td>5</td></tr>
+                <tr><th scope="row">q3 · Sum and mean by id3</th><td class=best>55</td><td>394</td><td>39</td></tr>
+                <tr><th scope="row">q4 · Means by id4</th><td class=best>13</td><td>142</td><td>11</td></tr>
+                <tr><th scope="row">q5 · Sums by id6</th><td class=best>68</td><td>143</td><td>58</td></tr>
+                <tr><th scope="row">q6 · Median and SD by id4 and id5</th><td class=best>42</td><td>318</td><td>40</td></tr>
+                <tr><th scope="row">q7 · Max minus min by id3</th><td class=best>115</td><td>1,745</td><td>40</td></tr>
+                <tr><th scope="row">q8 · Largest two values per id6</th><td class=best>191</td><td>366</td><td>164</td></tr>
+                <tr><th scope="row">q9 · Squared correlation by id2 and id4</th><td class=best>27</td><td>192</td><td>15</td></tr>
+                <tr><th scope="row">q10 · Sum and count by all six keys</th><td class=best>371</td><td>1,348</td><td>220</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="groupby-10000000-2" data-cores="1">
+        <summary>Group-by · 10M rows · K=2 · 1 core</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Group-by · 10M rows · K=2, 1 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Sum by id1</th><td class=best>19</td><td>167</td><td>17</td></tr>
+                <tr><th scope="row">q2 · Sum by id1 and id2</th><td class=best>21</td><td>238</td><td>19</td></tr>
+                <tr><th scope="row">q3 · Sum and mean by id3</th><td class=best>325</td><td>779</td><td>223</td></tr>
+                <tr><th scope="row">q4 · Means by id4</th><td class=best>58</td><td>380</td><td>56</td></tr>
+                <tr><th scope="row">q5 · Sums by id6</th><td class=best>445</td><td>712</td><td>411</td></tr>
+                <tr><th scope="row">q6 · Median and SD by id4 and id5</th><td class=best>174</td><td>337</td><td>173</td></tr>
+                <tr><th scope="row">q7 · Max minus min by id3</th><td class=best>624</td><td>6,197</td><td>294</td></tr>
+                <tr><th scope="row">q8 · Largest two values per id6</th><td class=best>1,169</td><td>1,639</td><td>949</td></tr>
+                <tr><th scope="row">q9 · Squared correlation by id2 and id4</th><td class=best>97</td><td>260</td><td>59</td></tr>
+                <tr><th scope="row">q10 · Sum and count by all six keys</th><td class=best>937</td><td>2,566</td><td>753</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="groupby-10000000-2" data-cores="8">
+        <summary>Group-by · 10M rows · K=2 · 8 cores</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Group-by · 10M rows · K=2, 8 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Sum by id1</th><td class=best>9</td><td>76</td><td>7</td></tr>
+                <tr><th scope="row">q2 · Sum by id1 and id2</th><td class=best>9</td><td>82</td><td>5</td></tr>
+                <tr><th scope="row">q3 · Sum and mean by id3</th><td class=best>126</td><td>1,310</td><td>71</td></tr>
+                <tr><th scope="row">q4 · Means by id4</th><td class=best>15</td><td>154</td><td>13</td></tr>
+                <tr><th scope="row">q5 · Sums by id6</th><td class=best>141</td><td>483</td><td>113</td></tr>
+                <tr><th scope="row">q6 · Median and SD by id4 and id5</th><td class=best>75</td><td>231</td><td>69</td></tr>
+                <tr><th scope="row">q7 · Max minus min by id3</th><td class=best>388</td><td>6,998</td><td>72</td></tr>
+                <tr><th scope="row">q8 · Largest two values per id6</th><td class=best>343</td><td>938</td><td>266</td></tr>
+                <tr><th scope="row">q9 · Squared correlation by id2 and id4</th><td class=best>46</td><td>160</td><td>26</td></tr>
+                <tr><th scope="row">q10 · Sum and count by all six keys</th><td class=best>400</td><td>2,057</td><td>222</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="join-1000000-0" data-cores="1">
+        <summary>Join · 1M rows · 1 core</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Join · 1M rows, 1 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Small inner join</th><td>38</td><td>38</td><td>9</td></tr>
+                <tr><th scope="row">q2 · Medium inner join on integer key</th><td class=best>45</td><td>50</td><td>11</td></tr>
+                <tr><th scope="row">q3 · Medium left join</th><td class=best>41</td><td>86</td><td>14</td></tr>
+                <tr><th scope="row">q4 · Medium inner join on string key</th><td>66</td><td class=best>53</td><td>11</td></tr>
+                <tr><th scope="row">q5 · Large inner join</th><td class=best>119</td><td>151</td><td>67</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="join-1000000-0" data-cores="8">
+        <summary>Join · 1M rows · 8 cores</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Join · 1M rows, 8 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Small inner join</th><td class=best>21</td><td>38</td><td>3</td></tr>
+                <tr><th scope="row">q2 · Medium inner join on integer key</th><td class=best>25</td><td>46</td><td>4</td></tr>
+                <tr><th scope="row">q3 · Medium left join</th><td class=best>27</td><td>48</td><td>3</td></tr>
+                <tr><th scope="row">q4 · Medium inner join on string key</th><td class=best>32</td><td>49</td><td>5</td></tr>
+                <tr><th scope="row">q5 · Large inner join</th><td class=best>59</td><td>114</td><td>30</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="join-10000000-0" data-cores="1">
+        <summary>Join · 10M rows · 1 core</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Join · 10M rows, 1 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Small inner join</th><td class=best>340</td><td>390</td><td>99</td></tr>
+                <tr><th scope="row">q2 · Medium inner join on integer key</th><td class=best>394</td><td>554</td><td>116</td></tr>
+                <tr><th scope="row">q3 · Medium left join</th><td class=best>347</td><td>906</td><td>98</td></tr>
+                <tr><th scope="row">q4 · Medium inner join on string key</th><td>590</td><td class=best>555</td><td>114</td></tr>
+                <tr><th scope="row">q5 · Large inner join</th><td class=best>1,466</td><td>2,653</td><td>594</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card result" data-dataset="join-10000000-0" data-cores="8">
+        <summary>Join · 10M rows · 8 cores</summary>
+        <div class="bench-wrap" tabindex="0" role="region" aria-label="Join · 10M rows, 8 cores, query times">
+          <table class="bench">
+            <thead><tr><th scope="col">Query</th><th scope="col">Ribex</th><th scope="col">data.table</th><th scope="col">Native Ibex</th></tr></thead>
+            <tbody>
+                <tr><th scope="row">q1 · Small inner join</th><td class=best>142</td><td>358</td><td>33</td></tr>
+                <tr><th scope="row">q2 · Medium inner join on integer key</th><td class=best>168</td><td>502</td><td>34</td></tr>
+                <tr><th scope="row">q3 · Medium left join</th><td class=best>189</td><td>527</td><td>20</td></tr>
+                <tr><th scope="row">q4 · Medium inner join on string key</th><td class=best>227</td><td>479</td><td>37</td></tr>
+                <tr><th scope="row">q5 · Large inner join</th><td class=best>465</td><td>1,700</td><td>191</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+  </section>
+
+  <section class="section" aria-labelledby="method">
+    <h2 id="method">Measurement method</h2>
+    <ul>
+      <li><strong>Setup.</strong> Local Intel Core i7-13700, with one hardware thread per physical core.
+        Release runtime at <code>bc2b0348</code>, R 4.5.2, dplyr 1.2.1, and data.table 1.17.0.</li>
+      <li><strong>Timing.</strong> Inputs were loaded and bound before timing. Each engine had the same
+        core budget. The table shows the fastest of five timed iterations after one warmup.</li>
+      <li><strong>Queries.</strong> Ribex ran with fallback set to error and collected full results back to R.
+        Group-by q8 uses <code>slice_max()</code> with <code>with_ties = FALSE</code> and <code>na_rm = TRUE</code>.
+        Standalone dplyr was not timed in this run.</li>
+      <li><strong>Inputs.</strong> The group-by fixtures are unsorted with zero NAs, with K=100 at 1M
+        rows and K=100, 10, and 2 at 10M. The smaller join fixture retains the first 1M probe rows,
+        preserves their matches, and scales the large lookup to 1M. Small and medium lookups stay
+        at 10 and 10,000 rows.</li>
+      <li><strong>Answer checks.</strong> Complete materialized answers were checked against data.table
+        in canonical row order, with a numeric tolerance of <code>1e-8</code>, outside timing.</li>
+    </ul>
+    <p><a href="https://github.com/bobjansen/Ibex/tree/main/benchmarking/h2o#ribex-size-and-core-comparison">Runner and reproduction commands</a></p>
+  </section>
+</main>
+<script>
+  const dataset = document.getElementById("dataset");
+  const cores = document.getElementById("cores");
+  const results = document.querySelectorAll(".result");
+  dataset.value = "groupby-10000000-100";
+  function showResult() {
+    for (const result of results) {
+      const match = result.dataset.dataset === dataset.value && result.dataset.cores === cores.value;
+      result.hidden = !match;
+      result.open = match;
+    }
+  }
+  dataset.addEventListener("change", showResult);
+  cores.addEventListener("change", showResult);
+  showResult();
+  document.getElementById("query-controls").hidden = false;
+</script>
+</body>
+</html>

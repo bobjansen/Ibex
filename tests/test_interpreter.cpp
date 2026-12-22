@@ -3345,6 +3345,30 @@ TEST_CASE("filter supports Date subtraction for lag day deltas") {
     REQUIRE((*ids)[1] == 4);
 }
 
+TEST_CASE("filter divides Int64 operands as Float64", "[filter][arithmetic]") {
+    runtime::Table table;
+    table.add_column("x", Column<std::int64_t>{1, 2, 3});
+    table.add_column("d", Column<std::int64_t>{2, 4, 0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    const auto kept = [&](const char* predicate) {
+        CAPTURE(predicate);
+        const auto query = "t[filter " + std::string(predicate) + "];";
+        auto ir = require_ir(query.c_str());
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE(result.has_value());
+        const auto& x = std::get<Column<std::int64_t>>(*result->find("x"));
+        return std::vector<std::int64_t>(x.begin(), x.end());
+    };
+    using Rows = std::vector<std::int64_t>;
+    CHECK(kept("x / 2 > 0") == Rows{1, 2, 3});
+    CHECK(kept("x / 2 == 1") == Rows{2});
+    CHECK(kept("x / d == 0.5") == Rows{1, 2});
+    CHECK(kept("1 < x / d") == Rows{3});
+    CHECK(kept("1 / x < 1") == Rows{2, 3});
+    CHECK(kept("x < 5 / 2") == Rows{1, 2});
+}
+
 TEST_CASE("Date arithmetic counts and moves whole days in every context", "[expr][date]") {
     const auto day = [](unsigned d) { return date_from_ymd(2024, 1, d); };
     runtime::Table table;

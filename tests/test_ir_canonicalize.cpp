@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -619,6 +620,30 @@ TEST_CASE("canonicalize R17: arithmetic on literals folds", "[ir][canonicalize]"
     const auto* lit = std::get_if<ir::Literal>(&cmp->right->node);
     REQUIRE(lit != nullptr);
     REQUIRE(std::get<std::int64_t>(lit->value) == 5);
+}
+
+TEST_CASE("canonicalize R17: dividing integer literals folds to a Float64", "[ir][canonicalize]") {
+    const auto fold = [](std::int64_t l, std::int64_t r) {
+        auto div = fexpr({.node = ir::BinaryExpr{
+                              .op = ir::ArithmeticOp::Div, .left = ilit(l), .right = ilit(r)}});
+        auto pred =
+            fexpr({.node = ir::CompareExpr{
+                       .op = ir::CompareOp::Lt, .left = col_ref("c"), .right = std::move(div)}});
+        auto out = ir::canonicalize(
+            with_child(make_filter_with({1}, std::move(pred)), make_scan({2}, "t")));
+        REQUIRE(out->kind() == ir::NodeKind::Filter);
+        const auto& f = static_cast<const ir::FilterNode&>(*out);
+        const auto* cmp = std::get_if<ir::CompareExpr>(&f.predicate().node);
+        REQUIRE(cmp != nullptr);
+        const auto* lit = std::get_if<ir::Literal>(&cmp->right->node);
+        REQUIRE(lit != nullptr);
+        REQUIRE(std::holds_alternative<double>(lit->value));
+        return std::get<double>(lit->value);
+    };
+    CHECK(fold(5, 2) == 2.5);
+    CHECK(fold(6, 2) == 3.0);
+    CHECK(fold(-1, 2) == -0.5);
+    CHECK(fold(1, 0) == std::numeric_limits<double>::infinity());
 }
 
 TEST_CASE("canonicalize R16: Head(Order(x)) fuses to TopK(First)", "[ir][canonicalize]") {

@@ -298,10 +298,8 @@ auto fold_arith(ArithmeticOp op, const Literal& l, const Literal& r) -> std::opt
             case ArithmeticOp::Mul:
                 return Literal{.value = *li * *ri, .duration = duration};
             case ArithmeticOp::Div:
-                if (*ri == 0) {
-                    return std::nullopt;
-                }
-                return Literal{.value = *li / *ri};
+                // `/` is Float64 whatever its operands (SPEC 3.1).
+                return Literal{.value = static_cast<double>(*li) / static_cast<double>(*ri)};
             case ArithmeticOp::Mod:
                 if (*ri == 0) {
                     return std::nullopt;

@@ -1,0 +1,14 @@
+// `/` is a Float64 in a filter as everywhere else, whether its operands are
+// Int64 literals (5 / 2 is 2.5 and keeps x = 2), columns or both; a zero
+// divisor gives an infinity.
+let t = Table { x = [1, 2, 3], y = [0.5, 2.5, 3.0], d = [2, 4, 0] };
+rbind(
+    t[filter x < 5 / 2],
+    t[filter y == 5 / 2],
+    t[filter x < 7 / 0],
+    t[filter 1 / 2 > 0],
+    t[filter x / 2 > 0],
+    t[filter x / d == 0.5],
+    t[filter 1 < x / d],
+    t[filter 1 / x < 1]
+)[select { x, y, half = 1 / 2 }];

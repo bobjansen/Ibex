@@ -1634,8 +1634,9 @@ namespace {
 
 template <ir::ArithmeticOp Op, typename L, typename R>
 
-auto arith_eval(L lhs, R rhs) -> std::common_type_t<L, R> {
-    using Out = std::common_type_t<L, R>;
+/// `/` is a double whatever its operands; the others keep their common type.
+auto arith_eval(L lhs, R rhs) {
+    using Out = std::conditional_t<Op == ir::ArithmeticOp::Div, double, std::common_type_t<L, R>>;
     const Out l = static_cast<Out>(lhs);
     const Out r = static_cast<Out>(rhs);
     if constexpr (Op == ir::ArithmeticOp::Add) {
@@ -1645,11 +1646,7 @@ auto arith_eval(L lhs, R rhs) -> std::common_type_t<L, R> {
     } else if constexpr (Op == ir::ArithmeticOp::Mul) {
         return l * r;
     } else if constexpr (Op == ir::ArithmeticOp::Div) {
-        if constexpr (std::is_integral_v<Out>) {
-            return safe_idiv<Out>(l, r);
-        } else {
-            return l / r;
-        }
+        return l / r;
     } else {
         if constexpr (std::is_integral_v<Out>) {
             return safe_imod<Out>(l, r);

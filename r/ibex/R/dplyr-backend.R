@@ -831,13 +831,18 @@ ibex_translate_default <- function(default, type, env, state, expr) {
     if (length(scalar) != 1L || is.object(scalar)) {
         ibex_unsupported("The default must be a scalar of the input type.", expr)
     }
+    # As in dplyr, a number or a logical takes the type of the input if it keeps
+    # its value: `0` is a default for an integer, and `2.5` is not.
+    target <- switch(type, Int64 = "integer", Float64 = "double", Bool = "logical", NULL)
+    if (!is.null(target) && typeof(scalar) %in% c("logical", "integer", "double")) {
+        cast <- suppressWarnings(as.vector(scalar, target))
+        if (is.na(scalar) || (!is.na(cast) && cast == scalar)) scalar <- cast
+    }
+    if (type == "Float64" && is.nan(scalar)) return("0.0 / 0.0")
     if (is.na(scalar)) {
-        if (!is.nan(scalar) && typeof(scalar) %in% c("logical", switch(
-            type, Int64 = "integer", Float64 = c("integer", "double"),
-            Bool = "logical", String = "character"
-        ))) return("null")
+        if (!is.nan(scalar) && typeof(scalar) %in%
+            c("logical", target, if (type == "String") "character")) return("null")
     } else {
-        if (type == "Float64" && is.integer(scalar)) scalar <- as.double(scalar)
         capture <- ibex_capture_scalar(state, scalar, expr)
         if (identical(capture$type, type)) return(capture$code)
     }

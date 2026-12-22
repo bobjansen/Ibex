@@ -1589,6 +1589,38 @@ test_that("a value computed from a present capture is known to be present", {
     expect_error(dplyr::summarise(dplyr::mutate(lazy, a = k + none), a = sum(a)), "nullable")
 })
 
+test_that("a default takes the type of the input where it keeps its value", {
+    df <- data.frame(i = c(1L, NA, 3L), x = c(1.5, NA, 3), b = c(TRUE, NA, FALSE), s = c("a", "b", NA),
+                     g = c(1, 1, 2))
+    lazy <- ibex_tbl(df, fallback = "error")
+    zero <- 0
+    missing <- NA_real_
+    same <- function(verbs) {
+        actual <- as.data.frame(dplyr::collect(verbs(lazy)))
+        expect_equal(actual, as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = dplyr::lag(i, default = 0), c = dplyr::lead(i, default = -1),
+                                   d = dplyr::lag(i, 2, default = zero), e = dplyr::lead(i, default = TRUE),
+                                   f = dplyr::lag(i, default = missing), h = dplyr::lag(i, default = NaN)))
+    same(function(t) dplyr::mutate(t, a = dplyr::lag(x, default = 0L), c = dplyr::lead(x, default = TRUE),
+                                   d = dplyr::lag(b, default = 0), e = dplyr::lead(b, default = 1L)))
+    same(function(t) dplyr::mutate(t, a = dplyr::lag(i, default = 0), c = i - dplyr::lead(i, default = 9), .by = g))
+    same(function(t) dplyr::mutate(t, a = dplyr::lag(i, default = 0, order_by = x)))
+    nan <- function(t) dplyr::mutate(t, a = dplyr::lag(x, default = NaN), c = dplyr::lead(x, 2, default = 0 / 0))
+    same(nan)
+    expect_identical(lapply(dplyr::collect(nan(lazy)), is.nan), lapply(nan(df), is.nan))
+    none <- function(t) dplyr::summarise(dplyr::filter(t, g > 5), a = dplyr::first(i, default = 0, na_rm = TRUE),
+                                         c = dplyr::last(b, default = 1, na_rm = TRUE))
+    expect_equal(as.data.frame(dplyr::collect(none(lazy))), as.data.frame(none(df)))
+    # dplyr has no answer for these either.
+    for (default in list(2.5, 3e9, Inf, "a")) {
+        expect_error(dplyr::mutate(df, a = dplyr::lag(i, default = !!default)))
+        expect_error(dplyr::mutate(lazy, a = dplyr::lag(i, default = !!default)), "scalar of the input type")
+    }
+    expect_error(dplyr::mutate(lazy, a = dplyr::lag(b, default = 2)), "scalar of the input type")
+    expect_error(dplyr::mutate(lazy, a = dplyr::lag(s, default = 1)), "scalar of the input type")
+})
+
 test_that("a captured NA is a null of its type", {
     df <- data.frame(i = c(1L, NA, 3L), x = c(1.5, NaN, NA), s = c("a", NA, "c"),
                      f = factor(c("u", "v", NA)), flag = c(TRUE, FALSE, NA),

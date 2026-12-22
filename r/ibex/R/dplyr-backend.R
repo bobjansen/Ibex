@@ -955,6 +955,29 @@ ibex_arithmetic_operand <- function(value, expr) {
     value
 }
 
+# `left %% right`. R's remainder takes the divisor's sign, where the core's `%`
+# takes the dividend's.
+ibex_translate_modulo <- function(left, right, state) {
+    result <- function(code, type, nullable) {
+        ibex_expr_result(code, type, nullable, left$aggregate || right$aggregate,
+                         c(left$refs, right$refs), left$rank || right$rank,
+                         left$ordered || right$ordered)
+    }
+    nullable <- left$nullable || right$nullable
+    if (left$type == "Int64" && right$type == "Int64") {
+        # A zero divisor gives NA, which only a captured divisor rules out.
+        captured <- is.list(right$code) && identical(right$code$kind, "capture")
+        total <- captured && state$scalars[[right$code$id]] != 0
+        return(result(ibex_call("floormod", list(left$code, right$code)), "Int64",
+                      nullable || !total))
+    }
+    remainder <- ibex_fragment("(", left$code, " % ", right$code, ")")
+    code <- ibex_fragment("(case { (", remainder, " != 0.0) && ((", remainder, " < 0.0) != (",
+                          right$code, " < 0)) => ", remainder, " + ", right$code,
+                          ", else => ", remainder, " })")
+    result(code, "Float64", nullable)
+}
+
 # The number of days in `date + days` or `date - days`. R writes `date + 1` with
 # a double, so a captured whole number becomes the integer the core requires.
 ibex_day_count <- function(value, state, expr) {
@@ -1099,11 +1122,12 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                 ibex_unsupported("Native date arithmetic only adds or subtracts days.", expr)
             }
         }
+        if (operator == "%%") return(ibex_translate_modulo(left, right, state))
         if (isTRUE(state$null_float_comparison) && comparison) {
             left <- ibex_null_nan_operand(left)
             right <- ibex_null_nan_operand(right)
         }
-        rendered <- switch(operator, "%%" = "%", "&" = "&&", "|" = "||", operator)
+        rendered <- switch(operator, "&" = "&&", "|" = "||", operator)
         type <- if (operator %in% c("==", "!=", "<", "<=", ">", ">=", "&", "|")) "Bool" else if (length(dates) == 2L) "Int64" else if (length(dates)) "Date" else if (operator == "/" || "Float64" %in% c(left$type, right$type)) "Float64" else left$type
         return(ibex_expr_result(ibex_fragment("(", left$code, " ", rendered, " ", right$code, ")"), type, left$nullable || right$nullable, left$aggregate || right$aggregate, c(left$refs, right$refs), left$rank || right$rank, left$ordered || right$ordered))
     }

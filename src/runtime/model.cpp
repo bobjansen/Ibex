@@ -638,8 +638,15 @@ auto promote_numeric_scalar(const ScalarValue& value) -> std::optional<double> {
 auto eval_model_param_scalar(const ir::Expr& expr, const ScalarRegistry* scalars)
     -> std::expected<ScalarValue, std::string> {
     if (const auto* lit = std::get_if<ir::Literal>(&expr.node)) {
-        return std::visit([](const auto& value) -> ScalarValue { return ScalarValue{value}; },
-                          lit->value);
+        return std::visit(
+            [](const auto& value) -> std::expected<ScalarValue, std::string> {
+                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, ir::ValueListPtr>) {
+                    return std::unexpected("a list of values is not a model parameter");
+                } else {
+                    return ScalarValue{value};
+                }
+            },
+            lit->value);
     }
 
     if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {

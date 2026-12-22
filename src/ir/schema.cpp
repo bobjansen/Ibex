@@ -17,6 +17,7 @@
 #include <expected>
 #include <optional>
 #include <robin_hood.h>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -108,6 +109,8 @@ auto literal_type(const Literal& lit) -> ColumnType {
                         return ColumnType::Decimal;
                 }
                 return ColumnType::Int64;
+            } else if constexpr (std::is_same_v<T, ValueListPtr>) {
+                throw std::logic_error("a list of values has no scalar type");
             } else {
                 static_assert(std::is_same_v<T, Timestamp>);
                 return ColumnType::Timestamp;
@@ -925,6 +928,8 @@ auto extern_call_site_key(const std::string& callee, const std::vector<Expr>& ar
                     key += "n" + std::to_string(static_cast<int>(value.kind)) + "_" +
                            std::to_string(value.decimal.precision) + "_" +
                            std::to_string(value.decimal.scale);
+                } else if constexpr (std::is_same_v<T, ValueListPtr>) {
+                    throw std::logic_error("a list of values is not an extern argument");
                 } else {
                     key += "t" + std::to_string(value.nanos);
                 }

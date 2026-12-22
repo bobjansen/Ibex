@@ -408,6 +408,11 @@ auto expr_equal(const Expr& a, const Expr& b) -> bool {
                 return lhs.name == rhs.name && lhs.source == rhs.source &&
                        lhs.lexical == rhs.lexical && lhs.side == rhs.side;
             } else if constexpr (std::is_same_v<T, Literal>) {
+                const auto* list = std::get_if<ValueListPtr>(&lhs.value);
+                const auto* other = std::get_if<ValueListPtr>(&rhs.value);
+                if (list != nullptr && other != nullptr) {
+                    return *list == *other || **list == **other;
+                }
                 return lhs.value == rhs.value && lhs.duration == rhs.duration;
             } else if constexpr (std::is_same_v<T, CompareExpr>) {
                 return lhs.op == rhs.op && lhs.float_comparison == rhs.float_comparison &&

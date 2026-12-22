@@ -1631,7 +1631,9 @@ TEST_CASE("internal NaN comparison policy survives lowering and code generation"
           "[codegen][nan-high]") {
     auto parsed = parser::parse(R"(
         let t = Table { x = [0.0, 1.0] };
-        t[filter __ibex_nan_high_ge(x, 0.0)][select y = __ibex_nan_high_eq(x, x)];
+        t[filter __ibex_nan_high_ge(x, 0.0)][select {
+            y = __ibex_nan_high_eq(x, x), z = __ibex_nan_high_in(x, [1.0])
+        }];
     )");
     REQUIRE(parsed.has_value());
     auto lowered = parser::lower(*parsed);
@@ -1640,7 +1642,9 @@ TEST_CASE("internal NaN comparison policy survives lowering and code generation"
     const std::string policy = "ibex::ir::FloatComparison::NaNsEqualAndGreatest";
     const auto first = out.find(policy);
     REQUIRE(first != std::string::npos);
-    CHECK(out.find(policy, first + policy.size()) != std::string::npos);
+    const auto second = out.find(policy, first + policy.size());
+    REQUIRE(second != std::string::npos);
+    CHECK(out.find(policy, second + policy.size()) != std::string::npos);
     CHECK_FALSE(contains(out, "__ibex_nan_high_"));
 }
 

@@ -1,0 +1,17 @@
+Table {
+    n = [1, 2, 3, 4],
+    of_ids = [true, false, null, true],
+    of_reals = [false, true, null, true],
+    of_ints = [true, false, null, true],
+    of_bools = [true, false, true, null],
+    of_exact = [true, false, false, true],
+    of_whole = [false, true, false, false],
+    of_text = [true, false, null, true],
+    of_days = [false, true, false, null],
+    of_times = [false, false, false, true],
+    of_none = [false, false, null, false],
+    of_nan = [false, true, true, true],
+    of_sum = [true, false, null, true],
+    kept = [null, true, null, true],
+    of_total = [true, null, null, null]
+};

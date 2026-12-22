@@ -4204,9 +4204,12 @@ TEST_CASE("E2E: a long list of equalities matches like a short one", "[e2e][filt
         const std::int64_t first = count == 4'000 ? -1000 : -8;
         for (const auto& test : cases) {
             std::string list;
+            std::string values;
             for (std::int64_t k = 0; k < count; ++k) {
                 list += (k == 0 ? "" : " || ") + test.column + " == " + test.value(first + 2 * k);
+                values += (k == 0 ? "" : ", ") + test.value(first + 2 * k);
             }
+            const std::string member = "is_in(" + test.column + ", [" + values + "])";
             std::size_t expected = 0;
             std::size_t missing = 0;
             for (std::int64_t row = 0; row < kRows; ++row) {
@@ -4221,8 +4224,45 @@ TEST_CASE("E2E: a long list of equalities matches like a short one", "[e2e][filt
             CHECK(run("t[filter " + list + "];", tables).rows() == expected);
             CHECK(run("t[filter !(" + list + ")];", tables).rows() ==
                   static_cast<std::size_t>(kRows) - expected - missing);
+            CHECK(run("t[filter " + member + "];", tables).rows() == expected);
+            CHECK(run("t[filter !" + member + "];", tables).rows() ==
+                  static_cast<std::size_t>(kRows) - expected - missing);
+            // Computed, the value has no column to be looked up from.
+            CHECK(run("t[update { m = " + member + " }][filter m];", tables).rows() == expected);
         }
     }
+}
+
+TEST_CASE("E2E: is_in says what is wrong with its list", "[e2e][filter]") {
+    runtime::Table table;
+    table.add_column("i", Column<std::int64_t>{1, 2});
+    Column<Categorical> c;
+    c.push_back("a");
+    c.push_back("b");
+    table.add_column("c", std::move(c));
+    const runtime::TableRegistry tables{{"t", table}};
+    CHECK(run("t[filter is_in(c, [\"b\", \"z\"])];", tables).rows() == 1);
+    CHECK(run("t[filter is_in(i, [])];", tables).rows() == 0);
+    CHECK(run("t[filter !is_in(i, [])];", tables).rows() == 2);
+
+    const auto refused = [](const std::string& list) -> std::string {
+        auto parsed = parser::parse("t[filter is_in(i, " + list + ")];");
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE_FALSE(lowered.has_value());
+        return lowered.error().message;
+    };
+    CHECK(refused("[1, null]").contains("cannot hold a null"));
+    CHECK(refused("[1, 2.5]").contains("must all be of one type"));
+    CHECK(refused("[1m]").contains("a duration"));
+    CHECK(refused("[i]").contains("must be a literal"));
+    CHECK(refused("i").contains("the name of a Series"));
+
+    auto wrong = parser::lower(*parser::parse("t[filter is_in(i, [\"a\"])];"));
+    REQUIRE(wrong.has_value());
+    const auto result = runtime::interpret(*wrong.value(), tables);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().contains("another type"));
 }
 
 TEST_CASE("E2E: a long condition over a join is pushed down whole", "[e2e][filter][join]") {

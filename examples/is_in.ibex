@@ -1,0 +1,30 @@
+// ─────────────────────────────────────────────────────────────────────────────
+//  Membership with is_in(value, list)
+//
+//  is_in(x, [a, b, c]) means x == a || x == b || x == c, looked up in one pass
+//  however long the list is. The list is a list literal or the name of a Series.
+// ─────────────────────────────────────────────────────────────────────────────
+
+let trades = Table {
+    symbol = ["AAPL", "MSFT", "GOOG", "AAPL", null, "TSLA"],
+    day    = [date"2024-01-02", date"2024-01-02", date"2024-01-03",
+              date"2024-01-04", date"2024-01-04", date"2024-01-05"],
+    qty    = [10, 20, 30, 40, 50, 60]
+};
+
+print("two symbols:");
+trades[filter is_in(symbol, ["AAPL", "TSLA"])];
+
+// A null is in no list and out of no list: the row is dropped both ways.
+print("every other symbol:");
+trades[filter !is_in(symbol, ["AAPL", "TSLA"])];
+
+print("a named list:");
+let holidays = [date"2024-01-01", date"2024-01-04"];
+trades[filter !is_in(day, holidays)];
+
+print("a computed value, and the answer as a column:");
+trades[update { round_lot = is_in(qty % 100, [0, 20, 40, 60]), tech = is_in(symbol, ["MSFT", "GOOG"]) }];
+
+print("combined with other conditions:");
+trades[filter is_in(symbol, ["AAPL", "MSFT"]) && qty > 10, select { symbol, qty }];

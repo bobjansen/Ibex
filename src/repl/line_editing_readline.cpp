@@ -86,6 +86,7 @@ constexpr auto kCompletionBuiltins = std::to_array<std::string_view>({
     "floor",
     "first",
     "get",
+    "is_in",
     "is_nan",
     "is_not_null",
     "is_null",

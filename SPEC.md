@@ -5053,6 +5053,7 @@ extern implementations. The recommended path for custom scalar logic is
 | `floordiv(a, b)` | `(Int64, Int64) -> Int64` (integer division rounding toward −∞; see below) |
 | `floormod(a, b)` | `(Int64, Int64) -> Int64` (remainder with the divisor's sign; see below) |
 | `is_nan(x)`     | `Float64 -> Bool`                  |
+| `is_in(x, list)` | `(T, Series<T>) -> Bool` (membership in a list, see below) |
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
 | `strip_chars(s[, chars])`, `strip_chars_start`, `strip_chars_end` | `String` result. Trim Unicode White_Space or a supplied set of code points from both ends, the start, or the end. An empty set preserves the input. |
 | `from_code_point(n)` | `Int -> String`. Encode one Unicode scalar value as UTF-8. Surrogates and out-of-range integers raise an error. |
@@ -5091,6 +5092,25 @@ operator, with `false < true` — `(a > 1) != (b > 1)` or `flag == true`.
 `is_null`/`is_not_null`/`coalesce` are null-aware: they read
 the value's null bit rather than its (ignored) payload, so `coalesce(x, 0.0)`
 replaces nulls and `is_null(x)` is never itself null.
+
+**Membership.** `is_in(x, list)` is `x == a || x == b || ...` over the values of
+`list`, looked up in one pass however long the list is:
+
+```
+let holidays = [date"2024-01-01", date"2024-12-25"];
+trades[filter is_in(symbol, ["AAPL", "MSFT"]) && !is_in(day, holidays)];
+trades[update { round_lot = is_in(qty % 100, [0, 50]) }];
+```
+
+- `list` is a list literal or the name of a `Series` binding, never a column.
+  Its values are of one type; it may be empty, and then holds nothing. A null in
+  it is an error: `is_in(x, [1]) || is_null(x)` accepts one.
+- `x` is any expression, and is compared as `==` compares: `Int64` with
+  `Float64` as floats, `Decimal` with `Decimal`, `Int64` or a float literal
+  exactly, `NaN` equal to nothing. A list of another type is an error.
+- The result is null where `x` is, whatever the list holds, so a filter drops
+  such a row under `is_in` and `!is_in` alike.
+- Like `is_null(x)`, it is an expression of a clause, not a statement.
 
 **Null behaviour.** Every scalar function in the table above propagates null —
 a null argument yields a null result (`abs(null)` is null, `is_nan(null)` is

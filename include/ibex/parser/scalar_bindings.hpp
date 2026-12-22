@@ -455,6 +455,7 @@ struct ScalarBindingSet {
         }
         // Rebound: a scalar again only if classified one below.
         scalar_names.erase(let_stmt->name);
+        lower_ctx.series_lets.erase(let_stmt->name);
 
         // Stream lets are never scalar; let the full lowering phase validate them.
         if (std::holds_alternative<StreamExpr>(let_stmt->value->node)) {
@@ -490,8 +491,9 @@ struct ScalarBindingSet {
         }
 
         // `let xs = [...]`: a list, not a scalar. The lowerer resolves it where it
-        // is used (a `Series<T>` extern argument, a `map` binding).
-        if (std::holds_alternative<ArrayLiteralExpr>(let_stmt->value->node)) {
+        // is used (a `Series<T>` extern argument, a `map` binding, `is_in`).
+        if (const auto* list = std::get_if<ArrayLiteralExpr>(&let_stmt->value->node)) {
+            lower_ctx.series_lets.insert_or_assign(let_stmt->name, list);
             continue;
         }
 

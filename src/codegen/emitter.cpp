@@ -126,6 +126,48 @@ auto format_double(double v) -> std::string {
     return s;
 }
 
+/// The list of an `is_in`, as `ops::filter_list` takes it.
+auto value_list_cpp(const ir::ValueList& list) -> std::string {
+    return std::visit(
+        []<typename T>(const std::vector<T>& values) {
+            std::string out;
+            const auto each = [&](const std::string& type, const auto& cpp) {
+                out = "ibex::ops::filter_list({std::vector<" + type + ">{";
+                bool first = true;
+                for (const auto& value : values) {
+                    out += (first ? "" : ", ") + cpp(value);
+                    first = false;
+                }
+                out += "}})";
+            };
+            if constexpr (std::is_same_v<T, std::int64_t>) {
+                each("std::int64_t",
+                     [](std::int64_t v) { return "std::int64_t{" + std::to_string(v) + "}"; });
+            } else if constexpr (std::is_same_v<T, double>) {
+                each("double", [](double v) { return format_double(v); });
+            } else if constexpr (std::is_same_v<T, bool>) {
+                each("bool", [](bool v) { return std::string(v ? "true" : "false"); });
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                each("std::string",
+                     [](const std::string& v) { return "\"" + escape_string(v) + "\""; });
+            } else if constexpr (std::is_same_v<T, Date>) {
+                each("ibex::Date", [](Date v) {
+                    return "ibex::Date{std::int32_t{" + std::to_string(v.days) + "}}";
+                });
+            } else if constexpr (std::is_same_v<T, DecimalValue>) {
+                each("ibex::DecimalValue",
+                     [](const DecimalValue& v) { return decimal_value_cpp(v); });
+            } else {
+                static_assert(std::is_same_v<T, Timestamp>);
+                each("ibex::Timestamp", [](Timestamp v) {
+                    return "ibex::Timestamp{std::int64_t{" + std::to_string(v.nanos) + "}}";
+                });
+            }
+            return out;
+        },
+        list.values);
+}
+
 auto duration_literal_cpp(const ir::Literal& literal) -> std::string {
     return "ibex::ops::duration_lit(std::int64_t{" +
            std::to_string(std::get<std::int64_t>(literal.value)) + "})";
@@ -1514,6 +1556,9 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                                 // Unreachable: lowering fills a NULL hole with a placeholder.
                                 throw std::runtime_error(
                                     "ibex_compile: NULL element in a column literal");
+                            } else if constexpr (std::is_same_v<T, ir::ValueListPtr>) {
+                                throw std::runtime_error(
+                                    "ibex_compile: a list in a column literal");
                             } else {
                                 static_assert(std::is_same_v<T, Timestamp>);
                                 return "ibex::Timestamp";
@@ -1579,6 +1624,9 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                                         // placeholder and clears its validity bit.
                                         throw std::runtime_error(
                                             "ibex_compile: NULL element in a column literal");
+                                    } else if constexpr (std::is_same_v<V, ir::ValueListPtr>) {
+                                        throw std::runtime_error(
+                                            "ibex_compile: a list in a column literal");
                                     } else {
                                         static_assert(std::is_same_v<V, Timestamp>);
                                         *out_ << "ibex::Timestamp{std::int64_t{"
@@ -2007,6 +2055,8 @@ auto Emitter::emit_filter_expr(const ir::Expr& expr) -> std::string {
                             return "ibex::ops::filter_decimal(" + decimal_value_cpp(v) + ")";
                         } else if constexpr (std::is_same_v<V, NullScalar>) {
                             return "ibex::ops::null_lit(" + null_scalar_cpp(v) + ")";
+                        } else if constexpr (std::is_same_v<V, ir::ValueListPtr>) {
+                            return value_list_cpp(*v);
                         } else {
                             static_assert(std::is_same_v<V, Timestamp>);
                             return "ibex::ops::filter_timestamp(ibex::Timestamp{std::int64_t{" +
@@ -2103,6 +2153,8 @@ auto Emitter::emit_expr(const ir::Expr& expr) -> std::string {
                             return "ibex::ops::decimal_lit(" + decimal_value_cpp(v) + ")";
                         } else if constexpr (std::is_same_v<V, NullScalar>) {
                             return "ibex::ops::null_lit(" + null_scalar_cpp(v) + ")";
+                        } else if constexpr (std::is_same_v<V, ir::ValueListPtr>) {
+                            return value_list_cpp(*v);
                         } else {
                             static_assert(std::is_same_v<V, Timestamp>);
                             return "ibex::ops::timestamp_lit(ibex::Timestamp{std::int64_t{" +
@@ -2227,6 +2279,8 @@ auto Emitter::emit_compare_op(ir::CompareOp op) -> std::string {
             return "Gt";
         case ir::CompareOp::Ge:
             return "Ge";
+        case ir::CompareOp::In:
+            return "In";
     }
     return "Eq";
 }
@@ -2358,6 +2412,8 @@ auto Emitter::emit_raw_expr(const ir::Expr& expr) -> std::string {
                         } else if constexpr (std::is_same_v<V, NullScalar>) {
                             // As in the REPL: an extern is never handed a NULL.
                             throw std::runtime_error("ibex_compile: null argument in extern call");
+                        } else if constexpr (std::is_same_v<V, ir::ValueListPtr>) {
+                            throw std::runtime_error("ibex_compile: a list in an extern call");
                         } else {
                             static_assert(std::is_same_v<V, Timestamp>);
                             return "ibex::Timestamp{std::int64_t{" + std::to_string(v.nanos) + "}}";

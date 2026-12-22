@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <robin_hood.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,6 +28,9 @@ namespace ibex::repl {
 /// check proves a column never null only where the declaration and the data
 /// agree (`ir::SchemaInfo::declared`); a table with no entry proves nothing.
 using DeclaredSchemas = std::map<std::string, std::shared_ptr<const ir::SchemaInfo>, std::less<>>;
+
+/// Series bindings by name: whole columns without nulls.
+using SeriesRegistry = robin_hood::unordered_map<std::string, runtime::ColumnValue>;
 
 /// Configuration for the REPL session.
 struct ReplConfig {
@@ -103,12 +107,13 @@ class ReplSession {
 
     /// How one `execute` call runs.
     struct ExecuteOptions {
-        /// Tables and scalars visible to this call only: bound under their
+        /// Tables, scalars and Series visible to this call only: bound under their
         /// names for its duration, shadowing any session binding of the same
         /// name, and removed again afterwards -- unless the call itself rebinds
         /// the name, in which case its binding stays.
         runtime::TableRegistry tables;
         runtime::ScalarRegistry scalars;
+        SeriesRegistry series;
         /// What the caller declares about `tables`, by name (see
         /// `DeclaredSchemas`): bound and removed with them.
         DeclaredSchemas declared;
@@ -140,9 +145,10 @@ class ReplSession {
     /// session's bindings without running it. Nullopt when it does not lower
     /// or the schema is not fully known. `scalars` are bindings the caller
     /// will pass to the call that runs it (they are not columns); their types,
-    /// and which of them are null, count towards the result.
+    /// and which of them are null, count towards the result. So is `series`.
     [[nodiscard]] auto infer_schema(std::string_view expression,
-                                    const runtime::ScalarRegistry& scalars = {}) const
+                                    const runtime::ScalarRegistry& scalars = {},
+                                    const SeriesRegistry& series = {}) const
         -> std::optional<ir::SchemaInfo>;
 
    private:

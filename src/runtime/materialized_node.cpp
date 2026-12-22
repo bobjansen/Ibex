@@ -34,6 +34,7 @@
 #include <optional>
 #include <robin_hood.h>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -1127,6 +1128,8 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                             // Lowering fills NULL holes with placeholders; a typed
                             // NULL here is a column of that type, all null.
                             return null_column(first_val, col.elements.size()).first;
+                        } else if constexpr (std::is_same_v<T, ir::ValueListPtr>) {
+                            throw std::logic_error("a list of values is not a cell");
                         } else {
                             Column<T> col_data;
                             col_data.reserve(col.elements.size());

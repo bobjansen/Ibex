@@ -302,6 +302,8 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 [[nodiscard]] auto filter_date(Date v) -> ir::Expr;
 [[nodiscard]] auto filter_timestamp(Timestamp v) -> ir::Expr;
 [[nodiscard]] auto filter_decimal(DecimalValue v) -> ir::Expr;
+/// The list on the right of a `CompareOp::In`.
+[[nodiscard]] auto filter_list(ir::ValueList values) -> ir::Expr;
 [[nodiscard]] auto filter_arith(ir::ArithmeticOp op, ir::Expr l, ir::Expr r) -> ir::Expr;
 [[nodiscard]] auto filter_call(std::string callee, std::vector<ir::Expr> args) -> ir::Expr;
 [[nodiscard]] auto filter_cmp(ir::CompareOp op, ir::Expr l, ir::Expr r,

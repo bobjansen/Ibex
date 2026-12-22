@@ -86,6 +86,8 @@ auto holds(ir::CompareOp op, A a, B b) -> bool {
             return a > b;
         case ir::CompareOp::Ge:
             return a >= b;
+        case ir::CompareOp::In:
+            break;
     }
     return false;
 }

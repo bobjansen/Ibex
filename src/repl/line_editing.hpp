@@ -25,7 +25,7 @@ namespace ibex::repl {
 
 using FunctionRegistry = robin_hood::unordered_map<std::string, parser::FunctionDecl>;
 using ExternDeclRegistry = robin_hood::unordered_map<std::string, parser::ExternDecl>;
-using ColumnRegistry = robin_hood::unordered_map<std::string, runtime::ColumnValue>;
+using ColumnRegistry = SeriesRegistry;
 using ModelRegistry = robin_hood::unordered_map<std::string, runtime::ModelResult>;
 using CompileTimeListRegistry = robin_hood::unordered_map<std::string, std::vector<std::string>>;
 using ImportRegistry = robin_hood::unordered_set<std::string>;

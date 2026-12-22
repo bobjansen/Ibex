@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <set>
@@ -911,6 +912,11 @@ auto filter_timestamp(Timestamp v) -> ir::Expr {
 }
 auto filter_decimal(DecimalValue v) -> ir::Expr {
     return lit_expr(v);
+}
+
+auto filter_list(ir::ValueList values) -> ir::Expr {
+    return ir::Expr{
+        .node = ir::Literal{.value = std::make_shared<const ir::ValueList>(std::move(values))}};
 }
 
 auto filter_arith(ir::ArithmeticOp op, ir::Expr l, ir::Expr r) -> ir::Expr {

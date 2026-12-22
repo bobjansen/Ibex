@@ -3197,7 +3197,7 @@ auto eval_aggregate_scalar(const ir::Expr& expr, const Table& input, const Scala
         [&](const auto& node) -> std::expected<ScalarValue, std::string> {
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, ir::Literal>) {
-                return std::visit([](const auto& v) -> ScalarValue { return v; }, node.value);
+                return scalar_from_literal(node);
             } else if constexpr (std::is_same_v<T, ir::ColumnRef>) {
                 if (scalars != nullptr) {
                     const auto it = scalars->find(node.name);

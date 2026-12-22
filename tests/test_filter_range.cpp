@@ -694,6 +694,8 @@ TEST_CASE("NaN-high comparisons preserve nulls and sliced operands",
                     case ir::CompareOp::Ge:
                         keep = x >= y;
                         break;
+                    case ir::CompareOp::In:
+                        break;
                 }
                 if (keep)
                     expected.push_back(static_cast<std::int64_t>(i));
@@ -895,6 +897,8 @@ TEST_CASE("categorical columns over one dictionary compare by code under a parti
                         break;
                     case ir::CompareOp::Ge:
                         keep = x >= y;
+                        break;
+                    case ir::CompareOp::In:
                         break;
                 }
                 if (keep) {

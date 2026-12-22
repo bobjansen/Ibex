@@ -99,6 +99,8 @@ auto holds(ir::CompareOp op, T value, T literal) -> bool {
             return value > literal;
         case ir::CompareOp::Ge:
             return value >= literal;
+        case ir::CompareOp::In:
+            break;
     }
     return true;
 }

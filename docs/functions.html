@@ -232,6 +232,7 @@
           <tr><td><code>regex_contains(s, pattern)</code>, <code>regex_replace(s, pattern, replacement[, limit])</code></td><td>Search or replace with RE2. Replacement defaults to the first match. A negative limit replaces all. Use <code>$1</code> for a capture.</td></tr>
           <tr><td><code>strip_chars(s[, chars])</code>, <code>strip_chars_start</code>, <code>strip_chars_end</code></td><td>Trim surrounding, leading, or trailing Unicode whitespace or a set of literal characters.</td></tr>
           <tr><td><code>contains_fragments(s, pattern)</code></td><td>Search anywhere for ordered literals. Each <code>.*</code> gap can span any characters except a line feed. All other characters are literal. A null argument yields null.</td></tr>
+          <tr><td><code>is_in(x, list)</code></td><td><code>Bool</code>: whether <code>x</code> equals a value of a list literal or a <code>Series</code>, as in <code>is_in(symbol, ["AAPL", "MSFT"])</code>. Fast for long lists. Null where <code>x</code> is; the list holds no nulls.</td></tr>
           <tr><td><code>like(s, pattern)</code></td><td><code>Bool</code>: SQL-LIKE match over the whole string. See below.</td></tr>
           <tr><td><code>length(s)</code></td><td><code>Int64</code>: Unicode code-point count.</td></tr>
           <tr><td><code>byte_length(s)</code></td><td><code>Int64</code>: UTF-8 byte count; use for wire/SQL compatibility.</td></tr>

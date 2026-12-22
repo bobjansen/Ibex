@@ -2211,6 +2211,10 @@ constexpr auto kBuiltinDocs = std::to_array<BuiltinDoc>({
      .summary =
          "Find literal fragments in order. A .* gap can span any characters except a line feed.",
      .example = "parts[filter contains_fragments(p_name, \"forest.*green\")]"},
+    {.name = "is_in",
+     .signature = "is_in(value, list) -> Bool",
+     .summary = "Whether the value equals one in a list literal or a Series. Null for a null.",
+     .example = R"(trades[filter is_in(symbol, ["AAPL", "MSFT"])])"},
     {.name = "like",
      .signature = "like(value, pattern) -> Bool",
      .summary = "SQL-LIKE match over the whole string: % is any run of characters, _ is one, "
@@ -3878,6 +3882,36 @@ auto eval_series_call(parser::CallExpr& call, runtime::TableRegistry& tables,
     return std::unexpected(call.callee + "(): not an aggregate");
 }
 
+/// The values of a Series binding, as `is_in` takes them.
+auto value_list_of(const runtime::ColumnValue& column) -> ir::ValueListPtr {
+    return std::visit(
+        []<typename Col>(const Col& values) {
+            ir::ValueList list;
+            const auto copy = [&]<typename T>(std::vector<T> held, const auto& value_at) {
+                held.reserve(values.size());
+                for (std::size_t i = 0; i < values.size(); ++i) {
+                    held.push_back(value_at(i));
+                }
+                list.values = std::move(held);
+            };
+            if constexpr (std::is_same_v<Col, Column<Categorical>> ||
+                          std::is_same_v<Col, Column<std::string>>) {
+                copy(std::vector<std::string>{},
+                     [&](std::size_t i) { return std::string(std::string_view{values[i]}); });
+            } else if constexpr (std::is_same_v<Col, Column<Decimal>>) {
+                copy(std::vector<DecimalValue>{}, [&](std::size_t i) {
+                    return DecimalValue{.units = values[i].units,
+                                        .type = runtime::decimal_type_of(values)};
+                });
+            } else {
+                copy(std::vector<typename Col::value_type>{},
+                     [&](std::size_t i) { return values[i]; });
+            }
+            return std::make_shared<const ir::ValueList>(std::move(list));
+        },
+        column);
+}
+
 /// What the lowerer needs to know about a session's bindings to lower one
 /// expression the way the REPL does: table externs and sinks, every in-scope
 /// name (so a bare name in a clause is not taken for a missing column), the
@@ -3889,6 +3923,10 @@ auto build_lower_context(const runtime::TableRegistry& tables, const LazyTableRe
                          const ExternDeclRegistry& extern_decls) -> parser::LowerContext {
     parser::LowerContext context;
     context.compile_time_lists = compile_time_lists;
+    context.series_values = [&columns](const std::string& name) -> ir::ValueListPtr {
+        const auto it = columns.find(name);
+        return it != columns.end() ? value_list_of(it->second) : nullptr;
+    };
     for (const auto& [name, decl] : extern_decls) {
         if (decl.return_type.kind == parser::Type::Kind::DataFrame ||
             decl.return_type.kind == parser::Type::Kind::TimeFrame) {
@@ -8523,7 +8561,7 @@ class CallBindings {
     CallBindings(runtime::TableRegistry& tables, LazyTableRegistry& lazy_tables,
                  runtime::ScalarRegistry& scalars, ColumnRegistry& columns,
                  runtime::TableRegistry call_tables, runtime::ScalarRegistry call_scalars,
-                 const DeclaredSchemas& call_declared)
+                 ColumnRegistry call_series, const DeclaredSchemas& call_declared)
         : tables_(&tables), lazy_tables_(&lazy_tables), scalars_(&scalars), columns_(&columns) {
         for (auto& [name, table] : call_tables) {
             shadow(name);
@@ -8538,6 +8576,11 @@ class CallBindings {
             shadow(name);
             bound_scalars_.emplace_back(name, value);
             scalars_->insert_or_assign(name, std::move(value));
+        }
+        for (auto& [name, values] : call_series) {
+            shadow(name);
+            bound_series_.emplace_back(name, identity(values));
+            columns_->insert_or_assign(name, std::move(values));
         }
     }
     CallBindings(const CallBindings&) = delete;
@@ -8573,6 +8616,13 @@ class CallBindings {
                 restore(name);
             }
         }
+        for (const auto& [name, values] : bound_series_) {
+            if (const auto it = columns_->find(name);
+                it != columns_->end() && identity(it->second) == values) {
+                columns_->erase(it);
+                restore(name);
+            }
+        }
     }
 
     struct Shadowed {
@@ -8588,6 +8638,21 @@ class CallBindings {
     static auto identity(const runtime::Table& table) -> const void* {
         return table.columns.empty() ? static_cast<const void*>(&table)
                                      : static_cast<const void*>(table.columns.front().column.get());
+    }
+
+    /// The storage of a Series, which moving it leaves in place.
+    static auto identity(const runtime::ColumnValue& values) -> const void* {
+        return std::visit(
+            []<typename Col>(const Col& column) -> const void* {
+                if constexpr (std::is_same_v<Col, Column<std::string>>) {
+                    return column.offsets_buffer_data();
+                } else if constexpr (std::is_same_v<Col, Column<Categorical>>) {
+                    return column.codes_buffer_data();
+                } else {
+                    return column.buffer_data();
+                }
+            },
+            values);
     }
 
     void shadow(const std::string& name) {
@@ -8644,6 +8709,7 @@ class CallBindings {
     ColumnRegistry* columns_;
     std::vector<std::pair<std::string, const void*>> bound_tables_;
     std::vector<std::pair<std::string, runtime::ScalarValue>> bound_scalars_;
+    std::vector<std::pair<std::string, const void*>> bound_series_;
     robin_hood::unordered_map<std::string, Shadowed> shadowed_;
 };
 
@@ -8687,7 +8753,8 @@ auto ReplSession::execute(std::string_view source, ExecuteOptions options) -> Ex
     const std::scoped_lock lock(execution_capture_mutex());
     const CallBindings call_bindings(impl_->tables, impl_->lazy_tables, impl_->scalars,
                                      impl_->columns, std::move(options.tables),
-                                     std::move(options.scalars), options.declared);
+                                     std::move(options.scalars), std::move(options.series),
+                                     options.declared);
     const RenderScope render(options.render, options.plan_table_expressions);
     StdoutCapture capture;
     active_execution_result() = &result;
@@ -8809,8 +8876,8 @@ auto ReplSession::table_binding(std::string_view name)
     return std::unexpected("session has no table binding named '" + key + "'");
 }
 
-auto ReplSession::infer_schema(std::string_view expression,
-                               const runtime::ScalarRegistry& scalars) const
+auto ReplSession::infer_schema(std::string_view expression, const runtime::ScalarRegistry& scalars,
+                               const SeriesRegistry& series) const
     -> std::optional<ir::SchemaInfo> {
     auto parsed = parser::parse(normalize_input(expression));
     if (!parsed.has_value() || parsed->statements.size() != 1) {
@@ -8826,6 +8893,14 @@ auto ReplSession::infer_schema(std::string_view expression,
     for (const auto& [name, value] : scalars) {
         context.lexical_names.insert(name);
     }
+    for (const auto& [name, values] : series) {
+        context.lexical_names.insert(name);
+    }
+    context.series_values = [&series, session = std::move(context.series_values)](
+                                const std::string& name) -> ir::ValueListPtr {
+        const auto it = series.find(name);
+        return it != series.end() ? value_list_of(it->second) : session(name);
+    };
     auto lowered = parser::lower_expr(*statement->expr, context);
     if (!lowered.has_value() || lowered.value() == nullptr) {
         return std::nullopt;

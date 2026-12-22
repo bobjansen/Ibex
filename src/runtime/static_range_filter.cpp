@@ -161,6 +161,8 @@ auto absorb_real(ir::CompareOp op, double x, DynamicScanFilter& filter) -> bool 
             return true;
         case ir::CompareOp::Ne:
             return false;
+        case ir::CompareOp::In:
+            return false;
     }
     return false;
 }
@@ -198,6 +200,8 @@ auto absorb(const Term& term, DynamicScanFilter& filter) -> bool {
             filter.min = filter.min.has_value() ? std::max(*filter.min, value) : value;
             return true;
         case ir::CompareOp::Ne:
+            return false;
+        case ir::CompareOp::In:
             return false;
     }
     return false;

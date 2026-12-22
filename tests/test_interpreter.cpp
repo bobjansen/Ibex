@@ -23811,6 +23811,8 @@ TEST_CASE("compute_mask: Date and Timestamp columns against literals", "[filter]
                 return lhs > rhs;
             case ir::CompareOp::Ge:
                 return lhs >= rhs;
+            case ir::CompareOp::In:
+                break;
         }
         return false;
     };

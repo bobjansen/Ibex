@@ -115,9 +115,27 @@ class ExprPtr {
     std::unique_ptr<Expr> ptr_;
 };
 
+/// The values of a list to match, all of one type and none of them null.
+struct ValueList {
+    std::variant<std::vector<std::int64_t>, std::vector<double>, std::vector<bool>,
+                 std::vector<std::string>, std::vector<Date>, std::vector<Timestamp>,
+                 std::vector<DecimalValue>>
+        values;
+
+    [[nodiscard]] auto size() const -> std::size_t {
+        return std::visit([](const auto& held) { return held.size(); }, values);
+    }
+    [[nodiscard]] auto operator==(const ValueList&) const -> bool = default;
+};
+
+/// Shared by the copies of an expression, as a list may be long. Never null.
+using ValueListPtr = std::shared_ptr<const ValueList>;
+
 struct Literal {
     /// `NullScalar`: a NULL of the type written where it stands (`Int64(NULL)`).
-    std::variant<std::int64_t, double, bool, std::string, Date, Timestamp, DecimalValue, NullScalar>
+    /// `ValueListPtr`: the right side of a `CompareOp::In`, and only that.
+    std::variant<std::int64_t, double, bool, std::string, Date, Timestamp, DecimalValue, NullScalar,
+                 ValueListPtr>
         value;
     /// The Int64 nanoseconds of a duration literal (`5m`). It computes as any
     /// other Int64; the mark lets `date + 1d`, which would move the date by
@@ -189,6 +207,9 @@ enum class CompareOp : std::uint8_t {
     Le,
     Gt,
     Ge,
+    /// `is_in(x, list)`: whether `x == v` for a value `v` of the list literal on
+    /// the right. Null where `x` is, as `==` is, even if the list is empty.
+    In,
 };
 
 /// Float ordering is selected by frontends; ordinary Ibex operators use IEEE.

@@ -213,7 +213,7 @@ auto fold_cmp(CompareOp op, const Literal& l, const Literal& r) -> std::optional
         [&](const auto& lv) -> std::optional<bool> {
             using T = std::decay_t<decltype(lv)>;
             const auto& rv = std::get<T>(r.value);
-            if constexpr (std::is_same_v<T, NullScalar>) {
+            if constexpr (std::is_same_v<T, NullScalar> || std::is_same_v<T, ValueListPtr>) {
                 // A comparison with NULL is null, not a constant true/false.
                 return std::nullopt;
             } else if constexpr (std::is_same_v<T, DecimalValue>) {
@@ -232,6 +232,8 @@ auto fold_cmp(CompareOp op, const Literal& l, const Literal& r) -> std::optional
                         return ord > 0;
                     case CompareOp::Ge:
                         return ord >= 0;
+                    case CompareOp::In:
+                        break;
                 }
                 return std::nullopt;
             } else {
@@ -248,6 +250,8 @@ auto fold_cmp(CompareOp op, const Literal& l, const Literal& r) -> std::optional
                         return lv > rv;
                     case CompareOp::Ge:
                         return lv >= rv;
+                    case CompareOp::In:
+                        break;
                 }
                 return std::nullopt;
             }

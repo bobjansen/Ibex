@@ -142,6 +142,11 @@ using ScriptPlanResult = std::expected<ScriptPlan, LowerError>;
 struct LowerContext {
     robin_hood::unordered_map<std::string, ir::NodePtr> bindings;
     robin_hood::unordered_map<std::string, std::vector<std::string>> compile_time_lists;
+    /// The list literals earlier `let`s of the same program bound, by name.
+    robin_hood::unordered_map<std::string, const ArrayLiteralExpr*> series_lets;
+    /// The values of the caller's Series binding of a name, for `is_in(x, name)`;
+    /// null for any other name. Asked only for the names a query uses so.
+    std::function<ir::ValueListPtr(const std::string&)> series_values;
     /// Names of extern functions whose return type is DataFrame/TimeFrame.
     /// Populate before calling lower_expr so that tuple-LHS RHS expressions
     /// that call table-returning externs are lowered correctly.

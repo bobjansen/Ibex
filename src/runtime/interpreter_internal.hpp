@@ -35,6 +35,7 @@
 #include <map>
 #include <optional>
 #include <robin_hood.h>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -1349,7 +1350,15 @@ inline auto decimal_order_keys(const Column<Decimal>& col, std::size_t rows)
 }
 
 inline auto scalar_from_literal(const ir::Literal& literal) -> ScalarValue {
-    return std::visit([](const auto& v) -> ScalarValue { return v; }, literal.value);
+    return std::visit(
+        [](const auto& v) -> ScalarValue {
+            if constexpr (std::is_same_v<std::decay_t<decltype(v)>, ir::ValueListPtr>) {
+                throw std::logic_error("a list of values is not a scalar");
+            } else {
+                return v;
+            }
+        },
+        literal.value);
 }
 
 /// Gather `idx`-selected rows of `input` into a new table (one visit per

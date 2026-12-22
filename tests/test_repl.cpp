@@ -4718,6 +4718,61 @@ TEST_CASE("ReplSession: infer_schema lowers against the session's bindings", "[r
     CHECK(computed->find("sum")->type == ibex::ir::ColumnType::Int64);
 }
 
+TEST_CASE("ReplSession: a call's own Series last as long as the call", "[repl][session]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    REQUIRE(session
+                .execute("let t = Table { k = [1, 2, 3], v = [1.5, 2.5, 3.5] };"
+                         "let ids = [3];")
+                .ok);
+    const auto count = [&](const std::string& source, ibex::repl::SeriesRegistry series) {
+        ibex::repl::ReplSession::ExecuteOptions options;
+        options.series = std::move(series);
+        auto result = session.execute(source, std::move(options));
+        return result.ok && result.table.has_value() ? static_cast<int>(result.table->rows()) : -1;
+    };
+    ibex::repl::SeriesRegistry series;
+    series.emplace("ids", ibex::Column<std::int64_t>{1, 2});
+    CHECK(count("t[filter is_in(k, ^ids)];", series) == 2);
+    // The session's own is back.
+    CHECK(count("t[filter is_in(k, ids)];", {}) == 1);
+    CHECK(count("let ids = [1, 2, 3]; t[filter is_in(k, ids)];", series) == 3);
+    CHECK(count("t[filter is_in(k, ids)];", {}) == 3);
+
+    // NaN is a member only for a frontend whose NaNs are equal.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    series.clear();
+    series.emplace("wanted", ibex::Column<double>{nan, 0.0});
+    ibex::repl::ReplSession::ExecuteOptions with_nan;
+    with_nan.scalars.emplace("nan", nan);
+    REQUIRE(session
+                .execute("let x = Table { v = [0.0, 1.0, 0.0] }"
+                         "[select { v = case { v == 1.0 => ^nan, else => -v } }];",
+                         std::move(with_nan))
+                .ok);
+    CHECK(count("x[filter is_in(v, ^wanted)];", series) == 2);
+    CHECK(count("x[filter __ibex_nan_high_in(v, ^wanted)];", series) == 3);
+    CHECK(count("x[filter !__ibex_nan_high_in(v, ^wanted)];", series) == 0);
+    // Past the length compared value by value.
+    ibex::Column<double> many;
+    many.reserve(100);
+    for (int value = 2; value < 101; ++value) {
+        many.push_back(value);
+    }
+    many.push_back(-nan);
+    series.insert_or_assign("wanted", many);
+    CHECK(count("x[filter is_in(v, ^wanted)];", series) == 0);
+    CHECK(count("x[filter __ibex_nan_high_in(v, ^wanted)];", series) == 1);
+
+    series.clear();
+    series.emplace("reals", ibex::Column<double>{1.5, 9.0});
+    const auto schema = session.infer_schema("t[select { k, m = is_in(v, ^reals) }]", {}, series);
+    REQUIRE(schema.has_value());
+    CHECK(schema->find("m")->type == ibex::ir::ColumnType::Bool);
+    CHECK(schema->find("m")->non_null());
+    CHECK_FALSE(session.infer_schema("t[filter is_in(v, ^reals)]").has_value());
+}
+
 TEST_CASE("ReplSession::execute captures output without redirecting fd 1", "[repl][session]") {
     const auto before = stdout_identity();
     bool unchanged_during_execution = false;

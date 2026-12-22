@@ -50,6 +50,7 @@
 #include <optional>
 #include <random>
 #include <robin_hood.h>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -2878,6 +2879,8 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
                     return ExprType::Decimal;
                 } else if constexpr (std::is_same_v<T, NullScalar>) {
                     return expr_type_of_kind(value.kind);
+                } else if constexpr (std::is_same_v<T, ir::ValueListPtr>) {
+                    throw std::logic_error("a list of values has no scalar type");
                 } else {
                     static_assert(std::is_same_v<T, std::string>);
                     return ExprType::String;
@@ -6445,7 +6448,8 @@ auto apply_rep_func(const ir::CallExpr& call, const Table& input, std::size_t ro
                         Column<Decimal> col = make_decimal_column(v.type);
                         col.resize(out_len, Decimal{v.units});
                         return col;
-                    } else if constexpr (std::is_same_v<T, NullScalar>) {
+                    } else if constexpr (std::is_same_v<T, NullScalar> ||
+                                         std::is_same_v<T, ir::ValueListPtr>) {
                         return Column<std::int64_t>{};  // rejected above
                     } else {
                         static_assert(std::is_same_v<T, Timestamp>);

@@ -1876,6 +1876,13 @@ class Lowerer {
         return table_extern_decls_;
     }
 
+    /// The Series bound before the expression being lowered.
+    void declare_series(robin_hood::unordered_map<std::string, const ArrayLiteralExpr*> lets,
+                        std::function<ir::ValueListPtr(const std::string&)> values) {
+        series_lets_ = std::move(lets);
+        series_values_ = std::move(values);
+    }
+
     /// Declarations known before the expression being lowered (the REPL's
     /// earlier statements), as if declared in it.
     void declare_externs(const robin_hood::unordered_map<std::string, const ExternDecl*>& decls) {
@@ -3197,6 +3204,80 @@ class Lowerer {
             return lower_expr_to_ir(arg);
         }
         return lower_series_arg(callee, *param, arg);
+    }
+
+    /// The list of `is_in(x, list)`: a list literal, or the name of a Series.
+    auto lower_value_list(const Expr& expr) -> std::expected<ir::ValueListPtr, LowerError> {
+        const auto fail = [](const std::string& why) {
+            return std::unexpected(LowerError{.message = "is_in: " + why});
+        };
+        const auto* array = std::get_if<ArrayLiteralExpr>(&expr.node);
+        if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
+            if (const auto bound = series_lets_.find(ident->name); bound != series_lets_.end()) {
+                array = bound->second;
+            } else if (series_values_) {
+                if (auto values = series_values_(ident->name)) {
+                    return values;
+                }
+            }
+            if (array == nullptr) {
+                if (const auto list = compile_time_lists_.find(ident->name);
+                    list != compile_time_lists_.end()) {
+                    return std::make_shared<const ir::ValueList>(
+                        ir::ValueList{.values = list->second});
+                }
+            }
+        }
+        if (array == nullptr) {
+            return fail(
+                "the second argument must be a list literal such as [1, 2], or the name of a "
+                "Series");
+        }
+        ir::ValueList list;
+        for (std::size_t i = 0; i < array->elements.size(); ++i) {
+            const auto null = [&] {
+                return fail("a list of values cannot hold a null; test for one with is_null");
+            };
+            if (is_null_literal(*array->elements[i])) {
+                return null();
+            }
+            auto lowered = lower_expr_to_ir(*array->elements[i]);
+            if (!lowered.has_value()) {
+                return std::unexpected(lowered.error());
+            }
+            auto* literal = std::get_if<ir::Literal>(&lowered->node);
+            if (literal == nullptr) {
+                return fail("element " + std::to_string(i) + " must be a literal");
+            }
+            if (std::holds_alternative<NullScalar>(literal->value)) {
+                return null();
+            }
+            const bool added =
+                !literal->duration &&
+                std::visit(
+                    [&]<typename V>(V& value) {
+                        if constexpr (std::is_same_v<V, NullScalar> ||
+                                      std::is_same_v<V, ir::ValueListPtr>) {
+                            return false;
+                        } else {
+                            if (i == 0) {
+                                list.values.template emplace<std::vector<V>>().reserve(
+                                    array->elements.size());
+                            }
+                            auto* held = std::get_if<std::vector<V>>(&list.values);
+                            if (held != nullptr) {
+                                held->push_back(std::move(value));
+                            }
+                            return held != nullptr;
+                        }
+                    },
+                    literal->value);
+            if (!added) {
+                return fail(literal->duration ? "a duration is not a value of a list"
+                                              : "the values of a list must all be of one type");
+            }
+        }
+        return std::make_shared<const ir::ValueList>(std::move(list));
     }
 
     /// A `Series<T>` extern argument (SPEC.md Section 11.2): a list literal of
@@ -5894,6 +5975,42 @@ class Lowerer {
         return std::nullopt;
     }
 
+    /// Lowers `is_in(x, list)`, with `child` lowering `x`. None for any other
+    /// node, and where the program has a function of that name. A frontend whose
+    /// NaNs are equal writes `__ibex_nan_high_in`.
+    auto lower_is_in(const Expr& expr,
+                     const std::function<std::expected<ir::Expr, LowerError>(const Expr&)>& child)
+        -> std::optional<std::expected<ir::Expr, LowerError>> {
+        const auto* call = std::get_if<CallExpr>(&expr.node);
+        if (call == nullptr || functions_.contains(call->callee)) {
+            return std::nullopt;
+        }
+        const bool nans_equal = call->callee == "__ibex_nan_high_in";
+        if (!nans_equal && call->callee != "is_in") {
+            return std::nullopt;
+        }
+        if (call->args.size() != 2 || !call->named_args.empty()) {
+            return std::unexpected(
+                LowerError{.message = "is_in expects a value and a list, as in is_in(x, [1, 2])"});
+        }
+        auto value = child(*call->args[0]);
+        if (!value.has_value()) {
+            return std::unexpected(value.error());
+        }
+        auto list = lower_value_list(*call->args[1]);
+        if (!list.has_value()) {
+            return std::unexpected(list.error());
+        }
+        return ir::Expr{.node = ir::CompareExpr{
+                            .op = ir::CompareOp::In,
+                            .left = ir::make_expr_ptr(std::move(value.value())),
+                            .right = ir::make_expr_ptr(
+                                ir::Expr{.node = ir::Literal{.value = std::move(list.value())}}),
+                            .float_comparison = nans_equal
+                                                    ? ir::FloatComparison::NaNsEqualAndGreatest
+                                                    : ir::FloatComparison::IEEE}};
+    }
+
     auto lower_expr_to_ir(const Expr& expr) -> std::expected<ir::Expr, LowerError> {
         if (auto lowered = lower_structural(
                 expr, [this](const Expr& operand) { return lower_expr_to_ir(operand); })) {
@@ -5919,6 +6036,10 @@ class Lowerer {
             return ir::Expr{.node = ir::ColumnRef{.name = ident->name, .lexical = ident->lexical}};
         }
         if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
+            if (auto lowered = lower_is_in(
+                    expr, [this](const Expr& operand) { return lower_expr_to_ir(operand); })) {
+                return std::move(*lowered);
+            }
             if (call->callee.starts_with("__ibex_nan_high_")) {
                 std::optional<ir::CompareOp> op;
                 if (call->callee == "__ibex_nan_high_eq")
@@ -6386,6 +6507,9 @@ class Lowerer {
                 return std::unexpected(LowerError{
                     .message = "non-aggregate column in aggregate expression: " + ident->name,
                 });
+            }
+            if (auto member = lower_is_in(expr, lower_agg_expr)) {
+                return std::move(*member);
             }
             if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
                 auto func = ir::aggregate_func(call->callee);
@@ -6971,6 +7095,9 @@ class Lowerer {
 
         std::function<std::expected<ir::Expr, LowerError>(const Expr&)> lower_agg_expr;
         lower_agg_expr = [&](const Expr& expr) -> std::expected<ir::Expr, LowerError> {
+            if (auto member = lower_is_in(expr, lower_agg_expr)) {
+                return std::move(*member);
+            }
             if (auto structural = lower_structural(expr, lower_agg_expr)) {
                 return std::move(*structural);
             }
@@ -7501,6 +7628,7 @@ class Lowerer {
     /// `Series<T>` extern argument naming one takes its elements. Borrowed from
     /// the program, which outlives the lowering.
     robin_hood::unordered_map<std::string, const ArrayLiteralExpr*> series_lets_;
+    std::function<ir::ValueListPtr(const std::string&)> series_values_;
     robin_hood::unordered_set<std::string> table_externs_;
     robin_hood::unordered_set<std::string> sink_externs_;
     robin_hood::unordered_map<std::string, const ExternDecl*> table_extern_decls_;
@@ -7817,6 +7945,7 @@ auto lower_value_expr(const Expr& expr, LowerContext& context)
                     context.sink_externs, context.table_extern_decls, context.source_schemas,
                     context.functions);
     lowerer.declare_externs(context.series_extern_decls);
+    lowerer.declare_series(context.series_lets, context.series_values);
     return lowerer.lower_value_expression(expr);
 }
 
@@ -7825,6 +7954,7 @@ auto lower_expr(const Expr& expr, LowerContext& context) -> LowerResult {
                     context.sink_externs, context.table_extern_decls, context.source_schemas,
                     context.functions);
     lowerer.declare_externs(context.series_extern_decls);
+    lowerer.declare_series(context.series_lets, context.series_values);
     lowerer.set_script_mode(context.table_args_as_bindings);
     auto lowered = lowerer.lower_expression(expr);
     if (lowered.has_value()) {

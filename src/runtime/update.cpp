@@ -4952,6 +4952,8 @@ auto try_fused_literal_guard(const Table& input, const ir::UpdateNode& update,
             case ir::CompareOp::Ge:
                 select([c](T a) { return a >= c; });
                 break;
+            case ir::CompareOp::In:
+                return std::nullopt;
         }
         Table output = input;
         ColumnValue values{std::move(out)};

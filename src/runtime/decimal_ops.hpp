@@ -165,6 +165,8 @@ namespace ibex::runtime {
             return ord > 0;
         case ir::CompareOp::Ge:
             return ord >= 0;
+        case ir::CompareOp::In:
+            break;
     }
     return false;
 }

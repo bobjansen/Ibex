@@ -505,6 +505,8 @@ auto ordered_compare(double a, ir::CompareOp op, double b, ir::FloatComparison p
             return gt;
         case ir::CompareOp::Ge:
             return gt || eq;
+        case ir::CompareOp::In:
+            break;
     }
     return false;
 }

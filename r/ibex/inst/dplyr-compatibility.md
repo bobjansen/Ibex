@@ -86,6 +86,7 @@ Ibex null is the native representation of R `NA`. IEEE `NaN` remains a present
 floating-point value. Ribex translates `is.na(x)` to match both, and
 `is.nan(x)` to match only `NaN` and return false for `NA`. A filter using
 `!is.na(x)` still proves that the retained values of `x` are non-null.
+A comparison or `between()` with a `NaN` is `NA`, as in R.
 Native `%in%` returns only true or false. A candidate `NA` matches a null
 cell, and a candidate `NaN` matches a floating-point NaN. Numeric and logical
 values can be compared together. Membership requiring coercion between
@@ -165,7 +166,7 @@ whose unit R picks from the data.
 With `na.rm = TRUE`, floating-point reductions translate NaN to null before
 aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.
 `sum()`, `mean()`, `min()`, `max()` and `sd()` read a logical as zero and one,
-so `sum(x > 1)` stays native. `median()` of a logical, and `sum()`, `mean()`,
+so `sum(x > 1)` stays native. A missing logical makes the result `NA` without `na.rm = TRUE`. `median()` of a logical, and `sum()`, `mean()`,
 `median()` and `sd()` of text, dates or timestamps, use local dplyr. `cor()` of
 two numeric columns is missing when either has a missing value, as with R's
 default `use = "everything"`; its other arguments use local dplyr.

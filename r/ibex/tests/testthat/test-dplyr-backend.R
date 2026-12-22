@@ -1393,6 +1393,76 @@ test_that("filter_out drops only true predicates and preserves group semantics",
     expect_equal(dplyr::filter_out(replay, grepl("^b", g)), dplyr::filter_out(input, grepl("^b", g)))
 })
 
+test_that("mutate() comparisons with NaN are NA, as in R", {
+    df <- data.frame(g = c("a", "a", "b", "b", "b"), i = c(1L, 2L, NA, 4L, 5L),
+                     x = c(1.5, NaN, NA, 0.5, 3), y = c(NaN, 1, 2, 0.5, NA), z = c(1, 2, 3, 4, 5))
+    lazy <- ibex_tbl(df, fallback = "error")
+    limit <- 1
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = x > 1, b = x >= 1, c = x < 1, d = x <= limit, e = x == 1.5,
+                                   f = x != 1, h = 1 < x, j = x > i, k = x == y, l = x != y))
+    same(function(t) dplyr::mutate(t, a = !(x > 1), b = !(x != y), c = x > 1 & z > 1, d = x > 1 | z > 1,
+                                   e = x + 1 > 2, f = x * y > 1, h = z / 0 > 1, j = is.na(x > 1),
+                                   k = dplyr::coalesce(x > 1, FALSE)))
+    same(function(t) dplyr::mutate(t, a = dplyr::between(x, 1, 2), b = !dplyr::between(x, 1, 2),
+                                   c = dplyr::between(z, x, y), d = dplyr::between(x, NA, 2)))
+    same(function(t) dplyr::mutate(t, a = x > mean(x, na.rm = TRUE), b = dplyr::lag(x) > 1,
+                                   c = x > dplyr::lag(x), .by = g))
+    same(function(t) dplyr::transmute(t, a = x != 1))
+    # One missing comparison makes the reduction NA, without falling back.
+    same(function(t) dplyr::mutate(t, a = sum(x > 1), b = sum(z > 1), c = mean(z > 1), d = max(x > 1),
+                                   e = min(z > 1), f = sd(x > 1), h = sum(x > 1, na.rm = TRUE)))
+    same(function(t) dplyr::mutate(t, a = sum(x > 1), b = sum(z > 1), c = max(z > 1), .by = g))
+    same(function(t) dplyr::summarise(dplyr::mutate(t, p = z > 1, q = x > 1),
+                                      n = sum(p), m = sum(q), k = max(p), .by = g))
+})
+
+test_that("filter() reads a comparison with NaN as missing", {
+    df <- data.frame(i = c(1L, 2L, NA, 4L, 5L), x = c(1.5, NaN, NA, 0.5, 3),
+                     y = c(NaN, 1, 2, 0.5, NA), z = c(1, 2, 3, 4, 5))
+    lazy <- ibex_tbl(df, fallback = "error")
+    predicates <- rlang::exprs(
+        x > 1, x != 1, !(x > 1), !(x != 1), x == y, x != y, !(x != y), dplyr::between(x, 1, 2),
+        !dplyr::between(x, 1, 2), is.na(x > 1), !is.na(x > 1), x != 1 | z == 2, !(x > 1 | z > 4),
+        !(x > 1 & z > 1), x > 1 & y != 1, (x > 1) == FALSE, dplyr::coalesce(x > 1, TRUE),
+        dplyr::if_else(x > 1, FALSE, TRUE), x != mean(x, na.rm = TRUE), x + 1 != 2, i != 1
+    )
+    for (predicate in predicates) {
+        expect_equal(as.data.frame(dplyr::collect(dplyr::filter(lazy, !!predicate))),
+                     as.data.frame(dplyr::filter(df, !!predicate)), ignore_attr = "row.names",
+                     info = rlang::expr_text(predicate))
+    }
+    if (exists("filter_out", asNamespace("dplyr"), inherits = FALSE)) {
+        for (predicate in predicates) {
+            expect_equal(as.data.frame(dplyr::collect(dplyr::filter_out(lazy, !!predicate))),
+                         as.data.frame(dplyr::filter_out(df, !!predicate)), ignore_attr = "row.names",
+                         info = rlang::expr_text(predicate))
+        }
+    }
+
+    # The filter still proves the column present, so no na.rm is needed.
+    kept <- dplyr::collect(dplyr::summarise(dplyr::filter(lazy, x != 1), total = sum(x)))
+    expect_equal(kept$total, 5)
+    # A NaN fails a plain comparison anyway, so a scan sees it unchanged.
+    query <- paste(capture.output(dplyr::show_query(dplyr::filter(lazy, x > 1, x < 9 | z > 1))), collapse = "\n")
+    expect_false(grepl("nan", query))
+})
+
+test_that("summarise() reads a comparison with NaN as missing", {
+    df <- data.frame(g = c("a", "a", "b", "b", "b"), x = c(1.5, NaN, NA, 0.5, 3), z = c(1, 2, 3, 4, 5))
+    lazy <- ibex_tbl(df, fallback = "error")
+    reduce <- function(t, ...) {
+        dplyr::summarise(t, a = sum(x > 1), b = sum(x != 1, na.rm = TRUE), c = mean(x != 1, na.rm = TRUE),
+                         d = sum(!(x > 1), na.rm = TRUE), e = sum(z > 1), f = max(x > 1),
+                         h = sum(dplyr::between(x, 1, 2), na.rm = TRUE), j = sum(is.na(x > 1)),
+                         k = sum(x > 1 | z > 1, na.rm = TRUE), l = mean(z) > 1, ...)
+    }
+    expect_equal(as.data.frame(dplyr::collect(reduce(lazy))), as.data.frame(reduce(df)))
+    expect_equal(as.data.frame(dplyr::collect(reduce(lazy, .by = g))), as.data.frame(reduce(df, .by = g)))
+})
+
 test_that("a captured NA is a null of its type", {
     df <- data.frame(i = c(1L, NA, 3L), x = c(1.5, NaN, NA), s = c("a", NA, "c"),
                      f = factor(c("u", "v", NA)), flag = c(TRUE, FALSE, NA),

@@ -969,7 +969,7 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
 ibex_null_nan_operand <- function(value) {
     if (value$type != "Float64") return(value)
     kind <- if (is.list(value$code)) value$code$kind else NULL
-    # Captures already reject NA and NaN. Use the column kernel for direct
+    # A capture is never NaN. Use the column kernel for direct
     # references and a scalar case for computed values.
     if (identical(kind, "capture")) return(value)
     if (identical(kind, "column")) {
@@ -1084,6 +1084,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         return(ibex_translate_expr(rlang::quo_get_expr(expr), rlang::quo_get_env(expr),
                                    x, context, state, inside_aggregate))
     }
+    # Whether a missing result here only drops a row, as a false one would. That
+    # holds for a predicate and for the operands of its `&` and `|`, no deeper.
+    drops_missing <- isTRUE(state$drops_missing)
+    state$drops_missing <- FALSE
     if (is.atomic(expr) && length(expr) == 1L) {
         return(ibex_capture_scalar(state, expr, expr))
     }
@@ -1102,7 +1106,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
 
     head <- expr[[1]]
     operator <- if (is.symbol(head)) as.character(head) else NULL
-    if (identical(operator, "(")) return(ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate))
+    if (identical(operator, "(")) {
+        state$drops_missing <- drops_missing
+        return(ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate))
+    }
 
     if (identical(operator, "%in%")) {
         if (length(expr) != 3L) ibex_unsupported("`%in%` requires a value and a vector of candidates.", expr)
@@ -1177,6 +1184,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (length(expr) != 3L) ibex_unsupported("Operator has unsupported arity.", expr)
         translate <- function(arg) {
             state$compared_difference <- comparison && ibex_is_difference(arg)
+            state$drops_missing <- drops_missing && operator %in% c("&", "|")
             ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate)
         }
         left <- translate(expr[[2]])
@@ -1215,13 +1223,25 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             }
         }
         if (operator == "%%") return(ibex_translate_modulo(left, right, state))
-        if (isTRUE(state$null_float_comparison) && comparison) {
+        # A NaN makes every comparison but `!=` false, which a predicate need not
+        # tell from missing. Left plain, a scan can still use it.
+        present <- list()
+        if (isTRUE(state$null_float_comparison) && comparison && drops_missing) {
+            # Tested apart, so that the comparison still proves its columns present.
+            if (operator == "!=") {
+                present <- lapply(Filter(function(value) {
+                    value$type == "Float64" && !identical(value$code$kind, "capture")
+                }, list(left, right)), function(value) {
+                    ibex_fragment(" && !", ibex_call("is_nan", list(value$code)))
+                })
+            }
+        } else if (isTRUE(state$null_float_comparison) && comparison) {
             left <- ibex_null_nan_operand(left)
             right <- ibex_null_nan_operand(right)
         }
         rendered <- switch(operator, "&" = "&&", "|" = "||", operator)
         type <- if (operator %in% c("==", "!=", "<", "<=", ">", ">=", "&", "|")) "Bool" else if (length(dates) == 2L) "Int64" else if (length(dates)) moved else if (operator == "/" || "Float64" %in% c(left$type, right$type)) "Float64" else left$type
-        return(ibex_expr_result(ibex_fragment("(", left$code, " ", rendered, " ", right$code, ")"), type, left$nullable || right$nullable, left$aggregate || right$aggregate, c(left$refs, right$refs), left$rank || right$rank, left$ordered || right$ordered))
+        return(ibex_expr_result(do.call(ibex_fragment, c(list("(", left$code, " ", rendered, " ", right$code), present, list(")"))), type, left$nullable || right$nullable, left$aggregate || right$aggregate, c(left$refs, right$refs), left$rank || right$rank, left$ordered || right$ordered))
     }
     if (identical(operator, "!")) {
         if (length(expr) != 2L) ibex_unsupported("`!` has unsupported arity.", expr)
@@ -1430,6 +1450,14 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             value$aggregate) {
             ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
         }
+        # Without na.rm one missing logical makes the result NA. The core skips
+        # it, so the case around the reduction below counts them.
+        missing_test <- NULL
+        if (value$type == "Bool" && value$nullable && !na_rm &&
+            fn %in% c("sum", "mean", "min", "max", "sd")) {
+            missing_test <- ibex_call("is_null", list(value$code))
+            value$nullable <- FALSE
+        }
         if (value$nullable && !na_rm && !fn %in% c("median", "sd")) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `", na_name, " = TRUE` for native execution."), expr)
         # The core reduces numbers only, and finds out at execution, where no
         # fallback is left. R counts TRUE as one, so a logical casts. Its median
@@ -1489,11 +1517,15 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                   " == 0 => null, ", nan_count, " > 0 => 0.0 / 0.0, else => ",
                                   code, " })")
         }
+        if (!is.null(missing_test)) {
+            missing <- ibex_call("sum", list(ibex_fragment("case { ", missing_test, " => 1, else => 0 }")))
+            code <- ibex_fragment("(case { ", missing, " > 0 => null, else => ", code, " })")
+        }
         return(ibex_expr_result(code, type, TRUE, TRUE, value$refs))
     }
 
     translated <- lapply(args, function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate))
-    if (identity == "dplyr::between" && isTRUE(state$null_float_comparison)) {
+    if (identity == "dplyr::between" && isTRUE(state$null_float_comparison) && !drops_missing) {
         translated <- lapply(translated, ibex_null_nan_operand)
     }
     if (!identity %in% c("base::is.na", "base::is.nan")) {
@@ -1790,6 +1822,8 @@ ibex_filter <- function(.data, dots, by, .preserve, verb) {
             if (exclude && identical(rlang::quo_get_expr(quo), NA)) {
                 return(ibex_expr_result("false", "Bool", FALSE))
             }
+            state$null_float_comparison <- TRUE
+            state$drops_missing <- TRUE
             ibex_translate_quosure(quo, .data, "filter", state)
         })
         if (!length(translated) && !exclude) return(.data)
@@ -1945,7 +1979,7 @@ ibex_label_zones <- function(out, fields, x, scalars) {
 }
 
 ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL),
-                             after = rlang::quo(NULL), by = NULL, null_float_comparison = FALSE) {
+                             after = rlang::quo(NULL), by = NULL) {
     out <- .data
     if (!is.null(by)) out$groups <- by
     track_usage <- keep %in% c("used", "unused")
@@ -1954,7 +1988,8 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
         name <- names(dots)[[i]]
         state <- ibex_state(out)
         state$mutate_name <- name
-        state$null_float_comparison <- null_float_comparison
+        # As in R, a comparison with NaN is NA.
+        state$null_float_comparison <- TRUE
         if (track_usage) state$used_columns <- character()
         translated <- ibex_translate_quosure(dots[[i]], out, "update", state)
         if (track_usage) used_columns <- union(used_columns, state$used_columns)
@@ -2054,7 +2089,7 @@ ibex_group_by_impl <- function(x, dots, add, drop = TRUE) {
         pending_window <- x$pending_window
         x$groups <- character()
         x$pending_window <- NULL
-        x <- ibex_mutate_impl(x, named, null_float_comparison = TRUE)
+        x <- ibex_mutate_impl(x, named)
         x$pending_window <- pending_window
     }
     if (any(!keys %in% x$schema$names)) ibex_unsupported("group_by() references an unknown column.")
@@ -2113,6 +2148,7 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         state <- ibex_state(.data)
         translated <- Map(function(quo, name) {
             if (!nzchar(name)) ibex_unsupported("Every native summarise expression must be named.", rlang::quo_get_expr(quo))
+            state$null_float_comparison <- TRUE
             value <- ibex_translate_quosure(quo, .data, "aggregate", state)
             if (!value$aggregate) ibex_unsupported("Native summarise expressions must contain an aggregate.", rlang::quo_get_expr(quo))
             if (!all(value$refs %in% keys)) ibex_unsupported("summarise() references non-group columns outside aggregate calls.", rlang::quo_get_expr(quo))
@@ -2160,6 +2196,7 @@ resample.ibex_tbl <- function(.data, duration, ..., .by = NULL, aligned = FALSE)
         state <- ibex_state(.data)
         translated <- Map(function(quo, name) {
             if (!nzchar(name)) ibex_unsupported("Every resample expression must be named.", rlang::quo_get_expr(quo))
+            state$null_float_comparison <- TRUE
             value <- ibex_translate_quosure(quo, .data, "aggregate", state)
             if (!value$aggregate) ibex_unsupported("resample() expressions must contain an aggregate.", rlang::quo_get_expr(quo))
             if (!all(value$refs %in% keys)) ibex_unsupported("resample() references non-group columns outside aggregate calls.", rlang::quo_get_expr(quo))

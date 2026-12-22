@@ -2878,3 +2878,40 @@ anti_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, ...,
         dplyr::anti_join(local, right, by = by, copy = copy, ..., na_matches = na_matches)
     })
 }
+
+# dplyr's set operations are generics whose default methods are the base R
+# ones. Without methods here those treat a lazy table as the list it is built
+# from, and return a list of plan parts instead of rows. Ibex has no row-binding
+# clause to lower a union to, so the whole family runs in local dplyr.
+ibex_local_set_operation <- function(x, y, verb, operation, ...) {
+    ibex_assert_live(x)
+    ibex_with_fallback(x, verb, function() {
+        ibex_unsupported(paste0("`", verb, "()` has no native translation."))
+    }, function(local) {
+        operation(local, if (inherits(y, "ibex_tbl")) collect(y) else y, ...)
+    })
+}
+
+union.ibex_tbl <- function(x, y, ...) {
+    ibex_local_set_operation(x, y, "union", dplyr::union, ...)
+}
+
+union_all.ibex_tbl <- function(x, y, ...) {
+    ibex_local_set_operation(x, y, "union_all", dplyr::union_all, ...)
+}
+
+intersect.ibex_tbl <- function(x, y, ...) {
+    ibex_local_set_operation(x, y, "intersect", dplyr::intersect, ...)
+}
+
+setdiff.ibex_tbl <- function(x, y, ...) {
+    ibex_local_set_operation(x, y, "setdiff", dplyr::setdiff, ...)
+}
+
+symdiff.ibex_tbl <- function(x, y, ...) {
+    ibex_local_set_operation(x, y, "symdiff", dplyr::symdiff, ...)
+}
+
+setequal.ibex_tbl <- function(x, y, ...) {
+    ibex_local_set_operation(x, y, "setequal", dplyr::setequal, ...)
+}

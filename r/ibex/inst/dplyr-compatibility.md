@@ -31,6 +31,7 @@ collection and `fallback = "collect"` makes it silent.
 | inequality and rolling joins | `inner_join()` and `left_join()` with `join_by()` comparisons on matching Int64, Float64, Date, or Timestamp inequality keys, optional equality terms, and at most one directional `closest()` alongside equality terms | Other join kinds, key coercion, explicit `keep`, single-match options, and suffixes that require repeated name repair |
 | `cross_join` | The Cartesian product, with `suffix`; it takes no `by` or `na_matches`, and every name both inputs hold is a collision, since no key folds two columns into one | `copy = TRUE`, and a collision under an empty suffix |
 | filtering joins | `semi_join` and `anti_join` with character keys or equality-only `join_by()` and the same `na_matches` rules; they return the left columns unchanged and keep the input's grouping, since no column can be renamed or gain nulls | `copy = TRUE` and the key restrictions above, with mapped keys allowed even when the name occurs in the other input |
+| set operations | None | `union`, `union_all`, `intersect`, `setdiff`, `symdiff` and `setequal` compare rows in local dplyr |
 
 ## Types and missing values
 

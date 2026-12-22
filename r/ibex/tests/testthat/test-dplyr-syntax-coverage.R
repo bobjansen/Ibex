@@ -775,3 +775,22 @@ test_that("indexed closest uses private timestamps for integer ordering keys", {
     expected <- dplyr::mutate(run(left), k = as.double(k), key = as.double(key))
     expect_identical(dplyr::collect(native), expected)
 })
+
+test_that("set operations compare rows under each fallback policy", {
+    left <- tibble::tibble(g = c("b", "a", "b", NA), x = c(1, 2, 1, 3))
+    right <- tibble::tibble(x = c(2, 9), g = c("a", "c"))
+    for (verb in c("union", "union_all", "intersect", "setdiff", "symdiff", "setequal")) {
+        run <- getExportedValue("dplyr", verb)
+        source <- function(data, policy) dplyr::filter(ibex_tbl(data, fallback = policy), x > 0)
+        expected <- run(left, right)
+        expect_identical(run(source(left, "collect"), source(right, "collect")), expected)
+        expect_identical(run(source(left, "collect"), right), expected)
+        expect_warning(observed <- run(source(left, "warn"), right), class = "ibex_fallback_warning")
+        expect_identical(observed, expected)
+        expect_error(run(source(left, "error"), right), class = "ibex_translation_error")
+    }
+    same <- ibex_tbl(left, fallback = "collect")
+    expect_true(dplyr::setequal(same, left[c(4, 3, 2, 1), ]))
+    expect_false(dplyr::setequal(same, right))
+    expect_error(dplyr::union(same, right["x"]), "not compatible")
+})

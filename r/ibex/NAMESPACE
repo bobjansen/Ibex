@@ -74,6 +74,14 @@ S3method(ungroup,ibex_tbl)
 S3method(as_timeframe,ibex_tbl)
 S3method(resample,ibex_tbl)
 S3method(window,ibex_tbl)
+# Registered where dplyr finds them. Importing these generics instead would mask
+# the base functions this package calls on plain vectors.
+S3method(generics::intersect,ibex_tbl)
+S3method(generics::setdiff,ibex_tbl)
+S3method(generics::setequal,ibex_tbl)
+S3method(generics::union,ibex_tbl)
+S3method(dplyr::symdiff,ibex_tbl)
+S3method(dplyr::union_all,ibex_tbl)
 
 importFrom(dplyr,add_count)
 importFrom(dplyr,anti_join)

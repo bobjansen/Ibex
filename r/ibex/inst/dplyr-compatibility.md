@@ -60,6 +60,13 @@ the same boundary `as.Date.POSIXct` uses, since its own `tz` default is
 `"UTC"`. Passing any other `tz`, a `format`, or a character column is not
 translated, because each would cut days somewhere Ibex's cast does not.
 
+A `POSIXct` column keeps its `tzone`. One without a zone takes the session's,
+which is the zone R prints it in, and a zone name Ibex does not know is read as
+UTC. `resample()` cuts on the calendar of the index's zone, so `resample("1d")`
+gives local days while `as.Date()` still gives UTC ones. A captured `POSIXct`
+value and a grouped or whole-table `summarise(max(p))` still come back labelled
+UTC.
+
 Int64 comes back to R as a double, because R has no 64-bit integer vector.
 That widening is not undone when the values would fit in an `integer()`: a
 column's R type is taken from the schema, never from its contents, so
@@ -146,9 +153,8 @@ Arithmetic reads a logical as zero and one. A date plus or minus a whole number
 of days is a date; the count may be an integer column or a captured number such
 as the `30` in `placed + 30`. A timestamp likewise moves by seconds, as in
 `sent + 5 * 60`: an integer column, or a captured number, which may be
-fractional. The result is the same instant as in R, but like other timestamps
-computed from a data frame it is labelled UTC. A difference of two dates is native when it is
-compared with a number, as in `shipped - placed > 7`. Kept as a column it is a
+fractional. The result keeps the column's time zone. A difference of two dates
+is native when it is compared with a number, as in `shipped - placed > 7`. Kept as a column it is a
 `difftime` in R, so it uses local dplyr, as does any difference of timestamps,
 whose unit R picks from the data.
 

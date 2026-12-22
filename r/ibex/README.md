@@ -124,11 +124,14 @@ timestamp is UTC-relative whenever a zone is present. Only nanosecond input can
 be adopted zero-copy — the other resolutions are rescaled into owned storage, so
 a `POSIXct` column is copied rather than borrowed.
 
-The zone is metadata in transit. No operation interprets it yet: calendar
-boundaries, `resample` above all, still cut on UTC. It also does not yet survive
-a query — an operator rebuilds its output columns and the zone is not among the
-metadata they propagate, so a result that has been through `filter` or `select`
-comes back labelled UTC.
+A `POSIXct` in a plain `data.frame` keeps its zone the same way. One without a
+`tzone` takes the session's zone, which is the zone R prints it in.
+
+The zone travels with the column through a query, and `resample` cuts on its
+calendar: `resample 1d` over a New York column gives New York days. To cut on
+UTC days instead, relabel the column first with `in_timezone(t, "UTC")`, or in R
+with `attr(x$t, "tzone") <- "UTC"`. Some aggregates, such as
+`select { last_seen = max(t) }`, still return the timestamp labelled UTC.
 
 Arrow C Data buffers are immutable while shared. The lease prevents R garbage
 collection from releasing them and Ibex serializes cooperating query access,

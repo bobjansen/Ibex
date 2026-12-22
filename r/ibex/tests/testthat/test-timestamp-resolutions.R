@@ -87,12 +87,11 @@ test_that("a zoned index resamples on local days, not UTC days", {
         "tf[resample 1d, select { n = count() }];"
     )
 
-    # The data.frame path drops `tzone`, so the instants bucket on the UTC grid.
+    # The index carries New York, so the buckets are New York calendar days.
+    local <- suppressWarnings(eval_ibex(query, tables = list(src = f)))
+    # The same instants labelled UTC bucket on the UTC grid.
+    attr(f$time_hour, "tzone") <- "UTC"
     utc <- suppressWarnings(eval_ibex(query, tables = list(src = f)))
-    # The Arrow path keeps the zone, so the buckets are New York calendar days.
-    local <- suppressWarnings(
-        eval_ibex(query, tables = list(src = nanoarrow::as_nanoarrow_array(f)))
-    )
 
     expect_equal(nrow(utc), length(unique(as.Date(f$time_hour))))
     expect_equal(nrow(local),
@@ -100,6 +99,55 @@ test_that("a zoned index resamples on local days, not UTC days", {
     # 2013 has 366 UTC days' worth of NYC departures but only 365 local ones.
     expect_equal(nrow(utc), 366L)
     expect_equal(nrow(local), 365L)
+})
+
+test_that("a data.frame POSIXct keeps its zone", {
+    zone <- "America/New_York"
+    df <- data.frame(t = as.POSIXct(c("2013-01-01 23:30:00", NA), tz = zone), v = 1:2)
+
+    out <- suppressWarnings(eval_ibex("src[update { u = t + 1m }];", tables = list(src = df)))
+    expect_equal(attr(out$t, "tzone"), zone)
+    expect_equal(format(out$t), format(df$t))
+    expect_equal(attr(out$u, "tzone"), zone)
+    expect_equal(format(out$u), c("2013-01-01 23:31:00", NA))
+
+    none <- suppressWarnings(eval_ibex("src;", tables = list(src = df[0, ])))
+    expect_equal(attr(none$t, "tzone"), zone)
+})
+
+test_that("a data.frame POSIXct without a zone takes the session's", {
+    old <- Sys.getenv("TZ", unset = NA)
+    on.exit(if (is.na(old)) Sys.unsetenv("TZ") else Sys.setenv(TZ = old))
+    zone_of <- function(tzone) {
+        t <- structure(0, class = c("POSIXct", "POSIXt"), tzone = tzone)
+        attr(suppressWarnings(eval_ibex("src;", tables = list(src = data.frame(t = t))))$t, "tzone")
+    }
+
+    Sys.setenv(TZ = "Europe/Amsterdam")
+    expect_equal(zone_of(NULL), "Europe/Amsterdam")
+    expect_equal(zone_of(""), "Europe/Amsterdam")
+    # as.POSIXct() on a POSIXlt can leave the abbreviations behind the name.
+    expect_equal(zone_of(c("", "CET", "CEST")), "Europe/Amsterdam")
+    expect_equal(zone_of("Asia/Tokyo"), "Asia/Tokyo")
+    # R renders a zone it does not know as UTC.
+    expect_equal(zone_of("Not/AZone"), "UTC")
+    Sys.setenv(TZ = "Asia/Tokyo")
+    expect_equal(zone_of(NULL), "Asia/Tokyo")
+})
+
+test_that("a zoned data.frame index resamples on local days", {
+    # One New York day that straddles midnight UTC.
+    df <- data.frame(t = as.POSIXct(c("2013-01-01 12:00:00", "2013-01-01 23:30:00"),
+                                    tz = "America/New_York"))
+    query <- 'as_timeframe(src, "t")[resample 1d, select { n = count() }];'
+
+    local <- suppressWarnings(eval_ibex(query, tables = list(src = df)))
+    expect_equal(local$n, 2)
+    expect_equal(format(local$t, "%Y-%m-%d %H:%M"), "2013-01-01 00:00")
+
+    attr(df$t, "tzone") <- "UTC"
+    utc <- suppressWarnings(eval_ibex(query, tables = list(src = df)))
+    expect_equal(utc$n, c(1, 1))
 })
 
 test_that("an R integer column binds through the Arrow path", {

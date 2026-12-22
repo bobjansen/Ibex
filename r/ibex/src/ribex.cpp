@@ -9,6 +9,7 @@
 // converts between R values and Ibex tables/scalars and exports results as
 // Arrow C data.
 
+#include <ibex/core/time_zone.hpp>
 #include <ibex/interop/arrow_c_data.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/repl/repl.hpp>
@@ -378,6 +379,35 @@ auto build_categorical_from_strings(SEXP column_sexp, R_xlen_t size)
                                : std::nullopt};
 }
 
+/// The zone a POSIXct prints in: its `tzone`, or the session's zone when that is
+/// absent or empty, which is also how nanoarrow labels one. R answers for the
+/// session, because `TZ` can change between calls.
+///
+/// Returns nullopt for UTC, which is what an unlabelled column means, and for a
+/// name the time-zone database lacks. R renders the latter as UTC too, while a
+/// label Ibex cannot resolve would make `resample` fail.
+auto posixct_zone(SEXP column_sexp) -> std::optional<ibex::ZoneId> {
+    SEXP tzone = Rf_getAttrib(column_sexp, Rf_install("tzone"));
+    std::string name;
+    if (TYPEOF(tzone) == STRSXP && XLENGTH(tzone) > 0 && STRING_ELT(tzone, 0) != NA_STRING) {
+        name = CHAR(STRING_ELT(tzone, 0));
+    }
+    if (name.empty()) {
+        SEXP call = PROTECT(Rf_lang1(Rf_install("Sys.timezone")));
+        int failed = 0;
+        SEXP session = PROTECT(R_tryEvalSilent(call, R_BaseEnv, &failed));
+        if (failed == 0 && TYPEOF(session) == STRSXP && XLENGTH(session) == 1 &&
+            STRING_ELT(session, 0) != NA_STRING) {
+            name = CHAR(STRING_ELT(session, 0));
+        }
+        UNPROTECT(2);
+    }
+    if (name.empty() || name == "UTC" || !ibex::is_known_zone(name)) {
+        return std::nullopt;
+    }
+    return ibex::intern_zone(name);
+}
+
 auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool encode_strings)
     -> std::expected<
         std::pair<ibex::runtime::ColumnValue, std::optional<ibex::runtime::ValidityBitmap>>,
@@ -388,7 +418,7 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
             if (TYPEOF(column_sexp) != REALSXP) {
                 return std::unexpected("column '" + name + "' POSIXct data must be numeric");
             }
-            return build_column_with_validity<ibex::Timestamp>(size, [&](R_xlen_t i) {
+            auto built = build_column_with_validity<ibex::Timestamp>(size, [&](R_xlen_t i) {
                 const double value = REAL(column_sexp)[i];
                 if (ISNA(value)) {
                     return std::pair{ibex::Timestamp{}, false};
@@ -399,6 +429,10 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
                 }
                 return std::pair{*ts, true};
             });
+            std::get<ibex::Column<ibex::Timestamp>>(built.first)
+                .set_meta(
+                    ibex::ColumnMeta{.zone = posixct_zone(column_sexp), .decimal = std::nullopt});
+            return built;
         }
 
         if (Rf_inherits(column_sexp, "Date")) {

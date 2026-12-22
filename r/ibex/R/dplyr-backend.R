@@ -468,7 +468,8 @@ ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NUL
             ),
             distinct = paste0(code, "[distinct { ", paste(vapply(step$names, ibex_quote_identifier, character(1)), collapse = ", "), " }]"),
             join = paste0(
-                "(", code, ibex_join_operator(step$join_kind),
+                "(", code,
+                ibex_join_operator(if (is.null(observe)) step$join_kind else step$observed_kind %||% step$join_kind),
                 sub(";$", "", ibex_render_steps(step$right, captures, redact, observe, scalars)),
                 # A cross join has no keys, and Ibex has no spelling for an
                 # empty `on`. Every other kind carries at least one.
@@ -648,6 +649,29 @@ ibex_warn_join_repeats <- function(rows, both) {
     rlang::warn(message, class = c(class, "dplyr_warning_join", "dplyr_warning"))
 }
 
+# The promises of a validated join, in the bits the native scan reads.
+ibex_join_promises <- c(x_once = 1, y_once = 2, x_matched = 4, y_matched = 8)
+
+# What dplyr raises for the first promise the pairs broke.
+ibex_abort_join_promise <- function(promise, row, relationship) {
+    once <- c(x = "Each row in `x` must match at most 1 row in `y`.",
+              y = "Each row in `y` must match at most 1 row in `x`.")
+    repeated <- paste0("dplyr_error_join_relationship_", gsub("-", "_", relationship, fixed = TRUE))
+    problem <- switch(
+        promise,
+        x_once = list(once[["x"]], sprintf("Row %.0f of `x` matches multiple rows in `y`.", row), repeated),
+        y_once = list(once[["y"]], sprintf("Row %.0f of `y` matches multiple rows in `x`.", row), repeated),
+        x_matched = list("Each row of `x` must have a match in `y`.",
+                         sprintf("Row %.0f of `x` does not have a match.", row),
+                         "dplyr_error_join_matches_nothing"),
+        y_matched = list("Each row of `y` must be matched by `x`.",
+                         sprintf("Row %.0f of `y` was not matched.", row),
+                         "dplyr_error_join_matches_remaining")
+    )
+    rlang::abort(c(problem[[1L]], i = problem[[2L]]), call = NULL,
+                 class = c(problem[[3L]], "dplyr_error_join", "dplyr_error"))
+}
+
 # Materialize observed pairs at their join boundary so a downstream filter,
 # projection or slice cannot remove the evidence before the warning is checked.
 # Keep the intermediate in the native session and scan it once for repeats.
@@ -657,8 +681,13 @@ ibex_execute_plan <- function(x, execute) {
         for (binding in as.list(bindings)) .Call(ibex_c_session_erase, x$session, binding)
     })
     observe <- function(code, diagnostic, scalars) {
+        # A join run as a wider one, to see the rows it would drop, drops them now.
+        dropped <- if (length(diagnostic$present)) {
+            paste0("[filter ", paste0("!is_null(", vapply(diagnostic$present, ibex_quote_identifier, character(1)),
+                                      ")", collapse = " && "), "]")
+        }
         binding <- bindings[[diagnostic$id]]
-        if (!is.null(binding)) return(binding)
+        if (!is.null(binding)) return(paste0(binding, dropped))
         binding <- ibex_new_binding_name(x$session, "observed_join")
         bindings[[diagnostic$id]] <- binding
         session_eval(x$session, paste0("let ", binding, " = collect(", code, ");"),
@@ -674,10 +703,24 @@ ibex_execute_plan <- function(x, execute) {
             session_eval(x$session, paste0("let ", pairs, " = collect(", binding, "[select { ",
                                            positions, " }][order { ", positions, " }]);"))
         }
-        rows <- .Call(ibex_c_session_join_repeats, x$session, pairs,
-                      diagnostic$positions[[1L]], diagnostic$positions[[2L]], diagnostic$both)
-        ibex_warn_join_repeats(rows, diagnostic$both)
-        binding
+        # The promise broken, the row that broke it, and the pairs before that one.
+        broken <- if (length(diagnostic$promises)) {
+            .Call(ibex_c_session_join_broken_promise, x$session, pairs,
+                  diagnostic$positions[[1L]], diagnostic$positions[[2L]],
+                  sum(ibex_join_promises[diagnostic$promises]))
+        } else {
+            c(0, 0, 2^53)
+        }
+        if (diagnostic$warns) {
+            rows <- .Call(ibex_c_session_join_repeats, x$session, pairs,
+                          diagnostic$positions[[1L]], diagnostic$positions[[2L]], diagnostic$both, broken[[3L]])
+            ibex_warn_join_repeats(rows, diagnostic$both)
+        }
+        if (broken[[1L]] != 0) {
+            ibex_abort_join_promise(names(ibex_join_promises)[match(broken[[1L]], ibex_join_promises)],
+                                    broken[[2L]], diagnostic$relationship)
+        }
+        paste0(binding, dropped)
     }
     query <- ibex_compile_plan(x, observe = observe)
     execute(query, length(bindings) > 0L)
@@ -701,6 +744,7 @@ collect.ibex_tbl <- function(x, ..., format = c("tibble", "data.frame", "nanoarr
             format = native_format
         )),
         error = function(e) {
+            if (inherits(e, "dplyr_error_join")) rlang::cnd_signal(e)
             rlang::abort("Ibex failed while executing a lazy dplyr query.", parent = e, class = "ibex_execution_error")
         }
     )
@@ -3214,10 +3258,33 @@ ibex_source_keys_unique <- function(x, keys, null_match) {
     answer
 }
 
-ibex_join_diagnostic <- function(positions, both, ordered = TRUE) {
+# `warns` asks for dplyr's warning about repeated matches, `promises` are those of
+# a validated join, and `present` are the positions a wider join left missing.
+ibex_join_diagnostic <- function(positions, both, ordered = TRUE, warns = TRUE, promises = character(),
+                                 relationship = NULL, present = character()) {
     ibex_dplyr_state$join_id <- ibex_dplyr_state$join_id + 1
     list(id = as.character(ibex_dplyr_state$join_id), positions = positions, both = both,
-         ordered = ordered)
+         ordered = ordered, warns = warns, promises = promises, relationship = relationship %||% "",
+         present = present)
+}
+
+# The promises that `relationship` and `unmatched` make about a join.
+ibex_join_validation <- function(kind, relationship, unmatched) {
+    if (!is.null(relationship) &&
+        !(rlang::is_string(relationship) &&
+          relationship %in% c("one-to-one", "one-to-many", "many-to-one", "many-to-many"))) {
+        ibex_unsupported("Unsupported `relationship`.")
+    }
+    sides <- switch(kind, inner = c("x", "y"), left = "y", right = "x", character())
+    if (!identical(unmatched, "drop") &&
+        (!is.character(unmatched) || !all(unmatched %in% c("drop", "error")) ||
+         !length(unmatched) %in% unique(c(1L, length(sides))) || !length(sides))) {
+        ibex_unsupported("Unsupported `unmatched`.")
+    }
+    must_match <- sides[rep_len(unmatched, length(sides)) == "error"]
+    c(if (isTRUE(relationship %in% c("one-to-one", "many-to-one"))) "x_once",
+      if (isTRUE(relationship %in% c("one-to-one", "one-to-many"))) "y_once",
+      if (length(must_match)) paste0(must_match, "_matched"))
 }
 
 ibex_predicate_join_term <- function(left, right, op, type, match_nulls) {
@@ -3286,12 +3353,16 @@ ibex_join_promote_time <- function(x, source, index, position) {
 }
 
 ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scalars,
-                                       keep, all_matches, reports_repeats) {
+                                       keep, all_matches, reports_repeats, promises = character(),
+                                       relationship = NULL) {
     if (!kind %in% c("inner", "left") || !is.null(keep) || !all_matches) {
         ibex_unsupported("Native inequality and rolling joins support inner and left joins with default keep and all matches.")
     }
     if (!is.character(suffix) || length(suffix) != 2L || anyNA(suffix)) {
         ibex_unsupported("Native joins require two character suffixes.")
+    }
+    if (any(c("x_matched", "y_matched") %in% promises)) {
+        ibex_unsupported("Native inequality and rolling joins do not support `unmatched`.")
     }
     left_names <- x$schema$names
     right_names <- y$schema$names
@@ -3377,6 +3448,10 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
             diagnostic <- ibex_join_diagnostic(positions, both = FALSE)
         }
     }
+    if (length(promises)) {
+        diagnostic <- ibex_join_diagnostic(positions, both = FALSE, warns = FALSE, promises = promises,
+                                           relationship = relationship)
+    }
     joined <- ibex_append_step(joined, list(kind = "order", names = positions,
                                            descending = c(FALSE, FALSE), join_diagnostic = diagnostic))
     joined$time_index <- NULL
@@ -3394,20 +3469,21 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
 ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                              na_matches, multiple, unmatched, relationship, multiple_default = TRUE,
                              user_env = NULL) {
-    many_to_many <- identical(relationship, "many-to-many")
+    promises <- ibex_join_validation(kind, relationship, unmatched)
+    explicit <- !is.null(relationship) || length(promises) > 0L
     all_matches <- identical(multiple, "all")
     select_match <- kind %in% c("inner", "left") && !is.null(by) &&
         (identical(multiple, "first") || identical(multiple, "last"))
     default_left <- all_matches && identical(kind, "left") &&
         is.null(relationship) && inherits(by, "dplyr_join_by")
-    ordered_join <- many_to_many || default_left || select_match
+    ordered_join <- explicit || default_left || select_match
     # Every default equality join reports repeated matches. Before 1.1.1 dplyr
     # reported them on the left side alone, and only for an omitted `multiple`.
     modern_warning <- utils::packageVersion("dplyr") >= "1.1.1"
     reports_repeats <- all_matches && is.null(relationship) &&
         kind %in% c("inner", "left", "right", "full") &&
         (modern_warning || multiple_default) && ibex_join_is_direct(user_env)
-    if (many_to_many) {
+    if (!is.null(relationship)) {
         local_join <- utils::getS3method("left_join", "data.frame", envir = asNamespace("dplyr"))
         if (!"relationship" %in% names(formals(local_join))) {
             ibex_unsupported("The installed dplyr version does not support relationship.")
@@ -3415,24 +3491,24 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     }
     dots <- rlang::list2(...)
     if (length(dots) || isTRUE(copy) || !(is.null(keep) || identical(keep, FALSE)) ||
-        !(all_matches || select_match) || !identical(unmatched, "drop") ||
-        (!is.null(relationship) && !many_to_many)) {
+        !(all_matches || select_match) || (select_match && "y_matched" %in% promises)) {
         ibex_unsupported("Native joins require equality keys and supported join options.")
     }
     # With a right side that holds each key tuple once, a left row has at most
     # one match, so the left row number alone fixes dplyr's output order. That
     # holds for any inner or left join that reconstructs the order (an explicit
-    # `relationship = "many-to-many"` included); right and full joins also emit
+    # `relationship` included); right and full joins also emit
     # unmatched right rows and still need the right encounter order.
-    unique_right_applies <- kind %in% c("inner", "left") && (default_left || many_to_many)
-    host_right <- if ((unique_right_applies || reports_repeats) && inherits(y, "data.frame")) y else NULL
+    # Selecting a match reads the right encounter order whatever the keys.
+    unique_right_applies <- kind %in% c("inner", "left") && !select_match && (default_left || explicit)
+    host_right <- if ((unique_right_applies || reports_repeats || length(promises)) && inherits(y, "data.frame")) y else NULL
     if (!inherits(y, "ibex_tbl")) y <- ibex_tbl(y, session = x$session, fallback = x$fallback_policy)
     if (!identical(x$session, y$session)) ibex_unsupported("Native joins require both inputs to use the same Ibex session.")
     join_scalars <- c(x$captured_scalars, y$captured_scalars)
     join_scalars <- join_scalars[!duplicated(names(join_scalars))]
     if (inherits(by, "dplyr_join_by") && any(by$condition != "==")) {
         return(ibex_native_predicate_join(x, y, kind, by, suffix, na_matches, join_scalars,
-                                          keep, all_matches, reports_repeats))
+                                          keep, all_matches, reports_repeats, promises, relationship))
     }
     # A cross join pairs every row with every row, so it has no keys to derive
     # and `cross_join()` has no `by` argument to derive them from. Every other
@@ -3514,11 +3590,12 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     }
     positions <- character()
     diagnostic <- NULL
+    observed_kind <- NULL
     if (ordered_join) {
         key_types <- x$schema$types[match(left_keys, x$schema$names)]
         right_types <- y$schema$types[match(right_keys, y$schema$names)]
         if (!identical(unname(key_types), unname(right_types)) ||
-            !all(key_types %in% c("Int64", "Float64", "Bool", "String", "Categorical"))) {
+            !all(key_types %in% c("Int64", "Float64", "Bool", "String", "Categorical", "Date", "Timestamp"))) {
             ibex_unsupported("Ordered native joins require matching primitive key types.")
         }
         if (!is.character(suffix) || length(suffix) != 2L || anyNA(suffix)) {
@@ -3530,8 +3607,16 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y), output$left, output$right))
         candidates <- sprintf("__ibex_join_row_%04d", seq_len(length(occupied) + 2L))
         unique_right <- unique_right_applies && ibex_join_unique_right(y, right_keys, host_right, null_match)
-        observe <- default_left && !unique_right && reports_repeats
-        positions <- head(setdiff(candidates, occupied), if (unique_right) 1L else 2L)
+        # Keys that cannot repeat keep their promise without a look at the pairs.
+        if ("x_once" %in% promises &&
+            (select_match || unique_right || ibex_join_unique_right(y, right_keys, host_right, null_match))) {
+            promises <- setdiff(promises, "x_once")
+        }
+        if ("y_once" %in% promises && ibex_join_unique_right(x, left_keys, NULL, null_match)) {
+            promises <- setdiff(promises, "y_once")
+        }
+        warns <- !unique_right && reports_repeats
+        positions <- head(setdiff(candidates, occupied), if (unique_right && !length(promises)) 1L else 2L)
         x <- ibex_join_add_int(x, positions[[1L]])
         if (length(positions) == 2L) y <- ibex_join_add_int(y, positions[[2L]])
         if (select_match) {
@@ -3540,8 +3625,17 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
             y <- ibex_append_step(y, list(kind = "order", names = positions[[2L]],
                                           descending = FALSE))
         }
-        if (observe) {
-            diagnostic <- ibex_join_diagnostic(positions, both = modern_warning)
+        if (warns || length(promises)) {
+            # To see the rows without a match, the join has to keep them.
+            keeps <- c(kind %in% c("left", "full"), kind %in% c("right", "full"))
+            wider <- keeps | c("x_matched", "y_matched") %in% promises
+            if (!identical(keeps, wider)) {
+                observed_kind <- if (all(wider)) "full" else if (wider[[1L]]) "left" else "right"
+            }
+            diagnostic <- ibex_join_diagnostic(
+                positions, both = modern_warning, warns = warns, promises = promises, relationship = relationship,
+                present = if (!is.null(observed_kind)) positions[c(!keeps[[2L]], !keeps[[1L]])] else character()
+            )
         }
     } else if (reports_repeats && !ibex_join_unique_right(y, right_keys, host_right, null_match) &&
                # Unique keys on either side rule out a many-to-many match. The
@@ -3569,7 +3663,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     }
     joined <- ibex_append_step(
         x,
-        list(kind = "join", join_kind = kind, right = y, keys = left_keys,
+        list(kind = "join", join_kind = kind, observed_kind = observed_kind, right = y, keys = left_keys,
              right_keys = right_keys, suffix = step_suffix, null_match = null_match,
              take = if (select_match) multiple else NULL,
              join_diagnostic = if (!ordered_join) diagnostic),

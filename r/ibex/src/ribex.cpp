@@ -17,6 +17,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -1182,44 +1183,67 @@ extern "C" SEXP ibex_c_session_erase(SEXP session_sexp, SEXP name_sexp) {
 
 namespace {
 
+/// The row positions of an observed join, ordered by the left one, nulls last,
+/// then by the right one. They are one-based; an unmatched row lacks the other
+/// side's.
+struct JoinPairs {
+    ibex::runtime::ColumnEntry left_entry;
+    ibex::runtime::ColumnEntry right_entry;
+    std::size_t rows = 0;
+
+    /// 0 for none.
+    [[nodiscard]] auto left(std::size_t row) const -> std::int64_t { return at(left_entry, row); }
+    [[nodiscard]] auto right(std::size_t row) const -> std::int64_t { return at(right_entry, row); }
+
+   private:
+    static auto at(const ibex::runtime::ColumnEntry& entry, std::size_t row) -> std::int64_t {
+        return ibex::runtime::is_null(entry, row)
+                   ? 0
+                   : std::get<ibex::Column<std::int64_t>>(*entry.column)[row];
+    }
+};
+
+auto join_pairs(RSession& session, const std::string& binding, const std::string& left_name,
+                const std::string& right_name) -> std::expected<JoinPairs, std::string> {
+    auto table = session.repl->table_binding(binding);
+    if (!table.has_value()) {
+        return std::unexpected(table.error());
+    }
+    const auto* left = table->find_entry(left_name);
+    const auto* right = table->find_entry(right_name);
+    const auto positions = [](const ibex::runtime::ColumnEntry* entry) {
+        return entry != nullptr &&
+               std::holds_alternative<ibex::Column<std::int64_t>>(*entry->column);
+    };
+    if (!positions(left) || !positions(right)) {
+        return std::unexpected("Missing Int64 row positions in a materialized join");
+    }
+    return JoinPairs{.left_entry = *left, .right_entry = *right, .rows = table->rows()};
+}
+
 struct JoinRepeats {
     std::int64_t left = 0;
     std::int64_t right = 0;
 };
 
-auto join_repeats(RSession& session, const std::string& binding, const std::string& left_name,
-                  const std::string& right_name, bool both)
-    -> std::expected<JoinRepeats, std::string> {
-    auto table = session.repl->table_binding(binding);
-    if (!table.has_value()) {
-        return std::unexpected(table.error());
-    }
-    const auto* left_entry = table->find_entry(left_name);
-    const auto* right_entry = table->find_entry(right_name);
-    using Positions = ibex::Column<std::int64_t>;
-    const auto* left = left_entry ? std::get_if<Positions>(left_entry->column.get()) : nullptr;
-    const auto* right = right_entry ? std::get_if<Positions>(right_entry->column.get()) : nullptr;
-    if (left == nullptr || right == nullptr) {
-        return std::unexpected("Missing Int64 row positions in a materialized join");
-    }
-
-    // Observed pairs arrive ordered by left position, then by right position.
-    // The positions are one-based; 0 means no repeated row on that side.
+/// The first row of each side with a second match among the first `rows` pairs,
+/// or 0.
+auto join_repeats(const JoinPairs& pairs, bool both, std::size_t rows) -> JoinRepeats {
     JoinRepeats repeats;
     std::int64_t previous_left = 0;
     robin_hood::unordered_flat_set<std::int64_t> seen_right;
-    for (std::size_t row = 0; row < table->rows(); ++row) {
-        // An unmatched row of either input pairs with nothing.
-        if (ibex::runtime::is_null(*left_entry, row) || ibex::runtime::is_null(*right_entry, row)) {
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto left = pairs.left(row);
+        const auto right = pairs.right(row);
+        if (left == 0 || right == 0) {
             continue;
         }
-        const auto left_row = (*left)[row];
-        if (repeats.left == 0 && left_row == previous_left) {
-            repeats.left = left_row;
+        if (repeats.left == 0 && left == previous_left) {
+            repeats.left = left;
         }
-        previous_left = left_row;
-        if (both && repeats.right == 0 && !seen_right.insert((*right)[row]).second) {
-            repeats.right = (*right)[row];
+        previous_left = left;
+        if (both && repeats.right == 0 && !seen_right.insert(right).second) {
+            repeats.right = right;
         }
         if (repeats.left != 0 && (!both || repeats.right != 0)) {
             break;
@@ -1228,10 +1252,77 @@ auto join_repeats(RSession& session, const std::string& binding, const std::stri
     return repeats;
 }
 
+/// What a validated join promises about its pairs, as the bits of a mask.
+enum JoinPromise : unsigned {
+    kLeftOnce = 1,      ///< A left row has at most one match.
+    kRightOnce = 2,     ///< A right row has at most one match.
+    kLeftMatched = 4,   ///< Every left row has a match.
+    kRightMatched = 8,  ///< Every right row has a match.
+};
+
+struct BrokenPromise {
+    unsigned promise = 0;  ///< One `JoinPromise`, or 0 for none.
+    std::int64_t row = 0;  ///< The one-based row of its side.
+    std::size_t pair = 0;  ///< The number of pairs before the one that shows it.
+};
+
+/// The first promise that the observed pairs break, in dplyr's order: along the
+/// left rows, a second match before a match shared with an earlier row, and the
+/// unmatched right rows last. The pairs hold every row that must be matched.
+auto broken_promise(const JoinPairs& pairs, unsigned promises) -> BrokenPromise {
+    const auto promised = [promises](JoinPromise promise) { return (promises & promise) != 0; };
+    robin_hood::unordered_flat_set<std::int64_t> seen_right;
+    for (std::size_t row = 0; row < pairs.rows; ++row) {
+        const auto left = pairs.left(row);
+        const auto right = pairs.right(row);
+        if (left == 0) {
+            return promised(kRightMatched)
+                       ? BrokenPromise{.promise = kRightMatched, .row = right, .pair = row}
+                       : BrokenPromise{.pair = row};
+        }
+        if (right == 0) {
+            if (promised(kLeftMatched)) {
+                return {.promise = kLeftMatched, .row = left, .pair = row};
+            }
+            continue;
+        }
+        if (promised(kLeftOnce) && row + 1 < pairs.rows && pairs.left(row + 1) == left) {
+            return {.promise = kLeftOnce, .row = left, .pair = row};
+        }
+        if (promised(kRightOnce) && !seen_right.insert(right).second) {
+            return {.promise = kRightOnce, .row = right, .pair = row};
+        }
+    }
+    return {.pair = pairs.rows};
+}
+
 }  // namespace
 
+extern "C" SEXP ibex_c_session_join_broken_promise(SEXP session_sexp, SEXP name_sexp,
+                                                   SEXP left_sexp, SEXP right_sexp,
+                                                   SEXP promises_sexp) {
+    auto session = session_from_sexp(session_sexp);
+    auto name = scalar_string(name_sexp, "'name'");
+    auto left = scalar_string(left_sexp, "'left'");
+    auto right = scalar_string(right_sexp, "'right'");
+    if (!session.has_value() || !name.has_value() || !left.has_value() || !right.has_value()) {
+        Rf_error("Invalid join validation arguments");
+    }
+    auto pairs = join_pairs(**session, *name, *left, *right);
+    if (!pairs.has_value()) {
+        Rf_error("%s", pairs.error().c_str());
+    }
+    const auto broken = broken_promise(*pairs, static_cast<unsigned>(Rf_asInteger(promises_sexp)));
+    SEXP out = PROTECT(Rf_allocVector(REALSXP, 3));
+    REAL(out)[0] = static_cast<double>(broken.promise);
+    REAL(out)[1] = static_cast<double>(broken.row);
+    REAL(out)[2] = static_cast<double>(broken.pair);
+    UNPROTECT(1);
+    return out;
+}
+
 extern "C" SEXP ibex_c_session_join_repeats(SEXP session_sexp, SEXP name_sexp, SEXP left_sexp,
-                                            SEXP right_sexp, SEXP both_sexp) {
+                                            SEXP right_sexp, SEXP both_sexp, SEXP rows_sexp) {
     auto session = session_from_sexp(session_sexp);
     auto name = scalar_string(name_sexp, "'name'");
     auto left = scalar_string(left_sexp, "'left'");
@@ -1239,13 +1330,16 @@ extern "C" SEXP ibex_c_session_join_repeats(SEXP session_sexp, SEXP name_sexp, S
     if (!session.has_value() || !name.has_value() || !left.has_value() || !right.has_value()) {
         Rf_error("Invalid join diagnostics arguments");
     }
-    auto repeats = join_repeats(**session, *name, *left, *right, Rf_asLogical(both_sexp) == TRUE);
-    if (!repeats.has_value()) {
-        Rf_error("%s", repeats.error().c_str());
+    auto pairs = join_pairs(**session, *name, *left, *right);
+    if (!pairs.has_value()) {
+        Rf_error("%s", pairs.error().c_str());
     }
+    const auto repeats =
+        join_repeats(*pairs, Rf_asLogical(both_sexp) == TRUE,
+                     std::min(pairs->rows, static_cast<std::size_t>(Rf_asReal(rows_sexp))));
     SEXP out = PROTECT(Rf_allocVector(REALSXP, 2));
-    REAL(out)[0] = static_cast<double>(repeats->left);
-    REAL(out)[1] = static_cast<double>(repeats->right);
+    REAL(out)[0] = static_cast<double>(repeats.left);
+    REAL(out)[1] = static_cast<double>(repeats.right);
     UNPROTECT(1);
     return out;
 }

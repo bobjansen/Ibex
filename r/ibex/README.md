@@ -40,8 +40,9 @@ and a column (or `desc(column)`) to rank by, for ungrouped and `group_by()` data
 ties and `by =` replay locally.
 Filtering joins and default `left_join()` accept equality `join_by()` conditions. If right-key uniqueness is unknown, the left join
 checks its matched pairs for dplyr's multiplicity warning during
-`collect()` or `compute()`. Mutating equality joins with explicit
-`relationship = "many-to-many"` accept
+`collect()` or `compute()`. `relationship` and `unmatched = "error"` are validated
+then too, with dplyr's errors. Mutating equality joins with an explicit
+`relationship` accept
 matching primitive or Categorical keys. Inner and left equality joins also support
 `multiple = "first"` and `"last"` in the right input's encounter order.
 Inner and left joins also support numeric and temporal inequalities and

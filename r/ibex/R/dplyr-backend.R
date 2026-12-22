@@ -942,9 +942,9 @@ ibex_null_nan_operand <- function(value) {
 }
 
 # One arithmetic operand as the core takes it: a logical counts as zero or one,
-# and text and timestamps have no arithmetic there.
+# and text has no arithmetic there.
 ibex_arithmetic_operand <- function(value, expr) {
-    if (value$type %in% c("String", "Categorical", "Timestamp")) {
+    if (value$type %in% c("String", "Categorical")) {
         ibex_unsupported(paste0("Native arithmetic does not take ", value$type, " values."), expr)
     }
     if (value$type == "Bool") {
@@ -976,6 +976,40 @@ ibex_translate_modulo <- function(left, right, state) {
                           right$code, " < 0)) => ", remainder, " + ", right$code,
                           ", else => ", remainder, " })")
     result(code, "Float64", nullable)
+}
+
+# `value`, or the number it always is: `expr` when it reads no data, as in
+# `sent + 5 * 60`. The translation has vetted its calls.
+ibex_fold_number <- function(value, expr, quo_env, state) {
+    if (value$type != "Float64" || length(value$refs) || value$aggregate || value$ordered ||
+        identical(value$code$kind, "capture")) {
+        return(value)
+    }
+    number <- tryCatch(rlang::eval_bare(expr, quo_env), error = function(e) NULL)
+    if (!is.double(number) || is.object(number) || length(number) != 1L || is.na(number)) return(value)
+    ibex_capture_scalar(state, number, expr)
+}
+
+# The nanoseconds in `timestamp + seconds` or `timestamp - seconds`. A captured
+# number may be fractional; a column holds whole seconds.
+ibex_second_count <- function(value, state, expr) {
+    if (is.list(value$code) && identical(value$code$kind, "capture")) {
+        seconds <- as.double(state$scalars[[value$code$id]])
+        # Within about 30 years, and written as whole seconds and nanoseconds,
+        # which a double holds exactly where their total does not fit.
+        if (abs(seconds) <= 1e9) {
+            state$scalars[[value$code$id]] <- NULL
+            whole <- trunc(seconds)
+            code <- sprintf("(%.0fs + %.0fns)", abs(whole), round(abs(seconds - whole) * 1e9))
+            if (seconds < 0) code <- paste0("(-", code, ")")
+            return(ibex_expr_result(code, "Int64", FALSE))
+        }
+    }
+    if (value$type != "Int64") {
+        ibex_unsupported("Native timestamp arithmetic requires a captured number or whole seconds.", expr)
+    }
+    value$code <- ibex_fragment("(", value$code, " * 1s)")
+    value
 }
 
 # The number of days in `date + days` or `date - days`. R writes `date + 1` with
@@ -1081,14 +1115,15 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
 
     if (!is.null(operator) && operator %in% c("+", "-", "*", "/", "%%", "==", "!=", "<", "<=", ">", ">=", "&", "|")) {
         # `date - date` is a difftime in R. Only a comparison, which reads it as
-        # a number of days, can take the core's integer instead.
+        # a number of days, can take the core's integer instead. The unit of
+        # `time - time` depends on the data, so nothing can.
         compared <- isTRUE(state$compared_difference)
         state$compared_difference <- FALSE
         comparison <- operator %in% c("==", "!=", "<", "<=", ">", ">=")
         if (length(expr) == 2L && operator %in% c("+", "-")) {
             value <- ibex_arithmetic_operand(
                 ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate), expr)
-            if (value$type == "Date") ibex_unsupported("A date has no sign.", expr)
+            if (value$type %in% c("Date", "Timestamp")) ibex_unsupported("A date or time has no sign.", expr)
             if (operator == "+") return(value)
             value$code <- ibex_fragment("(-", value$code, ")")
             value$negated_code <- NULL
@@ -1105,21 +1140,26 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (operator %in% c("+", "-", "*", "/", "%%")) {
             left <- ibex_arithmetic_operand(left, expr)
             right <- ibex_arithmetic_operand(right, expr)
-            dates <- c("left", "right")[c(left$type, right$type) == "Date"]
+            dates <- c("left", "right")[c(left$type, right$type) %in% c("Date", "Timestamp")]
         }
         if (length(dates)) {
             if (length(dates) == 2L) {
+                if ("Timestamp" %in% c(left$type, right$type)) {
+                    ibex_unsupported("The unit of a difference of times depends on the data.", expr)
+                }
                 if (operator != "-" || !compared) {
                     ibex_unsupported("A difference of dates is native only when compared with a number.", expr)
                 }
             } else if (operator == "+" || (operator == "-" && dates == "left")) {
+                moved <- if (dates == "left") left$type else right$type
+                count <- if (moved == "Date") ibex_day_count else ibex_second_count
                 if (dates == "left") {
-                    right <- ibex_day_count(right, state, expr)
+                    right <- count(ibex_fold_number(right, expr[[3]], quo_env, state), state, expr)
                 } else {
-                    left <- ibex_day_count(left, state, expr)
+                    left <- count(ibex_fold_number(left, expr[[2]], quo_env, state), state, expr)
                 }
             } else {
-                ibex_unsupported("Native date arithmetic only adds or subtracts days.", expr)
+                ibex_unsupported("Native date and time arithmetic only adds or subtracts.", expr)
             }
         }
         if (operator == "%%") return(ibex_translate_modulo(left, right, state))
@@ -1128,7 +1168,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             right <- ibex_null_nan_operand(right)
         }
         rendered <- switch(operator, "&" = "&&", "|" = "||", operator)
-        type <- if (operator %in% c("==", "!=", "<", "<=", ">", ">=", "&", "|")) "Bool" else if (length(dates) == 2L) "Int64" else if (length(dates)) "Date" else if (operator == "/" || "Float64" %in% c(left$type, right$type)) "Float64" else left$type
+        type <- if (operator %in% c("==", "!=", "<", "<=", ">", ">=", "&", "|")) "Bool" else if (length(dates) == 2L) "Int64" else if (length(dates)) moved else if (operator == "/" || "Float64" %in% c(left$type, right$type)) "Float64" else left$type
         return(ibex_expr_result(ibex_fragment("(", left$code, " ", rendered, " ", right$code, ")"), type, left$nullable || right$nullable, left$aggregate || right$aggregate, c(left$refs, right$refs), left$rank || right$rank, left$ordered || right$ordered))
     }
     if (identical(operator, "!")) {

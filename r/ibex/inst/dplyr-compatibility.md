@@ -144,9 +144,13 @@ every column nullable, which only ever costs native execution.
 
 Arithmetic reads a logical as zero and one. A date plus or minus a whole number
 of days is a date; the count may be an integer column or a captured number such
-as the `30` in `placed + 30`. A difference of two dates is native when it is
+as the `30` in `placed + 30`. A timestamp likewise moves by seconds, as in
+`sent + 5 * 60`: an integer column, or a captured number, which may be
+fractional. The result is the same instant as in R, but like other timestamps
+computed from a data frame it is labelled UTC. A difference of two dates is native when it is
 compared with a number, as in `shipped - placed > 7`. Kept as a column it is a
-`difftime` in R, so it uses local dplyr, as does arithmetic on timestamps.
+`difftime` in R, so it uses local dplyr, as does any difference of timestamps,
+whose unit R picks from the data.
 
 With `na.rm = TRUE`, floating-point reductions translate NaN to null before
 aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.

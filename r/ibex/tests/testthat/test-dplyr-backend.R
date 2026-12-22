@@ -1393,6 +1393,55 @@ test_that("filter_out drops only true predicates and preserves group semantics",
     expect_equal(dplyr::filter_out(replay, grepl("^b", g)), dplyr::filter_out(input, grepl("^b", g)))
 })
 
+test_that("a captured NA is a null of its type", {
+    df <- data.frame(i = c(1L, NA, 3L), x = c(1.5, NaN, NA), s = c("a", NA, "c"),
+                     f = factor(c("u", "v", NA)), flag = c(TRUE, FALSE, NA),
+                     d = as.Date("2024-06-01") + 0:2,
+                     p = as.POSIXct("2024-06-01", tz = "Asia/Tokyo") + 0:2)
+    none <- NA
+    int <- NA_integer_
+    dbl <- NA_real_
+    chr <- NA_character_
+    lazy <- ibex_tbl(df, fallback = "error")
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = none, b = int, c = dbl, e = chr, g = NA, h = NA_character_))
+    same(function(t) dplyr::mutate(t, a = i + int, b = i * dbl, c = i - none, e = NA + 1, g = i / NA,
+                                   h = i %% int, j = d + int, k = d - NA, l = p + dbl, m = p - NA,
+                                   n = p + int, o = none + none, q = -NA, r = -none,
+                                   u = dplyr::if_else(flag, int, x)))
+    same(function(t) dplyr::mutate(t, a = i > int, b = i == NA, c = s == chr, e = s == NA, g = f == chr,
+                                   h = d < NA, j = p > NA, k = flag & NA, l = flag | none, m = !none))
+    same(function(t) dplyr::mutate(t, a = is.na(none), b = is.na(dbl), c = is.nan(dbl),
+                                   e = dplyr::coalesce(i, int), g = dplyr::coalesce(chr, s),
+                                   h = dplyr::coalesce(NA, i), j = pmax(i, NA), k = pmin(i, int),
+                                   l = abs(int), m = sqrt(NA), n = as.Date(NA),
+                                   o = dplyr::between(i, NA, 5L)))
+    same(function(t) dplyr::mutate(t, a = dplyr::if_else(flag, i, int), b = dplyr::if_else(flag, x, none),
+                                   c = dplyr::if_else(flag, chr, s), e = dplyr::if_else(none, 1, 2),
+                                   g = dplyr::if_else(flag, d, none, missing = d),
+                                   h = dplyr::lag(i, default = int), j = dplyr::lead(s, default = none)))
+    same(function(t) dplyr::filter(t, is.na(dbl)))
+    for (dropped in rlang::exprs(NA, none, i > int, s == chr, x < dbl, flag & none, f == NA)) {
+        same(function(t) dplyr::filter(t, !!dropped))
+    }
+    same(function(t) dplyr::filter(t, i > int | flag))
+    same(function(t) dplyr::summarise(t, a = dplyr::n() + int, b = dplyr::n() > none))
+    same(function(t) dplyr::ungroup(dplyr::mutate(dplyr::group_by(t, flag), a = int, b = dplyr::n() + NA)))
+
+    expect_error(dplyr::mutate(lazy, a = NaN), "NaN")
+    expect_error(dplyr::mutate(lazy, a = sum(int, na.rm = TRUE)), "captured NA")
+    out <- suppressWarnings(eval_ibex(
+        "src[select { a = ^l, b = ^i, c = ^x, e = ^s }];", tables = list(src = df),
+        scalars = list(l = NA, i = int, x = dbl, s = chr)
+    ))
+    expect_true(all(is.na(out)))
+    expect_type(out$a, "logical")
+    expect_type(out$e, "character")
+    expect_false(any(is.nan(out$c)))
+})
+
 test_that("if_else uses a typed case and handles missing conditions", {
     input <- tibble::tibble(flag = c(TRUE, FALSE, NA, TRUE),
                             x = c(2, 0, NA_real_, NaN), value = c(3L, 4L, 5L, 6L))

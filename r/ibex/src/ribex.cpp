@@ -195,6 +195,9 @@ auto build_scalar_from_r(SEXP value, const std::string& name)
         if (TYPEOF(value) != REALSXP) {
             return std::unexpected("scalar '" + name + "' POSIXct value must be numeric");
         }
+        if (ISNA(REAL(value)[0])) {
+            return ibex::runtime::ScalarValue{ibex::NullScalar{ibex::ScalarKind::Timestamp}};
+        }
         auto ts = parse_timestamp_seconds(REAL(value)[0], "scalar '" + name + "'");
         if (!ts.has_value()) {
             return std::unexpected(ts.error());
@@ -203,12 +206,16 @@ auto build_scalar_from_r(SEXP value, const std::string& name)
     }
 
     if (Rf_inherits(value, "Date")) {
+        const ibex::runtime::ScalarValue null{ibex::NullScalar{ibex::ScalarKind::Date}};
         double raw = 0.0;
         if (TYPEOF(value) == REALSXP) {
             raw = REAL(value)[0];
+            if (ISNA(raw)) {
+                return null;
+            }
         } else if (TYPEOF(value) == INTSXP) {
             if (INTEGER(value)[0] == NA_INTEGER) {
-                return std::unexpected("scalar '" + name + "' must not be NA");
+                return null;
             }
             raw = static_cast<double>(INTEGER(value)[0]);
         } else {
@@ -224,7 +231,7 @@ auto build_scalar_from_r(SEXP value, const std::string& name)
     switch (TYPEOF(value)) {
         case LGLSXP:
             if (LOGICAL(value)[0] == NA_LOGICAL) {
-                return std::unexpected("scalar '" + name + "' must not be NA");
+                return ibex::runtime::ScalarValue{ibex::NullScalar{ibex::ScalarKind::Bool}};
             }
             return ibex::runtime::ScalarValue{LOGICAL(value)[0] != 0};
         case INTSXP:
@@ -233,17 +240,17 @@ auto build_scalar_from_r(SEXP value, const std::string& name)
                                        "': factor is not supported; convert to character");
             }
             if (INTEGER(value)[0] == NA_INTEGER) {
-                return std::unexpected("scalar '" + name + "' must not be NA");
+                return ibex::runtime::ScalarValue{ibex::NullScalar{ibex::ScalarKind::Int}};
             }
             return ibex::runtime::ScalarValue{static_cast<std::int64_t>(INTEGER(value)[0])};
         case REALSXP:
             if (ISNA(REAL(value)[0])) {
-                return std::unexpected("scalar '" + name + "' must not be NA");
+                return ibex::runtime::ScalarValue{ibex::NullScalar{ibex::ScalarKind::Double}};
             }
             return ibex::runtime::ScalarValue{REAL(value)[0]};
         case STRSXP:
             if (STRING_ELT(value, 0) == NA_STRING) {
-                return std::unexpected("scalar '" + name + "' must not be NA");
+                return ibex::runtime::ScalarValue{ibex::NullScalar{ibex::ScalarKind::String}};
             }
             return ibex::runtime::ScalarValue{std::string(CHAR(STRING_ELT(value, 0)))};
         default:

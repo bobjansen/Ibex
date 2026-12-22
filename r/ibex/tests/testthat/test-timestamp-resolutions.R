@@ -269,6 +269,43 @@ test_that("lag(), lead() and if_else() take timestamps and dates", {
     expect_error(dplyr::mutate(lazy, a = dplyr::lag(p, default = 1)), "scalar of the input type")
 })
 
+test_that("a captured NA timestamp or date is a typed null", {
+    df <- data.frame(p = as.POSIXct("2024-06-01 09:30:00", tz = "Asia/Tokyo") + 0:3,
+                     d = as.Date("2024-06-01") + 0:3, flag = c(TRUE, FALSE, NA, TRUE))
+    none <- as.POSIXct(NA, tz = "America/New_York")
+    unzoned <- as.POSIXct(NA)
+    nan <- as.POSIXct(NaN, origin = "1970-01-01", tz = "Asia/Tokyo")
+    no_day <- as.Date(NA)
+    logical_na <- structure(NA, class = "Date")
+    lazy <- ibex_tbl(df, fallback = "error")
+    same <- function(verbs) {
+        actual <- as.data.frame(dplyr::collect(verbs(lazy)))
+        expected <- as.data.frame(dplyr::collect(verbs(df)))
+        expect_equal(actual, expected)
+        for (name in names(expected)) {
+            expect_identical(attr(actual[[name]], "tzone"), attr(expected[[name]], "tzone"))
+        }
+    }
+    same(function(x) dplyr::mutate(x, a = none, b = none + 60, c = nan, e = no_day, f = no_day + 1,
+                                   g = is.na(none), h = p > none, i = is.na(p + 60)))
+    same(function(x) dplyr::mutate(x, a = dplyr::if_else(flag, none, p),
+                                   b = dplyr::if_else(flag, p, unzoned),
+                                   c = dplyr::if_else(flag, unzoned, p),
+                                   e = dplyr::coalesce(none, p), f = dplyr::coalesce(p, none),
+                                   g = pmax(p, none), h = dplyr::lag(p, default = none),
+                                   i = dplyr::if_else(flag, d, no_day),
+                                   j = dplyr::lead(d, default = no_day)))
+    same(function(x) dplyr::filter(x, p > none))
+    same(function(x) dplyr::filter(x, p > none | flag))
+    same(function(x) dplyr::filter(x, is.na(none)))
+    expect_true(all(is.na(dplyr::collect(dplyr::mutate(lazy, k = logical_na))$k)))
+
+    out <- suppressWarnings(eval_ibex("src[update { k = coalesce(^none, p), n = is_null(^day) }];",
+                                      tables = list(src = df), scalars = list(none = none, day = no_day)))
+    expect_equal(as.numeric(out$k), as.numeric(df$p))
+    expect_true(all(out$n))
+})
+
 test_that("an R integer column binds through the Arrow path", {
     skip_if_no_nanoarrow()
 

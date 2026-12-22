@@ -779,7 +779,15 @@ ibex_capture_scalar <- function(state, value, expr) {
     if (length(value) != 1L || is.object(value) && !inherits(value, c("Date", "POSIXct"))) {
         ibex_unsupported("Captured values must be supported length-one scalars.", expr)
     }
-    if (is.na(value)) ibex_unsupported("Captured NA values are not supported by the scalar bridge.", expr)
+    missing <- is.na(value)
+    if (missing && inherits(value, c("Date", "POSIXct"))) {
+        # A typed null in Ibex. R may store the NA as a logical or a NaN; the
+        # attributes hold the time zone.
+        value[] <- NA
+        storage.mode(value) <- "double"
+    } else if (is.double(value) && is.nan(value)) {
+        ibex_unsupported("Captured NaN values are not supported by the scalar bridge.", expr)
+    }
     if (!is.logical(value) && !is.integer(value) && !is.double(value) && !is.character(value) &&
         !inherits(value, c("Date", "POSIXct"))) {
         ibex_unsupported("Captured value has no Ibex scalar representation.", expr)
@@ -788,7 +796,20 @@ ibex_capture_scalar <- function(state, value, expr) {
     id <- as.character(ibex_dplyr_state$capture_id)
     state$scalars[[id]] <- value
     type <- if (inherits(value, "Date")) "Date" else if (inherits(value, "POSIXct")) "Timestamp" else if (is.logical(value)) "Bool" else if (is.integer(value)) "Int64" else if (is.double(value)) "Float64" else "String"
-    ibex_expr_result(list(kind = "capture", id = id, r_class = class(value)[[1]]), type, FALSE)
+    result <- ibex_expr_result(list(kind = "capture", id = id, r_class = class(value)[[1]]), type, missing)
+    # R's plain `NA` is logical, and takes the type of whatever it meets.
+    if (missing && type == "Bool") result$plain_na <- TRUE
+    result
+}
+
+# `value`, or for a plain NA the NA of `type`.
+ibex_adapt_na <- function(value, type, state, expr) {
+    if (!isTRUE(value$plain_na)) return(value)
+    na <- switch(type, Int64 = NA_integer_, Float64 = NA_real_, String = , Categorical = NA_character_,
+                 Date = as.Date(NA), Timestamp = as.POSIXct(NA), NULL)
+    if (is.null(na)) return(value)
+    state$scalars[[value$code$id]] <- NULL
+    ibex_capture_scalar(state, na, expr)
 }
 
 ibex_fragment <- function(..., sep = "") {
@@ -894,7 +915,10 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
                            character = "String", logical = "Unknown", "Unsupported")
             return(ibex_expr_result("null", type))
         }
-        translate(arg)
+        value <- translate(arg)
+        if (!isTRUE(value$plain_na)) return(value)
+        state$scalars[[value$code$id]] <- NULL
+        ibex_expr_result("null")
     }
     branches <- list(branch(matched$true), branch(matched$false), branch(matched$missing))
     values <- c(list(condition), branches)
@@ -984,7 +1008,7 @@ ibex_translate_modulo <- function(left, right, state) {
     if (left$type == "Int64" && right$type == "Int64") {
         # A zero divisor gives NA, which only a captured divisor rules out.
         captured <- is.list(right$code) && identical(right$code$kind, "capture")
-        total <- captured && state$scalars[[right$code$id]] != 0
+        total <- captured && isTRUE(state$scalars[[right$code$id]] != 0)
         return(result(ibex_call("floormod", list(left$code, right$code)), "Int64",
                       nullable || !total))
     }
@@ -1003,7 +1027,7 @@ ibex_fold_number <- function(value, expr, quo_env, state) {
         return(value)
     }
     number <- tryCatch(rlang::eval_bare(expr, quo_env), error = function(e) NULL)
-    if (!is.double(number) || is.object(number) || length(number) != 1L || is.na(number)) return(value)
+    if (!is.double(number) || is.object(number) || length(number) != 1L || is.nan(number)) return(value)
     ibex_capture_scalar(state, number, expr)
 }
 
@@ -1012,6 +1036,10 @@ ibex_fold_number <- function(value, expr, quo_env, state) {
 ibex_second_count <- function(value, state, expr) {
     if (is.list(value$code) && identical(value$code$kind, "capture")) {
         seconds <- as.double(state$scalars[[value$code$id]])
+        if (is.na(seconds)) {
+            state$scalars[[value$code$id]] <- NULL
+            return(ibex_capture_scalar(state, NA_integer_, expr))
+        }
         # Within about 30 years, and written as whole seconds and nanoseconds,
         # which a double holds exactly where their total does not fit.
         if (abs(seconds) <= 1e9) {
@@ -1034,7 +1062,7 @@ ibex_second_count <- function(value, state, expr) {
 ibex_day_count <- function(value, state, expr) {
     if (value$type == "Float64" && is.list(value$code) && identical(value$code$kind, "capture")) {
         days <- state$scalars[[value$code$id]]
-        if (days == trunc(days) && abs(days) <= .Machine$integer.max) {
+        if (is.na(days) || days == trunc(days) && abs(days) <= .Machine$integer.max) {
             state$scalars[[value$code$id]] <- NULL
             return(ibex_capture_scalar(state, as.integer(days), expr))
         }
@@ -1154,7 +1182,14 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         left <- translate(expr[[2]])
         right <- translate(expr[[3]])
         dates <- character()
-        if (operator %in% c("+", "-", "*", "/", "%%")) {
+        arithmetic <- operator %in% c("+", "-", "*", "/", "%%")
+        # In arithmetic a logical counts, and dates and times move by a count.
+        partner <- function(value) {
+            if (arithmetic && value$type %in% c("Bool", "Date", "Timestamp")) "Int64" else value$type
+        }
+        left <- ibex_adapt_na(left, partner(right), state, expr)
+        right <- ibex_adapt_na(right, partner(left), state, expr)
+        if (arithmetic) {
             left <- ibex_arithmetic_operand(left, expr)
             right <- ibex_arithmetic_operand(right, expr)
             dates <- c("left", "right")[c(left$type, right$type) %in% c("Date", "Timestamp")]
@@ -1379,6 +1414,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         value_args <- args[arg_names == "" | is.na(arg_names)]
         if (length(value_args) != 1L) ibex_unsupported(paste0("`", fn, "()` requires one data argument."), expr)
         value <- ibex_translate_expr(value_args[[1]], quo_env, x, context, state, TRUE)
+        if (identical(value$code$kind, "capture") && value$nullable) {
+            ibex_unsupported(paste0("Native `", fn, "()` does not reduce a captured NA."), expr)
+        }
         na_name <- if (fn %in% c("first", "last")) "na_rm" else "na.rm"
         endpoints <- fn %in% c("first", "last")
         default_index <- which(arg_names == "default")
@@ -1457,6 +1495,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     translated <- lapply(args, function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate))
     if (identity == "dplyr::between" && isTRUE(state$null_float_comparison)) {
         translated <- lapply(translated, ibex_null_nan_operand)
+    }
+    if (!identity %in% c("base::is.na", "base::is.nan")) {
+        known <- vapply(Filter(function(value) !isTRUE(value$plain_na), translated), `[[`, character(1), "type")
+        type <- if (length(known)) known[[1L]] else if (identity == "base::as.Date") "Date" else "Float64"
+        translated <- lapply(translated, ibex_adapt_na, type, state, expr)
     }
     codes <- lapply(translated, `[[`, "code")
     nullable <- any(vapply(translated, `[[`, logical(1), "nullable"))

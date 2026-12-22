@@ -177,7 +177,9 @@ dplyr so leading or trailing missing values keep their positions. Ibex's
 rolling helpers use a null default for partial rolling statistics.
 
 Ibex does not implement R vector recycling. Only columns and supported
-length-one scalar captures are translated. Captured values cross through the
+length-one scalar captures are translated. A captured `NA` is a null of its
+type, and a plain `NA`, as in R, takes the type of what it is combined with; a
+captured `NaN` is not translated. Captured values cross through the
 scalar registry and appear as typed, redacted placeholders in `show_query()`;
 their values are never interpolated into source.
 

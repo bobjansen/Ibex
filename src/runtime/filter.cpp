@@ -566,6 +566,39 @@ auto arith_vec(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t lhs_off,
             }
         }
     }
+    // Date + days, days + Date and Date - days. The sum is taken unsigned so
+    // that leaving Date's range is unspecified (SPEC 3.2) but not undefined.
+    const auto shift_dates = [n](const Date* dates, const std::int64_t* days, bool add) {
+        Column<Date> out;
+        out.resize(n);
+        Date* dst = out.data();
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto base = static_cast<std::uint32_t>(dates[i].days);
+            const auto delta = static_cast<std::uint32_t>(days[i]);
+            dst[i].days = static_cast<std::int32_t>(add ? base + delta : base - delta);
+        }
+        return ColumnValue{std::move(out)};
+    };
+    if (op == ir::ArithmeticOp::Add || op == ir::ArithmeticOp::Sub) {
+        const bool add = op == ir::ArithmeticOp::Add;
+        const auto* l_date = std::get_if<Column<Date>>(lhs_input);
+        const auto* r_int = std::get_if<Column<std::int64_t>>(rhs_input);
+        if (l_date != nullptr && r_int != nullptr) {
+            return shift_dates(l_date->data() + lhs_off, r_int->data() + rhs_off, add);
+        }
+        const auto* l_int = std::get_if<Column<std::int64_t>>(lhs_input);
+        const auto* r_date = std::get_if<Column<Date>>(rhs_input);
+        if (add && l_int != nullptr && r_date != nullptr) {
+            return shift_dates(r_date->data() + rhs_off, l_int->data() + lhs_off, add);
+        }
+    }
+    const auto is_temporal = [](const ColumnValue& column) {
+        return std::holds_alternative<Column<Date>>(column) ||
+               std::holds_alternative<Column<Timestamp>>(column);
+    };
+    if (is_temporal(lhs) || is_temporal(rhs)) {
+        return std::unexpected("filter: " + std::string(kTemporalArithmeticError));
+    }
     if (std::holds_alternative<Column<bool>>(lhs) || std::holds_alternative<Column<bool>>(rhs)) {
         return std::unexpected(
             "filter: Bool arithmetic not supported; convert explicitly with Int64(x)");

@@ -3345,6 +3345,92 @@ TEST_CASE("filter supports Date subtraction for lag day deltas") {
     REQUIRE((*ids)[1] == 4);
 }
 
+TEST_CASE("Date arithmetic counts and moves whole days in every context", "[expr][date]") {
+    const auto day = [](unsigned d) { return date_from_ymd(2024, 1, d); };
+    runtime::Table table;
+    table.add_column("g", Column<std::int64_t>{1, 1, 2});
+    table.add_column("a", Column<Date>{day(1), day(5), day(31)});
+    table.add_column("b", Column<Date>{day(4), day(3), day(31)});
+    table.add_column("n", Column<std::int64_t>{1, -2, 30});
+    table.add_column("m", Column<std::int64_t>{1, 2, 3},
+                     runtime::ValidityBitmap{true, false, true});
+    runtime::TableRegistry registry;
+    registry.emplace("d", table);
+    runtime::ScalarRegistry scalars;
+    scalars.emplace("start", day(1));
+    scalars.emplace("week", std::int64_t{7});
+
+    const auto run = [&](const std::string& query) {
+        CAPTURE(query);
+        auto ir = require_ir(query.c_str());
+        auto result = runtime::interpret(*ir, registry, &scalars);
+        INFO((result.has_value() ? std::string{} : result.error()));
+        REQUIRE(result.has_value());
+        return std::move(*result);
+    };
+    const auto ints = [&](const std::string& query, std::vector<std::int64_t> want) {
+        CAPTURE(query);
+        const auto out = run(query);
+        const auto* k = std::get_if<Column<std::int64_t>>(out.find("k"));
+        REQUIRE(k != nullptr);
+        REQUIRE(k->size() == want.size());
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CHECK((*k)[i] == want[i]);
+        }
+    };
+    const auto dates = [&](const std::string& query, std::vector<Date> want) {
+        CAPTURE(query);
+        const auto out = run(query);
+        const auto* k = std::get_if<Column<Date>>(out.find("k"));
+        REQUIRE(k != nullptr);
+        REQUIRE(k->size() == want.size());
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CHECK((*k)[i] == want[i]);
+        }
+    };
+
+    ints("d[select { k = b - a }];", {3, -2, 0});
+    ints("d[select { k = (b - a) * 2 + n }];", {7, -6, 30});
+    ints("d[select { k = a - start }];", {0, 4, 30});
+    ints("d[select { k = max(b) - min(a) }];", {30});
+    ints("d[select { k = max(b) - min(a) }, by g];", {3, 0});
+    ints("d[filter b - a > 0, select { k = n }];", {1});
+
+    dates("d[select { k = a + 1 }];", {day(2), day(6), date_from_ymd(2024, 2, 1)});
+    dates("d[select { k = 1 + a }];", {day(2), day(6), date_from_ymd(2024, 2, 1)});
+    dates("d[select { k = a - n }];", {date_from_ymd(2023, 12, 31), day(7), day(1)});
+    dates("d[select { k = a + week }];", {day(8), day(12), date_from_ymd(2024, 2, 7)});
+    dates("d[select { k = max(a) + 1 }];", {date_from_ymd(2024, 2, 1)});
+    dates("d[filter a >= date\"2024-01-03\" + 2, select { k = a }];", {day(5), day(31)});
+    dates("d[filter a < b - 1, select { k = a }];", {day(1)});
+
+    // A null day count gives a null date.
+    const auto nullable = run("d[select { k = a + m }];");
+    const auto* entry = nullable.find_entry("k");
+    REQUIRE(entry != nullptr);
+    REQUIRE(entry->validity.has_value());
+    CHECK((*entry->validity)[0]);
+    CHECK_FALSE((*entry->validity)[1]);
+    CHECK((*entry->validity)[2]);
+}
+
+TEST_CASE("Date arithmetic without a meaning is rejected", "[expr][date]") {
+    runtime::Table table;
+    table.add_column("a", Column<Date>{date_from_ymd(2024, 1, 1)});
+    table.add_column("p", Column<Timestamp>{ts_from_nanos(5)});
+    table.add_column("n", Column<std::int64_t>{2});
+    runtime::TableRegistry registry;
+    registry.emplace("d", table);
+    for (const char* expr : {"a + a", "1 - a", "a * 2", "a / 2", "a % 7", "a + 1.5", "-a", "p + 1",
+                             "p - p", "p - a", "a + true", "a + \"x\""}) {
+        CAPTURE(expr);
+        auto select = require_ir(("d[select { k = " + std::string(expr) + " }];").c_str());
+        CHECK_FALSE(runtime::interpret(*select, registry).has_value());
+        auto filter = require_ir(("d[filter " + std::string(expr) + " > n];").c_str());
+        CHECK_FALSE(runtime::interpret(*filter, registry).has_value());
+    }
+}
+
 // --- cumsum / cumprod tests ---------------------------------------------------
 
 TEST_CASE("cumsum on Int column produces running sum") {

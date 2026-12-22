@@ -3,6 +3,7 @@
 
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
+#include <ibex/core/time.hpp>
 #include <ibex/ir/canonicalize.hpp>
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/expr_predicates.hpp>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <robin_hood.h>
@@ -256,6 +258,21 @@ auto fold_cmp(CompareOp op, const Literal& l, const Literal& r) -> std::optional
 // Fold an arithmetic op on two literals when both are numeric (int64 or
 // double, matching types). Mod is integer-only. Returns nullopt otherwise.
 auto fold_arith(ArithmeticOp op, const Literal& l, const Literal& r) -> std::optional<Literal> {
+    // `date"2024-01-01" + 30` is a literal too, so a comparison with it stays
+    // one with a constant. Outside Date's range it is left to run.
+    if (const auto* date = std::get_if<Date>(&l.value)) {
+        const auto* days = std::get_if<std::int64_t>(&r.value);
+        constexpr std::int64_t kLimit = std::numeric_limits<std::int32_t>::max();
+        if (days == nullptr || *days > kLimit || *days < -kLimit ||
+            (op != ArithmeticOp::Add && op != ArithmeticOp::Sub)) {
+            return std::nullopt;
+        }
+        const std::int64_t shifted = date->days + (op == ArithmeticOp::Add ? *days : -*days);
+        if (shifted > kLimit || shifted < std::numeric_limits<std::int32_t>::min()) {
+            return std::nullopt;
+        }
+        return Literal{.value = Date{static_cast<std::int32_t>(shifted)}};
+    }
     if (const auto* li = std::get_if<std::int64_t>(&l.value)) {
         const auto* ri = std::get_if<std::int64_t>(&r.value);
         if (ri == nullptr) {

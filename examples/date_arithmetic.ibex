@@ -1,0 +1,16 @@
+// Arithmetic on dates, in whole days.
+
+let orders = Table {
+    customer = ["ann", "bob", "ann", "bob"],
+    placed   = [date"2024-01-30", date"2024-02-01", date"2024-02-27", date"2024-03-01"],
+    shipped  = [date"2024-02-02", date"2024-02-12", date"2024-03-01", null]
+};
+
+// Date - Date is a number of days; Date + n and Date - n are dates.
+orders[update { waited = shipped - placed, due = placed + 30 }];
+
+// In a filter: orders that took more than a week to ship.
+orders[filter shipped - placed > 7];
+
+// Days since the same customer's previous order.
+orders[update { gap = placed - lag(placed, 1, default = null) }, by customer];

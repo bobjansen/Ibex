@@ -1479,6 +1479,11 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
     -> std::expected<ColResult, std::string>;
 /// Element-wise arithmetic. `lhs_off`/`rhs_off` are the operands' `ColResult::offset`
 /// — the output is always dense, so only the inputs carry one.
+/// What arithmetic on a Date or Timestamp reports when it has no meaning.
+inline constexpr std::string_view kTemporalArithmeticError =
+    "the only date/time arithmetic is Date - Date, Date + Int64, Int64 + Date and Date - Int64 "
+    "(whole days)";
+
 [[nodiscard]] auto arith_vec(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t lhs_off,
                              const ColumnValue& rhs, std::size_t rhs_off, std::size_t n)
     -> std::expected<ColumnValue, std::string>;

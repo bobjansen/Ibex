@@ -507,6 +507,8 @@ iris[<span class="kw">distinct</span> { Species, `Sepal.Length` }];</code></pre>
             temporary columns first. <code>Date - Date</code> returns an
             integer day delta, so calendar-adjacent filters can combine
             <code>lag(date_col, 1)</code> with date arithmetic directly.
+            Adding or subtracting an integer moves a date by whole days, as in
+            <code>due = placed + 30</code>.
           </p>
         </div>
         <div class="tour-code">

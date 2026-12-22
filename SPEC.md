@@ -376,9 +376,24 @@ comparisons. Use `a < b && b < c` to test an interval. A trailing `is null`
 or `is not null` applies to the whole relational expression and binds more
 tightly than equality (Section 3.5).
 
-Arithmetic operators are defined for numeric operands. `Date - Date` is also
-defined and returns an `Int64` day delta, which is useful with `lag`/`lead` for
-calendar-adjacent row checks.
+Arithmetic operators are defined for numeric operands, and on dates in whole
+days:
+
+| Expression | Result |
+|---|---|
+| `Date - Date` | `Int64`, the number of days from the right date to the left |
+| `Date + Int64`, `Int64 + Date`, `Date - Int64` | `Date`, moved by that many days |
+
+```
+orders[update { due = placed + 30, waited = shipped - placed }]
+orders[filter shipped - placed > 7]
+visits[update { gap = day - lag(day, 1, default = null) }, by { patient }]
+```
+
+A null operand gives null. The day count must be an integer: `Date + 1.5` is a
+type error, as are `Int64 - Date`, any other operator on a date, and arithmetic
+on a `Timestamp`. As for integer overflow (Section 3.1), a result outside
+`Date`'s range is unspecified.
 
 **Unary prefix (highest precedence among operators):**
 

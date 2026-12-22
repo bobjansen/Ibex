@@ -2776,7 +2776,17 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
         }
         if (left.value() == ExprType::Date || right.value() == ExprType::Date ||
             left.value() == ExprType::Timestamp || right.value() == ExprType::Timestamp) {
-            return std::unexpected("date/time arithmetic not supported");
+            const bool add = bin->op == ir::ArithmeticOp::Add;
+            const bool sub = bin->op == ir::ArithmeticOp::Sub;
+            if (sub && left.value() == ExprType::Date && right.value() == ExprType::Date) {
+                return ExprType::Int;
+            }
+            if (((add || sub) && left.value() == ExprType::Date &&
+                 right.value() == ExprType::Int) ||
+                (add && left.value() == ExprType::Int && right.value() == ExprType::Date)) {
+                return ExprType::Date;
+            }
+            return std::unexpected(std::string(kTemporalArithmeticError));
         }
         if (left.value() == ExprType::Bool || right.value() == ExprType::Bool) {
             // Not an implicit 0/1 (SPEC 3.2): `n / b` would be `n` or a division

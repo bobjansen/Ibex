@@ -192,6 +192,17 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             }
             return bin->op == ArithmeticOp::Div ? ColumnType::Float64 : ColumnType::Decimal;
         }
+        // Date - Date counts days; Date + days, days + Date and Date - days
+        // are dates.
+        const bool add = bin->op == ArithmeticOp::Add;
+        const bool sub = bin->op == ArithmeticOp::Sub;
+        if (sub && *left == ColumnType::Date && *right == ColumnType::Date) {
+            return ColumnType::Int64;
+        }
+        if (((add || sub) && *left == ColumnType::Date && is_int(*right)) ||
+            (add && is_int(*left) && *right == ColumnType::Date)) {
+            return ColumnType::Date;
+        }
         if (!is_numeric(*left) || !is_numeric(*right)) {
             return std::nullopt;  // non-numeric arithmetic is unsupported / uncertain
         }

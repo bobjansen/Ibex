@@ -1,0 +1,13 @@
+// Date - Date counts days; Date + days and Date - days are dates. In fields, a
+// filter, a grouped update and a grouped aggregate, with a null operand.
+let d = Table {
+    g = [1, 1, 2],
+    a = [date"2024-01-01", date"2024-01-05", date"2024-02-28"],
+    b = [date"2024-01-04", null, date"2024-03-01"],
+    n = [1, -2, 2]
+};
+d[update { gap = b - a, due = a + n, before = a - 1, after = 30 + b }]
+ [update { since = a - lag(a, 1, default = null) }, by g]
+ [filter a >= date"2024-01-01" + 1 || gap == 3]
+ [select { span = max(a) - min(a), last = max(due) + 1, since = sum(since), gap = min(gap, default = null),
+           before = min(before), after = max(after, default = null) }, by g];

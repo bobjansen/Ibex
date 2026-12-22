@@ -884,6 +884,17 @@ TEST_CASE("schema: fill_null makes a column null-free whatever it replaced", "[i
     CHECK(nulls_of(s, "coalesced") == Nullability::Never);
 }
 
+TEST_CASE("schema: relabelling a time zone keeps the column's proof", "[ir][schema]") {
+    auto s = schema_of(
+        "t[update { proved = in_timezone(a, \"Asia/Tokyo\"), "
+        "unproved = in_timezone(b, \"Asia/Tokyo\"), "
+        "shifted = with_timezone(a, \"Asia/Tokyo\") }];",
+        nullable_sources());
+    CHECK(nulls_of(s, "proved") == Nullability::Never);
+    CHECK(nulls_of(s, "unproved") == Nullability::Maybe);
+    CHECK(nulls_of(s, "shifted") == Nullability::Maybe);
+}
+
 TEST_CASE("schema: an order-dependent call is not proved by its argument", "[ir][schema]") {
     // `a` is null-free, but `lag(a)` is null in the first row regardless: the
     // rule has to turn on the function's shape, not just its arguments.

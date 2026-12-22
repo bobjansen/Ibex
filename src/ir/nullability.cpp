@@ -103,6 +103,11 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
             return call->args.empty() ? Nullability::Maybe
                                       : expr_nullability(*call->args.back(), input);
         }
+        if (call->callee == "in_timezone" && !call->args.empty()) {
+            // A new label on the same instants. (`with_timezone` can meet a wall
+            // clock that names none, and makes a null of it.)
+            return expr_nullability(*call->args.front(), input);
+        }
         if (fn_kind(call->callee) == FnKind::Generator) {
             // `rand_*`, `seq` and `rep` draw or tile values and never make a
             // null of their own, so they are present when their arguments are

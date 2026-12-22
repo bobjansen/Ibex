@@ -4288,12 +4288,37 @@ class Lowerer {
             return project;
         }
 
+        mark_copied_columns(fields, columns);
         auto update = builder_.update(std::move(fields), std::move(tuple_specs));
         update->add_child(std::move(base));
 
         auto project = builder_.project(std::move(columns));
         project->add_child(std::move(update));
         return project;
+    }
+
+    /// Record on the projection which outputs are a plain copy, `u = t`, so
+    /// the time index `t` can become `u` (SPEC 5.3). Not when the select also
+    /// writes `t`, which leaves two different columns of that name, and not
+    /// when it copies `t` twice, which leaves no single successor.
+    static void mark_copied_columns(const std::vector<ir::FieldSpec>& fields,
+                                    std::vector<ir::ColumnRef>& columns) {
+        const auto source_of = [](const ir::FieldSpec& field) -> const ir::ColumnRef* {
+            const auto* ref = ir::as_column_ref(field.expr);
+            return ref != nullptr && !ref->lexical ? ref : nullptr;
+        };
+        for (const auto& field : fields) {
+            const auto* source = source_of(field);
+            if (source == nullptr ||
+                std::ranges::find(columns, source->name, &ir::ColumnRef::name) != columns.end() ||
+                std::ranges::count_if(fields, [&](const ir::FieldSpec& other) {
+                    const auto* ref = source_of(other);
+                    return ref != nullptr && ref->name == source->name;
+                }) != 1) {
+                continue;
+            }
+            std::ranges::find(columns, field.alias, &ir::ColumnRef::name)->copy_of = source->name;
+        }
     }
 
     auto lower_update(const ByClause* by, const std::vector<Field>& clause_fields,

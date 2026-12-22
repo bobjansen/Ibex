@@ -73,6 +73,20 @@ auto normalize_time_index(Table& table) -> void {
     table.set_properties(table.properties());
 }
 
+auto projected_key_fate(const std::vector<ir::ColumnRef>& columns, const std::string& name)
+    -> KeyFate {
+    const ir::ColumnRef* copy = nullptr;
+    for (const auto& column : columns) {
+        if (column.name == name) {
+            return KeyFate::kept(name);
+        }
+        if (copy == nullptr && column.copy_of == name) {
+            copy = &column;
+        }
+    }
+    return copy != nullptr ? KeyFate::kept(copy->name) : KeyFate::dropped();
+}
+
 auto TableProperties::derive(const TableProperties& input, const KeyColumnFate& fate,
                              RowTransform transform) -> TableProperties {
     TableProperties out;

@@ -227,8 +227,10 @@ auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns
     apply_table_properties(output, TableProperties::derive(
                                        table_properties_of(input),
                                        [&](const std::string& name) -> KeyFate {
-                                           return output.index.contains(name) ? KeyFate::kept(name)
-                                                                              : KeyFate::dropped();
+                                           // The empty marker adds the time index unnamed.
+                                           return output.index.contains(name)
+                                                      ? KeyFate::kept(name)
+                                                      : projected_key_fate(columns, name);
                                        },
                                        RowTransform::Preserve));
     output.row_state = input.row_state;  // the same rows

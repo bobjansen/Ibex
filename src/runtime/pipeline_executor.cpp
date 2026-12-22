@@ -1233,10 +1233,10 @@ class MorselPipelineOperator final : public Operator {
 class TwoPhaseFilterOperator final : public Operator {
    public:
     TwoPhaseFilterOperator(std::unique_ptr<Table> input, const ir::Expr& predicate,
-                           bool fused_project, std::vector<const ir::Node*> tail,
-                           const ScalarRegistry* scalars, FilterOutputLayout layout,
-                           std::size_t grain, std::uint64_t morsel_count, std::size_t workers,
-                           WorkerPool& pool)
+                           const std::vector<ir::ColumnRef>* fused_project,
+                           std::vector<const ir::Node*> tail, const ScalarRegistry* scalars,
+                           FilterOutputLayout layout, std::size_t grain, std::uint64_t morsel_count,
+                           std::size_t workers, WorkerPool& pool)
         : input_(std::move(input)),
           predicate_(&predicate),
           fused_project_(fused_project),
@@ -1323,14 +1323,15 @@ class TwoPhaseFilterOperator final : public Operator {
         // order and time index; a fused projection keeps each only when its
         // column survives.
         apply_table_properties(
-            layout_.output, TableProperties::derive(
-                                table_properties_of(*input_),
-                                [&](const std::string& name) -> KeyFate {
-                                    return (!fused_project_ || layout_.output.index.contains(name))
-                                               ? KeyFate::kept(name)
-                                               : KeyFate::dropped();
-                                },
-                                RowTransform::Subset));
+            layout_.output,
+            TableProperties::derive(
+                table_properties_of(*input_),
+                [&](const std::string& name) -> KeyFate {
+                    return (fused_project_ == nullptr || layout_.output.index.contains(name))
+                               ? KeyFate::kept(name)
+                               : projected_key_fate(*fused_project_, name);
+                },
+                RowTransform::Subset));
 
         // Metadata-only operators above the filter run ONCE over the finished
         // output rather than per morsel. `project_table` / `rename_table` build
@@ -1496,7 +1497,7 @@ class TwoPhaseFilterOperator final : public Operator {
     // `input_` is declared first so it outlives everything reading it.
     std::unique_ptr<Table> input_;
     const ir::Expr* predicate_;
-    bool fused_project_ = false;
+    const std::vector<ir::ColumnRef>* fused_project_ = nullptr;
     /// Metadata-only operators above the filter, source-to-sink, applied once
     /// to the finished output. Every element is `is_metadata_only_node`.
     std::vector<const ir::Node*> tail_;
@@ -1583,8 +1584,8 @@ class TwoPhaseFilterOperator final : public Operator {
                     exec.parallel_stats->two_phase_filters.fetch_add(1, std::memory_order_relaxed);
                 }
                 TwoPhaseFilterOperator filter(std::make_unique<Table>(std::move(input)), predicate,
-                                              false, {}, scalars, std::move(*layout), grain, count,
-                                              workers, process_worker_pool());
+                                              nullptr, {}, scalars, std::move(*layout), grain,
+                                              count, workers, process_worker_pool());
                 return filter.run();
             }
         }
@@ -1722,9 +1723,9 @@ auto build_materialized_map_run(const physical::Plan& plan, const std::vector<Ma
                     tail_nodes.push_back(step.node);
                 }
                 return std::make_unique<TwoPhaseFilterOperator>(
-                    std::move(owned), *head->predicate, head->project != nullptr,
-                    std::move(tail_nodes), scalars, std::move(layout.value()), grain,
-                    expected_morsels, worker_count, process_worker_pool());
+                    std::move(owned), *head->predicate, head->project, std::move(tail_nodes),
+                    scalars, std::move(layout.value()), grain, expected_morsels, worker_count,
+                    process_worker_pool());
             }
         }
 

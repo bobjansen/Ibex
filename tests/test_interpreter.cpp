@@ -9,6 +9,7 @@
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
 #include <ibex/parser/scalar_bindings.hpp>
+#include <ibex/runtime/env.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
@@ -24,6 +25,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
@@ -2888,6 +2890,124 @@ TEST_CASE("Project dropping timestamp col clears time_index") {
     auto result = runtime::interpret(*ir, registry);
     REQUIRE(result.has_value());
     REQUIRE_FALSE(result->time_index().has_value());
+}
+
+TEST_CASE("Selecting the time index under a new name keeps the TimeFrame") {
+    runtime::Table table;
+    table.add_column("ts", Column<Timestamp>{ts_from_nanos(100), ts_from_nanos(200),
+                                             ts_from_nanos(300), ts_from_nanos(400)});
+    table.add_column("val", Column<std::int64_t>{10, 20, 30, 40});
+    table.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
+    runtime::TableRegistry registry;
+    registry.emplace("data", table);
+    runtime::ScalarRegistry scalars;
+    scalars.emplace("limit", std::int64_t{7});
+
+    struct Case {
+        const char* query;
+        std::optional<std::string> index;
+    };
+    const auto& [query, index] = GENERATE(Catch::Generators::values<Case>({
+        {"data[select { time = ts, val }];", "time"},
+        {"data[select { time = ts, twice = val * 2 }];", "time"},
+        {"data[distinct { time = ts, val }];", "time"},
+        // Kept under its own name as well: that one stays the index.
+        {"data[select { time = ts, ts }];", "ts"},
+        // Two successors, so neither is.
+        {"data[select { open = ts, close = ts }];", std::nullopt},
+        // An expression over the index is a new column.
+        {"data[select { time = lag(ts, 1), val }];", std::nullopt},
+        // Copies of other columns and of scalars leave no index behind.
+        {"data[select { time = val }];", std::nullopt},
+        {"data[select { time = limit, val }];", std::nullopt},
+        {"data[select { time = ^limit, val }];", std::nullopt},
+        // Through the projections, filters and limits a plan may fuse.
+        {"data[select { time = ts, val }][select { time }];", "time"},
+        {"data[select { time = ts, val }][select { again = time }];", "again"},
+        {"data[select { time = ts, val }][select { val }];", std::nullopt},
+        {"data[filter val > 15, select { time = ts }];", "time"},
+        {"data[select { time = ts, val }][filter val > 15];", "time"},
+        {"data[select { time = ts, val }][filter val > 15][select { time }];", "time"},
+        {"data[select { time = ts, val }][head 2];", "time"},
+        {"data[select { time = ts, val }][order { val desc }];", "time"},
+    }));
+    CAPTURE(query);
+    auto ir = require_ir(query);
+    for (const char* grain : {"", "1"}) {
+        CAPTURE(grain);
+        runtime::set_env("IBEX_CHUNK_ROWS", grain);
+        auto result = runtime::interpret(*ir, registry, &scalars);
+        runtime::unset_env("IBEX_CHUNK_ROWS");
+        REQUIRE(result.has_value());
+        CHECK(result->time_index() == index);
+        if (index.has_value()) {
+            // Still in time order, and usable as an index.
+            CHECK(std::holds_alternative<Column<Timestamp>>(*result->find(*index)));
+            CHECK(result->ordering().has_value());
+        }
+    }
+}
+
+TEST_CASE("Every filter a projection fuses into moves the time index to its copy",
+          "[runtime][parallel]") {
+    constexpr std::size_t kRows = 4000;
+    Column<Timestamp> ts;
+    Column<std::int64_t> val;
+    ts.reserve(kRows);
+    val.reserve(kRows);
+    for (std::size_t i = 0; i < kRows; ++i) {
+        ts.push_back(ts_from_nanos(static_cast<std::int64_t>(i)));
+        val.push_back(static_cast<std::int64_t>(i));
+    }
+    runtime::Table table;
+    table.add_column("ts", ts);
+    table.add_column("time", ts);
+    table.add_column("val", val);
+    table.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
+    runtime::TableRegistry registry;
+    registry.emplace("data", table);
+
+    // The projection straight over the filter, as a plan rewrite may leave it.
+    ir::Builder builder;
+    auto plan = builder.project({{.name = "time", .copy_of = "ts"}, {.name = "val"}});
+    auto filter = require_ir("data[filter val > 500];");
+    REQUIRE(filter->kind() == ir::NodeKind::Filter);
+    plan->add_child(std::move(filter));
+
+    for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+        CAPTURE(threads);
+        runtime::ParallelPipelineStats stats;
+        runtime::ExecutionContext exec{.execution_profile = nullptr};
+        exec.parallel_threads = threads;
+        exec.parallel_min_rows = 0;
+        exec.parallel_grain = 256;
+        exec.parallel_stats = &stats;
+        auto result = runtime::interpret(*plan, registry, nullptr, nullptr, nullptr, exec);
+        REQUIRE(result.has_value());
+        CHECK(result->rows() == kRows - 501);
+        CHECK(result->time_index() == "time");
+        CHECK(stats.two_phase_filters.load() == (threads == 1 ? 0 : 1));
+    }
+}
+
+TEST_CASE("A window reads a time index renamed by select") {
+    runtime::Table table;
+    table.add_column("ts",
+                     Column<Timestamp>{ts_from_nanos(100), ts_from_nanos(200), ts_from_nanos(300)});
+    table.add_column("val", Column<std::int64_t>{10, 20, 30});
+    table.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
+    runtime::TableRegistry registry;
+    registry.emplace("data", table);
+
+    auto ir = require_ir(
+        "data[select { time = ts, val }][window 150ns, update { total = rolling_sum(val) }];");
+    auto result = runtime::interpret(*ir, registry);
+    REQUIRE(result.has_value());
+    CHECK(result->time_index() == "time");
+    const auto& total = std::get<Column<std::int64_t>>(*result->find("total"));
+    CHECK(total[0] == 10);
+    CHECK(total[1] == 30);
+    CHECK(total[2] == 50);
 }
 
 TEST_CASE("Order by non-time-col on TimeFrame sorts and stays a TimeFrame") {

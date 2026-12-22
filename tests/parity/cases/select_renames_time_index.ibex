@@ -1,0 +1,5 @@
+// `select { time = ts }` moves the time index to `time`, so the window below
+// has one to read and both paths report the same index.
+let t = as_timeframe(Table { ts = [1, 2, 3, 4], x = [3, 2, 1, 4] }, "ts");
+let named = t[select { time = ts, x }][filter x > 1];
+named[window 2ns, update { s = rolling_sum(x) }][select { at = time, s }];

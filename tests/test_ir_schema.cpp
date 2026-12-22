@@ -1038,6 +1038,18 @@ TEST_CASE("schema: a parameter check preserves the time index and unique keys", 
     CHECK(nulls_of(result, "x") == Nullability::Never);
 }
 
+TEST_CASE("schema: a time index renamed by select is still the index", "[ir][schema]") {
+    const SourceSchemas sources{
+        {"t", SchemaInfo::known({{.name = "ts", .type = ColumnType::Timestamp},
+                                 {.name = "x", .type = ColumnType::Int64}},
+                                false, "ts")}};
+    CHECK(schema_of("t[select { time = ts, x }];", sources).time_index() == "time");
+    CHECK(schema_of("t[distinct { time = ts }];", sources).time_index() == "time");
+    CHECK(schema_of("t[select { time = ts, ts }];", sources).time_index() == "ts");
+    CHECK_FALSE(schema_of("t[select { a = ts, b = ts }];", sources).time_index().has_value());
+    CHECK_FALSE(schema_of("t[select { time = x }];", sources).time_index().has_value());
+}
+
 TEST_CASE("schema: an unmarked ascribed column is asserted non-null", "[ir][schema]") {
     // Without `?` the ascription asserts the column holds no null, and checks
     // it, so the column is proved whatever the input could say.

@@ -1812,10 +1812,17 @@ auto Emitter::emit_step_args(const ir::Node& step) -> std::string {
         }
         case ir::NodeKind::Project: {
             out = "{";
+            std::string copies;
             for (const auto& col : ir::node_cast<ir::ProjectNode>(step).columns()) {
                 out += (out.size() > 1 ? ", \"" : "\"") + escape_string(col.name) + "\"";
+                if (!col.copy_of.empty()) {
+                    copies += (copies.empty() ? "" : ", ") +
+                              std::string("ibex::ir::RenameSpec{\"") + escape_string(col.name) +
+                              "\", \"" + escape_string(col.copy_of) + "\"}";
+                }
             }
-            return out + "}";
+            out += '}';
+            return copies.empty() ? out : out + ", {" + copies + "}";
         }
         case ir::NodeKind::Rename: {
             out = "{";

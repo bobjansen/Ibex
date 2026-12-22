@@ -312,8 +312,10 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 [[nodiscard]] auto filter_is_null(ir::Expr operand) -> ir::Expr;
 [[nodiscard]] auto filter_is_not_null(ir::Expr operand) -> ir::Expr;
 
-[[nodiscard]] auto project(const runtime::Table& t, const std::vector<std::string>& col_names)
-    -> runtime::Table;
+/// `copies` names the outputs that are plain copies of an input column
+/// (`ir::ColumnRef::copy_of`).
+[[nodiscard]] auto project(const runtime::Table& t, const std::vector<std::string>& col_names,
+                           const std::vector<ir::RenameSpec>& copies = {}) -> runtime::Table;
 
 /// `t` cut down to the columns the compiled plan reads from it, sharing their
 /// storage. Unlike `project` it is not a query step: names `t` lacks are
@@ -545,7 +547,8 @@ struct ChainStep {
     std::function<ir::NodePtr(ir::Builder&)> make;
 };
 [[nodiscard]] auto filter_step(ir::Expr pred, bool carry_row_poison = false) -> ChainStep;
-[[nodiscard]] auto project_step(std::vector<std::string> col_names) -> ChainStep;
+[[nodiscard]] auto project_step(std::vector<std::string> col_names,
+                                std::vector<ir::RenameSpec> copies = {}) -> ChainStep;
 [[nodiscard]] auto rename_step(std::vector<ir::RenameSpec> renames) -> ChainStep;
 [[nodiscard]] auto update_step(std::vector<ir::FieldSpec> fields) -> ChainStep;
 

@@ -279,9 +279,10 @@ auto filter_tail(const runtime::Table& t, ir::Expr pred, std::size_t count) -> r
     return delegate(std::move(node), t);
 }
 
-auto project(const runtime::Table& t, const std::vector<std::string>& col_names) -> runtime::Table {
+auto project(const runtime::Table& t, const std::vector<std::string>& col_names,
+             const std::vector<ir::RenameSpec>& copies) -> runtime::Table {
     ir::Builder b;
-    auto proj_node = project_step(col_names).make(b);
+    auto proj_node = project_step(col_names, copies).make(b);
     proj_node->add_child(b.scan(kSrcKey));
     return delegate(std::move(proj_node), t);
 }
@@ -734,9 +735,18 @@ auto filter_step(ir::Expr pred, bool carry_row_poison) -> ChainStep {
     }};
 }
 
-auto project_step(std::vector<std::string> col_names) -> ChainStep {
-    return {[col_names = std::move(col_names)](ir::Builder& b) {
-        return b.project(to_col_refs(col_names));
+auto project_step(std::vector<std::string> col_names, std::vector<ir::RenameSpec> copies)
+    -> ChainStep {
+    return {[col_names = std::move(col_names), copies = std::move(copies)](ir::Builder& b) {
+        auto columns = to_col_refs(col_names);
+        for (const auto& copy : copies) {
+            for (auto& column : columns) {
+                if (column.name == copy.new_name) {
+                    column.copy_of = copy.old_name;
+                }
+            }
+        }
+        return b.project(std::move(columns));
     }};
 }
 

@@ -1671,6 +1671,25 @@ TEST_CASE("ops: a scalar read collects the poison of the cell it reads", "[codeg
                       Catch::Matchers::ContainsSubstring("f is poisoned"));
 }
 
+TEST_CASE("lower/codegen: a select passes on which outputs are plain copies", "[codegen]") {
+    const auto emit = [](const std::string& query) {
+        auto parsed = parser::parse(
+            "extern fn csv::read(path: String) -> DataFrame from \"csv.hpp\";\n"
+            "let k = csv::read(\"k.csv\") as DataFrame<{ y: Int64, w: Int64 }>;\n" +
+            query);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE(lowered.has_value());
+        return emit_to_string(**lowered);
+    };
+    const auto renamed = emit("k[select { z = y, w }];");
+    INFO(renamed);
+    CHECK(contains(renamed, R"({"z", "w"}, {ibex::ir::RenameSpec{"z", "y"}})"));
+    const auto computed = emit("k[select { z = y + 1, w }];");
+    INFO(computed);
+    CHECK_FALSE(contains(computed, "RenameSpec"));
+}
+
 TEST_CASE("lower/codegen: a join's poisoned keys and the chunkwise steps above it are one call",
           "[codegen][poison]") {
     // `ir::poison_join_below_chunkwise_chain` decides for the emitter as for

@@ -327,3 +327,16 @@ TEST_CASE("No claim satisfies nothing", "[runtime][properties][ordering]") {
     // and an `order` with no keys sorts by the whole schema rather than by none.
     CHECK_FALSE(TableProperties::none().satisfies({}));
 }
+
+TEST_CASE("A projection moves a key to the only listed copy of it", "[runtime][properties][fate]") {
+    using ibex::runtime::projected_key_fate;
+    const std::vector<ibex::ir::ColumnRef> renamed{{.name = "time", .copy_of = "ts"},
+                                                   {.name = "val"}};
+    CHECK(projected_key_fate(renamed, "ts").name() == "time");
+    CHECK(projected_key_fate(renamed, "val").name() == "val");
+    CHECK(projected_key_fate(renamed, "other").is_dropped());
+
+    // Its own name wins, wherever it stands.
+    const std::vector<ibex::ir::ColumnRef> both{{.name = "time", .copy_of = "ts"}, {.name = "ts"}};
+    CHECK(projected_key_fate(both, "ts").name() == "ts");
+}

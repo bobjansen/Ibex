@@ -60,6 +60,12 @@ struct ColumnRef {
     /// Lowered from `left(name)` / `right(name)` in a join predicate
     /// (SPEC.md Section 5.6). Ignored outside one.
     JoinSide side = JoinSide::Any;
+    /// In a `ProjectNode`'s list only: the column of the projection's input
+    /// this one was assigned from unchanged (`select { name = copy_of }`), or
+    /// empty. A bare name may also be a scalar binding, which only the input's
+    /// columns settle, so this claims nothing unless the input has `copy_of`.
+    /// It lets a time index or an ordering follow the values to the new name.
+    std::string copy_of = {};  // NOLINT(readability-redundant-member-init)
 };
 
 /// Expression node for computed fields.

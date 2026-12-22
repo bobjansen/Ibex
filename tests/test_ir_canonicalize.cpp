@@ -895,3 +895,23 @@ TEST_CASE("canonicalize R12: filter remaps safe column aliases",
         REQUIRE(ir::canonicalize(std::move(tree))->kind() == ir::NodeKind::Filter);
     }
 }
+
+TEST_CASE("canonicalize R21: collapsed projections compose their copies", "[ir][canonicalize]") {
+    const auto collapsed = [](std::vector<ir::ColumnRef> outer) {
+        auto inner = std::make_unique<ir::ProjectNode>(
+            ir::NodeId{2},
+            std::vector<ir::ColumnRef>{
+                {.name = "time", .copy_of = "ts"}, {.name = "again"}, {.name = "x"}});
+        auto out = ir::canonicalize(
+            with_child(std::make_unique<ir::ProjectNode>(ir::NodeId{1}, std::move(outer)),
+                       with_child(std::move(inner), make_scan({3}, "t"))));
+        REQUIRE(out->kind() == ir::NodeKind::Project);
+        REQUIRE(out->children().front()->kind() == ir::NodeKind::Scan);
+        return ir::node_cast<ir::ProjectNode>(*out).columns();
+    };
+    const auto listed = collapsed({{.name = "time"}, {.name = "x"}});
+    CHECK(listed[0].copy_of == "ts");
+    CHECK(listed[1].copy_of.empty());
+    CHECK(collapsed({{.name = "again", .copy_of = "time"}})[0].copy_of == "ts");
+    CHECK(collapsed({{.name = "again", .copy_of = "x"}})[0].copy_of == "x");
+}

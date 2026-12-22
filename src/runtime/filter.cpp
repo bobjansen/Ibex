@@ -3317,7 +3317,7 @@ auto filter_table_selection(const Table& input, const FilterSelection& selection
                             [&](const std::string& name) -> KeyFate {
                                 return (project == nullptr || layout->output.index.contains(name))
                                            ? KeyFate::kept(name)
-                                           : KeyFate::dropped();
+                                           : projected_key_fate(*project, name);
                             },
                             RowTransform::Subset));
     return std::move(layout->output);

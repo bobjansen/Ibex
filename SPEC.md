@@ -1817,6 +1817,19 @@ trades[select { price * 2 }]    // ERROR: computed field must be named
 trades[select { doubled = price * 2 }]  // OK
 ```
 
+A computed field that only names a column, `new = old`, renames it. When `old`
+is the time index of a `TimeFrame`, `new` becomes the time index of the result,
+as with the `rename` clause. The index is lost if the same `select` copies it
+more than once without also keeping it under its own name:
+
+```
+ticks[select { time = ts, price }]        // TimeFrame indexed by `time`
+ticks[select { ts, time = ts }]           // TimeFrame indexed by `ts`
+ticks[select { open = ts, close = ts }]   // DataFrame
+```
+
+The same holds for `distinct { time = ts }`.
+
 **Compile-time `map` field generation**
 
 Inside braced `select` and `update` blocks, a `map` item expands to one or
@@ -2528,7 +2541,8 @@ order.
 | `model { ... }`       | `ModelResult`   | Coefficients table: {term: String, estimate: Float64} |
 
 If the input is a `TimeFrame` and no clause removes the time index column,
-the output remains a `TimeFrame`.
+the output remains a `TimeFrame`. Renaming the column does not remove it,
+whether `rename` or `select` does it (Section 5.3).
 
 ### 5.5 Model Specification
 

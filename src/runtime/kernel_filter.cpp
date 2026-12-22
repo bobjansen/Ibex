@@ -268,7 +268,7 @@ auto filter_chunk_selection(const ChunkView& input, const FilterSelection& selec
                                                                  return entry.name == name;
                                                              })
                        ? KeyFate::kept(name)
-                       : KeyFate::dropped();
+                       : projected_key_fate(*project, name);
         },
         RowTransform::Subset));
     return std::move(layout->output);
@@ -389,7 +389,7 @@ auto project_chunk(const Chunk& input, const std::vector<ir::ColumnRef>& columns
         [&](const std::string& name) -> KeyFate {
             return std::ranges::any_of(map, [&](const auto& mapped) { return mapped.name == name; })
                        ? KeyFate::kept(name)
-                       : KeyFate::dropped();
+                       : projected_key_fate(columns, name);
         },
         RowTransform::Preserve);
     return map_chunk(view, map, properties);

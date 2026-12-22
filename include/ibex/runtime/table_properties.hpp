@@ -63,6 +63,11 @@ class KeyFate {
 /// (project/filter), overwrite (update), and renaming (rename).
 using KeyColumnFate = std::function<KeyFate(const std::string&)>;
 
+/// The fate of input column `name` under a projection to `columns`: kept if
+/// listed, kept under the new name if only a copy of it is listed.
+[[nodiscard]] auto projected_key_fate(const std::vector<ir::ColumnRef>& columns,
+                                      const std::string& name) -> KeyFate;
+
 /// What an operator did to the *rows*, as opposed to what `KeyColumnFate` says
 /// it did to the columns. Both are needed: `fate` alone cannot distinguish a
 /// filter (every surviving key still describes the output) from a sort (the

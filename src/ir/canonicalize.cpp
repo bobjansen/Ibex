@@ -736,6 +736,16 @@ auto try_project_collapse(NodePtr node) -> TryResult {
     auto& outer_kids = node->mutable_children();
     NodePtr inner = std::move(outer_kids.front());
     outer_kids.clear();
+    // What the outer list keeps, or copies, may itself be a copy the inner one
+    // made of a column from below it.
+    for (auto& column : node_cast<ProjectNode>(*node).mutable_columns()) {
+        const auto& below = node_cast<ProjectNode>(*inner).columns();
+        const auto& read = column.copy_of.empty() ? column.name : column.copy_of;
+        const auto source = std::ranges::find(below, read, &ColumnRef::name);
+        if (source != below.end() && !source->copy_of.empty()) {
+            column.copy_of = source->copy_of;
+        }
+    }
     NodePtr grandchild = take_unique_child(*inner);
     node->add_child(std::move(grandchild));
     return {.changed = true, .node = std::move(node)};

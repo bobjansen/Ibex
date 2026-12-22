@@ -383,7 +383,8 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
             out.push_back(SchemaField{.name = ref.name, .type = std::nullopt});
         }
     }
-    // Keep the time index only if the projection retains that column.
+    // Keep the time index only if the projection retains that column, under
+    // its own name or as a copy.
     std::optional<std::string> time_index;
     if (input.time_index().has_value()) {
         const bool kept = std::ranges::any_of(columns, [&](const ColumnRef& ref) {
@@ -391,6 +392,10 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
         });
         if (kept) {
             time_index = input.time_index();
+        } else if (const auto copy =
+                       std::ranges::find(columns, *input.time_index(), &ColumnRef::copy_of);
+                   copy != columns.end()) {
+            time_index = copy->name;
         }
     }
     SchemaInfo result = SchemaInfo::known(std::move(out), /*open=*/false, std::move(time_index));

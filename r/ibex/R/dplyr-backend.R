@@ -424,7 +424,7 @@ ibex_render_window <- function(window) {
 ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NULL) {
     ibex_assert_live(x)
     if (!is.null(x$pending_window)) {
-        rlang::abort("window() must be followed by mutate() or summarise() before execution.",
+        rlang::abort("window() must be followed by mutate() before execution.",
                      class = "ibex_unsupported")
     }
     code <- x$source
@@ -443,8 +443,7 @@ ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NUL
                 "]"
             ),
             aggregate = paste0(
-                code, "[", if (!is.null(step$window)) paste0(ibex_render_window(step$window), ", ") else "",
-                "select { ", ibex_render_fields(step$fields, captures, redact), " }",
+                code, "[select { ", ibex_render_fields(step$fields, captures, redact), " }",
                 if (length(step$groups)) paste0(", by { ", paste(vapply(step$groups, ibex_quote_identifier, character(1)), collapse = ", "), " }") else "",
                 "]"
             ),
@@ -1414,7 +1413,7 @@ as_timeframe.ibex_tbl <- function(.data, index) {
     out
 }
 
-#' Set the time window used by the next mutate or summarise
+#' Set the time window used by the next mutate
 #'
 #' @param x A TimeFrame created with [as_timeframe()].
 #' @param duration An Ibex duration string such as `"5m"`.
@@ -1427,7 +1426,7 @@ window.ibex_tbl <- function(x, duration, aligned = FALSE, ...) {
     ibex_assert_live(x)
     if (length(list(...))) rlang::abort("window() has no arguments beyond `duration` and `aligned`.")
     ibex_require_timeframe(x, "window")
-    if (!is.null(x$pending_window)) rlang::abort("A window is already pending; follow it with mutate() or summarise().")
+    if (!is.null(x$pending_window)) rlang::abort("A window is already pending; follow it with mutate().")
     if (!is.logical(aligned) || length(aligned) != 1L || is.na(aligned)) rlang::abort("`aligned` must be TRUE or FALSE.")
     x$pending_window <- list(duration = ibex_duration(duration), aligned = aligned)
     x
@@ -1495,9 +1494,10 @@ select.ibex_tbl <- function(.data, ...) {
     }
     out <- ibex_append_step(.data, list(kind = "project", fields = fields), schema = schema,
                             groups = groups, ordering = ordering)
-    if (!is.null(.data$time_index)) {
-        index_output <- output_name(.data$time_index)
-        out$time_index <- if (.data$time_index %in% inputs) index_output else NULL
+    # The index follows its column to a new name.
+    index <- .data$time_index
+    if (!is.null(index)) {
+        out$time_index <- if (index %in% inputs) output_name(index)
     }
     out
 }
@@ -1707,6 +1707,11 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
         translated <- ibex_translate_quosure(dots[[i]], out, "update", state)
         if (track_usage) used_columns <- union(used_columns, state$used_columns)
         if (identical(translated$code, list(kind = "column", name = name))) next
+        # The core rejects this too, but only at execution.
+        if (identical(name, out$time_index)) {
+            ibex_unsupported(paste0("Native updates cannot overwrite the TimeFrame index `", name, "`."),
+                             rlang::quo_get_expr(dots[[i]]))
+        }
         step_groups <- if (translated$aggregate || translated$ordered) out$groups else character()
         has_ordered_shifts <- length(state$ordered_shifts) > 0L
         if (has_ordered_shifts) {
@@ -1830,6 +1835,15 @@ ungroup.ibex_tbl <- function(x, ...) {
 }
 
 summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
+    # A window gives every row its own value, so it has no one-row-per-group
+    # reading. Collecting would not help: local dplyr has no windows either.
+    if (!is.null(.data$pending_window)) {
+        rlang::abort(c(
+            "window() cannot be followed by summarise(), count() or tally().",
+            i = "Use mutate() for a rolling value on each row.",
+            i = "Use resample() for one row per time bar."
+        ))
+    }
     dots <- rlang::enquos(...)
     by <- rlang::enquo(.by)
     replay <- function(local) dplyr::summarise(local, !!!dots, .by = !!by, .groups = .groups)
@@ -1860,9 +1874,10 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
             rows = NA_real_
         )
         groups <- switch(groups_mode, drop = character(), drop_last = head(keys, -1L), keep = keys)
-        out <- ibex_append_step(.data, list(kind = "aggregate", fields = fields, groups = keys,
-                                             window = ibex_take_window(.data)), schema, groups, NULL, state$scalars)
-        out$pending_window <- NULL
+        out <- ibex_append_step(.data, list(kind = "aggregate", fields = fields, groups = keys),
+                                schema, groups, NULL, state$scalars)
+        # An aggregate returns a DataFrame, even when the index is a group key.
+        out$time_index <- NULL
         out
     }, replay)
 }
@@ -2140,7 +2155,9 @@ distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
         schema <- lapply(.data$schema[c("names", "types", "categorical", "timezone")], function(v) v[pos])
         schema$rows <- NA_real_
         groups <- intersect(.data$groups, selected)
-        ibex_append_step(.data, list(kind = "distinct", names = selected), schema, groups, NULL)
+        out <- ibex_append_step(.data, list(kind = "distinct", names = selected), schema, groups, NULL)
+        if (!is.null(out$time_index) && !out$time_index %in% selected) out$time_index <- NULL
+        out
     }, replay)
 }
 
@@ -2344,7 +2361,7 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
         if (step$kind == "distinct") return(all(step$names %in% keys))
         if (step$kind == "aggregate") {
             outputs <- vapply(step$fields, `[[`, character(1), "name")
-            return(is.null(step$window) && !anyDuplicated(outputs) && all(step$groups %in% keys))
+            return(!anyDuplicated(outputs) && all(step$groups %in% keys))
         }
         if (step$kind == "rename") {
             new <- vapply(step$mappings, `[[`, character(1), "new")
@@ -2768,6 +2785,8 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
              join_diagnostic = if (!ordered_join) diagnostic),
         schema = schema, groups = groups, ordering = NULL, scalars = join_scalars
     )
+    # These joins return a DataFrame in the core even for a TimeFrame input.
+    joined$time_index <- NULL
     if (ordered_join) {
         # Null left positions sort last, so unmatched right rows follow all
         # left rows and keep their original right encounter order.
@@ -2775,7 +2794,6 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         joined <- ibex_append_step(joined, list(kind = "order", names = result_order,
                                                descending = rep(FALSE, length(result_order)),
                                                join_diagnostic = diagnostic))
-        joined$time_index <- NULL
     }
     if (!length(positions) && (!any(mapped) || filtering)) return(joined)
     ibex_join_merge_mapped_keys(joined, left_keys[mapped], right_keys[mapped],

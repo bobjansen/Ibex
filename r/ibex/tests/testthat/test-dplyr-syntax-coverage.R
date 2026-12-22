@@ -906,3 +906,110 @@ test_that("joins keep the left grouping that dplyr keeps", {
             dplyr::arrange(k)
     }, "join.*by")
 })
+
+test_that("joins report that the TimeFrame index is gone", {
+    input <- tibble::tibble(ts = as.POSIXct(1:3, origin = "1970-01-01", tz = "UTC"),
+                            k = c("a", "b", "a"), v = c(1, 2, 3))
+    right <- tibble::tibble(k = c("a", "b"), y = c(10, 20))
+    source <- as_timeframe(ibex_tbl(input, fallback = "error"), ts)
+    joins <- list(dplyr::inner_join, dplyr::left_join, dplyr::right_join, dplyr::full_join,
+                  dplyr::semi_join, dplyr::anti_join)
+    lazy <- c(lapply(joins, function(join) join(source, right, by = "k")),
+              list(dplyr::cross_join(source, right)))
+    for (joined in lazy) {
+        expect_null(joined$time_index)
+        # The adapter's claim must match the table the core returns.
+        expect_null(dplyr::compute(joined)$time_index)
+        expect_error(window(joined, "10s"), "requires as_timeframe\\(\\) first")
+    }
+    totals <- lazy[[2L]] |> as_timeframe(ts) |> window("10s") |>
+        dplyr::mutate(total = rolling_sum(y)) |> dplyr::collect()
+    expect_identical(totals$total, c(10, 30, 40))
+})
+
+timeframe_fixture <- function(fallback = "error") {
+    input <- tibble::tibble(ts = as.POSIXct(1:3, origin = "1970-01-01", tz = "UTC"),
+                            k = c("a", "b", "a"), v = c(1, 2, 3))
+    list(input = input, lazy = as_timeframe(ibex_tbl(input, fallback = fallback), ts))
+}
+
+# The adapter's index claim must match the table the core returns.
+expect_time_index <- function(lazy, index) {
+    expect_identical(lazy$time_index, index)
+    expect_identical(dplyr::compute(lazy)$time_index, index)
+}
+
+test_that("projections report whether the TimeFrame index is still there", {
+    data <- timeframe_fixture()
+    dropping <- list(
+        function(x) dplyr::select(x, k),
+        function(x) dplyr::transmute(x, double = v * 2),
+        function(x) dplyr::mutate(x, double = v * 2, .keep = "none"),
+        function(x) dplyr::mutate(x, double = v * 2, .keep = "used"),
+        function(x) dplyr::distinct(x, k)
+    )
+    for (run in dropping) {
+        expect_time_index(run(data$lazy), NULL)
+        expect_identical(dplyr::collect(run(data$lazy)), run(data$input))
+        expect_error(window(run(data$lazy), "5s"), "requires as_timeframe\\(\\) first")
+    }
+    expect_time_index(dplyr::select(data$lazy, v, ts), "ts")
+    expect_time_index(dplyr::distinct(data$lazy, ts, k), "ts")
+    expect_time_index(dplyr::rename(data$lazy, time = ts), "time")
+    renamed <- dplyr::select(data$lazy, v, time = ts)
+    expect_time_index(renamed, "time")
+    expect_identical(dplyr::collect(renamed), dplyr::select(data$input, v, time = ts))
+    expect_identical(
+        window(renamed, "5s") |> dplyr::mutate(total = sum(v)) |> dplyr::collect() |>
+            dplyr::pull(total),
+        window(data$lazy, "5s") |> dplyr::mutate(total = sum(v)) |> dplyr::collect() |>
+            dplyr::pull(total)
+    )
+})
+
+test_that("summaries of a TimeFrame are regular tables", {
+    data <- timeframe_fixture()
+    for (run in list(
+        function(x) dplyr::summarise(x, total = sum(v)),
+        function(x) dplyr::summarise(x, total = sum(v), .by = k) |> dplyr::arrange(k),
+        function(x) dplyr::summarise(x, total = sum(v), .by = ts) |> dplyr::arrange(ts),
+        function(x) dplyr::count(x, k, wt = v)
+    )) {
+        expect_time_index(run(data$lazy), NULL)
+        expect_identical(dplyr::collect(run(data$lazy)), run(data$input))
+    }
+    expect_error(window(dplyr::summarise(data$lazy, total = sum(v), .by = ts), "5s"),
+                 "requires as_timeframe\\(\\) first")
+    expect_time_index(resample(data$lazy, "2s", total = sum(v)), "ts")
+})
+
+test_that("overwriting the TimeFrame index follows the fallback policy", {
+    for (run in list(
+        function(x) dplyr::mutate(x, ts = v),
+        function(x) dplyr::transmute(x, ts = v),
+        function(x) dplyr::group_by(x, ts = v),
+        function(x) dplyr::add_count(x, k, name = "ts")
+    )) {
+        expect_error(run(timeframe_fixture()$lazy), class = "ibex_translation_error")
+        data <- timeframe_fixture("collect")
+        expect_identical(run(data$lazy), run(data$input))
+    }
+    data <- timeframe_fixture()
+    expect_time_index(dplyr::mutate(data$lazy, ts = ts, later = v), "ts")
+})
+
+test_that("a window before a summary is rejected under every fallback policy", {
+    for (policy in c("error", "warn", "collect")) {
+        windowed <- window(timeframe_fixture(policy)$lazy, "5s")
+        for (run in list(
+            function(x) dplyr::summarise(x, total = sum(v)),
+            function(x) dplyr::summarise(x, total = sum(v), .by = k),
+            function(x) dplyr::count(x, k),
+            function(x) dplyr::tally(x)
+        )) {
+            expect_error(run(windowed), "window\\(\\) cannot be followed by summarise")
+        }
+        rolled <- dplyr::mutate(windowed, total = rolling_sum(v))
+        expect_identical(dplyr::collect(dplyr::summarise(rolled, top = max(total, na.rm = TRUE)))$top, 6)
+    }
+})

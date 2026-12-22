@@ -55,8 +55,9 @@ maximum use positive and negative infinity respectively when no values remain.
 See the compatibility matrix for integer endpoints and missing-value rules.
 
 Time-series plans stay lazy too. Promote a timestamp (or Date / integer-nanosecond)
-column with `as_timeframe()`, use `window()` immediately before `mutate()` or
-`summarise()`, and use `resample()` for fixed, epoch-aligned bars:
+column with `as_timeframe()`, use `window()` immediately before `mutate()` for
+rolling values, and use `resample()` for fixed, epoch-aligned bars. `window()`
+does not combine with `summarise()`:
 
 ```r
 bars <- ibex_tbl(ticks, fallback = "error") |>

@@ -10,7 +10,7 @@ collection and `fallback = "collect"` makes it silent.
 | Area | Native contract | Falls back or errors |
 |---|---|---|
 | Sources | In-memory data frames, tibbles, nanoarrow-compatible tables, and local Parquet via `ibex_read_parquet()` with the plugin available | Other session-resident and plugin sources have no dplyr constructor |
-| Time series | `as_timeframe(timestamp)` promotes Timestamp, Date, or Int64-nanosecond data; `window("5m")` applies to the next native `mutate()` or `summarise()`; rolling helpers and `window_start()` / `window_end()` translate lazily; `resample("1m", close = last(price), .by = symbol)` produces fixed bars | A missing/nullable index, invalid duration, local evaluation of a rolling marker, or resampling without a TimeFrame |
+| Time series | `as_timeframe(timestamp)` promotes Timestamp, Date, or Int64-nanosecond data; `window("5m")` applies to the next native `mutate()`; rolling helpers and `window_start()` / `window_end()` translate lazily; `resample("1m", close = last(price), .by = symbol)` produces fixed bars | A missing/nullable index, invalid duration, local evaluation of a rolling marker, resampling without a TimeFrame, or `window()` followed by `summarise()`, `count()` or `tally()` |
 | `select`, `rename`, `relocate` | tidyselect is resolved against the stored schema in R; non-syntactic names are quoted centrally | A column name containing the Ibex template marker `${` is rejected until the lexer can quote it unambiguously |
 | `rename_with` | Runs the name function on the tidyselect-selected schema names and applies the rename lazily while preserving column order, grouping, and ordering | Invalid names or callback results are rejected by dplyr |
 | `filter` | Arithmetic, comparison, `%in%` with an atomic candidate vector, `&`, `|`, `!`, registered scalar functions, `between()`, `is.na()`, and `is.nan()`; aggregate and rank predicates with `.by` or existing groups; descending rank on numeric columns with `desc()` | `.preserve = TRUE`, unknown/masked calls, R recycling, unsupported rank helpers, and unsupported captures |
@@ -165,7 +165,11 @@ Explicit many-to-many equality joins preserve the left input's encounter order
 and the right input's encounter order within each left row. Right and full joins
 append unmatched right rows in encounter order. In every mutating join,
 grouping survives for original left grouping names that still appear after
-suffixing and key projection.
+suffixing and key projection. A join returns a regular table even when its
+input is a TimeFrame, so call `as_timeframe()` again before `window()` or
+`resample()`. The same goes for `summarise()`, and for projections that leave
+out the index. Renaming it with `rename()` or `select()` keeps it under the new
+name. A `mutate()` that overwrites the index uses local dplyr.
 Default `left_join()` with equality `join_by()` preserves left encounter order
 and the right order within each left row. A proof of right-key uniqueness can
 use a local data frame supplied directly, at most one right row, or a supported

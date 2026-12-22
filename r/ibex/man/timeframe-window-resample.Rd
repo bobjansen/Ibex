@@ -21,8 +21,8 @@ resample(.data, duration, ..., .by = NULL, aligned = FALSE)
 }
 \description{
 \code{as_timeframe()} designates a time index and keeps the resulting Ibex plan
-lazy. \code{window()} applies a duration to the next \code{mutate()} or
-\code{summarise()}, where Ibex rolling helpers such as \code{rolling_mean()}
+lazy. \code{window()} applies a duration to the next \code{mutate()},
+where Ibex rolling helpers such as \code{rolling_mean()}
 are available. \code{resample()} creates one aggregate row per time bucket.
 }
 \examples{

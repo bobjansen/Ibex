@@ -11,6 +11,7 @@
 #include <robin_hood.h>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ibex::ir {
 /// The kind of a built-in function — its shape and row-dependency. Single front
@@ -233,5 +234,13 @@ struct WindowLookback {
 
 /// Collects the set of column names referenced anywhere inside `expr` into `out`.
 void collect_expr_column_refs(const Expr& expr, robin_hood::unordered_set<std::string>& out);
+
+/// The longest chain of one logical operator that is built associated to the
+/// left. A longer one, such as a list of values to match, becomes a balanced
+/// tree, which code that recurses over it can walk without running out of stack.
+inline constexpr std::size_t kMaxLinearLogicalChain = 64;
+
+/// `parts`, at least one, joined in their order by `op`: And or Or.
+[[nodiscard]] auto logical_chain(LogicalOp op, std::vector<Expr> parts) -> Expr;
 
 }  // namespace ibex::ir

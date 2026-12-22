@@ -11,7 +11,6 @@
 #include <ibex/ir/schema.hpp>
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -77,7 +76,7 @@ auto field_views(const SchemaInfo& schema) -> std::vector<std::string_view> {
     return names;
 }
 
-/// Flatten/fold the top-level AND spine without changing evaluation order.
+/// Flatten the top-level AND spine without changing evaluation order.
 void collect_conjuncts(const Expr& expr, std::vector<const Expr*>& out) {
     if (const auto* logical = std::get_if<LogicalExpr>(&expr.node);
         logical != nullptr && logical->op == LogicalOp::And && logical->left != nullptr &&
@@ -87,16 +86,6 @@ void collect_conjuncts(const Expr& expr, std::vector<const Expr*>& out) {
         return;
     }
     out.push_back(&expr);
-}
-
-auto and_combine(std::vector<Expr> parts) -> Expr {
-    Expr result = std::move(parts.front());
-    for (std::size_t i = 1; i < parts.size(); ++i) {
-        result = Expr{.node = LogicalExpr{.op = LogicalOp::And,
-                                          .left = make_expr_ptr(std::move(result)),
-                                          .right = make_expr_ptr(std::move(parts[i]))}};
-    }
-    return result;
 }
 
 /// True when no column that exists on `dropped` but not on `kept` is read above
@@ -258,7 +247,8 @@ auto rewrite_left_null_filter_to_anti(NodePtr node, const SourceSchemas& sources
     if (kept.empty()) {
         return anti;
     }
-    auto residual = std::make_unique<FilterNode>(filter.id(), and_combine(std::move(kept)));
+    auto residual =
+        std::make_unique<FilterNode>(filter.id(), logical_chain(LogicalOp::And, std::move(kept)));
     residual->add_child(std::move(anti));
     return residual;
 }

@@ -11,11 +11,13 @@
 #include <cstdint>
 #include <optional>
 #include <robin_hood.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace ibex::ir {
 
@@ -649,6 +651,32 @@ auto contains_aggregate_call(const Expr& expr) -> bool {
             }
         },
         expr.node);
+}
+
+namespace {
+
+auto logical_chain_of(LogicalOp op, std::span<Expr> parts) -> Expr {
+    const auto join = [op](Expr left, Expr right) {
+        return Expr{.node = LogicalExpr{.op = op,
+                                        .left = make_expr_ptr(std::move(left)),
+                                        .right = make_expr_ptr(std::move(right))}};
+    };
+    if (parts.size() > kMaxLinearLogicalChain) {
+        const std::size_t half = parts.size() / 2;
+        Expr left = logical_chain_of(op, parts.first(half));
+        return join(std::move(left), logical_chain_of(op, parts.subspan(half)));
+    }
+    Expr result = std::move(parts.front());
+    for (Expr& part : parts.subspan(1)) {
+        result = join(std::move(result), std::move(part));
+    }
+    return result;
+}
+
+}  // namespace
+
+auto logical_chain(LogicalOp op, std::vector<Expr> parts) -> Expr {
+    return logical_chain_of(op, parts);
 }
 
 }  // namespace ibex::ir

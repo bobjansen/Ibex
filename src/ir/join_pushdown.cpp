@@ -11,7 +11,6 @@
 #include <ibex/ir/schema.hpp>
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -71,17 +70,6 @@ void collect_conjuncts(const Expr& expr, std::vector<const Expr*>& out) {
     out.push_back(&expr);
 }
 
-/// Fold conjuncts back into one left-associated AND chain.
-auto and_combine(std::vector<Expr> parts) -> Expr {
-    Expr acc = std::move(parts.front());
-    for (std::size_t i = 1; i < parts.size(); ++i) {
-        acc = Expr{.node = LogicalExpr{.op = LogicalOp::And,
-                                       .left = make_expr_ptr(std::move(acc)),
-                                       .right = make_expr_ptr(std::move(parts[i]))}};
-    }
-    return acc;
-}
-
 /// Flatten the top-level OR spine of `expr` into its disjuncts.
 void collect_disjuncts(const Expr& expr, std::vector<const Expr*>& out) {
     if (const auto* logical = std::get_if<LogicalExpr>(&expr.node);
@@ -92,17 +80,6 @@ void collect_disjuncts(const Expr& expr, std::vector<const Expr*>& out) {
         return;
     }
     out.push_back(&expr);
-}
-
-/// Fold disjuncts back into one left-associated OR chain.
-auto or_combine(std::vector<Expr> parts) -> Expr {
-    Expr acc = std::move(parts.front());
-    for (std::size_t i = 1; i < parts.size(); ++i) {
-        acc = Expr{.node = LogicalExpr{.op = LogicalOp::Or,
-                                       .left = make_expr_ptr(std::move(acc)),
-                                       .right = make_expr_ptr(std::move(parts[i]))}};
-    }
-    return acc;
 }
 
 /// Whether some Filter in `node`'s subtree already has `predicate` as one of
@@ -239,9 +216,9 @@ auto implied_side_predicate(const Expr& expr, Destination side, const SchemaInfo
         if (confined.empty()) {
             return std::nullopt;
         }
-        branches.push_back(and_combine(std::move(confined)));
+        branches.push_back(logical_chain(LogicalOp::And, std::move(confined)));
     }
-    return or_combine(std::move(branches));
+    return logical_chain(LogicalOp::Or, std::move(branches));
 }
 
 /// Rewrite one `Filter(pred, Join(a, b))` root. Children are assumed already
@@ -375,7 +352,8 @@ auto rewrite_filter_over_join(NodePtr node, const SourceSchemas& sources) -> Nod
             slot = &child;  // the chain does not end at a join: stay on top
         }
         const bool target_is_join = (*slot)->kind() == NodeKind::Join;
-        auto pushed = std::make_unique<FilterNode>(fresh_id(), and_combine(std::move(parts)));
+        auto pushed = std::make_unique<FilterNode>(fresh_id(),
+                                                   logical_chain(LogicalOp::And, std::move(parts)));
         pushed->add_child(std::move(*slot));
         if (target_is_join) {
             // The receiving side is itself a join: push through it too. Each
@@ -392,7 +370,8 @@ auto rewrite_filter_over_join(NodePtr node, const SourceSchemas& sources) -> Nod
     if (kept_parts.empty()) {
         return join_owned;
     }
-    auto kept = std::make_unique<FilterNode>(fresh_id(), and_combine(std::move(kept_parts)));
+    auto kept = std::make_unique<FilterNode>(fresh_id(),
+                                             logical_chain(LogicalOp::And, std::move(kept_parts)));
     kept->add_child(std::move(join_owned));
     return kept;
 }

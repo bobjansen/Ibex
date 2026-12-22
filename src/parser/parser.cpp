@@ -85,6 +85,7 @@
 #include <memory>
 #include <optional>
 #include <robin_hood.h>
+#include <span>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -1000,14 +1001,16 @@ class Parser {
         if (!expr) {
             return nullptr;
         }
+        std::vector<ExprPtr> operands;
+        operands.push_back(std::move(expr));
         while (match(TokenKind::PipePipe)) {
             auto right = parse_and();
             if (!right) {
                 return nullptr;
             }
-            expr = make_binary(BinaryOp::Or, std::move(expr), std::move(right));
+            operands.push_back(std::move(right));
         }
-        return expr;
+        return make_logical_chain(BinaryOp::Or, operands);
     }
 
     auto parse_and() -> ExprPtr {
@@ -1015,14 +1018,16 @@ class Parser {
         if (!expr) {
             return nullptr;
         }
+        std::vector<ExprPtr> operands;
+        operands.push_back(std::move(expr));
         while (match(TokenKind::AmpAmp)) {
             auto right = parse_equality();
             if (!right) {
                 return nullptr;
             }
-            expr = make_binary(BinaryOp::And, std::move(expr), std::move(right));
+            operands.push_back(std::move(right));
         }
-        return expr;
+        return make_logical_chain(BinaryOp::And, operands);
     }
 
     auto parse_equality() -> ExprPtr {
@@ -3686,6 +3691,23 @@ class Parser {
             .right = std::move(right),
         };
         return node;
+    }
+
+    /// `a || b || c` or `a && b && c`: associated to the left, or as a balanced
+    /// tree where the chain is long. The operators are associative and keep
+    /// their operands' order, so only the depth differs, and with it the stack
+    /// and the time that everything walking the tree needs.
+    static auto make_logical_chain(BinaryOp op, std::span<ExprPtr> operands) -> ExprPtr {
+        if (operands.size() > ir::kMaxLinearLogicalChain) {
+            const std::size_t half = operands.size() / 2;
+            auto left = make_logical_chain(op, operands.first(half));
+            return make_binary(op, std::move(left), make_logical_chain(op, operands.subspan(half)));
+        }
+        auto expr = std::move(operands.front());
+        for (auto& operand : operands.subspan(1)) {
+            expr = make_binary(op, std::move(expr), std::move(operand));
+        }
+        return expr;
     }
 
     std::vector<Token> tokens_;

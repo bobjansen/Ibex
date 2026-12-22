@@ -40,6 +40,7 @@
 #include <numeric>
 #include <optional>
 #include <robin_hood.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -2673,15 +2674,47 @@ void flatten_or(const ir::Expr& expr, std::vector<const ir::Expr*>& out) {
     out.push_back(&expr);
 }
 
-/// The values of an IN-list: all text or all Int64.
+/// The values of an IN-list, all of one type.
 struct InList {
     const ir::ColumnRef* column = nullptr;
-    std::vector<std::string_view> strings;
-    std::vector<std::int64_t> ints;
+    std::variant<std::vector<std::string_view>, std::vector<std::int64_t>, std::vector<double>,
+                 std::vector<Date>, std::vector<Timestamp>>
+        values;
+
+    /// The values, if they are of type `T`.
+    template <typename T>
+    [[nodiscard]] auto of() const -> const std::vector<T>* {
+        return std::get_if<std::vector<T>>(&values);
+    }
+
+    /// Adds the value of a literal or a scalar; false where the list cannot hold it.
+    template <typename... Ts>
+    [[nodiscard]] auto add(const std::variant<Ts...>& value, bool first) -> bool {
+        return std::visit(
+            [&]<typename T>(const T& v) {
+                using Held =
+                    std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
+                if constexpr (std::is_same_v<Held, std::string_view> ||
+                              std::is_same_v<Held, std::int64_t> || std::is_same_v<Held, double> ||
+                              std::is_same_v<Held, Date> || std::is_same_v<Held, Timestamp>) {
+                    if (first) {
+                        values.template emplace<std::vector<Held>>();
+                    }
+                    auto* held = std::get_if<std::vector<Held>>(&values);
+                    if (held != nullptr) {
+                        held->emplace_back(v);
+                    }
+                    return held != nullptr;
+                } else {
+                    return false;
+                }
+            },
+            value);
+    }
 };
 
 /// `col == v1 || col == v2 || …` → (col, {v1, v2, …}). One column, equality
-/// only, each value a literal or a bound scalar, all text or all Int64;
+/// only, each value a literal or a bound scalar, all of one type InList holds;
 /// anything else is not an IN-list. The Polars adapter writes `is_in` this
 /// way, with its values bound as scalars.
 auto try_extract_in_list(const ir::Expr& expr, const ScalarRegistry* scalars)
@@ -2720,23 +2753,16 @@ auto try_extract_in_list(const ir::Expr& expr, const ScalarRegistry* scalars)
         } else if (list.column->name != col->name) {
             return std::nullopt;  // an OR across two columns is not a membership test
         }
-        const std::string* text = nullptr;
-        const std::int64_t* integer = nullptr;
+        bool added = false;
         if (const auto* lit = std::get_if<ir::Literal>(&value->node)) {
-            text = std::get_if<std::string>(&lit->value);
-            integer = std::get_if<std::int64_t>(&lit->value);
+            added = list.add(lit->value, leaf == leaves.front());
         } else if (const auto* ref = std::get_if<ir::ColumnRef>(&value->node);
                    ref != nullptr && ref->lexical && scalars != nullptr) {
             if (const auto it = scalars->find(ref->name); it != scalars->end()) {
-                text = std::get_if<std::string>(&it->second);
-                integer = std::get_if<std::int64_t>(&it->second);
+                added = list.add(it->second, leaf == leaves.front());
             }
         }
-        if (text != nullptr && list.ints.empty()) {
-            list.strings.emplace_back(*text);
-        } else if (integer != nullptr && list.strings.empty()) {
-            list.ints.push_back(*integer);
-        } else {
+        if (!added) {
             return std::nullopt;
         }
     }
@@ -2746,14 +2772,53 @@ auto try_extract_in_list(const ir::Expr& expr, const ScalarRegistry* scalars)
     return list;
 }
 
+/// Whether each of `out`'s rows holds one of `keys`, where `key_at(row)` is the
+/// row's: read from a byte per value where they lie close together, as days and
+/// ids do, and else looked up in a hash set.
+template <typename KeyAt>
+void membership_mask(const std::vector<std::int64_t>& keys, const KeyAt& key_at,
+                     std::span<std::uint8_t> out) {
+    if (keys.empty()) {
+        std::ranges::fill(out, std::uint8_t{0});
+        return;
+    }
+    const auto [low, high] = std::ranges::minmax(keys);
+    // Unsigned, so that neither the span nor a row below `low` can overflow.
+    const auto base = static_cast<std::uint64_t>(low);
+    const std::uint64_t span = static_cast<std::uint64_t>(high) - base;
+    // No more work to clear than the rows are to read.
+    constexpr std::uint64_t kSmallSpan = 4096;
+    if (span < std::max<std::uint64_t>(kSmallSpan, out.size())) {
+        std::vector<std::uint8_t> present(span + 1, std::uint8_t{0});
+        for (const std::int64_t key : keys) {
+            present[static_cast<std::uint64_t>(key) - base] = 1;
+        }
+        for (std::size_t row = 0; row < out.size(); ++row) {
+            const std::uint64_t at = static_cast<std::uint64_t>(key_at(row)) - base;
+            out[row] = at <= span ? present[at] : std::uint8_t{0};
+        }
+        return;
+    }
+    const robin_hood::unordered_flat_set<std::int64_t> set(keys.begin(), keys.end());
+    for (std::size_t row = 0; row < out.size(); ++row) {
+        out[row] = static_cast<std::uint8_t>(set.contains(key_at(row)));
+    }
+}
+
+/// The bits of `value`, one pattern for the two zeros, which are equal.
+auto equality_bits(double value) -> std::int64_t {
+    return std::bit_cast<std::int64_t>(value + 0.0);
+}
+
 /// Evaluate an IN-list in one pass instead of one mask per arm (what a SQL
 /// `IN`, or Polars' `is_in`, degrades into once spelled as an OR-chain):
 ///   - text over a Categorical column: a byte-per-dictionary-code table, one
 ///     indexed load per row however long the list is;
 ///   - text over a String column: a hash set of the values;
-///   - Int64 over an Int64 column (compact Int32 included): a sorted, distinct
-///     copy of the values, binary-searched. Short lists keep the generic path,
-///     whose per-arm comparisons vectorize.
+///   - numbers, dates and timestamps: `membership_mask`. A comparison of an
+///     Int64 with a Float64 is one of Float64s, and no NaN equals anything.
+/// Short lists of those keep the generic path, whose per-arm comparisons
+/// vectorize.
 auto try_in_list_mask(const ir::Expr& expr, const PredicateInput& input,
                       const ScalarRegistry* scalars, RowRange rows) -> std::optional<Mask> {
     auto in_list = try_extract_in_list(expr, scalars);
@@ -2766,36 +2831,88 @@ auto try_in_list_mask(const ir::Expr& expr, const PredicateInput& input,
     }
     Mask mask;
     mask.value.resize(rows.count);
-    if (const auto* cat = std::get_if<Column<Categorical>>(entry->column.get());
-        cat != nullptr && in_list->ints.empty()) {
-        const auto& values = in_list->strings;
-        const auto& dict = cat->dictionary();
-        std::vector<std::uint8_t> code_ok(dict.size(), 0U);
-        for (std::size_t code = 0; code < dict.size(); ++code) {
-            code_ok[code] = static_cast<std::uint8_t>(
-                std::ranges::find(values, std::string_view{dict[code]}) != values.end());
+    constexpr std::size_t kMinHashed = 8;
+    const ColumnValue& column = *entry->column;
+    const std::size_t begin = rows.begin;
+    std::vector<std::int64_t> keys;
+    if (const auto* texts = in_list->of<std::string_view>()) {
+        const auto* cat = std::get_if<Column<Categorical>>(&column);
+        const auto* text = std::get_if<Column<std::string>>(&column);
+        if (cat == nullptr && (text == nullptr || texts->size() < kMinHashed)) {
+            return std::nullopt;
         }
-        const auto* codes = cat->codes_data() + rows.begin;
-        for (std::size_t row = 0; row < rows.count; ++row) {
-            mask.value[row] = code_ok[static_cast<std::size_t>(codes[row])];
+        const robin_hood::unordered_set<std::string_view> values(texts->begin(), texts->end());
+        if (cat != nullptr) {
+            const auto& dict = cat->dictionary();
+            std::vector<std::uint8_t> code_ok(dict.size(), 0U);
+            for (std::size_t code = 0; code < dict.size(); ++code) {
+                code_ok[code] =
+                    static_cast<std::uint8_t>(values.contains(std::string_view{dict[code]}));
+            }
+            const auto* codes = cat->codes_data() + begin;
+            for (std::size_t row = 0; row < rows.count; ++row) {
+                mask.value[row] = code_ok[static_cast<std::size_t>(codes[row])];
+            }
+        } else {
+            for (std::size_t row = 0; row < rows.count; ++row) {
+                mask.value[row] = static_cast<std::uint8_t>(values.contains((*text)[begin + row]));
+            }
         }
-    } else if (const auto* text = std::get_if<Column<std::string>>(entry->column.get());
-               text != nullptr && in_list->ints.empty() && in_list->strings.size() >= 8) {
-        const robin_hood::unordered_set<std::string_view> values(in_list->strings.begin(),
-                                                                 in_list->strings.end());
-        for (std::size_t row = 0; row < rows.count; ++row) {
-            mask.value[row] = static_cast<std::uint8_t>(values.contains((*text)[rows.begin + row]));
-        }
-    } else if (const auto* ints = std::get_if<Column<std::int64_t>>(entry->column.get());
-               ints != nullptr && in_list->strings.empty() && in_list->ints.size() >= 8) {
-        std::vector<std::int64_t> values = std::move(in_list->ints);
-        std::ranges::sort(values);
-        values.erase(std::ranges::unique(values).begin(), values.end());
+    } else if (std::visit([](const auto& values) { return values.size() < kMinHashed; },
+                          in_list->values)) {
+        return std::nullopt;
+    } else if (const auto* ints = std::get_if<Column<std::int64_t>>(&column)) {
         const IntegerView view = ints->integer_view();
-        for (std::size_t row = 0; row < rows.count; ++row) {
-            mask.value[row] = static_cast<std::uint8_t>(
-                std::ranges::binary_search(values, view[rows.begin + row]));
+        if (const auto* values = in_list->of<std::int64_t>()) {
+            membership_mask(
+                *values, [&](std::size_t row) { return view[begin + row]; }, mask.value);
+        } else if (const auto* reals = in_list->of<double>()) {
+            for (const double value : *reals) {
+                if (!std::isnan(value)) {
+                    keys.push_back(equality_bits(value));
+                }
+            }
+            membership_mask(
+                keys,
+                [&](std::size_t row) {
+                    return equality_bits(static_cast<double>(view[begin + row]));
+                },
+                mask.value);
+        } else {
+            return std::nullopt;
         }
+    } else if (const auto* doubles = std::get_if<Column<double>>(&column)) {
+        if (const auto* reals = in_list->of<double>()) {
+            for (const double value : *reals) {
+                if (!std::isnan(value)) {
+                    keys.push_back(equality_bits(value));
+                }
+            }
+        } else if (const auto* values = in_list->of<std::int64_t>()) {
+            for (const std::int64_t value : *values) {
+                keys.push_back(equality_bits(static_cast<double>(value)));
+            }
+        } else {
+            return std::nullopt;
+        }
+        const double* data = doubles->data() + begin;
+        membership_mask(
+            keys, [&](std::size_t row) { return equality_bits(data[row]); }, mask.value);
+    } else if (const auto* dates = std::get_if<Column<Date>>(&column);
+               dates != nullptr && in_list->of<Date>() != nullptr) {
+        for (const Date value : *in_list->of<Date>()) {
+            keys.push_back(value.days);
+        }
+        const Date* data = dates->data() + begin;
+        membership_mask(
+            keys, [&](std::size_t row) { return std::int64_t{data[row].days}; }, mask.value);
+    } else if (const auto* stamps = std::get_if<Column<Timestamp>>(&column);
+               stamps != nullptr && in_list->of<Timestamp>() != nullptr) {
+        for (const Timestamp value : *in_list->of<Timestamp>()) {
+            keys.push_back(value.nanos);
+        }
+        const Timestamp* data = stamps->data() + begin;
+        membership_mask(keys, [&](std::size_t row) { return data[row].nanos; }, mask.value);
     } else {
         return std::nullopt;
     }
@@ -3820,8 +3937,8 @@ auto build_bounds_plan(const Table& input, const std::vector<ir::Expr>& conjunct
     for (const auto& conjunct : conjuncts) {
         // Literal text values only here (no scalars), as before.
         if (auto in_list = try_extract_in_list(conjunct, nullptr); in_list.has_value()) {
-            if (in_list->ints.empty() &&
-                add_set_conjunct(*in_list->column, in_list->strings, /*negated=*/false)) {
+            if (const auto* texts = in_list->of<std::string_view>();
+                texts != nullptr && add_set_conjunct(*in_list->column, *texts, /*negated=*/false)) {
                 continue;
             }
             plan.leftover.push_back(conjunct);

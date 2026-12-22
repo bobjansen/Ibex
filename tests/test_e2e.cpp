@@ -8,6 +8,7 @@
 #include <ibex/core/column.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/core/time_zone.hpp>
+#include <ibex/format.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
 #include <ibex/repl/repl.hpp>
@@ -29,6 +30,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -4141,4 +4144,102 @@ TEST_CASE("E2E: resample buckets a zoned index on local days on every path",
     }
     // New York midnight is 05:00 UTC in November.
     CHECK((*fast_ts)[0].nanos % (24LL * 3600 * 1'000'000'000) == 5LL * 3600 * 1'000'000'000);
+}
+
+// `x == a || x == b || ...` over a long list, as `%in%` and `is_in` write it, is
+// a balanced tree and one lookup per row. Left-deep, it overflowed the stack.
+TEST_CASE("E2E: a long list of equalities matches like a short one", "[e2e][filter]") {
+    constexpr std::int64_t kRows = 1000;
+    Column<std::int64_t> i;
+    Column<std::int64_t> wide;
+    Column<double> x;
+    Column<Date> d;
+    Column<Timestamp> t;
+    Column<std::string> s;
+    std::vector<bool> valid;
+    for (std::int64_t row = 0; row < kRows; ++row) {
+        i.push_back(row - 500);
+        wide.push_back((row - 500) * 1'000'000'007);
+        x.push_back(row == 7     ? std::numeric_limits<double>::quiet_NaN()
+                    : row == 500 ? -0.0
+                                 : static_cast<double>(row - 500));
+        d.push_back(Date{static_cast<std::int32_t>(row - 500)});
+        t.push_back(Timestamp{(row - 500) * 86'400'000'000'000});
+        s.push_back("k" + std::to_string(row - 500));
+        valid.push_back(row % 10 != 3);
+    }
+    runtime::Table table;
+    table.add_column("i", std::move(i), valid);
+    table.add_column("wide", std::move(wide));
+    table.add_column("x", std::move(x), valid);
+    table.add_column("d", std::move(d), valid);
+    table.add_column("t", std::move(t));
+    table.add_column("s", std::move(s));
+    const runtime::TableRegistry tables{{"t", table}};
+
+    const auto date = [](std::int64_t day) {
+        const std::chrono::year_month_day ymd{
+            std::chrono::sys_days{std::chrono::days{static_cast<int>(day)}}};
+        return ibex::formatting::format("{:04}-{:02}-{:02}", static_cast<int>(ymd.year()),
+                                        static_cast<unsigned>(ymd.month()),
+                                        static_cast<unsigned>(ymd.day()));
+    };
+    struct Case {
+        std::string column;
+        std::function<std::string(std::int64_t)> value;
+        bool nulls;
+    };
+    const std::vector<Case> cases{
+        {"i", [](std::int64_t v) { return std::to_string(v); }, true},
+        {"i", [](std::int64_t v) { return ibex::formatting::format("{}.0", v); }, true},
+        {"wide", [](std::int64_t v) { return std::to_string(v * 1'000'000'007); }, false},
+        {"x", [](std::int64_t v) { return ibex::formatting::format("{}.0", v); }, true},
+        {"x", [](std::int64_t v) { return std::to_string(v); }, true},
+        {"d", [&](std::int64_t v) { return "date\"" + date(v) + "\""; }, true},
+        {"t", [&](std::int64_t v) { return "ts\"" + date(v) + "T00:00:00\""; }, false},
+        {"s", [](std::int64_t v) { return "\"k" + std::to_string(v) + "\""; }, false},
+    };
+    // Every other value, from below the rows to beyond them.
+    for (const std::int64_t count : {5, 20, 4'000}) {
+        const std::int64_t first = count == 4'000 ? -1000 : -8;
+        for (const auto& test : cases) {
+            std::string list;
+            for (std::int64_t k = 0; k < count; ++k) {
+                list += (k == 0 ? "" : " || ") + test.column + " == " + test.value(first + 2 * k);
+            }
+            std::size_t expected = 0;
+            std::size_t missing = 0;
+            for (std::int64_t row = 0; row < kRows; ++row) {
+                const std::int64_t v = row - 500;
+                const bool present =
+                    (!test.nulls || row % 10 != 3) && !(test.column == "x" && row == 7);
+                missing += static_cast<std::size_t>(test.nulls && row % 10 == 3);
+                expected += static_cast<std::size_t>(present && v >= first &&
+                                                     v < first + 2 * count && v % 2 == 0);
+            }
+            INFO(test.column << " in a list of " << count);
+            CHECK(run("t[filter " + list + "];", tables).rows() == expected);
+            CHECK(run("t[filter !(" + list + ")];", tables).rows() ==
+                  static_cast<std::size_t>(kRows) - expected - missing);
+        }
+    }
+}
+
+TEST_CASE("E2E: a long condition over a join is pushed down whole", "[e2e][filter][join]") {
+    runtime::Table a;
+    a.add_column("k", Column<std::int64_t>{1, 2, 3});
+    a.add_column("x", Column<std::int64_t>{10, 20, 30});
+    runtime::Table b;
+    b.add_column("k", Column<std::int64_t>{1, 2, 3});
+    b.add_column("y", Column<std::int64_t>{5, 6, 7});
+    const runtime::TableRegistry tables{{"a", a}, {"b", b}};
+    // The last arm reads both sides, so what the rest implies for `a` is rebuilt.
+    std::string any = "(x == 30 && y == 7)";
+    std::string all = "x != 0";
+    for (int k = 0; k < 4'000; ++k) {
+        any += " || x == " + std::to_string((2 * k) + 11);
+        all += " && x != " + std::to_string((2 * k) + 11);
+    }
+    CHECK(run("(a join b on k)[filter " + any + "];", tables).rows() == 1);
+    CHECK(run("(a join b on k)[filter " + all + " && y != 6];", tables).rows() == 2);
 }

@@ -753,8 +753,12 @@ auto numeric_cast_kernel(const ir::CallExpr& call, const Table& input, std::size
             return std::unexpected(call.callee + "(): unknown column '" + ref->name + "'");
         }
     } else {
-        // Literal argument: convert once, broadcast.
+        // Literal argument: convert once, broadcast. As above, a null one (a
+        // bound scalar, or `Bool(NULL)`) never reaches the raw eval.
         const auto& lit = std::get<ir::Literal>(arg.node);
+        if (std::holds_alternative<NullScalar>(lit.value)) {
+            return broadcast_cast_result(scalar_from_literal(lit), to_int, rows);
+        }
         const auto& eval = std::get<ScalarExec>(find_builtin(call.callee)->exec).eval;
         auto value = eval(call.callee, {scalar_from_literal(lit)});
         if (!value) {

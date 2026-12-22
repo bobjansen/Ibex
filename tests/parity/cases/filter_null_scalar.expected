@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { x = [2, 3], k = [true, true], m = [null, null] }[update { m = Int64(m) }];

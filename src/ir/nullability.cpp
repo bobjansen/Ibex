@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/scalar_value.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
@@ -48,9 +49,10 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
         const auto* field = input.find(col->name);
         return field != nullptr ? field->nulls : Nullability::Maybe;
     }
-    if (std::holds_alternative<Literal>(expr.node)) {
-        // The surface language has no null literal to write.
-        return Nullability::Never;
+    if (const auto* literal = std::get_if<Literal>(&expr.node)) {
+        // `Int64(NULL)`, or a bound scalar that is null.
+        return std::holds_alternative<NullScalar>(literal->value) ? Nullability::Maybe
+                                                                  : Nullability::Never;
     }
     if (std::holds_alternative<IsNullExpr>(expr.node)) {
         // Total: `is_null(x)` answers true or false for a null rather than

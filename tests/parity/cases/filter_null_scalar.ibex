@@ -1,0 +1,5 @@
+// A bound scalar may be null, and `is_null` of it is true (planning once folded
+// it to false, which dropped every row).
+let t = Table { x = [1, 2, 3] };
+let n = scalar(t[filter x > 5, select { m = max(x, default = null) }], m);
+t[filter is_null(^n)][filter x > 1 || !is_null(^n)][update { k = is_null(Int64(NULL)), m = ^n }];

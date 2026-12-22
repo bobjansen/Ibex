@@ -1,0 +1,5 @@
+// A cast of a null scalar is null (the numeric casts once rejected it).
+let t = Table { x = [1, 2] };
+let i = scalar(t[filter x > 5, select { m = max(x, default = null) }], m);
+let b: Bool = NULL;
+t[update { a = Int64(^i), b = Float64(^i), c = Int64(^b), d = is_null(x + Int64(^b)) }];

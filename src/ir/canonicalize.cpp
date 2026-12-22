@@ -336,7 +336,8 @@ auto fold_arith(ArithmeticOp op, const Literal& l, const Literal& r) -> std::opt
 //   - boolean identity/absorbing: x AND true → x, x OR false → x, etc.
 //   - double-negation: NOT NOT x → x; NOT literal → folded literal.
 //   - literal-only Cmp / Arith → folded literal (Eq, Ne, Lt, …, +, -, …).
-//   - IsNull/IsNotNull on a literal → folded bool (literals are never null).
+//   - IsNull/IsNotNull on a literal → folded bool; a bound null scalar is a
+//     literal too, and is null.
 auto simplify_expr(Expr expr, bool* changed) -> Expr {
     return std::visit(
         [&](auto& n) -> Expr {
@@ -407,9 +408,10 @@ auto simplify_expr(Expr expr, bool* changed) -> Expr {
                 return std::move(expr);
             } else if constexpr (std::is_same_v<T, IsNullExpr>) {
                 *n.operand = simplify_expr(std::move(*n.operand), changed);
-                if (std::holds_alternative<Literal>(n.operand->node)) {
+                if (const auto* literal = std::get_if<Literal>(&n.operand->node)) {
                     *changed = true;
-                    return make_bool_lit(n.negated);
+                    const bool null = std::holds_alternative<NullScalar>(literal->value);
+                    return make_bool_lit(null != n.negated);
                 }
                 return std::move(expr);
             } else {

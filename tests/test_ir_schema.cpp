@@ -884,6 +884,14 @@ TEST_CASE("schema: fill_null makes a column null-free whatever it replaced", "[i
     CHECK(nulls_of(s, "coalesced") == Nullability::Never);
 }
 
+TEST_CASE("schema: a typed NULL is not null-free", "[ir][schema]") {
+    auto s = schema_of("t[update { none = Int64(NULL), sum = a + Int64(NULL), some = 1 }];",
+                       nullable_sources());
+    CHECK(nulls_of(s, "none") == Nullability::Maybe);
+    CHECK(nulls_of(s, "sum") == Nullability::Maybe);
+    CHECK(nulls_of(s, "some") == Nullability::Never);
+}
+
 TEST_CASE("schema: relabelling a time zone keeps the column's proof", "[ir][schema]") {
     auto s = schema_of(
         "t[update { proved = in_timezone(a, \"Asia/Tokyo\"), "

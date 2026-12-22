@@ -88,7 +88,9 @@ floating-point value. Ribex translates `is.na(x)` to match both, and
 `!is.na(x)` still proves that the retained values of `x` are non-null.
 A comparison or `between()` with a `NaN` is `NA`, as in R. `pmax()` and `pmin()`
 are missing where any argument is, and the last missing argument decides
-between `NA` and `NaN`; `na.rm = TRUE` is not native.
+between `NA` and `NaN`; `na.rm = TRUE` is not native. `coalesce()` passes over a
+`NaN`, and is `NA` where nothing is left; integers, doubles and logicals mix, as
+in R, and a factor with text gives text.
 Native `%in%` returns only true or false. A candidate `NA` matches a null
 cell, and a candidate `NaN` matches a floating-point NaN. Numeric and logical
 values can be compared together. Membership requiring coercion between

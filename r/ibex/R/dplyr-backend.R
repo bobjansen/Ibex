@@ -987,6 +987,37 @@ ibex_propagate_nan <- function(code, values) {
     do.call(ibex_fragment, c(list("(case { "), arms, list("else => ", code, " })")))
 }
 
+# The arguments of a coalesce(), which the core wants of one type, cast to the
+# one R gives the result: a logical is an integer, an integer a double, and a
+# factor text, where another argument is.
+ibex_common_type <- function(values, expr) {
+    rank <- c(Bool = 1L, Int64 = 2L, Float64 = 3L)
+    types <- unique(vapply(Filter(function(value) !isTRUE(value$plain_na), values), `[[`, character(1), "type"))
+    if (length(types) < 2L) return(values)
+    if (!all(types %in% names(rank))) {
+        if (setequal(types, c("Categorical", "String"))) {
+            return(lapply(values, function(value) {
+                if (value$type == "Categorical") {
+                    value$code <- ibex_call("String", list(value$code))
+                    value$type <- "String"
+                }
+                value
+            }))
+        }
+        ibex_unsupported(paste0("Native `coalesce()` does not combine ", paste(types, collapse = " and "),
+                                " values."), expr)
+    }
+    type <- names(rank)[[max(rank[types])]]
+    lapply(values, function(value) {
+        if (isTRUE(value$plain_na) || value$type == type) return(value)
+        if (value$type == "Bool") value$code <- ibex_call("Int64", list(value$code))
+        if (type == "Float64") value$code <- ibex_call("Float64", list(value$code))
+        value$type <- type
+        value$negated_code <- NULL
+        value
+    })
+}
+
 ibex_null_nan_operand <- function(value) {
     if (value$type != "Float64") return(value)
     kind <- if (is.list(value$code)) value$code$kind else NULL
@@ -1554,6 +1585,21 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     translated <- lapply(args, function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate))
     if (identity == "dplyr::between" && isTRUE(state$null_float_comparison) && !drops_missing) {
         translated <- lapply(translated, ibex_null_nan_operand)
+    }
+    # dplyr's coalesce() passes over a NaN as over an NA.
+    if (identity == "dplyr::coalesce" && !any(nzchar(arg_names))) {
+        translated <- Map(function(value, arg) {
+            # A constant such as `-1` is a number like any other, and present.
+            ibex_null_nan_operand(ibex_fold_number(value, arg, quo_env, state))
+        }, translated, args)
+        # A plain NA adds nothing beside a value, not even a type.
+        plain <- vapply(translated, function(value) isTRUE(value$plain_na), logical(1))
+        if (any(plain) && !all(plain)) {
+            for (value in translated[plain]) state$scalars[[value$code$id]] <- NULL
+            translated <- translated[!plain]
+        }
+        if (length(translated) == 1L) return(translated[[1L]])
+        translated <- ibex_common_type(translated, expr)
     }
     if (!identity %in% c("base::is.na", "base::is.nan")) {
         known <- vapply(Filter(function(value) !isTRUE(value$plain_na), translated), `[[`, character(1), "type")

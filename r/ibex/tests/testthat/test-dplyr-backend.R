@@ -1510,6 +1510,70 @@ test_that("pmax() and pmin() give R's NA or NaN for a missing argument", {
                                       d = sum(pmax(x, y), na.rm = TRUE)))
 })
 
+test_that("coalesce() passes over a NaN", {
+    values <- c(1, NaN, NA, -Inf)
+    df <- as.data.frame(expand.grid(x = values, y = values, w = c(2, NaN, NA), KEEP.OUT.ATTRS = FALSE))
+    df$i <- rep_len(c(1L, NA, 3L), nrow(df))
+    df$z <- seq_len(nrow(df)) / 10
+    lazy <- ibex_tbl(df, fallback = "error")
+    same <- function(verbs) {
+        actual <- as.data.frame(dplyr::collect(verbs(lazy)))
+        expected <- as.data.frame(verbs(df))
+        expect_equal(actual, expected)
+        expect_identical(lapply(actual, is.nan), lapply(expected, is.nan))
+    }
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(x, 0), b = dplyr::coalesce(x, y),
+                                   c = dplyr::coalesce(x, y, w), d = dplyr::coalesce(NA, x),
+                                   e = dplyr::coalesce(x + 1, y * 2, -1), f = dplyr::coalesce(pmax(x, y), 0),
+                                   h = dplyr::coalesce(i, 0L), j = dplyr::coalesce(x, 0) > 1,
+                                   k = dplyr::coalesce(mean(x, na.rm = TRUE), 1)))
+    same(function(t) dplyr::filter(t, dplyr::coalesce(x, 2) != 1, !(dplyr::coalesce(y, w) > 1)))
+    # A constant fallback leaves nothing missing, so no na.rm is needed.
+    same(function(t) dplyr::summarise(t, a = sum(dplyr::coalesce(x, 0) > 0), b = max(dplyr::coalesce(x, -1)),
+                                      c = dplyr::coalesce(sum(z / 0) - sum(z / 0), 7)))
+})
+
+test_that("coalesce() gives mixed numbers and logicals R's common type", {
+    df <- data.frame(i = c(1L, NA, 3L, NA), j = c(NA, 7L, NA, NA), x = c(NaN, 2.5, NA, NaN),
+                     b = c(TRUE, NA, FALSE, NA), s = c("p", NA, "q", NA), d = as.Date("2024-01-01") + c(0, NA, 2, NA))
+    lazy <- ibex_tbl(df, fallback = "error")
+    int <- NA_integer_
+    dbl <- NA_real_
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(i, 2.5), b2 = dplyr::coalesce(i, 0), c = dplyr::coalesce(i, -1),
+                                   d2 = dplyr::coalesce(x, 0L), e = dplyr::coalesce(i, x), f = dplyr::coalesce(x, i),
+                                   h = dplyr::coalesce(i, j, x), k = dplyr::coalesce(NA, i, 2.5),
+                                   l = dplyr::coalesce(x, int), m = dplyr::coalesce(i, dbl)))
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(b, 0L), c = dplyr::coalesce(b, 0.5), e = dplyr::coalesce(i, b),
+                                   f = dplyr::coalesce(x, b), h = dplyr::coalesce(b, i, x)))
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(i, 2.5) > 2, c = x + dplyr::coalesce(i, 0),
+                                   e = dplyr::coalesce(dplyr::lag(i), 0)))
+    same(function(t) dplyr::filter(t, dplyr::coalesce(i, 2.5) == 2.5))
+    same(function(t) dplyr::summarise(t, a = sum(dplyr::coalesce(i, 0.5)), c = sum(dplyr::coalesce(x, 1L)),
+                                      e = dplyr::coalesce(sum(i, na.rm = TRUE), 0)))
+
+    # What has no common type is left to dplyr, rather than failing on collect.
+    expect_error(dplyr::mutate(lazy, a = dplyr::coalesce(s, 1)), "does not combine")
+    expect_error(dplyr::mutate(lazy, a = dplyr::coalesce(d, 0)), "does not combine")
+})
+
+test_that("coalesce() of a factor and text is text", {
+    df <- data.frame(f = factor(c("u", NA, "v", NA)), s = c("p", "q", NA, NA), g = c(1, 1, 2, 2))
+    lazy <- ibex_tbl(df, fallback = "error")
+    same <- function(verbs) {
+        actual <- as.data.frame(dplyr::collect(verbs(lazy)))
+        expect_equal(actual, as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(f, "z"), b = dplyr::coalesce(f, "u"),
+                                   c = dplyr::coalesce(f, s), d = dplyr::coalesce(s, f, "none")))
+    same(function(t) dplyr::filter(t, dplyr::coalesce(f, "z") == "z"))
+    same(function(t) dplyr::arrange(dplyr::count(dplyr::mutate(t, a = dplyr::coalesce(f, "z")), a), a))
+    # Without text it stays a factor.
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(f, NA)))
+})
+
 test_that("a captured NA is a null of its type", {
     df <- data.frame(i = c(1L, NA, 3L), x = c(1.5, NaN, NA), s = c("a", NA, "c"),
                      f = factor(c("u", "v", NA)), flag = c(TRUE, FALSE, NA),

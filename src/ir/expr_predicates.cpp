@@ -406,7 +406,7 @@ auto expr_equal(const Expr& a, const Expr& b) -> bool {
                 return lhs.name == rhs.name && lhs.source == rhs.source &&
                        lhs.lexical == rhs.lexical && lhs.side == rhs.side;
             } else if constexpr (std::is_same_v<T, Literal>) {
-                return lhs.value == rhs.value;
+                return lhs.value == rhs.value && lhs.duration == rhs.duration;
             } else if constexpr (std::is_same_v<T, CompareExpr>) {
                 return lhs.op == rhs.op && lhs.float_comparison == rhs.float_comparison &&
                        expr_ptr_equal(lhs.left, rhs.left) && expr_ptr_equal(lhs.right, rhs.right);

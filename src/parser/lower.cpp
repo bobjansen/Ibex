@@ -89,6 +89,7 @@
 #include <expected>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -5779,6 +5780,20 @@ class Lowerer {
             if (const auto* null_value = std::get_if<NullScalar>(&literal->value)) {
                 return ir::Expr{.node = ir::Literal{.value = *null_value}};
             }
+            if (const auto* duration = std::get_if<DurationLiteral>(&literal->value)) {
+                if (duration->text.ends_with("mo") || duration->text.ends_with('y')) {
+                    return std::unexpected(LowerError{
+                        .message =
+                            "'" + duration->text +
+                            "' has no fixed length; arithmetic takes durations from ns to w"});
+                }
+                auto nanos = parse_duration(duration->text);
+                if (!nanos.has_value()) {
+                    return std::unexpected(nanos.error());
+                }
+                return ir::Expr{
+                    .node = ir::Literal{.value = std::int64_t{nanos->count()}, .duration = true}};
+            }
             return std::unexpected(LowerError{.message = "unsupported literal in expression"});
         }
         if (const auto* case_expr = std::get_if<CaseExpr>(&expr.node)) {
@@ -6045,10 +6060,17 @@ class Lowerer {
             // Rolling aggregates accept an optional trailing per-call window arg:
             //   rolling_mean(px, 20)  -> last-20-rows count window
             //   rolling_mean(px, 60s) -> 60-second duration window
-            // The IR Literal has no duration alternative, so we peel the window
+            // It is a window, not a value, so we peel the window
             // arg off the positionals and re-attach it as a sentinel named arg
             // (__window_n / __window_ns), mirroring rep's __array_len. This keeps
             // the positional args (col, plus alpha/p) exactly as before.
+            if ((call->callee == "lag" || call->callee == "lead") && call->args.size() > 1) {
+                if (const auto* offset = std::get_if<LiteralExpr>(&call->args[1]->node);
+                    offset != nullptr && std::holds_alternative<DurationLiteral>(offset->value)) {
+                    return std::unexpected(LowerError{
+                        .message = call->callee + "() shifts by a number of rows, not a duration"});
+                }
+            }
             if (ir::is_rolling_func(call->callee)) {
                 std::size_t base = 1;  // most rolling funcs take just `col`
                 if (call->callee == "rolling_ewma" || call->callee == "rolling_quantile") {
@@ -7238,6 +7260,11 @@ class Lowerer {
             multiplier = 365ULL * 24ULL * 60ULL * 60ULL * 1'000'000'000;
         } else {
             return std::unexpected(LowerError{.message = "invalid duration literal"});
+        }
+        if (value >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / multiplier) {
+            return std::unexpected(LowerError{.message = "duration literal out of range: '" +
+                                                         std::string(text) + "'"});
         }
         return ir::Duration(static_cast<std::int64_t>(value * multiplier));
     }

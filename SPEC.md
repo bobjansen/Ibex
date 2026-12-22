@@ -377,23 +377,30 @@ or `is not null` applies to the whole relational expression and binds more
 tightly than equality (Section 3.5).
 
 Arithmetic operators are defined for numeric operands, and on dates in whole
-days:
+days and timestamps in nanoseconds:
 
 | Expression | Result |
 |---|---|
 | `Date - Date` | `Int64`, the number of days from the right date to the left |
 | `Date + Int64`, `Int64 + Date`, `Date - Int64` | `Date`, moved by that many days |
+| `Timestamp - Timestamp` | `Int64`, the nanoseconds from the right timestamp to the left |
+| `Timestamp + Int64`, `Int64 + Timestamp`, `Timestamp - Int64` | `Timestamp`, moved by that many nanoseconds |
+
+A duration literal (Section 9.2) is an `Int64` count of nanoseconds, so it moves
+a timestamp and compares with a difference of two:
 
 ```
 orders[update { due = placed + 30, waited = shipped - placed }]
 orders[filter shipped - placed > 7]
 visits[update { gap = day - lag(day, 1, default = null) }, by { patient }]
+quotes[update { expires = sent + 5m, hours = (filled - sent) / 1h }]
+quotes[filter filled - sent > 250ms]
 ```
 
-A null operand gives null. The day count must be an integer: `Date + 1.5` is a
-type error, as are `Int64 - Date`, any other operator on a date, and arithmetic
-on a `Timestamp`. As for integer overflow (Section 3.1), a result outside
-`Date`'s range is unspecified.
+A null operand gives null. The count must be an integer: `Date + 1.5` is a type
+error, as are `Int64 - Date`, a `Date` with a `Timestamp`, and any other operator
+on either. As for integer overflow (Section 3.1), a result outside the type's
+range is unspecified.
 
 **Unary prefix (highest precedence among operators):**
 
@@ -3788,8 +3795,16 @@ calendar-aware: `1mo` from Jan 15 means Feb 15, not a fixed nanosecond count.
 They may only appear in `window` clauses and `tolerance` arguments, not in
 arithmetic.
 
-Duration literals are compile-time constants. Arithmetic on durations is not
-supported in v0.1.
+In an expression, a duration literal of any other unit is an `Int64`, its number
+of nanoseconds. There is no duration column type: `filled - sent` is an `Int64`
+column, and `(filled - sent) / 1h` gives hours as a `Float64`. A literal that
+does not fit in an `Int64` is an error.
+
+Dates count days, not nanoseconds, so an arithmetic or comparison that mixes a
+duration literal with a `Date` or a difference of two is a type error: write
+`date + 1`, not `date + 1d`, and `a - b > 7`, not `a - b > 7d`. This check reads
+the expression it is in. A duration bound with `let`, or a day count stored in a
+column, is a plain `Int64`.
 
 ### 9.3 Window Clause
 

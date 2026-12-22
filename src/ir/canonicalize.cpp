@@ -261,7 +261,7 @@ auto fold_arith(ArithmeticOp op, const Literal& l, const Literal& r) -> std::opt
     // `date"2024-01-01" + 30` is a literal too, so a comparison with it stays
     // one with a constant. Outside Date's range it is left to run.
     if (const auto* date = std::get_if<Date>(&l.value)) {
-        const auto* days = std::get_if<std::int64_t>(&r.value);
+        const auto* days = r.duration ? nullptr : std::get_if<std::int64_t>(&r.value);
         constexpr std::int64_t kLimit = std::numeric_limits<std::int32_t>::max();
         if (days == nullptr || *days > kLimit || *days < -kLimit ||
             (op != ArithmeticOp::Add && op != ArithmeticOp::Sub)) {
@@ -273,18 +273,30 @@ auto fold_arith(ArithmeticOp op, const Literal& l, const Literal& r) -> std::opt
         }
         return Literal{.value = Date{static_cast<std::int32_t>(shifted)}};
     }
+    // `ts"2024-01-01" + 5m` likewise, unless it leaves Timestamp's range.
+    if (const auto* ts = std::get_if<Timestamp>(&l.value)) {
+        const auto* nanos = std::get_if<std::int64_t>(&r.value);
+        std::int64_t shifted = 0;
+        if (nanos == nullptr || (op != ArithmeticOp::Add && op != ArithmeticOp::Sub) ||
+            (op == ArithmeticOp::Add ? __builtin_add_overflow(ts->nanos, *nanos, &shifted)
+                                     : __builtin_sub_overflow(ts->nanos, *nanos, &shifted))) {
+            return std::nullopt;
+        }
+        return Literal{.value = Timestamp{shifted}};
+    }
     if (const auto* li = std::get_if<std::int64_t>(&l.value)) {
         const auto* ri = std::get_if<std::int64_t>(&r.value);
         if (ri == nullptr) {
             return std::nullopt;
         }
+        const bool duration = l.duration || r.duration;
         switch (op) {
             case ArithmeticOp::Add:
-                return Literal{.value = *li + *ri};
+                return Literal{.value = *li + *ri, .duration = duration};
             case ArithmeticOp::Sub:
-                return Literal{.value = *li - *ri};
+                return Literal{.value = *li - *ri, .duration = duration};
             case ArithmeticOp::Mul:
-                return Literal{.value = *li * *ri};
+                return Literal{.value = *li * *ri, .duration = duration};
             case ArithmeticOp::Div:
                 if (*ri == 0) {
                     return std::nullopt;
@@ -294,7 +306,7 @@ auto fold_arith(ArithmeticOp op, const Literal& l, const Literal& r) -> std::opt
                 if (*ri == 0) {
                     return std::nullopt;
                 }
-                return Literal{.value = *li % *ri};
+                return Literal{.value = *li % *ri, .duration = duration};
         }
         return std::nullopt;
     }

@@ -192,16 +192,21 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             }
             return bin->op == ArithmeticOp::Div ? ColumnType::Float64 : ColumnType::Decimal;
         }
-        // Date - Date counts days; Date + days, days + Date and Date - days
-        // are dates.
+        // Date - Date counts days and Timestamp - Timestamp nanoseconds; a
+        // date or timestamp moved by such a count keeps its type.
         const bool add = bin->op == ArithmeticOp::Add;
         const bool sub = bin->op == ArithmeticOp::Sub;
-        if (sub && *left == ColumnType::Date && *right == ColumnType::Date) {
+        const auto is_temporal = [](ColumnType type) {
+            return type == ColumnType::Date || type == ColumnType::Timestamp;
+        };
+        if (sub && is_temporal(*left) && *left == *right) {
             return ColumnType::Int64;
         }
-        if (((add || sub) && *left == ColumnType::Date && is_int(*right)) ||
-            (add && is_int(*left) && *right == ColumnType::Date)) {
-            return ColumnType::Date;
+        if ((add || sub) && is_temporal(*left) && is_int(*right)) {
+            return left;
+        }
+        if (add && is_int(*left) && is_temporal(*right)) {
+            return right;
         }
         if (!is_numeric(*left) || !is_numeric(*right)) {
             return std::nullopt;  // non-numeric arithmetic is unsupported / uncertain

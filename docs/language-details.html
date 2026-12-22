@@ -508,7 +508,9 @@ iris[<span class="kw">distinct</span> { Species, `Sepal.Length` }];</code></pre>
             integer day delta, so calendar-adjacent filters can combine
             <code>lag(date_col, 1)</code> with date arithmetic directly.
             Adding or subtracting an integer moves a date by whole days, as in
-            <code>due = placed + 30</code>.
+            <code>due = placed + 30</code>. A timestamp moves by a duration
+            literal, <code>sent + 5m</code>, and the difference of two
+            timestamps compares with one, <code>filled - sent &gt; 250ms</code>.
           </p>
         </div>
         <div class="tour-code">

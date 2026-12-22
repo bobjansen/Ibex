@@ -492,6 +492,83 @@ auto arith_into(ir::ArithmeticOp op, const L* __restrict lp, const R* __restrict
 }  // namespace
 
 // Dispatch arith_into over all numeric column-type combinations.
+namespace {
+
+/// A Date's days or a Timestamp's nanoseconds.
+auto temporal_units(Date& value) -> std::int32_t& {
+    return value.days;
+}
+auto temporal_units(Timestamp& value) -> std::int64_t& {
+    return value.nanos;
+}
+
+/// `T - T`, `T + Int64`, `Int64 + T` and `T - Int64` for a Date or Timestamp
+/// `T`, counting its own units; nullopt for any other operands. Computed
+/// unsigned, so that leaving the type's range is unspecified (SPEC 3.1) but
+/// not undefined.
+template <typename T>
+auto arith_temporal_as(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t lhs_off,
+                       const ColumnValue& rhs, std::size_t rhs_off, std::size_t n)
+    -> std::optional<ColumnValue> {
+    const bool add = op == ir::ArithmeticOp::Add;
+    if (!add && op != ir::ArithmeticOp::Sub) {
+        return std::nullopt;
+    }
+    const auto* l_time = std::get_if<Column<T>>(&lhs);
+    const auto* r_time = std::get_if<Column<T>>(&rhs);
+    if (!add && l_time != nullptr && r_time != nullptr) {
+        Column<std::int64_t> out;
+        out.resize(n);
+        const T* l = l_time->data() + lhs_off;
+        const T* r = r_time->data() + rhs_off;
+        for (std::size_t i = 0; i < n; ++i) {
+            T a = l[i];
+            T b = r[i];
+            out[i] = static_cast<std::int64_t>(
+                static_cast<std::uint64_t>(std::int64_t{temporal_units(a)}) -
+                static_cast<std::uint64_t>(std::int64_t{temporal_units(b)}));
+        }
+        return ColumnValue{std::move(out)};
+    }
+    const T* base = nullptr;
+    const std::int64_t* delta = nullptr;
+    const auto* l_int = std::get_if<Column<std::int64_t>>(&lhs);
+    const auto* r_int = std::get_if<Column<std::int64_t>>(&rhs);
+    if (l_time != nullptr && r_int != nullptr) {
+        base = l_time->data() + lhs_off;
+        delta = r_int->data() + rhs_off;
+    } else if (add && l_int != nullptr && r_time != nullptr) {
+        base = r_time->data() + rhs_off;
+        delta = l_int->data() + lhs_off;
+    } else {
+        return std::nullopt;
+    }
+    Column<T> out;
+    out.resize(n);
+    T* dst = out.data();
+    using Units = std::remove_reference_t<decltype(temporal_units(*dst))>;
+    using Wide = std::make_unsigned_t<Units>;
+    for (std::size_t i = 0; i < n; ++i) {
+        T moved = base[i];
+        const auto from = static_cast<Wide>(temporal_units(moved));
+        const auto by = static_cast<Wide>(delta[i]);
+        temporal_units(moved) = static_cast<Units>(add ? from + by : from - by);
+        dst[i] = moved;
+    }
+    return ColumnValue{std::move(out)};
+}
+
+auto arith_temporal(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t lhs_off,
+                    const ColumnValue& rhs, std::size_t rhs_off, std::size_t n)
+    -> std::optional<ColumnValue> {
+    if (auto dates = arith_temporal_as<Date>(op, lhs, lhs_off, rhs, rhs_off, n)) {
+        return dates;
+    }
+    return arith_temporal_as<Timestamp>(op, lhs, lhs_off, rhs, rhs_off, n);
+}
+
+}  // namespace
+
 auto arith_vec(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t lhs_off,
                const ColumnValue& rhs, std::size_t rhs_off, std::size_t n)
     -> std::expected<ColumnValue, std::string> {
@@ -553,44 +630,8 @@ auto arith_vec(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t lhs_off,
             return ColumnValue{std::move(out)};
         }
     }
-    if (op == ir::ArithmeticOp::Sub) {
-        if (const auto* l = std::get_if<Column<Date>>(lhs_input)) {
-            if (const auto* r = std::get_if<Column<Date>>(rhs_input)) {
-                Column<std::int64_t> out;
-                out.resize(n);
-                for (std::size_t i = 0; i < n; ++i) {
-                    out[i] = static_cast<std::int64_t>((*l)[lhs_off + i].days) -
-                             static_cast<std::int64_t>((*r)[rhs_off + i].days);
-                }
-                return ColumnValue{std::move(out)};
-            }
-        }
-    }
-    // Date + days, days + Date and Date - days. The sum is taken unsigned so
-    // that leaving Date's range is unspecified (SPEC 3.2) but not undefined.
-    const auto shift_dates = [n](const Date* dates, const std::int64_t* days, bool add) {
-        Column<Date> out;
-        out.resize(n);
-        Date* dst = out.data();
-        for (std::size_t i = 0; i < n; ++i) {
-            const auto base = static_cast<std::uint32_t>(dates[i].days);
-            const auto delta = static_cast<std::uint32_t>(days[i]);
-            dst[i].days = static_cast<std::int32_t>(add ? base + delta : base - delta);
-        }
-        return ColumnValue{std::move(out)};
-    };
-    if (op == ir::ArithmeticOp::Add || op == ir::ArithmeticOp::Sub) {
-        const bool add = op == ir::ArithmeticOp::Add;
-        const auto* l_date = std::get_if<Column<Date>>(lhs_input);
-        const auto* r_int = std::get_if<Column<std::int64_t>>(rhs_input);
-        if (l_date != nullptr && r_int != nullptr) {
-            return shift_dates(l_date->data() + lhs_off, r_int->data() + rhs_off, add);
-        }
-        const auto* l_int = std::get_if<Column<std::int64_t>>(lhs_input);
-        const auto* r_date = std::get_if<Column<Date>>(rhs_input);
-        if (add && l_int != nullptr && r_date != nullptr) {
-            return shift_dates(r_date->data() + rhs_off, l_int->data() + lhs_off, add);
-        }
+    if (auto temporal = arith_temporal(op, *lhs_input, lhs_off, *rhs_input, rhs_off, n)) {
+        return std::move(*temporal);
     }
     const auto is_temporal = [](const ColumnValue& column) {
         return std::holds_alternative<Column<Date>>(column) ||
@@ -2113,6 +2154,21 @@ inline auto mask_to_bool_result(Mask m, std::size_t n) -> ColResult {
 // Evaluate a value sub-expression over all n rows, returning a column.
 // Returns a pointer into the table for simple column references (zero-copy),
 // or an owned ColumnValue for computed intermediates.
+namespace {
+
+/// `duration_unit_error` for a BinaryExpr or CompareExpr over `input`.
+template <typename Node>
+auto predicate_unit_error(const Node& node, const PredicateInput& input,
+                          const ScalarRegistry* scalars) -> std::optional<std::string> {
+    return duration_unit_error(*node.left, *node.right, scalars,
+                               [&](const std::string& name) -> const ColumnValue* {
+                                   const auto* entry = input.find(name);
+                                   return entry != nullptr ? entry->column.get() : nullptr;
+                               });
+}
+
+}  // namespace
+
 auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                     const ScalarRegistry* scalars, RowRange rows,
                     std::optional<ir::Duration> window, bool window_aligned,
@@ -2165,6 +2221,9 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                 }
                 return ColResult{broadcast_scalar_column(scalar_from_literal(node), n)};
             } else if constexpr (std::is_same_v<T, ir::BinaryExpr>) {
+                if (auto error = predicate_unit_error(node, input, scalars)) {
+                    return std::unexpected(std::move(*error));
+                }
                 auto lhs = eval_value_vec(*node.left, input, scalars, rows, window, window_aligned,
                                           externs);
                 if (!lhs)
@@ -2744,6 +2803,9 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
         [&](const auto& node) -> std::expected<Mask, std::string> {
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, ir::CompareExpr>) {
+                if (auto error = predicate_unit_error(node, input, scalars)) {
+                    return std::unexpected(std::move(*error));
+                }
                 // Fast path: row-local numeric arithmetic compared to a literal.
                 // This avoids materializing expressions such as `price * qty`
                 // when the filter only needs the final keep/drop mask.

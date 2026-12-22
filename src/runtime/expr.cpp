@@ -41,6 +41,7 @@
 #include <cstring>
 #include <ctime>
 #include <expected>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -2678,6 +2679,91 @@ auto apply_decimal_round(const DecimalValue& value, RoundMode mode)
 
 }  // namespace
 
+namespace {
+
+/// Whether `expr` is a duration literal or a sum, multiple or remainder of
+/// one, and so a count of nanoseconds.
+auto counts_nanos(const ir::Expr& expr) -> bool {
+    if (const auto* literal = std::get_if<ir::Literal>(&expr.node)) {
+        return literal->duration;
+    }
+    const auto* bin = std::get_if<ir::BinaryExpr>(&expr.node);
+    return bin != nullptr && bin->op != ir::ArithmeticOp::Div &&
+           (counts_nanos(*bin->left) || counts_nanos(*bin->right));
+}
+
+enum class DateUnit : std::uint8_t { None, Date, Days };
+
+/// What `expr` measures in days: a date, or a difference of two.
+auto date_unit(const ir::Expr& expr, const ScalarRegistry* scalars,
+               const std::function<const ColumnValue*(const std::string&)>& column) -> DateUnit {
+    if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {
+        if (const auto* values = ref->lexical ? nullptr : column(ref->name)) {
+            return std::holds_alternative<Column<Date>>(*values) ? DateUnit::Date : DateUnit::None;
+        }
+        if (scalars != nullptr) {
+            if (const auto it = scalars->find(ref->name);
+                it != scalars->end() && scalar_kind(it->second) == ScalarKind::Date) {
+                return DateUnit::Date;
+            }
+        }
+        return DateUnit::None;
+    }
+    if (const auto* literal = std::get_if<ir::Literal>(&expr.node)) {
+        return std::holds_alternative<Date>(literal->value) ? DateUnit::Date : DateUnit::None;
+    }
+    if (const auto* bin = std::get_if<ir::BinaryExpr>(&expr.node)) {
+        if (bin->op == ir::ArithmeticOp::Div) {
+            return DateUnit::None;
+        }
+        const DateUnit left = date_unit(*bin->left, scalars, column);
+        const DateUnit right = date_unit(*bin->right, scalars, column);
+        if (left == DateUnit::Date && right == DateUnit::Date) {
+            return DateUnit::Days;
+        }
+        if (left == DateUnit::Date || right == DateUnit::Date) {
+            return DateUnit::Date;
+        }
+        return left == DateUnit::Days || right == DateUnit::Days ? DateUnit::Days : DateUnit::None;
+    }
+    if (const auto* call = std::get_if<ir::CallExpr>(&expr.node); call != nullptr) {
+        // The calls that give back one of their first argument's values, or
+        // its size.
+        if (call->callee == "Date") {
+            return DateUnit::Date;
+        }
+        constexpr std::array<std::string_view, 10> kKeepsUnit{
+            "lag", "lead", "min", "max", "first", "last", "coalesce", "pmin", "pmax", "abs"};
+        if (!call->args.empty() &&
+            std::ranges::find(kKeepsUnit, call->callee) != kKeepsUnit.end()) {
+            return date_unit(*call->args.front(), scalars, column);
+        }
+    }
+    return DateUnit::None;
+}
+
+}  // namespace
+
+auto duration_unit_error(const ir::Expr& left, const ir::Expr& right, const ScalarRegistry* scalars,
+                         const std::function<const ColumnValue*(const std::string&)>& column)
+    -> std::optional<std::string> {
+    const bool left_nanos = counts_nanos(left);
+    if (left_nanos == counts_nanos(right)) {
+        return std::nullopt;
+    }
+    switch (date_unit(left_nanos ? right : left, scalars, column)) {
+        case DateUnit::Date:
+            return "a Date moves by whole days, not by a duration: write `date + 1`, not "
+                   "`date + 1d`";
+        case DateUnit::Days:
+            return "a difference of Dates counts days, not a duration: write `a - b > 7`, not "
+                   "`a - b > 7d`";
+        case DateUnit::None:
+            break;
+    }
+    return std::nullopt;
+}
+
 auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegistry* scalars,
                      const ExternRegistry* externs) -> std::expected<ExprType, std::string> {
     if (const auto* col = std::get_if<ir::ColumnRef>(&expr.node)) {
@@ -2736,6 +2822,11 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
             lit->value);
     }
     if (const auto* bin = std::get_if<ir::BinaryExpr>(&expr.node)) {
+        if (auto error =
+                duration_unit_error(*bin->left, *bin->right, scalars,
+                                    [&](const std::string& name) { return input.find(name); })) {
+            return std::unexpected(std::move(*error));
+        }
         auto left = infer_expr_type(*bin->left, input, scalars, externs);
         if (!left) {
             return left;
@@ -2778,13 +2869,17 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
             left.value() == ExprType::Timestamp || right.value() == ExprType::Timestamp) {
             const bool add = bin->op == ir::ArithmeticOp::Add;
             const bool sub = bin->op == ir::ArithmeticOp::Sub;
-            if (sub && left.value() == ExprType::Date && right.value() == ExprType::Date) {
+            const auto is_temporal = [](ExprType type) {
+                return type == ExprType::Date || type == ExprType::Timestamp;
+            };
+            if (sub && is_temporal(left.value()) && left.value() == right.value()) {
                 return ExprType::Int;
             }
-            if (((add || sub) && left.value() == ExprType::Date &&
-                 right.value() == ExprType::Int) ||
-                (add && left.value() == ExprType::Int && right.value() == ExprType::Date)) {
-                return ExprType::Date;
+            if ((add || sub) && is_temporal(left.value()) && right.value() == ExprType::Int) {
+                return left.value();
+            }
+            if (add && left.value() == ExprType::Int && is_temporal(right.value())) {
+                return right.value();
             }
             return std::unexpected(std::string(kTemporalArithmeticError));
         }

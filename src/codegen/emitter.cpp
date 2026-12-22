@@ -126,6 +126,11 @@ auto format_double(double v) -> std::string {
     return s;
 }
 
+auto duration_literal_cpp(const ir::Literal& literal) -> std::string {
+    return "ibex::ops::duration_lit(std::int64_t{" +
+           std::to_string(std::get<std::int64_t>(literal.value)) + "})";
+}
+
 }  // namespace
 
 // ─── Public ──────────────────────────────────────────────────────────────────
@@ -1980,6 +1985,9 @@ auto Emitter::emit_filter_expr(const ir::Expr& expr) -> std::string {
                 }
                 return "ibex::ops::filter_col(\"" + escape_string(node.name) + "\")";
             } else if constexpr (std::is_same_v<T, ir::Literal>) {
+                if (node.duration) {
+                    return duration_literal_cpp(node);
+                }
                 return std::visit(
                     [](const auto& v) -> std::string {
                         using V = std::decay_t<decltype(v)>;
@@ -2073,6 +2081,9 @@ auto Emitter::emit_expr(const ir::Expr& expr) -> std::string {
                 }
                 return "ibex::ops::col_ref(\"" + escape_string(node.name) + "\")";
             } else if constexpr (std::is_same_v<T, ir::Literal>) {
+                if (node.duration) {
+                    return duration_literal_cpp(node);
+                }
                 return std::visit(
                     [&](const auto& v) -> std::string {
                         using V = std::decay_t<decltype(v)>;

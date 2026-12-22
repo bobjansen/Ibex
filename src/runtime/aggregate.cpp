@@ -3211,6 +3211,11 @@ auto eval_aggregate_scalar(const ir::Expr& expr, const Table& input, const Scala
                 return std::unexpected("update + by: non-aggregate column '" + node.name +
                                        "' in aggregate-broadcast field expression");
             } else if constexpr (std::is_same_v<T, ir::BinaryExpr>) {
+                if (auto error = duration_unit_error(
+                        *node.left, *node.right, scalars,
+                        [&](const std::string& name) { return input.find(name); })) {
+                    return std::unexpected(std::move(*error));
+                }
                 auto lhs = eval_aggregate_scalar(*node.left, input, scalars);
                 if (!lhs) {
                     return std::unexpected(lhs.error());

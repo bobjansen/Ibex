@@ -2783,3 +2783,22 @@ TEST_CASE("Lower a qualified call in a filter clause keeps the qualified callee"
     REQUIRE(arg != nullptr);
     CHECK(arg->name == "geo");
 }
+
+TEST_CASE("duration literals lower to marked nanoseconds", "[lower][timestamp]") {
+    auto program = require_parse("t[update { later = p + 5m }];");
+    auto lowered = parser::lower(program);
+    REQUIRE(lowered.has_value());
+    const auto& update = static_cast<const ir::UpdateNode&>(**lowered);
+    const auto& sum = std::get<ir::BinaryExpr>(update.fields().front().expr.node);
+    const auto& literal = std::get<ir::Literal>(sum.right->node);
+    CHECK(literal.duration);
+    CHECK(std::get<std::int64_t>(literal.value) == 300'000'000'000);
+
+    for (const char* source :
+         {"t[update { k = p + 1mo }];", "t[update { k = p + 2y }];",
+          "t[update { k = p + 99999999999w }];", "t[update { k = lag(x, 5m, default = null) }];",
+          "t[update { k = lead(x, 1s, default = null) }];"}) {
+        CAPTURE(source);
+        CHECK_FALSE(parser::lower(require_parse(source)).has_value());
+    }
+}

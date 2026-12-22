@@ -588,6 +588,8 @@ void stream_append_row(runtime::Table& dst, const runtime::Table& src, std::size
 /// the scalar registry and never against a column of the same name.
 [[nodiscard]] auto lexical_ref(std::string name) -> ir::Expr;
 [[nodiscard]] auto int_lit(std::int64_t v) -> ir::Expr;
+/// A duration literal (`5m`), in value and predicate positions alike.
+[[nodiscard]] auto duration_lit(std::int64_t nanos) -> ir::Expr;
 [[nodiscard]] auto bool_lit(bool v) -> ir::Expr;
 [[nodiscard]] auto dbl_lit(double v) -> ir::Expr;
 [[nodiscard]] auto str_lit(std::string v) -> ir::Expr;

@@ -1066,6 +1066,19 @@ TEST_CASE("schema: date arithmetic yields days or dates", "[ir][schema]") {
     CHECK_FALSE(s.find("bad")->type.has_value());
 }
 
+TEST_CASE("schema: timestamp arithmetic yields nanoseconds or timestamps", "[ir][schema]") {
+    const SourceSchemas sources{
+        {"t", SchemaInfo::known({{.name = "p", .type = ColumnType::Timestamp},
+                                 {.name = "a", .type = ColumnType::Date}})}};
+    const auto s = schema_of(
+        "t[select { gap = p - p, later = p + 5m, also = 1h + p, bad = p - a }];", sources);
+    CHECK(type_of(s, "gap") == ColumnType::Int64);
+    CHECK(type_of(s, "later") == ColumnType::Timestamp);
+    CHECK(type_of(s, "also") == ColumnType::Timestamp);
+    REQUIRE(s.find("bad") != nullptr);
+    CHECK_FALSE(s.find("bad")->type.has_value());
+}
+
 TEST_CASE("schema: an unmarked ascribed column is asserted non-null", "[ir][schema]") {
     // Without `?` the ascription asserts the column holds no null, and checks
     // it, so the column is proved whatever the input could say.

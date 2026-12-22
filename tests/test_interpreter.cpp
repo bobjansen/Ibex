@@ -3462,6 +3462,79 @@ TEST_CASE("update broadcasts the extrema and endpoints of dates and timestamps",
     }
 }
 
+TEST_CASE("Timestamp arithmetic counts nanoseconds and takes durations", "[expr][timestamp]") {
+    constexpr std::int64_t kSecond = 1'000'000'000;
+    runtime::Table table;
+    table.add_column("g", Column<std::int64_t>{1, 1, 2});
+    table.add_column("n", Column<std::int64_t>{5, -5, 0});
+    table.add_column("p", Column<Timestamp>{ts_from_nanos(0), ts_from_nanos(-kSecond),
+                                            ts_from_nanos(3 * kSecond)});
+    table.add_column(
+        "q",
+        Column<Timestamp>{ts_from_nanos(kSecond), ts_from_nanos(7), ts_from_nanos(3600 * kSecond)},
+        runtime::ValidityBitmap{true, false, true});
+    runtime::TableRegistry registry;
+    registry.emplace("d", table);
+    const auto run = [&](const std::string& query) {
+        auto ir = require_ir(query.c_str());
+        auto result = runtime::interpret(*ir, registry);
+        INFO(query << ": " << (result.has_value() ? std::string{} : result.error()));
+        REQUIRE(result.has_value());
+        return std::move(*result);
+    };
+    const auto stamps = [&](const std::string& query, std::vector<std::int64_t> want) {
+        CAPTURE(query);
+        const auto out = run(query);
+        const auto* k = std::get_if<Column<Timestamp>>(out.find("k"));
+        REQUIRE(k != nullptr);
+        REQUIRE(k->size() == want.size());
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CHECK((*k)[i].nanos == want[i]);
+        }
+    };
+    stamps("d[select { k = p + 5s }];", {5 * kSecond, 4 * kSecond, 8 * kSecond});
+    stamps("d[select { k = 1ms + p }];", {1'000'000, 1'000'000 - kSecond, 3 * kSecond + 1'000'000});
+    stamps("d[select { k = p - 1ns }];", {-1, -kSecond - 1, 3 * kSecond - 1});
+    stamps("d[select { k = p + n }];", {5, -kSecond - 5, 3 * kSecond});
+    stamps("d[select { k = max(p) - 2 * 1s }];", {kSecond});
+    stamps("d[update { k = max(p) + 1s }, by g];", {kSecond, kSecond, 4 * kSecond});
+    stamps("d[filter p >= ts\"1970-01-01T00:00:00Z\" + 1s, select { k = p }];", {3 * kSecond});
+    stamps("d[filter q - p > 1s, select { k = p }];", {3 * kSecond});
+    stamps("d[filter 1m > q - p, select { k = p }];", {0});
+
+    const auto out = run("d[select { gap = q - p, s = (q - p) / 1s, w = 2w }];");
+    const auto& gap = std::get<Column<std::int64_t>>(*out.find("gap"));
+    CHECK(gap[0] == kSecond);
+    CHECK(gap[2] == 3597 * kSecond);
+    const auto* entry = out.find_entry("gap");
+    REQUIRE(entry->validity.has_value());
+    CHECK_FALSE((*entry->validity)[1]);
+    CHECK(std::get<Column<double>>(*out.find("s"))[2] == 3597.0);
+    CHECK(std::get<Column<std::int64_t>>(*out.find("w"))[0] == 14 * 86400 * kSecond);
+}
+
+TEST_CASE("a duration does not mix with days", "[expr][date][timestamp]") {
+    runtime::Table table;
+    table.add_column("g", Column<std::int64_t>{1});
+    table.add_column("a", Column<Date>{date_from_ymd(2024, 1, 1)});
+    table.add_column("b", Column<Date>{date_from_ymd(2024, 1, 9)});
+    runtime::TableRegistry registry;
+    registry.emplace("d", table);
+    for (const char* query :
+         {"d[select { k = a + 1d }];", "d[select { k = a + 2 * 1d }];", "d[select { k = 1d + a }];",
+          "d[select { k = b - a > 7d }];", "d[select { k = max(a) + 1d }];",
+          "d[update { k = max(a) + 1d }, by g];", "d[filter a + 1d < b];", "d[filter b - a > 7d];",
+          "d[filter 7d < b - a];", "d[filter b > date\"2024-01-01\" + 2 * 1d];",
+          "d[filter b - lag(a, 1, default = a) > 1d];"}) {
+        CAPTURE(query);
+        auto ir = require_ir(query);
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().contains("not by a duration") !=
+              result.error().contains("not a duration"));
+    }
+}
+
 TEST_CASE("Date arithmetic without a meaning is rejected", "[expr][date]") {
     runtime::Table table;
     table.add_column("a", Column<Date>{date_from_ymd(2024, 1, 1)});
@@ -3469,8 +3542,8 @@ TEST_CASE("Date arithmetic without a meaning is rejected", "[expr][date]") {
     table.add_column("n", Column<std::int64_t>{2});
     runtime::TableRegistry registry;
     registry.emplace("d", table);
-    for (const char* expr : {"a + a", "1 - a", "a * 2", "a / 2", "a % 7", "a + 1.5", "-a", "p + 1",
-                             "p - p", "p - a", "a + true", "a + \"x\""}) {
+    for (const char* expr : {"a + a", "1 - a", "a * 2", "a / 2", "a % 7", "a + 1.5", "-a", "p + p",
+                             "p * 2", "1 - p", "p + 1.5", "p - a", "a + true", "a + \"x\""}) {
         CAPTURE(expr);
         auto select = require_ir(("d[select { k = " + std::string(expr) + " }];").c_str());
         CHECK_FALSE(runtime::interpret(*select, registry).has_value());

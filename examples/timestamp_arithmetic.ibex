@@ -1,0 +1,20 @@
+// Arithmetic on timestamps, with duration literals.
+
+let orders = Table {
+    id     = [1, 2, 3],
+    sent   = [ts"2024-01-02T09:30:00Z", ts"2024-01-02T09:30:05Z", ts"2024-01-02T09:31:00Z"],
+    filled = [ts"2024-01-02T09:30:00.120Z", ts"2024-01-02T09:42:05Z", null]
+};
+
+// A timestamp plus a duration is a timestamp; the difference of two is an
+// Int64 number of nanoseconds, which dividing by a duration turns into units.
+orders[update {
+    expires = sent + 5m,
+    seconds = (filled - sent) / 1s,
+}];
+
+// Orders filled after they should have expired.
+orders[filter filled - sent > 5m];
+
+// Time since the previous order.
+orders[update { gap = sent - lag(sent, 1, default = null) }];

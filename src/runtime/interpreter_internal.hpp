@@ -1477,13 +1477,20 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
                                   bool window_aligned = false,
                                   const ExternRegistry* externs = nullptr)
     -> std::expected<ColResult, std::string>;
-/// Element-wise arithmetic. `lhs_off`/`rhs_off` are the operands' `ColResult::offset`
-/// — the output is always dense, so only the inputs carry one.
 /// What arithmetic on a Date or Timestamp reports when it has no meaning.
 inline constexpr std::string_view kTemporalArithmeticError =
-    "the only date/time arithmetic is Date - Date, Date + Int64, Int64 + Date and Date - Int64 "
-    "(whole days)";
-
+    "date/time arithmetic takes the difference of two Dates (in days) or two Timestamps (in "
+    "nanoseconds), or moves a Date by Int64 days or a Timestamp by a duration";
+/// The error of an arithmetic or comparison `left op right` that mixes a
+/// duration literal's nanoseconds with a date or a difference of dates, which
+/// counts days; nullopt when it does not. `column` looks up an input column,
+/// nullptr when there is none of that name.
+[[nodiscard]] auto duration_unit_error(
+    const ir::Expr& left, const ir::Expr& right, const ScalarRegistry* scalars,
+    const std::function<const ColumnValue*(const std::string&)>& column)
+    -> std::optional<std::string>;
+/// Element-wise arithmetic. `lhs_off`/`rhs_off` are the operands' `ColResult::offset`
+/// — the output is always dense, so only the inputs carry one.
 [[nodiscard]] auto arith_vec(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t lhs_off,
                              const ColumnValue& rhs, std::size_t rhs_off, std::size_t n)
     -> std::expected<ColumnValue, std::string>;

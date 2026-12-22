@@ -119,6 +119,10 @@ struct Literal {
     /// `NullScalar`: a NULL of the type written where it stands (`Int64(NULL)`).
     std::variant<std::int64_t, double, bool, std::string, Date, Timestamp, DecimalValue, NullScalar>
         value;
+    /// The Int64 nanoseconds of a duration literal (`5m`). It computes as any
+    /// other Int64; the mark lets `date + 1d`, which would move the date by
+    /// that many days, be rejected (SPEC 9.2).
+    bool duration = false;
 };
 
 enum class ArithmeticOp : std::uint8_t {

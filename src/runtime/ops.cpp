@@ -803,35 +803,39 @@ auto lexical_ref(std::string name) -> ir::Expr {
 }
 
 auto int_lit(std::int64_t v) -> ir::Expr {
-    return ir::Expr{ir::Literal{v}};
+    return ir::Expr{ir::Literal{.value = v}};
+}
+
+auto duration_lit(std::int64_t nanos) -> ir::Expr {
+    return ir::Expr{ir::Literal{.value = nanos, .duration = true}};
 }
 
 auto bool_lit(bool v) -> ir::Expr {
-    return ir::Expr{ir::Literal{v}};
+    return ir::Expr{ir::Literal{.value = v}};
 }
 
 auto dbl_lit(double v) -> ir::Expr {
-    return ir::Expr{ir::Literal{v}};
+    return ir::Expr{ir::Literal{.value = v}};
 }
 
 auto str_lit(std::string v) -> ir::Expr {
-    return ir::Expr{ir::Literal{std::move(v)}};
+    return ir::Expr{ir::Literal{.value = std::move(v)}};
 }
 
 auto date_lit(Date v) -> ir::Expr {
-    return ir::Expr{ir::Literal{v}};
+    return ir::Expr{ir::Literal{.value = v}};
 }
 
 auto timestamp_lit(Timestamp v) -> ir::Expr {
-    return ir::Expr{ir::Literal{v}};
+    return ir::Expr{ir::Literal{.value = v}};
 }
 
 auto decimal_lit(DecimalValue v) -> ir::Expr {
-    return ir::Expr{ir::Literal{v}};
+    return ir::Expr{ir::Literal{.value = v}};
 }
 
 auto null_lit(NullScalar v) -> ir::Expr {
-    return ir::Expr{ir::Literal{v}};
+    return ir::Expr{ir::Literal{.value = v}};
 }
 
 auto binop(ir::ArithmeticOp op, ir::Expr lhs, ir::Expr rhs) -> ir::Expr {

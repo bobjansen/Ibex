@@ -188,6 +188,87 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
 }
 
 namespace {
+
+/// Whether `agg` picks one of a Date or Timestamp column's values by its order
+/// or position, which its days or nanoseconds do just as well.
+auto is_temporal_pick(const Table& input, const ir::AggSpec& agg) -> bool {
+    if (agg.func != ir::AggFunc::Min && agg.func != ir::AggFunc::Max &&
+        agg.func != ir::AggFunc::First && agg.func != ir::AggFunc::Last) {
+        return false;
+    }
+    const auto* column = input.find(agg.column.name);
+    return column != nullptr && (std::holds_alternative<Column<Date>>(*column) ||
+                                 std::holds_alternative<Column<Timestamp>>(*column));
+}
+
+/// `aggregations`, with each temporal pick reduced as an Int64 column of days
+/// or nanoseconds and its result turned back: the accumulators below hold
+/// numbers and text only.
+auto aggregate_temporal_picks(const Table& input, const std::vector<ir::ColumnRef>& group_by,
+                              const std::vector<ir::AggSpec>& aggregations,
+                              const ExecutionContext* exec) -> std::expected<Table, std::string> {
+    Table working = input;
+    std::vector<ir::AggSpec> specs = aggregations;
+    robin_hood::unordered_map<std::string, std::string> stand_ins;
+    for (auto& spec : specs) {
+        if (!is_temporal_pick(input, spec)) {
+            continue;
+        }
+        const auto [it, fresh] =
+            stand_ins.try_emplace(spec.column.name, "__ibex_temporal_" + spec.column.name);
+        if (fresh) {
+            const auto* entry = input.find_entry(spec.column.name);
+            Column<std::int64_t> units;
+            units.resize(input.rows());
+            const auto fill = [&](const auto& values, auto unit) {
+                for (std::size_t row = 0; row < values.size(); ++row) {
+                    units[row] = unit(values[row]);
+                }
+            };
+            if (const auto* dates = std::get_if<Column<Date>>(entry->column.get())) {
+                fill(*dates, [](Date v) { return std::int64_t{v.days}; });
+            } else {
+                fill(std::get<Column<Timestamp>>(*entry->column),
+                     [](Timestamp v) { return v.nanos; });
+            }
+            if (entry->validity.has_value()) {
+                working.add_column(it->second, std::move(units), *entry->validity);
+            } else {
+                working.add_column(it->second, std::move(units));
+            }
+        }
+        spec.column.name = it->second;
+    }
+    auto result = aggregate_table(working, group_by, specs, exec);
+    if (!result.has_value()) {
+        return result;
+    }
+    for (std::size_t i = 0; i < aggregations.size(); ++i) {
+        if (!is_temporal_pick(input, aggregations[i])) {
+            continue;
+        }
+        // The aggregates follow the group keys, in order.
+        const std::size_t at = group_by.size() + i;
+        const auto& units = std::get<Column<std::int64_t>>(*result->columns[at].column);
+        const auto restore = [&](auto make) {
+            Column<decltype(make(std::int64_t{}))> values;
+            values.reserve(units.size());
+            for (const std::int64_t unit : units) {
+                values.push_back(make(unit));
+            }
+            auto validity = std::move(result->columns[at].validity);
+            result->replace_column(at, ColumnValue{std::move(values)});
+            result->columns[at].validity = std::move(validity);
+        };
+        if (std::holds_alternative<Column<Date>>(*input.find(aggregations[i].column.name))) {
+            restore([](std::int64_t v) { return Date{static_cast<std::int32_t>(v)}; });
+        } else {
+            restore([](std::int64_t v) { return Timestamp{v}; });
+        }
+    }
+    return result;
+}
+
 // NOLINTNEXTLINE(readability-function-size)
 auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef>& group_by,
                              const std::vector<ir::AggSpec>& aggregations,
@@ -208,6 +289,10 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
             }
         }
         return aggregate_table(input, group_by, as_max, exec);
+    }
+    if (std::ranges::any_of(aggregations,
+                            [&](const ir::AggSpec& agg) { return is_temporal_pick(input, agg); })) {
+        return aggregate_temporal_picks(input, group_by, aggregations, exec);
     }
     // A Decimal input needs int128 accumulators with checked overflow, which
     // the fixed-width slots below do not have; that path delegates any other

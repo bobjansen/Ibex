@@ -1,0 +1,11 @@
+// The extrema and endpoints of dates and timestamps, broadcast by an update.
+let base = Table {
+    g = [1, 2, 1, 2, 3],
+    n = [1, 2, 3, 4, 5],
+    a = [date"2024-01-05", date"2024-01-09", date"2024-01-02", null, null],
+    p = [ts"2024-01-01T00:00:05Z", ts"2024-01-01T00:00:01Z", ts"2024-01-01T00:00:03Z",
+         ts"2024-01-01T00:00:09Z", ts"1969-12-31T23:59:59Z"]
+};
+let d = base[update { m = Decimal(n, 10, 2) }];
+d[update { hi = max(a, default = null), until = max(a, default = null) - a, t_lo = min(p), t_end = last(p), paid = sum(m) }, by g]
+ [update { all_hi = max(a, default = date"2000-01-01") }];

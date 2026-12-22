@@ -3414,6 +3414,54 @@ TEST_CASE("Date arithmetic counts and moves whole days in every context", "[expr
     CHECK((*entry->validity)[2]);
 }
 
+TEST_CASE("update broadcasts the extrema and endpoints of dates and timestamps", "[update][date]") {
+    const auto day = [](unsigned d) { return date_from_ymd(2024, 1, d); };
+    runtime::Table table;
+    table.add_column("g", Column<std::int64_t>{1, 2, 1, 2, 3});
+    table.add_column("a", Column<Date>{day(5), day(9), day(2), day(7), day(1)},
+                     runtime::ValidityBitmap{true, true, true, true, false});
+    table.add_column("p", Column<Timestamp>{ts_from_nanos(5), ts_from_nanos(-9), ts_from_nanos(2),
+                                            ts_from_nanos(7), ts_from_nanos(1)});
+    runtime::TableRegistry registry;
+    registry.emplace("d", table);
+    auto ir = require_ir(
+        "d[update { hi = max(a, default = null), lo = min(a, default = null), "
+        "opening = first(a, default = null), until = max(a, default = null) - a, "
+        "t_hi = max(p), t_last = last(p) }, by g];");
+    auto result = runtime::interpret(*ir, registry);
+    INFO((result.has_value() ? std::string{} : result.error()));
+    REQUIRE(result.has_value());
+    const auto& hi = std::get<Column<Date>>(*result->find("hi"));
+    const auto& lo = std::get<Column<Date>>(*result->find("lo"));
+    const auto& head = std::get<Column<Date>>(*result->find("opening"));
+    const auto& until = std::get<Column<std::int64_t>>(*result->find("until"));
+    const auto& t_hi = std::get<Column<Timestamp>>(*result->find("t_hi"));
+    const auto& t_last = std::get<Column<Timestamp>>(*result->find("t_last"));
+    const std::vector<Date> want_hi{day(5), day(9), day(5), day(9)};
+    const std::vector<Date> want_lo{day(2), day(7), day(2), day(7)};
+    const std::vector<std::int64_t> want_until{0, 0, 3, 2};
+    for (std::size_t i = 0; i < want_hi.size(); ++i) {
+        CAPTURE(i);
+        CHECK(hi[i] == want_hi[i]);
+        CHECK(lo[i] == want_lo[i]);
+        CHECK(head[i] == want_hi[i]);
+        CHECK(until[i] == want_until[i]);
+    }
+    const std::vector<std::int64_t> want_t_hi{5, 7, 5, 7, 1};
+    const std::vector<std::int64_t> want_t_last{2, 7, 2, 7, 1};
+    for (std::size_t i = 0; i < want_t_hi.size(); ++i) {
+        CHECK(t_hi[i].nanos == want_t_hi[i]);
+        CHECK(t_last[i].nanos == want_t_last[i]);
+    }
+    // Group 3 has no date at all.
+    for (const char* name : {"hi", "lo", "opening", "until"}) {
+        const auto* entry = result->find_entry(name);
+        REQUIRE(entry->validity.has_value());
+        CHECK_FALSE((*entry->validity)[4]);
+        CHECK((*entry->validity)[0]);
+    }
+}
+
 TEST_CASE("Date arithmetic without a meaning is rejected", "[expr][date]") {
     runtime::Table table;
     table.add_column("a", Column<Date>{date_from_ymd(2024, 1, 1)});

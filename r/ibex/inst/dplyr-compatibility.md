@@ -166,7 +166,8 @@ whose unit R picks from the data.
 With `na.rm = TRUE`, floating-point reductions translate NaN to null before
 aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.
 `sum()`, `mean()`, `min()`, `max()` and `sd()` read a logical as zero and one,
-so `sum(x > 1)` stays native. A missing logical makes the result `NA` without `na.rm = TRUE`. `median()` of a logical, and `sum()`, `mean()`,
+so `sum(x > 1)` stays native. A missing logical makes the result `NA` without `na.rm = TRUE`, as a missing
+value or a `NaN` does in `sd()`. `median()` of a logical, and `sum()`, `mean()`,
 `median()` and `sd()` of text, dates or timestamps, use local dplyr. `cor()` of
 two numeric columns is missing when either has a missing value, as with R's
 default `use = "everything"`; its other arguments use local dplyr.

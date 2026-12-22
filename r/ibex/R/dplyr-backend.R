@@ -1450,7 +1450,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             value$aggregate) {
             ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
         }
-        # Without na.rm one missing logical makes the result NA. The core skips
+        # Without na.rm a missing logical makes the result NA. The core skips
         # it, so the case around the reduction below counts them.
         missing_test <- NULL
         if (value$type == "Bool" && value$nullable && !na_rm &&
@@ -1516,6 +1516,12 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             code <- ibex_fragment("(case { ", missing_count, " > 0 && ", nan_count,
                                   " == 0 => null, ", nan_count, " > 0 => 0.0 / 0.0, else => ",
                                   code, " })")
+        }
+        if (fn == "sd" && !na_rm && is.null(missing_test) && (value$nullable || value$type == "Float64")) {
+            # The core skips a null, and gives NaN for a NaN where R gives NA.
+            tests <- c(if (value$nullable) list(ibex_call("is_null", list(value$code))),
+                       if (value$type == "Float64") list(ibex_call("is_nan", list(value$code))))
+            missing_test <- list(kind = "fragment", parts = tests, sep = " || ")
         }
         if (!is.null(missing_test)) {
             missing <- ibex_call("sum", list(ibex_fragment("case { ", missing_test, " => 1, else => 0 }")))

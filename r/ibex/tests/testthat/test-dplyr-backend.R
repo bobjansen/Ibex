@@ -1463,6 +1463,24 @@ test_that("summarise() reads a comparison with NaN as missing", {
     expect_equal(as.data.frame(dplyr::collect(reduce(lazy, .by = g))), as.data.frame(reduce(df, .by = g)))
 })
 
+test_that("sd() is NA where a value is missing", {
+    df <- data.frame(g = c("a", "a", "b", "b", "b"), i = c(1L, 2L, NA, 4L, 5L),
+                     x = c(1.5, NaN, NA, 0.5, 3), y = c(1, NaN, 2, 5, 9), z = c(1, 2, 3, 4, Inf))
+    lazy <- ibex_tbl(df, fallback = "error")
+    fields <- rlang::exprs(a = sd(i), b = sd(x), c = sd(y), d = sd(z), e = sd(i, na.rm = TRUE),
+                           f = sd(x, na.rm = TRUE), h = sd(y, na.rm = TRUE))
+    same <- function(verb, ...) {
+        actual <- as.data.frame(dplyr::collect(verb(lazy, !!!fields, ...)))
+        expected <- as.data.frame(verb(df, !!!fields, ...))
+        expect_equal(actual, expected)
+        expect_identical(lapply(actual, is.nan), lapply(expected, is.nan))
+    }
+    same(dplyr::summarise)
+    same(dplyr::summarise, .by = g)
+    same(dplyr::mutate)
+    same(dplyr::mutate, .by = g)
+})
+
 test_that("a captured NA is a null of its type", {
     df <- data.frame(i = c(1L, NA, 3L), x = c(1.5, NaN, NA), s = c("a", NA, "c"),
                      f = factor(c("u", "v", NA)), flag = c(TRUE, FALSE, NA),

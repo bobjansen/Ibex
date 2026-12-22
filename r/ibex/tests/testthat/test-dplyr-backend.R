@@ -26,6 +26,165 @@ test_that("ibex_tbl identity is lazy, repeatable, and schema-aware", {
     expect_length(attr(schema, "grouped_by"), 0L)
 })
 
+test_that("integer extrema are infinite where no value is left", {
+    input <- tibble::tibble(g = c("a", "a", "b", "b"), i = c(3L, 1L, NA, NA), j = 1:4,
+                            flag = c(TRUE, FALSE, NA, NA), day = as.Date("2026-01-01") + 0:3)
+    extrema <- list(
+        function(data) dplyr::summarise(data, lo = min(i, na.rm = TRUE), hi = max(i, na.rm = TRUE), .by = g),
+        function(data) dplyr::summarise(data, lo = min(flag, na.rm = TRUE), hi = max(flag, na.rm = TRUE), .by = g),
+        function(data) dplyr::summarise(data, hi = max(i, na.rm = TRUE), top = max(j)),
+        function(data) dplyr::summarise(dplyr::filter(data, j > 1), lo = min(j), hi = max(j)),
+        function(data) dplyr::summarise(dplyr::filter(data, j > 9), lo = min(j), hi = max(j)),
+        # A group has a row, so its extrema keep their type.
+        function(data) dplyr::summarise(dplyr::filter(data, j > 1), hi = max(j), last = max(day), .by = g),
+        function(data) dplyr::summarise(dplyr::filter(data, j > 9), hi = max(j), last = max(day), .by = g),
+        function(data) dplyr::summarise(dplyr::filter(data, j > 1), last = max(day), first = min(day))
+    )
+    for (run in extrema) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), suppressWarnings(run(input)), info = deparse(body(run)))
+    }
+    kept <- extrema[[6]](ibex_tbl(input, fallback = "error"))
+    expect_identical(unname(kept$schema$types), c("String", "Int64", "Date"))
+})
+
+test_that("integer extrema may be infinite in mutate() and filter()", {
+    input <- tibble::tibble(g = c("a", "a", "b", "b", "c"), i = c(3L, 1L, NA, NA, 7L), j = 1:5,
+                            flag = c(TRUE, FALSE, NA, NA, NA))
+    rows <- list(
+        function(data) dplyr::mutate(data, lo = min(i, na.rm = TRUE), hi = max(i, na.rm = TRUE), .by = g),
+        function(data) dplyr::mutate(data, i = i - max(i, na.rm = TRUE)),
+        function(data) dplyr::mutate(data, top = i == max(i, na.rm = TRUE), low = -max(i, na.rm = TRUE) < i,
+                                     above = j > max(i, na.rm = TRUE), .by = g),
+        function(data) dplyr::mutate(data, any = max(flag, na.rm = TRUE), is = max(flag, na.rm = TRUE) == 1L, .by = g),
+        function(data) dplyr::mutate(data, dplyr::across(c(i, j), ~ max(.x, na.rm = TRUE))),
+        function(data) dplyr::filter(data, i == max(i, na.rm = TRUE)),
+        function(data) dplyr::filter(data, i == max(i, na.rm = TRUE), .by = g),
+        function(data) dplyr::filter(data, i != max(i, na.rm = TRUE), .by = g),
+        function(data) dplyr::filter(data, j > max(i, na.rm = TRUE), .by = g),
+        function(data) dplyr::filter(data, !(j <= max(i, na.rm = TRUE)), .by = g),
+        function(data) dplyr::filter(data, max(i, na.rm = TRUE) > min(i, na.rm = TRUE), .by = g),
+        function(data) dplyr::filter(data, max(i, na.rm = TRUE) > 3.5, .by = g),
+        function(data) dplyr::filter(data, i > 99, j == max(i, na.rm = TRUE))
+    )
+    for (run in rows) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), suppressWarnings(run(input)), info = deparse(body(run)))
+    }
+
+    # Neighbours beyond 2^53, which are one double.
+    skip_if_not_installed("bit64")
+    ids <- tibble::tibble(id = bit64::as.integer64(c("9007199254740992", "9007199254740993", NA)), v = 1:3)
+    lazy <- ibex_tbl(ids, fallback = "error")
+    expect_equal(dplyr::collect(dplyr::select(dplyr::filter(lazy, id == max(id, na.rm = TRUE)), v))$v, 2)
+    expect_equal(dplyr::collect(dplyr::select(dplyr::filter(lazy, id < max(id, na.rm = TRUE)), v))$v, 1)
+})
+
+test_that("extrema of dates and times are missing where no value is left", {
+    zone <- "America/New_York"
+    input <- tibble::tibble(
+        g = c("a", "a", "b", "b", "c"), v = 1:5,
+        day = as.Date("2026-01-01") + c(3, 1, NA, NA, 7), other = as.Date("2026-01-01") + c(2, 5, 1, NA, 7),
+        time = as.POSIXct("2026-01-01", tz = zone) + c(3, 1, NA, NA, 7),
+        then = as.POSIXct("2026-01-01", tz = zone) + c(2, 5, 1, NA, 7)
+    )
+    cut <- as.Date("2026-01-03")
+    run_all <- list(
+        function(data) dplyr::summarise(data, lo = min(day, na.rm = TRUE), hi = max(day, na.rm = TRUE), .by = g),
+        function(data) dplyr::summarise(data, lo = min(time, na.rm = TRUE), hi = max(time, na.rm = TRUE), .by = g),
+        function(data) dplyr::summarise(dplyr::filter(data, v > 9), hi = max(day, na.rm = TRUE),
+                                        late = max(time, na.rm = TRUE)),
+        function(data) dplyr::summarise(data, late = max(day, na.rm = TRUE) > cut,
+                                        text = min(day, na.rm = TRUE) > "2026-01-03", .by = g),
+        function(data) dplyr::mutate(data, hi = max(day, na.rm = TRUE), lo = min(time, na.rm = TRUE), .by = g),
+        function(data) dplyr::mutate(data, dplyr::across(c(day, time), ~ max(.x, na.rm = TRUE)), .by = g),
+        function(data) dplyr::filter(data, day == max(day, na.rm = TRUE)),
+        function(data) dplyr::filter(data, time == min(time, na.rm = TRUE), .by = g),
+        function(data) dplyr::filter(data, max(day, na.rm = TRUE) == min(day, na.rm = TRUE), .by = g),
+        function(data) dplyr::filter(data, max(day, na.rm = TRUE) == max(day, na.rm = TRUE), .by = g)
+    )
+    # Every operator, against a column that may itself be missing.
+    for (operator in c("==", "!=", "<", "<=", ">", ">=")) {
+        compare <- rlang::new_function(rlang::pairlist2(data = ), rlang::expr({
+            dplyr::mutate(data,
+                          a = !!rlang::call2(operator, quote(other), quote(max(day, na.rm = TRUE))),
+                          b = !!rlang::call2(operator, quote(min(time, na.rm = TRUE)), quote(then)),
+                          c = !!rlang::call2(operator, quote(min(day, na.rm = TRUE)), quote(max(day, na.rm = TRUE))),
+                          .by = g)
+        }))
+        keep <- rlang::new_function(rlang::pairlist2(data = ), rlang::expr({
+            dplyr::filter(data, !(!!rlang::call2(operator, quote(other), quote(max(day, na.rm = TRUE)))), .by = g)
+        }))
+        run_all <- c(run_all, compare, keep)
+    }
+    finite <- function(data) {
+        # R's infinite date prints as NA.
+        data[] <- lapply(data, function(column) {
+            if (inherits(column, c("Date", "POSIXct"))) column[is.infinite(unclass(column))] <- NA
+            column
+        })
+        data
+    }
+    for (run in run_all) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), finite(suppressWarnings(run(input))),
+                     info = paste(deparse(body(run)), collapse = " "))
+    }
+    # Elsewhere the infinity would show.
+    for (run in list(
+        function(data) dplyr::mutate(data, m = pmax(other, max(day, na.rm = TRUE)), .by = g),
+        function(data) dplyr::mutate(data, m = is.na(max(day, na.rm = TRUE)), .by = g),
+        function(data) dplyr::mutate(data, m = dplyr::between(other, min(day, na.rm = TRUE), cut), .by = g),
+        function(data) dplyr::mutate(data, m = max(day, na.rm = TRUE) %in% NA, .by = g),
+        function(data) dplyr::mutate(data, m = other > max(day, na.rm = TRUE) + 1, .by = g)
+    )) {
+        expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")
+    }
+})
+
+test_that("extrema of text are missing where no value is left", {
+    # Lower case only, which every locale orders as Ibex does.
+    input <- tibble::tibble(g = c("a", "a", "b", "b", "c"), v = 1:5,
+                            s = c("pear", "fig", NA, NA, "plum"), t = c("kiwi", "pear", "fig", "date", "plum"))
+    run_all <- list(
+        function(data) dplyr::summarise(data, lo = min(s, na.rm = TRUE), hi = max(s, na.rm = TRUE), .by = g),
+        function(data) dplyr::summarise(data, none = is.na(max(s, na.rm = TRUE)), .by = g),
+        function(data) dplyr::summarise(dplyr::filter(data, v > 1), lo = min(t), hi = max(t)),
+        function(data) dplyr::summarise(dplyr::filter(data, v > 9), lo = min(t), hi = max(s, na.rm = TRUE)),
+        function(data) dplyr::mutate(data, hi = max(s, na.rm = TRUE), after = t > max(s, na.rm = TRUE), .by = g),
+        function(data) dplyr::mutate(data, hi = max(s, na.rm = TRUE), lo = min(t)),
+        function(data) dplyr::mutate(data, dplyr::across(c(s, t), ~ max(.x, na.rm = TRUE)), .by = g),
+        function(data) dplyr::mutate(data, s = dplyr::coalesce(max(s, na.rm = TRUE), "none"), .by = g),
+        function(data) dplyr::mutate(dplyr::filter(data, v > 9), hi = max(t), lo = min(s, na.rm = TRUE)),
+        function(data) dplyr::filter(data, s == max(s, na.rm = TRUE)),
+        function(data) dplyr::filter(data, t >= max(s, na.rm = TRUE), .by = g),
+        function(data) dplyr::filter(data, is.na(max(s, na.rm = TRUE)), .by = g)
+    )
+    for (run in run_all) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), suppressWarnings(run(input)), info = deparse(body(run)))
+    }
+})
+
+test_that("mutate() takes an extremum of an empty table", {
+    input <- tibble::tibble(v = 1:2, day = as.Date("2026-01-01") + 0:1, x = c(1, 2),
+                            time = as.POSIXct("2026-01-01", tz = "UTC") + 0:1)
+    run <- function(data) {
+        dplyr::mutate(dplyr::filter(data, v > 9), a = max(day), b = min(time), c = max(v), d = median(x), e = day < max(day))
+    }
+    expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "error"))), suppressWarnings(run(input)))
+})
+
+test_that("is.na() takes an aggregate in summarise()", {
+    input <- tibble::tibble(g = c("a", "a", "b"), v = 1:3)
+    run <- function(data) dplyr::summarise(data, single = is.na(sd(v)), top = !is.na(max(v)), .by = g)
+    expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "error"))), run(input))
+})
+
 test_that("summarise() does not read a column that an earlier field replaced", {
     input <- tibble::tibble(x = c(1, 2, 4), y = 1:3)
     total <- 100

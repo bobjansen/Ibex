@@ -1096,6 +1096,51 @@ ibex_translate_if_across <- function(expr, any_of, quo_env, x, context, state, i
                      unlist(lapply(operands, `[[`, "refs"), use.names = FALSE), found("rank"), found("ordered"))
 }
 
+# `left` compared with `right`, of one type, where either is a min() or max() that
+# is infinite if it has no value; NULL for anything else. The core's extremum is
+# null there, and what decides is the place of the infinity: a minimum above every
+# value, and a maximum below. Integers stay integers, for as doubles those beyond
+# 2^53 would equal their neighbours.
+ibex_compare_extrema <- function(left, right, operator) {
+    if (is.null(ibex_infinite_extremum(left)) && is.null(ibex_infinite_extremum(right))) return(NULL)
+    side <- function(value) {
+        extremum <- ibex_infinite_extremum(value)
+        missing <- ibex_call("is_null", list(extremum$code %||% value$code))
+        list(
+            type = extremum$type %||% value$type,
+            code = extremum$code %||% value$code,
+            place = if (!is.null(extremum)) {
+                ibex_fragment("case { ", missing, " => ", if (extremum$fn == "min") "1" else "-1", ", else => 0 }")
+            } else if (value$nullable) {
+                ibex_fragment("case { ", missing, " => null, else => 0 }")
+            } else {
+                "0"
+            }
+        )
+    }
+    l <- side(left)
+    r <- side(right)
+    if (!identical(l$type, r$type)) return(NULL)
+    compare <- function(x, y) ibex_fragment("(", x, " ", operator, " ", y, ")")
+    ibex_expr_result(ibex_call("coalesce", list(compare(l$code, r$code), compare(l$place, r$place))), "Bool",
+                     left$nullable || right$nullable, left$aggregate || right$aggregate,
+                     c(left$refs, right$refs), left$rank || right$rank, left$ordered || right$ordered)
+}
+
+# The extremum that `value` is, while it is still that and nothing computed from it.
+ibex_infinite_extremum <- function(value) {
+    if (!is.null(value$extremum) && identical(value$extremum$of, value$code)) value$extremum
+}
+
+# An infinite date is a null here. R passes over it in pmax(), and finds it present.
+ibex_refuse_infinite_time <- function(values, expr) {
+    for (value in values) {
+        if (isTRUE(ibex_infinite_extremum(value)$type %in% c("Date", "Timestamp"))) {
+            ibex_unsupported("A min() or max() of dates or times that may have no value is only kept, or compared.", expr)
+        }
+    }
+}
+
 ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggregate) {
     matched <- tryCatch(match.call(dplyr::if_else, expr), error = function(e) NULL)
     if (is.null(matched) || !all(c("condition", "true", "false") %in% names(matched)) ||
@@ -1456,6 +1501,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     if (identical(operator, "%in%")) {
         if (length(expr) != 3L) ibex_unsupported("`%in%` requires a value and a vector of candidates.", expr)
         value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
+        ibex_refuse_infinite_time(list(value), expr)
         candidates <- tryCatch(rlang::eval_bare(expr[[3]], quo_env), error = function(e) e)
         is_time <- function(v) identical(class(v), "Date") || identical(class(v), c("POSIXct", "POSIXt"))
         if (inherits(candidates, "error") || (is.object(candidates) && !is_time(candidates)) ||
@@ -1545,6 +1591,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             ibex_refuse_date_time(list(left, right), expr)
             left <- ibex_text_to_time(left, right$type, state, expr)
             right <- ibex_text_to_time(right, left$type, state, expr)
+            compared_extrema <- ibex_compare_extrema(left, right, operator)
+            if (!is.null(compared_extrema)) return(compared_extrema)
         }
         dates <- character()
         arithmetic <- operator %in% c("+", "-", "*", "/", "%%")
@@ -1555,6 +1603,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         left <- ibex_adapt_na(left, partner(right), state, expr)
         right <- ibex_adapt_na(right, partner(left), state, expr)
         if (arithmetic) {
+            ibex_refuse_infinite_time(list(left, right), expr)
             left <- ibex_arithmetic_operand(left, expr)
             right <- ibex_arithmetic_operand(right, expr)
             dates <- c("left", "right")[c(left$type, right$type) %in% c("Date", "Timestamp")]
@@ -1815,6 +1864,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         # Without na.rm a missing logical makes the result NA. The core skips
         # it, so the case around the reduction below counts them.
         missing_test <- NULL
+        extremum <- NULL
         if (value$type == "Bool" && value$nullable && !na_rm &&
             fn %in% c("sum", "mean", "min", "max", "sd")) {
             missing_test <- ibex_call("is_null", list(value$code))
@@ -1842,18 +1892,28 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                            min = list(default = if (type == "Float64") "1.0 / 0.0" else "null"),
                            max = list(default = if (type == "Float64") "-1.0 / 0.0" else "null"),
                            list(default = "null"))
-        if (fn %in% c("min", "max") && type != "Float64" &&
-            (value$nullable || context == "aggregate") &&
-            !(context == "aggregate" && !is.na(x$schema$rows) && x$schema$rows > 0 &&
-              !value$nullable)) {
-            ibex_unsupported("Native min() and max() cannot use infinity as an integer default.", expr)
+        # A group has a row; a whole table may not.
+        may_be_empty <- value$nullable || (context == "aggregate" && !length(state$groups) &&
+                                               !isTRUE(x$schema$rows > 0))
+        # Of text, R gives a missing one there, as the default does.
+        if (fn %in% c("min", "max") && !type %in% c("Float64", "String") && may_be_empty) {
+            if (!type %in% c("Int64", "Date", "Timestamp")) {
+                ibex_unsupported("Native min() and max() of a factor need a value.", expr)
+            }
+            extremum <- list(fn = fn, type = type, code = ibex_call(fn, list(value$code, default = "null")))
+            if (type == "Int64") {
+                # R gives an infinity where no value is left, and so a double.
+                value$code <- ibex_call("Float64", list(value$code))
+                type <- "Float64"
+                fallback <- list(default = if (fn == "min") "1.0 / 0.0" else "-1.0 / 0.0")
+            }
         }
         if (length(default_index)) {
             fallback$default <- ibex_translate_default(args[[default_index]], type, quo_env, state, expr,
                                                        ibex_code_zone(value$code, x, state$scalars))
         }
         code <- ibex_call(if (fn == "sd") "std" else fn, c(list(value$code), fallback))
-        if (fn %in% c("min", "max") && type == "Float64" && !na_rm) {
+        if (fn %in% c("min", "max") && value$type == "Float64" && !na_rm) {
             nan <- ibex_fragment("case { ", ibex_call("is_nan", list(value$code)),
                                  " => 1, else => 0 }")
             code <- ibex_fragment("(case { ", ibex_call("sum", list(nan)),
@@ -1890,10 +1950,13 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             missing <- ibex_call("sum", list(ibex_fragment("case { ", missing_test, " => 1, else => 0 }")))
             code <- ibex_fragment("(case { ", missing, " > 0 => null, else => ", code, " })")
         }
-        return(ibex_expr_result(code, type, TRUE, TRUE, value$refs))
+        result <- ibex_expr_result(code, type, TRUE, TRUE, value$refs)
+        if (!is.null(extremum) && is.null(missing_test)) result$extremum <- c(extremum, list(of = code))
+        return(result)
     }
 
     translated <- lapply(args, function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate))
+    ibex_refuse_infinite_time(translated, expr)
     if (identity == "dplyr::between" && isTRUE(state$null_float_comparison) && !drops_missing) {
         translated <- lapply(translated, ibex_null_nan_operand)
     }

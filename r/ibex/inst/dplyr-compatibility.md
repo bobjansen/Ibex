@@ -194,8 +194,19 @@ value or a `NaN` does in `sd()`. `median()` of a logical, and `sum()`, `mean()`,
 two numeric columns is missing when either has a missing value, as with R's
 default `use = "everything"`; its other arguments use local dplyr.
 Floating-point `min()` and `max()` return the corresponding infinity when no
-values remain. Integer extrema that might need a floating-point infinity use
-local dplyr. `first()` and `last()` accept a supported scalar `default` and
+values remain. So do those of integers and logicals, which are therefore doubles,
+exact to 2^53, unless the input is known to have a value: a column without
+missing values has one in every group. Compared with an integer, as in
+`filter(id == max(id, na.rm = TRUE))`, they are exact at any size. An
+extremum of dates or timestamps with no value left is `NA`; R stores an infinite
+date, which it prints as `NA`. Comparisons with one follow R, as in
+`day > max(shipped, na.rm = TRUE)`, and arithmetic on one, or passing it to another
+function such as `pmax()` or `is.na()`, uses local dplyr. Once stored in a column
+it is an ordinary `NA`, and a later comparison with that column is `NA` too.
+An extremum of text with no value left is `NA`, as in R; one of a factor that might
+have none uses local dplyr. Ibex orders text by its bytes, in `min()`, `max()` and
+comparisons, as `arrange()` does and as R does in the C locale: `"B"` comes before
+`"a"`, where R in most other locales puts it after. `first()` and `last()` accept a supported scalar `default` and
 `na_rm = TRUE`; potentially nullable input with `na_rm = FALSE` uses local
 dplyr so leading or trailing missing values keep their positions. Ibex's
 rolling helpers use a null default for partial rolling statistics.

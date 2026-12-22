@@ -5,9 +5,9 @@ extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";
 // range's output row count is known from the footer before anything is decoded,
 // so each range writes its own slice of a buffer allocated up front.
 //
-// This file has two row groups — Parquet's max_row_group_length is 1048576 rows
-// regardless of the chunk size parquet::write asks for, so 1,300,000 rows split
-// 1048576 / 251424 — and one column of each type that takes the split path.
+// This file has 11 row groups — parquet::write makes them 122880 rows long by
+// default, so 1,300,000 rows split into ten full ones and one of 71200 — and one
+// column of each type that takes the split path.
 //
 // The aggregates below are order-independent on purpose. What they catch is a
 // range writing to the WRONG PLACE: a shard that starts at the wrong offset

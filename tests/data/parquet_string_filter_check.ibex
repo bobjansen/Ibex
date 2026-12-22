@@ -7,8 +7,8 @@ extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";
 // Column<std::string> is ever built for it.
 //
 // That scan runs one ROW GROUP per worker, so this file is sized to have more
-// than one: Parquet's max_row_group_length is 1048576 rows, and 1,300,000 rows
-// are written as row group 0 (1048576 rows) and row group 1 (251424 rows). The
+// than one: parquet::write makes row groups of 122880 rows by default, so
+// 1,300,000 rows are written as 11 of them, the last holding 71200. The
 // per-group results have to be concatenated in FILE order — a merge in
 // completion order would return the same row COUNT with the rows permuted,
 // which is why the checks below sum the key rather than counting rows.

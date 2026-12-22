@@ -6,15 +6,16 @@ extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";
 // string can sit at a different code in each, so the reader has to remap every
 // row group's local codes into one unified dictionary.
 //
-// This file is built to make those dictionaries disagree. Parquet's default
-// max_row_group_length is 1048576 rows, so part A fills row group 0 exactly and
-// part B is row group 1:
+// This file is built to make those dictionaries disagree. parquet::write makes
+// row groups of 122880 rows by default, so part A fills the first eight and
+// part B the last two, with one group across the seam:
 //
-//   row group 0 (part A) : alpha, beta, alpha, beta, …  -> dictionary [alpha, beta]
-//   row group 1 (part B) : gamma, beta, gamma, beta, …  -> dictionary [gamma, beta]
+//   row groups 0-7  (part A) : alpha, beta, alpha, …  -> dictionary [alpha, beta]
+//   row group  8    (both)   : alpha, beta, …, gamma  -> dictionary [alpha, beta, gamma]
+//   row groups 9-10 (part B) : gamma, beta, gamma, …  -> dictionary [gamma, beta]
 //
-// "gamma" is local code 0 in row group 1, exactly where "alpha" sits in row
-// group 0. A reader that trusted the local codes would silently report every
+// "gamma" is local code 0 in the last groups, exactly where "alpha" sits in the
+// first. A reader that trusted the local codes would silently report every
 // gamma as an alpha — same row count, wrong values. The group counts below only
 // come out right if the remap is correct.
 let part_a = Table(1048576)[update {

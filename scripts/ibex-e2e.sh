@@ -332,10 +332,11 @@ if [[ "$SKIP_REPL" == false ]]; then
     IBEX_STREAM_SCAN=1 "$BUILD_DIR/tools/ibex_eval" --plugin-path "$BUILD_DIR/tools" \
         "$IBEX_ROOT/tests/data/parquet_stream_empty_check.ibex" >"$empty_on" 2>&1
     rm -f "$IBEX_ROOT/tests/data/parquet_categorical_check_out.parquet"
-    # chunks=2 is the part that keeps this honest: without it a silently
-    # declined stream would pass the comparison by being the same code path.
+    # The chunk count is the part that keeps this honest: without it a silently
+    # declined stream (one chunk) would pass the comparison by being the same
+    # code path. One chunk per row group: 1248576 rows in groups of 122880.
     if rg -n "error:" "$str_on" >/dev/null \
-        || ! rg -n 'op="scan [^"]*" .*chunks=2' "$str_on" >/dev/null \
+        || ! rg -n 'op="scan [^"]*" .*chunks=11 ' "$str_on" >/dev/null \
         || ! rg -n '"alpha" \| 524288' "$str_on" >/dev/null \
         || ! rg -n '"beta"\s+\| 624288' "$str_on" >/dev/null \
         || ! rg -n '"gamma" \| 100000' "$str_on" >/dev/null \
@@ -378,10 +379,10 @@ if [[ "$SKIP_REPL" == false ]]; then
         >"$scan_mt" 2>&1
     rm -f "$IBEX_ROOT/tests/data/parquet_key_scan_facts.parquet" \
         "$IBEX_ROOT/tests/data/parquet_key_scan_dims.parquet"
-    # 13 rows / key total 10047253 / payload total 48 — see the .ibex file for
+    # 13 rows / key total 9916181 / payload total 44 — see the .ibex file for
     # where each number comes from.
     if rg -n "error:" "$scan_st" >/dev/null \
-        || ! rg -n "\| 13 +\| 10047253 +\| 1 +\| 1300000 +\| 48 +\|" "$scan_st" >/dev/null \
+        || ! rg -n "\| 13 +\| 9916181 +\| 1 +\| 1300000 +\| 44 +\|" "$scan_st" >/dev/null \
         || ! diff -q "$scan_st" "$scan_mt" >/dev/null; then
         echo "--- single-threaded ---" >&2
         cat "$scan_st" >&2

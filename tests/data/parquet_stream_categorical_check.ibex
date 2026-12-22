@@ -2,9 +2,9 @@ extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";
 
 // Streamed scan over a Categorical column whose dictionary differs per row
 // group (pipelined-execution plan, Phase 1). The file is the one
-// parquet_categorical_check.ibex writes: row group 0 is [alpha, beta] and row
-// group 1 is [gamma, beta], so "gamma" occupies the code "alpha" holds in the
-// other group.
+// parquet_categorical_check.ibex writes: the first row groups are [alpha, beta]
+// and the last are [gamma, beta], so "gamma" occupies the code "alpha" holds in
+// the others.
 //
 // Under IBEX_STREAM_SCAN each row group arrives as its own chunk, carrying its
 // own local codes. The scan operator remaps them onto one dictionary shared by

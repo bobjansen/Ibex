@@ -7,12 +7,12 @@ extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";
 // column is never materialized whole (dynamic filter pushdown, stage 4).
 //
 // That scan runs one ROW GROUP per worker. This file is sized to have more than
-// one: Parquet's max_row_group_length is 1048576 rows, so 1,300,000 rows are
-// written as row group 0 (1048576 rows) and row group 1 (251424 rows), and the
-// scan's per-group results have to be concatenated back in FILE order. A scan
-// that merged them in completion order instead would return the same row COUNT
-// with the rows permuted — which is why the checks below sum a key-derived
-// payload and take min/max of the key rather than counting rows.
+// one: parquet::write makes row groups of 122880 rows by default, so 1,300,000
+// rows are written as 11 of them, the last holding 71200, and the scan's
+// per-group results have to be concatenated back in FILE order. A scan that
+// merged them in completion order instead would return the same row COUNT with
+// the rows permuted — which is why the checks below sum a key-derived payload
+// and take min/max of the key rather than counting rows.
 //
 // Row groups also fall on the wrong side of the escape hatch to be interesting:
 // the filter here rejects ~99.9% of rows, so the scan never abandons and every
@@ -24,11 +24,12 @@ let fact_base = Table(1300000)[update {
 let facts = fact_base[update { fact_key = rank(one, method = first) }];
 parquet::write(facts, "tests/data/parquet_key_scan_facts.parquet");
 
-// 13 keys spread across BOTH row groups: 9 land in row group 0 (key <= 1048576)
-// and 4 in row group 1. A scan that dropped, duplicated or reordered a group
-// shows up in the sums below.
+// 13 keys spread across the file: they land in row groups 0, 3, 5, 7, 8, 9 and
+// 10, and the other four hold none. 983040 is the last row of group 7 and 983041
+// the first of group 8. A scan that dropped, duplicated or reordered a group with
+// keys shows up in the sums below.
 let dims = Table(13)[update {
-    fact_key = rep([1, 100, 50000, 400000, 700000, 900000, 1000000, 1048576, 1048577,
+    fact_key = rep([1, 100, 50000, 400000, 700000, 900000, 983040, 983041, 1000000,
                     1100000, 1200000, 1299999, 1300000], length_out = 13)
 }];
 parquet::write(dims, "tests/data/parquet_key_scan_dims.parquet");
@@ -40,7 +41,7 @@ let fact = parquet::read("tests/data/parquet_key_scan_facts.parquet");
 // Summing it proves the selection carries the right ROWS and not merely the
 // right count: a permuted or off-by-a-group selection pairs keys with other
 // rows' payloads, which moves payload_total while leaving rows and key_total
-// alone. Expected: 13 / 10047253 / 1 / 1300000 / 48.
+// alone. Expected: 13 / 9916181 / 1 / 1300000 / 44.
 //
 // One statement, because ibex_eval prints only the last one.
 (dim join fact on fact_key)[

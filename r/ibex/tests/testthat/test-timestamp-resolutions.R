@@ -222,6 +222,53 @@ test_that("a captured POSIXct brings its time zone", {
     expect_equal(as.numeric(out$k), rep(as.numeric(unzoned), 4))
 })
 
+test_that("lag(), lead() and if_else() take timestamps and dates", {
+    at <- function(x, tz) as.POSIXct(x, tz = tz)
+    df <- data.frame(p = at("2024-06-01 09:30:00", "Asia/Tokyo") + c(3, 0, 2, 1),
+                     q = at("2024-06-01 03:00:00", "Europe/London") + 0:3,
+                     x = c(1, NA, 3, 4), flag = c(TRUE, FALSE, NA, TRUE), g = c("a", "b", "a", "b"))
+    df$q[2L] <- NA
+    df$d <- as.Date("2024-06-01") + 0:3
+    start <- at("2024-05-31 20:30:01", "America/New_York")
+    utc <- at("2024-06-01 00:30:01", "UTC")
+    local <- as.POSIXct("2024-06-01 00:30:01")
+    day <- as.Date("2024-01-01")
+    lazy <- ibex_tbl(df, fallback = "error")
+    same <- function(verbs) {
+        actual <- as.data.frame(dplyr::collect(verbs(lazy)))
+        expected <- as.data.frame(dplyr::collect(verbs(df)))
+        expect_equal(actual, expected)
+        for (name in names(expected)) {
+            expect_identical(attr(actual[[name]], "tzone"), attr(expected[[name]], "tzone"))
+        }
+    }
+    same(function(x) dplyr::mutate(x, a = dplyr::lag(p), b = dplyr::lead(q, 2L),
+                                   c = dplyr::lag(p, default = start), e = dplyr::lag(p) + 60,
+                                   f = dplyr::lag(p, default = as.POSIXct(NA)),
+                                   h = p > dplyr::lag(p), i = dplyr::lag(d),
+                                   j = dplyr::lead(d, default = day)))
+    same(function(x) dplyr::ungroup(dplyr::mutate(dplyr::group_by(x, g), a = dplyr::lag(p),
+                                                  b = dplyr::lead(p, default = start))))
+    same(function(x) dplyr::mutate(x, a = dplyr::lag(p, order_by = p),
+                                   b = pmax(dplyr::lag(p, order_by = p, default = start), start),
+                                   c = pmax(start, dplyr::lag(p, order_by = p, default = start))))
+
+    # Which zone wins: true, false, missing; never the condition.
+    same(function(x) dplyr::mutate(x,
+        a = dplyr::if_else(flag, p, q), b = dplyr::if_else(flag, q, p, missing = start),
+        c = dplyr::if_else(flag, start, p), e = dplyr::if_else(flag, p, start),
+        f = dplyr::if_else(flag, utc, p), h = dplyr::if_else(flag, local, p),
+        i = dplyr::if_else(p > start, start, utc), j = dplyr::if_else(flag, NA, q, missing = p),
+        k = dplyr::if_else(is.na(q), local, q), l = dplyr::coalesce(local, q),
+        m = dplyr::if_else(x > 2, start, start + 60),
+        n = dplyr::if_else(flag, dplyr::if_else(x > 2, local, q), start),
+        o = dplyr::if_else(flag, d, day), r = dplyr::if_else(flag, d, NA)))
+    same(function(x) dplyr::filter(x, dplyr::if_else(flag, p, q) > start))
+
+    expect_error(dplyr::mutate(lazy, a = dplyr::if_else(flag, p, d)), "compatible")
+    expect_error(dplyr::mutate(lazy, a = dplyr::lag(p, default = 1)), "scalar of the input type")
+})
+
 test_that("an R integer column binds through the Arrow path", {
     skip_if_no_nanoarrow()
 

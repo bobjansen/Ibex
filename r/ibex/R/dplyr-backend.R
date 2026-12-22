@@ -802,6 +802,11 @@ ibex_call <- function(name, args) {
 ibex_translate_default <- function(default, type, env, state, expr) {
     if (is.null(default)) return("null")
     scalar <- tryCatch(rlang::eval_bare(default, env), error = function(e) NULL)
+    class <- switch(type, Date = "Date", Timestamp = "POSIXct", NULL)
+    if (length(scalar) == 1L && !is.null(class) && inherits(scalar, class)) {
+        if (is.na(scalar)) return("null")
+        return(ibex_capture_scalar(state, scalar, expr)$code)
+    }
     if (length(scalar) != 1L || is.object(scalar)) {
         ibex_unsupported("The default must be a scalar of the input type.", expr)
     }
@@ -905,10 +910,10 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
     types <- setdiff(unique(vapply(branches, `[[`, character(1), "type")), "Unknown")
     type <- if (length(types) && all(types %in% c("Int64", "Float64"))) {
         if ("Float64" %in% types) "Float64" else "Int64"
-    } else if (length(types) == 1L && types %in% c("Bool", "String")) {
+    } else if (length(types) == 1L && types %in% c("Bool", "String", "Date", "Timestamp")) {
         types
     } else {
-        ibex_unsupported("Native if_else() requires compatible numeric, logical or character branches.", expr)
+        ibex_unsupported("Native if_else() requires compatible numeric, logical, character, Date or POSIXct branches.", expr)
     }
     codes <- lapply(branches, function(value) {
         if (identical(value$code, "null")) return("null")
@@ -923,6 +928,14 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
     code <- ibex_fragment("case { ", ibex_call("is_null", list(condition$code)),
                           " => ", codes[[3L]], ", ", condition$code, " => ", codes[[1L]],
                           ", else => ", codes[[2L]], " }")
+    if (type == "Timestamp") {
+        # The zone comes from the first arm that has one, and dplyr reads them
+        # as true, false, missing. A null condition matches neither test.
+        code <- ibex_fragment("case { ", condition$code, " => ", codes[[1L]],
+                              ", (!", condition$code, ") => ", codes[[2L]],
+                              ", else => ", codes[[3L]], " }")
+        code$zone_arms <- codes
+    }
     nullable <- branches[[1L]]$nullable || branches[[2L]]$nullable ||
         (condition$nullable && branches[[3L]]$nullable)
     refs <- if (!inside_aggregate) c(condition$refs, branch_refs)
@@ -1224,7 +1237,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             ibex_unsupported("Native lag() and lead() require a non-negative literal offset.", expr)
         }
         if (value$aggregate || value$ordered ||
-            !value$type %in% c("Int64", "Float64", "Bool", "String")) {
+            !value$type %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp")) {
             ibex_unsupported("Native lag() and lead() require an atomic row expression.", expr)
         }
         default <- ibex_translate_default(matched$default, value$type, quo_env, state, expr)
@@ -1840,8 +1853,8 @@ ibex_mutate_columns <- function(x, original, changed, used, keep, before, after)
     intersect(columns, c(changed, x$groups, retained))
 }
 
-# The timestamps `code` reads, in the order it reads them: a column gives NA, a
-# captured POSIXct its zone.
+# The zones of the timestamps `code` may return, the deciding one first: NA for a
+# column, "" for a captured POSIXct without a zone.
 ibex_timestamp_zones <- function(code, x, scalars) {
     if (!is.list(code)) return(character())
     kind <- code$kind
@@ -1851,25 +1864,36 @@ ibex_timestamp_zones <- function(code, x, scalars) {
     }
     if (identical(kind, "capture")) {
         value <- scalars[[code$id]]
-        return(if (inherits(value, "POSIXct")) .Call(ibex_c_posixct_zone, value) else character())
+        if (!inherits(value, "POSIXct")) return(character())
+        tzone <- attr(value, "tzone")
+        return(if (is.null(tzone) || !nzchar(tzone[[1L]])) "" else .Call(ibex_c_posixct_zone, value))
+    }
+    arms <- code$zone_arms %||% if (identical(code$name, "coalesce")) code$args
+    if (!is.null(arms)) {
+        # vctrs' common type: a value without a zone gives way to one with.
+        zones <- lapply(unname(arms), ibex_timestamp_zones, x, scalars)
+        first <- vapply(Filter(length, zones), `[[`, character(1), 1L)
+        zoned <- first[is.na(first) | nzchar(first)]
+        return(c(head(c(zoned, first), 1L), unlist(zones, use.names = FALSE)))
     }
     parts <- if (is.null(kind)) code else c(code$args, code$parts)
     unlist(lapply(parts, ibex_timestamp_zones, x, scalars), use.names = FALSE)
 }
 
 # An Ibex scalar has no zone, so a field that takes its zone from a captured
-# POSIXct needs a label. As in R, the first timestamp of the expression decides;
-# a column brings its own zone. `x` is the plan the fields were translated
-# against, `out` the plan that holds them.
+# POSIXct needs a label. A column brings its own zone. `x` is the plan the fields
+# read, `out` the plan that holds them.
 ibex_label_zones <- function(out, fields, x, scalars) {
     labels <- list()
     for (field in fields) {
         if (!identical(field$type, "Timestamp")) next
         zones <- ibex_timestamp_zones(field$code, x, scalars)
+        if (!length(zones) || is.na(zones[[1L]])) next
+        zone <- if (nzchar(zones[[1L]])) zones[[1L]] else .Call(ibex_c_posixct_zone, .POSIXct(0))
         # Without a label the field is UTC, unless a column gave it a zone.
-        if (!length(zones) || is.na(zones[[1L]]) || (zones[[1L]] == "UTC" && !anyNA(zones))) next
+        if (zone == "UTC" && !anyNA(zones)) next
         code <- ibex_call("in_timezone", list(list(kind = "column", name = field$name),
-                                              paste0("\"", zones[[1L]], "\"")))
+                                              paste0("\"", zone, "\"")))
         labels <- c(labels, list(list(name = field$name, code = code)))
     }
     if (!length(labels)) return(out)
@@ -1897,7 +1921,6 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
             ibex_unsupported(paste0("Native updates cannot overwrite the TimeFrame index `", name, "`."),
                              rlang::quo_get_expr(dots[[i]]))
         }
-        source <- out
         step_groups <- if (translated$aggregate || translated$ordered) out$groups else character()
         has_ordered_shifts <- length(state$ordered_shifts) > 0L
         if (has_ordered_shifts) {
@@ -1909,6 +1932,7 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
             output_names <- unique(c(out$schema$names, name))
             out <- ibex_stage_ordered_shifts(out, state$ordered_shifts, name, state$scalars)
         }
+        source <- out
         schema <- out$schema
         pos <- match(name, schema$names)
         if (is.na(pos)) {

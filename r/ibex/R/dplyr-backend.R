@@ -1840,6 +1840,43 @@ ibex_mutate_columns <- function(x, original, changed, used, keep, before, after)
     intersect(columns, c(changed, x$groups, retained))
 }
 
+# The timestamps `code` reads, in the order it reads them: a column gives NA, a
+# captured POSIXct its zone.
+ibex_timestamp_zones <- function(code, x, scalars) {
+    if (!is.list(code)) return(character())
+    kind <- code$kind
+    if (identical(kind, "column")) {
+        type <- x$schema$types[match(code$name, x$schema$names)]
+        return(if (identical(type, "Timestamp")) NA_character_ else character())
+    }
+    if (identical(kind, "capture")) {
+        value <- scalars[[code$id]]
+        return(if (inherits(value, "POSIXct")) .Call(ibex_c_posixct_zone, value) else character())
+    }
+    parts <- if (is.null(kind)) code else c(code$args, code$parts)
+    unlist(lapply(parts, ibex_timestamp_zones, x, scalars), use.names = FALSE)
+}
+
+# An Ibex scalar has no zone, so a field that takes its zone from a captured
+# POSIXct needs a label. As in R, the first timestamp of the expression decides;
+# a column brings its own zone. `x` is the plan the fields were translated
+# against, `out` the plan that holds them.
+ibex_label_zones <- function(out, fields, x, scalars) {
+    labels <- list()
+    for (field in fields) {
+        if (!identical(field$type, "Timestamp")) next
+        zones <- ibex_timestamp_zones(field$code, x, scalars)
+        # Without a label the field is UTC, unless a column gave it a zone.
+        if (!length(zones) || is.na(zones[[1L]]) || (zones[[1L]] == "UTC" && !anyNA(zones))) next
+        code <- ibex_call("in_timezone", list(list(kind = "column", name = field$name),
+                                              paste0("\"", zones[[1L]], "\"")))
+        labels <- c(labels, list(list(name = field$name, code = code)))
+    }
+    if (!length(labels)) return(out)
+    ibex_append_step(out, list(kind = "update", fields = labels, groups = character()), out$schema,
+                     ordering = out$ordering)
+}
+
 ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL),
                              after = rlang::quo(NULL), by = NULL, null_float_comparison = FALSE) {
     out <- .data
@@ -1860,6 +1897,7 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
             ibex_unsupported(paste0("Native updates cannot overwrite the TimeFrame index `", name, "`."),
                              rlang::quo_get_expr(dots[[i]]))
         }
+        source <- out
         step_groups <- if (translated$aggregate || translated$ordered) out$groups else character()
         has_ordered_shifts <- length(state$ordered_shifts) > 0L
         if (has_ordered_shifts) {
@@ -1886,6 +1924,8 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
         ordering <- out$ordering
         if (!is.null(ordering) && name %in% ordering$name) ordering <- NULL
         out <- ibex_append_step(out, list(kind = "update", fields = list(list(name = name, code = translated$code)), groups = step_groups, window = ibex_take_window(out)), schema, ordering = ordering, scalars = state$scalars)
+        out <- ibex_label_zones(out, list(list(name = name, code = translated$code, type = translated$type)),
+                                source, state$scalars)
         if (has_ordered_shifts) {
             positions <- match(output_names, schema$names)
             schema[c("names", "types", "categorical", "timezone")] <- lapply(
@@ -2026,6 +2066,7 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
                                 schema, groups, NULL, state$scalars)
         # An aggregate returns a DataFrame, even when the index is a group key.
         out$time_index <- NULL
+        out <- ibex_label_zones(out, translated, .data, state$scalars)
         out
     }, replay)
 }
@@ -2080,7 +2121,7 @@ resample.ibex_tbl <- function(.data, duration, ..., .by = NULL, aligned = FALSE)
                                 ordering = data.frame(name = .data$time_index, descending = FALSE),
                                 scalars = state$scalars)
         out$pending_window <- NULL
-        out
+        ibex_label_zones(out, translated, .data, state$scalars)
     }, function(local) {
         ibex_unsupported("resample() cannot be replayed with local dplyr; use fallback = \"error\".")
     })

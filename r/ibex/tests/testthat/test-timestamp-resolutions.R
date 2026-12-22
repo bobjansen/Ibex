@@ -178,6 +178,50 @@ test_that("a rolling max() or min() keeps the time zone", {
     expect_equal(attr(low, "tzone"), zone)
 })
 
+test_that("a captured POSIXct brings its time zone", {
+    df <- data.frame(p = as.POSIXct("2024-06-01 09:30:00", tz = "Asia/Tokyo") + 0:3,
+                     g = c("a", "b", "a", "b"))
+    start <- as.POSIXct("2024-05-31 20:30:01", tz = "America/New_York")
+    utc <- as.POSIXct("2024-06-01 00:30:01", tz = "UTC")
+    lazy <- ibex_tbl(df, fallback = "error")
+    # The same verbs on both, compared with their zones.
+    same <- function(verbs) {
+        actual <- dplyr::collect(verbs(lazy))
+        expected <- as.data.frame(dplyr::collect(verbs(df)))
+        expect_equal(as.data.frame(actual), expected)
+        for (name in names(expected)) {
+            expect_identical(attr(actual[[name]], "tzone"), attr(expected[[name]], "tzone"))
+        }
+    }
+    same(function(d) dplyr::mutate(d, k = start, later = start + 60, again = k + 1))
+    same(function(d) dplyr::mutate(d, a = pmax(start, p), b = pmax(p, start), c = pmax(utc, p),
+                                   d = dplyr::coalesce(start, p)))
+    same(function(d) dplyr::mutate(d, p = start))
+    same(function(d) dplyr::transmute(d, k = .env$start))
+    same(function(d) dplyr::filter(d, p > start))
+    same(function(d) dplyr::summarise(dplyr::group_by(d, g), a = pmax(start, max(p)),
+                                      b = pmax(max(p), start)))
+    same(function(d) dplyr::summarise(d, k = max(dplyr::coalesce(start, p))))
+    same(function(d) dplyr::ungroup(dplyr::mutate(dplyr::group_by(d, g), k = start, m = max(p))))
+
+    rolled <- lazy |>
+        as_timeframe(p) |>
+        window("5s") |>
+        dplyr::mutate(a = pmax(start, max(p)), b = max(p)) |>
+        dplyr::collect()
+    expect_equal(attr(rolled$a, "tzone"), "America/New_York")
+    expect_equal(attr(rolled$b, "tzone"), "Asia/Tokyo")
+
+    # Without a tzone a value takes the session's zone, as a column does.
+    old_tz <- Sys.getenv("TZ", unset = NA)
+    on.exit(if (is.na(old_tz)) Sys.unsetenv("TZ") else Sys.setenv(TZ = old_tz))
+    Sys.setenv(TZ = "Europe/Amsterdam")
+    unzoned <- as.POSIXct("2024-06-01 09:30:00")
+    out <- dplyr::collect(dplyr::mutate(lazy, k = unzoned))
+    expect_equal(attr(out$k, "tzone"), "Europe/Amsterdam")
+    expect_equal(as.numeric(out$k), rep(as.numeric(unzoned), 4))
+})
+
 test_that("an R integer column binds through the Arrow path", {
     skip_if_no_nanoarrow()
 

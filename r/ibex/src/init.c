@@ -20,6 +20,7 @@ SEXP ibex_c_session_erase(SEXP session_sexp, SEXP name_sexp);
 SEXP ibex_c_session_join_repeats(SEXP session_sexp, SEXP name_sexp, SEXP left_sexp,
                                  SEXP right_sexp, SEXP both_sexp);
 SEXP ibex_c_session_infer_schema(SEXP session_sexp, SEXP query_sexp, SEXP lexical_names_sexp);
+SEXP ibex_c_posixct_zone(SEXP value_sexp);
 SEXP ibex_c_shutdown_runtime(void);
 
 static const R_CallMethodDef call_methods[] = {
@@ -34,6 +35,7 @@ static const R_CallMethodDef call_methods[] = {
     {"ibex_c_session_erase", (DL_FUNC)&ibex_c_session_erase, 2},
     {"ibex_c_session_join_repeats", (DL_FUNC)&ibex_c_session_join_repeats, 5},
     {"ibex_c_session_infer_schema", (DL_FUNC)&ibex_c_session_infer_schema, 3},
+    {"ibex_c_posixct_zone", (DL_FUNC)&ibex_c_posixct_zone, 1},
     {"ibex_c_session_table_info", (DL_FUNC)&ibex_c_session_table_info, 2},
     {"ibex_c_shutdown_runtime", (DL_FUNC)&ibex_c_shutdown_runtime, 0},
     {NULL, NULL, 0},

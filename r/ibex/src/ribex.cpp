@@ -1276,6 +1276,12 @@ auto inferred_type_name(ibex::ir::ColumnType type) -> const char* {
 
 }  // namespace
 
+/// The zone a POSIXct value would label a column with, "UTC" when it has none.
+extern "C" SEXP ibex_c_posixct_zone(SEXP value_sexp) {
+    const auto zone = posixct_zone(value_sexp);
+    return Rf_mkString(zone.has_value() ? ibex::zone_name(*zone).c_str() : "UTC");
+}
+
 /// Deliberately total: every way this can fail to reach a Known schema returns
 /// NULL rather than an error, because the caller's fallback -- assume every
 /// column nullable -- is sound for all of them.

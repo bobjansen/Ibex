@@ -26,6 +26,42 @@ test_that("ibex_tbl identity is lazy, repeatable, and schema-aware", {
     expect_length(attr(schema, "grouped_by"), 0L)
 })
 
+test_that("a windowed mutate() takes several min() and max() fields", {
+    ticks <- data.frame(
+        ts = as.POSIXct("2024-06-01 09:30:00", tz = "America/New_York") + c(0, 60, 120, 180),
+        price = c(20, 10, 30, 15),
+        n = c(2L, 1L, 3L, 1L),
+        g = c("a", "a", "b", "b"),
+        gap = c(1, NA, 3, 4)
+    )
+    windowed <- ibex_tbl(ticks, fallback = "error") |>
+        as_timeframe(ts) |>
+        window("2m")
+    result <- windowed |>
+        dplyr::mutate(high = max(price), low = min(price), top = max(n), bottom = min(n),
+                      last = max(ts), first = min(ts), spread = high - low) |>
+        dplyr::collect()
+    expect_equal(result$high, c(20, 20, 30, 30))
+    expect_equal(result$low, c(20, 10, 10, 15))
+    expect_equal(result$top, c(2, 2, 3, 3))
+    expect_equal(result$bottom, c(2, 1, 1, 1))
+    expect_equal(result$last, ticks$ts)
+    expect_equal(result$first, ticks$ts[c(1, 1, 2, 3)])
+    expect_equal(result$spread, c(0, 10, 20, 15))
+
+    grouped <- windowed |>
+        dplyr::group_by(g) |>
+        dplyr::mutate(high = max(price), low = min(price)) |>
+        dplyr::collect()
+    expect_equal(grouped$high, c(20, 20, 30, 30))
+    expect_equal(grouped$low, c(20, 10, 30, 15))
+
+    # A column that may hold NA, or one overwritten by such a value, still asks
+    # for na.rm.
+    expect_error(dplyr::mutate(windowed, high = max(price), low = min(gap)), "na.rm")
+    expect_error(dplyr::mutate(windowed, price = gap, low = min(price)), "na.rm")
+})
+
 test_that("TimeFrame windows render lazily and execute rolling expressions", {
     ticks <- tibble::tibble(
         ts = as.POSIXct(c(0, 60, 120), origin = "1970-01-01", tz = "UTC"),

@@ -345,6 +345,10 @@ ibex_append_step <- function(x, step, schema = x$schema, groups = x$groups,
 ibex_infer_plan_schema <- function(x) {
     schema <- x$schema
     schema$nullable <- rep(TRUE, length(schema$names))
+    # Between the fields of a windowed mutate() the window is still pending, but
+    # the steps so far carry it already. A pending window refuses to render, which
+    # would lose every proof.
+    x$pending_window <- NULL
     inferred <- tryCatch({
         query <- ibex_compile_plan(x)
         .Call(

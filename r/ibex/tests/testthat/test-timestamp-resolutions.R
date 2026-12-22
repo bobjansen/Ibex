@@ -115,6 +115,20 @@ test_that("a data.frame POSIXct keeps its zone", {
     expect_equal(attr(none$t, "tzone"), zone)
 })
 
+test_that("summarise() and mutate() keep the zone of the timestamp they keep", {
+    skip_if_not_installed("dplyr")
+    zone <- "America/New_York"
+    data <- tibble::tibble(g = c(1, 1, 2), p = as.POSIXct("2024-06-01", tz = zone) + 1:3)
+    lazy <- ibex_tbl(data, fallback = "error")
+    run <- function(query) suppressWarnings(dplyr::collect(query))
+
+    expect_equal(run(dplyr::summarise(lazy, k = max(p))), dplyr::summarise(data, k = max(p)))
+    expect_equal(run(dplyr::summarise(lazy, k = min(p) + 60, .by = g)),
+                 dplyr::summarise(data, k = min(p) + 60, .by = g))
+    expect_equal(run(dplyr::mutate(lazy, k = max(p), .by = g)),
+                 dplyr::mutate(data, k = max(p), .by = g))
+})
+
 test_that("a data.frame POSIXct without a zone takes the session's", {
     old <- Sys.getenv("TZ", unset = NA)
     on.exit(if (is.na(old)) Sys.unsetenv("TZ") else Sys.setenv(TZ = old))
@@ -148,6 +162,20 @@ test_that("a zoned data.frame index resamples on local days", {
     attr(df$t, "tzone") <- "UTC"
     utc <- suppressWarnings(eval_ibex(query, tables = list(src = df)))
     expect_equal(utc$n, c(1, 1))
+})
+
+test_that("a rolling max() or min() keeps the time zone", {
+    zone <- "America/New_York"
+    df <- data.frame(p = as.POSIXct("2024-06-01 09:30:00", tz = zone) + 0:3)
+    windowed <- ibex_tbl(df, fallback = "error") |>
+        as_timeframe(p) |>
+        window("5s")
+    high <- dplyr::collect(dplyr::mutate(windowed, k = max(p)))$k
+    low <- dplyr::collect(dplyr::mutate(windowed, k = min(p)))$k
+    expect_equal(high, df$p)
+    expect_equal(low, rep(df$p[1], 4))
+    expect_equal(attr(high, "tzone"), zone)
+    expect_equal(attr(low, "tzone"), zone)
 })
 
 test_that("an R integer column binds through the Arrow path", {

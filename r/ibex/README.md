@@ -130,8 +130,7 @@ A `POSIXct` in a plain `data.frame` keeps its zone the same way. One without a
 The zone travels with the column through a query, and `resample` cuts on its
 calendar: `resample 1d` over a New York column gives New York days. To cut on
 UTC days instead, relabel the column first with `in_timezone(t, "UTC")`, or in R
-with `attr(x$t, "tzone") <- "UTC"`. Some aggregates, such as
-`select { last_seen = max(t) }`, still return the timestamp labelled UTC.
+with `attr(x$t, "tzone") <- "UTC"`.
 
 Arrow C Data buffers are immutable while shared. The lease prevents R garbage
 collection from releasing them and Ibex serializes cooperating query access,

@@ -45,6 +45,29 @@ test_that("TimeFrame windows render lazily and execute rolling expressions", {
     expect_equal(result$n, c(1, 2, 2))
 })
 
+test_that("resample() bars are known to hold no missing values", {
+    data <- tibble::tibble(
+        ts = as.POSIXct("2024-06-01", tz = "UTC") + 86400 * c(0, 0, 1, 3),
+        g = c(1L, 2L, 1L, 1L), v = c(1, 2, 3, 4), gap = c(NA, 2, 3, 4)
+    )
+    bars <- as_timeframe(ibex_tbl(data, fallback = "error"), "ts") |>
+        resample("1d", n = dplyr::n(), avg = mean(v), low = min(v),
+                 most = max(gap, na.rm = TRUE))
+    nullable <- stats::setNames(bars$schema$nullable, bars$schema$names)
+    expect_false(any(nullable[c("ts", "n", "avg", "low")]))
+
+    # So a column derived from the bar label can index another TimeFrame.
+    out <- bars |>
+        dplyr::mutate(day = as.Date(ts)) |>
+        dplyr::select(day, avg) |>
+        as_timeframe("day") |>
+        window("2d") |>
+        dplyr::mutate(trail = mean(avg)) |>
+        dplyr::collect()
+    expect_equal(out$day, as.Date(c("2024-06-01", "2024-06-02", "2024-06-04")))
+    expect_equal(out$trail, c(1.5, 2.25, 4))
+})
+
 test_that("resample creates lazy time bars, optionally partitioned", {
     ticks <- tibble::tibble(
         ts = as.POSIXct(c(0, 30, 60, 90), origin = "1970-01-01", tz = "UTC"),

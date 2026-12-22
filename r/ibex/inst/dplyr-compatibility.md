@@ -63,9 +63,9 @@ translated, because each would cut days somewhere Ibex's cast does not.
 A `POSIXct` column keeps its `tzone`. One without a zone takes the session's,
 which is the zone R prints it in, and a zone name Ibex does not know is read as
 UTC. `resample()` cuts on the calendar of the index's zone, so `resample("1d")`
-gives local days while `as.Date()` still gives UTC ones. A captured `POSIXct`
-value and a grouped or whole-table `summarise(max(p))` still come back labelled
-UTC.
+gives local days while `as.Date()` still gives UTC ones. Aggregates that
+keep a timestamp, such as `summarise(max(p))` or a rolling `max(p)`, keep its
+zone. A captured `POSIXct` value still comes back labelled UTC.
 
 Int64 comes back to R as a double, because R has no 64-bit integer vector.
 That widening is not undone when the values would fit in an `integer()`: a

@@ -1,0 +1,13 @@
+// The first instant of a day in a zone, of a column and of an expression, in
+// fields, a grouped update, a filter and an aggregate. Midnight is skipped in
+// Sao Paulo on 2018-11-04.
+let t = Table {
+    g = [1, 1, 2, 2],
+    d = [date"2018-11-04", null, date"2024-07-01", date"1960-05-05"],
+    ts = [ts"2018-11-04T12:00:00", ts"2024-01-01T00:00:00", null, null]
+};
+t[update { a = with_timezone(d, "America/Sao_Paulo"), b = coalesce(ts, with_timezone(d + 1, "Asia/Tokyo")) }]
+ [update { c = coalesce(with_timezone(lag(d, 1, default = null), "Europe/Amsterdam"), a) }, by g]
+ [filter is_null(d) || with_timezone(d, "America/New_York") > ts"1970-01-01T00:00:00"]
+ [select { a = max(a, default = null), b = min(b, default = null), c = max(c, default = null),
+           e = max(with_timezone(d, "UTC"), default = null) }, by g];

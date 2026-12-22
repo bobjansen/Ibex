@@ -336,6 +336,14 @@ A local time that occurs twice (clocks going back) resolves to the earlier
 instant; one that never occurs (clocks going forward) yields null, since there is
 no instant it names.
 
+**`with_timezone(d, "Zone")`** of a Date column is the first instant of each day
+in `Zone`. That is local midnight, the earlier one where it occurs twice, or the
+transition where the clocks skipped it. A day the zone skipped entirely, as
+Kwajalein did 1993-08-21, yields null, and a date outside the range of a
+Timestamp is an error.
+
+The first argument of both may be any expression of its type, not only a column.
+
 The two are opposites and easy to confuse, so: `in_timezone` changes the label,
 `with_timezone` changes the values. If the column already holds the right
 instants, it is always `in_timezone`. Only `with_timezone` can produce nulls,

@@ -42,6 +42,12 @@ enum class ZoneId : std::uint16_t;
 [[nodiscard]] auto local_time_to_sys(std::string_view zone, std::int64_t nanos)
     -> std::optional<std::int64_t>;
 
+/// First instant of the day in `zone` whose midnight is the wall clock `nanos`:
+/// the transition where the zone skipped midnight, nullopt where it skipped the
+/// whole day.
+[[nodiscard]] auto local_day_start(std::string_view zone, std::int64_t nanos)
+    -> std::optional<std::int64_t>;
+
 /// Start of the local `duration_nanos` bucket containing `nanos` in `zone`.
 [[nodiscard]] auto local_bucket_start(std::string_view zone, std::int64_t nanos,
                                       std::int64_t duration_nanos) -> std::int64_t;

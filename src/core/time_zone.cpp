@@ -253,6 +253,41 @@ auto local_time_to_sys(std::string_view zone, std::int64_t nanos) -> std::option
     });
 }
 
+auto local_day_start(std::string_view zone, std::int64_t nanos) -> std::optional<std::int64_t> {
+    if (const auto midnight = local_time_to_sys(zone, nanos)) {
+        return midnight;
+    }
+    constexpr std::int64_t nanos_per_second = 1'000'000'000;
+    constexpr std::int64_t day = 86'400;
+    const std::int64_t wall = floor_div(nanos, nanos_per_second);
+    return with_zone(zone, [&] -> std::optional<std::int64_t> {
+        const auto local_seconds = [](std::int64_t instant) -> std::optional<std::int64_t> {
+            std::tm local{};
+            if (!localtime_safe(static_cast<std::time_t>(instant), local)) {
+                return std::nullopt;
+            }
+            return static_cast<std::int64_t>(civil_time_to_utc(&local));
+        };
+        // The clock jumps over midnight once, and offsets stay within a day of
+        // UTC, so the first instant that reads midnight or later is the jump.
+        std::int64_t before = wall - (2 * day);
+        std::int64_t after = wall + (2 * day);
+        while (after - before > 1) {
+            const std::int64_t middle = before + ((after - before) / 2);
+            const auto local = local_seconds(middle);
+            if (!local.has_value()) {
+                return std::nullopt;
+            }
+            (*local < wall ? before : after) = middle;
+        }
+        const auto local = local_seconds(after);
+        if (!local.has_value() || *local >= wall + day) {
+            return std::nullopt;
+        }
+        return after * nanos_per_second;
+    });
+}
+
 auto local_bucket_start(std::string_view zone, std::int64_t nanos, std::int64_t duration_nanos)
     -> std::int64_t {
     constexpr std::int64_t nanos_per_second = 1'000'000'000;

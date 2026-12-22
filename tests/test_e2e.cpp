@@ -3704,6 +3704,72 @@ TEST_CASE("E2E: with_timezone handles the two irregular local times", "[e2e][tim
     CHECK((*utc)[1].nanos == 1'383'442'200'000'000'000 + 4LL * 3600 * 1'000'000'000);
 }
 
+// A Date names a day rather than a wall clock, so it becomes the day's first
+// instant even where the clocks skipped midnight.
+TEST_CASE("E2E: with_timezone starts a date at its first instant", "[e2e][timezone]") {
+    runtime::Table t;
+    t.add_column("d", Column<Date>{Date{17839}, Date{19792}, Date{0}, Date{19905}},
+                 std::vector<bool>{true, true, false, true});
+    const runtime::TableRegistry tables{{"t", t}};
+
+    auto out =
+        run("t[update { s = with_timezone(d, \"America/Sao_Paulo\"), "
+            "n = with_timezone(d + 1, \"America/New_York\"), "
+            "h = with_timezone(d, \"America/Havana\") }];",
+            tables);
+    constexpr std::int64_t kHour = 3600LL * 1'000'000'000;
+    const auto* s = out.find_entry("s");
+    REQUIRE(s != nullptr);
+    const auto& starts = std::get<Column<Timestamp>>(*s->column);
+    // 2018-11-04 began at 01:00, UTC-2. 2024-03-10 and 2024-07-01 are UTC-3.
+    CHECK(starts[0].nanos == (17839 * 24 + 3) * kHour);
+    CHECK(starts[1].nanos == (19792 * 24 + 3) * kHour);
+    CHECK(runtime::is_null(*s, 2));
+    CHECK_FALSE(runtime::is_null(*s, 0));
+    CHECK(starts[3].nanos == (19905 * 24 + 3) * kHour);
+    REQUIRE(starts.meta().zone.has_value());
+    CHECK(zone_name(*starts.meta().zone) == "America/Sao_Paulo");
+
+    // Midnight came twice in Havana on 2018-11-04, first in summer time (UTC-4).
+    CHECK(std::get<Column<Timestamp>>(*out.find("h"))[0].nanos == (17839 * 24 + 4) * kHour);
+
+    // An expression: the days after, 2018-11-05 (EST) and 2024-03-11 (EDT).
+    const auto* n = out.find_entry("n");
+    REQUIRE(n != nullptr);
+    const auto& next = std::get<Column<Timestamp>>(*n->column);
+    CHECK(next[0].nanos == (17840 * 24 + 5) * kHour);
+    CHECK(next[1].nanos == (19793 * 24 + 4) * kHour);
+    CHECK(runtime::is_null(*n, 2));
+}
+
+TEST_CASE("E2E: with_timezone of a date without an instant", "[e2e][timezone]") {
+    runtime::Table t;
+    // Kwajalein went from 1993-08-20 to 1993-08-22.
+    t.add_column("d", Column<Date>{Date{8632}, Date{8633}, Date{8634}});
+    t.add_column("far", Column<Date>{Date{0}, Date{2932896}, Date{0}});  // 9999-12-31
+    t.add_column("n", Column<std::int64_t>{1, 2, 3});
+    const runtime::TableRegistry tables{{"t", t}};
+
+    auto out = run("t[update { x = with_timezone(d, \"Pacific/Kwajalein\") }];", tables);
+    const auto* x = out.find_entry("x");
+    REQUIRE(x != nullptr);
+    CHECK_FALSE(runtime::is_null(*x, 0));
+    CHECK(runtime::is_null(*x, 1));
+    CHECK(std::get<Column<Timestamp>>(*x->column)[2].nanos ==
+          (8634LL * 24 - 12) * 3600 * 1'000'000'000);
+
+    CHECK(run_error("t[update { x = with_timezone(far, \"UTC\") }];", tables)
+              .find("outside the range of a Timestamp") != std::string::npos);
+    // A null is not a date, whatever its slot holds.
+    CHECK(run("t[update { x = with_timezone(case { n != 2 => far, else => null }, \"UTC\") }];",
+              tables)
+              .rows() == 3);
+    CHECK(run_error("t[update { x = with_timezone(n, \"UTC\") }];", tables)
+              .find("not a Timestamp or Date column") != std::string::npos);
+    CHECK(run_error("t[update { x = in_timezone(d, \"UTC\") }];", tables)
+              .find("not a Timestamp column") != std::string::npos);
+}
+
 TEST_CASE("E2E: with_timezone rejects an unknown zone", "[e2e][timezone]") {
     runtime::Table t;
     t.add_column("ts", Column<Timestamp>{Timestamp{0}});

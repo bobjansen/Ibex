@@ -314,13 +314,15 @@ struct ZoneCallArgs {
     const std::string* zone_text = nullptr;  // borrowed from the literal in `call`
     const ColumnEntry* entry = nullptr;
     const Column<Timestamp>* stamps = nullptr;
+    const Column<Date>* dates = nullptr;  // set instead of `stamps` for a Date column
 };
 
 /// Both zone casts take the same shape -- `f(timestamp_column, "Zone")` -- and
 /// differ only in what they do once the pieces are in hand, so the checking and
-/// the error wording live here once, parameterised by the caller's name.
-auto resolve_zone_call(std::string_view fn, const ir::CallExpr& call, const Table& input)
-    -> std::expected<ZoneCallArgs, std::string> {
+/// the error wording live here once, parameterised by the caller's name and by
+/// whether it takes a Date column as well.
+auto resolve_zone_call(std::string_view fn, const ir::CallExpr& call, const Table& input,
+                       bool takes_dates) -> std::expected<ZoneCallArgs, std::string> {
     const std::string prefix(fn);
     if (call.args.size() != 2) {
         return std::unexpected(prefix + ": expected 2 arguments (column, zone)");
@@ -344,10 +346,12 @@ auto resolve_zone_call(std::string_view fn, const ir::CallExpr& call, const Tabl
         return std::unexpected(prefix + ": unknown column '" + col_ref->name + "'");
     }
     const auto* stamps = std::get_if<Column<Timestamp>>(entry->column.get());
-    if (stamps == nullptr) {
-        return std::unexpected(prefix + ": '" + col_ref->name + "' is not a Timestamp column");
+    const auto* dates = takes_dates ? std::get_if<Column<Date>>(entry->column.get()) : nullptr;
+    if (stamps == nullptr && dates == nullptr) {
+        return std::unexpected(prefix + ": '" + col_ref->name + "' is not a Timestamp " +
+                               (takes_dates ? "or Date column" : "column"));
     }
-    ZoneCallArgs result{.zone_text = zone_text, .entry = entry, .stamps = stamps};
+    ZoneCallArgs result{.zone_text = zone_text, .entry = entry, .stamps = stamps, .dates = dates};
 #ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
     result.zone = std::chrono::locate_zone(*zone_text);
 #endif
@@ -370,7 +374,7 @@ auto resolve_zone_call(std::string_view fn, const ir::CallExpr& call, const Tabl
 /// onto the zone's calendar without moving any of its data.
 auto eval_in_timezone(const ir::CallExpr& call, const Table& input)
     -> std::expected<ComputedColumn, std::string> {
-    auto args = resolve_zone_call("in_timezone", call, input);
+    auto args = resolve_zone_call("in_timezone", call, input, /*takes_dates=*/false);
     if (!args) {
         return std::unexpected(args.error());
     }
@@ -379,15 +383,110 @@ auto eval_in_timezone(const ir::CallExpr& call, const Table& input)
     return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = args->entry->validity};
 }
 
-/// `with_timezone(ts, "Zone")` -- reinterpret a Timestamp column's values as
-/// wall-clock readings in `Zone`, convert them to the instants they denote, and
-/// tag the column with the zone.
+/// Reads wall clocks in one zone as the instants they denote.
 ///
-/// This is the cast for "these timestamps were never UTC". Ibex stores an
-/// instant (SPEC 2.4), so a column loaded from a source that recorded local
-/// wall clocks holds the right NUMBERS interpreted the wrong way; this shifts
-/// them by the zone's offset AT THAT LOCAL TIME, which is what makes it correct
-/// across a DST boundary where a fixed offset is not.
+/// The offset only changes at a transition -- twice a year for most zones -- so
+/// the last answer is cached and reused while the value still falls inside the
+/// local interval it covers. Timestamp columns are usually sorted, which makes
+/// that nearly every row.
+class WallClock {
+   public:
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+    explicit WallClock(const ZoneCallArgs& args) : zone_(args.zone) {}
+#else
+    explicit WallClock(const ZoneCallArgs& args) : zone_(*args.zone_text) {}
+#endif
+
+    /// The instant of the wall clock `nanos`: the earlier one where the clock read
+    /// it twice, nullopt where it skipped it.
+    [[nodiscard]] auto instant(std::int64_t nanos) -> std::optional<std::int64_t> {
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+        const LocalTime wall{std::chrono::nanoseconds{nanos}};
+        if (cached(wall)) {
+            return (wall.time_since_epoch() - offset_).count();
+        }
+        return resolve(wall, zone_->get_info(wall));
+#else
+        return local_time_to_sys(zone_, nanos);
+#endif
+    }
+
+    /// The first instant of the day whose midnight is the wall clock `nanos`:
+    /// midnight, or the transition that skipped it. Nullopt where the zone
+    /// skipped the whole day.
+    [[nodiscard]] auto day_start(std::int64_t nanos) -> std::optional<std::int64_t> {
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+        const LocalTime midnight{std::chrono::nanoseconds{nanos}};
+        if (cached(midnight)) {
+            return (midnight.time_since_epoch() - offset_).count();
+        }
+        const std::chrono::local_info info = zone_->get_info(midnight);
+        if (info.result != std::chrono::local_info::nonexistent) {
+            return resolve(midnight, info);
+        }
+        const auto transition = info.second.begin.time_since_epoch();
+        const LocalTime after{transition + info.second.offset};
+        if (std::chrono::floor<std::chrono::days>(after) != midnight) {
+            return std::nullopt;
+        }
+        return std::chrono::nanoseconds{transition}.count();
+#else
+        return local_day_start(zone_, nanos);
+#endif
+    }
+
+   private:
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+    using LocalTime = std::chrono::local_time<std::chrono::nanoseconds>;
+
+    [[nodiscard]] auto cached(LocalTime wall) const -> bool {
+        return cache_valid_ && wall >= cache_begin_ && wall < cache_end_;
+    }
+
+    // `to_sys` with a `choose` resolves a nonexistent local time instead of
+    // reporting it, so the classification comes from `get_info` directly. It
+    // also avoids exception machinery on the hot path.
+    [[nodiscard]] auto resolve(LocalTime wall, const std::chrono::local_info& info)
+        -> std::optional<std::int64_t> {
+        cache_valid_ = info.result == std::chrono::local_info::unique;
+        if (info.result == std::chrono::local_info::nonexistent) {
+            return std::nullopt;
+        }
+        // `first` is the interval in effect before any transition at this local
+        // time, so for an ambiguous reading it is the earlier of the two
+        // instants -- the conventional reading of a bare wall clock.
+        const auto offset = std::chrono::duration_cast<std::chrono::nanoseconds>(info.first.offset);
+        if (cache_valid_) {
+            offset_ = offset;
+            cache_begin_ = LocalTime{std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         info.first.begin.time_since_epoch()) +
+                                     offset};
+            cache_end_ = LocalTime{std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       info.first.end.time_since_epoch()) +
+                                   offset};
+        }
+        return (wall.time_since_epoch() - offset).count();
+    }
+
+    const std::chrono::time_zone* zone_;
+    std::chrono::nanoseconds offset_{};
+    LocalTime cache_begin_;
+    LocalTime cache_end_;
+    bool cache_valid_ = false;
+#else
+    std::string_view zone_;
+#endif
+};
+
+/// `with_timezone(x, "Zone")` -- the instants a column's values denote in
+/// `Zone`, tagged with the zone.
+///
+/// A Timestamp column's values are read as wall clocks. This is the cast for
+/// "these timestamps were never UTC". Ibex stores an instant (SPEC 2.4), so a
+/// column loaded from a source that recorded local wall clocks holds the right
+/// NUMBERS interpreted the wrong way; this shifts them by the zone's offset AT
+/// THAT LOCAL TIME, which is what makes it correct across a DST boundary where a
+/// fixed offset is not.
 ///
 /// The two irregular local times are handled rather than rejected wholesale:
 ///   * Ambiguous (the hour repeated when clocks go back) resolves to the
@@ -395,97 +494,57 @@ auto eval_in_timezone(const ir::CallExpr& call, const Table& input)
 ///   * Nonexistent (the hour skipped when clocks go forward) yields NULL. That
 ///     wall clock never happened, so there is no instant to name -- and failing
 ///     the whole query over one bad row would be worse than saying so per row.
+///
+/// A Date names a day, not a wall clock, and becomes the day's first instant. So
+/// a day whose midnight was skipped starts at the transition, and only a day the
+/// zone skipped whole is NULL.
 auto eval_with_timezone(const ir::CallExpr& call, const Table& input)
     -> std::expected<ComputedColumn, std::string> {
-    auto args = resolve_zone_call("with_timezone", call, input);
+    auto args = resolve_zone_call("with_timezone", call, input, /*takes_dates=*/true);
     if (!args) {
         return std::unexpected(args.error());
     }
-    const std::string* zone_text = args->zone_text;
-    const auto* entry = args->entry;
-    const auto* stamps = args->stamps;
-
+    // A poisoned row is null here too, and stays so.
+    Nullness validity = args->entry->validity;
+    const std::size_t rows = column_size(*args->entry->column);
     Column<Timestamp> out;
-    out.reserve(stamps->size());
-    entry->validity.expect_unpoisoned();
-    std::optional<ValidityBitmap> validity = entry->validity.validity();
-
-    // `to_sys` with a `choose` resolves a nonexistent local time instead of
-    // reporting it, so the classification comes from `get_info` directly. It
-    // also avoids exception machinery on the hot path.
-    //
-    // The offset only changes at a transition -- twice a year for most zones --
-    // so the last answer is cached and reused while the value still falls inside
-    // the local interval it covers. Timestamp columns are usually sorted, which
-    // makes that nearly every row.
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-    const std::chrono::time_zone* zone = args->zone;
-    std::chrono::nanoseconds cached_offset{};
-    std::chrono::local_time<std::chrono::nanoseconds> cache_begin{};
-    std::chrono::local_time<std::chrono::nanoseconds> cache_end{};
-    bool cache_valid = false;
-#endif
-
-    for (std::size_t row = 0; row < stamps->size(); ++row) {
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-
-        const std::chrono::local_time<std::chrono::nanoseconds> wall{
-            std::chrono::nanoseconds{(*stamps)[row].nanos}};
-
-        if (cache_valid && wall >= cache_begin && wall < cache_end) {
-            out.push_back(Timestamp{(wall.time_since_epoch() - cached_offset).count()});
-            continue;
-        }
-
-        const std::chrono::local_info info = zone->get_info(wall);
-        if (info.result == std::chrono::local_info::nonexistent) {
-            // That wall clock never happened, so there is no instant it names.
-            if (!validity.has_value()) {
-                validity = ValidityBitmap(stamps->size(), true);
-            }
-            validity->set(row, false);
-            out.push_back(Timestamp{0});
-            cache_valid = false;
-            continue;
-        }
-
-        // `first` is the interval in effect before any transition at this local
-        // time, so for an ambiguous reading it is the earlier of the two
-        // instants -- the conventional reading of a bare wall clock.
-        const auto offset = std::chrono::duration_cast<std::chrono::nanoseconds>(info.first.offset);
-        out.push_back(Timestamp{(wall.time_since_epoch() - offset).count()});
-
-        if (info.result == std::chrono::local_info::unique) {
-            cached_offset = offset;
-            cache_begin = std::chrono::local_time<std::chrono::nanoseconds>{
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    info.first.begin.time_since_epoch()) +
-                offset};
-            cache_end = std::chrono::local_time<std::chrono::nanoseconds>{
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    info.first.end.time_since_epoch()) +
-                offset};
-            cache_valid = true;
-        } else {
-            cache_valid = false;
-        }
-#else
-        const auto instant = local_time_to_sys(*zone_text, (*stamps)[row].nanos);
+    out.reserve(rows);
+    const auto append = [&](std::size_t row, std::optional<std::int64_t> instant) {
         if (!instant.has_value()) {
             if (!validity.has_value()) {
-                validity = ValidityBitmap(stamps->size(), true);
+                validity.emplace(rows, true);
             }
             validity->set(row, false);
-            out.push_back(Timestamp{0});
-        } else {
-            out.push_back(Timestamp{*instant});
         }
-#endif
-    }
-    out.set_meta(ColumnMeta{.zone = intern_zone(*zone_text), .decimal = std::nullopt});
+        out.push_back(Timestamp{instant.value_or(0)});
+    };
 
-    return ComputedColumn{.column = ColumnValue{std::move(out)},
-                          .validity = Nullness::fresh(std::move(validity))};
+    WallClock clock(*args);
+    if (args->stamps != nullptr) {
+        for (std::size_t row = 0; row < rows; ++row) {
+            append(row, clock.instant((*args->stamps)[row].nanos));
+        }
+    } else {
+        // Leaves room for the offset at both ends of what a Timestamp holds.
+        constexpr std::int64_t kNanosPerDay = 86'400'000'000'000;
+        constexpr std::int64_t kMaxDays =
+            (std::numeric_limits<std::int64_t>::max() / kNanosPerDay) - 2;
+        for (std::size_t row = 0; row < rows; ++row) {
+            if (is_null(*args->entry, row)) {
+                out.push_back(Timestamp{0});
+                continue;
+            }
+            const std::int64_t days = (*args->dates)[row].days;
+            if (days > kMaxDays || days < -kMaxDays) {
+                return std::unexpected(
+                    "with_timezone: a date is outside the range of a Timestamp (1677 to 2262)");
+            }
+            append(row, clock.day_start(days * kNanosPerDay));
+        }
+    }
+    out.set_meta(ColumnMeta{.zone = intern_zone(*args->zone_text), .decimal = std::nullopt});
+
+    return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
 }
 
 auto resolve_like_arg(const ir::Expr& expr, const Table& input, const ScalarRegistry* scalars)
@@ -1091,7 +1150,7 @@ auto string_length_kernel(const ir::CallExpr& call, const Table& input, std::siz
                           .validity = Nullness::fresh(std::move(validity))};
 }
 
-/// An order-dependent call's kernel over its argument as a column: a bare
+/// A call's kernel over its argument as a column: a bare
 /// column directly, anything else evaluated once into a column, with its
 /// validity and poison, which the kernel then reads as it would that column.
 template <typename Kernel>
@@ -1108,7 +1167,7 @@ auto with_argument_column(const ir::CallExpr& call, const Table& input, const Co
     }
     constexpr const char* kArgument =
         "\x1f"
-        "ordered_argument";
+        "argument";
     Table column;
     column.add_column(kArgument, std::move(argument->column));
     column.columns.back().validity = std::move(argument->validity);
@@ -2137,9 +2196,9 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                       },
                       .exec = TransformExec{.column_eval = [](const ir::CallExpr& call,
                                                               const Table& input, std::size_t,
-                                                              const ColumnEvalCtx&)
+                                                              const ColumnEvalCtx& ctx)
                                                 -> std::expected<ComputedColumn, std::string> {
-                          return eval_with_timezone(call, input);
+                          return with_argument_column(call, input, ctx, eval_with_timezone);
                       }},
                   });
 
@@ -2156,9 +2215,9 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                       },
                       .exec = TransformExec{.column_eval = [](const ir::CallExpr& call,
                                                               const Table& input, std::size_t,
-                                                              const ColumnEvalCtx&)
+                                                              const ColumnEvalCtx& ctx)
                                                 -> std::expected<ComputedColumn, std::string> {
-                          return eval_in_timezone(call, input);
+                          return with_argument_column(call, input, ctx, eval_in_timezone);
                       }},
                   });
 

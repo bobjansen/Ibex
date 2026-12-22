@@ -660,7 +660,18 @@ ibex_execute_plan <- function(x, execute) {
         bindings[[diagnostic$id]] <- binding
         session_eval(x$session, paste0("let ", binding, " = collect(", code, ");"),
                      scalars = if (length(scalars)) scalars else NULL)
-        rows <- .Call(ibex_c_session_join_repeats, x$session, binding,
+        pairs <- binding
+        if (!diagnostic$ordered) {
+            # The scan needs the pairs in dplyr's match order, and the query
+            # goes on with the join's own rows. Sort the positions separately.
+            pairs <- ibex_new_binding_name(x$session, "observed_pairs")
+            bindings[[pairs]] <- pairs
+            positions <- paste(vapply(diagnostic$positions, ibex_quote_identifier, character(1)),
+                               collapse = ", ")
+            session_eval(x$session, paste0("let ", pairs, " = collect(", binding, "[select { ",
+                                           positions, " }][order { ", positions, " }]);"))
+        }
+        rows <- .Call(ibex_c_session_join_repeats, x$session, pairs,
                       diagnostic$positions[[1L]], diagnostic$positions[[2L]], diagnostic$both)
         ibex_warn_join_repeats(rows, diagnostic$both)
         binding
@@ -2206,11 +2217,27 @@ add_count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL,
     }, replay)
 }
 
-ibex_replay_join <- function(join, local, y, ..., relationship) {
+# dplyr checks for repeated matches only when user code calls the join: from
+# the global environment, or from the tests of the package under test. Its
+# rule reads the calling environment, so follow it with the same one.
+ibex_join_is_direct <- function(user_env) {
+    top <- topenv(user_env)
+    if (identical(top, globalenv())) return(TRUE)
+    tested <- Sys.getenv("TESTTHAT_PKG")
+    nzchar(tested) && isNamespace(top) && identical(getNamespaceName(top)[[1L]], tested)
+}
+
+# Replay from a child of the caller's environment. Called from this package's
+# own frames, dplyr would take the join for package code and stay silent.
+ibex_replay_join <- function(verb, user_env, local, y, ..., relationship) {
     right <- if (inherits(y, "ibex_tbl")) collect(y) else y
+    args <- rlang::list2(local, right, ...)
     # dplyr 1.1.0 predates relationship and rejects it even when NULL.
-    if (is.null(relationship)) return(join(local, right, ...))
-    join(local, right, ..., relationship = relationship)
+    if (!is.null(relationship)) args <- c(args, list(relationship = relationship))
+    values <- stats::setNames(args, sprintf(".ibex_join_arg_%d", seq_along(args)))
+    symbols <- stats::setNames(rlang::syms(names(values)), names(args))
+    rlang::eval_bare(rlang::call2(verb, !!!symbols, .ns = "dplyr"),
+                     rlang::new_environment(values, parent = user_env))
 }
 
 # Ibex suffixes both sides of a collision and leaves everything else alone,
@@ -2344,7 +2371,7 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
         is.atomic(column) && !is.object(column) && is.null(dim(column)) &&
             typeof(column) %in% c("character", "integer", "double", "logical")
     }, logical(1))
-    if (!all(primitive)) return(FALSE)
+    if (!all(primitive)) return(ibex_source_keys_unique(x, keys, null_match))
     data <- as.data.frame(columns, optional = TRUE)
     if (null_match == "never") data <- data[stats::complete.cases(data), , drop = FALSE]
     dplyr::n_distinct(data) == nrow(data)
@@ -2380,9 +2407,10 @@ ibex_source_keys_unique <- function(x, keys, null_match) {
     answer
 }
 
-ibex_join_diagnostic <- function(positions, both) {
+ibex_join_diagnostic <- function(positions, both, ordered = TRUE) {
     ibex_dplyr_state$join_id <- ibex_dplyr_state$join_id + 1
-    list(id = as.character(ibex_dplyr_state$join_id), positions = positions, both = both)
+    list(id = as.character(ibex_dplyr_state$join_id), positions = positions, both = both,
+         ordered = ordered)
 }
 
 ibex_predicate_join_term <- function(left, right, op, type, match_nulls) {
@@ -2451,7 +2479,7 @@ ibex_join_promote_time <- function(x, source, index, position) {
 }
 
 ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scalars,
-                                       keep, all_matches, multiple_default) {
+                                       keep, all_matches, reports_repeats) {
     if (!kind %in% c("inner", "left") || !is.null(keep) || !all_matches) {
         ibex_unsupported("Native inequality and rolling joins support inner and left joins with default keep and all matches.")
     }
@@ -2538,7 +2566,7 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
                                   ibex_quote_identifier(rank), " == 1)")
             joined <- ibex_append_step(joined, list(kind = "filter", predicates = list(test)))
         }
-        if (multiple_default && utils::packageVersion("dplyr") < "1.1.1") {
+        if (reports_repeats && utils::packageVersion("dplyr") < "1.1.1") {
             diagnostic <- ibex_join_diagnostic(positions, both = FALSE)
         }
     }
@@ -2557,7 +2585,8 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
 }
 
 ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
-                             na_matches, multiple, unmatched, relationship, multiple_default = TRUE) {
+                             na_matches, multiple, unmatched, relationship, multiple_default = TRUE,
+                             user_env = NULL) {
     many_to_many <- identical(relationship, "many-to-many")
     all_matches <- identical(multiple, "all")
     select_match <- kind %in% c("inner", "left") && !is.null(by) &&
@@ -2565,6 +2594,12 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     default_left <- all_matches && identical(kind, "left") &&
         is.null(relationship) && inherits(by, "dplyr_join_by")
     ordered_join <- many_to_many || default_left || select_match
+    # Every default equality join reports repeated matches. Before 1.1.1 dplyr
+    # reported them on the left side alone, and only for an omitted `multiple`.
+    modern_warning <- utils::packageVersion("dplyr") >= "1.1.1"
+    reports_repeats <- all_matches && is.null(relationship) &&
+        kind %in% c("inner", "left", "right", "full") &&
+        (modern_warning || multiple_default) && ibex_join_is_direct(user_env)
     if (many_to_many) {
         local_join <- utils::getS3method("left_join", "data.frame", envir = asNamespace("dplyr"))
         if (!"relationship" %in% names(formals(local_join))) {
@@ -2583,14 +2618,14 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     # `relationship = "many-to-many"` included); right and full joins also emit
     # unmatched right rows and still need the right encounter order.
     unique_right_applies <- kind %in% c("inner", "left") && (default_left || many_to_many)
-    host_right <- if (unique_right_applies && inherits(y, "data.frame")) y else NULL
+    host_right <- if ((unique_right_applies || reports_repeats) && inherits(y, "data.frame")) y else NULL
     if (!inherits(y, "ibex_tbl")) y <- ibex_tbl(y, session = x$session, fallback = x$fallback_policy)
     if (!identical(x$session, y$session)) ibex_unsupported("Native joins require both inputs to use the same Ibex session.")
     join_scalars <- c(x$captured_scalars, y$captured_scalars)
     join_scalars <- join_scalars[!duplicated(names(join_scalars))]
     if (inherits(by, "dplyr_join_by") && any(by$condition != "==")) {
         return(ibex_native_predicate_join(x, y, kind, by, suffix, na_matches, join_scalars,
-                                          keep, all_matches, multiple_default))
+                                          keep, all_matches, reports_repeats))
     }
     # A cross join pairs every row with every row, so it has no keys to derive
     # and `cross_join()` has no `by` argument to derive them from. Every other
@@ -2686,9 +2721,8 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         groups <- intersect(x$groups, c(output$left, setdiff(output$right, right_keys[mapped])))
         occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y), output$left, output$right))
         candidates <- sprintf("__ibex_join_row_%04d", seq_len(length(occupied) + 2L))
-        modern_warning <- utils::packageVersion("dplyr") >= "1.1.1"
         unique_right <- unique_right_applies && ibex_join_unique_right(y, right_keys, host_right, null_match)
-        observe <- default_left && !unique_right && (modern_warning || multiple_default)
+        observe <- default_left && !unique_right && reports_repeats
         positions <- head(setdiff(candidates, occupied), if (unique_right) 1L else 2L)
         x <- ibex_join_add_int(x, positions[[1L]])
         if (length(positions) == 2L) y <- ibex_join_add_int(y, positions[[2L]])
@@ -2701,6 +2735,20 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         if (observe) {
             diagnostic <- ibex_join_diagnostic(positions, both = modern_warning)
         }
+    } else if (reports_repeats && !ibex_join_unique_right(y, right_keys, host_right, null_match) &&
+               # Unique keys on either side rule out a many-to-many match. The
+               # older one-to-many warning asks about the right side alone.
+               !(modern_warning && ibex_join_unique_right(x, left_keys, NULL, null_match))) {
+        # No row order is promised here, so the row numbers serve the check
+        # alone and the join keeps its own output order.
+        occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y),
+                             if (length(step_suffix)) c(paste0(overlap, step_suffix[[1L]]),
+                                                        paste0(overlap, step_suffix[[2L]]))))
+        candidates <- sprintf("__ibex_join_row_%04d", seq_len(length(occupied) + 2L))
+        positions <- head(setdiff(candidates, occupied), 2L)
+        x <- ibex_join_add_int(x, positions[[1L]])
+        y <- ibex_join_add_int(y, positions[[2L]])
+        diagnostic <- ibex_join_diagnostic(positions, both = modern_warning, ordered = FALSE)
     }
     schema <- if (filtering) {
         # The left columns, unchanged. Only the row count is unknown, and
@@ -2715,7 +2763,8 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         x,
         list(kind = "join", join_kind = kind, right = y, keys = left_keys,
              right_keys = right_keys, suffix = step_suffix, null_match = null_match,
-             take = if (select_match) multiple else NULL),
+             take = if (select_match) multiple else NULL,
+             join_diagnostic = if (!ordered_join) diagnostic),
         schema = schema, groups = groups, ordering = NULL, scalars = join_scalars
     )
     if (ordered_join) {
@@ -2765,15 +2814,16 @@ ibex_join_merge_mapped_keys <- function(x, left_keys, right_keys, merge, drop = 
 inner_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", ".y"), ...,
                                 keep = NULL, na_matches = c("na", "never"), multiple = "all",
                                 unmatched = "drop", relationship = NULL) {
+    user_env <- rlang::caller_env()
     na_matches <- match.arg(na_matches)
     replay_multiple <- if (!missing(multiple)) list(multiple = multiple)
     ibex_with_fallback(x, "inner_join", function() {
         ibex_native_join(x, y, "inner", by, copy, suffix, ..., keep = keep,
                          na_matches = na_matches, multiple = multiple,
                          unmatched = unmatched, relationship = relationship,
-                         multiple_default = is.null(replay_multiple))
+                         multiple_default = is.null(replay_multiple), user_env = user_env)
     }, function(local) {
-        rlang::inject(ibex_replay_join(dplyr::inner_join, local, y, by = by, copy = copy,
+        rlang::inject(ibex_replay_join("inner_join", user_env, local, y, by = by, copy = copy,
                                      suffix = suffix, ..., keep = keep, na_matches = na_matches,
                                      !!!replay_multiple, unmatched = unmatched,
                                      relationship = relationship))
@@ -2783,6 +2833,7 @@ inner_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", 
 left_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", ".y"), ...,
                                keep = NULL, na_matches = c("na", "never"), multiple = "all",
                                unmatched = "drop", relationship = NULL) {
+    user_env <- rlang::caller_env()
     na_matches <- match.arg(na_matches)
     # Let local dplyr supply its own default for multiple. Older releases
     # warned on one-to-many matches when the caller omitted this option.
@@ -2791,9 +2842,9 @@ left_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", "
         ibex_native_join(x, y, "left", by, copy, suffix, ..., keep = keep,
                          na_matches = na_matches, multiple = multiple,
                          unmatched = unmatched, relationship = relationship,
-                         multiple_default = is.null(replay_multiple))
+                         multiple_default = is.null(replay_multiple), user_env = user_env)
     }, function(local) {
-        rlang::inject(ibex_replay_join(dplyr::left_join, local, y, by = by, copy = copy,
+        rlang::inject(ibex_replay_join("left_join", user_env, local, y, by = by, copy = copy,
                                      suffix = suffix, ..., keep = keep, na_matches = na_matches,
                                      !!!replay_multiple, unmatched = unmatched,
                                      relationship = relationship))
@@ -2803,15 +2854,19 @@ left_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", "
 right_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", ".y"), ...,
                                 keep = NULL, na_matches = c("na", "never"), multiple = "all",
                                 unmatched = "drop", relationship = NULL) {
+    user_env <- rlang::caller_env()
     na_matches <- match.arg(na_matches)
+    replay_multiple <- if (!missing(multiple)) list(multiple = multiple)
     ibex_with_fallback(x, "right_join", function() {
         ibex_native_join(x, y, "right", by, copy, suffix, ..., keep = keep,
                          na_matches = na_matches, multiple = multiple,
-                         unmatched = unmatched, relationship = relationship)
+                         unmatched = unmatched, relationship = relationship,
+                         multiple_default = is.null(replay_multiple), user_env = user_env)
     }, function(local) {
-        ibex_replay_join(dplyr::right_join, local, y, by = by, copy = copy, suffix = suffix, ...,
-                         keep = keep, na_matches = na_matches, multiple = multiple,
-                         unmatched = unmatched, relationship = relationship)
+        rlang::inject(ibex_replay_join("right_join", user_env, local, y, by = by, copy = copy,
+                                       suffix = suffix, ..., keep = keep, na_matches = na_matches,
+                                       !!!replay_multiple, unmatched = unmatched,
+                                       relationship = relationship))
     })
 }
 
@@ -2821,15 +2876,18 @@ right_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", 
 full_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, suffix = c(".x", ".y"), ...,
                                keep = NULL, na_matches = c("na", "never"), multiple = "all",
                                relationship = NULL) {
+    user_env <- rlang::caller_env()
     na_matches <- match.arg(na_matches)
+    replay_multiple <- if (!missing(multiple)) list(multiple = multiple)
     ibex_with_fallback(x, "full_join", function() {
         ibex_native_join(x, y, "full", by, copy, suffix, ..., keep = keep,
                          na_matches = na_matches, multiple = multiple,
-                         unmatched = "drop", relationship = relationship)
+                         unmatched = "drop", relationship = relationship,
+                         multiple_default = is.null(replay_multiple), user_env = user_env)
     }, function(local) {
-        ibex_replay_join(dplyr::full_join, local, y, by = by, copy = copy, suffix = suffix, ...,
-                         keep = keep, na_matches = na_matches, multiple = multiple,
-                         relationship = relationship)
+        rlang::inject(ibex_replay_join("full_join", user_env, local, y, by = by, copy = copy,
+                                       suffix = suffix, ..., keep = keep, na_matches = na_matches,
+                                       !!!replay_multiple, relationship = relationship))
     })
 }
 

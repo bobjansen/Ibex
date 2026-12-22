@@ -794,3 +794,84 @@ test_that("set operations compare rows under each fallback policy", {
     expect_false(dplyr::setequal(same, right))
     expect_error(dplyr::union(same, right["x"]), "not compatible")
 })
+
+test_that("every default equality join reports the repeats dplyr reports", {
+    fixtures <- list(
+        many_to_many = list(x = c("b", "a", "b", "left"), y = c("a", "b", "b", "right")),
+        one_to_many = list(x = c("b", "a", "left"), y = c("b", "b", "z")),
+        many_to_one = list(x = c("b", "b", "a"), y = c("b", "a", "z")),
+        # Rows without a partner must not count as repeats of each other.
+        unmatched = list(x = c("l", "l", "b"), y = c("r", "r", "b", "b")),
+        missing = list(x = c(NA, NA, "a"), y = c(NA, NA, "a"))
+    )
+    spellings <- list(
+        character = function(join, x, y, ...) join(x, y, by = "k", ...),
+        natural = function(join, x, y, ...) suppressMessages(join(x, y, ...)),
+        join_by = function(join, x, y, ...) join(x, y, by = dplyr::join_by(k), ...)
+    )
+    sorted <- function(data) dplyr::arrange(data, row, value)
+    for (kind in c("inner_join", "left_join", "right_join", "full_join")) {
+        join <- getExportedValue("dplyr", kind)
+        for (fixture in fixtures) {
+            left <- tibble::tibble(k = fixture$x, row = as.double(seq_along(fixture$x)))
+            right <- tibble::tibble(k = fixture$y, value = as.double(seq_along(fixture$y)))
+            for (spelling in spellings) {
+                for (matches in c("na", "never")) {
+                    run <- function(x) spelling(join, x, right, na_matches = matches)
+                    expected <- capture_join_warnings(run(left))
+                    observed <- capture_join_warnings(dplyr::collect(run(ibex_tbl(left, fallback = "collect"))))
+                    expect_identical(observed$messages, expected$messages, info = kind)
+                    expect_identical(sorted(observed$value), sorted(expected$value), info = kind)
+                }
+            }
+        }
+    }
+})
+
+test_that("character joins check repeats natively and leak no row numbers", {
+    left <- tibble::tibble(k = c("b", "b", "a"), v = c(1, 2, 3), `__ibex_join_row_0001` = letters[1:3])
+    right <- tibble::tibble(id = c("b", "b", "c"), v = c(4, 5, 6))
+    for (kind in c("inner_join", "left_join", "right_join", "full_join")) {
+        join <- getExportedValue("dplyr", kind)
+        run <- function(x) join(x, right, by = c(k = "id"))
+        expected <- capture_join_warnings(run(left))
+        native <- run(ibex_tbl(left, fallback = "error"))
+        expect_s3_class(native, "ibex_tbl")
+        expect_identical(names(native), names(expected$value))
+        observed <- capture_join_warnings(dplyr::collect(native))
+        expect_identical(observed$messages, expected$messages)
+        expect_identical(dplyr::arrange(observed$value, v.x, v.y), dplyr::arrange(expected$value, v.x, v.y))
+        pruned <- native |> dplyr::filter(v.x > 100) |> dplyr::select(k)
+        expect_identical(capture_join_warnings(dplyr::collect(pruned))$messages, expected$messages)
+    }
+})
+
+test_that("unique keys of any type add no repeat check", {
+    days <- as.Date("2026-01-01") + 0:2
+    left <- tibble::tibble(k = days[c(1, 1, 2)], v = c(1, 2, 3))
+    for (key in list(days, days[c(1, 1, 2)])) {
+        right <- tibble::tibble(k = key, w = c(4, 5, 6))
+        lazy <- dplyr::inner_join(ibex_tbl(left, fallback = "error"), right, by = "k")
+        query <- paste(utils::capture.output(dplyr::show_query(lazy)), collapse = " ")
+        expect_identical(grepl("cumsum", query), anyDuplicated(key) > 0L)
+    }
+
+    # One-to-many matches concern only releases before 1.1.1.
+    lazy <- dplyr::inner_join(ibex_tbl(tibble::tibble(k = days), fallback = "error"), left, by = "k")
+    query <- paste(utils::capture.output(dplyr::show_query(lazy)), collapse = " ")
+    expect_identical(grepl("cumsum", query), utils::packageVersion("dplyr") < "1.1.1")
+})
+
+test_that("joins called from package code stay silent, as in dplyr", {
+    left <- tibble::tibble(k = c("b", "b"), x = c(1, 2))
+    right <- tibble::tibble(k = c("b", "b"), y = c(3, 4))
+    from_package <- function(x, by) dplyr::left_join(x, right, by = by)
+    environment(from_package) <- rlang::env(asNamespace("tibble"), right = right)
+    for (by in list("k", dplyr::join_by(k))) {
+        expect_no_warning(expected <- from_package(left, by))
+        for (policy in c("error", "collect")) {
+            expect_no_warning(observed <- dplyr::collect(from_package(ibex_tbl(left, fallback = policy), by)))
+            expect_identical(dplyr::arrange(observed, x, y), expected)
+        }
+    }
+})

@@ -1159,7 +1159,7 @@ auto join_repeats(RSession& session, const std::string& binding, const std::stri
     const auto* left = left_entry ? std::get_if<Positions>(left_entry->column.get()) : nullptr;
     const auto* right = right_entry ? std::get_if<Positions>(right_entry->column.get()) : nullptr;
     if (left == nullptr || right == nullptr) {
-        return std::unexpected("Missing Int64 row positions in a materialized left join");
+        return std::unexpected("Missing Int64 row positions in a materialized join");
     }
 
     // Observed pairs arrive ordered by left position, then by right position.
@@ -1168,7 +1168,8 @@ auto join_repeats(RSession& session, const std::string& binding, const std::stri
     std::int64_t previous_left = 0;
     robin_hood::unordered_flat_set<std::int64_t> seen_right;
     for (std::size_t row = 0; row < table->rows(); ++row) {
-        if (ibex::runtime::is_null(*right_entry, row)) {
+        // An unmatched row of either input pairs with nothing.
+        if (ibex::runtime::is_null(*left_entry, row) || ibex::runtime::is_null(*right_entry, row)) {
             continue;
         }
         const auto left_row = (*left)[row];

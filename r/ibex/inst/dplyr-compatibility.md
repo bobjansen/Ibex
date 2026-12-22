@@ -173,6 +173,11 @@ Ribex materializes the ordered join once, reads its matched row positions in
 the native session, and reuses the result for downstream verbs. `collect()`
 and `compute()` emit the corresponding dplyr warning even if a later verb
 discards the matching rows. One execution checks a reused join branch once.
+The same check covers `inner_join()`, `left_join()`, `right_join()` and
+`full_join()` with character or natural keys. These keep the join's own row
+order: only the row positions are sorted for the scan. As in dplyr, a join
+called from package code does not warn, and is not checked. An explicit
+`relationship = "many-to-many"` skips the check.
 Dplyr 1.1.0 uses its older multiple-match warning. Newer releases warn when
 both sides have rows that match multiple rows. For inner and left equality
 joins, `multiple = "first"` or `"last"` selects one right row per matching left

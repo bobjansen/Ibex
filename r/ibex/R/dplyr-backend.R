@@ -2699,7 +2699,12 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     # Only emit the clause when something actually collides: Ibex accepts it
     # either way, but a clause with nothing to rename is noise in the plan.
     step_suffix <- if (length(overlap)) suffix else NULL
-    groups <- if (filtering) x$groups else character()
+    groups <- if (filtering) x$groups else {
+        # dplyr reconstructs grouping from the original names still present in
+        # the result. A suffix can remove a grouping column from that set.
+        output <- ibex_join_output_names(x, y, folded, step_suffix)
+        intersect(x$groups, c(output$left, setdiff(output$right, right_keys[mapped])))
+    }
     positions <- character()
     diagnostic <- NULL
     if (ordered_join) {
@@ -2712,13 +2717,9 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         if (!is.character(suffix) || length(suffix) != 2L || anyNA(suffix)) {
             ibex_unsupported("Native joins require two character suffixes.")
         }
-        output <- ibex_join_output_names(x, y, folded, step_suffix)
         if (anyDuplicated(c(output$left, output$right))) {
             ibex_unsupported("Native joins cannot resolve collisions between suffixed columns.")
         }
-        # dplyr reconstructs grouping from the original names still present
-        # in the result. A suffix can remove a grouping column from that set.
-        groups <- intersect(x$groups, c(output$left, setdiff(output$right, right_keys[mapped])))
         occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y), output$left, output$right))
         candidates <- sprintf("__ibex_join_row_%04d", seq_len(length(occupied) + 2L))
         unique_right <- unique_right_applies && ibex_join_unique_right(y, right_keys, host_right, null_match)

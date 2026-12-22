@@ -875,3 +875,34 @@ test_that("joins called from package code stay silent, as in dplyr", {
         }
     }
 })
+
+test_that("joins keep the left grouping that dplyr keeps", {
+    left <- tibble::tibble(k = c("a", "b", "a"), v = c(1, 2, 3), w = c(5, 5, 6))
+    same <- tibble::tibble(k = c("a", "b"), v = c(3, 4))
+    mapped <- tibble::tibble(id = c("a", "b"), z = c(3, 4))
+    # `v` collides with the right input, so its suffix ends that grouping.
+    joins <- list(
+        function(join, x) join(dplyr::group_by(x, k, w), same, by = "k"),
+        function(join, x) join(dplyr::group_by(x, k, v), same, by = "k"),
+        function(join, x) join(dplyr::group_by(x, w, k), mapped, by = c(k = "id"))
+    )
+    for (kind in c("inner_join", "left_join", "right_join", "full_join", "semi_join", "anti_join")) {
+        join <- getExportedValue("dplyr", kind)
+        for (run in joins) {
+            expected <- run(join, left)
+            native <- run(join, ibex_tbl(left, fallback = "error"))
+            expect_s3_class(native, "ibex_tbl")
+            expect_identical(dplyr::group_vars(native), dplyr::group_vars(expected), info = kind)
+            expect_identical(dplyr::group_vars(dplyr::collect(native)), dplyr::group_vars(expected))
+        }
+    }
+    crossed <- function(x) dplyr::cross_join(dplyr::group_by(x, k, w), same)
+    expect_identical(dplyr::group_vars(crossed(ibex_tbl(left, fallback = "error"))),
+                     dplyr::group_vars(crossed(left)))
+    compare_native_syntax(left, function(x) {
+        dplyr::group_by(x, k) |>
+            dplyr::left_join(mapped, by = c(k = "id")) |>
+            dplyr::summarise(total = sum(v)) |>
+            dplyr::arrange(k)
+    }, "join.*by")
+})

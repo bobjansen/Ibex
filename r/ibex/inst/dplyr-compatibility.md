@@ -163,8 +163,9 @@ their values are never interpolated into source.
 
 Explicit many-to-many equality joins preserve the left input's encounter order
 and the right input's encounter order within each left row. Right and full joins
-append unmatched right rows in encounter order. Grouping survives for original
-left grouping names that still appear after suffixing and key projection.
+append unmatched right rows in encounter order. In every mutating join,
+grouping survives for original left grouping names that still appear after
+suffixing and key projection.
 Default `left_join()` with equality `join_by()` preserves left encounter order
 and the right order within each left row. A proof of right-key uniqueness can
 use a local data frame supplied directly, at most one right row, or a supported

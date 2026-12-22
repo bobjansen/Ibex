@@ -922,15 +922,17 @@ class EngineTests(unittest.TestCase):
                                                               (~member).sum().alias("no")).sort("s"))
                 self.equal(source.head(0).select(pl.col("s").is_in(["MAIL"]).sum()))
 
-    def test_membership_filter_keeps_bare_equality_chain(self):
+    def test_membership_filter_passes_its_list_whole(self):
         query = pl.DataFrame({"s": ["MAIL", "SHIP", None]}).lazy().filter(
             pl.col("s").is_in(["MAIL", "SHIP"]))
         source = self.engine.explain(query)
         self.assertNotIn("case {", source)
-        # Only the two choices are bound: no false seed in the OR tree.
-        self.assertEqual(source.count("=="), 2)
-        self.assertEqual(source.count("||"), 1)
-        self.assertEqual(source.count("^_ibex_scalar_"), 2)
+        self.assertEqual(source.count("is_in("), 1)
+        self.assertEqual(source.count("^_ibex_scalar_"), 1)
+        self.equal(query)
+        # One value is an equality, which a scan can use.
+        query = query.lazy().filter(pl.col("s").is_in(["SHIP"]))
+        self.assertEqual(self.engine.explain(query).count("=="), 1)
         self.equal(query)
 
     def test_decimal_rounding_preserves_ties_special_values_and_zero_signs(self):
@@ -3199,8 +3201,35 @@ class MembershipAndBooleanTests(unittest.TestCase):
             frame = pl.Series("v", needles, dtype=dtype).to_frame().lazy()
             for nulls_equal in (True, False):
                 query = frame.select(pl.col("v").is_in(keys + [None], nulls_equal=nulls_equal))
-                self.assertIn("__ibex_udf_membership_", self.engine.explain(query))
+                self.assertIn("_in(" if dtype == pl.Float64 else "is_in(", self.engine.explain(query))
+                self.assertLess(len(self.engine.explain(query)), 1000)
                 assert_frame_equal(query.collect(engine=self.engine), query.collect())
+
+    def test_membership_list_of_every_storage_width(self):
+        integers = (pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32)
+        for types, values in ((integers, [1, 2, None, 100, 2]),
+                              ((pl.Float32, pl.Float64), [0.1, 1.0, None, float("nan")]),
+                              ((pl.String, pl.Categorical), ["a", "", None, "b"])):
+            for column in types:
+                frame = pl.Series("v", values, dtype=column).to_frame().lazy()
+                for listed in types:
+                    for keys in (pl.Series(values, dtype=listed)[1:], pl.Series(values, dtype=listed)[1:2]):
+                        # Polars exposes a Series only of the column's own type.
+                        for haystack in ([keys.to_list()] + [keys.implode()] * (listed == column)):
+                            query = frame.select(pl.col("v").is_in(haystack))
+                            try:
+                                expected = query.collect()
+                            except pl.exceptions.PolarsError:
+                                continue  # Polars does not compare the two types.
+                            with self.subTest(column=column, listed=listed):
+                                assert_frame_equal(query.collect(engine=self.engine), expected)
+
+    def test_membership_list_has_no_length_limit(self):
+        numbers = range(0, 200_000, 2)
+        for column, values in (("x", list(numbers)), ("f", [float(v) for v in numbers] + [float("nan")]),
+                               ("s", [f"k{v}" for v in numbers])):
+            self.check(pl.col(column).is_in(values))
+            self.check(pl.col(column).is_in(pl.Series(values + [None], strict=False).implode(), nulls_equal=True))
 
     def test_bulk_membership_multiple_sets(self):
         values = list(range(0, 40000, 2))

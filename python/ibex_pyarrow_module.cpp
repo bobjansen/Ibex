@@ -46,7 +46,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -884,78 +883,6 @@ auto timestamp_from_python_datetime(PyObject* value)
     return ibex::Timestamp{total.count()};
 }
 
-auto build_scalar_registry_from_python(PyObject* scalars_obj)
-    -> std::expected<ibex::runtime::ScalarRegistry, std::string> {
-    ibex::runtime::ScalarRegistry registry;
-    if (scalars_obj == nullptr || scalars_obj == Py_None) {
-        return registry;
-    }
-    if (!PyDict_Check(scalars_obj)) {
-        return std::unexpected("'scalars' must be a dict from name to Python scalar");
-    }
-
-    Py_ssize_t pos = 0;
-    PyObject* key = nullptr;
-    PyObject* value = nullptr;
-    while (PyDict_Next(scalars_obj, &pos, &key, &value) != 0) {
-        auto name = to_utf8_string(key, "scalar binding name");
-        if (!name.has_value()) {
-            return std::unexpected(name.error());
-        }
-        if (PyBool_Check(value)) {
-            registry.emplace(*name, value == Py_True);
-            continue;
-        }
-        if (PyLong_Check(value)) {
-            long long as_i64 = PyLong_AsLongLong(value);
-            if (PyErr_Occurred()) {
-                auto const message = current_python_error_message();
-                PyErr_Clear();
-                return std::unexpected("scalar '" + *name + "': " + message);
-            }
-            registry.emplace(*name, static_cast<std::int64_t>(as_i64));
-            continue;
-        }
-        if (PyFloat_Check(value)) {
-            double as_f64 = PyFloat_AsDouble(value);
-            if (PyErr_Occurred()) {
-                auto const message = current_python_error_message();
-                PyErr_Clear();
-                return std::unexpected("scalar '" + *name + "': " + message);
-            }
-            registry.emplace(*name, as_f64);
-            continue;
-        }
-        if (PyDateTime_Check(value)) {
-            auto ts = timestamp_from_python_datetime(value);
-            if (!ts.has_value()) {
-                return std::unexpected("scalar '" + *name + "': " + ts.error());
-            }
-            registry.emplace(*name, *ts);
-            continue;
-        }
-        if (PyDate_Check(value)) {
-            registry.emplace(*name,
-                             date_from_ymd(PyDateTime_GET_YEAR(value), PyDateTime_GET_MONTH(value),
-                                           PyDateTime_GET_DAY(value)));
-            continue;
-        }
-        if (PyUnicode_Check(value)) {
-            auto text = to_utf8_string(value, "scalar binding value");
-            if (!text.has_value()) {
-                return std::unexpected("scalar '" + *name + "': " + text.error());
-            }
-            registry.emplace(*name, *text);
-            continue;
-        }
-        OwnedPyObject const repr(PyObject_Repr(value));
-        const char* utf8 = repr ? PyUnicode_AsUTF8(repr.get()) : nullptr;
-        return std::unexpected("scalar '" + *name + "': unsupported Python scalar type " +
-                               std::string(utf8 != nullptr ? utf8 : "<unprintable>"));
-    }
-    return registry;
-}
-
 auto classify_scalar(PyObject* value) -> std::expected<ImportedColumnKind, std::string> {
     if (PyBool_Check(value)) {
         return ImportedColumnKind::Bool;
@@ -1438,6 +1365,98 @@ auto build_runtime_table_from_python(
         }
     }
     return table;
+}
+
+/// The `scalars=` argument: Python scalars by name. Where the caller takes
+/// `series`, an Arrow table of one column is a whole Series (`is_in(x, ^name)`).
+auto build_scalar_registry_from_python(PyObject* scalars_obj,
+                                       ibex::repl::SeriesRegistry* series = nullptr)
+    -> std::expected<ibex::runtime::ScalarRegistry, std::string> {
+    ibex::runtime::ScalarRegistry registry;
+    if (scalars_obj == nullptr || scalars_obj == Py_None) {
+        return registry;
+    }
+    if (!PyDict_Check(scalars_obj)) {
+        return std::unexpected("'scalars' must be a dict from name to Python scalar");
+    }
+
+    Py_ssize_t pos = 0;
+    PyObject* key = nullptr;
+    PyObject* value = nullptr;
+    while (PyDict_Next(scalars_obj, &pos, &key, &value) != 0) {
+        auto name = to_utf8_string(key, "scalar binding name");
+        if (!name.has_value()) {
+            return std::unexpected(name.error());
+        }
+        if (PyBool_Check(value)) {
+            registry.emplace(*name, value == Py_True);
+            continue;
+        }
+        if (PyLong_Check(value)) {
+            long long as_i64 = PyLong_AsLongLong(value);
+            if (PyErr_Occurred()) {
+                auto const message = current_python_error_message();
+                PyErr_Clear();
+                return std::unexpected("scalar '" + *name + "': " + message);
+            }
+            registry.emplace(*name, static_cast<std::int64_t>(as_i64));
+            continue;
+        }
+        if (PyFloat_Check(value)) {
+            double as_f64 = PyFloat_AsDouble(value);
+            if (PyErr_Occurred()) {
+                auto const message = current_python_error_message();
+                PyErr_Clear();
+                return std::unexpected("scalar '" + *name + "': " + message);
+            }
+            registry.emplace(*name, as_f64);
+            continue;
+        }
+        if (PyDateTime_Check(value)) {
+            auto ts = timestamp_from_python_datetime(value);
+            if (!ts.has_value()) {
+                return std::unexpected("scalar '" + *name + "': " + ts.error());
+            }
+            registry.emplace(*name, *ts);
+            continue;
+        }
+        if (PyDate_Check(value)) {
+            registry.emplace(*name,
+                             date_from_ymd(PyDateTime_GET_YEAR(value), PyDateTime_GET_MONTH(value),
+                                           PyDateTime_GET_DAY(value)));
+            continue;
+        }
+        if (PyUnicode_Check(value)) {
+            auto text = to_utf8_string(value, "scalar binding value");
+            if (!text.has_value()) {
+                return std::unexpected("scalar '" + *name + "': " + text.error());
+            }
+            registry.emplace(*name, *text);
+            continue;
+        }
+        if (series != nullptr && PyObject_HasAttrString(value, "__arrow_c_stream__") != 0) {
+            auto table = build_runtime_table_from_python(value);
+            if (!table.has_value()) {
+                return std::unexpected("series '" + *name + "': " + table.error());
+            }
+            if (table->columns.size() != 1) {
+                return std::unexpected("series '" + *name + "' must have one column");
+            }
+            const auto& entry = table->columns.front();
+            for (std::size_t row = 0; row < table->rows(); ++row) {
+                if (ibex::runtime::is_null(entry, row)) {
+                    return std::unexpected("series '" + *name + "' has a null");
+                }
+            }
+            series->insert_or_assign(*name, *entry.column);
+            continue;
+        }
+        OwnedPyObject const repr(PyObject_Repr(value));
+        const char* utf8 = repr ? PyUnicode_AsUTF8(repr.get()) : nullptr;
+        return std::unexpected("scalar '" + *name + "': unsupported Python scalar type " +
+                               std::string(utf8 != nullptr ? utf8 : "<unprintable>"));
+    }
+    return registry;
 }
 
 /// `declared`, when given, receives what each table's Arrow schema declares,
@@ -2004,89 +2023,6 @@ PyObject* py_bind_string_replace(PyObject* /*self*/, PyObject* params) {
                                                    .validity = std::move(validity)};
             },
             kNativeStringCapsule);
-    } catch (const std::exception& error) {
-        return set_python_error_from_message(PyExc_RuntimeError, error.what());
-    }
-}
-
-/// Bind an immutable set once. Each worker probes its own range without the GIL.
-template <class T>
-auto membership_function(const ibex::Column<T>& haystack) -> ibex::runtime::ExternColumnFn {
-    constexpr bool text = std::is_same_v<T, ibex::Categorical> || std::is_same_v<T, std::string>;
-    auto const key = [](auto value) {
-        if constexpr (std::is_same_v<T, double>) {
-            // Polars treats all NaNs as equal and both signed zeros as equal.
-            return std::bit_cast<std::uint64_t>(std::isnan(value)
-                                                    ? std::numeric_limits<double>::quiet_NaN()
-                                                : value == 0 ? 0.0
-                                                             : value);
-        } else {
-            return value;
-        }
-    };
-    using Keys = std::conditional_t<
-        text, robin_hood::unordered_set<std::string, ibex::detail::StringHash, std::equal_to<>>,
-        robin_hood::unordered_set<decltype(key(haystack[0]))>>;
-    auto const keys = std::make_shared<Keys>();
-    keys->reserve(haystack.size());
-    for (std::size_t row = 0; row < haystack.size(); ++row) {
-        keys->emplace(key(haystack[row]));
-    }
-    return
-        [keys, key](const ibex::runtime::ExternArgs& args,
-                    std::size_t rows) -> std::expected<ibex::runtime::ExternColumn, std::string> {
-            // A Series<String> extern argument arrives as ordinary strings even
-            // when the input table stores dictionary codes.
-            using Needle = std::conditional_t<text, std::string, T>;
-            const auto column = args.column_as<Needle>(0);
-            if (args.size() != 1 || !column || (*column)->size() != rows) {
-                return std::unexpected(
-                    "membership operand has a different type or length from its declaration");
-            }
-            ibex::Column<bool> result;
-            result.reserve(rows);
-            for (std::size_t row = 0; row < rows; ++row) {
-                result.push_back(keys->contains(key((**column)[row])));
-            }
-            const auto* validity = args.column_validity(0);
-            return ibex::runtime::ExternColumn{
-                .column = std::move(result),
-                .validity = validity ? std::optional(*validity) : std::nullopt};
-        };
-}
-
-PyObject* py_bind_membership(PyObject* /*self*/, PyObject* object) {
-    try {
-        auto table = build_runtime_table_from_python(object);
-        if (!table || table->columns.size() != 1) {
-            return set_python_error_from_message(
-                PyExc_ValueError, table ? "membership requires a single column" : table.error());
-        }
-        const auto& entry = table->columns.front();
-        if (entry.validity) {
-            for (std::size_t row = 0; row < table->rows(); ++row) {
-                if (ibex::runtime::is_null(entry, row)) {
-                    return set_python_error_from_message(PyExc_ValueError,
-                                                         "membership keys must be non-null");
-                }
-            }
-        }
-        auto fn = std::visit(
-            [](const auto& col) -> ibex::runtime::ExternColumnFn {
-                using Col = std::decay_t<decltype(col)>;
-                if constexpr (std::is_same_v<Col, ibex::Column<ibex::Decimal>> ||
-                              std::is_same_v<Col, ibex::Column<bool>>) {
-                    return {};
-                } else {
-                    return membership_function(col);
-                }
-            },
-            *entry.column);
-        if (!fn) {
-            return set_python_error_from_message(PyExc_ValueError,
-                                                 "unsupported membership key type");
-        }
-        return native_column_capsule(std::move(fn), kNativePredicateCapsule);
     } catch (const std::exception& error) {
         return set_python_error_from_message(PyExc_RuntimeError, error.what());
     }
@@ -2768,7 +2704,8 @@ PyObject* py_execute_pipeline(PyObject* /*self*/, PyObject* args, PyObject* kwar
     if (!tables.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, tables.error());
     }
-    auto scalars = build_scalar_registry_from_python(scalars_obj);
+    ibex::repl::SeriesRegistry series;
+    auto scalars = build_scalar_registry_from_python(scalars_obj, &series);
     if (!scalars.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, scalars.error());
     }
@@ -2785,6 +2722,7 @@ PyObject* py_execute_pipeline(PyObject* /*self*/, PyObject* args, PyObject* kwar
         options.tables = std::move(*tables);
         options.declared = std::move(declared);
         options.scalars = std::move(*scalars);
+        options.series = std::move(series);
         options.render = false;
         options.plan_table_expressions = true;
         auto executed =
@@ -2845,7 +2783,8 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
     if (!tables.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, tables.error());
     }
-    auto scalars = build_scalar_registry_from_python(scalars_obj);
+    ibex::repl::SeriesRegistry series;
+    auto scalars = build_scalar_registry_from_python(scalars_obj, &series);
     if (!scalars.has_value()) {
         return set_python_error_from_message(PyExc_RuntimeError, scalars.error());
     }
@@ -2875,6 +2814,7 @@ PyObject* py_execute_pipeline_stream(PyObject* /*self*/, PyObject* args, PyObjec
         options.tables = std::move(*tables);
         options.declared = std::move(declared);
         options.scalars = std::move(*scalars);
+        options.series = std::move(series);
         options.render = false;
         options.plan_table_expressions = true;
         options.chunk_sink =
@@ -2981,7 +2921,8 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
     if (!tables) {
         return set_python_error_from_message(PyExc_RuntimeError, tables.error());
     }
-    auto scalars = build_scalar_registry_from_python(scalars_obj);
+    ibex::repl::SeriesRegistry series;
+    auto scalars = build_scalar_registry_from_python(scalars_obj, &series);
     if (!scalars) {
         return set_python_error_from_message(PyExc_RuntimeError, scalars.error());
     }
@@ -3000,6 +2941,7 @@ PyObject* py_execute_pipeline_parquet(PyObject* /*self*/, PyObject* args, PyObje
         options.tables = std::move(*tables);
         options.declared = std::move(declared);
         options.scalars = std::move(*scalars);
+        options.series = std::move(series);
         options.render = false;
         options.plan_table_expressions = true;
         options.chunk_sink = [&](ibex::runtime::Table chunk) -> std::expected<void, std::string> {
@@ -3157,24 +3099,30 @@ PyObject* py_polars_regex(PyObject* /*self*/, PyObject* params) {
     if (!PyArg_ParseTuple(params, "s#p", &data, &size, &allow_casefold))
         return nullptr;
     try {
-        auto pattern = ibex::python::polars_regex({data, static_cast<std::size_t>(size)}, allow_casefold != 0);
+        auto pattern =
+            ibex::python::polars_regex({data, static_cast<std::size_t>(size)}, allow_casefold != 0);
         if (!pattern)
             return set_python_error_from_message(PyExc_NotImplementedError, pattern.error());
         if (!ibex::runtime::compile_regex(*pattern))
-            return set_python_error_from_message(PyExc_NotImplementedError, "regular-expression pattern rejected by RE2");
-        return PyUnicode_FromStringAndSize(pattern->data(), static_cast<Py_ssize_t>(pattern->size()));
+            return set_python_error_from_message(PyExc_NotImplementedError,
+                                                 "regular-expression pattern rejected by RE2");
+        return PyUnicode_FromStringAndSize(pattern->data(),
+                                           static_cast<Py_ssize_t>(pattern->size()));
     } catch (const std::exception& error) {
         return set_python_error_from_message(PyExc_RuntimeError, error.what());
     }
 }
 
 PyMethodDef kModuleMethods[] = {
-    {"accepts_regex", py_accepts_regex, METH_O, "Check whether the native RE2 runtime accepts a pattern."},
+    {"accepts_regex", py_accepts_regex, METH_O,
+     "Check whether the native RE2 runtime accepts a pattern."},
     {"bind_time_bucket", py_bind_time_bucket, METH_VARARGS, "Bind fixed timestamp buckets."},
     {"bind_temporal_arithmetic", py_bind_temporal_arithmetic, METH_VARARGS,
      "Bind temporal arithmetic in the given unit."},
-    {"bind_string_to_integer", py_bind_string_to_integer, METH_VARARGS, "Bind integer parsing for a string column."},
-    {"bind_regex_search", py_bind_regex_search, METH_VARARGS, "Bind a per-row string search or extract."},
+    {"bind_string_to_integer", py_bind_string_to_integer, METH_VARARGS,
+     "Bind integer parsing for a string column."},
+    {"bind_regex_search", py_bind_regex_search, METH_VARARGS,
+     "Bind a per-row string search or extract."},
     {"polars_regex", py_polars_regex, METH_VARARGS, "Translate a portable Polars regex to RE2."},
     {.ml_name = "left_row_mask",
      .ml_meth = py_left_row_mask,
@@ -3186,10 +3134,6 @@ PyMethodDef kModuleMethods[] = {
      .ml_meth = py_bind_string_replace,
      .ml_flags = METH_VARARGS,
      .ml_doc = "Prepare a literal string replacement."},
-    {.ml_name = "bind_membership",
-     .ml_meth = py_bind_membership,
-     .ml_flags = METH_O,
-     .ml_doc = "Prepare a native literal membership predicate."},
     {.ml_name = "bind_table",
      .ml_meth = py_bind_table,
      .ml_flags = METH_O,

@@ -727,6 +727,19 @@ def check_udfs() -> None:
                      session, "t[update { p = __ibex_udf_9(x) }];", tables={"t": table},
                      udfs={"__ibex_udf_9": (scaled, "Float64")}))
 
+    # A one-column Arrow table among the scalars is a Series.
+    listed = pa.table({"k": [1, 2, 3], "s": ["a", "b", None]})
+    for name, keys in (("k", [1, 3, 9]), ("s", ["a", "z"])):
+        out = ibex_pyarrow.execute_pipeline(
+            f"t[select {{ m = is_in({name}, ^keys) }}];", tables={"t": listed},
+            scalars={"keys": pa.table({"value": keys})})
+        assert out.to_pydict() == {"m": [None if v is None else v in keys
+                                         for v in listed[name].to_pylist()]}
+    for keys, message in ((pa.table({"value": [1, None]}), "has a null"),
+                          (pa.table({"a": [1], "b": [2]}), "must have one column")):
+        expect_error(RuntimeError, message, lambda keys=keys: ibex_pyarrow.execute_pipeline(
+            "t[filter is_in(k, ^keys)];", tables={"t": listed}, scalars={"keys": keys}))
+
     # The query runs with the GIL released: a Python thread keeps its pace
     # while a long native query runs (about 0.9 of its idle rate; held, it
     # managed under 0.1). With the GIL held, a UDF called on an engine worker

@@ -261,8 +261,7 @@ numeric inequality joins with a provably singleton input, filtered distinct
 counts over integer/Boolean/string values, Unicode string slices with literal
 offsets and nonnegative literal lengths,
 column-key grouping and sorting. `is_in` takes a literal list, or an imploded
-Series, of up to 65,536 values. Same-type integer, floating-point, string
-and date haystacks with at least 16,384 distinct non-null values bind as a single native set. Temporal membership uses exact
+Series, of any length, passed to Ibex as one list. Temporal membership uses exact
 nanoseconds when the visitor exposes them, and Decimal comparisons preserve scale.
 A direct filter or single-column membership projection can also probe another
 scalar column of the same supported type using `is_in(col.implode())`.

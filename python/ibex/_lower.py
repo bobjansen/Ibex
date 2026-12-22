@@ -3,8 +3,6 @@
 """Render one complete pipeline; captured values never become source text."""
 
 
-from datetime import date
-
 import pyarrow as pa
 
 from ._expr import Expr, _identifier, _REDUCTIONS
@@ -357,40 +355,20 @@ def lower(frame, *, validate=False, result_schema=None, widen_numeric_inputs=Fal
         if op in ("pmin", "pmax", "floordiv", "floormod"):
             return f"{op}(" + ", ".join(render(arg) for arg in args) + ")"
         if op == "in_list":
-            child, values, decimal_type = args
+            child, values = args
             needle = render(child)
             dtype = current_types.get(id(child))
-            # Direct comparisons keep the engine's range-native scan filter.
-            # Above this crossover the cost of parsing the tree dominated
-            # even on a five-million-row input in the release measurements.
-            if len(values) >= 16384 and child._row_reference and not child._aggregate:
-                key_type = {pa.int64(): int, pa.float64(): float, pa.date32(): date,
-                            pa.string(): str, pa.large_string(): str}.get(dtype)
-                if key_type and all(type(member) is key_type for member in values):
-                    from ._udf import argument_type
-                    name = f"__ibex_udf_membership_{len(udfs)}"
-                    udf_declarations[name] = (
-                        f'extern fn {name}(x: Series<{argument_type(dtype)}>) -> Series<Bool> from "";\n')
-                    if state["validate_only"]:
-                        udfs[name] = None
-                    else:
-                        import ibex_pyarrow
-                        arrow_type = pa.string() if dtype == pa.large_string() else dtype
-                        keys = pa.table({"value": pa.array(values, type=arrow_type)})
-                        udfs[name] = (ibex_pyarrow.bind_membership(keys), "Bool", True)
-                    return f"{name}({needle})"
-            floating = (current_types.get(id(child)) == pa.float64()
-                        or (not current_types and isinstance(values[0], float)))
-            if decimal_type:
-                precision, scale = decimal_type
-                leaves = [f"({needle} == Decimal({bind(format(v, 'f'))}, {precision}, {scale}))" for v in values]
-            else:
-                leaves = [(f"__ibex_nan_high_eq({needle}, {bind(v)})" if floating else f"({needle} == {bind(v)})")
-                          for v in values]
-            while len(leaves) > 1:
-                leaves = [f"({leaves[i]} || {leaves[i + 1]})" if i + 1 < len(leaves) else leaves[i]
-                          for i in range(0, len(leaves), 2)]
-            return leaves[0]
+            floating = dtype == pa.float64() or (not current_types and pa.types.is_floating(values.type))
+            if len(values) == 1:
+                # A comparison, which a scan can answer from its statistics.
+                value = values[0].as_py()
+                if pa.types.is_decimal(values.type):
+                    value = f"Decimal({bind(format(value, 'f'))}, {values.type.precision}, {values.type.scale})"
+                else:
+                    value = bind(value)
+                return f"__ibex_nan_high_eq({needle}, {value})" if floating else f"({needle} == {value})"
+            keys = bind(pa.table({"value": values}))
+            return f"{'__ibex_nan_high_in' if floating else 'is_in'}({needle}, {keys})"
         if op == "is_nan":
             return f"is_nan({render(args[0])})"
         if op == "is_null":

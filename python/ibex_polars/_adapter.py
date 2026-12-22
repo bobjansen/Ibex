@@ -16,7 +16,7 @@ import re
 import string
 import warnings
 from collections import Counter
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -94,9 +94,6 @@ def _select_columns(frame, names):
         return frame.select(names)
     return frame._append("select", (ibex.lit(0).alias("_ibex_height"),))
 
-
-# Maximum number of elements in a literal is_in haystack.
-_MAX_MEMBERSHIP_VALUES = 65536
 
 # Top-level Parquet column types Ibex's reader cannot open a file with, even
 # when the query reads none of those columns.
@@ -1391,43 +1388,38 @@ class Adapter:
         members = collection.value
         if members is None:
             raise NotImplementedError("membership requires a non-null literal list")
-        if not isinstance(members, list):
+        scalar_types = (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64, pl.Boolean, pl.String, pl.Categorical, pl.Date)
+        same_type = needle.base_type() == inner.base_type()
+        temporal = same_type and is_temporal(inner)
+        if not (temporal or same_type and inner.base_type() == pl.Decimal or
+                needle.base_type() in scalar_types and inner.base_type() in (*scalar_types, pl.Enum, pl.Null)):
+            raise NotImplementedError(f"membership of {needle} in this haystack is not supported yet")
+        if isinstance(members, list):
+            if temporal and (inner == pl.Time or inner.time_unit == "ns"):
+                raise NotImplementedError("membership requires exact temporal literal values")
+            series = pl.Series(members, dtype=inner)
+        else:
             # The visitor exposes an imploded Series as a one-row List Series.
             series = pl.Series._from_pyseries(members)
             if len(series) != 1 or series.null_count():
                 raise NotImplementedError("membership requires a single non-null list")
             series = series[0]
-            if is_temporal(inner) and inner.base_type() == needle.base_type():
-                # Convert before Python datetime/time truncate sub-microsecond ticks.
-                members = prepare_column(series.to_arrow()).to_pylist()
-            else:
-                members = series.to_list()
-        elif is_temporal(inner) and inner.base_type() == needle.base_type():
-            if inner == pl.Time or inner.time_unit == "ns":
-                raise NotImplementedError("membership requires exact temporal literal values")
-            members = prepare_column(pl.Series(members, dtype=inner).to_arrow()).to_pylist()
-        if len(members) > _MAX_MEMBERSHIP_VALUES:
-            raise NotImplementedError(
-                f"membership requires a literal list of at most {_MAX_MEMBERSHIP_VALUES} scalar values")
-        decimal = needle.base_type() == inner.base_type() == pl.Decimal
-        temporal = is_temporal(needle) and needle.base_type() == inner.base_type()
-        plain = (Decimal,) if decimal else (bool, int, float, str, date)
-        scalar_types = (*_INTEGER_LAYOUTS, pl.Float32, pl.Float64, pl.Boolean, pl.String, pl.Categorical, pl.Date)
-        if ((not (decimal or temporal) and needle.base_type() not in scalar_types)
-                or any(m is not None and (not isinstance(m, plain) or isinstance(m, datetime))
-                       for m in members)):
-            raise NotImplementedError(f"membership of {needle} in this haystack is not supported yet")
+        values = series.drop_nulls().to_arrow()
+        if temporal:
+            values = prepare_column(values)
+        elif inner.base_type() in _INTEGER_LAYOUTS:
+            values = values.cast(pa.int64())
+        elif inner.base_type() in (pl.String, pl.Categorical, pl.Enum):
+            values = values.cast(pa.string())
         child = self.expression(value.input[0])
-        values = tuple(dict.fromkeys(m for m in members if m is not None))
-        decimal_type = (inner.precision, inner.scale) if decimal else None
-        present = Expr("in_list", (child, values, decimal_type)) if values else None
+        present = Expr("in_list", (child, values)) if len(values) else None
         nulls_equal = value.function_data[1]
         if type(nulls_equal) is not bool:
             raise NotImplementedError("unsupported membership null policy")
-        on_null = (ibex.lit(None in members) if nulls_equal
+        on_null = (ibex.lit(series.null_count() > 0) if nulls_equal
                    else Expr("typed_null", (ibex.lit(False),)))
-        # Equality already propagates null. Keeping the comparison tree
-        # bare also lets the engine recognize a scan membership filter.
+        # Membership already propagates null. Keeping it bare also lets the
+        # engine recognize a scan membership filter.
         if present is not None and not nulls_equal:
             expr = present
         else:

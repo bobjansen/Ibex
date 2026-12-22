@@ -417,7 +417,9 @@ ibex_compile_plan <- function(x, redact = FALSE, observe = NULL) {
         bindings <- head(setdiff(candidates, occupied), length(ids))
     }
     bound <- stats::setNames(scalars, bindings)
-    code <- ibex_render_steps(x, stats::setNames(bindings, ids), redact, observe, bound)
+    # An environment, which finds each of many names at once.
+    captures <- list2env(as.list(stats::setNames(bindings, ids)), parent = emptyenv())
+    code <- ibex_render_steps(x, captures, redact, observe, bound)
     list(code = code, scalars = bound)
 }
 
@@ -844,6 +846,15 @@ ibex_capture_scalar <- function(state, value, expr) {
     # R's plain `NA` is logical, and takes the type of whatever it meets.
     if (missing && type == "Bool") result$plain_na <- TRUE
     result
+}
+
+# The code of `values`, a vector without missing ones, as one Ibex Series. The
+# class tells the bridge so.
+ibex_capture_series <- function(state, values) {
+    ibex_dplyr_state$capture_id <- ibex_dplyr_state$capture_id + 1
+    id <- as.character(ibex_dplyr_state$capture_id)
+    state$scalars[[id]] <- structure(list(values), class = "ibex_series")
+    list(kind = "capture", id = id, r_class = class(values)[[1]])
 }
 
 # `value`, or for a plain NA the NA of `type`.
@@ -1474,10 +1485,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             logical_values <- c(FALSE, TRUE)
             present <- logical_values[logical_values %in% present]
         }
-        comparisons <- lapply(as.list(present), function(element) {
-            candidate <- ibex_capture_scalar(state, element, expr[[3]])
-            ibex_fragment("(", value$code, " == ", candidate$code, ")")
-        })
+        comparisons <- if (length(present)) {
+            list(ibex_call("is_in", list(value$code, ibex_capture_series(state, unique(present)))))
+        } else {
+            list()
+        }
         if (value$type == "Float64" && any(nan_candidates)) {
             comparisons <- c(comparisons, list(ibex_call("is_nan", list(value$code))))
         }

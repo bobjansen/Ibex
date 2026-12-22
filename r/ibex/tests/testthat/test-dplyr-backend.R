@@ -1776,3 +1776,29 @@ test_that("computed group keys are evaluated on the whole input in sequence", {
     expect_equal(dplyr::group_by(replay, bucket = as.factor(x)),
                  dplyr::group_by(input, bucket = as.factor(x)))
 })
+
+test_that("%in% takes a long list", {
+    n <- 1000L
+    df <- data.frame(i = seq_len(n), x = as.double(seq_len(n)), s = paste0("k", seq_len(n)),
+                     d = as.Date("2000-01-01") + seq_len(n))
+    df$f <- factor(df$s)
+    df$i[3] <- NA
+    df$x[4:5] <- c(NA, NaN)
+    df$d[6] <- NA
+    lazy <- ibex_tbl(df, fallback = "error")
+    pick <- c(seq(2L, 20000L, by = 2L), NA)
+    for (name in names(df)) {
+        x <- as.name(name)
+        wanted <- if (name %in% c("s", "f")) paste0("k", pick) else if (name == "d") as.Date("2000-01-01") + pick else pick
+        same <- function(verbs) {
+            expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), verbs(df), ignore_attr = TRUE)
+        }
+        same(function(t) dplyr::filter(t, (!!x) %in% wanted))
+        same(function(t) dplyr::filter(t, !((!!x) %in% wanted) | i == 8L))
+        same(function(t) dplyr::mutate(t, a = (!!x) %in% wanted))
+        # The list is passed as it is, not written out in the query.
+        plan <- ibex_compile_plan(dplyr::filter(lazy, (!!x) %in% wanted))
+        expect_length(plan$scalars, 1L)
+        expect_lt(nchar(plan$code), 200L)
+    }
+})

@@ -81,15 +81,23 @@ struct Evaluated {
     std::optional<ibex::runtime::ScalarValue> scalar;
 };
 
+/// The values one call passes besides its tables, by the name the query gives
+/// them: length-one ones, and whole vectors.
+struct CapturedValues {
+    ibex::runtime::ScalarRegistry scalars;
+    ibex::repl::SeriesRegistry series;
+};
+
 /// Runs `source` in `session` with this call's own tables and scalars. What
 /// the script prints reaches the R console; the result is the last value it
 /// produced.
 auto run_in_session(RSession& session, const std::string& source,
-                    ibex::runtime::TableRegistry tables, ibex::runtime::ScalarRegistry scalars)
+                    ibex::runtime::TableRegistry tables, CapturedValues captured)
     -> std::expected<Evaluated, std::string> {
     ibex::repl::ReplSession::ExecuteOptions options;
     options.tables = std::move(tables);
-    options.scalars = std::move(scalars);
+    options.scalars = std::move(captured.scalars);
+    options.series = std::move(captured.series);
     options.render = false;
     auto result = session.repl->execute(source, std::move(options));
     if (!result.output.empty()) {
@@ -257,31 +265,6 @@ auto build_scalar_from_r(SEXP value, const std::string& name)
         default:
             return std::unexpected("scalar '" + name + "' has unsupported R type");
     }
-}
-
-auto build_scalar_registry_from_r(SEXP scalars_sexp)
-    -> std::expected<ibex::runtime::ScalarRegistry, std::string> {
-    ibex::runtime::ScalarRegistry registry;
-    if (scalars_sexp == R_NilValue) {
-        return registry;
-    }
-    if (TYPEOF(scalars_sexp) != VECSXP) {
-        return std::unexpected("'scalars' must be a named list");
-    }
-
-    SEXP names = Rf_getAttrib(scalars_sexp, R_NamesSymbol);
-    for (R_xlen_t i = 0; i < XLENGTH(scalars_sexp); ++i) {
-        auto name = named_list_name(names, i, "'scalars'");
-        if (!name.has_value()) {
-            return std::unexpected(name.error());
-        }
-        auto scalar = build_scalar_from_r(VECTOR_ELT(scalars_sexp, i), *name);
-        if (!scalar.has_value()) {
-            return std::unexpected(scalar.error());
-        }
-        registry.insert_or_assign(*name, std::move(*scalar));
-    }
-    return registry;
 }
 
 template <typename T, typename PushFn>
@@ -677,6 +660,45 @@ auto build_runtime_table_from_r(SEXP table_obj)
     return table;
 }
 
+/// `scalars_sexp`: a named list of length-one values, and of vectors that the
+/// class `ibex_series` wraps.
+auto build_captured_values_from_r(SEXP scalars_sexp) -> std::expected<CapturedValues, std::string> {
+    CapturedValues captured;
+    if (scalars_sexp == R_NilValue) {
+        return captured;
+    }
+    if (TYPEOF(scalars_sexp) != VECSXP) {
+        return std::unexpected("'scalars' must be a named list");
+    }
+
+    SEXP names = Rf_getAttrib(scalars_sexp, R_NamesSymbol);
+    for (R_xlen_t i = 0; i < XLENGTH(scalars_sexp); ++i) {
+        auto name = named_list_name(names, i, "'scalars'");
+        if (!name.has_value()) {
+            return std::unexpected(name.error());
+        }
+        SEXP value = VECTOR_ELT(scalars_sexp, i);
+        if (Rf_inherits(value, "ibex_series")) {
+            auto column = build_column_from_r_vector(*name, VECTOR_ELT(value, 0),
+                                                     /*encode_strings=*/false);
+            if (!column.has_value()) {
+                return std::unexpected(column.error());
+            }
+            if (column->second.has_value()) {
+                return std::unexpected("series '" + *name + "' has a missing value");
+            }
+            captured.series.insert_or_assign(*name, std::move(column->first));
+            continue;
+        }
+        auto scalar = build_scalar_from_r(value, *name);
+        if (!scalar.has_value()) {
+            return std::unexpected(scalar.error());
+        }
+        captured.scalars.insert_or_assign(*name, std::move(*scalar));
+    }
+    return captured;
+}
+
 auto build_table_registry_from_r(SEXP tables_sexp)
     -> std::expected<ibex::runtime::TableRegistry, std::string> {
     ibex::runtime::TableRegistry registry;
@@ -963,7 +985,7 @@ namespace {
 /// R, converted; raises an R error on a bad argument.
 struct CallInputs {
     ibex::runtime::TableRegistry tables;
-    ibex::runtime::ScalarRegistry scalars;
+    CapturedValues captured;
 };
 
 auto call_inputs(SEXP tables_sexp, SEXP scalars_sexp) -> CallInputs {
@@ -971,11 +993,11 @@ auto call_inputs(SEXP tables_sexp, SEXP scalars_sexp) -> CallInputs {
     if (!tables.has_value()) {
         Rf_error("%s", make_error("table import error", tables.error()).c_str());
     }
-    auto scalars = build_scalar_registry_from_r(scalars_sexp);
-    if (!scalars.has_value()) {
-        Rf_error("%s", make_error("scalar import error", scalars.error()).c_str());
+    auto captured = build_captured_values_from_r(scalars_sexp);
+    if (!captured.has_value()) {
+        Rf_error("%s", make_error("scalar import error", captured.error()).c_str());
     }
-    return CallInputs{.tables = std::move(*tables), .scalars = std::move(*scalars)};
+    return CallInputs{.tables = std::move(*tables), .captured = std::move(*captured)};
 }
 
 auto source_text(SEXP text_sexp, bool is_path) -> std::string {
@@ -1090,7 +1112,7 @@ auto eval_once(SEXP text_sexp, bool is_path, SEXP plugin_paths_sexp, SEXP tables
     auto inputs = call_inputs(tables_sexp, scalars_sexp);
     auto session = make_session(std::move(*plugin_paths));
     return result_payload(
-        run_in_session(*session, source, std::move(inputs.tables), std::move(inputs.scalars)));
+        run_in_session(*session, source, std::move(inputs.tables), std::move(inputs.captured)));
 }
 
 auto eval_in_session(SEXP session_sexp, SEXP text_sexp, bool is_path, SEXP tables_sexp,
@@ -1102,7 +1124,7 @@ auto eval_in_session(SEXP session_sexp, SEXP text_sexp, bool is_path, SEXP table
     auto source = source_text(text_sexp, is_path);
     auto inputs = call_inputs(tables_sexp, scalars_sexp);
     return result_payload(
-        run_in_session(**session, source, std::move(inputs.tables), std::move(inputs.scalars)));
+        run_in_session(**session, source, std::move(inputs.tables), std::move(inputs.captured)));
 }
 
 }  // namespace
@@ -1398,12 +1420,12 @@ extern "C" SEXP ibex_c_session_infer_schema(SEXP session_sexp, SEXP query_sexp, 
 
     // Scalars captured from the R environment (`.env$cutoff`) are supplied at
     // eval time, not bound in the session, so the caller passes them here too.
-    const auto scalars = build_scalar_registry_from_r(scalars_sexp);
-    if (!scalars.has_value()) {
+    const auto captured = build_captured_values_from_r(scalars_sexp);
+    if (!captured.has_value()) {
         return R_NilValue;
     }
 
-    const auto schema = (*session)->repl->infer_schema(*query, *scalars);
+    const auto schema = (*session)->repl->infer_schema(*query, captured->scalars, captured->series);
     if (!schema.has_value()) {
         return R_NilValue;
     }

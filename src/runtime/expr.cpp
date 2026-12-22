@@ -3327,6 +3327,52 @@ auto expr_calls_extern(const ir::Expr& expr, const ExternRegistry* externs) -> b
         expr.node);
 }
 
+/// The column metadata (time zone) of a Timestamp expression that takes its
+/// values from its arguments unchanged. The first argument that is a column
+/// decides, as it does for an eager `coalesce`; a literal or scalar has no zone
+/// to state. Nullopt when no argument states one.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto infer_timestamp_meta(const ir::Expr& expr, const Table& input) -> std::optional<ColumnMeta> {
+    if (const auto* col = std::get_if<ir::ColumnRef>(&expr.node)) {
+        const auto* source = col->lexical ? nullptr : input.find(col->name);
+        const auto* stamps = source != nullptr ? std::get_if<Column<Timestamp>>(source) : nullptr;
+        return stamps != nullptr ? std::optional{stamps->meta()} : std::nullopt;
+    }
+    if (const auto* bin = std::get_if<ir::BinaryExpr>(&expr.node)) {
+        // A moved timestamp: `t + 5m`, `5m + t`.
+        const auto left = infer_timestamp_meta(*bin->left, input);
+        return left.has_value() ? left : infer_timestamp_meta(*bin->right, input);
+    }
+    const auto* call = std::get_if<ir::CallExpr>(&expr.node);
+    if (call == nullptr) {
+        return std::nullopt;
+    }
+    if (call->callee == "window_start" || call->callee == "window_end") {
+        // A window's bounds are instants in the time index's zone.
+        return input.time_index().has_value()
+                   ? infer_timestamp_meta(
+                         ir::Expr{.node = ir::ColumnRef{.name = *input.time_index()}}, input)
+                   : std::nullopt;
+    }
+    const bool is_case = call->callee == "__case";
+    static constexpr std::array<std::string_view, 13> kKeepsValues{
+        "coalesce",    "fill_null",     "fill_forward", "fill_backward", "pmin",
+        "pmax",        "lag",           "lead",         "rep",           "rolling_min",
+        "rolling_max", "rolling_first", "rolling_last"};
+    if (!is_case && !std::ranges::contains(kKeepsValues, call->callee)) {
+        return std::nullopt;
+    }
+    for (std::size_t i = 0; i < call->args.size(); ++i) {
+        if (is_case && i + 1 < call->args.size() && i % 2 == 0) {
+            continue;  // a condition, not a value arm
+        }
+        if (auto meta = infer_timestamp_meta(*call->args[i], input)) {
+            return meta;
+        }
+    }
+    return std::nullopt;
+}
+
 namespace {
 
 // An empty column of the field's static type.
@@ -3345,8 +3391,11 @@ auto typed_column_for(ExprType type, const ir::Expr& expr, const Table& input,
             return Column<Categorical>{};
         case ExprType::Date:
             return Column<Date>{};
-        case ExprType::Timestamp:
-            return Column<Timestamp>{};
+        case ExprType::Timestamp: {
+            Column<Timestamp> stamps;
+            stamps.set_meta(infer_timestamp_meta(expr, input).value_or(ColumnMeta{}));
+            return stamps;
+        }
         case ExprType::Decimal: {
             auto decimal = infer_decimal_type(expr, input, scalars);
             if (!decimal) {
@@ -5706,6 +5755,9 @@ auto eval_fill_forward(const ir::CallExpr& call, const Table& input, const Execu
             using ColT = std::decay_t<decltype(col)>;
             using T = ColT::value_type;
             ColT result;
+            // As in `fill_null`: a filled Decimal keeps its scale, a Timestamp
+            // its zone.
+            result.set_meta(col.meta());
             ColumnAppender<ColT> out(result, rows);
             std::optional<ValidityBitmap> out_validity;
 
@@ -5827,6 +5879,7 @@ auto eval_fill_backward(const ir::CallExpr& call, const Table& input, const Exec
                 // One right-to-left pass straight into the output, with the
                 // storage resolved once; see eval_fill_forward.
                 ColT result;
+                result.set_meta(col.meta());
                 ColumnAppender<ColT> out(result, rows);
                 T* const dst = out.data();
                 const std::uint8_t* const bits = validity.buffer_data();
@@ -5900,6 +5953,7 @@ auto eval_fill_backward(const ir::CallExpr& call, const Table& input, const Exec
                 }
                 // Build the output column, resolving its storage once.
                 ColT result;
+                result.set_meta(col.meta());
                 ColumnAppender<ColT> out(result, rows);
                 for (std::size_t i = 0; i < rows; ++i) {
                     out.push(vals[i]);
@@ -6424,6 +6478,7 @@ auto apply_rep_func(const ir::CallExpr& call, const Table& input, std::size_t ro
                 // pattern_len = src_len * each * times (the logical full sequence)
                 const std::size_t pattern_len = src_len * n_each * n_times;
                 ColT result;
+                result.set_meta(col.meta());
                 result.reserve(out_len);
                 for (std::size_t i = 0; i < out_len; ++i) {
                     // Position within the repeating pattern (cycled via %)

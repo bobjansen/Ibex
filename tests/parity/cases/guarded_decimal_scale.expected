@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { x = [decimal"1.5625", decimal"6.2500", decimal"3.7500", null], g = [1, 1, 2, 2], y = [decimal"1.25", decimal"2.50", null, null] };

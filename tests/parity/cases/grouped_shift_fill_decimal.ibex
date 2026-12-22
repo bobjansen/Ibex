@@ -1,0 +1,3 @@
+// Grouped shifts, fills and rolling kernels keep a Decimal's scale.
+let t = Table { x = [decimal"1.25", decimal"2.50", decimal"3.75", null], g = [1, 1, 2, 2] };
+t[update { a = lag(x, 1, default = null), b = fill_forward(x), c = fill_backward(x), d = rolling_max(x, 2, default = null) }, by g];

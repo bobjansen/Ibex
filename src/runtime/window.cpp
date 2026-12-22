@@ -571,6 +571,7 @@ auto window_bound_column(const Table& table, ir::Duration duration, bool aligned
 
     if (const auto* ts = std::get_if<Column<Timestamp>>(tcv)) {
         Column<Timestamp> out;
+        out.set_meta(ts->meta());  // a bound is an instant in the index's zone
         out.resize(rows);
         for (std::size_t i = 0; i < rows; ++i) {
             out[i] = Timestamp{bound((*ts)[i].nanos, dur)};
@@ -1621,9 +1622,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                     return std::unexpected(call.callee + ": categorical columns are not supported");
                 } else {
                     ColT result;
-                    if constexpr (std::is_same_v<ColT, Column<Decimal>>) {
-                        result.set_meta(col.meta());
-                    }
+                    result.set_meta(col.meta());  // a Decimal's scale, a Timestamp's zone
                     std::optional<ValidityBitmap> out_valid;
                     if constexpr (!std::is_same_v<ColT, Column<std::string>>) {
                         result.resize(rows);
@@ -1664,9 +1663,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
             } else {
                 using T = ColT::value_type;
                 ColT result;
-                if constexpr (std::is_same_v<ColT, Column<Decimal>>) {
-                    result.set_meta(col.meta());
-                }
+                result.set_meta(col.meta());  // a Decimal's scale, a Timestamp's zone
                 // Unlike the other rolling kernels this one also instantiates for
                 // Date/Timestamp/bool, which have no uninitialised resize.
                 if constexpr (requires { result.resize_for_overwrite(rows); }) {

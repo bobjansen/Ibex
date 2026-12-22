@@ -1449,6 +1449,13 @@ auto gather_rows(const Table& input, const std::vector<Idx>& idx,
 [[nodiscard]] auto join_keys_provably_int64(const ir::JoinNode& join,
                                             const ir::SourceSchemas& sources = {}) -> bool;
 
+/// The time zone a Timestamp expression takes from its columns: the first
+/// argument that is a column decides, as a literal or scalar states none.
+/// Nullopt when no column states one, or the expression is not known to keep
+/// its arguments' values.
+[[nodiscard]] auto infer_timestamp_meta(const ir::Expr& expr, const Table& input)
+    -> std::optional<ColumnMeta>;
+
 // filter.cpp — vectorized predicate evaluation and filtering.
 //
 // `externs` is the registry an extern call in the predicate runs through, or

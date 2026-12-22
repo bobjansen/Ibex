@@ -11,6 +11,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -532,18 +533,22 @@ auto arith_temporal_as(ir::ArithmeticOp op, const ColumnValue& lhs, std::size_t 
     }
     const T* base = nullptr;
     const std::int64_t* delta = nullptr;
+    ColumnMeta meta;  // a moved timestamp keeps its zone
     const auto* l_int = std::get_if<Column<std::int64_t>>(&lhs);
     const auto* r_int = std::get_if<Column<std::int64_t>>(&rhs);
     if (l_time != nullptr && r_int != nullptr) {
         base = l_time->data() + lhs_off;
         delta = r_int->data() + rhs_off;
+        meta = l_time->meta();
     } else if (add && l_int != nullptr && r_time != nullptr) {
         base = r_time->data() + rhs_off;
         delta = l_int->data() + lhs_off;
+        meta = r_time->meta();
     } else {
         return std::nullopt;
     }
     Column<T> out;
+    out.set_meta(meta);
     out.resize(n);
     T* dst = out.data();
     using Units = std::remove_reference_t<decltype(temporal_units(*dst))>;
@@ -2510,6 +2515,21 @@ auto eval_coalesce_column(const ir::CallExpr& call, const Table& input,
             open = std::move(still_open);
         }
         cols.push_back(std::move(*c));
+    }
+
+    // A first argument that is a scalar states no time zone, so the first later
+    // one that is a column does.
+    if (std::holds_alternative<Column<Timestamp>>(deref_col(cols[0])) &&
+        !infer_timestamp_meta(*call.args[0], input).has_value()) {
+        if (auto* owned = std::get_if<ColumnValue>(&cols[0].data); owned != nullptr) {
+            auto& stamps = std::get<Column<Timestamp>>(*owned);
+            for (std::size_t k = 1; k < call.args.size() && !stamps.meta().zone.has_value(); ++k) {
+                if (const auto meta = infer_timestamp_meta(*call.args[k], input)) {
+                    stamps.set_meta(*meta);
+                    break;
+                }
+            }
+        }
     }
 
     // No null in the first argument: the answer is the first argument. A

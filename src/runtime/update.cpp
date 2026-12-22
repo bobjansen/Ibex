@@ -47,6 +47,7 @@
 #include <variant>
 #include <vector>
 
+#include "decimal_ops.hpp"
 #include "execution_scope.hpp"
 #include "float_extrema.hpp"
 #include "interpreter_internal.hpp"
@@ -2500,6 +2501,7 @@ auto grouped_shift_by_rows(const NativeGroupedOrderedCall& ordered, const Column
         [&]<typename T>(
             const Column<T>& values) -> std::pair<ColumnValue, std::optional<ValidityBitmap>> {
         Column<T> result;
+        result.set_meta(values.meta());
         result.resize_for_overwrite(rows);
         ::ibex::detail::NoInitVector<T> widened;  // only for a compact Int64 input
         const T* const in = contiguous_values(values, widened);
@@ -2633,6 +2635,7 @@ auto compute_grouped_ordered_column(const NativeGroupedOrderedCall& ordered,
     std::vector<std::uint8_t> invalid(rows, 0U);
     const auto write = [&]<typename T>(const Column<T>& values) -> ColumnValue {
         Column<T> result;
+        result.set_meta(values.meta());  // a Decimal's scale, a Timestamp's zone
         // Every row is in exactly one CSR group and every kernel below writes
         // every row of its group, so the output needs no zero-fill first.
         result.resize_for_overwrite(rows);
@@ -3949,6 +3952,7 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
                         "window: variable-width result reached fixed-width path");
                 } else if constexpr (std::is_same_v<ColT, Column<bool>>) {
                     ColT out;
+                    out.set_meta(col.meta());
                     out.resize(rows);
                     return ColumnValue{std::move(out)};
                 } else if constexpr (::ibex::detail::overwrite_safe_v<typename ColT::value_type>) {
@@ -3958,10 +3962,12 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
                     // at 5M rows and four computed fields that was ~35ms of
                     // memset, all of it serial.
                     ColT out;
+                    out.set_meta(col.meta());
                     out.resize_for_overwrite(rows);
                     return ColumnValue{std::move(out)};
                 } else {
                     ColT out;
+                    out.set_meta(col.meta());
                     out.resize(rows);
                     return ColumnValue{std::move(out)};
                 }
@@ -4727,6 +4733,47 @@ auto prepare_guarded_write(const Table& output, const std::string& alias, const 
     return GuardedWriteTarget{};
 }
 
+/// Bring the old and new values of a guarded Decimal field to one type, the
+/// narrowest holding both, as the `case { guard => new, else => old }` it stands
+/// for does: raw units are only comparable at one scale. Other types, and a
+/// column the update creates, are left alone.
+auto align_decimal_target(std::shared_ptr<ColumnValue>& old_values,
+                          std::shared_ptr<ColumnValue>& new_values)
+    -> std::expected<void, std::string> {
+    const auto* before =
+        old_values != nullptr ? std::get_if<Column<Decimal>>(old_values.get()) : nullptr;
+    const auto* after = std::get_if<Column<Decimal>>(new_values.get());
+    if (before == nullptr || after == nullptr ||
+        decimal_type_of(*before) == decimal_type_of(*after)) {
+        return {};
+    }
+    const DecimalType unified =
+        decimal::union_type(decimal_type_of(*before), decimal_type_of(*after));
+    const auto align = [&](std::shared_ptr<ColumnValue>& values,
+                           const Column<Decimal>& source) -> std::expected<void, std::string> {
+        const DecimalType type = decimal_type_of(source);
+        if (type == unified) {
+            return {};
+        }
+        Column<Decimal> out = make_decimal_column(unified);
+        out.reserve(source.size());
+        for (const Decimal value : source) {
+            Int128 units = 0;
+            if (!decimal::rescale(value.units, type.scale, unified.scale, units) ||
+                !decimal::fits(units, unified.precision)) {
+                return std::unexpected("guarded update: " + decimal_overflow(unified));
+            }
+            out.push_back(Decimal{units});
+        }
+        values = std::make_shared<ColumnValue>(std::move(out));
+        return {};
+    };
+    if (auto aligned = align(old_values, *before); !aligned) {
+        return aligned;
+    }
+    return align(new_values, *after);
+}
+
 /// The sole metadata landing point for a guarded field. Its target was checked
 /// before the representation-specific merge, which guarantees that the mixed
 /// old/new column is type-stable when it reaches this writer.
@@ -5387,7 +5434,10 @@ auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
                 broadcast_scalar_column(scalar_from_literal(*literal), std::size_t{1});
             auto replacement_values = preserve_categorical_target(
                 old_entry, std::make_shared<ColumnValue>(std::move(replacement)));
-            const auto old_values = promote_integer_target(old_entry->column, replacement_values);
+            auto old_values = promote_integer_target(old_entry->column, replacement_values);
+            if (auto aligned = align_decimal_target(old_values, replacement_values); !aligned) {
+                return std::unexpected(std::move(aligned.error()));
+            }
             auto target = prepare_guarded_write(input, field.alias, *replacement_values);
             if (!target.has_value()) {
                 return std::unexpected(std::move(target.error()));
@@ -5527,7 +5577,8 @@ auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
                 *old_values);
             if (result.has_value()) {
                 Table output = std::move(input);
-                write_guarded_update(output, field.alias, *target, std::move(result->first),
+                write_guarded_update(output, field.alias, *target,
+                                     with_meta_of(std::move(result->first), *old_values),
                                      std::move(result->second));
                 return output;
             }
@@ -5706,6 +5757,9 @@ auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
 
         new_vals = preserve_categorical_target(old_entry, std::move(new_vals));
         old_col = promote_integer_target(old_col, new_vals);
+        if (auto aligned = align_decimal_target(old_col, new_vals); !aligned) {
+            return std::unexpected(std::move(aligned.error()));
+        }
 
         auto target = prepare_guarded_write(output, field.alias, *new_vals);
         if (!target.has_value()) {
@@ -6043,8 +6097,11 @@ auto apply_guarded_update_as(Table input, const ir::UpdateNode& update,
             },
             *new_vals);
 
-        write_guarded_update(output, field.alias, *target, std::move(result_col),
-                             std::move(result_valid));
+        // A column the update edits keeps its time zone; a new one takes its values'.
+        write_guarded_update(
+            output, field.alias, *target,
+            with_meta_of(std::move(result_col), old_col != nullptr ? *old_col : *new_vals),
+            std::move(result_valid));
         if (carrying) {
             if (auto laid =
                     lay_guarded_poison(output, field, made, subset ? &need_matched_idx() : nullptr,
@@ -6386,10 +6443,12 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
                 using ColT = std::decay_t<decltype(col)>;
                 if constexpr (std::is_same_v<ColT, Column<bool>>) {
                     ColT out;
+                    out.set_meta(col.meta());
                     out.resize(rows);
                     return ColumnValue{std::move(out)};
                 } else {
                     ColT out;
+                    out.set_meta(col.meta());
                     out.resize(rows);
                     return ColumnValue{std::move(out)};
                 }

@@ -1,0 +1,4 @@
+// A guarded Decimal assignment brings the old and new values to one scale (it
+// once mixed their raw units: 3.75 read back as 375).
+let t = Table { x = [decimal"1.25", decimal"2.50", decimal"3.75", null], g = [1, 1, 2, 2] };
+t[where g == 1 update { x = x * x, y = x }];

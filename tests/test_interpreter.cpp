@@ -3513,6 +3513,155 @@ TEST_CASE("Timestamp arithmetic counts nanoseconds and takes durations", "[expr]
     CHECK(std::get<Column<std::int64_t>>(*out.find("w"))[0] == 14 * 86400 * kSecond);
 }
 
+TEST_CASE("a moved or broadcast timestamp keeps its time zone", "[expr][timestamp]") {
+    const ColumnMeta amsterdam{.zone = intern_zone("Europe/Amsterdam"), .decimal = std::nullopt};
+    for (const std::size_t rows : {std::size_t{3}, std::size_t{300'000}}) {
+        Column<Timestamp> stamps;
+        Column<std::int64_t> groups;
+        for (std::size_t i = 0; i < rows; ++i) {
+            stamps.push_back(ts_from_nanos(static_cast<std::int64_t>(i)));
+            groups.push_back(static_cast<std::int64_t>(i % 2));
+        }
+        stamps.set_meta(amsterdam);
+        runtime::Table table;
+        table.add_column("p", std::move(stamps));
+        table.add_column("g", std::move(groups));
+        runtime::TableRegistry registry;
+        registry.emplace("d", table);
+        for (const char* query :
+             {"d[select { k = p + 5m }];", "d[select { k = 5m + p }];", "d[select { k = p - g }];",
+              "d[update { k = p + 5m }];", "d[filter g == 0, select { k = p + 5m }];",
+              "d[update { k = p + 1s }, by g];", "d[update { k = max(p) }, by g];",
+              "d[update { k = max(p) }];", "d[update { k = first(p) }, by g];"}) {
+            CAPTURE(rows, query);
+            auto ir = require_ir(query);
+            auto result = runtime::interpret(*ir, registry);
+            REQUIRE(result.has_value());
+            const auto* k = std::get_if<Column<Timestamp>>(result->find("k"));
+            REQUIRE(k != nullptr);
+            CHECK(k->meta() == amsterdam);
+        }
+    }
+}
+
+TEST_CASE("an aggregate or choice that keeps a timestamp keeps its time zone",
+          "[aggregate][timestamp]") {
+    const ColumnMeta amsterdam{.zone = intern_zone("Europe/Amsterdam"), .decimal = std::nullopt};
+    for (const std::size_t rows : {std::size_t{4}, std::size_t{300'000}}) {
+        Column<Timestamp> stamps;
+        Column<std::int64_t> groups;
+        Column<std::int64_t> ids;
+        Column<std::string> names;
+        for (std::size_t i = 0; i < rows; ++i) {
+            stamps.push_back(ts_from_nanos(static_cast<std::int64_t>(i)));
+            groups.push_back(static_cast<std::int64_t>(i % 2));
+            ids.push_back(static_cast<std::int64_t>(i));
+            names.push_back(i % 2 == 0 ? "a" : "b");
+        }
+        stamps.set_meta(amsterdam);
+        runtime::Table table;
+        table.add_column("p", std::move(stamps));
+        table.add_column("g", std::move(groups));
+        table.add_column("id", std::move(ids));
+        table.add_column("s", std::move(names));
+        runtime::TableRegistry registry;
+        registry.emplace("d", table);
+        for (const char* query :
+             {"d[select { k = max(p) }];",
+              "d[select { k = first(p) }];",
+              "d[select { k = min(p) }, by g];",
+              "d[select { k = last(p) }, by g];",
+              "d[select { k = max(p) }, by s];",
+              "d[select { k = max(p) }, by { g, s }];",
+              "d[select { k = max(p) }, by id];",
+              "d[select { k = max(p) + 1m }, by g];",
+              "d[select { k = max(p), m = median(id) }, by g];",
+              "d[order g][select { k = max(p) }, by g];",
+              "d[filter id < 0, select { k = max(p) }, by g];",
+              "d[select { k = max(p, default = null) }];",
+              "d[select { k = max(p, default = null) }, by g];",
+              "d[select { k = max(p, default = null) + 1m }, by g];",
+              "d[select { k = max(p, default = ts\"2024-01-01T00:00:00Z\") }, by g];",
+              "d[update { k = coalesce(p, null) }];",
+              "d[update { k = coalesce(ts\"2024-01-01T00:00:00Z\", p) }];",
+              "d[update { k = coalesce(ts\"2024-01-01T00:00:00Z\", p + 1m) }];",
+              "d[update { k = case { g == 1 => p, !(g == 1) => p + 1m, else => null } }];",
+              "d[update { k = case { g == 1 => p, else => p + 1m } }];",
+              "d[update { k = case { g == 1 => ts\"2024-01-01T00:00:00Z\", else => p } }];",
+              "d[update { k = pmax(p, p) }];",
+              "as_timeframe(d, \"p\")[resample 1us, select { k = max(p) }];",
+              "as_timeframe(d, \"p\")[resample 1us, select { k = max(p) }, by g];"}) {
+            CAPTURE(rows, query);
+            auto ir = require_ir(query);
+            auto result = runtime::interpret(*ir, registry);
+            REQUIRE(result.has_value());
+            const auto* k = std::get_if<Column<Timestamp>>(result->find("k"));
+            REQUIRE(k != nullptr);
+            CHECK(k->meta() == amsterdam);
+        }
+    }
+}
+
+TEST_CASE("a rolled, shifted, filled or overwritten timestamp keeps its time zone",
+          "[window][update][timestamp]") {
+    const ColumnMeta amsterdam{.zone = intern_zone("Europe/Amsterdam"), .decimal = std::nullopt};
+    for (const std::size_t rows : {std::size_t{6}, std::size_t{300'000}}) {
+        Column<Timestamp> stamps;
+        Column<Timestamp> holes;
+        Column<std::int64_t> groups;
+        runtime::ValidityBitmap present(rows, true);
+        for (std::size_t i = 0; i < rows; ++i) {
+            stamps.push_back(ts_from_nanos(static_cast<std::int64_t>(i)));
+            holes.push_back(ts_from_nanos(static_cast<std::int64_t>(i)));
+            groups.push_back(static_cast<std::int64_t>(i % 2));
+            present.set(i, i % 3 != 1);
+        }
+        stamps.set_meta(amsterdam);
+        holes.set_meta(amsterdam);
+        runtime::Table table;
+        table.add_column("p", std::move(stamps));
+        table.add_column("h", std::move(holes), std::move(present));
+        table.add_column("g", std::move(groups));
+        runtime::TableRegistry registry;
+        registry.emplace("d", table);
+        for (const char* field : {
+                 "[window 3ns, update { k = rolling_max(p, default = null) }",
+                 "[window 3ns, update { k = rolling_min(p, default = null) }",
+                 "[window 3ns, update { k = rolling_max(h, default = null) }",
+                 "[window 3ns, update { k = rolling_first(p) }",
+                 "[window 3ns, update { k = rolling_max(p, default = null) + 1m }",
+                 "[window 3ns, update { k = coalesce(window_start(), p) }",
+                 "[update { k = coalesce(fill_forward(h), p) }",
+                 "[window 3ns, update { k = rolling_last(p) }",
+                 "[window 3ns, update { k = window_start() }",
+                 "[window 3ns, update { k = window_end() }",
+                 "[update { k = rolling_max(p, 2, default = null) }",
+                 "[update { k = lag(p, 1, default = null) }",
+                 "[update { k = lead(p, 1, default = null) }",
+                 "[update { k = fill_forward(h) }",
+                 "[update { k = fill_backward(h) }",
+                 "[update { k = rep(p) }",
+                 "[where g == 1 update { k = p }",
+                 "[where g == 1 update { k = lag(p, 1, default = null) }",
+                 "[update { k = p }][where g == 1 update { k = ts\"2024-01-01T00:00:00Z\" }",
+                 "[update { k = p }][where g == 1 update { k = k + 1m }",
+             }) {
+            for (const char* by : {"];", ", by g];"}) {
+                const std::string query = std::string("as_timeframe(d, \"p\")") + field + by;
+                CAPTURE(rows, query);
+                auto ir = require_ir(query.c_str());
+                auto result = runtime::interpret(*ir, registry);
+                if (!result.has_value()) {
+                    FAIL(result.error());
+                }
+                const auto* k = std::get_if<Column<Timestamp>>(result->find("k"));
+                REQUIRE(k != nullptr);
+                CHECK(k->meta() == amsterdam);
+            }
+        }
+    }
+}
+
 TEST_CASE("a duration does not mix with days", "[expr][date][timestamp]") {
     runtime::Table table;
     table.add_column("g", Column<std::int64_t>{1});

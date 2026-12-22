@@ -9,6 +9,7 @@
 #include <ibex/core/compiler.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/operator.hpp>
@@ -2354,6 +2355,7 @@ class HashAggregateState final {
         if (!initialized_) {
             n_aggs_ = aggregations_->size();
             plan_.reserve(n_aggs_);
+            timestamp_meta_.assign(n_aggs_, ColumnMeta{});
             for (std::size_t i = 0; i < n_aggs_; ++i) {
                 SlotPlan p;
                 p.func = (*aggregations_)[i].func;
@@ -2361,6 +2363,10 @@ class HashAggregateState final {
                     p.kind = ExprType::Int;
                 } else {
                     p.kind = expr_type_for_column(*agg_entries[i]->column);
+                    if (const auto* stamps =
+                            std::get_if<Column<Timestamp>>(agg_entries[i]->column.get())) {
+                        timestamp_meta_[i] = stamps->meta();
+                    }
                     p.categorical =
                         std::holds_alternative<Column<Categorical>>(*agg_entries[i]->column);
                 }
@@ -9630,7 +9636,9 @@ class HashAggregateState final {
                     } else if (plan_[i].kind == ExprType::Date) {
                         column = Column<Date>{};
                     } else if (plan_[i].kind == ExprType::Timestamp) {
-                        column = Column<Timestamp>{};
+                        Column<Timestamp> stamps;
+                        stamps.set_meta(timestamp_meta_[i]);
+                        column = std::move(stamps);
                     } else if (plan_[i].categorical) {
                         // A coded aggregate's codes resolve against the input's
                         // dictionary, which the template shares.
@@ -10328,6 +10336,9 @@ class HashAggregateState final {
     /// empty column over it, which the output column copies.
     std::vector<std::uint8_t> cat_agg_coded_;
     std::vector<std::optional<Column<Categorical>>> cat_agg_template_;
+    /// Per aggregate: the input's time zone, which a kept timestamp carries on.
+    /// Empty for every other input.
+    std::vector<ColumnMeta> timestamp_meta_;
 
     // Flat accumulator storage: n_groups_ × n_aggs_ contiguous AggSlotCores.
     SlotArray<AggSlotCore> flat_slots_;

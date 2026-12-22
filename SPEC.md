@@ -2071,6 +2071,9 @@ A guarded update introduces no mutation; it lowers, plans, and pushes down like
 an ordinary `update`. Consequences that follow directly:
 
 - **Replacing an existing column** preserves the old value on non-matching rows.
+  When the old and new values are Decimals of different types, the column takes
+  the narrowest Decimal type that holds both, as a `case` choosing between them
+  would.
 - **Introducing a new column** under a guard yields `null` on non-matching rows,
   since there is no prior value: `where C update { c = ec }` sets
   `c := (ec if C else null)`.

@@ -257,7 +257,8 @@ auto aggregate_temporal_picks(const Table& input, const std::vector<ir::ColumnRe
                 values.push_back(make(unit));
             }
             auto validity = std::move(result->columns[at].validity);
-            result->replace_column(at, ColumnValue{std::move(values)});
+            result->replace_column(at, with_meta_of(ColumnValue{std::move(values)},
+                                                    *input.find(aggregations[i].column.name)));
             result->columns[at].validity = std::move(validity);
         };
         if (std::holds_alternative<Column<Date>>(*input.find(aggregations[i].column.name))) {

@@ -105,6 +105,26 @@ TEST_CASE("REPL executes a multi-line statement via execute_script", "[repl][mul
     REQUIRE(ibex::repl::execute_script(src, registry));
 }
 
+TEST_CASE("REPL knows the bucket column when a bound TimeFrame is resampled", "[repl][timeframe]") {
+    ibex::runtime::ExternRegistry registry;
+    const std::string bound =
+        "let tf = as_timeframe(Table { t = [ts\"2024-06-01T00:00:00Z\"], v = [1] }, \"t\");\n"
+        "let part = tf[filter v > 0];\n";
+    for (const std::string& source : std::vector<std::string>{
+             "tf[resample 1d, select { n = count() }]", "part[resample 1d, select { n = count() }]",
+             // A default is filled in after the resample, and the bars projected.
+             "tf[resample 1d, select { n = mean(v, default = null) }]"}) {
+        for (const std::string& use :
+             std::vector<std::string>{"[update { day = Date(t) }][select { day, n }]",
+                                      "[filter t > ts\"2024-01-01T00:00:00Z\"][select { n }]",
+                                      "[order { t desc }][select { n }]"}) {
+            CAPTURE(source, use);
+            REQUIRE(ibex::repl::execute_script(bound + source + use + ";", registry));
+        }
+        CHECK_FALSE(ibex::repl::execute_script(bound + source + "[filter absent > 1];", registry));
+    }
+}
+
 TEST_CASE("REPL run_file runs a script file with multi-line statements", "[repl][multiline]") {
     auto path = std::filesystem::temp_directory_path() / "ibex_multiline_test.ibex";
     {

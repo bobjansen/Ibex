@@ -1344,6 +1344,7 @@ auto column_ir_type(const runtime::ColumnValue& col) -> std::optional<ir::Column
 
 /// Exact (closed) schema of a concrete table — used to carry let-bound table
 /// schemas into the static checks of later statements.
+/// The time index comes along: `resample` names its bucket column after it.
 auto table_schema_info(const runtime::Table& table) -> ir::SchemaInfo {
     std::vector<ir::SchemaField> fields;
     fields.reserve(table.columns.size());
@@ -1351,7 +1352,7 @@ auto table_schema_info(const runtime::Table& table) -> ir::SchemaInfo {
         fields.push_back(
             ir::SchemaField{.name = entry.name, .type = column_ir_type(*entry.column)});
     }
-    return ir::SchemaInfo::known(std::move(fields), /*open=*/false);
+    return ir::SchemaInfo::known(std::move(fields), /*open=*/false, table.time_index());
 }
 
 /// `table_schema_info` for a materialized table, with the one nullability proof
@@ -1366,7 +1367,7 @@ auto materialized_schema_info(const runtime::Table& table) -> ir::SchemaInfo {
             .type = column_ir_type(*entry.column),
             .nulls = entry.validity.has_value() ? ir::Nullability::Maybe : ir::Nullability::Never});
     }
-    auto info = ir::SchemaInfo::known(std::move(fields), /*open=*/false);
+    auto info = ir::SchemaInfo::known(std::move(fields), /*open=*/false, table.time_index());
     info.set_min_rows(table.rows());
     info.set_observed(true);  // this table's contents, not a declaration
     return info;

@@ -387,9 +387,19 @@ void inherit_unique_keys(const SchemaInfo& input, SchemaInfo& out) {
 auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& input) -> SchemaInfo {
     std::vector<SchemaField> out;
     out.reserve(columns.size());
+    bool open = false;
     for (const auto& ref : columns) {
         if (ref.name.empty()) {
-            continue;  // internal Project marker: retain the runtime time index
+            // Internal Project marker: retain the runtime time index. When the
+            // input does not name one, the output has a column this cannot.
+            const auto* index =
+                input.time_index().has_value() ? input.find(*input.time_index()) : nullptr;
+            if (index != nullptr) {
+                out.push_back(*index);
+            } else {
+                open = true;
+            }
+            continue;
         }
         // A projection moves a column, so every proof about its values -- type
         // and nullability alike -- moves with it.
@@ -414,7 +424,7 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
             time_index = copy->name;
         }
     }
-    SchemaInfo result = SchemaInfo::known(std::move(out), /*open=*/false, std::move(time_index));
+    SchemaInfo result = SchemaInfo::known(std::move(out), open, std::move(time_index));
     // Row-preserving, so a key survives iff the projection keeps all its columns.
     inherit_unique_keys(input, result);
     return result;
@@ -1473,12 +1483,12 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                 }
             }
             for (const auto& spec : rs.aggregations()) {
-                // Not `agg_nullability`: unlike `Aggregate`, a resample emits a
-                // row for every bucket in the range, including buckets no input
-                // row fell into. Its aggregates summarize an empty set as
-                // readily as a non-empty one.
-                out.push_back(
-                    SchemaField{.name = spec.alias, .type = agg_result_type(spec, input)});
+                // A bucket exists only for the rows in it, so its aggregates
+                // never summarize an empty set (SPEC.md: "a group is never
+                // empty under `by` and `resample`").
+                out.push_back(SchemaField{.name = spec.alias,
+                                          .type = agg_result_type(spec, input),
+                                          .nulls = agg_nullability(spec, input, /*grouped=*/true)});
             }
             SchemaInfo result =
                 SchemaInfo::known(std::move(out), /*open=*/!bucket.has_value(), bucket);

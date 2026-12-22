@@ -143,7 +143,8 @@ auto planning_source_schemas(const TableRegistry& registry, const ir::SourceSche
         for (const ColumnEntry& column : table.columns) {
             fields.push_back({.name = column.name, .type = runtime_column_type(*column.column)});
         }
-        schemas.insert_or_assign(name, ir::SchemaInfo::known(std::move(fields), /*open=*/false));
+        schemas.insert_or_assign(
+            name, ir::SchemaInfo::known(std::move(fields), /*open=*/false, table.time_index()));
     }
     return schemas;
 }

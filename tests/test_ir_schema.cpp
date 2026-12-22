@@ -495,6 +495,41 @@ TEST_CASE("schema: resample over a time-indexed input is closed", "[ir][schema]"
     REQUIRE(s.time_index() == "ts");
 }
 
+TEST_CASE("schema: resample proves its bucket column and aggregates null-free", "[ir][schema]") {
+    using ibex::ir::Nullability;
+    SourceSchemas sources{
+        {"src", SchemaInfo::known(
+                    {{.name = "ts", .type = ColumnType::Timestamp, .nulls = Nullability::Never},
+                     {.name = "px", .type = ColumnType::Float64, .nulls = Nullability::Never},
+                     {.name = "opt", .type = ColumnType::Float64, .nulls = Nullability::Maybe}},
+                    /*open=*/false, "ts")}};
+    const std::vector<ibex::ir::AggSpec> aggs{
+        {.func = ibex::ir::AggFunc::Count, .column = {.name = ""}, .alias = "n", .param = 0.0},
+        {.func = ibex::ir::AggFunc::Mean, .column = {.name = "px"}, .alias = "avg", .param = 0.0},
+        {.func = ibex::ir::AggFunc::Mean, .column = {.name = "opt"}, .alias = "gap", .param = 0.0}};
+    auto rs = std::make_unique<ibex::ir::ResampleNode>(ibex::ir::NodeId{2}, std::chrono::seconds{1},
+                                                       std::vector<ibex::ir::ColumnRef>{}, aggs);
+    rs->add_child(std::make_unique<ibex::ir::ScanNode>(ibex::ir::NodeId{1}, "src"));
+
+    // The empty name keeps the time index, whatever it is called.
+    ibex::ir::ProjectNode project(ibex::ir::NodeId{3},
+                                  {{.name = ""}, {.name = "n"}, {.name = "avg"}, {.name = "gap"}});
+    project.add_child(std::move(rs));
+    const auto s = ibex::ir::infer_schema(project, sources);
+    REQUIRE(names(s) == std::vector<std::string>{"ts", "n", "avg", "gap"});
+    REQUIRE_FALSE(s.is_open());
+    REQUIRE(s.time_index() == "ts");
+    REQUIRE(s.find("ts")->non_null());
+    REQUIRE(s.find("n")->non_null());
+    REQUIRE(s.find("avg")->non_null());
+    REQUIRE_FALSE(s.find("gap")->non_null());
+
+    // An input without a known time index leaves the kept column unnamed.
+    ibex::ir::ProjectNode unnamed(ibex::ir::NodeId{5}, {{.name = ""}, {.name = "a"}});
+    unnamed.add_child(std::make_unique<ibex::ir::ScanNode>(ibex::ir::NodeId{4}, "t"));
+    REQUIRE(ibex::ir::infer_schema(unnamed, base_sources()).is_open());
+}
+
 TEST_CASE("schema: comparison/logical/null-test expressions type as Bool", "[ir][schema]") {
     auto col = [](std::string name) {
         return ibex::ir::make_expr_ptr(

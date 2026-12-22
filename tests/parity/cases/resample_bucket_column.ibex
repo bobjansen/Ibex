@@ -1,0 +1,12 @@
+// `resample` names its bucket column after the time index, also when the
+// TimeFrame was bound by an earlier `let`.
+let ticks = Table {
+    t = [ts"2024-06-01T00:00:00Z", ts"2024-06-01T09:30:00Z", ts"2024-06-02T00:05:00Z"],
+    g = [1, 2, 1],
+    v = [1, 2, 3],
+};
+let tf = as_timeframe(ticks, "t");
+
+tf[resample 1d, select { n = count() }][update { day = Date(t) }][select { day, n }];
+tf[resample 1d, select { n = count() }][filter t > ts"2024-06-01T12:00:00Z"][select { n }];
+tf[resample 1d, select { total = sum(v) }, by g][order { t desc, g asc }][select { g, total }];

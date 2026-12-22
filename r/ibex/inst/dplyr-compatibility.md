@@ -143,6 +143,9 @@ every column nullable, which only ever costs native execution.
 
 With `na.rm = TRUE`, floating-point reductions translate NaN to null before
 aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.
+`sum()`, `mean()`, `min()`, `max()` and `sd()` read a logical as zero and one,
+so `sum(x > 1)` stays native. `median()` of a logical, and `sum()`, `mean()`,
+`median()` and `sd()` of text, dates or timestamps, use local dplyr.
 Floating-point `min()` and `max()` return the corresponding infinity when no
 values remain. Integer extrema that might need a floating-point infinity use
 local dplyr. `first()` and `last()` accept a supported scalar `default` and

@@ -1222,6 +1222,18 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
         }
         if (value$nullable && !na_rm && !fn %in% c("median", "sd")) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `", na_name, " = TRUE` for native execution."), expr)
+        # The core reduces numbers only, and finds out at execution, where no
+        # fallback is left. R counts TRUE as one, so a logical casts. Its median
+        # stays logical or becomes a double depending on the row count, which a
+        # lazy schema cannot express.
+        if (value$type == "Bool" && fn %in% c("sum", "mean", "min", "max", "sd")) {
+            value$code <- ibex_call("Int64", list(value$code))
+            value$type <- "Int64"
+        }
+        if (fn %in% c("sum", "mean", "median", "sd") &&
+            value$type %in% c("Bool", "String", "Categorical", "Date", "Timestamp")) {
+            ibex_unsupported(paste0("Native `", fn, "()` does not reduce ", value$type, " values."), expr)
+        }
         if (na_rm && value$type == "Float64") {
             value$code <- ibex_call("null_if_nan", list(value$code))
         }

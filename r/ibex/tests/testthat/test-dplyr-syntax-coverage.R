@@ -31,6 +31,43 @@ test_that("reducers use the R empty and all-missing defaults for doubles", {
     }, "case")
 })
 
+test_that("reducers count logical values as zero and one", {
+    input <- tibble::tibble(g = c("b", "a", "b", "a", "b"), x = c(4, 1, NA, 3, 2),
+                            flag = c(TRUE, FALSE, TRUE, TRUE, FALSE))
+    as_doubles <- function(data) dplyr::mutate(data, dplyr::across(dplyr::where(is.integer), as.double))
+    compare_native_syntax(input, function(data) {
+        dplyr::summarise(data, over = sum(x > 1, na.rm = TRUE), share = mean(x > 1, na.rm = TRUE),
+                         missing = sum(is.na(x)), flags = sum(flag), lo = min(flag),
+                         hi = max(flag))
+    }, "sum\\(Int64\\(", as_doubles)
+    spread <- dplyr::summarise(ibex_tbl(input, fallback = "error"), s = sd(flag))
+    expect_equal(dplyr::collect(spread)$s, stats::sd(input$flag))
+    compare_native_syntax(input, function(data) {
+        dplyr::summarise(data, over = sum(x > 1, na.rm = TRUE), share = mean(flag), .by = g) |>
+            dplyr::arrange(g)
+    }, "by", as_doubles)
+    compare_native_syntax(input, function(data) dplyr::mutate(data, n = sum(flag), .by = g),
+                          "sum.*by", as_doubles)
+    compare_native_syntax(input, function(data) dplyr::filter(data, mean(flag) > 0.5, .by = g),
+                          "mean")
+    compare_native_syntax(input[0, ], function(data) {
+        dplyr::summarise(data, n = sum(flag), share = mean(flag))
+    }, "Int64", as_doubles)
+})
+
+test_that("reducers decline types the core cannot reduce before execution", {
+    input <- tibble::tibble(flag = c(TRUE, FALSE, TRUE), day = as.Date("2026-01-01") + 0:2)
+    for (run in list(
+        function(data) dplyr::summarise(data, m = median(flag)),
+        function(data) dplyr::summarise(data, m = mean(day)),
+        function(data) dplyr::summarise(data, m = median(day)),
+        function(data) dplyr::summarise(data, m = sd(day))
+    )) {
+        expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")
+        expect_identical(run(ibex_tbl(input, fallback = "collect")), run(input))
+    }
+})
+
 test_that("grouped mutate broadcasts reductions while preserving encounter order", {
     input <- tibble::tibble(g = c("b", "a", "b", "a", "c"), x = c(1, 2, 4, 8, 3))
     for (data in list(input, input[0, ])) {

@@ -1,0 +1,4 @@
+// The rows a guard rejects keep their old value, so a `select` above the update
+// still needs the column from below it (it was once pruned: those rows were null).
+let t = Table { k = [1, 2, 3, 4], v = [10, 20, 30, 40], w = [1, 1, 2, 2] };
+t[where w == 1 update { v = 9 }][select { k, v }];

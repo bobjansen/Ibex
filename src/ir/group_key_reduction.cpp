@@ -659,6 +659,9 @@ void prune_droppable(NodePtr* slot, std::set<std::string> droppable, const Sourc
             if (!update.group_by().empty() || !update.tuple_fields().empty()) {
                 return;
             }
+            if (update.guard() != nullptr && expr_reads_any(*update.guard(), droppable)) {
+                return;
+            }
             for (const auto& field : update.fields()) {
                 droppable.erase(field.alias);
                 if (expr_reads_any(field.expr, droppable)) {

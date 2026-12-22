@@ -305,7 +305,8 @@ auto match_probe_chain(const Node& node, std::string key)
             }
             case NodeKind::Update: {
                 const auto& update = node_cast<UpdateNode>(*cur);
-                if (!update.tuple_fields().empty() || !update.group_by().empty()) {
+                if (!update.tuple_fields().empty() || !update.group_by().empty() ||
+                    (update.guard() != nullptr && !is_subset_evaluable_expr(*update.guard()))) {
                     return std::nullopt;
                 }
                 for (const auto& field : update.fields()) {
@@ -320,8 +321,9 @@ auto match_probe_chain(const Node& node, std::string key)
                 for (const auto& field : update.fields()) {
                     if (field.alias == key) {
                         const auto* ref = std::get_if<ColumnRef>(&field.expr.node);
-                        if (ref == nullptr || ref->lexical) {
-                            // The key is computed; no scan column to bound.
+                        if (ref == nullptr || ref->lexical || update.guard() != nullptr) {
+                            // The key is computed, or under a guard mixes two
+                            // columns; no scan column to bound.
                             return std::nullopt;
                         }
                         key = ref->name;

@@ -119,6 +119,23 @@ TEST_CASE("column_origins keeps a copy but drops a computed column") {
     CHECK_FALSE(ir::column_origin_of(*node, "sum", sources).has_value());
 }
 
+TEST_CASE("column_origins gives a guarded copy no origin") {
+    ir::SourceSchemas sources;
+    sources.emplace("t", schema_of({"a", "b", "flag"}));
+
+    // `where flag update { a = b }`: `a` holds `b` in some rows and the old
+    // `a` in the others.
+    std::vector<ir::FieldSpec> fields;
+    fields.push_back(
+        ir::FieldSpec{.alias = "a", .expr = ir::Expr{.node = ir::ColumnRef{.name = "b"}}});
+    auto node = std::make_unique<ir::UpdateNode>(ir::NodeId{2}, std::move(fields));
+    node->set_guard(ir::Expr{.node = ir::ColumnRef{.name = "flag"}});
+    node->add_child(scan("t"));
+
+    CHECK_FALSE(ir::column_origin_of(*node, "a", sources).has_value());
+    expect_origin(*node, sources, "b", "t", "b");
+}
+
 TEST_CASE("column_origins traces both sides through a join") {
     ir::SourceSchemas sources;
     sources.emplace("customer", schema_of({"c_custkey", "c_name"}));

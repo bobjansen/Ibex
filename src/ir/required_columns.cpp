@@ -265,7 +265,9 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
                 below.widen();
             } else {
                 // A name the update itself produces comes from the update, not
-                // from below — unless one of its expressions reads it back.
+                // from below — unless one of its expressions reads it back, or
+                // a guard leaves the rows it rejects at their old value.
+                const bool guarded = update.guard() != nullptr;
                 for (const auto& name : need.names) {
                     bool produced = false;
                     for (const auto& field : update.fields()) {
@@ -276,7 +278,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
                             produced = produced || alias == name;
                         }
                     }
-                    if (!produced) {
+                    if (guarded || !produced) {
                         below.add(name);
                     }
                 }

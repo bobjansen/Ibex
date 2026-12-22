@@ -4466,6 +4466,9 @@ auto reads_bare_binding(const ir::Node& node, const ir::SourceSchemas& sources,
             for (const auto& field : ir::node_cast<ir::UpdateNode>(node).fields()) {
                 ir::collect_expr_columns(field.expr, refs);
             }
+            if (const auto* guard = ir::node_cast<ir::UpdateNode>(node).guard()) {
+                ir::collect_expr_columns(*guard, refs);
+            }
             break;
         case ir::NodeKind::Map:
             for (const auto& field : ir::node_cast<ir::MapNode>(node).fields()) {

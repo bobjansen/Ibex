@@ -295,7 +295,13 @@ auto distinct_below(const Node& node, const std::string& column, const SourceSta
             return distinct_through(node, column, stats);
 
         case NodeKind::Update: {
-            const auto below = renamed_from(node_cast<UpdateNode>(node).fields(), column);
+            const auto& update = node_cast<UpdateNode>(node);
+            const auto below = renamed_from(update.fields(), column);
+            // A field under a guard holds values of two columns.
+            if (update.guard() != nullptr &&
+                std::ranges::contains(update.fields(), column, &FieldSpec::alias)) {
+                return std::nullopt;
+            }
             return below ? distinct_through(node, *below, stats) : std::nullopt;
         }
         case NodeKind::Rename: {

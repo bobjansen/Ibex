@@ -132,7 +132,8 @@ auto is_row_wise(const Node& node) -> bool {
             return is_subset_evaluable_expr(node_cast<FilterNode>(node).predicate());
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            if (!update.group_by().empty() || !update.tuple_fields().empty()) {
+            if (!update.group_by().empty() || !update.tuple_fields().empty() ||
+                (update.guard() != nullptr && !is_subset_evaluable_expr(*update.guard()))) {
                 return false;
             }
             // Ungrouped, an aggregate's group is every row (`first` reads

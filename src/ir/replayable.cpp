@@ -166,8 +166,15 @@ auto clone_node_shallow(const Node& node, std::uint64_t& next) -> NodePtr {
                 })) {
                 return nullptr;
             }
-            return std::make_unique<UpdateNode>(id, update.fields(), std::vector<TupleFieldSpec>{},
-                                                update.group_by());
+            if (update.guard() != nullptr && !is_replayable_expr(*update.guard())) {
+                return nullptr;
+            }
+            auto clone = std::make_unique<UpdateNode>(
+                id, update.fields(), std::vector<TupleFieldSpec>{}, update.group_by());
+            if (update.guard() != nullptr) {
+                clone->set_guard(*update.guard());
+            }
+            return clone;
         }
         default:
             // Everything else -- an extern call, a stream, a model fit, a map

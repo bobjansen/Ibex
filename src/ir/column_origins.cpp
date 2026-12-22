@@ -57,10 +57,12 @@ auto project_origins(const std::vector<ColumnRef>& columns, const ColumnOriginMa
 /// bare column reference is a copy, and a copy of a base column still IS that
 /// base column, so it keeps the origin; anything else drops it.
 auto update_origins(const std::vector<FieldSpec>& fields,
-                    const std::vector<TupleFieldSpec>& tuple_fields, ColumnOriginMap input)
-    -> ColumnOriginMap {
+                    const std::vector<TupleFieldSpec>& tuple_fields, bool guarded,
+                    ColumnOriginMap input) -> ColumnOriginMap {
     for (const auto& field : fields) {
-        if (auto origin = origin_of_expr(field.expr, input)) {
+        // A guarded field mixes new values with the old ones of the rows the
+        // guard rejects, so it is a copy of neither column.
+        if (auto origin = guarded ? std::nullopt : origin_of_expr(field.expr, input)) {
             input.insert_or_assign(field.alias, std::move(*origin));
         } else {
             input.erase(field.alias);
@@ -178,7 +180,7 @@ auto column_origins(const Node& node, const SourceSchemas& sources) -> ColumnOri
 
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            return update_origins(update.fields(), update.tuple_fields(),
+            return update_origins(update.fields(), update.tuple_fields(), update.guard() != nullptr,
                                   child_origins(node, sources));
         }
 

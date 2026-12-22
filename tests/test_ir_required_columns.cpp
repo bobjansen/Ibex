@@ -3,6 +3,7 @@
 
 #include <ibex/ir/cardinality.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/replayable.hpp>
 #include <ibex/ir/required_columns.hpp>
 #include <ibex/ir/scan_predicates.hpp>
 #include <ibex/ir/schema.hpp>
@@ -70,6 +71,29 @@ TEST_CASE("required_columns: project fixes the demand to its own columns",
     REQUIRE(demand.contains("t"));
     CHECK_FALSE(demand.at("t").all);
     CHECK(demand.at("t").names == std::set<std::string>{"a", "b"});
+}
+
+TEST_CASE("a guarded update keeps its guard and the column it overwrites in part",
+          "[ir][required_columns]") {
+    std::vector<ir::FieldSpec> fields;
+    fields.push_back(
+        ir::FieldSpec{.alias = "x", .expr = ir::Expr{.node = ir::ColumnRef{.name = "y"}}});
+    auto update = std::make_unique<ir::UpdateNode>(ir::NodeId{2}, std::move(fields));
+    update->set_guard(gt_zero("g"));
+    update->add_child(make_scan("t"));
+
+    std::uint64_t next = 10;
+    const auto clone = ir::clone_replayable_subplan(*update, next);
+    REQUIRE(clone != nullptr);
+    CHECK(ir::node_cast<ir::UpdateNode>(*clone).guard() != nullptr);
+
+    // The rows the guard rejects keep the `x` that arrived.
+    const auto plan = with_child(std::make_unique<ir::ProjectNode>(ir::NodeId{3}, refs({"x"})),
+                                 std::move(update));
+    const auto demand = ir::required_columns(*plan);
+    REQUIRE(demand.contains("t"));
+    CHECK_FALSE(demand.at("t").all);
+    CHECK(demand.at("t").names.contains("x"));
 }
 
 TEST_CASE("required_columns: a filter adds the columns its predicate reads",

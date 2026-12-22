@@ -1,0 +1,6 @@
+// A `let` is planned where it is read, guard included (the copy once lost it
+// and assigned every row).
+let t = Table { k = [1, 2, 3, 4], v = [10, 20, 30, 40], w = [1, 1, 2, 2] };
+let b = Table { k = [1, 9, 3], z = [5, 6, 7] };
+let u = t[where v == 30 update { k = w }];
+u join b on k;

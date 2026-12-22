@@ -1,0 +1,4 @@
+// Under a guard `k = w` copies `w` in some rows only, so grouping by both keys
+// is not grouping by one of them.
+let t = Table { k = [1, 2, 3, 4], v = [10, 20, 30, 40], w = [1, 1, 2, 2] };
+t[where v == 30 update { k = w }][select { s = sum(v) }, by { k, w }];

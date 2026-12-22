@@ -966,6 +966,27 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
     ibex_expr_result(code, type, nullable, refs = refs)
 }
 
+# `code`, a pmin() or pmax() of `values`, with R's answer where some are NA and
+# others NaN: the last missing argument decides. The core is null for any null,
+# which is wrong only for a NaN with an NA before it and none after.
+ibex_propagate_nan <- function(code, values) {
+    nullable <- vapply(values, `[[`, logical(1), "nullable")
+    # A capture is never NaN.
+    may_be_nan <- vapply(values, function(value) {
+        value$type == "Float64" && !identical(value$code$kind, "capture")
+    }, logical(1)) & cumsum(nullable) - nullable > 0L
+    if (!any(may_be_nan)) return(code)
+    arms <- list()
+    for (i in rev(which(may_be_nan))) {
+        # Adding the later arguments that may be null turns the NaN into a null
+        # where one of them is; a later NaN has been dealt with by then.
+        later <- Filter(function(value) value$nullable, tail(values, -i))
+        answer <- do.call(ibex_fragment, c(lapply(c(values[i], later), `[[`, "code"), sep = " + "))
+        arms <- c(arms, list(ibex_call("is_nan", list(values[[i]]$code)), " => ", answer, ", "))
+    }
+    do.call(ibex_fragment, c(list("(case { "), arms, list("else => ", code, " })")))
+}
+
 ibex_null_nan_operand <- function(value) {
     if (value$type != "Float64") return(value)
     kind <- if (is.list(value$code)) value$code$kind else NULL
@@ -1593,8 +1614,14 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     arity <- switch(fn, abs = c(1L), log = c(1L), sqrt = c(1L), exp = c(1L), ceil = c(1L), floor = c(1L), trunc = c(1L), pmin = 2:1000, pmax = 2:1000, coalesce = 2:1000, integer())
     if (!length(arity) || !length(codes) %in% arity || any(nzchar(arg_names))) ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
     out_nullable <- if (fn == "coalesce") all(vapply(translated, `[[`, logical(1), "nullable")) else nullable
-    out_type <- if (fn %in% c("log", "sqrt", "exp")) "Float64" else translated[[1]]$type
-    ibex_expr_result(ibex_call(fn, codes), out_type, out_nullable, aggregate, refs, rank, ordered)
+    parallel <- fn %in% c("pmin", "pmax")
+    out_type <- if (fn %in% c("log", "sqrt", "exp") ||
+                    (parallel && "Float64" %in% vapply(translated, `[[`, character(1), "type"))) {
+        "Float64"
+    } else translated[[1]]$type
+    code <- ibex_call(fn, codes)
+    if (parallel) code <- ibex_propagate_nan(code, translated)
+    ibex_expr_result(code, out_type, out_nullable, aggregate, refs, rank, ordered)
 }
 
 ibex_translate_quosure <- function(quo, x, context, state) {

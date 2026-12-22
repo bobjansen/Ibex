@@ -1481,6 +1481,35 @@ test_that("sd() is NA where a value is missing", {
     same(dplyr::mutate, .by = g)
 })
 
+test_that("pmax() and pmin() give R's NA or NaN for a missing argument", {
+    values <- c(1, NaN, NA, 0.5, -Inf, Inf)
+    df <- as.data.frame(expand.grid(x = values, y = values, w = c(2, NaN, NA), KEEP.OUT.ATTRS = FALSE))
+    df$i <- rep_len(c(1L, NA, 3L, 4L, 5L), nrow(df))
+    df$z <- seq_len(nrow(df)) / 10
+    lazy <- ibex_tbl(df, fallback = "error")
+    none <- NA_real_
+    same <- function(verbs) {
+        actual <- as.data.frame(dplyr::collect(verbs(lazy)))
+        expected <- as.data.frame(verbs(df))
+        expect_equal(actual, expected)
+        expect_identical(lapply(actual, is.nan), lapply(expected, is.nan))
+    }
+    # The last missing argument decides between NA and NaN.
+    same(function(t) dplyr::mutate(t, a = pmax(x, y), b = pmax(y, x), c = pmin(x, y), d = pmin(w, x, y),
+                                   e = pmax(x, y, w), f = pmax(x, 1), h = pmin(1, x), j = pmax(x, none),
+                                   k = pmax(none, x), l = pmin(x, none, y), m = pmin(x, pmax(y, w))))
+    same(function(t) dplyr::mutate(t, a = pmax(i, x), b = pmin(x, i), c = pmax(i, 2.5), d = pmax(i, 2L),
+                                   e = pmin(i, x, NA), f = pmax(x + 1, y * 2), h = pmin(z, i),
+                                   j = pmax(dplyr::lag(x), x), k = pmax(x, mean(z))))
+    # An integer first argument does not make the result one.
+    same(function(t) dplyr::mutate(t, a = pmax(x, y) > 1, b = pmax(i, x) > 1, c = !(pmin(i, x) > 1)))
+    same(function(t) dplyr::filter(t, pmax(i, x) != 3, pmin(1, y) == 1))
+    same(function(t) dplyr::summarise(t, a = pmax(max(z), sum(i, na.rm = TRUE)),
+                                      b = pmin(sum(z / 0) - sum(z / 0), 1),
+                                      c = pmin(1, sum(z / 0) - sum(z / 0)),
+                                      d = sum(pmax(x, y), na.rm = TRUE)))
+})
+
 test_that("a captured NA is a null of its type", {
     df <- data.frame(i = c(1L, NA, 3L), x = c(1.5, NaN, NA), s = c("a", NA, "c"),
                      f = factor(c("u", "v", NA)), flag = c(TRUE, FALSE, NA),

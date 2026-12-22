@@ -48,14 +48,17 @@ hourly <- flights |>
   collect()
 
 # ── 3. Daily delays with a trailing 7-day mean ───────────────────────────────
-#   `as.Date()` on a POSIXct buckets in UTC, which is what Ibex's `resample 1d`
-#   does to the underlying instant. slide_index_dbl indexes the window by date
-#   rather than by row, so it is a genuine 7-day window and, like Ibex's
-#   `window 7d`, it averages a partial window over the first six days.
+#   `resample("1d")` cuts days on the calendar of the column's own zone, here
+#   New York; `as.Date()` alone would cut on UTC. The window then runs over
+#   dates, because seven days of timestamps is 168 hours, which is not a week
+#   when the clocks change; midnight in New York is the same date in UTC, which
+#   is where `as.Date()` cuts. It averages a partial window over the first six days.
 daily <- flights |>
   filter(!is.na(dep_delay)) |>
+  as_timeframe("time_hour") |>
+  resample("1d", flights = n(), avg_dep_delay = mean(dep_delay)) |>
   mutate(day = as.Date(time_hour)) |>
-  summarise(flights = n(), avg_dep_delay = mean(dep_delay), .by = day) |>
+  select(day, flights, avg_dep_delay) |>
   as_timeframe("day") |>
   window("7d") |>
   mutate(rolling_7d = mean(avg_dep_delay)) |>

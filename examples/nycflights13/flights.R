@@ -57,19 +57,10 @@ fetch <- function(name, format = "data.frame") {
     session_eval(sess, paste0(name, ";"), format = format)
 }
 
-daily <- fetch("daily")
-# `resample` keeps the name of the time index it bucketed. The dplyr and
-# data.table versions of this example produce a plain Date called `day`, so
-# match them — the shared plotting layer and compare.R expect one shape.
-daily <- data.frame(
-    day = as.Date(daily$time_hour),
-    daily[c("flights", "avg_dep_delay", "rolling_7d")]
-)
-
 results <- list(
     carriers = fetch("carriers"),
     hourly = fetch("hourly"),
-    daily = daily,
+    daily = fetch("daily"),
     by_age = fetch("by_age"),
     by_visib = fetch("by_visib")
 )

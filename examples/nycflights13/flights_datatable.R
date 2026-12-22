@@ -48,12 +48,13 @@ hourly <- fl[!is.na(dep_delay), .(flights = .N, avg_dep_delay = mean(dep_delay))
              by = .(origin, hour)][order(origin, hour)]
 
 # ── 3. Daily delays with a trailing 7-day mean ───────────────────────────────
-#   `as.Date()` on a POSIXct buckets in UTC, which is what Ibex's `resample 1d`
-#   does to the underlying instant. The daily series is gapless, so an adaptive
-#   `frollmean` with window lengths 1, 2, ... 7 reproduces Ibex's `window 7d`
-#   exactly, partial leading window included.
+#   Days are New York days, which is how Ibex's `resample 1d` cuts a column that
+#   carries that zone; `as.Date()` alone would cut on UTC.
+#   The daily series is gapless, so an adaptive `frollmean` with window lengths
+#   1, 2, ... 7 reproduces Ibex's `window 7d` exactly, partial leading window
+#   included.
 daily <- fl[!is.na(dep_delay), .(flights = .N, avg_dep_delay = mean(dep_delay)),
-            by = .(day = as.Date(time_hour))
+            by = .(day = as.Date(time_hour, tz = "America/New_York"))
           ][order(day)
           ][, rolling_7d := frollmean(avg_dep_delay, pmin(seq_len(.N), 7L), adaptive = TRUE)][]
 

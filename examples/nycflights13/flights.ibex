@@ -33,15 +33,23 @@ let hourly = flights[filter dep_delay is not null,
 
 // ── 3. Daily delays with a trailing 7-day mean ───────────────────────────────
 //   as_timeframe promotes time_hour to the time index (sorting if needed).
-//   `resample 1d` collapses 336k rows to one bar per calendar day; the next
-//   bracket runs a trailing mean over those bars.
-let daily = as_timeframe(flights[filter dep_delay is not null,
-                                 select { time_hour, dep_delay }], "time_hour")
-              [resample 1d, select {
-                  flights = count(),
-                  avg_dep_delay = mean(dep_delay)
-              }]
-              [window 7d, update { rolling_7d = rolling_mean(avg_dep_delay) }];
+//   `resample 1d` collapses 336k rows to one bar per New York calendar day,
+//   because time_hour arrives from R labelled America/New_York.
+//
+//   The trailing mean runs over dates, not over those midnights: `window 7d` is
+//   168 hours, and the week the clocks go forward is an hour shorter, so it
+//   would reach an eighth bar. Date() cuts on UTC, but midnight in New York is
+//   04:00 or 05:00 UTC, which is the same date.
+let bars = as_timeframe(flights[filter dep_delay is not null,
+                                select { time_hour, dep_delay }], "time_hour")
+             [resample 1d, select {
+                 flights = count(),
+                 avg_dep_delay = mean(dep_delay)
+             }]
+             [select { day = Date(time_hour), flights, avg_dep_delay }];
+
+let daily = as_timeframe(bars, "day")
+              [window 7d, update { rolling_7d = rolling_mean(avg_dep_delay, default = null) }];
 
 // ── 4. Aircraft age vs. arrival delay ────────────────────────────────────────
 //   `planes` also has a `year` column, which would collide with flights.year
@@ -54,13 +62,16 @@ let aged = (flights[filter arr_delay is not null && tailnum is not null]
             join planes[rename plane_year = year] on tailnum)
            [filter plane_year is not null, update { age = the_year - plane_year }];
 
-let by_age = aged[select { flights = count(), avg_arr_delay = mean(arr_delay) },
+let by_age = aged[select { flights = count(),
+                           avg_arr_delay = mean(arr_delay, default = null) },
                   by age]
                  [filter flights >= 500, order age];
 
 // ── 5. Departure delay against visibility ────────────────────────────────────
-//   A two-key join against the hourly weather observations.
-let by_visib = (flights[filter dep_delay is not null] join weather on { origin, time_hour })
+//   A two-key join against the hourly weather observations. The two tables share
+//   more column names than the keys, so each side brings only what is used.
+let by_visib = (flights[filter dep_delay is not null, select { origin, time_hour, dep_delay }]
+                join weather[select { origin, time_hour, visib }] on { origin, time_hour })
                [filter visib is not null,
                 select { flights = count(), avg_dep_delay = mean(dep_delay) },
                 by visib,

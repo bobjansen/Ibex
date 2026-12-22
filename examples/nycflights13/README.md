@@ -116,7 +116,7 @@ the grouping in one block rather than as separate pipeline stages.
 Two places worth dwelling on, for opposite reasons.
 
 **The trailing window — Ibex is the one that is right.** `resample 1d` +
-`window 7d` is time-indexed: the window is seven *days*, not seven rows.
+`window 7d` over dates is time-indexed: the window is seven *days*, not seven rows.
 dplyr expresses the same thing with `slider::slide_index_dbl(..., .before = 6)`,
 which also indexes by date. data.table's `frollmean(x, 7)` is row-based and is
 only equivalent because this daily series happens to be gapless; it also opens
@@ -125,19 +125,14 @@ with six `NA`s, so the script uses an adaptive `frollmean` with lengths
 flights and the row-based version silently starts averaging across a longer
 span than it claims.
 
-**Day bucketing — this one is an Ibex limitation.** All three scripts bucket in
-UTC, and they agree, but UTC is not obviously the right answer for flights out
-of New York: a departure at 23:30 local on 31 December lands in the following
-year's first bucket. It is not a rounding detail: 37,037 of the 328,521 scored
-departures — 11% — fall in a different calendar day under `America/New_York`
-than under UTC, and the year has 365 local days against 366 UTC ones. The other
-two dialects can bucket in any zone
-(`as.Date(time_hour, tz = "America/New_York")`, `lubridate::floor_date`); Ibex
-cannot. `Timestamp` is a bare instant — nanoseconds since the epoch with no
-zone attached — so `resample 1d` always cuts on UTC midnight, and no argument
-exists to say otherwise. Shifting the instants by a fixed offset first is not a
-workaround, because the offset changes at the two DST transitions inside 2013.
-See [Timestamps carry no time zone](#timestamps-carry-no-time-zone) below.
+**Day bucketing — whose midnight?** All three scripts cut New York days. It is
+not a rounding detail: 37,037 of the 328,521 scored departures — 11% — fall in a
+different calendar day under `America/New_York` than under UTC, and the year has
+365 local days against 366 UTC ones. dplyr and data.table have to say so at the
+call (`as.Date(time_hour, tz = "America/New_York")`), because `as.Date()` cuts
+on UTC by default. In Ibex the zone belongs to the column: `time_hour` arrives
+from R labelled `America/New_York`, and `resample 1d` cuts on that calendar,
+daylight-saving transitions included.
 
 `compare.R` runs all three and asserts they agree column by column, so the claim
 is checked rather than asserted.
@@ -178,13 +173,10 @@ to interpolate towards.
 - **Boolean conjunction is `&&`, not `and`**, inside a `filter` predicate.
 - **Timestamps are instants; the zone is metadata.** `Timestamp` is
   `{int64_t nanos}`. A column may carry an IANA zone beside its instants, and a
-  `POSIXct` bound through the Arrow path comes back in the zone it arrived in,
-  but nothing in the engine interprets that zone yet: calendar boundaries —
-  `resample` above all — still cut on UTC. That a zone is a property of a
-  *column* rather than of a row is deliberate (SPEC 2.4); per-row zones belong
-  in a column of their own beside the instant. The zone also does not yet
-  survive a query, so results that have been through an operator come back
-  labelled UTC.
+  `POSIXct` column comes back in the zone it arrived in. `resample` reads that
+  zone; `Date(t)` does not, and always cuts on UTC. That a zone is a property of
+  a *column* rather than of a row is deliberate (SPEC 2.4); per-row zones belong
+  in a column of their own beside the instant.
 - **`count()` returns `Int64`.** Converting a result containing Int64 or
   Timestamp columns to a data.frame can emit a nanoarrow warning about possible
   loss of precision in the conversion to `double`. It is expected here; the

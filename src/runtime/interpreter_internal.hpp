@@ -1215,6 +1215,26 @@ inline void append_text_cell(ColumnValue& column, const ScalarValue& value) {
 inline auto null_column(const NullScalar& null, std::size_t rows)
     -> std::pair<ColumnValue, ValidityBitmap>;
 
+/// `pmin` of two values: the smaller one, or NaN if either is NaN.
+template <typename T>
+[[nodiscard]] inline auto row_min(T a, T b) -> T {
+    if constexpr (std::is_floating_point_v<T>) {
+        return b < a || std::isnan(b) ? b : a;
+    } else {
+        return b < a ? b : a;
+    }
+}
+
+/// `pmax` of two values: the larger one, or NaN if either is NaN.
+template <typename T>
+[[nodiscard]] inline auto row_max(T a, T b) -> T {
+    if constexpr (std::is_floating_point_v<T>) {
+        return b > a || std::isnan(b) ? b : a;
+    } else {
+        return b > a ? b : a;
+    }
+}
+
 inline auto broadcast_scalar_column(const ScalarValue& value, std::size_t rows) -> ColumnValue {
     return std::visit(
         [rows](const auto& v) -> ColumnValue {

@@ -438,10 +438,10 @@ auto eval_double_tree_node(const NumericTreeNode& node,
             return {.data = nullptr, .scalar = node.double_scalar};
         case NumericTreeNode::Kind::Min:
             return combine_tree_blocks(values[node.left], values[node.right], dst, count,
-                                       [](double a, double b) { return std::min(a, b); });
+                                       [](double a, double b) { return row_min(a, b); });
         case NumericTreeNode::Kind::Max:
             return combine_tree_blocks(values[node.left], values[node.right], dst, count,
-                                       [](double a, double b) { return std::max(a, b); });
+                                       [](double a, double b) { return row_max(a, b); });
         case NumericTreeNode::Kind::Unary: {
             const Block& child = values[node.left];
             if (child.data == nullptr) {

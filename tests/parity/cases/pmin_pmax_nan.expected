@@ -1,0 +1,7 @@
+// Worked out by hand: the table the case must give. Row k = 0 has n = NaN.
+Table {
+    k = [0, 3], a = [true, false], b = [true, false], c = [true, false], d = [true, false],
+    e = [true, false], f = [true, false], h = [true, false], i = [true, false], j = [true, false],
+    l = [true, false], o = [true, false], p = [true, false], q = [true, false], r = [true, false],
+    s = [true, false], w = [true, true], kept = [0.5, 3.0], lost = [false, false], z = [1, 0]
+};

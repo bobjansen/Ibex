@@ -15746,6 +15746,33 @@ TEST_CASE("grouped update mixes a per-row column with an inline aggregate", "[up
     REQUIRE((*d)[4] == Catch::Approx(5.0));
 }
 
+TEST_CASE("pmin/pmax are NaN for a NaN in any position", "[update][pmin]") {
+    runtime::Table t;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    t.add_column("x", Column<double>{1.0, nan, 3.0});
+    t.add_column("y", Column<double>{2.0, 2.0, 2.0});
+    t.add_column("i", Column<std::int64_t>{5, 5, 5});
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+
+    // Two columns, a scalar on either side, a compiled tree, mixed types.
+    const std::vector<std::string> fields = {
+        "pmax(x, y)",   "pmax(y, x)",   "pmin(x, y)",       "pmin(y, x)",
+        "pmax(x, 2.0)", "pmax(2.0, x)", "pmin(2.0, x)",     "pmin(y, 9, x)",
+        "pmax(i, x)",   "pmax(x, i)",   "pmax(y * 1.0, x)", "pmin(x + 1.0, y)",
+    };
+    for (const auto& field : fields) {
+        CAPTURE(field);
+        auto ir = require_ir(("t[update { v = " + field + " }];").c_str());
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE(result.has_value());
+        const auto& v = std::get<Column<double>>(*result->find("v"));
+        CHECK_FALSE(std::isnan(v[0]));
+        CHECK(std::isnan(v[1]));
+        CHECK_FALSE(std::isnan(v[2]));
+    }
+}
+
 TEST_CASE("update pmin/pmax vectorise (clip, nested, col-col, int)", "[update][pmin]") {
     // pmin/pmax must take the compiled numeric fast path, not the per-row scalar
     // registry. Covers the SIMD 2-arg clip, nested pmin(pmax(...)), column×column,

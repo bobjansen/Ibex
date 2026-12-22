@@ -1980,7 +1980,8 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                             return std::unexpected(std::string(name) +
                                                    ": arguments must all be comparable");
                         }
-                        return want_min ? *c < *b : *c > *b;
+                        // As `row_min` / `row_max`: a NaN wins and is kept.
+                        return std::isnan(*c) || (want_min ? *c < *b : *c > *b);
                     }
                     if (std::holds_alternative<std::string>(cand) &&
                         std::holds_alternative<std::string>(best)) {

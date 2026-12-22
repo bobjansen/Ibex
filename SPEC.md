@@ -5121,7 +5121,9 @@ unbiased choice for repeated rounding.
 scalar functions. Aggregate `min(col)` / `max(col)` remain aggregate-only,
 for contexts such as `select { hi = max(price) }, by symbol`. Row-wise
 `pmin` / `pmax` require comparable arguments of one type; `Int64` and
-`Float64` may be mixed and widen to `Float64`.
+`Float64` may be mixed and widen to `Float64`. The result is null if any
+argument is null, and otherwise `NaN` if any is `NaN`, whatever their order.
+The aggregates `min` and `max` skip both.
 
 Passing a non-numeric value is a type error. An unknown mode is a compile-time
 error.

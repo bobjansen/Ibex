@@ -1,0 +1,18 @@
+// A NaN argument makes `pmin` / `pmax` NaN whatever its position, a null one
+// makes them null. Each field takes another evaluation path.
+let t = Table { g = [1, 1, 2, 2], k = [0, 1, 2, 3], y = [0.5, 0.5, 0.5, 0.5] };
+let u = t[update { x = Float64(k), n = Float64(k) / Float64(k), m = case { k == 2 => null, else => y } }];
+let v = u[update {
+    a = pmax(n, y), b = pmax(y, n), c = pmin(n, y), d = pmin(y, n),
+    e = pmax(n, 0.5), f = pmax(0.5, n), h = pmin(0.5, n),
+    i = pmax(y * 1.0, n + 0.0), j = pmin(y, x, n), l = pmin(n, x, y),
+    o = pmax(k, n), p = pmax(n, k), q = pmin(y, pmax(0.1, n)),
+    r = pmax(m, n), s = pmin(n, m), w = pmax(0.1, 0.0 / 0.0)
+}];
+v[update {
+    a = is_nan(a), b = is_nan(b), c = is_nan(c), d = is_nan(d), e = is_nan(e), f = is_nan(f),
+    h = is_nan(h), i = is_nan(i), j = is_nan(j), l = is_nan(l), o = is_nan(o), p = is_nan(p),
+    q = is_nan(q), r = coalesce(is_nan(r), false), s = coalesce(is_nan(s), false), w = is_nan(w),
+    kept = pmax(0.5, x), lost = is_null(pmax(m, n))
+}][update { z = sum(case { is_nan(pmax(y, n)) => 1, else => 0 }) }, by g]
+ [filter !(pmax(y, n) > 0.9) || k == 3][select { k, a, b, c, d, e, f, h, i, j, l, o, p, q, r, s, w, kept, lost, z }];

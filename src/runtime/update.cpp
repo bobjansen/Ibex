@@ -961,12 +961,12 @@ auto eval_numeric_double_node_block(const NumericUpdateNode& node, std::uint32_t
         }
         case NumericUpdateNode::Kind::Min:
             eval_numeric_binary_block(dst, values[node.left], values[node.right], count,
-                                      [](double a, double b) { return b < a ? b : a; });
+                                      [](double a, double b) { return row_min(a, b); });
             value = NumericBlockValue<double>{.data = dst};
             return;
         case NumericUpdateNode::Kind::Max:
             eval_numeric_binary_block(dst, values[node.left], values[node.right], count,
-                                      [](double a, double b) { return b > a ? b : a; });
+                                      [](double a, double b) { return row_max(a, b); });
             value = NumericBlockValue<double>{.data = dst};
             return;
         case NumericUpdateNode::Kind::UnaryDouble: {
@@ -1181,8 +1181,7 @@ auto eval_numeric_update_blocks(const std::vector<NumericUpdateNode>& nodes, std
 // branch-free array kernels. Only fires when both operands resolve to a raw
 // pointer/scalar of the *same* numeric category (both Double or both Int) — a
 // mixed int/double clip or a nested pmin(pmax(...)) falls through to the generic
-// blocked NumericUpdateNode evaluator. The compare order (`b < a ? b : a`) matches the
-// scalar pmin builtin for NaN/tie parity.
+// blocked NumericUpdateNode evaluator.
 auto try_fast_update_pminmax(const ir::Expr& expr, const Table& input, RowRange range,
                              ExprType output_kind, const ScalarRegistry* scalars)
     -> std::optional<ColumnValue> {
@@ -1211,10 +1210,7 @@ auto try_fast_update_pminmax(const ir::Expr& expr, const Table& input, RowRange 
     const auto run = [&](auto* dst, auto lp, auto ls, auto rp, auto rs) {
         using V = std::decay_t<decltype(ls)>;
         const auto pick = [is_min](V a, V b) -> V {
-            if (is_min) {
-                return b < a ? b : a;
-            }
-            return b > a ? b : a;
+            return is_min ? row_min(a, b) : row_max(a, b);
         };
         // A local trip count: an int64_t store may alias the captured size_t
         // rows, which would be reloaded every row and block vectorization.

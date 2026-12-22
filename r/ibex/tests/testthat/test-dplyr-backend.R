@@ -26,6 +26,24 @@ test_that("ibex_tbl identity is lazy, repeatable, and schema-aware", {
     expect_length(attr(schema, "grouped_by"), 0L)
 })
 
+test_that("summarise() does not read a column that an earlier field replaced", {
+    input <- tibble::tibble(x = c(1, 2, 4), y = 1:3)
+    total <- 100
+    replaced <- list(
+        function(data) dplyr::summarise(data, x = mean(x), s = sd(x)),
+        function(data) dplyr::summarise(data, x = mean(x), s = sum(.data$x)),
+        # Nor a variable of the name of an earlier field.
+        function(data) dplyr::summarise(data, total = sum(x), share = max(x) / total)
+    )
+    for (run in replaced) {
+        expect_error(run(ibex_tbl(input, fallback = "error")), "Cannot translate",
+                     class = "ibex_translation_error")
+        expect_equal(run(ibex_tbl(input, fallback = "collect")), run(input))
+    }
+    kept <- function(data) dplyr::summarise(data, s = sd(x), x = mean(x), y = max(y))
+    expect_equal(dplyr::collect(kept(ibex_tbl(input, fallback = "error"))), kept(input))
+})
+
 test_that("a windowed mutate() takes several min() and max() fields", {
     ticks <- data.frame(
         ts = as.POSIXct("2024-06-01 09:30:00", tz = "America/New_York") + c(0, 60, 120, 180),

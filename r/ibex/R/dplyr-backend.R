@@ -862,6 +862,9 @@ ibex_expr_result <- function(code, type = "Unknown", nullable = TRUE, aggregate 
 }
 
 ibex_column_expr <- function(name, x, state) {
+    if (name %in% state$created) {
+        ibex_unsupported(paste0("`", name, "` is an earlier field of the same summarise()."), as.name(name))
+    }
     pos <- match(name, x$schema$names)
     if (is.na(pos)) ibex_unsupported(paste0("Unknown column `", name, "`."), as.name(name))
     if (!is.null(state$used_columns)) state$used_columns <- union(state$used_columns, name)
@@ -1240,7 +1243,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     if (is.symbol(expr)) {
         name <- as.character(expr)
-        if (name %in% x$schema$names) {
+        if (name %in% c(x$schema$names, state$created)) {
             result <- ibex_column_expr(name, x, state)
             if (inside_aggregate) result$refs <- character()
             return(result)
@@ -2386,6 +2389,8 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
             value <- ibex_translate_quosure(quo, .data, "aggregate", state)
             if (!value$aggregate) ibex_unsupported("Native summarise expressions must contain an aggregate.", rlang::quo_get_expr(quo))
             if (!all(value$refs %in% keys)) ibex_unsupported("summarise() references non-group columns outside aggregate calls.", rlang::quo_get_expr(quo))
+            # To dplyr, the name now means this one value per group.
+            state$created <- c(state$created, name)
             list(name = name, code = value$code, type = value$type)
         }, dots, names(dots))
         group_pos <- match(keys, .data$schema$names)

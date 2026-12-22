@@ -13,7 +13,7 @@ collection and `fallback = "collect"` makes it silent.
 | Time series | `as_timeframe(timestamp)` promotes Timestamp, Date, or Int64-nanosecond data; `window("5m")` applies to the next native `mutate()`; rolling helpers and `window_start()` / `window_end()` translate lazily; `resample("1m", close = last(price), .by = symbol)` produces fixed bars | A missing/nullable index, invalid duration, local evaluation of a rolling marker, resampling without a TimeFrame, or `window()` followed by `summarise()`, `count()` or `tally()` |
 | `select`, `rename`, `relocate` | tidyselect is resolved against the stored schema in R; non-syntactic names are quoted centrally | A column name containing the Ibex template marker `${` is rejected until the lexer can quote it unambiguously |
 | `rename_with` | Runs the name function on the tidyselect-selected schema names and applies the rename lazily while preserving column order, grouping, and ordering | Invalid names or callback results are rejected by dplyr |
-| `filter` | Arithmetic, comparison, `%in%` with an atomic candidate vector, `&`, `|`, `!`, registered scalar functions, `between()`, `is.na()`, and `is.nan()`; aggregate and rank predicates with `.by` or existing groups; descending rank on numeric columns with `desc()` | `.preserve = TRUE`, unknown/masked calls, R recycling, unsupported rank helpers, and unsupported captures |
+| `filter` | Arithmetic, comparison, `%in%` with an atomic, `Date` or `POSIXct` candidate vector, `&`, `|`, `!`, registered scalar functions, `between()`, `is.na()`, and `is.nan()`; aggregate and rank predicates with `.by` or existing groups; descending rank on numeric columns with `desc()` | `.preserve = TRUE`, unknown/masked calls, R recycling, unsupported rank helpers, and unsupported captures |
 | `filter_out` | With dplyr 1.2 or newer, lazily drops rows where all supplied conditions are true. False and missing predicates keep rows. Supports existing groups and `.by` | Same translation limits as `filter()` |
 | `mutate`, `transmute` | Sequential fields, row-local registered expressions, captured length-one scalars; grouped aggregates broadcast with Ibex `by`; `min_rank(x)`, `dense_rank(x)`, `row_number(x)`, and `cume_dist(x)`; `lag()` and `lead()` with a literal non-negative offset and a scalar default of the column's type or a number that converts to it exactly, on numeric, logical, character, Date and `POSIXct` values; `order_by` on a numeric, logical, character, Date, or Timestamp column in a regular table. `mutate()` supports `.by`, all four `.keep` modes, and tidyselect placement of new columns with `.before` or `.after`. | Zero-column results, unknown/masked calls, arbitrary R closures, unsupported rank helpers, and ordered shifts with computed keys, TimeFrames, or grouping keys overwritten earlier in the verb |
 | `if_else()` | A row-local logical condition with compatible numeric, logical, character, Date or `POSIXct` branches. Branches may be scalars or row expressions, and an optional `missing` branch handles a missing condition. | Explicit `ptype` or `size`, incompatible or other classed branches, mixed Date and `POSIXct` branches, and column branches with a scalar condition |
@@ -69,7 +69,22 @@ zone. A captured `POSIXct` value brings its own, by the same rule as a column's.
 Where an expression combines several, the first one decides, as in dplyr:
 `pmax(start, p)` takes the zone of `start` and `pmax(p, start)` that of `p`.
 `if_else()` reads its branches as `true`, `false`, `missing`, and there, as in
-`coalesce()`, a captured value without a zone gives way to one that has one.
+`coalesce()`, a captured value without a zone gives way to one that has one. A
+date beside a timestamp in either, or as the default of a shift of one, is
+midnight in the timestamp's zone, or the first instant of its day where the
+clocks skipped midnight. A date column beyond the range of an Ibex timestamp
+(1677 to 2262) is an error on collection. A timestamp serves as the default for
+a date if it is midnight in its own zone.
+`between()` reads dates and timestamps the same way. The operators `<`, `==` and
+so on, and `pmin()` and `pmax()`, do not: R warns and compares days with seconds,
+so they are left to local dplyr.
+A single text beside such an operator is read by R's own rules: as a date next to
+a date, and next to a timestamp as a time in the session's zone, not the
+column's. A text column uses local dplyr.
+`%in%` takes a vector of dates or timestamps. As in R, a date matches by the text
+it prints as, so also in `d %in% "2024-03-10"`, a timestamp by its instant in
+whatever zone, and a date never matches a timestamp. `%in%` between a timestamp
+and text or numbers uses local dplyr.
 
 Int64 comes back to R as a double, because R has no 64-bit integer vector.
 That widening is not undone when the values would fit in an `integer()`: a

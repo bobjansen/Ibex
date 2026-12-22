@@ -820,9 +820,15 @@ ibex_call <- function(name, args) {
     list(kind = "call", name = name, args = args)
 }
 
-ibex_translate_default <- function(default, type, env, state, expr) {
+# `zone` is that of the input, and read only where a date must become a time.
+ibex_translate_default <- function(default, type, env, state, expr, zone = "") {
     if (is.null(default)) return("null")
     scalar <- tryCatch(rlang::eval_bare(default, env), error = function(e) NULL)
+    if (length(scalar) == 1L && type == "Date" && inherits(scalar, "POSIXct")) {
+        scalar <- ibex_midnight_date(scalar, expr)
+    } else if (length(scalar) == 1L && type == "Timestamp" && inherits(scalar, "Date")) {
+        scalar <- ibex_date_midnight(scalar, zone, expr)
+    }
     class <- switch(type, Date = "Date", Timestamp = "POSIXct", NULL)
     if (length(scalar) == 1L && !is.null(class) && inherits(scalar, class)) {
         if (is.na(scalar)) return("null")
@@ -936,6 +942,7 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
         ibex_unsupported("Native if_else() cannot recycle a column against a scalar condition.", expr)
     }
 
+    branches <- ibex_dates_to_times(branches, x, state, expr)
     types <- setdiff(unique(vapply(branches, `[[`, character(1), "type")), "Unknown")
     type <- if (length(types) && all(types %in% c("Int64", "Float64"))) {
         if ("Float64" %in% types) "Float64" else "Int64"
@@ -990,6 +997,89 @@ ibex_propagate_nan <- function(code, values) {
         arms <- c(arms, list(ibex_call("is_nan", list(values[[i]]$code)), " => ", answer, ", "))
     }
     do.call(ibex_fragment, c(list("(case { "), arms, list("else => ", code, " })")))
+}
+
+# The instant `date` starts at in `zone`, which is where dplyr puts a date among
+# timestamps. NA is UTC, and "" a zone that is not known.
+ibex_date_midnight <- function(date, zone, expr) {
+    if (identical(zone, "")) {
+        ibex_unsupported("A date meets a timestamp whose time zone is only known after collection.", expr)
+    }
+    if (is.na(zone)) zone <- "UTC"
+    if (is.na(date)) return(as.POSIXct(NA, tz = zone))
+    if (!is.finite(date) || unclass(date) != trunc(unclass(date))) {
+        ibex_unsupported("Only a whole date converts to a timestamp.", expr)
+    }
+    as.POSIXct(format(date, "%Y-%m-%d"), format = "%Y-%m-%d", tz = zone)
+}
+
+# The date `time` starts, in its own zone. As in dplyr, no other instant is one.
+ibex_midnight_date <- function(time, expr) {
+    if (is.na(time)) return(as.Date(NA))
+    zone <- attr(time, "tzone")[1L] %||% ""
+    day <- format(time, "%Y-%m-%d", tz = zone)
+    if (!isTRUE(as.POSIXct(day, format = "%Y-%m-%d", tz = zone) == time)) {
+        ibex_unsupported("A timestamp converts to a date only at midnight.", expr)
+    }
+    as.Date(day)
+}
+
+# R warns and compares the days of a date with the seconds of a timestamp.
+ibex_refuse_date_time <- function(values, expr) {
+    if (all(c("Date", "Timestamp") %in% vapply(values, `[[`, character(1), "type"))) {
+        ibex_unsupported(paste("R compares a date with a timestamp as days with seconds.",
+                               "Use between(), or compare with a POSIXct in the zone you mean."), expr)
+    }
+}
+
+# A captured text compared with a date or a timestamp is read as one, by R's own
+# rules: a time is in the session's zone, whatever the zone of the other side.
+ibex_text_to_time <- function(value, type, state, expr) {
+    if (!type %in% c("Date", "Timestamp") || !value$type %in% c("String", "Categorical")) return(value)
+    if (!is.list(value$code) || !identical(value$code$kind, "capture")) {
+        ibex_unsupported("Only a single text converts to a date or timestamp.", expr)
+    }
+    read <- if (type == "Date") base::as.Date else base::as.POSIXct
+    time <- tryCatch(read(state$scalars[[value$code$id]]), error = function(e) {
+        ibex_unsupported(paste0("The text does not convert: ", conditionMessage(e), "."), expr)
+    })
+    state$scalars[[value$code$id]] <- NULL
+    ibex_capture_scalar(state, time, expr)
+}
+
+# The dates or timestamps in `candidates` that `%in%` can find in a column of
+# `type`. R matches the text of a date, which ignores a part of a day, and the
+# instant of a timestamp. The two never match each other, but an NA matches an NA.
+# A NaN or an infinite one is never in a column.
+ibex_time_candidates <- function(candidates, type) {
+    if (!type %in% c("Date", "Timestamp")) return(candidates)
+    number <- as.double(unclass(candidates))
+    missing <- is.na(number) & !is.nan(number)
+    dates <- inherits(candidates, "Date")
+    keep <- missing | (is.finite(number) & dates == (type == "Date"))
+    if (dates) .Date(floor(number[keep])) else .POSIXct(number[keep], "UTC")
+}
+
+# `values`, with dates turned into timestamps where another value is one.
+ibex_dates_to_times <- function(values, x, state, expr) {
+    types <- vapply(values, `[[`, character(1), "type")
+    if (!all(c("Date", "Timestamp") %in% types)) return(values)
+    zone <- ibex_code_zone(ibex_call("coalesce", lapply(values[types == "Timestamp"], `[[`, "code")),
+                           x, state$scalars)
+    lapply(values, function(value) {
+        if (value$type != "Date") return(value)
+        if (is.list(value$code) && identical(value$code$kind, "capture")) {
+            midnight <- ibex_date_midnight(state$scalars[[value$code$id]], zone, expr)
+            state$scalars[[value$code$id]] <- NULL
+            return(ibex_capture_scalar(state, midnight, expr))
+        }
+        if (identical(zone, "")) {
+            ibex_unsupported("A date meets a timestamp whose time zone is only known after collection.", expr)
+        }
+        value$code <- ibex_call("with_timezone", list(value$code, paste0("\"", if (is.na(zone)) "UTC" else zone, "\"")))
+        value$type <- "Timestamp"
+        value
+    })
 }
 
 # The arguments of a coalesce(), which the core wants of one type, cast to the
@@ -1172,17 +1262,26 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (length(expr) != 3L) ibex_unsupported("`%in%` requires a value and a vector of candidates.", expr)
         value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
         candidates <- tryCatch(rlang::eval_bare(expr[[3]], quo_env), error = function(e) e)
-        if (inherits(candidates, "error") || is.object(candidates) ||
+        is_time <- function(v) identical(class(v), "Date") || identical(class(v), c("POSIXct", "POSIXt"))
+        if (inherits(candidates, "error") || (is.object(candidates) && !is_time(candidates)) ||
             !(is.null(candidates) || typeof(candidates) %in% c("logical", "integer", "double", "character")) ||
             !is.null(dim(candidates))) {
             ibex_unsupported("Native `%in%` requires an ordinary atomic candidate vector.", expr)
         }
-        nan_candidates <- is.nan(candidates)
+        if (value$type == "Date" && is.character(candidates)) {
+            # R matches the text of a date, so any other spelling matches nothing.
+            dates <- as.Date(candidates, format = "%Y-%m-%d")
+            same <- is.na(candidates) | (!is.na(dates) & as.character(dates) == candidates)
+            candidates <- dates[same]
+        }
+        if (is_time(candidates)) candidates <- ibex_time_candidates(candidates, value$type)
+        nan_candidates <- if (is_time(candidates)) logical(length(candidates)) else is.nan(candidates)
         present <- candidates[!is.na(candidates)]
         numeric_value <- value$type %in% c("Int64", "Float64")
         compatible <- ((numeric_value || value$type == "Bool") &&
                            (is.numeric(candidates) || is.logical(candidates))) ||
-            (value$type %in% c("String", "Categorical") && is.character(candidates))
+            (value$type %in% c("String", "Categorical") && is.character(candidates)) ||
+            (value$type %in% c("Date", "Timestamp") && is_time(candidates))
         if ((length(present) || any(nan_candidates)) && !compatible) {
             ibex_unsupported("Native `%in%` requires compatible value and candidate types.", expr)
         }
@@ -1191,7 +1290,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             logical_values <- c(FALSE, TRUE)
             present <- logical_values[logical_values %in% present]
         }
-        comparisons <- lapply(present, function(element) {
+        comparisons <- lapply(as.list(present), function(element) {
             candidate <- ibex_capture_scalar(state, element, expr[[3]])
             ibex_fragment("(", value$code, " == ", candidate$code, ")")
         })
@@ -1246,6 +1345,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         }
         left <- translate(expr[[2]])
         right <- translate(expr[[3]])
+        if (comparison) {
+            ibex_refuse_date_time(list(left, right), expr)
+            left <- ibex_text_to_time(left, right$type, state, expr)
+            right <- ibex_text_to_time(right, left$type, state, expr)
+        }
         dates <- character()
         arithmetic <- operator %in% c("+", "-", "*", "/", "%%")
         # In arithmetic a logical counts, and dates and times move by a count.
@@ -1352,7 +1456,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             !value$type %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp")) {
             ibex_unsupported("Native lag() and lead() require an atomic row expression.", expr)
         }
-        default <- ibex_translate_default(matched$default, value$type, quo_env, state, expr)
+        default <- ibex_translate_default(matched$default, value$type, quo_env, state, expr,
+                                          ibex_code_zone(value$code, x, state$scalars))
         code <- ibex_call(fn, list(value$code, as.character(as.integer(offset)), default = default))
         if (!is.null(matched$order_by)) {
             key <- ibex_translate_expr(matched$order_by, quo_env, x, context, state)
@@ -1544,7 +1649,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             ibex_unsupported("Native min() and max() cannot use infinity as an integer default.", expr)
         }
         if (length(default_index)) {
-            fallback$default <- ibex_translate_default(args[[default_index]], type, quo_env, state, expr)
+            fallback$default <- ibex_translate_default(args[[default_index]], type, quo_env, state, expr,
+                                                       ibex_code_zone(value$code, x, state$scalars))
         }
         code <- ibex_call(if (fn == "sd") "std" else fn, c(list(value$code), fallback))
         if (fn %in% c("min", "max") && type == "Float64" && !na_rm) {
@@ -1604,7 +1710,17 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             translated <- translated[!plain]
         }
         if (length(translated) == 1L) return(translated[[1L]])
+        translated <- ibex_dates_to_times(translated, x, state, expr)
         translated <- ibex_common_type(translated, expr)
+    }
+    # Unlike `<`, between() casts its arguments to a common type.
+    if (identity == "dplyr::between") translated <- ibex_dates_to_times(translated, x, state, expr)
+    if (identity %in% c("base::pmin", "base::pmax")) ibex_refuse_date_time(translated, expr)
+    if (identity %in% c("dplyr::between", "base::pmin", "base::pmax")) {
+        types <- vapply(translated, `[[`, character(1), "type")
+        if (any(types %in% c("Date", "Timestamp")) && any(types %in% c("String", "Categorical"))) {
+            ibex_unsupported("Text among dates or timestamps is native only beside an operator such as `<`.", expr)
+        }
     }
     if (!identity %in% c("base::is.na", "base::is.nan")) {
         known <- vapply(Filter(function(value) !isTRUE(value$plain_na), translated), `[[`, character(1), "type")
@@ -1993,7 +2109,10 @@ ibex_stage_ordered_shifts <- function(x, shifts, output_name, scalars) {
         }
         x <- ibex_append_step(x, list(kind = "order", names = c(key, position),
                                       descending = c(FALSE, FALSE)), ordering = NULL)
-        x <- ibex_add_private_field(x, names(shifts)[[i]], shift$code, shift$type, by = x$groups)
+        x <- ibex_add_private_field(x, names(shifts)[[i]], shift$code, shift$type, by = x$groups,
+                                    zone = if (shift$type == "Timestamp") {
+                                        ibex_code_zone(shift$code, x, scalars)
+                                    } else NA_character_)
     }
     ibex_append_step(x, list(kind = "order", names = position, descending = FALSE),
                      ordering = ordering)
@@ -2021,7 +2140,7 @@ ibex_timestamp_zones <- function(code, x, scalars) {
     kind <- code$kind
     if (identical(kind, "column")) {
         type <- x$schema$types[match(code$name, x$schema$names)]
-        return(if (identical(type, "Timestamp")) NA_character_ else character())
+        return(if (isTRUE(type == "Timestamp")) NA_character_ else character())
     }
     if (identical(kind, "capture")) {
         value <- scalars[[code$id]]
@@ -2041,13 +2160,43 @@ ibex_timestamp_zones <- function(code, x, scalars) {
     unlist(lapply(parts, ibex_timestamp_zones, x, scalars), use.names = FALSE)
 }
 
+# The zone a computed column of each type starts out with, until it is worked out.
+ibex_unknown_zone <- function(types) {
+    unname(ifelse(types == "Timestamp", "", NA_character_))
+}
+
+# The zone of a timestamp computed by `code`: NA for UTC, "" where it is not known.
+ibex_code_zone <- function(code, x, scalars) {
+    zones <- ibex_timestamp_zones(code, x, scalars)
+    if (!length(zones)) return("")
+    zone <- zones[[1L]]
+    if (is.na(zone)) {
+        # A column decides. Which one does not matter if all have the same zone.
+        columns <- ibex_code_columns(code)
+        pos <- match(columns, x$schema$names)
+        pos <- pos[!is.na(pos) & x$schema$types[pos] == "Timestamp"]
+        zone <- unique(x$schema$timezone[pos])
+        return(if (length(zone) == 1L) zone else "")
+    }
+    if (!nzchar(zone)) zone <- .Call(ibex_c_posixct_zone, .POSIXct(0))
+    if (identical(zone, "UTC")) NA_character_ else zone
+}
+
+ibex_code_columns <- function(code) {
+    if (!is.list(code)) return(character())
+    if (identical(code$kind, "column")) return(code$name)
+    parts <- if (is.null(code$kind)) code else c(code$args, code$parts)
+    unlist(lapply(parts, ibex_code_columns), use.names = FALSE)
+}
+
 # An Ibex scalar has no zone, so a field that takes its zone from a captured
 # POSIXct needs a label. A column brings its own zone. `x` is the plan the fields
-# read, `out` the plan that holds them.
+# read, `out` the plan that holds them, whose schema records the zones.
 ibex_label_zones <- function(out, fields, x, scalars) {
     labels <- list()
     for (field in fields) {
         if (!identical(field$type, "Timestamp")) next
+        out$schema$timezone[[match(field$name, out$schema$names)]] <- ibex_code_zone(field$code, x, scalars)
         zones <- ibex_timestamp_zones(field$code, x, scalars)
         if (!length(zones) || is.na(zones[[1L]])) next
         zone <- if (nzchar(zones[[1L]])) zones[[1L]] else .Call(ibex_c_posixct_zone, .POSIXct(0))
@@ -2101,11 +2250,11 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
             schema$names <- c(schema$names, name)
             schema$types <- c(schema$types, translated$type)
             schema$categorical <- c(schema$categorical, FALSE)
-            schema$timezone <- c(schema$timezone, NA_character_)
+            schema$timezone <- c(schema$timezone, ibex_unknown_zone(translated$type))
         } else {
             schema$types[[pos]] <- translated$type
             schema$categorical[[pos]] <- FALSE
-            schema$timezone[[pos]] <- NA_character_
+            schema$timezone[[pos]] <- ibex_unknown_zone(translated$type)
         }
         ordering <- out$ordering
         if (!is.null(ordering) && name %in% ordering$name) ordering <- NULL
@@ -2113,6 +2262,7 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
         out <- ibex_label_zones(out, list(list(name = name, code = translated$code, type = translated$type)),
                                 source, state$scalars)
         if (has_ordered_shifts) {
+            schema <- out$schema
             positions <- match(output_names, schema$names)
             schema[c("names", "types", "categorical", "timezone")] <- lapply(
                 schema[c("names", "types", "categorical", "timezone")],
@@ -2245,7 +2395,8 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
             names = c(keys, names(dots)),
             types = c(.data$schema$types[group_pos], vapply(translated, `[[`, character(1), "type")),
             categorical = c(.data$schema$categorical[group_pos], rep(FALSE, length(translated))),
-            timezone = c(.data$schema$timezone[group_pos], rep(NA_character_, length(translated))),
+            timezone = c(.data$schema$timezone[group_pos],
+                         ibex_unknown_zone(vapply(translated, `[[`, character(1), "type"))),
             rows = NA_real_
         )
         groups <- switch(groups_mode, drop = character(), drop_last = head(keys, -1L), keep = keys)
@@ -2300,7 +2451,8 @@ resample.ibex_tbl <- function(.data, duration, ..., .by = NULL, aligned = FALSE)
             names = c(.data$time_index, output_keys, names(dots)),
             types = c(.data$schema$types[[index_pos]], .data$schema$types[output_key_pos], vapply(translated, `[[`, character(1), "type")),
             categorical = c(.data$schema$categorical[[index_pos]], .data$schema$categorical[output_key_pos], rep(FALSE, length(translated))),
-            timezone = c(.data$schema$timezone[[index_pos]], .data$schema$timezone[output_key_pos], rep(NA_character_, length(translated))),
+            timezone = c(.data$schema$timezone[[index_pos]], .data$schema$timezone[output_key_pos],
+                         ibex_unknown_zone(vapply(translated, `[[`, character(1), "type"))),
             rows = NA_real_
         )
         out <- ibex_append_step(.data, list(kind = "resample", duration = ibex_duration(duration),
@@ -2745,12 +2897,13 @@ ibex_join_schema <- function(x, y, keys, suffix) {
 }
 
 ibex_add_private_field <- function(x, name, code, type, by = character(),
-                                   scalars = x$captured_scalars) {
+                                   scalars = x$captured_scalars,
+                                   zone = ibex_unknown_zone(type)) {
     schema <- x$schema
     schema$names <- c(schema$names, name)
     schema$types <- c(schema$types, type)
     schema$categorical <- c(schema$categorical, FALSE)
-    schema$timezone <- c(schema$timezone, NA_character_)
+    schema$timezone <- c(schema$timezone, zone)
     ibex_append_step(x, list(kind = "update", groups = by,
                              fields = list(list(name = name, code = code))),
                      schema = schema, scalars = scalars)

@@ -265,7 +265,6 @@ test_that("lag(), lead() and if_else() take timestamps and dates", {
         o = dplyr::if_else(flag, d, day), r = dplyr::if_else(flag, d, NA)))
     same(function(x) dplyr::filter(x, dplyr::if_else(flag, p, q) > start))
 
-    expect_error(dplyr::mutate(lazy, a = dplyr::if_else(flag, p, d)), "compatible")
     expect_error(dplyr::mutate(lazy, a = dplyr::lag(p, default = 1)), "scalar of the input type")
 })
 
@@ -323,4 +322,180 @@ test_that("an R integer column binds through the Arrow path", {
     # A Categorical collects back as the factor it was handed over as, rather
     # than being decoded to one R string per row.
     expect_equal(out$f, factor(c("a", "b", "a")))
+})
+
+test_that("a date among timestamps is midnight in their zone", {
+    old <- Sys.getenv("TZ", NA)
+    Sys.setenv(TZ = "Europe/Amsterdam")
+    on.exit(if (is.na(old)) Sys.unsetenv("TZ") else Sys.setenv(TZ = old))
+    `%||%` <- rlang::`%||%`
+    ny <- "America/New_York"
+    df <- data.frame(
+        d = as.Date(c("2024-03-10", NA, "1960-05-05", "2024-07-01")),
+        p = as.POSIXct("2024-03-10 12:30:00", tz = ny) + c(0, NA, 86400, NA),
+        u = as.POSIXct("2024-03-10 12:30:00", tz = "UTC") + c(NA, 1, NA, 3),
+        l = as.POSIXct("2024-03-10 12:30:00") + c(0, NA, 2, NA),
+        flag = c(TRUE, FALSE, NA, FALSE)
+    )
+    lazy <- ibex_tbl(df, fallback = "error")
+    day <- as.Date("2024-03-10")
+    none <- as.Date(NA)
+    start <- as.POSIXct("2024-03-10", tz = ny)
+    noon <- as.POSIXct("2024-03-10 12:00:00", tz = ny)
+    same <- function(verbs) {
+        # Ibex names the session's zone, which R leaves empty.
+        named <- function(t) {
+            t[] <- lapply(as.data.frame(t), function(v) {
+                if (inherits(v, "POSIXct") && !nzchar(attr(v, "tzone") %||% "")) {
+                    attr(v, "tzone") <- "Europe/Amsterdam"
+                }
+                v
+            })
+            as.data.frame(t)
+        }
+        expect_equal(named(dplyr::collect(verbs(lazy))), named(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = dplyr::lag(p, default = day), b = dplyr::lead(u, default = day),
+                                   c = dplyr::lag(l, default = day), e = dplyr::lag(p, default = none)))
+    utc_start <- as.POSIXct("2024-07-01", tz = "UTC")
+    same(function(t) dplyr::mutate(t, a = dplyr::lag(d, default = start), b = dplyr::lead(d, default = utc_start)))
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(p, day), b = dplyr::coalesce(u, day),
+                                   c = dplyr::coalesce(l, day), e = dplyr::coalesce(day, p)))
+    same(function(t) dplyr::mutate(t, a = dplyr::if_else(flag, p, day), b = dplyr::if_else(flag, day, start),
+                                   c = dplyr::if_else(flag, u, noon, missing = day)))
+    # A date column.
+    for (column in c("u", "p", "l")) {
+        time <- rlang::sym(column)
+        same(function(t) dplyr::mutate(t, a = dplyr::coalesce(d, !!time), b = dplyr::coalesce(!!time, d),
+                                       c = dplyr::if_else(flag, d, !!time)))
+    }
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(d, start), b = dplyr::if_else(flag, noon, d + 1)))
+    same(function(t) dplyr::mutate(t, a = dplyr::coalesce(dplyr::lag(d), p), .by = flag))
+    same(function(t) dplyr::filter(t, dplyr::coalesce(d, p) > start))
+    same(function(t) dplyr::summarise(t, a = dplyr::coalesce(dplyr::first(d, na_rm = TRUE),
+                                                             dplyr::first(p, na_rm = TRUE)), .by = flag))
+    # The zone of a computed column is known too.
+    same(function(t) dplyr::mutate(dplyr::mutate(t, k = p + 60, m = k), a = dplyr::coalesce(k, day),
+                                   b = dplyr::lag(m, default = day)))
+    same(function(t) dplyr::mutate(dplyr::summarise(t, k = dplyr::first(p, na_rm = TRUE), .by = flag),
+                                   a = dplyr::lag(k, default = day)))
+    same(function(t) dplyr::mutate(dplyr::mutate(t, k = dplyr::lag(p, order_by = d)), a = dplyr::coalesce(k, day)))
+
+    expect_error(dplyr::mutate(lazy, a = dplyr::lag(d, default = noon)), "only at midnight")
+    expect_error(dplyr::mutate(df, a = dplyr::lag(d, default = noon)))
+})
+
+test_that("a date column starts where its zone skipped midnight", {
+    origin <- as.POSIXct(0)
+    days <- as.Date(c("2018-11-04", "1993-08-21", "1993-08-22", "2023-04-28", "2024-07-01", NA))
+    # Not a zone that repeats midnight: R's choice there depends on the date before.
+    for (zone in c("America/Sao_Paulo", "Pacific/Kwajalein", "Africa/Cairo", "UTC")) {
+        df <- data.frame(d = days, p = as.POSIXct("2024-01-01 12:00:00", tz = zone) + 0:5)
+        lazy <- ibex_tbl(df, fallback = "error")
+        midnight <- function(t) dplyr::mutate(t, a = dplyr::if_else(p > origin, d, p))
+        expect_equal(as.data.frame(dplyr::collect(midnight(lazy))), midnight(df))
+    }
+    far <- ibex_tbl(data.frame(d = as.Date("9999-12-31"), p = as.POSIXct("2024-01-01", tz = "UTC")),
+                    fallback = "error")
+    expect_error(dplyr::collect(dplyr::mutate(far, a = dplyr::coalesce(d, p))), "outside the range")
+})
+
+test_that("between() mixes dates and timestamps, and other comparisons are left to R", {
+    ny <- "America/New_York"
+    df <- data.frame(
+        p = as.POSIXct("2024-03-10", tz = ny) + c(0, 3600, NA, -1, 82800, 82801),
+        d = as.Date(c("2024-03-10", "2024-03-11", "2024-03-10", NA, "2024-03-10", "2024-03-09"))
+    )
+    lazy <- ibex_tbl(df, fallback = "error")
+    day <- as.Date("2024-03-10")
+    start <- as.POSIXct("2024-03-10", tz = ny)
+    tokyo <- as.POSIXct("2024-03-10", tz = "Asia/Tokyo")
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = dplyr::between(p, day, day + 1), b = dplyr::between(d, start, start),
+                                   c = dplyr::between(p, d, d + 1), e = dplyr::between(p, day, start),
+                                   f = dplyr::between(d, tokyo, start), g = dplyr::between(d, day, start),
+                                   h = dplyr::between(p, day, as.Date(NA)), i = dplyr::between(p, NA, day)))
+    same(function(t) dplyr::filter(t, dplyr::between(p, day, day + 1)))
+    same(function(t) dplyr::filter(t, !dplyr::between(d, start, p)))
+
+    # Refused before the query runs, so that local dplyr can take over.
+    refused <- "days with seconds"
+    expect_error(dplyr::mutate(lazy, a = p > day), refused)
+    expect_error(dplyr::mutate(lazy, a = d == start), refused)
+    expect_error(dplyr::filter(lazy, d < p), refused)
+    expect_error(dplyr::mutate(lazy, a = pmax(p, day)), refused)
+    local <- ibex_tbl(df, fallback = "collect")
+    suppressMessages(suppressWarnings(expect_equal(
+        as.data.frame(dplyr::collect(dplyr::filter(local, p > day))), dplyr::filter(df, p > day))))
+})
+
+test_that("text compared with a date or timestamp is read as R reads it", {
+    old <- Sys.getenv("TZ", NA)
+    Sys.setenv(TZ = "Europe/Amsterdam")
+    on.exit(if (is.na(old)) Sys.unsetenv("TZ") else Sys.setenv(TZ = old))
+    df <- data.frame(
+        # An hour around midnight in Amsterdam, which is the zone of a text.
+        p = as.POSIXct("2024-03-10", tz = "Europe/Amsterdam") + c(0, 3600, NA, -1, 0.5),
+        d = as.Date(c("2024-03-10", "2024-03-11", "2024-03-10", NA, "2024-01-01")),
+        s = c("2024-03-10", "2024-03-11", NA, "2024-01-01", "2024-01-01")
+    )
+    attr(df$p, "tzone") <- "America/New_York"
+    df$f <- factor(df$s)
+    lazy <- ibex_tbl(df, fallback = "error")
+    text <- "2024-03-10"
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = d > "2024-03-10", b = text == d, c = d >= "2024/03/10",
+                                   e = d != "2024-3-1", g = d < "2024-03-10 23:00", h = d > "",
+                                   i = d > NA_character_, j = d + 1 > !!text, k = as.Date(p) == text))
+    same(function(t) dplyr::mutate(t, a = p > "2024-03-10", b = text <= p, c = p >= "2024-03-10 01:00",
+                                   e = p == "2024-03-10T01:00:00", g = p >= "2024-03-10 00:00:00.5",
+                                   h = p > NA_character_))
+    same(function(t) dplyr::filter(t, d >= "2024-03-10", p < "2024-03-10 01:00"))
+    same(function(t) dplyr::filter(t, !(d == text)))
+    same(function(t) dplyr::summarise(t, n = sum(d > "2024-01-01", na.rm = TRUE)))
+    # `%in%` matches the text a date prints as.
+    same(function(t) dplyr::mutate(t, a = d %in% "2024-03-10", b = d %in% c("2024-01-01", NA, "nope"),
+                                   c = d %in% "2024/03/10", e = d %in% c("2024-3-10", "2024-03-11"),
+                                   g = d %in% character()))
+
+    # R fails on these too, or has its own rules, so they are refused in time.
+    for (verb in rlang::exprs(d > "nope", p > "nope", p > "", d < "2024-02-30", d > s, p > s, d == f,
+                              dplyr::between(d, "2024-01-01", "2024-03-10"), pmax(d, "2024-03-10"))) {
+        expect_error(dplyr::mutate(lazy, a = !!verb), "text|Text")
+    }
+})
+
+test_that("%in% takes dates and timestamps", {
+    ny <- "America/New_York"
+    start <- as.POSIXct("2024-03-10", tz = ny)
+    day <- as.Date("2024-03-10")
+    df <- data.frame(
+        p = start + c(0, 3600, NA, 0.5, -18000),
+        d = as.Date(c("2024-03-10", "2024-03-11", "2024-03-10", NA, "1960-01-01"))
+    )
+    lazy <- ibex_tbl(df, fallback = "error")
+    days <- c(as.Date(c("2024-03-11", NA, "1960-01-01")), as.Date("12024-01-01", "%Y-%m-%d"))
+    far <- .Date(3672000)
+    tokyo <- start
+    attr(tokyo, "tzone") <- "Asia/Tokyo"
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = d %in% day, b = d %in% days, c = d %in% (day + 0.5),
+                                   e = d %in% day[0], g = d %in% as.Date(NaN), h = (d + 1) %in% days,
+                                   i = !(d %in% days), j = d %in% c(day, far), k = d %in% .Date(Inf)))
+    same(function(t) dplyr::mutate(t, a = p %in% start, b = p %in% c(tokyo, NA), c = p %in% (start + 0.5),
+                                   e = p %in% start[0], g = p %in% .POSIXct(NaN), h = p %in% (start - 0:5 * 3600)))
+    # A date and a timestamp do not match, though their missing values do.
+    same(function(t) dplyr::mutate(t, a = d %in% start, b = p %in% day, c = d %in% c(start, NA),
+                                   e = p %in% c(day, NA)))
+    same(function(t) dplyr::filter(t, d %in% days))
+    same(function(t) dplyr::filter(t, !(p %in% c(start, NA))))
+    same(function(t) dplyr::summarise(t, n = sum(p %in% start)))
+    same(function(t) dplyr::filter(dplyr::mutate(t, .by = d, q = dplyr::first(p, na_rm = TRUE)), q %in% tokyo))
+    expect_error(dplyr::mutate(lazy, a = p %in% 1710046800), "compatible")
 })

@@ -941,6 +941,42 @@ ibex_null_nan_operand <- function(value) {
     value
 }
 
+# One arithmetic operand as the core takes it: a logical counts as zero or one,
+# and text and timestamps have no arithmetic there.
+ibex_arithmetic_operand <- function(value, expr) {
+    if (value$type %in% c("String", "Categorical", "Timestamp")) {
+        ibex_unsupported(paste0("Native arithmetic does not take ", value$type, " values."), expr)
+    }
+    if (value$type == "Bool") {
+        value$code <- ibex_call("Int64", list(value$code))
+        value$negated_code <- NULL
+        value$type <- "Int64"
+    }
+    value
+}
+
+# The number of days in `date + days` or `date - days`. R writes `date + 1` with
+# a double, so a captured whole number becomes the integer the core requires.
+ibex_day_count <- function(value, state, expr) {
+    if (value$type == "Float64" && is.list(value$code) && identical(value$code$kind, "capture")) {
+        days <- state$scalars[[value$code$id]]
+        if (days == trunc(days) && abs(days) <= .Machine$integer.max) {
+            state$scalars[[value$code$id]] <- NULL
+            return(ibex_capture_scalar(state, as.integer(days), expr))
+        }
+    }
+    if (value$type != "Int64") {
+        ibex_unsupported("Native date arithmetic requires a whole number of days.", expr)
+    }
+    value
+}
+
+# Whether `expr` is a two-operand subtraction, parenthesized or not.
+ibex_is_difference <- function(expr) {
+    while (rlang::is_call(expr, "(")) expr <- expr[[2]]
+    rlang::is_call(expr, "-", n = 2)
+}
+
 ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggregate = FALSE) {
     if (rlang::is_quosure(expr)) {
         return(ibex_translate_expr(rlang::quo_get_expr(expr), rlang::quo_get_env(expr),
@@ -1021,22 +1057,54 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
 
     if (!is.null(operator) && operator %in% c("+", "-", "*", "/", "%%", "==", "!=", "<", "<=", ">", ">=", "&", "|")) {
+        # `date - date` is a difftime in R. Only a comparison, which reads it as
+        # a number of days, can take the core's integer instead.
+        compared <- isTRUE(state$compared_difference)
+        state$compared_difference <- FALSE
+        comparison <- operator %in% c("==", "!=", "<", "<=", ">", ">=")
         if (length(expr) == 2L && operator %in% c("+", "-")) {
-            value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
+            value <- ibex_arithmetic_operand(
+                ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate), expr)
+            if (value$type == "Date") ibex_unsupported("A date has no sign.", expr)
             if (operator == "+") return(value)
             value$code <- ibex_fragment("(-", value$code, ")")
             value$negated_code <- NULL
             return(value)
         }
         if (length(expr) != 3L) ibex_unsupported("Operator has unsupported arity.", expr)
-        left <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
-        right <- ibex_translate_expr(expr[[3]], quo_env, x, context, state, inside_aggregate)
-        if (isTRUE(state$null_float_comparison) && operator %in% c("==", "!=", "<", "<=", ">", ">=")) {
+        translate <- function(arg) {
+            state$compared_difference <- comparison && ibex_is_difference(arg)
+            ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate)
+        }
+        left <- translate(expr[[2]])
+        right <- translate(expr[[3]])
+        dates <- character()
+        if (operator %in% c("+", "-", "*", "/", "%%")) {
+            left <- ibex_arithmetic_operand(left, expr)
+            right <- ibex_arithmetic_operand(right, expr)
+            dates <- c("left", "right")[c(left$type, right$type) == "Date"]
+        }
+        if (length(dates)) {
+            if (length(dates) == 2L) {
+                if (operator != "-" || !compared) {
+                    ibex_unsupported("A difference of dates is native only when compared with a number.", expr)
+                }
+            } else if (operator == "+" || (operator == "-" && dates == "left")) {
+                if (dates == "left") {
+                    right <- ibex_day_count(right, state, expr)
+                } else {
+                    left <- ibex_day_count(left, state, expr)
+                }
+            } else {
+                ibex_unsupported("Native date arithmetic only adds or subtracts days.", expr)
+            }
+        }
+        if (isTRUE(state$null_float_comparison) && comparison) {
             left <- ibex_null_nan_operand(left)
             right <- ibex_null_nan_operand(right)
         }
         rendered <- switch(operator, "%%" = "%", "&" = "&&", "|" = "||", operator)
-        type <- if (operator %in% c("==", "!=", "<", "<=", ">", ">=", "&", "|")) "Bool" else if (operator == "/" || "Float64" %in% c(left$type, right$type)) "Float64" else left$type
+        type <- if (operator %in% c("==", "!=", "<", "<=", ">", ">=", "&", "|")) "Bool" else if (length(dates) == 2L) "Int64" else if (length(dates)) "Date" else if (operator == "/" || "Float64" %in% c(left$type, right$type)) "Float64" else left$type
         return(ibex_expr_result(ibex_fragment("(", left$code, " ", rendered, " ", right$code, ")"), type, left$nullable || right$nullable, left$aggregate || right$aggregate, c(left$refs, right$refs), left$rank || right$rank, left$ordered || right$ordered))
     }
     if (identical(operator, "!")) {

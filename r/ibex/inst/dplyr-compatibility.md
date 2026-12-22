@@ -142,6 +142,12 @@ that matched — proves its key, while `anti_join` keeps exactly the rows that
 did not and cannot. A plan the core cannot describe falls back to assuming
 every column nullable, which only ever costs native execution.
 
+Arithmetic reads a logical as zero and one. A date plus or minus a whole number
+of days is a date; the count may be an integer column or a captured number such
+as the `30` in `placed + 30`. A difference of two dates is native when it is
+compared with a number, as in `shipped - placed > 7`. Kept as a column it is a
+`difftime` in R, so it uses local dplyr, as does arithmetic on timestamps.
+
 With `na.rm = TRUE`, floating-point reductions translate NaN to null before
 aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.
 `sum()`, `mean()`, `min()`, `max()` and `sd()` read a logical as zero and one,

@@ -308,6 +308,48 @@ test_that("cor is missing when either column has a missing value, like R", {
                  dplyr::summarise(complete, k = cor(x, y)))
 })
 
+test_that("dates and logical values take part in arithmetic like R", {
+    input <- tibble::tibble(
+        g = c(1, 1, 2), n = c(1L, -2L, NA), x = c(1.5, 2, NA), flag = c(TRUE, FALSE, NA),
+        a = as.Date("2024-01-30") + c(0L, 3L, 30L),
+        b = as.Date(c("2024-02-02", NA, "2024-03-31")),
+        p = as.POSIXct("2024-01-01", tz = "UTC") + 0:2
+    )
+    week <- 7
+    start <- as.Date("2024-01-31")
+    native <- list(
+        function(data) dplyr::mutate(data, due = a + 30, later = 1L + a, before = a - week),
+        function(data) dplyr::mutate(data, due = a + n, moved = a + flag),
+        function(data) dplyr::summarise(data, after = max(a) + 1),
+        function(data) dplyr::filter(data, b - a > 3),
+        function(data) dplyr::filter(data, 2.5 < (b - a)),
+        function(data) dplyr::filter(data, a >= start + 1),
+        function(data) dplyr::mutate(data, late = b - a > n),
+        function(data) dplyr::mutate(data, k = flag + 1, l = x * flag, m = flag / 2, o = -flag,
+                                     q = flag + flag)
+    )
+    for (run in native) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), run(input))
+    }
+    local <- list(
+        function(data) dplyr::mutate(data, wait = b - a),
+        function(data) dplyr::mutate(data, due = a + 1.5),
+        function(data) dplyr::mutate(data, due = a + x),
+        function(data) dplyr::mutate(data, late = p + 60),
+        function(data) dplyr::mutate(data, wait = p - p),
+        function(data) dplyr::filter(data, (b - a) + 1 > 3),
+        function(data) dplyr::summarise(data, wait = max(a) - min(a))
+    )
+    for (run in local) {
+        expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")
+        expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "collect"))), run(input))
+    }
+    expect_error(dplyr::mutate(ibex_tbl(input, fallback = "error"), k = a * 2),
+                 class = "ibex_translation_error")
+})
+
 test_that("distinct reads its arguments as expressions, not selections", {
     input <- tibble::tibble(g = c(1, 1, 2, 1), h = c("a", "b", "a", "a"), y = c(1, 3, 5, 1))
     native <- list(

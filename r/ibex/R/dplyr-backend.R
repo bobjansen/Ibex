@@ -889,7 +889,7 @@ ibex_call_identity <- function(head, env) {
         last = dplyr::last, n = dplyr::n, min_rank = dplyr::min_rank,
         dense_rank = dplyr::dense_rank, row_number = dplyr::row_number,
         cume_dist = dplyr::cume_dist, desc = dplyr::desc, lag = dplyr::lag, lead = dplyr::lead,
-        as.Date = base::as.Date
+        as.Date = base::as.Date, across = dplyr::across, if_any = dplyr::if_any, if_all = dplyr::if_all
     )
     rolling <- c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max",
                  "rolling_count", "rolling_median", "rolling_std", "rolling_ewma",
@@ -901,7 +901,144 @@ ibex_call_identity <- function(head, env) {
     if (!identical(resolved, known[[name]])) return(NULL)
     if (name %in% rolling) return(paste0("ibex::", name))
     paste0(if (name %in% c("coalesce", "between", "if_else", "first", "last", "n",
-                      "min_rank", "dense_rank", "row_number", "cume_dist", "desc", "lag", "lead")) "dplyr" else if (name %in% c("median", "cor", "sd")) "stats" else "base", "::", name)
+                      "min_rank", "dense_rank", "row_number", "cume_dist", "desc", "lag", "lead",
+                      "across", "if_any", "if_all")) "dplyr" else if (name %in% c("median", "cor", "sd")) "stats" else "base", "::", name)
+}
+
+# Whether every where() in the selection `expr` asks only for a column's type,
+# which the empty proxy of a lazy table can answer.
+ibex_selects_by_type <- function(expr, env) {
+    if (rlang::is_quosure(expr)) return(ibex_selects_by_type(rlang::quo_get_expr(expr), rlang::quo_get_env(expr)))
+    if (!is.call(expr)) return(TRUE)
+    if (rlang::is_call(expr, "where", ns = c("", "tidyselect", "dplyr"))) {
+        tests <- c("is.numeric", "is.integer", "is.double", "is.character", "is.logical", "is.factor",
+                   "is.Date", "is.POSIXct", "is.POSIXt", "is.instant", "is.timepoint",
+                   "is_character", "is_logical", "is_integer", "is_double", "inherits")
+        predicate <- expr[[length(expr)]]
+        body <- if (rlang::is_call(predicate, "function")) {
+            predicate[[3]]
+        } else if (rlang::is_formula(predicate, lhs = FALSE)) {
+            predicate[[2]]
+        } else {
+            name <- if (is.symbol(predicate) || rlang::is_call(predicate, "::")) as.character(predicate)
+            if (length(name) && name[[length(name)]] %in% tests) return(TRUE)
+            value <- tryCatch(rlang::eval_bare(predicate, env), error = function(e) NULL)
+            if (rlang::is_closure(value)) body(value)
+        }
+        called <- setdiff(all.names(body), all.vars(body))
+        return(length(called) > 0L && all(called %in% c(tests, "::", "!", "&&", "||", "(", "{")))
+    }
+    all(vapply(as.list(expr)[-1L], ibex_selects_by_type, logical(1), env = env))
+}
+
+ibex_require_type_selection <- function(...) {
+    for (selection in list(...)) {
+        if (!ibex_selects_by_type(selection, baseenv())) {
+            ibex_unsupported("A selection that reads the values of a column is not native.", selection)
+        }
+    }
+}
+
+# `expr` with the parameter of a lambda, one of `names`, replaced by `column`.
+ibex_substitute_parameter <- function(expr, names, column) {
+    if (is.symbol(expr)) return(if (as.character(expr) %in% names) column else expr)
+    if (rlang::is_quosure(expr)) {
+        return(rlang::quo_set_expr(expr, ibex_substitute_parameter(rlang::quo_get_expr(expr), names, column)))
+    }
+    # An inner lambda has parameters of its own.
+    if (!is.call(expr) || rlang::is_call(expr, c("function", "~"))) return(expr)
+    last <- if (rlang::is_call(expr, c("$", "@"))) 2L else length(expr)
+    for (i in seq_len(last)[-1L]) {
+        if (!rlang::is_missing(expr[[i]]) && !is.null(expr[[i]])) {
+            expr[[i]] <- ibex_substitute_parameter(expr[[i]], names, column)
+        }
+    }
+    expr
+}
+
+# The function `fn` of an across(), as written, applied to one column.
+ibex_across_call <- function(fn, column, extra, env) {
+    if (rlang::is_quosure(fn)) return(ibex_across_call(rlang::quo_get_expr(fn), column, extra, rlang::quo_get_env(fn)))
+    if (is.null(fn)) return(rlang::new_quosure(column, env))
+    if (is.symbol(fn) || rlang::is_call(fn, "::")) {
+        return(rlang::new_quosure(as.call(c(list(fn, column), extra)), env))
+    }
+    if (rlang::is_formula(fn, lhs = FALSE)) {
+        parameters <- c(".x", ".", "..1")
+        body <- fn[[2]]
+        env <- attr(fn, ".Environment") %||% env
+    } else if (rlang::is_call(fn, "function") && length(fn[[2]]) == 1L) {
+        parameters <- names(fn[[2]])
+        body <- fn[[3]]
+    } else {
+        ibex_unsupported("The functions of a native across() are names or lambdas of one argument.", fn)
+    }
+    if (length(extra)) ibex_unsupported("Pass further arguments of across() inside a lambda.", fn)
+    while (rlang::is_call(body, "{", n = 1L)) body <- body[[2]]
+    rlang::new_quosure(ibex_substitute_parameter(body, parameters, column), env)
+}
+
+# across(), if_any() or if_all(), as one quosure per column and function, named
+# as dplyr names them. dplyr itself resolves the selection and the names, against
+# an empty table of the columns' types.
+ibex_across_quosures <- function(expr, env, x, groups) {
+    matched <- tryCatch(as.list(rlang::call_match(expr, dplyr::across, dots_expand = TRUE))[-1L],
+                        error = function(e) ibex_unsupported("Unsupported arguments to across().", expr))
+    if (!is.null(matched$.unpack) && !isFALSE(matched$.unpack)) {
+        ibex_unsupported("`.unpack` is not native.", expr)
+    }
+    ibex_require_type_selection(rlang::new_quosure(matched$.cols, env))
+    extra <- matched[!names(matched) %in% c(".cols", ".fns", ".names", ".unpack")]
+    fns <- matched$.fns
+    several <- rlang::is_call(fns, c("list", "c")) &&
+        !is.na(match(list(rlang::eval_bare(fns[[1]], env)), list(base::list, base::c)))
+    fns <- if (several) as.list(fns)[-1L] else list(fns)
+
+    marks <- lapply(seq_along(fns), function(i) {
+        force(i)
+        function(x) list(list(column = dplyr::cur_column(), fn = i))
+    })
+    names(marks) <- names(fns)
+    call <- matched[names(matched) %in% c(".cols", ".names")]
+    call$.fns <- if (several) marks else marks[[1L]]
+    call <- rlang::call2("across", !!!call, .ns = "dplyr")
+    proxy <- ibex_schema_proxy(x)
+    proxy <- tibble::as_tibble(proxy[setdiff(names(proxy), groups)], .name_repair = "minimal")
+    pieces <- tryCatch(dplyr::summarise(proxy, !!rlang::new_quosure(call, env)), error = function(e) {
+        # A mistake in the call. Its cause does not mention the proxy.
+        while (inherits(e$parent, "error")) e <- e$parent
+        rlang::cnd_signal(e)
+    })
+    lapply(pieces, function(piece) {
+        ibex_across_call(fns[[piece[[1L]]$fn]], as.name(piece[[1L]]$column), extra, env)
+    })
+}
+
+# The fields of `dot`, one argument of a verb: those of an across(), or itself.
+ibex_expand_dot <- function(dot, x, groups = x$groups) {
+    expr <- rlang::quo_get_expr(dot[[1L]])
+    env <- rlang::quo_get_env(dot[[1L]])
+    if (!is.call(expr) || !identical(ibex_call_identity(expr[[1L]], env), "dplyr::across")) return(as.list(dot))
+    if (any(nzchar(names(dot)))) ibex_unsupported("A named across() makes a data frame column.", expr)
+    ibex_across_quosures(expr, env, x, groups)
+}
+
+# if_any() and if_all(), as the `|` or `&` of their predicates.
+ibex_translate_if_across <- function(expr, any_of, quo_env, x, context, state, inside_aggregate, drops_missing) {
+    operands <- lapply(ibex_across_quosures(expr, quo_env, x, state$groups), function(quo) {
+        state$drops_missing <- drops_missing
+        ibex_translate_expr(quo, quo_env, x, context, state, inside_aggregate)
+    })
+    # What the empty selection gives changed between versions of dplyr.
+    if (!length(operands)) ibex_unsupported("Native if_any() and if_all() require a column.", expr)
+    if (!all(vapply(operands, function(value) identical(value$type, "Bool"), logical(1)))) {
+        ibex_unsupported("Native if_any() and if_all() require logical predicates.", expr)
+    }
+    found <- function(what) any(vapply(operands, `[[`, logical(1), what))
+    code <- list(kind = "fragment", parts = unname(lapply(operands, `[[`, "code")),
+                 sep = if (any_of) " || " else " && ")
+    ibex_expr_result(ibex_fragment("(", code, ")"), "Bool", found("nullable"), found("aggregate"),
+                     unlist(lapply(operands, `[[`, "refs"), use.names = FALSE), found("rank"), found("ordered"))
 }
 
 ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggregate) {
@@ -1431,6 +1568,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     args <- as.list(expr)[-1]
     arg_names <- names(args) %||% rep("", length(args))
 
+    if (identity %in% c("dplyr::if_any", "dplyr::if_all")) {
+        return(ibex_translate_if_across(expr, identity == "dplyr::if_any", quo_env, x, context, state,
+                                        inside_aggregate, drops_missing))
+    }
     if (identity == "dplyr::if_else") {
         return(ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate))
     }
@@ -1801,6 +1942,7 @@ ibex_translate_quosure <- function(quo, x, context, state) {
 ibex_state <- function(x) {
     state <- new.env(parent = emptyenv())
     state$scalars <- x$captured_scalars
+    state$groups <- x$groups
     state$rank_keys <- list()
     state$ordered_shifts <- list()
     state
@@ -1896,6 +2038,7 @@ ibex_resolve_by <- function(x, by, arg = ".by") {
     if (length(x$groups)) {
         rlang::abort(paste0("Can't supply `", arg, "` when `.data` is a grouped data frame."))
     }
+    ibex_require_type_selection(by)
     positions <- tidyselect::eval_select(by, data = ibex_schema_proxy(x))
     names <- x$schema$names[unname(positions)]
     # `eval_select` accepts `c(new = old)`; dplyr does not allow it here, and a
@@ -1908,7 +2051,13 @@ ibex_resolve_by <- function(x, by, arg = ".by") {
 
 select.ibex_tbl <- function(.data, ...) {
     quos <- rlang::enquos(...)
-    positions <- ibex_select_positions(.data, quos)
+    ibex_with_fallback(.data, "select", function() {
+        rlang::inject(ibex_require_type_selection(!!!quos))
+        ibex_select_impl(.data, ibex_select_positions(.data, quos))
+    }, function(local) dplyr::select(local, !!!quos))
+}
+
+ibex_select_impl <- function(.data, positions) {
     selected <- names(positions)
     inputs <- .data$schema$names[unname(positions)]
     missing_groups <- setdiff(.data$groups, inputs)
@@ -1943,18 +2092,26 @@ select.ibex_tbl <- function(.data, ...) {
 
 rename.ibex_tbl <- function(.data, ...) {
     quos <- rlang::enquos(...)
-    positions <- tidyselect::eval_rename(rlang::expr(c(!!!quos)), data = ibex_schema_proxy(.data))
-    ibex_rename_positions(.data, positions)
+    ibex_with_fallback(.data, "rename", function() {
+        rlang::inject(ibex_require_type_selection(!!!quos))
+        positions <- tidyselect::eval_rename(rlang::expr(c(!!!quos)), data = ibex_schema_proxy(.data))
+        ibex_rename_positions(.data, positions)
+    }, function(local) dplyr::rename(local, !!!quos))
 }
 
 rename_with.ibex_tbl <- function(.data, .fn, .cols = tidyselect::everything(), ...) {
     ibex_assert_live(.data)
-    # dplyr can resolve the selection and run the name function on a zero-row
-    # schema proxy. It also checks return length and duplicate names.
-    proxy <- tibble::as_tibble(ibex_schema_proxy(.data), .name_repair = "minimal")
-    renamed <- dplyr::rename_with(proxy, .fn, !!rlang::enquo(.cols), ...)
-    changed <- which(names(proxy) != names(renamed))
-    ibex_rename_positions(.data, stats::setNames(changed, names(renamed)[changed]))
+    cols <- rlang::enquo(.cols)
+    rename <- function(data) dplyr::rename_with(data, .fn, !!cols, ...)
+    ibex_with_fallback(.data, "rename_with", function() {
+        ibex_require_type_selection(cols)
+        # dplyr can resolve the selection and run the name function on a zero-row
+        # schema proxy. It also checks return length and duplicate names.
+        proxy <- tibble::as_tibble(ibex_schema_proxy(.data), .name_repair = "minimal")
+        renamed <- rename(proxy)
+        changed <- which(names(proxy) != names(renamed))
+        ibex_rename_positions(.data, stats::setNames(changed, names(renamed)[changed]))
+    }, rename)
 }
 
 ibex_rename_positions <- function(.data, positions) {
@@ -1980,11 +2137,18 @@ ibex_rename_positions <- function(.data, positions) {
 
 relocate.ibex_tbl <- function(.data, ..., .before = NULL, .after = NULL) {
     quos <- rlang::enquos(...)
+    before <- rlang::enquo(.before)
+    after <- rlang::enquo(.after)
+    ibex_with_fallback(.data, "relocate", function() {
+        rlang::inject(ibex_require_type_selection(!!!quos, before, after))
+        ibex_relocate_impl(.data, quos, before, after)
+    }, function(local) dplyr::relocate(local, !!!quos, .before = !!before, .after = !!after))
+}
+
+ibex_relocate_impl <- function(.data, quos, before_quo, after_quo) {
     moved <- unname(ibex_select_positions(.data, quos))
     if (!length(moved)) return(.data)
     remaining <- setdiff(seq_along(.data$schema$names), moved)
-    before_quo <- rlang::enquo(.before)
-    after_quo <- rlang::enquo(.after)
     if (!rlang::quo_is_null(before_quo) && !rlang::quo_is_null(after_quo)) rlang::abort("Only one of `.before` and `.after` may be supplied.")
     insert_at <- 1L
     if (!rlang::quo_is_null(after_quo)) {
@@ -2016,11 +2180,12 @@ ibex_filter <- function(.data, dots, by, .preserve, verb) {
         filter <- getExportedValue("dplyr", verb)
         filter(local, !!!dots, .by = !!by, .preserve = .preserve)
     }
-    groups <- ibex_resolve_by(.data, by) %||% .data$groups
     exclude <- identical(verb, "filter_out")
     ibex_with_fallback(.data, verb, function() {
+        groups <- ibex_resolve_by(.data, by) %||% .data$groups
         if (isTRUE(.preserve)) ibex_unsupported("`.preserve = TRUE` is not a native filter option.")
         state <- ibex_state(.data)
+        state$groups <- groups
         translated <- lapply(dots, function(quo) {
             if (exclude && identical(rlang::quo_get_expr(quo), NA)) {
                 return(ibex_expr_result("false", "Bool", FALSE))
@@ -2124,6 +2289,7 @@ ibex_stage_ordered_shifts <- function(x, shifts, output_name, scalars) {
 ibex_mutate_columns <- function(x, original, changed, used, keep, before, after) {
     columns <- x$schema$names
     if (!rlang::quo_is_null(before) || !rlang::quo_is_null(after)) {
+        ibex_require_type_selection(before, after)
         # Resolve placement against the post-mutation schema, including any
         # columns that retention will subsequently drop.
         proxy <- tibble::as_tibble(ibex_schema_proxy(x), .name_repair = "minimal")
@@ -2214,71 +2380,105 @@ ibex_label_zones <- function(out, fields, x, scalars) {
                      ordering = out$ordering)
 }
 
+# Add the fields of `dots`. The result is the table, the names written, and with
+# `track_usage` the names read.
+ibex_mutate_fields <- function(out, dots, track_usage = FALSE) {
+    used_columns <- character()
+    written <- character()
+    for (i in seq_along(dots)) {
+        quos <- rlang::exprs_auto_name(ibex_expand_dot(dots[i], out))
+        targets <- names(quos)
+        state <- ibex_state(out)
+        # As in R, a comparison with NaN is NA.
+        state$null_float_comparison <- TRUE
+        # The fields of an across() all read the columns as they were. Those of
+        # one update read each other's.
+        private <- FALSE
+        fields <- list()
+        for (k in seq_along(quos)) {
+            name <- targets[[k]]
+            state$mutate_name <- targets
+            state$used_columns <- character()
+            translated <- ibex_translate_quosure(quos[[k]], out, "update", state)
+            if (track_usage) used_columns <- union(used_columns, state$used_columns)
+            private <- private || any(state$used_columns %in% vapply(fields, `[[`, character(1), "name"))
+            if (identical(translated$code, list(kind = "column", name = name))) next
+            # The core rejects this too, but only at execution.
+            if (identical(name, out$time_index)) {
+                ibex_unsupported(paste0("Native updates cannot overwrite the TimeFrame index `", name, "`."),
+                                 rlang::quo_get_expr(quos[[k]]))
+            }
+            fields <- c(fields, list(c(list(name = name), translated)))
+        }
+        if (length(fields)) {
+            changes_groups <- any(written %in% out$groups)
+            out <- ibex_append_update(out, fields, state, private, changes_groups)
+        }
+        written <- union(written, targets)
+    }
+    out$pending_window <- NULL
+    list(table = out, written = written, used = used_columns)
+}
+
+# One update of `fields`, translated under `state`. With `private`, no field
+# reads what another writes.
+ibex_append_update <- function(out, fields, state, private, changes_groups) {
+    targets <- vapply(fields, `[[`, character(1), "name")
+    output_names <- unique(c(out$schema$names, targets))
+    if (private) {
+        occupied <- c(ibex_plan_names(out), names(state$ordered_shifts), targets)
+        candidates <- sprintf("__ibex_across_%04d", seq_len(length(occupied) + length(fields)))
+        names <- setdiff(candidates, occupied)[seq_along(fields)]
+        for (k in seq_along(fields)) fields[[k]]$name <- names[[k]]
+    }
+    names <- vapply(fields, `[[`, character(1), "name")
+    types <- vapply(fields, `[[`, character(1), "type")
+    grouped <- any(vapply(fields, function(field) field$aggregate || field$ordered, logical(1)))
+    step_groups <- if (grouped) out$groups else character()
+    ordering <- out$ordering
+    if (!is.null(ordering) && any(targets %in% ordering$name)) ordering <- NULL
+    has_ordered_shifts <- length(state$ordered_shifts) > 0L
+    if (has_ordered_shifts) {
+        # dplyr keeps the groups from the start of the verb even if an
+        # earlier field has overwritten a grouping column.
+        if (changes_groups) ibex_unsupported("Native shift order_by requires unchanged grouping keys.")
+        out <- ibex_stage_ordered_shifts(out, state$ordered_shifts, names, state$scalars)
+    }
+    source <- out
+    schema <- out$schema
+    added <- setdiff(names, schema$names)
+    schema$names <- c(schema$names, added)
+    pos <- match(names, schema$names)
+    schema$types[pos] <- types
+    schema$categorical[pos] <- FALSE
+    schema$timezone[pos] <- ibex_unknown_zone(types)
+    fields <- lapply(fields, `[`, c("name", "code", "type"))
+    out <- ibex_append_step(out, list(kind = "update", fields = lapply(fields, `[`, c("name", "code")),
+                                      groups = step_groups, window = ibex_take_window(out)),
+                            schema, ordering = ordering, scalars = state$scalars)
+    out <- ibex_label_zones(out, fields, source, state$scalars)
+    if (has_ordered_shifts || private) {
+        inputs <- output_names
+        if (private) inputs[match(targets, output_names)] <- names
+        schema <- out$schema
+        positions <- match(inputs, schema$names)
+        columns <- c("names", "types", "categorical", "timezone")
+        schema[columns] <- lapply(schema[columns], function(column) column[positions])
+        schema$names <- output_names
+        out <- ibex_append_step(out, list(kind = "project", fields = Map(function(name, input) {
+            list(name = name, code = ibex_quote_identifier(input))
+        }, output_names, inputs)), schema = schema)
+    }
+    out
+}
+
 ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL),
                              after = rlang::quo(NULL), by = NULL) {
     out <- .data
     if (!is.null(by)) out$groups <- by
-    track_usage <- keep %in% c("used", "unused")
-    used_columns <- character()
-    for (i in seq_along(dots)) {
-        name <- names(dots)[[i]]
-        state <- ibex_state(out)
-        state$mutate_name <- name
-        # As in R, a comparison with NaN is NA.
-        state$null_float_comparison <- TRUE
-        if (track_usage) state$used_columns <- character()
-        translated <- ibex_translate_quosure(dots[[i]], out, "update", state)
-        if (track_usage) used_columns <- union(used_columns, state$used_columns)
-        if (identical(translated$code, list(kind = "column", name = name))) next
-        # The core rejects this too, but only at execution.
-        if (identical(name, out$time_index)) {
-            ibex_unsupported(paste0("Native updates cannot overwrite the TimeFrame index `", name, "`."),
-                             rlang::quo_get_expr(dots[[i]]))
-        }
-        step_groups <- if (translated$aggregate || translated$ordered) out$groups else character()
-        has_ordered_shifts <- length(state$ordered_shifts) > 0L
-        if (has_ordered_shifts) {
-            # dplyr keeps the groups from the start of the verb even if an
-            # earlier field has overwritten a grouping column.
-            if (any(names(dots)[seq_len(i - 1L)] %in% out$groups)) {
-                ibex_unsupported("Native shift order_by requires unchanged grouping keys.")
-            }
-            output_names <- unique(c(out$schema$names, name))
-            out <- ibex_stage_ordered_shifts(out, state$ordered_shifts, name, state$scalars)
-        }
-        source <- out
-        schema <- out$schema
-        pos <- match(name, schema$names)
-        if (is.na(pos)) {
-            schema$names <- c(schema$names, name)
-            schema$types <- c(schema$types, translated$type)
-            schema$categorical <- c(schema$categorical, FALSE)
-            schema$timezone <- c(schema$timezone, ibex_unknown_zone(translated$type))
-        } else {
-            schema$types[[pos]] <- translated$type
-            schema$categorical[[pos]] <- FALSE
-            schema$timezone[[pos]] <- ibex_unknown_zone(translated$type)
-        }
-        ordering <- out$ordering
-        if (!is.null(ordering) && name %in% ordering$name) ordering <- NULL
-        out <- ibex_append_step(out, list(kind = "update", fields = list(list(name = name, code = translated$code)), groups = step_groups, window = ibex_take_window(out)), schema, ordering = ordering, scalars = state$scalars)
-        out <- ibex_label_zones(out, list(list(name = name, code = translated$code, type = translated$type)),
-                                source, state$scalars)
-        if (has_ordered_shifts) {
-            schema <- out$schema
-            positions <- match(output_names, schema$names)
-            schema[c("names", "types", "categorical", "timezone")] <- lapply(
-                schema[c("names", "types", "categorical", "timezone")],
-                function(column) column[positions]
-            )
-            fields <- lapply(output_names, function(column) {
-                list(name = column, code = ibex_quote_identifier(column))
-            })
-            out <- ibex_append_step(out, list(kind = "project", fields = fields), schema = schema)
-        }
-    }
-    out$pending_window <- NULL
-    columns <- ibex_mutate_columns(out, .data$schema$names, names(dots), used_columns,
+    result <- ibex_mutate_fields(out, dots, keep %in% c("used", "unused"))
+    out <- result$table
+    columns <- ibex_mutate_columns(out, .data$schema$names, result$written, result$used,
                                    keep, before, after)
     # Per-call keys participate in retention and disappear from the grouping metadata.
     if (!is.null(by)) out$groups <- character()
@@ -2295,12 +2495,11 @@ mutate.ibex_tbl <- function(.data, ..., .by = NULL, .keep = c("all", "used", "un
     before <- rlang::enquo(.before)
     after <- rlang::enquo(.after)
     keep <- rlang::arg_match(.keep)
-    by_cols <- ibex_resolve_by(.data, by)
     replay <- function(local) {
         dplyr::mutate(local, !!!dots, .by = !!by, .keep = keep, .before = !!before, .after = !!after)
     }
     ibex_with_fallback(.data, "mutate", function() {
-        ibex_mutate_impl(.data, rlang::exprs_auto_name(dots), keep, before, after, by = by_cols)
+        ibex_mutate_impl(.data, dots, keep, before, after, by = ibex_resolve_by(.data, by))
     }, replay)
 }
 
@@ -2308,9 +2507,9 @@ transmute.ibex_tbl <- function(.data, ...) {
     dots <- rlang::enquos(...)
     replay <- function(local) dplyr::transmute(local, !!!dots)
     ibex_with_fallback(.data, "transmute", function() {
-        named <- rlang::exprs_auto_name(dots)
-        out <- ibex_mutate_impl(.data, named)
-        keep <- unique(c(out$groups, names(named)))
+        result <- ibex_mutate_fields(.data, dots)
+        out <- result$table
+        keep <- unique(c(out$groups, result$written))
         if (!length(keep)) ibex_unsupported("Native transmute() requires at least one output column.")
         rlang::inject(select(out, tidyselect::all_of(!!keep)))
     }, replay)
@@ -2319,14 +2518,15 @@ transmute.ibex_tbl <- function(.data, ...) {
 ibex_group_by_impl <- function(x, dots, add, drop = TRUE) {
     if (!isTRUE(drop)) ibex_unsupported("`.drop = FALSE` cannot be represented by native grouping.")
     original_groups <- x$groups
-    named <- rlang::exprs_auto_name(dots)
-    keys <- names(named) %||% character()
+    keys <- names(rlang::exprs_auto_name(dots)) %||% character()
     if (any(nzchar(names(dots))) || !all(vapply(dots, rlang::quo_is_symbol, logical(1)))) {
         # dplyr evaluates computed keys on the whole input, even with .add.
         pending_window <- x$pending_window
         x$groups <- character()
         x$pending_window <- NULL
-        x <- ibex_mutate_impl(x, named)
+        result <- ibex_mutate_fields(x, dots)
+        x <- result$table
+        keys <- result$written
         x$pending_window <- pending_window
     }
     if (any(!keys %in% x$schema$names)) ibex_unsupported("group_by() references an unknown column.")
@@ -2361,6 +2561,40 @@ ungroup.ibex_tbl <- function(x, ...) {
     x
 }
 
+# The fields of a summarise() or a resample(), by name.
+ibex_aggregate_fields <- function(x, dots, keys, state, verb) {
+    refuse <- function(quo, problem) ibex_unsupported(paste0("Native ", verb, "() ", problem), rlang::quo_get_expr(quo))
+    state$groups <- if (verb == "resample") c(keys, x$time_index) else keys
+    state$null_float_comparison <- TRUE
+    # across() also selects the fields before it.
+    current <- x
+    translated <- list()
+    for (i in seq_along(dots)) {
+        quos <- ibex_expand_dot(dots[i], current, state$groups)
+        fields <- Map(function(quo, name) {
+            if (!nzchar(name)) refuse(quo, "expressions must be named.")
+            value <- ibex_translate_quosure(quo, x, "aggregate", state)
+            if (!value$aggregate) refuse(quo, "expressions must contain an aggregate.")
+            if (!all(value$refs %in% keys)) refuse(quo, "references non-group columns outside aggregate calls.")
+            list(name = name, code = value$code, type = value$type)
+        }, quos, names(quos) %||% "")
+        names(fields) <- names(quos)
+        translated <- c(translated, fields)
+        if (verb == "summarise") {
+            # To dplyr, the name now means this one value per group.
+            state$created <- c(state$created, names(fields))
+            schema <- current$schema
+            schema$names <- c(schema$names, setdiff(names(fields), schema$names))
+            pos <- match(names(fields), schema$names)
+            schema$types[pos] <- vapply(fields, `[[`, character(1), "type")
+            schema$categorical[pos] <- FALSE
+            schema$timezone[pos] <- NA_character_
+            current$schema <- schema
+        }
+    }
+    translated
+}
+
 summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
     # A window gives every row its own value, so it has no one-row-per-group
     # reading. Collecting would not help: local dplyr has no windows either.
@@ -2383,21 +2617,12 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         groups_mode <- if (!is.null(by_cols)) "drop" else .groups %||% if (length(.data$groups)) "drop_last" else "drop"
         if (!groups_mode %in% c("drop", "drop_last", "keep")) ibex_unsupported("Unsupported `.groups` value.")
         state <- ibex_state(.data)
-        translated <- Map(function(quo, name) {
-            if (!nzchar(name)) ibex_unsupported("Every native summarise expression must be named.", rlang::quo_get_expr(quo))
-            state$null_float_comparison <- TRUE
-            value <- ibex_translate_quosure(quo, .data, "aggregate", state)
-            if (!value$aggregate) ibex_unsupported("Native summarise expressions must contain an aggregate.", rlang::quo_get_expr(quo))
-            if (!all(value$refs %in% keys)) ibex_unsupported("summarise() references non-group columns outside aggregate calls.", rlang::quo_get_expr(quo))
-            # To dplyr, the name now means this one value per group.
-            state$created <- c(state$created, name)
-            list(name = name, code = value$code, type = value$type)
-        }, dots, names(dots))
+        translated <- ibex_aggregate_fields(.data, dots, keys, state, "summarise")
         group_pos <- match(keys, .data$schema$names)
         group_fields <- lapply(keys, function(name) list(name = name, code = ibex_quote_identifier(name)))
         fields <- c(group_fields, translated)
         schema <- list(
-            names = c(keys, names(dots)),
+            names = c(keys, names(translated)),
             types = c(.data$schema$types[group_pos], vapply(translated, `[[`, character(1), "type")),
             categorical = c(.data$schema$categorical[group_pos], rep(FALSE, length(translated))),
             timezone = c(.data$schema$timezone[group_pos],
@@ -2434,14 +2659,7 @@ resample.ibex_tbl <- function(.data, duration, ..., .by = NULL, aligned = FALSE)
         if (!is.logical(aligned) || length(aligned) != 1L || is.na(aligned)) rlang::abort("`aligned` must be TRUE or FALSE.")
         keys <- ibex_resolve_by(.data, by) %||% .data$groups
         state <- ibex_state(.data)
-        translated <- Map(function(quo, name) {
-            if (!nzchar(name)) ibex_unsupported("Every resample expression must be named.", rlang::quo_get_expr(quo))
-            state$null_float_comparison <- TRUE
-            value <- ibex_translate_quosure(quo, .data, "aggregate", state)
-            if (!value$aggregate) ibex_unsupported("resample() expressions must contain an aggregate.", rlang::quo_get_expr(quo))
-            if (!all(value$refs %in% keys)) ibex_unsupported("resample() references non-group columns outside aggregate calls.", rlang::quo_get_expr(quo))
-            list(name = name, code = value$code, type = value$type)
-        }, dots, names(dots))
+        translated <- ibex_aggregate_fields(.data, dots, keys, state, "resample")
         index_pos <- match(.data$time_index, .data$schema$names)
         group_pos <- match(keys, .data$schema$names)
         # The runtime always retains the index as the bar label, even when it
@@ -2453,7 +2671,7 @@ resample.ibex_tbl <- function(.data, duration, ..., .by = NULL, aligned = FALSE)
             translated
         )
         schema <- list(
-            names = c(.data$time_index, output_keys, names(dots)),
+            names = c(.data$time_index, output_keys, names(translated)),
             types = c(.data$schema$types[[index_pos]], .data$schema$types[output_key_pos], vapply(translated, `[[`, character(1), "type")),
             categorical = c(.data$schema$categorical[[index_pos]], .data$schema$categorical[output_key_pos], rep(FALSE, length(translated))),
             timezone = c(.data$schema$timezone[[index_pos]], .data$schema$timezone[output_key_pos],
@@ -2476,7 +2694,10 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
     dots <- rlang::enquos(...)
     replay <- function(local) dplyr::arrange(local, !!!dots, .by_group = .by_group)
     ibex_with_fallback(.data, "arrange", function() {
-        parsed <- lapply(dots, function(quo) {
+        fields <- do.call(c, lapply(seq_along(dots), function(i) {
+            ibex_expand_dot(dots[i], .data, groups = character())
+        }))
+        parsed <- lapply(unname(fields), function(quo) {
             expr <- rlang::quo_get_expr(quo)
             descending <- FALSE
             is_desc <- is.call(expr) && length(expr) == 2L && (
@@ -2681,6 +2902,9 @@ slice_max.ibex_tbl <- function(.data, order_by, ..., n, prop, by = NULL,
 # existing column, and `-g` or `starts_with("g")` would be computed.
 ibex_distinct_names <- function(x, dots) {
     if (!length(dots)) return(x$schema$names)
+    dots <- rlang::as_quosures(do.call(c, lapply(seq_along(dots), function(i) {
+        ibex_expand_dot(dots[i], x)
+    })), env = baseenv())
     named <- rlang::quos_auto_name(dots)
     state <- ibex_state(x)
     keys <- vapply(seq_along(dots), function(i) {

@@ -31,6 +31,8 @@ Grouped `mutate()` can combine columns with group reductions, and grouped
 `filter()` evaluates aggregate predicates against the input to the whole verb.
 Grouped and ungrouped filters also accept supported rank predicates. Native shifts
 accept constant offsets and a supported column as `order_by` in `mutate()`.
+`across()`, `if_any()` and `if_all()` run natively with function names, lambdas
+of one argument and `list()`s of them.
 `slice_head()` and `slice_tail()` select rows in encounter order within each
 group, with dplyr's group ordering for both existing and per-call groups.
 `slice_min()` and `slice_max()` run natively with `with_ties = FALSE`, a constant `n`

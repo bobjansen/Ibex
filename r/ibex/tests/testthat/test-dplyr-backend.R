@@ -516,7 +516,6 @@ test_that("distinct reads its arguments as expressions, not selections", {
         function(data) dplyr::distinct(data, -g),
         function(data) dplyr::distinct(data, "g"),
         function(data) dplyr::distinct(data, w = g),
-        function(data) dplyr::distinct(data, dplyr::across(dplyr::everything())),
         function(data) dplyr::distinct(dplyr::group_by(data, g), big = y > 2)
     )
     for (run in computed) {

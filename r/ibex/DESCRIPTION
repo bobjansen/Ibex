@@ -4,7 +4,7 @@ Title: R Interface for Ibex
 Version: 0.0.1
 Authors@R: c(person("Bob", "Jansen", email = "bobjansen@hey.com", role = c("aut", "cre")))
 Author: Bob Jansen [aut, cre]
-Maintainer: Ibex Developers <ibex@example.invalid>
+Maintainer: Ibex Developers <bobjansen@hey.com>
 Description: Pure-R bindings for the Ibex dataframe DSL. Queries are parsed and
     executed by the Ibex C++ runtime and results are imported into R through the
     Arrow C Data Interface using nanoarrow. Results can be returned as a nanoarrow

@@ -146,7 +146,9 @@ With `na.rm = TRUE`, floating-point reductions translate NaN to null before
 aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.
 `sum()`, `mean()`, `min()`, `max()` and `sd()` read a logical as zero and one,
 so `sum(x > 1)` stays native. `median()` of a logical, and `sum()`, `mean()`,
-`median()` and `sd()` of text, dates or timestamps, use local dplyr.
+`median()` and `sd()` of text, dates or timestamps, use local dplyr. `cor()` of
+two numeric columns is missing when either has a missing value, as with R's
+default `use = "everything"`; its other arguments use local dplyr.
 Floating-point `min()` and `max()` return the corresponding infinity when no
 values remain. Integer extrema that might need a floating-point infinity use
 local dplyr. `first()` and `last()` accept a supported scalar `default` and

@@ -1210,6 +1210,18 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             ibex_unsupported("Native cor() requires two numeric row columns.", expr)
         }
         code <- ibex_call("corr", list(left$code, right$code, default = "null"))
+        # The core skips a pair with a missing value; R's default returns NA.
+        nullable <- Filter(function(value) value$nullable, list(left, right))
+        if (length(nullable)) {
+            tests <- lapply(nullable, function(value) ibex_call("is_null", list(value$code)))
+            missing <- if (length(tests) == 2L) {
+                ibex_fragment(tests[[1L]], " || ", tests[[2L]])
+            } else {
+                tests[[1L]]
+            }
+            count <- ibex_call("sum", list(ibex_fragment("case { ", missing, " => 1, else => 0 }")))
+            code <- ibex_fragment("(case { ", count, " > 0 => null, else => ", code, " })")
+        }
         return(ibex_expr_result(code, "Float64", TRUE, TRUE, c(left$refs, right$refs)))
     }
     if (identity %in% c("base::sum", "base::mean", "base::min", "base::max",

@@ -287,6 +287,27 @@ test_that("median and sd propagate NA per group like R", {
     )
 })
 
+test_that("cor is missing when either column has a missing value, like R", {
+    input <- tibble::tibble(
+        g = c("a", "a", "a", "b", "b", "b", "c", "c", "c"),
+        x = c(1, 2, 4, 3, NA, 5, 2, 6, 4),
+        y = c(4, 3, 1, 2, 7, 5, 1, NaN, 3),
+        i = c(3L, 1L, 2L, NA, 5L, 4L, 7L, 9L, 8L)
+    )
+    for (run in list(
+        function(data) dplyr::summarise(data, xy = cor(x, y), xi = cor(x, i), ii = cor(i, i)),
+        function(data) dplyr::summarise(data, xy = cor(x, y), yx = cor(y, x), xi = cor(x, i),
+                                        sum = cor(x + 1, i), .by = g)
+    )) {
+        expected <- run(input)
+        expect_true(anyNA(expected))
+        expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "error"))), expected)
+    }
+    complete <- tibble::tibble(x = c(1L, 2L, 4L), y = c(4L, 3L, 1L))
+    expect_equal(dplyr::collect(dplyr::summarise(ibex_tbl(complete, fallback = "error"), k = cor(x, y))),
+                 dplyr::summarise(complete, k = cor(x, y)))
+})
+
 test_that("joins on a unique bound right side order by the left row number alone", {
     left <- tibble::tibble(id = c(3L, 1L, 2L, 1L, 9L), v = c(30, 10, 20, 11, 90))
     unique_right <- tibble::tibble(id = c(1L, 2L, 3L), w = c(5, 6, 7))

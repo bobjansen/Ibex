@@ -2154,15 +2154,46 @@ slice_max.ibex_tbl <- function(.data, order_by, ..., n, prop, by = NULL,
                       with_ties, na_rm, "slice_max")
 }
 
+# The columns `distinct()` compares, in output order. Its arguments are
+# expressions, not selections: only a bare name or a `.data` pronoun names an
+# existing column, and `-g` or `starts_with("g")` would be computed.
+ibex_distinct_names <- function(x, dots) {
+    if (!length(dots)) return(x$schema$names)
+    named <- rlang::quos_auto_name(dots)
+    state <- ibex_state(x)
+    keys <- vapply(seq_along(dots), function(i) {
+        name <- names(named)[[i]]
+        quo <- dots[[i]]
+        expr <- rlang::quo_get_expr(quo)
+        if (is.symbol(expr)) {
+            key <- as.character(expr)
+        } else if (rlang::is_call(expr, c("$", "[["))) {
+            code <- ibex_translate_expr(expr, rlang::quo_get_env(quo), x, "mutate", state)$code
+            key <- if (is.list(code) && identical(code$kind, "column")) code$name
+        } else {
+            key <- NULL
+        }
+        if (!identical(key, name)) {
+            ibex_unsupported("Computed or renamed distinct columns are not supported natively.")
+        }
+        key
+    }, character(1))
+    if (!all(keys %in% x$schema$names)) {
+        # A mistake in the call: raise dplyr's error without collecting.
+        dplyr::distinct(tibble::as_tibble(ibex_schema_proxy(x)), !!!dots)
+    }
+    c(setdiff(x$groups, keys), unique(keys))
+}
+
 distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
     dots <- rlang::enquos(...)
     replay <- function(local) dplyr::distinct(local, !!!dots, .keep_all = .keep_all)
     ibex_with_fallback(.data, "distinct", function() {
-        positions <- if (length(dots)) ibex_select_positions(.data, dots) else stats::setNames(seq_along(.data$schema$names), .data$schema$names)
-        if (isTRUE(.keep_all) && length(positions) != length(.data$schema$names)) ibex_unsupported("`.keep_all = TRUE` with a subset has no native stable-row equivalent yet.")
-        selected <- if (isTRUE(.keep_all)) .data$schema$names else names(positions)
-        inputs <- if (isTRUE(.keep_all)) selected else .data$schema$names[unname(positions)]
-        if (!identical(selected, inputs)) ibex_unsupported("Computed or renamed distinct columns are not supported natively.")
+        selected <- ibex_distinct_names(.data, dots)
+        if (isTRUE(.keep_all)) {
+            if (length(selected) != length(.data$schema$names)) ibex_unsupported("`.keep_all = TRUE` with a subset has no native stable-row equivalent yet.")
+            selected <- .data$schema$names
+        }
         pos <- match(selected, .data$schema$names)
         schema <- lapply(.data$schema[c("names", "types", "categorical", "timezone")], function(v) v[pos])
         schema$rows <- NA_real_

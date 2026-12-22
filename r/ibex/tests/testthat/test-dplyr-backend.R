@@ -308,6 +308,41 @@ test_that("cor is missing when either column has a missing value, like R", {
                  dplyr::summarise(complete, k = cor(x, y)))
 })
 
+test_that("distinct reads its arguments as expressions, not selections", {
+    input <- tibble::tibble(g = c(1, 1, 2, 1), h = c("a", "b", "a", "a"), y = c(1, 3, 5, 1))
+    native <- list(
+        function(data) dplyr::distinct(data, y, g),
+        function(data) dplyr::distinct(data, g, g),
+        function(data) dplyr::distinct(data, .data$y, .data[["g"]]),
+        function(data) dplyr::distinct(data, g = g),
+        function(data) dplyr::distinct(data, y, g, h, .keep_all = TRUE),
+        function(data) dplyr::distinct(dplyr::group_by(data, g), y),
+        function(data) dplyr::distinct(dplyr::group_by(data, h, g), y, g),
+        function(data) dplyr::distinct(dplyr::group_by(data, g))
+    )
+    for (run in native) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), run(input))
+    }
+    computed <- list(
+        function(data) dplyr::distinct(data, big = y > 2),
+        function(data) dplyr::distinct(data, g, y > 2),
+        function(data) dplyr::distinct(data, -g),
+        function(data) dplyr::distinct(data, "g"),
+        function(data) dplyr::distinct(data, w = g),
+        function(data) dplyr::distinct(data, dplyr::across(dplyr::everything())),
+        function(data) dplyr::distinct(dplyr::group_by(data, g), big = y > 2)
+    )
+    for (run in computed) {
+        expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")
+        expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "collect"))), run(input))
+    }
+    # A mistake in the call raises dplyr's own error, with nothing collected.
+    expect_error(dplyr::distinct(ibex_tbl(input, fallback = "warn"), missing_column),
+                 "Must use existing variables")
+})
+
 test_that("joins on a unique bound right side order by the left row number alone", {
     left <- tibble::tibble(id = c(3L, 1L, 2L, 1L, 9L), v = c(30, 10, 20, 11, 90))
     unique_right <- tibble::tibble(id = c(1L, 2L, 3L), w = c(5, 6, 7))

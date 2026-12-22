@@ -1292,8 +1292,7 @@ extern "C" SEXP ibex_c_posixct_zone(SEXP value_sexp) {
 /// Deliberately total: every way this can fail to reach a Known schema returns
 /// NULL rather than an error, because the caller's fallback -- assume every
 /// column nullable -- is sound for all of them.
-extern "C" SEXP ibex_c_session_infer_schema(SEXP session_sexp, SEXP query_sexp,
-                                            SEXP lexical_names_sexp) {
+extern "C" SEXP ibex_c_session_infer_schema(SEXP session_sexp, SEXP query_sexp, SEXP scalars_sexp) {
     auto session = session_from_sexp(session_sexp);
     if (!session.has_value()) {
         Rf_error("%s", session.error().c_str());
@@ -1304,21 +1303,13 @@ extern "C" SEXP ibex_c_session_infer_schema(SEXP session_sexp, SEXP query_sexp,
     }
 
     // Scalars captured from the R environment (`.env$cutoff`) are supplied at
-    // eval time, not bound in the session, so the caller names them: they are
-    // not columns.
-    std::vector<std::string> lexical_names;
-    if (TYPEOF(lexical_names_sexp) == STRSXP) {
-        const R_xlen_t count = Rf_xlength(lexical_names_sexp);
-        lexical_names.reserve(static_cast<std::size_t>(count));
-        for (R_xlen_t i = 0; i < count; ++i) {
-            SEXP element = STRING_ELT(lexical_names_sexp, i);
-            if (element != NA_STRING) {
-                lexical_names.emplace_back(Rf_translateCharUTF8(element));
-            }
-        }
+    // eval time, not bound in the session, so the caller passes them here too.
+    const auto scalars = build_scalar_registry_from_r(scalars_sexp);
+    if (!scalars.has_value()) {
+        return R_NilValue;
     }
 
-    const auto schema = (*session)->repl->infer_schema(*query, lexical_names);
+    const auto schema = (*session)->repl->infer_schema(*query, *scalars);
     if (!schema.has_value()) {
         return R_NilValue;
     }

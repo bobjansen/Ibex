@@ -138,10 +138,11 @@ class ReplSession {
 
     /// The schema of one expression, inferred by lowering it against the
     /// session's bindings without running it. Nullopt when it does not lower
-    /// or the schema is not fully known. `extra_names` are names the caller
-    /// will bind for the call that runs it (they are not columns).
+    /// or the schema is not fully known. `scalars` are bindings the caller
+    /// will pass to the call that runs it (they are not columns); their types,
+    /// and which of them are null, count towards the result.
     [[nodiscard]] auto infer_schema(std::string_view expression,
-                                    const std::vector<std::string>& extra_names) const
+                                    const runtime::ScalarRegistry& scalars = {}) const
         -> std::optional<ir::SchemaInfo>;
 
    private:

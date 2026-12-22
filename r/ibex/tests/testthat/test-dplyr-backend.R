@@ -1574,6 +1574,21 @@ test_that("coalesce() of a factor and text is text", {
     same(function(t) dplyr::mutate(t, a = dplyr::coalesce(f, NA)))
 })
 
+test_that("a value computed from a present capture is known to be present", {
+    df <- data.frame(i = c(1L, NA, 3L), k = 1:3, f = factor(c("u", NA, "v")))
+    lazy <- ibex_tbl(df, fallback = "error")
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    # No na.rm: neither column can hold a missing value.
+    same(function(t) dplyr::summarise(dplyr::mutate(t, a = dplyr::coalesce(i, 0L), b = dplyr::coalesce(i, 0.5)),
+                                      a = sum(a), b = max(b)))
+    same(function(t) dplyr::summarise(dplyr::mutate(t, a = k + 1L, b = k > 1L), a = sum(a), b = sum(b)))
+    none <- NA_integer_
+    expect_error(dplyr::summarise(dplyr::mutate(lazy, a = dplyr::coalesce(i, none)), a = sum(a)), "nullable")
+    expect_error(dplyr::summarise(dplyr::mutate(lazy, a = k + none), a = sum(a)), "nullable")
+})
+
 test_that("a captured NA is a null of its type", {
     df <- data.frame(i = c(1L, NA, 3L), x = c(1.5, NaN, NA), s = c("a", NA, "c"),
                      f = factor(c("u", "v", NA)), flag = c(TRUE, FALSE, NA),

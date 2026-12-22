@@ -4694,14 +4694,28 @@ TEST_CASE("ReplSession: infer_schema lowers against the session's bindings", "[r
     ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
     REQUIRE(session.execute("let t = Table { k = [1, 2], v = [1.5, 2.5] };").ok);
     // `limit` is bound by the call that will run it, so it is no column.
+    ibex::runtime::ScalarRegistry scalars;
+    scalars.emplace("limit", std::int64_t{1});
     const auto schema =
-        session.infer_schema("t[filter k > limit, select { k, w = v * 2.0 }]", {"limit"});
+        session.infer_schema("t[filter k > limit, select { k, w = v * 2.0 }]", scalars);
     REQUIRE(schema.has_value());
     REQUIRE(schema->fields().size() == 2);
     CHECK(schema->fields()[0].name == "k");
     CHECK(schema->fields()[1].name == "w");
     CHECK(schema->fields()[1].type == ibex::ir::ColumnType::Float64);
-    CHECK_FALSE(session.infer_schema("t[filter missing > 1]", {}).has_value());
+    CHECK_FALSE(session.infer_schema("t[filter missing > 1]").has_value());
+
+    // What such a value is decides whether a column computed from it has nulls.
+    scalars.emplace("none", ibex::NullScalar{ibex::ScalarKind::Int});
+    const auto computed = session.infer_schema(
+        "t[update { n = case { k == 1 => null, else => k } }]"
+        "[update { some = coalesce(n, ^limit), any = coalesce(n, ^none), sum = k + ^limit }]",
+        scalars);
+    REQUIRE(computed.has_value());
+    CHECK(computed->find("some")->non_null());
+    CHECK_FALSE(computed->find("any")->non_null());
+    CHECK(computed->find("sum")->non_null());
+    CHECK(computed->find("sum")->type == ibex::ir::ColumnType::Int64);
 }
 
 TEST_CASE("ReplSession::execute captures output without redirecting fd 1", "[repl][session]") {

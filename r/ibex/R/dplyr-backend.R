@@ -353,7 +353,7 @@ ibex_infer_plan_schema <- function(x) {
         query <- ibex_compile_plan(x)
         .Call(
             ibex_c_session_infer_schema, x$session, query$code,
-            names(query$scalars) %||% character()
+            if (length(query$scalars)) query$scalars else NULL
         )
     }, error = function(e) NULL)
     if (!is.null(inferred)) {

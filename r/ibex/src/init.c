@@ -19,7 +19,7 @@ SEXP ibex_c_session_table_info(SEXP session_sexp, SEXP name_sexp);
 SEXP ibex_c_session_erase(SEXP session_sexp, SEXP name_sexp);
 SEXP ibex_c_session_join_repeats(SEXP session_sexp, SEXP name_sexp, SEXP left_sexp,
                                  SEXP right_sexp, SEXP both_sexp);
-SEXP ibex_c_session_infer_schema(SEXP session_sexp, SEXP query_sexp, SEXP lexical_names_sexp);
+SEXP ibex_c_session_infer_schema(SEXP session_sexp, SEXP query_sexp, SEXP scalars_sexp);
 SEXP ibex_c_posixct_zone(SEXP value_sexp);
 SEXP ibex_c_shutdown_runtime(void);
 

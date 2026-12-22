@@ -8810,7 +8810,7 @@ auto ReplSession::table_binding(std::string_view name)
 }
 
 auto ReplSession::infer_schema(std::string_view expression,
-                               const std::vector<std::string>& extra_names) const
+                               const runtime::ScalarRegistry& scalars) const
     -> std::optional<ir::SchemaInfo> {
     auto parsed = parser::parse(normalize_input(expression));
     if (!parsed.has_value() || parsed->statements.size() != 1) {
@@ -8823,11 +8823,14 @@ auto ReplSession::infer_schema(std::string_view expression,
     parser::LowerContext context = build_lower_context(
         impl_->tables, impl_->lazy_tables, impl_->scalars, impl_->columns, impl_->models,
         impl_->functions, impl_->compile_time_lists, impl_->extern_decls);
-    context.lexical_names.insert(extra_names.begin(), extra_names.end());
+    for (const auto& [name, value] : scalars) {
+        context.lexical_names.insert(name);
+    }
     auto lowered = parser::lower_expr(*statement->expr, context);
     if (!lowered.has_value() || lowered.value() == nullptr) {
         return std::nullopt;
     }
+    lowered.value() = runtime::bind_plan_constants(std::move(lowered.value()), scalars);
     auto schema = ir::infer_schema(*lowered.value(), context.source_schemas);
     if (!schema.is_known()) {
         return std::nullopt;

@@ -16,6 +16,8 @@ Anything not understood here is ``None``, so a gap in the walk can only keep a
 comparison strict.
 """
 
+import re
+
 import polars as pl
 
 EXACT = None
@@ -26,11 +28,24 @@ def row_order(frame, optimizations=None):
     flags = optimizations if optimizations is not None else pl.QueryOptFlags()
     try:
         visitor = frame._ldf.with_optimizations(flags._pyoptflags).visit()
-        return _walk(visitor, visitor.get_node(), {})
+        seen = {_UNORDERED_UNIONS: _unions_are_unordered(frame, flags)}
+        return _walk(visitor, visitor.get_node(), seen)
     except BaseException as error:  # the visitor panics on nodes it cannot show
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
         return EXACT
+
+
+# The entry of `seen` that holds a fact about the plan and not a node's order.
+_UNORDERED_UNIONS = "unordered unions"
+
+
+def _unions_are_unordered(frame, flags):
+    """Whether the plan says of all its unions that they keep no order. The
+    visitor does not show a union's `maintain_order`, but the printed plan does,
+    without telling which union is which: with both kinds, none is relaxed."""
+    kinds = re.findall(r"^\s*UNION\[maintain_order: (\w+)\]", frame.explain(optimizations=flags), re.MULTILINE)
+    return bool(kinds) and set(kinds) == {"false"}
 
 
 def _walk(visitor, node_id, seen):
@@ -75,8 +90,8 @@ def _node_order(visitor, node_id, node, schema, seen):
         return EXACT if node.options[2] and order is EXACT else ANY
     if kind == "Union":
         orders = [_walk(visitor, child, seen) for child in node.inputs]
-        # The visitor does not show a union's own maintain_order; only its
-        # inputs can loosen the comparison.
+        if seen[_UNORDERED_UNIONS]:
+            return ANY
         return EXACT if all(order is EXACT for order in orders) else ANY
     if kind == "Sort":
         order = _walk(visitor, node.input, seen)

@@ -179,6 +179,14 @@ class RowOrderTests(unittest.TestCase):
         self.check((), self.left.join(self.right, on="k").filter(pl.col("v") > 0).with_columns(x=1))
         self.check((), pl.concat([self.left, self.left.unique()]))
 
+    def test_a_sql_union_keeps_no_order(self):
+        # Polars returns either input's rows first, from run to run.
+        union = pl.SQLContext(t=self.left).execute("SELECT * FROM t WHERE k < 0 UNION ALL TABLE t")
+        self.check((), union)
+        self.check(("v",), union.sort("v"))
+        # Beside a union that does keep its order, neither is relaxed.
+        self.check(None, pl.concat([union, self.left]))
+
     def test_maintain_order_keeps_a_specified_input_order(self):
         for how in ("left_right", "right_left"):
             self.check(None, self.left.join(self.right, on="k", maintain_order=how))

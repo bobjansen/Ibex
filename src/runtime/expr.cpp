@@ -459,12 +459,10 @@ class WallClock {
         const auto offset = std::chrono::duration_cast<std::chrono::nanoseconds>(info.first.offset);
         if (cache_valid_) {
             offset_ = offset;
-            cache_begin_ = LocalTime{std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         info.first.begin.time_since_epoch()) +
-                                     offset};
-            cache_end_ = LocalTime{std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                       info.first.end.time_since_epoch()) +
-                                   offset};
+            cache_begin_ =
+                LocalTime{std::chrono::nanoseconds{zone_change_nanos(info.first.begin)} + offset};
+            cache_end_ =
+                LocalTime{std::chrono::nanoseconds{zone_change_nanos(info.first.end)} + offset};
         }
         return (wall.time_since_epoch() - offset).count();
     }

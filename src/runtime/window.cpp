@@ -1789,16 +1789,8 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
         const std::chrono::sys_info info = zone->get_info(instant);
         cached_zone = zone;
         cached_offset = std::chrono::duration_cast<std::chrono::nanoseconds>(info.offset).count();
-        cached_begin = info.begin.time_since_epoch() <= std::chrono::nanoseconds::min()
-                           ? std::numeric_limits<std::int64_t>::min()
-                           : std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                 info.begin.time_since_epoch())
-                                 .count();
-        cached_end =
-            info.end.time_since_epoch() >= std::chrono::nanoseconds::max()
-                ? std::numeric_limits<std::int64_t>::max()
-                : std::chrono::duration_cast<std::chrono::nanoseconds>(info.end.time_since_epoch())
-                      .count();
+        cached_begin = zone_change_nanos(info.begin);
+        cached_end = zone_change_nanos(info.end);
     }
 
     const std::int64_t local = nanos + cached_offset;

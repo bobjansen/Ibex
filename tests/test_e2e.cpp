@@ -4155,6 +4155,30 @@ TEST_CASE("E2E: resample buckets a zoned index on local days on every path",
     CHECK((*fast_ts)[0].nanos % (24LL * 3600 * 1'000'000'000) == 5LL * 3600 * 1'000'000'000);
 }
 
+// The last offset of a zone without summer time holds until the year 32767, far
+// past what a Timestamp can hold.
+TEST_CASE("E2E: resample in a zone whose offset no longer changes", "[e2e][timezone][resample]") {
+    constexpr std::int64_t kHour = 3600LL * 1'000'000'000;
+    runtime::Table t;
+    t.add_column("ts0", Column<Timestamp>{
+                            Timestamp{19675 * 24 * kHour},  // 2023-11-14 09:00 in Tokyo
+                            Timestamp{((19675 * 24) + 14) * kHour},
+                            Timestamp{((19675 * 24) + 15) * kHour},  // the next midnight
+                        });
+    t.add_column("x", Column<std::int64_t>{1, 2, 3});
+    const runtime::TableRegistry tables{{"t", t}};
+    auto out =
+        run("as_timeframe(as_timeframe(t, \"ts0\")"
+            "[select { ts = in_timezone(ts0, \"Asia/Tokyo\"), x }], \"ts\")"
+            "[resample 1d, select { s = sum(x) }];",
+            tables);
+    const auto* ts = std::get_if<Column<Timestamp>>(out.find("ts"));
+    REQUIRE(ts != nullptr);
+    REQUIRE(ts->size() == 2);
+    CHECK((*ts)[0].nanos == ((19675 * 24) - 9) * kHour);
+    CHECK((*ts)[1].nanos == ((19675 * 24) + 15) * kHour);
+}
+
 // `x == a || x == b || ...` over a long list, as `%in%` and `is_in` write it, is
 // a balanced tree and one lookup per row. Left-deep, it overflowed the stack.
 TEST_CASE("E2E: a long list of equalities matches like a short one", "[e2e][filter]") {

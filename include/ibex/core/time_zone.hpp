@@ -5,6 +5,8 @@
 
 #include <ibex/core/decimal.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -35,6 +37,19 @@ enum class ZoneId : std::uint16_t;
 
 /// Whether `name` is available in the host's IANA time-zone database.
 [[nodiscard]] auto is_known_zone(std::string_view name) -> bool;
+
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+/// The instant a zone's offset changes, in nanoseconds. The first and last
+/// changes of a zone lie millennia outside the range of a Timestamp; those are
+/// held two days inside it, which leaves room to add an offset.
+[[nodiscard]] constexpr auto zone_change_nanos(std::chrono::sys_seconds change) -> std::int64_t {
+    using std::chrono::seconds;
+    constexpr seconds kLimit =
+        std::chrono::duration_cast<seconds>(std::chrono::nanoseconds::max()) - std::chrono::days{2};
+    return std::chrono::nanoseconds{std::clamp<seconds>(change.time_since_epoch(), -kLimit, kLimit)}
+        .count();
+}
+#endif
 
 #ifndef IBEX_HAS_STD_CHRONO_TIME_ZONES
 /// Convert a wall-clock Timestamp in `zone` to its instant. A nonexistent

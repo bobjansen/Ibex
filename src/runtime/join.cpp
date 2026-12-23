@@ -2124,7 +2124,7 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                     if (size == 0) {
                         return;
                     }
-                    std::size_t previous = row_at(0);
+                    std::size_t previous = row_at(std::size_t{0});
                     ties[previous].first = previous;
                     for (std::size_t i = 1; i < size; ++i) {
                         const std::size_t row = row_at(i);

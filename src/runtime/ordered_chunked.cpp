@@ -590,7 +590,7 @@ class ChunkedOrderedLimitOperator final : public Operator {
         }
     };
 
-    auto missing_keys(const ColumnEntry& key) const -> MissingKeys {
+    [[nodiscard]] auto missing_keys(const ColumnEntry& key) const -> MissingKeys {
         if (missing_filter_ == nullptr) {
             return {};
         }

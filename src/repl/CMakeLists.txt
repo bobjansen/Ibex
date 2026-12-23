@@ -32,6 +32,11 @@ target_link_libraries(ibex_repl_core
         $<$<NOT:$<PLATFORM_ID:Windows>>:dl>
 )
 
+# repl.cpp exceeds MSVC's default COFF section limit in Debug builds (C1128).
+if(MSVC)
+    target_compile_options(ibex_repl_core PRIVATE /bigobj)
+endif()
+
 add_library(ibex_repl STATIC
     line_editing_plain.cpp
 )

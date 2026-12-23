@@ -280,13 +280,20 @@ auto fold_arith(ArithmeticOp op, const Literal& l, const Literal& r) -> std::opt
     // `ts"2024-01-01" + 5m` likewise, unless it leaves Timestamp's range.
     if (const auto* ts = std::get_if<Timestamp>(&l.value)) {
         const auto* nanos = std::get_if<std::int64_t>(&r.value);
-        std::int64_t shifted = 0;
-        if (nanos == nullptr || (op != ArithmeticOp::Add && op != ArithmeticOp::Sub) ||
-            (op == ArithmeticOp::Add ? __builtin_add_overflow(ts->nanos, *nanos, &shifted)
-                                     : __builtin_sub_overflow(ts->nanos, *nanos, &shifted))) {
+        if (nanos == nullptr || (op != ArithmeticOp::Add && op != ArithmeticOp::Sub)) {
             return std::nullopt;
         }
-        return Literal{.value = Timestamp{shifted}};
+        constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+        constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+        const bool leaves =
+            op == ArithmeticOp::Add
+                ? (*nanos > 0 ? ts->nanos > kMax - *nanos : ts->nanos < kMin - *nanos)
+                : (*nanos > 0 ? ts->nanos < kMin + *nanos : ts->nanos > kMax + *nanos);
+        if (leaves) {
+            return std::nullopt;
+        }
+        return Literal{
+            .value = Timestamp{op == ArithmeticOp::Add ? ts->nanos + *nanos : ts->nanos - *nanos}};
     }
     if (const auto* li = std::get_if<std::int64_t>(&l.value)) {
         const auto* ri = std::get_if<std::int64_t>(&r.value);

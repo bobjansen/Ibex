@@ -3756,8 +3756,17 @@ TEST_CASE("E2E: with_timezone of a date without an instant", "[e2e][timezone]") 
     auto out = run("t[update { x = with_timezone(d, \"Pacific/Kwajalein\") }];", tables);
     const auto* x = out.find_entry("x");
     REQUIRE(x != nullptr);
-    CHECK_FALSE(runtime::is_null(*x, 0));
-    CHECK(runtime::is_null(*x, 1));
+    // Some libstdc++ builds date that change, "Aug 20 24:00", a day early.
+    bool library_knows = true;
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+    const std::chrono::sys_seconds late_on_20th{std::chrono::hours{8633 * 24}};
+    library_knows = std::chrono::locate_zone("Pacific/Kwajalein")->get_info(late_on_20th).offset ==
+                    std::chrono::hours{-12};
+#endif
+    if (library_knows) {
+        CHECK_FALSE(runtime::is_null(*x, 0));
+        CHECK(runtime::is_null(*x, 1));
+    }
     CHECK(std::get<Column<Timestamp>>(*x->column)[2].nanos ==
           (8634LL * 24 - 12) * 3600 * 1'000'000'000);
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/time.hpp>
 #include <ibex/ir/canonicalize.hpp>
 #include <ibex/ir/node.hpp>
 
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -644,6 +646,47 @@ TEST_CASE("canonicalize R17: dividing integer literals folds to a Float64", "[ir
     CHECK(fold(6, 2) == 3.0);
     CHECK(fold(-1, 2) == -0.5);
     CHECK(fold(1, 0) == std::numeric_limits<double>::infinity());
+}
+
+TEST_CASE("canonicalize R17: timestamp arithmetic folds only inside the range of a Timestamp",
+          "[ir][canonicalize]") {
+    // The folded nanoseconds, or nothing where the expression is left alone.
+    const auto fold = [](ir::ArithmeticOp op, std::int64_t l,
+                         std::int64_t r) -> std::optional<std::int64_t> {
+        auto shift = fexpr(
+            {.node = ir::BinaryExpr{.op = op,
+                                    .left = fexpr({.node = ir::Literal{.value = Timestamp{l}}}),
+                                    .right = ilit(r)}});
+        auto pred =
+            fexpr({.node = ir::CompareExpr{
+                       .op = ir::CompareOp::Lt, .left = col_ref("c"), .right = std::move(shift)}});
+        auto out = ir::canonicalize(
+            with_child(make_filter_with({1}, std::move(pred)), make_scan({2}, "t")));
+        REQUIRE(out->kind() == ir::NodeKind::Filter);
+        const auto& f = static_cast<const ir::FilterNode&>(*out);
+        const auto* cmp = std::get_if<ir::CompareExpr>(&f.predicate().node);
+        REQUIRE(cmp != nullptr);
+        const auto* lit = std::get_if<ir::Literal>(&cmp->right->node);
+        if (lit == nullptr) {
+            return std::nullopt;
+        }
+        return std::get<Timestamp>(lit->value).nanos;
+    };
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    using enum ir::ArithmeticOp;
+    CHECK(fold(Add, 10, -15) == -5);
+    CHECK(fold(Sub, 10, 15) == -5);
+    CHECK(fold(Add, kMax - 1, 1) == kMax);
+    CHECK_FALSE(fold(Add, kMax, 1).has_value());
+    CHECK(fold(Add, kMin + 1, -1) == kMin);
+    CHECK_FALSE(fold(Add, kMin, -1).has_value());
+    CHECK(fold(Sub, kMin + 1, 1) == kMin);
+    CHECK_FALSE(fold(Sub, kMin, 1).has_value());
+    CHECK(fold(Sub, kMax - 1, -1) == kMax);
+    CHECK_FALSE(fold(Sub, kMax, -1).has_value());
+    CHECK(fold(Sub, -1, kMin) == kMax);
+    CHECK_FALSE(fold(Sub, 0, kMin).has_value());
 }
 
 TEST_CASE("canonicalize R16: Head(Order(x)) fuses to TopK(First)", "[ir][canonicalize]") {

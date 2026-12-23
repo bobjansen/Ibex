@@ -192,3 +192,47 @@ test_that("compute() keeps its rows when the Parquet file it read is gone", {
     unlink(path)
     expect_identical(dplyr::collect(computed), tibble::tibble(x = 3))
 })
+
+test_that("a session releases a bound table once nothing refers to it", {
+    session <- create_session()
+    held <- function(source) !is.null(.Call(ibex:::ibex_c_session_table_generation, session, source))
+    # Binding a table is what erases the released ones.
+    sweep <- function() {
+        gc(FALSE)
+        ibex_tbl(data.frame(z = 1), session = session)$source
+    }
+    input <- data.frame(id = 1:3, x = c(1, 2, 4))
+
+    source <- local({
+        t <- ibex_tbl(input, session = session)
+        expect_equal(dplyr::collect(dplyr::summarise(t, x = sum(x)))$x, 7)
+        t$source
+    })
+    expect_true(held(source))
+    sweep()
+    expect_false(held(source))
+
+    # A table made from it, by itself or as the right side of a join, holds it.
+    derived <- dplyr::filter(ibex_tbl(input, session = session), x > 1)
+    joined <- dplyr::inner_join(ibex_tbl(input, session = session),
+                                dplyr::rename(ibex_tbl(input, session = session), y = x), by = "id")
+    computed <- dplyr::compute(dplyr::mutate(ibex_tbl(input, session = session), y = x * 2))
+    result <- dplyr::collect(computed)
+    sources <- c(derived$source, joined$source, joined$steps[[1L]]$right$source, computed$source)
+    sweep()
+    expect_true(all(vapply(sources, held, logical(1))))
+    expect_equal(dplyr::collect(derived)$x, c(2, 4))
+    expect_equal(dplyr::collect(joined)$y, input$x)
+    expect_equal(dplyr::collect(computed)$y, input$x * 2)
+    rm(derived, joined, computed)
+    sweep()
+    expect_false(any(vapply(sources, held, logical(1))))
+    # What was collected outlives the table it came from.
+    expect_equal(result$y, input$x * 2)
+
+    # A table of a session that has been reset is gone already.
+    late <- ibex_tbl(input, session = session)
+    reset_session(session)
+    rm(late)
+    expect_true(held(sweep()))
+})

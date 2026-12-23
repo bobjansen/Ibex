@@ -6,6 +6,8 @@ ibex_dplyr_state$binding_id <- 0L
 ibex_dplyr_state$capture_id <- 0
 ibex_dplyr_state$join_id <- 0
 ibex_dplyr_state$default_session <- NULL
+# Bindings no table refers to any more, by name: see `ibex_lease()`.
+ibex_dplyr_state$released <- new.env(parent = emptyenv())
 
 ibex_quote_identifier <- function(name) {
     stopifnot(is.character(name), length(name) == 1L, !is.na(name))
@@ -35,7 +37,37 @@ ibex_quote_string <- function(value) {
     paste0("\"", escaped, "\"")
 }
 
+# A binding lasts as long as its lease, which a lazy table shares with every
+# table and join made from it. The collector can run while the session executes
+# a query, so the finalizer only notes the name; the next binding erases it.
+ibex_lease <- function(session, source, generation) {
+    lease <- new.env(parent = emptyenv())
+    lease$session <- session
+    lease$source <- source
+    lease$generation <- generation
+    reg.finalizer(lease, ibex_end_lease)
+    lease
+}
+
+ibex_end_lease <- function(lease) {
+    assign(lease$source, lease, envir = ibex_dplyr_state$released)
+}
+
+ibex_erase_released <- function() {
+    released <- ibex_dplyr_state$released
+    for (name in names(released)) {
+        lease <- released[[name]]
+        rm(list = name, envir = released)
+        # A reset session has forgotten the binding already.
+        generation <- .Call(ibex_c_session_table_generation, lease$session, name)
+        if (identical(generation, as.numeric(lease$generation))) {
+            .Call(ibex_c_session_erase, lease$session, name)
+        }
+    }
+}
+
 ibex_new_binding_name <- function(session, kind = "source") {
+    ibex_erase_released()
     repeat {
         ibex_dplyr_state$binding_id <- ibex_dplyr_state$binding_id + 1L
         candidate <- sprintf("__ibex_dplyr_%s_%08d", kind, ibex_dplyr_state$binding_id)
@@ -125,6 +157,7 @@ new_ibex_tbl <- function(session, source, schema, generation, steps = list(), gr
             # tables copy the reference and share the answers.
             unique_cache = new.env(parent = emptyenv()),
             generation = generation,
+            lease = ibex_lease(session, source, generation),
             display_name = display_name %||% source
         ),
         class = c("ibex_tbl", "tbl")
@@ -139,10 +172,9 @@ new_ibex_tbl <- function(session, source, schema, generation, steps = list(), gr
 #' [create_session()] afresh for every table, which would make even
 #' `inner_join(ibex_tbl(a), ibex_tbl(b))` fall back to local dplyr.
 #'
-#' Bindings in this session are held for the lifetime of the R session, so
-#' repeatedly wrapping large tables accumulates memory. Call
-#' [ibex_reset_default_session()] to drop them, or pass an explicit `session`
-#' to [ibex_tbl()] when you want an independent lifetime.
+#' A table is held while an `ibex_tbl` made from it is in use. Once R has
+#' collected the last one as garbage, the next `ibex_tbl()` or `compute()`
+#' releases it. [ibex_reset_default_session()] drops every table at once.
 #'
 #' @return An Ibex session handle.
 #' @export

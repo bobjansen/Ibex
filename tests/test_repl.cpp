@@ -176,6 +176,29 @@ TEST_CASE("REPL session preserves bindings and returns structured results", "[re
     REQUIRE_FALSE(session.erase("numbers"));
 }
 
+TEST_CASE("REPL erasing a plan binding releases what was stated about its tables",
+          "[repl][session]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+
+    ibex::repl::ReplSession::ExecuteOptions options;
+    ibex::runtime::Table input;
+    input.add_column("x", ibex::Column<std::int64_t>{1, 2, 3});
+    options.tables.insert_or_assign("input", std::move(input));
+    auto stated = std::make_shared<const ibex::ir::SchemaInfo>(ibex::ir::SchemaInfo::known(
+        {{.name = "x", .type = ibex::ir::ColumnType::Int64}}, /*open=*/false));
+    const std::weak_ptr<const ibex::ir::SchemaInfo> held = stated;
+    options.declared.insert_or_assign("input", std::move(stated));
+
+    REQUIRE(session.execute("let big = input[filter x > 1];", std::move(options)).ok);
+    options = {};
+    CHECK_FALSE(held.expired());
+
+    REQUIRE(session.erase("big"));
+    REQUIRE(session.execute("1 + 1;").ok);
+    CHECK(held.expired());
+}
+
 TEST_CASE("REPL collect materializes a lazy source where a plain let keeps it lazy",
           "[repl][session]") {
     ibex::runtime::ExternRegistry registry;

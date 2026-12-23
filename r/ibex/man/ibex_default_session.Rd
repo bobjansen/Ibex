@@ -19,8 +19,9 @@ binds into one lazily created per-R-session default rather than calling
 \code{inner_join(ibex_tbl(a), ibex_tbl(b))} fall back to local dplyr.
 }
 \details{
-Bindings in the default session are held for the lifetime of the R session, so
-repeatedly wrapping large tables accumulates memory.
+A table is held while an \code{ibex_tbl} made from it is in use. Once R has
+collected the last one as garbage, the next \code{ibex_tbl()} or
+\code{compute()} releases it.
 \code{ibex_reset_default_session} discards the session, invalidating every
 \code{ibex_tbl} created against it; the next \code{ibex_default_session} call
 creates a fresh one. Pass an explicit \code{session} to \code{ibex_tbl} when

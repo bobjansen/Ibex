@@ -279,6 +279,11 @@ void end_statement(runtime::TableRegistry& tables, LazyTableRegistry& lazy_table
                  ? lazy_tables.LazyTableRegistry::Sources::erase(it)
                  : std::next(it);
     }
+    for (auto it = lazy_tables.declared.begin(); it != lazy_tables.declared.end();) {
+        it = is_plan_alias(it->first) && !scanned.contains(it->first)
+                 ? lazy_tables.declared.erase(it)
+                 : std::next(it);
+    }
     for (const auto& [name, lazy] : lazy_tables) {
         if (lazy != newly_bound) {
             lazy->clear_cache();
@@ -8846,6 +8851,9 @@ auto ReplSession::environment() const -> std::vector<EnvironmentTable> {
 
 auto ReplSession::erase(std::string_view name) -> bool {
     const std::string key(name);
+    // What the program stated about a table goes with it, whichever registry
+    // holds the table.
+    impl_->lazy_tables.declared.erase(key);
     return impl_->tables.erase(key) != 0 || impl_->lazy_tables.erase(key) != 0 ||
            impl_->scalars.erase(key) != 0 || impl_->columns.erase(key) != 0 ||
            impl_->models.erase(key) != 0 || impl_->functions.erase(key) != 0 ||

@@ -109,6 +109,8 @@ are missing where any argument is, and the last missing argument decides
 between `NA` and `NaN`; `na.rm = TRUE` is not native. `coalesce()` passes over a
 `NaN`, and is `NA` where nothing is left; integers, doubles and logicals mix, as
 in R, and a factor with text gives text.
+`%/%` and `%%` round toward minus infinity, as in R. Of two integers or
+logicals they give `NA` for a zero divisor.
 Native `%in%` returns only true or false. A candidate `NA` matches a null
 cell, and a candidate `NaN` matches a floating-point NaN. Numeric and logical
 values can be compared together. Membership requiring coercion between

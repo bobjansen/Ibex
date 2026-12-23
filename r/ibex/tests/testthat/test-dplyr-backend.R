@@ -610,6 +610,36 @@ test_that("%% takes the sign of its divisor like R", {
     }
 })
 
+test_that("%/% rounds toward minus infinity like R", {
+    input <- expand.grid(
+        KEEP.OUT.ATTRS = FALSE,
+        a = c(-7.5, -7, 0, 0.3, 1, 5.5, 7, 1e17, 1e300, Inf, -Inf, NA, NaN),
+        b = c(-3, -0.1, 0, 0.1, 0.2, 2.5, 3, Inf, -Inf, NA)
+    )
+    # `NaN %/% NA` is NaN in R and NA here.
+    input <- input[!(is.nan(input$a) & is.na(input$b)), ]
+    input$i <- rep_len(c(-7L, 7L, 0L, NA, 5L), nrow(input))
+    input$j <- rep_len(c(3L, -3L, 0L), nrow(input))
+    input$k <- rep_len(c(-7L, 7L, 0L, 5L), nrow(input))
+    input$flag <- rep_len(c(TRUE, FALSE), nrow(input))
+    input <- tibble::as_tibble(input)
+    two <- 2L
+    runs <- list(
+        function(data) dplyr::mutate(data, x = a %/% b),
+        function(data) dplyr::mutate(data, x = i %/% j, y = i %/% 3, z = a %/% j, w = flag %/% two),
+        function(data) dplyr::mutate(data, x = k %/% 30, y = k %/% -3, z = k %/% 2.5, w = k %/% 0, v = k %/% 0L),
+        function(data) dplyr::mutate(data, x = -7 %/% i, y = i %/% NA, z = k %/% 1e10),
+        function(data) dplyr::filter(data, i %/% two == 3L),
+        function(data) dplyr::summarise(data, x = sum(k %/% 2), y = sum(k) %/% 4L, z = sum(k) %/% 4),
+        function(data) dplyr::arrange(dplyr::count(data, bucket = k %/% 5L), bucket)
+    )
+    for (run in runs) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), run(input))
+    }
+})
+
 test_that("dates and logical values take part in arithmetic like R", {
     input <- tibble::tibble(
         g = c(1, 1, 2), n = c(1L, -2L, NA), x = c(1.5, 2, NA), flag = c(TRUE, FALSE, NA),

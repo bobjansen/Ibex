@@ -1407,6 +1407,42 @@ ibex_translate_modulo <- function(left, right, state) {
     result(code, "Float64", nullable)
 }
 
+# `left %/% right`, rounded toward minus infinity as in R and in the core's
+# `floordiv()`, which takes integers only.
+ibex_translate_floor_division <- function(left, right, state, expr) {
+    result <- function(code, type, nullable = left$nullable || right$nullable) {
+        ibex_expr_result(code, type, nullable, left$aggregate || right$aggregate,
+                         c(left$refs, right$refs), left$rank || right$rank,
+                         left$ordered || right$ordered)
+    }
+    captured <- if (is.list(right$code) && identical(right$code$kind, "capture")) {
+        state$scalars[[right$code$id]]
+    }
+    if (left$type == "Int64" && right$type == "Int64") {
+        # A zero divisor gives NA, which only a captured divisor rules out.
+        return(result(ibex_call("floordiv", list(left$code, right$code)), "Int64",
+                      left$nullable || right$nullable || !isTRUE(captured != 0)))
+    }
+    if (left$type == "Int64" && isTRUE(captured != 0) && captured == trunc(captured) &&
+        abs(captured) <= .Machine$integer.max) {
+        # `minute %/% 30`: whole numbers, which R only happens to write as doubles.
+        state$scalars[[right$code$id]] <- NULL
+        right <- ibex_capture_scalar(state, as.integer(captured), expr)
+        return(result(ibex_call("Float64", list(ibex_call("floordiv", list(left$code, right$code)))),
+                      "Float64"))
+    }
+    # `%` is exact, so what it leaves is a multiple of the divisor. Rounding
+    # `left / right` itself would make `1 %/% 0.1` ten, where R gives nine.
+    # There is no remainder of an infinite dividend or for a zero divisor, where
+    # R gives the plain quotient.
+    remainder <- ibex_fragment("(", left$code, " % ", right$code, ")")
+    # The core's `round()` gives an integer, which a large quotient does not fit.
+    quotient <- ibex_call("floor", list(ibex_fragment("(", left$code, " - ", remainder, ") / ", right$code, " + 0.5")))
+    result(ibex_fragment("(case { ", ibex_call("is_nan", list(remainder)), " => ", left$code, " / ", right$code,
+                         ", (", remainder, " != 0.0) && ((", remainder, " < 0.0) != (", right$code,
+                         " < 0)) => ", quotient, " - 1.0, else => ", quotient, " })"), "Float64")
+}
+
 # `value`, or the number it always is: `expr` when it reads no data, as in
 # `sent + 5 * 60`. The translation has vetted its calls.
 ibex_fold_number <- function(value, expr, quo_env, state) {
@@ -1564,7 +1600,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                 value$rank, value$ordered))
     }
 
-    if (!is.null(operator) && operator %in% c("+", "-", "*", "/", "%%", "==", "!=", "<", "<=", ">", ">=", "&", "|")) {
+    if (!is.null(operator) && operator %in% c("+", "-", "*", "/", "%%", "%/%", "==", "!=", "<", "<=", ">", ">=", "&", "|")) {
         # `date - date` is a difftime in R. Only a comparison, which reads it as
         # a number of days, can take the core's integer instead. The unit of
         # `time - time` depends on the data, so nothing can.
@@ -1596,7 +1632,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             if (!is.null(compared_extrema)) return(compared_extrema)
         }
         dates <- character()
-        arithmetic <- operator %in% c("+", "-", "*", "/", "%%")
+        arithmetic <- operator %in% c("+", "-", "*", "/", "%%", "%/%")
         # In arithmetic a logical counts, and dates and times move by a count.
         partner <- function(value) {
             if (arithmetic && value$type %in% c("Bool", "Date", "Timestamp")) "Int64" else value$type
@@ -1630,6 +1666,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             }
         }
         if (operator == "%%") return(ibex_translate_modulo(left, right, state))
+        if (operator == "%/%") return(ibex_translate_floor_division(left, right, state, expr))
         # A NaN makes every comparison but `!=` false, which a predicate need not
         # tell from missing. Left plain, a scan can still use it.
         present <- list()

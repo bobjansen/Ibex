@@ -1463,15 +1463,19 @@ ibex_translate_cumsum <- function(value, expr) {
     ibex_expr_result(code, value$type, value$nullable, value$aggregate, value$refs, ordered = TRUE)
 }
 
-# `value`, or the number it always is: `expr` when it reads no data, as in
-# `sent + 5 * 60`. The translation has vetted its calls.
-ibex_fold_number <- function(value, expr, quo_env, state) {
-    if (value$type != "Float64" || length(value$refs) || value$aggregate || value$ordered ||
-        identical(value$code$kind, "capture")) {
-        return(value)
-    }
-    number <- tryCatch(rlang::eval_bare(expr, quo_env), error = function(e) NULL)
-    if (!is.double(number) || is.object(number) || length(number) != 1L || is.nan(number)) return(value)
+# The number that `operator` makes of captured `operands`, such as the -2 of
+# `z < -2`: the core reads a constant once, and an expression for every row.
+# NULL where an operand is not a captured number.
+ibex_fold_captures <- function(operator, operands, state, expr) {
+    ids <- lapply(operands, function(value) {
+        if (value$type %in% c("Int64", "Float64") && identical(value$code$kind, "capture")) value$code$id
+    })
+    if (any(vapply(ids, is.null, logical(1)))) return(NULL)
+    # An integer overflow warns, and gives NA where the core's sum is exact.
+    number <- tryCatch(do.call(operator, unname(state$scalars[unlist(ids)]), envir = baseenv()),
+                       warning = function(w) NaN)
+    if (is.nan(number)) return(NULL)
+    state$scalars[unlist(ids)] <- NULL
     ibex_capture_scalar(state, number, expr)
 }
 
@@ -1615,6 +1619,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     if (identical(operator, "^") && length(expr) == 3L &&
         identical(expr[[3]], 2)) {
         value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
+        constant <- ibex_fold_captures("*", list(value, value), state, expr)
+        if (!is.null(constant)) return(constant)
         return(ibex_expr_result(ibex_fragment("(", value$code, " * ", value$code, ")"),
                                 value$type, value$nullable, value$aggregate, value$refs,
                                 value$rank, value$ordered))
@@ -1632,6 +1638,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                 ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate), expr)
             if (value$type %in% c("Date", "Timestamp")) ibex_unsupported("A date or time has no sign.", expr)
             if (operator == "+") return(value)
+            constant <- ibex_fold_captures("-", list(value), state, expr)
+            if (!is.null(constant)) return(constant)
             value$code <- ibex_fragment("(-", value$code, ")")
             value$negated_code <- NULL
             return(value)
@@ -1677,13 +1685,17 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                 moved <- if (dates == "left") left$type else right$type
                 count <- if (moved == "Date") ibex_day_count else ibex_second_count
                 if (dates == "left") {
-                    right <- count(ibex_fold_number(right, expr[[3]], quo_env, state), state, expr)
+                    right <- count(right, state, expr)
                 } else {
-                    left <- count(ibex_fold_number(left, expr[[2]], quo_env, state), state, expr)
+                    left <- count(left, state, expr)
                 }
             } else {
                 ibex_unsupported("Native date and time arithmetic only adds or subtracts.", expr)
             }
+        }
+        if (arithmetic && !length(dates)) {
+            constant <- ibex_fold_captures(operator, list(left, right), state, expr)
+            if (!is.null(constant)) return(constant)
         }
         if (operator == "%%") return(ibex_translate_modulo(left, right, state))
         if (operator == "%/%") return(ibex_translate_floor_division(left, right, state, expr))
@@ -2036,10 +2048,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     # dplyr's coalesce() passes over a NaN as over an NA.
     if (identity == "dplyr::coalesce" && !any(nzchar(arg_names))) {
-        translated <- Map(function(value, arg) {
-            # A constant such as `-1` is a number like any other, and present.
-            ibex_null_nan_operand(ibex_fold_number(value, arg, quo_env, state))
-        }, translated, args)
+        translated <- lapply(translated, ibex_null_nan_operand)
         # A plain NA adds nothing beside a value, not even a type.
         plain <- vapply(translated, function(value) isTRUE(value$plain_na), logical(1))
         if (any(plain) && !all(plain)) {

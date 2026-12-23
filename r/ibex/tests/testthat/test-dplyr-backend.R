@@ -642,6 +642,40 @@ test_that("%/% rounds toward minus infinity like R", {
     }
 })
 
+test_that("arithmetic on constants is done once, in R", {
+    input <- tibble::tibble(i = c(-3L, 0L, 5L, NA), z = c(-2.5, NaN, 0.4, NA))
+    source <- ibex_tbl(input, fallback = "error")
+    k <- 3L
+    runs <- list(
+        function(t) dplyr::mutate(t, a = dplyr::if_else(z < -2, -1, 1 / 4), b = i > -k, c = z * (60 * 5)^2),
+        function(t) dplyr::mutate(t, a = i + -NA_integer_, b = i %/% -(k - 1L), c = -(-k) %% 2L + i),
+        function(t) dplyr::filter(t, z > -1 / 3),
+        # Neither has a number to put in its place.
+        function(t) dplyr::mutate(t, a = z + 0 / 0),
+        function(t) dplyr::mutate(t, a = -TRUE + i)
+    )
+    for (run in runs) {
+        expect_equal(dplyr::collect(run(source)), run(input))
+    }
+    plan <- capture.output(dplyr::show_query(runs[[1L]](source)))
+    expect_false(any(grepl("(-^", plan, fixed = TRUE)))
+    expect_false(any(grepl("is_nan(^", plan, fixed = TRUE)))
+})
+
+test_that("a column is read as such when a variable has its name", {
+    input <- tibble::tibble(x = c(1, NA, 3), p = as.POSIXct("2024-01-01", tz = "UTC") + 0:2, n = 1:3)
+    x <- 5
+    n <- 100
+    runs <- list(
+        function(t) dplyr::summarise(t, s = sum(dplyr::coalesce(x, 0)), m = max(dplyr::coalesce(x / 2, 0))),
+        function(t) dplyr::mutate(t, a = dplyr::coalesce(x, 0) - mean(dplyr::coalesce(x, 0))),
+        function(t) dplyr::summarise(t, last = max(p + n))
+    )
+    for (run in runs) {
+        expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "error"))), run(input))
+    }
+})
+
 test_that("cumsum() runs over a table or its groups like R", {
     input <- tibble::tibble(
         g = c("a", "b", "a", "b", "a", "c", "b", "a"),

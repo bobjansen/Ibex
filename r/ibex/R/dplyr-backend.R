@@ -928,6 +928,12 @@ ibex_column_expr <- function(name, x, state) {
     )
 }
 
+# The function a call to `name` runs. As in R, a variable of that name that is
+# not a function does not hide it: `n()` works next to `n <- 10`.
+ibex_called_function <- function(name, env) {
+    tryCatch(get0(name, envir = env, mode = "function"), error = function(e) NULL)
+}
+
 ibex_call_identity <- function(head, env) {
     if (is.call(head) && identical(head[[1]], as.name("::")) && length(head) == 3L) {
         return(paste0(as.character(head[[2]]), "::", as.character(head[[3]])))
@@ -952,8 +958,7 @@ ibex_call_identity <- function(head, env) {
                  "rolling_last", "window_start", "window_end")
     for (rolling_name in rolling) known[[rolling_name]] <- get(rolling_name, envir = asNamespace("ibex"))
     if (!name %in% names(known)) return(NULL)
-    resolved <- tryCatch(rlang::eval_bare(head, env), error = function(e) NULL)
-    if (!identical(resolved, known[[name]])) return(NULL)
+    if (!identical(ibex_called_function(name, env), known[[name]])) return(NULL)
     if (name %in% rolling) return(paste0("ibex::", name))
     paste0(if (name %in% c("coalesce", "between", "if_else", "first", "last", "n",
                       "min_rank", "dense_rank", "row_number", "cume_dist", "desc", "lag", "lead",
@@ -2825,7 +2830,7 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
             )
             if (is_desc) {
                 if (identical(expr[[1]], as.name("desc"))) {
-                    resolved <- tryCatch(rlang::eval_bare(expr[[1]], rlang::quo_get_env(quo)), error = function(e) NULL)
+                    resolved <- ibex_called_function("desc", rlang::quo_get_env(quo))
                     if (!identical(resolved, dplyr::desc)) ibex_unsupported("Masked desc() is not translated.", expr)
                 }
                 expr <- expr[[2]]

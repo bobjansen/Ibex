@@ -1013,3 +1013,22 @@ test_that("a window before a summary is rejected under every fallback policy", {
         expect_identical(dplyr::collect(dplyr::summarise(rolled, top = max(total, na.rm = TRUE)))$top, 6)
     }
 })
+
+test_that("a variable that is not a function does not hide a translated call", {
+    # Bare n(), lag() and desc() need dplyr's functions in scope.
+    script <- new.env(parent = asNamespace("dplyr"))
+    script$lazy <- ibex_tbl(data.frame(g = c("a", "a", "b"), x = c(1, 2, 4)), fallback = "error")
+    script$n <- 10L
+    script$sum <- 3
+    script$lag <- "text"
+    script$desc <- TRUE
+    totals <- local(summarise(lazy, k = n(), total = sum(x) + sum, .by = g) |> arrange(desc(total)), script)
+    expect_equal(dplyr::collect(totals), tibble::tibble(g = c("b", "a"), k = c(1L, 2L), total = c(7, 6)))
+    changes <- local(mutate(lazy, y = x - lag(x), .by = g), script)
+    expect_equal(dplyr::collect(changes)$y, c(NA, 1, NA))
+
+    script$sum <- function(x) 0
+    script$desc <- function(x) x
+    expect_error(local(summarise(lazy, total = sum(x), .by = g), script), class = "ibex_translation_error")
+    expect_error(local(arrange(lazy, desc(x)), script), class = "ibex_translation_error")
+})

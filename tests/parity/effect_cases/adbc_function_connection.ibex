@@ -20,7 +20,7 @@ fn add_twice(mutable conn: adbc::Connection) -> Int {
     add_row(conn, 1);
 }
 
-let db = opened("file:/tmp/ibex_parity_adbc_function_connection.db");
+let db = opened("file:@DIR@/adbc_function_connection.db");
 adbc::execute(db, "create table t (x integer)");
 let kept = same(db);
 let first = add_twice(kept);

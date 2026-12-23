@@ -2,7 +2,7 @@
 // closes. The compiled program holds it as a variable and runs each call where
 // the statement is; `rows` is read before the close, as the interpreter does.
 import "adbc";
-let db = adbc::connect("@SQLITE_DRIVER@", "file:/tmp/ibex_parity_adbc_connection.db");
+let db = adbc::connect("@SQLITE_DRIVER@", "file:@DIR@/adbc_connection.db");
 adbc::execute(db, "create table t (x integer)");
 let src = Table { x = [3, 1, 2] };
 adbc::write(db, src, "t", "append");

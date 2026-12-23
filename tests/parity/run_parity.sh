@@ -347,32 +347,11 @@ EFFECT_INCS=("${IBEX_INCS[@]}" "-I$SCRIPT_DIR/plugins")
 if [[ -d "$FAST_FLOAT_INC" ]]; then
     EFFECT_INCS+=("-isystem" "$FAST_FLOAT_INC")
 fi
-# The files a case leaves in /tmp, by its name; a case whose name is a longer
-# one's prefix (`adbc_read`, `adbc_read_sink`) must not take the longer one's,
-# as the cases run side by side.
-EFFECT_NAMES=()
-if [[ -d "$EFFECT_CASES_DIR" ]]; then
-    for case_file in "$EFFECT_CASES_DIR"/*.ibex; do
-        [[ -e "$case_file" ]] || break
-        EFFECT_NAMES+=("$(basename "${case_file%.ibex}")")
-    done
-fi
-clean_effect_files() {
-    local name="$1" file other owned
-    for file in /tmp/ibex_parity_"$name"*; do
-        [[ -e "$file" ]] || continue
-        owned=1
-        for other in ${EFFECT_NAMES[@]+"${EFFECT_NAMES[@]}"}; do
-            if [[ "$other" != "$name" && "$other" == "$name"* &&
-                "$file" == /tmp/ibex_parity_"$other"* ]]; then
-                owned=0
-                break
-            fi
-        done
-        if ((owned)); then
-            rm -f "$file"
-        fi
-    done
+# Empties the directory a case writes its files in: a stale file would hide an
+# ordering bug. It is this run's own, so runs side by side do not meet there.
+fresh_effect_dir() {
+    rm -rf "$TMPDIR_WORK/effect_$1.dir"
+    mkdir "$TMPDIR_WORK/effect_$1.dir"
 }
 
 # One effect case: its messages go to effect_$name.out / .err and its verdict
@@ -394,9 +373,10 @@ run_effect_case() {
                 echo 0 >"$TMPDIR_WORK/effect_$name.status"
                 return
             fi
-            sed "s#@SQLITE_DRIVER@#$SQLITE_DRIVER#g" "$case_file" >"$TMPDIR_WORK/effect_$name.ibex"
-            case_file="$TMPDIR_WORK/effect_$name.ibex"
         fi
+        sed -e "s#@SQLITE_DRIVER@#$SQLITE_DRIVER#g" -e "s#@DIR@#$TMPDIR_WORK/effect_$name.dir#g" \
+            "$case_file" >"$TMPDIR_WORK/effect_$name.ibex"
+        case_file="$TMPDIR_WORK/effect_$name.ibex"
         if ! ${COMPILE_ENV[@]+"${COMPILE_ENV[@]}"} "$IBEX_COMPILE" "$case_file" --import-path "$BUILD_DIR/tools" -o "$cpp_file" \
             2>"$TMPDIR_WORK/effect_$name.compile.err"; then
             echo "parity: effect case $name does not transpile —" >&2
@@ -416,14 +396,13 @@ run_effect_case() {
                 echo "parity: effect case $name failed to build" >&2
                 status=1
             else
-                clean_effect_files "$name"
+                fresh_effect_dir "$name"
                 if ! "$bin_file" >"$TMPDIR_WORK/effect_$name.compiled.out" 2>&1; then
                     echo "parity mismatch: effect case $name — the transpiled program failed:" >&2
                     sed 's/^/    /' "$TMPDIR_WORK/effect_$name.compiled.out" >&2
                     status=1
-                    clean_effect_files "$name"
                 else
-                    clean_effect_files "$name"
+                    fresh_effect_dir "$name"
                     if ! "${INTERPRET_ENV[@]}" "$IBEX_EVAL" "$case_file" --plugin-path "$BUILD_DIR/tools" \
                         >"$TMPDIR_WORK/effect_$name.interp.out" 2>&1; then
                         echo "parity: effect case $name — the interpreter failed:" >&2
@@ -452,7 +431,6 @@ run_effect_case() {
                             echo "parity ok: effect case $name"
                         fi
                     fi
-                    clean_effect_files "$name"
                 fi
             fi
             rm -f "$bin_file"

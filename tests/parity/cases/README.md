@@ -146,6 +146,7 @@ Scripts with effects (`csv::write(...)` between two reads) cannot be compared by
 `structured_runner`, which interprets one lowered plan and so has no sinks. Each
 `../effect_cases/<name>.ibex` is run as a transpiled program and through
 `ibex_eval`, and the final printed table is compared. A case reads back what it
-writes, so a statement that ran out of order changes the table. Temporary files
-must be named `/tmp/ibex_parity_<name>*.csv` — the harness deletes those between
-runs, and a stale file would otherwise hide an ordering bug.
+writes, so a statement that ran out of order changes the table. A case writes
+its files in `@DIR@`, which the harness replaces with a directory of that run and
+case. It empties the directory before each of the two, for a stale file would hide
+an ordering bug.

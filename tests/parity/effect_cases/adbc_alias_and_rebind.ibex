@@ -2,11 +2,11 @@
 // connection leaves `b` on the old one. Each query goes to the database its name
 // held when the statement ran.
 import "adbc";
-let a = adbc::connect("@SQLITE_DRIVER@", "file:/tmp/ibex_parity_adbc_alias_and_rebind_1.db");
+let a = adbc::connect("@SQLITE_DRIVER@", "file:@DIR@/adbc_alias_and_rebind_1.db");
 adbc::execute(a, "create table t (x integer)");
 let b = a;
 adbc::execute(b, "insert into t values (1), (2)");
-let a = adbc::connect("@SQLITE_DRIVER@", "file:/tmp/ibex_parity_adbc_alias_and_rebind_2.db");
+let a = adbc::connect("@SQLITE_DRIVER@", "file:@DIR@/adbc_alias_and_rebind_2.db");
 adbc::execute(a, "create table t (x integer)");
 adbc::execute(a, "insert into t values (100)");
 let first = adbc::query(b, "select sum(x) as total from t");

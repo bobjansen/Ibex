@@ -1,6 +1,6 @@
 // A table sink mid-script: the file is written before the read that follows it.
 import "csv";
 let src = Table { x = [3, 1, 2] };
-csv::write(src, "/tmp/ibex_parity_roundtrip.csv");
-let back = csv::read("/tmp/ibex_parity_roundtrip.csv");
+csv::write(src, "@DIR@/roundtrip.csv");
+let back = csv::read("@DIR@/roundtrip.csv");
 back[select { total = sum(x) }];

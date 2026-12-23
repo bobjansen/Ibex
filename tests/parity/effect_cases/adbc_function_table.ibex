@@ -2,7 +2,7 @@
 // its own from a string parameter (closed when it returns), and a call to one of
 // them from a clause-free expression. Each runs where the statement is.
 import "adbc";
-let db = adbc::connect("@SQLITE_DRIVER@", "file:/tmp/ibex_parity_adbc_function_table.db");
+let db = adbc::connect("@SQLITE_DRIVER@", "file:@DIR@/adbc_function_table.db");
 adbc::execute(db, "create table t (x integer, g text)");
 adbc::execute(db, "insert into t values (1, 'a'), (2, 'a'), (5, 'b')");
 
@@ -16,5 +16,5 @@ fn count_in(uri: String) -> DataFrame {
 }
 
 let by_group = totals(db);
-let counted = count_in("file:/tmp/ibex_parity_adbc_function_table.db");
+let counted = count_in("file:@DIR@/adbc_function_table.db");
 by_group[filter s > 2];

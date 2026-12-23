@@ -2,6 +2,6 @@
 // reads that scalar, and reads back the file the write produced.
 import "csv";
 let src = Table { x = [3, 1, 2, 5] };
-let n = csv::write(src, "/tmp/ibex_parity_scalar_from_sink.csv");
-let back = csv::read("/tmp/ibex_parity_scalar_from_sink.csv");
+let n = csv::write(src, "@DIR@/scalar_from_sink.csv");
+let back = csv::read("@DIR@/scalar_from_sink.csv");
 back[filter x < n];

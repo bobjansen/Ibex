@@ -3553,8 +3553,9 @@ ibex_predicate_join_names <- function(left, right, by, suffix) {
 }
 
 # Use private time columns for promotion, since as_timeframe converts Int64
-# indices to timestamps. Sort by saved row position within each tied time.
-ibex_join_promote_time <- function(x, source, index, position) {
+# indices to timestamps. Its sort is stable, so tied rows stay in order. The
+# join leaves out the sort of its right side where each key's rows ascend.
+ibex_join_promote_time <- function(x, source, index) {
     schema <- x$schema
     from <- match(source, schema$names)
     schema$names <- c(schema$names, index)
@@ -3564,9 +3565,6 @@ ibex_join_promote_time <- function(x, source, index, position) {
     x <- ibex_append_step(x, list(kind = "update", fields = list(
         list(name = index, code = ibex_quote_identifier(source))
     )), schema = schema)
-    x <- ibex_append_step(x, list(kind = "order", names = c(index, position),
-                                  descending = c(FALSE, FALSE)))
-    schema <- x$schema
     at <- match(index, schema$names)
     if (schema$types[[at]] == "Int64") schema$types[[at]] <- "Timestamp"
     ibex_append_step(x, list(kind = "timeframe", index = index), schema = schema)
@@ -3629,8 +3627,8 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
     x <- ibex_join_add_int(x, positions[[1L]])
     y <- ibex_join_add_int(y, positions[[2L]])
     if (indexed) {
-        x <- ibex_join_promote_time(x, by$x[[rolling]], time[[1L]], positions[[1L]])
-        y <- ibex_join_promote_time(y, aliases[right_pos[rolling]], time[[2L]], positions[[2L]])
+        x <- ibex_join_promote_time(x, by$x[[rolling]], time[[1L]])
+        y <- ibex_join_promote_time(y, aliases[right_pos[rolling]], time[[2L]])
         step <- list(kind = "join", join_kind = if (by$filter[rolling] == "max") "asof" else "forward_asof",
                      right = y, keys = c(time[[1L]], by$x[equi]),
                      right_keys = c(time[[2L]], aliases[right_pos[equi]]),

@@ -1924,6 +1924,13 @@ struct KeyCell {
     return false;
 }
 
+/// Whether `table` holds no poison: no row state and no poisoned cell.
+[[nodiscard]] inline auto table_is_clean(const Table& table) -> bool {
+    return table.row_state.empty() &&
+           std::ranges::none_of(table.columns,
+                                [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
+}
+
 [[nodiscard]] auto order_table(const Table& input, const std::vector<ir::OrderKey>& keys,
                                const ExecutionContext& exec) -> std::expected<Table, std::string>;
 

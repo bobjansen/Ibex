@@ -143,6 +143,74 @@ auto tuple_target(const ir::TupleFieldSpec& tuple, const Table& src, std::size_t
     return tuple.aliases.empty() ? src.columns[index].name : tuple.aliases[index];
 }
 
+/// Check that `column` of `t` can be a time index and convert an Int one: what
+/// `as_timeframe` does before it sorts. Returns why it cannot.
+auto make_time_index(Table& t, const std::string& column) -> std::optional<std::string> {
+    const auto* col = t.find(column);
+    if (col == nullptr) {
+        return "as_timeframe: column '" + column + "' not found";
+    }
+    // Accept Int columns as nanosecond timestamps so CSV-loaded integer
+    // time columns work without a plugin.
+    if (const auto* int_col = std::get_if<Column<std::int64_t>>(col)) {
+        Column<Timestamp> ts_col;
+        ts_col.reserve(int_col->size());
+        for (const auto v : *int_col)
+            ts_col.push_back(Timestamp{v});
+        const auto idx_it = t.index.find(column);
+        if (idx_it != t.index.end()) {
+            t.replace_column(idx_it->second, ColumnValue{std::move(ts_col)});
+            col = t.find(column);
+        }
+    }
+    if (!std::holds_alternative<Column<Timestamp>>(*col) &&
+        !std::holds_alternative<Column<Date>>(*col)) {
+        return "as_timeframe: column '" + column + "' must be Timestamp, Date, or Int";
+    }
+    // A TimeFrame's whole contract is an ordering on its time index, and
+    // a null has no position in time — it cannot be earlier or later
+    // than anything. Every operator that reads the index (asof, window,
+    // resample) would be asking where a row sits when the answer does
+    // not exist, so the index is required to be fully valid and the
+    // rejection happens here, where the TimeFrame is established.
+    if (const auto* entry = t.find_entry(column); entry != nullptr && entry->validity.has_value()) {
+        for (std::size_t r = 0; r < t.rows(); ++r) {
+            if (!(*entry->validity)[r]) {
+                return "as_timeframe: time index '" + column + "' is null at row " +
+                       std::to_string(r) +
+                       "; a TimeFrame's index must have no nulls (drop or fill them first)";
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+/// The right side of an as-of join promoted by an `as_timeframe` directly below
+/// it, without the sort: the join finds out whether it needs one
+/// (`AsofRightOrder`). A side holding poison is sorted here, as before.
+auto asof_right_as_stored(const ir::AsTimeframeNode& node, const TableRegistry& registry,
+                          const ScalarRegistry* scalars, const ExternRegistry* externs,
+                          const ExecutionContext& exec)
+    -> std::expected<std::pair<Table, AsofRightOrder>, std::string> {
+    auto table = materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+    if (!table.has_value()) {
+        return std::unexpected(std::move(table.error()));
+    }
+    if (auto refused = make_time_index(*table, node.column())) {
+        return std::unexpected(std::move(*refused));
+    }
+    auto order = AsofRightOrder::AsStored;
+    if (!table_is_clean(*table)) {
+        table = order_table(*table, {{.name = node.column(), .ascending = true}}, exec);
+        if (!table.has_value()) {
+            return std::unexpected(std::move(table.error()));
+        }
+        order = AsofRightOrder::ByTime;
+    }
+    table->set_properties(TableProperties::time_frame(node.column()));
+    return std::pair{std::move(*table), order};
+}
+
 }  // namespace
 
 // `where p update { (a, b) = u }` and `where p update = u`: the rows the
@@ -506,47 +574,10 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (!child.has_value()) {
                 return child;
             }
-            Table& t = child.value();
-            const auto* col = t.find(atf.column());
-            if (col == nullptr) {
-                return std::unexpected("as_timeframe: column '" + atf.column() + "' not found");
+            if (auto refused = make_time_index(*child, atf.column())) {
+                return std::unexpected(std::move(*refused));
             }
-            // Accept Int columns as nanosecond timestamps so CSV-loaded integer
-            // time columns work without a plugin.
-            if (const auto* int_col = std::get_if<Column<std::int64_t>>(col)) {
-                Column<Timestamp> ts_col;
-                ts_col.reserve(int_col->size());
-                for (const auto v : *int_col)
-                    ts_col.push_back(Timestamp{v});
-                const auto idx_it = t.index.find(atf.column());
-                if (idx_it != t.index.end()) {
-                    t.replace_column(idx_it->second, ColumnValue{std::move(ts_col)});
-                    col = t.find(atf.column());
-                }
-            }
-            if (!std::holds_alternative<Column<Timestamp>>(*col) &&
-                !std::holds_alternative<Column<Date>>(*col)) {
-                return std::unexpected("as_timeframe: column '" + atf.column() +
-                                       "' must be Timestamp, Date, or Int");
-            }
-            // A TimeFrame's whole contract is an ordering on its time index, and
-            // a null has no position in time — it cannot be earlier or later
-            // than anything. Every operator that reads the index (asof, window,
-            // resample) would be asking where a row sits when the answer does
-            // not exist, so the index is required to be fully valid and the
-            // rejection happens here, where the TimeFrame is established.
-            if (const auto* entry = t.find_entry(atf.column());
-                entry != nullptr && entry->validity.has_value()) {
-                for (std::size_t r = 0; r < t.rows(); ++r) {
-                    if (!(*entry->validity)[r]) {
-                        return std::unexpected(
-                            "as_timeframe: time index '" + atf.column() + "' is null at row " +
-                            std::to_string(r) +
-                            "; a TimeFrame's index must have no nulls (drop or fill them first)");
-                    }
-                }
-            }
-            auto sorted = order_table(t, {{.name = atf.column(), .ascending = true}}, exec);
+            auto sorted = order_table(*child, {{.name = atf.column(), .ascending = true}}, exec);
             if (!sorted.has_value()) {
                 return sorted;
             }
@@ -683,7 +714,21 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (!left) {
                 return std::unexpected(left.error());
             }
-            auto right = materialize_plan(*join.children()[1], registry, scalars, externs, exec);
+            const ir::Node& right_node = *join.children()[1];
+            auto right_order = AsofRightOrder::ByTime;
+            auto right = [&] -> std::expected<Table, std::string> {
+                if (join.kind() != ir::JoinKind::Asof ||
+                    right_node.kind() != ir::NodeKind::AsTimeframe) {
+                    return materialize_plan(right_node, registry, scalars, externs, exec);
+                }
+                auto stored = asof_right_as_stored(ir::node_cast<ir::AsTimeframeNode>(right_node),
+                                                   registry, scalars, externs, exec);
+                if (!stored) {
+                    return std::unexpected(std::move(stored.error()));
+                }
+                right_order = stored->second;
+                return std::move(stored->first);
+            }();
             if (!right) {
                 return std::unexpected(right.error());
             }
@@ -693,7 +738,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             return join_table_impl(left.value(), right.value(), join.kind(), join.keys(), pred,
                                    scalars, join_predicate_mask, join.suffix(),
                                    join.pending_order(), join.null_match(), join.expect(),
-                                   join.take(), &exec, join.asof());
+                                   join.take(), &exec, join.asof(), right_order);
         }
         case ir::NodeKind::Melt: {
             const auto& mn = ir::node_cast<ir::MeltNode>(node);

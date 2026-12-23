@@ -3136,6 +3136,134 @@ TEST_CASE("join: a parallel asof join gives the serial, row-order answer",
     }
 }
 
+// `as_timeframe` directly under the right side of an as-of join does not sort
+// when each key's rows ascend in time already. The rows and their order must be
+// those of a right side sorted beforehand, whatever order it is stored in.
+TEST_CASE("join: an asof join reads an unsorted right side as if sorted",
+          "[join][asof][parallel]") {
+    constexpr std::int64_t kKeys = 7;
+    constexpr std::int64_t kPerKey = 1'200;
+    constexpr auto kRows = static_cast<std::size_t>(kKeys * kPerKey);
+    struct Row {
+        std::int64_t key;
+        std::int64_t time;
+    };
+    std::vector<Row> by_key;
+    by_key.reserve(kRows);
+    for (std::int64_t k = 0; k < kKeys; ++k) {
+        for (std::int64_t i = 0; i < kPerKey; ++i) {
+            by_key.push_back({.key = k, .time = (i / 3) * 10});  // ties within a key
+        }
+    }
+    const auto table = [](const std::vector<Row>& rows, const std::string& side, bool null_key) {
+        Column<Timestamp> ts;
+        Column<std::int64_t> key;
+        Column<std::string> symbol;
+        Column<double> level;
+        Column<std::int64_t> row;
+        runtime::ValidityBitmap valid;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            ts.push_back(Timestamp{rows[i].time});
+            key.push_back(rows[i].key);
+            symbol.push_back("S" + std::to_string(rows[i].key));
+            level.push_back(rows[i].key == 3 ? std::numeric_limits<double>::quiet_NaN()
+                                             : static_cast<double>(rows[i].key));
+            row.push_back(static_cast<std::int64_t>(i));
+            valid.push_back(i % 5 != 0);
+        }
+        runtime::Table out;
+        out.add_column("ts", std::move(ts));
+        if (null_key) {
+            out.add_column(side + "key", std::move(key), std::move(valid));
+        } else {
+            out.add_column(side + "key", std::move(key));
+        }
+        out.add_column(side + "symbol", std::move(symbol));
+        out.add_column(side + "level", std::move(level));
+        out.add_column(side + "row", std::move(row));
+        return out;
+    };
+    std::vector<Row> left;
+    for (std::int64_t i = 0; i < 2'500; ++i) {
+        left.push_back({.key = i % (kKeys + 1), .time = (i * 2) - 100});
+    }
+
+    // Each key ascending; one row out of place, at the end of a key, across the
+    // boundary of four equal ranges, or in the last row; and shuffled.
+    std::vector<std::pair<std::string, std::vector<Row>>> orders{{"by key", by_key}};
+    for (const std::size_t at : {std::size_t{1'199}, kRows / 4, kRows / 2, kRows - 1}) {
+        auto rows = by_key;
+        rows[at].time = -50;
+        orders.emplace_back("one row early at " + std::to_string(at), std::move(rows));
+    }
+    auto shuffled = by_key;
+    for (std::size_t i = shuffled.size() - 1; i > 0; --i) {
+        std::swap(shuffled[i], shuffled[(i * 7'919) % (i + 1)]);
+    }
+    orders.emplace_back("shuffled", std::move(shuffled));
+
+    runtime::ExecutionContext serial;
+    serial.parallel_threads = 1;
+    runtime::ExecutionContext parallel;
+    parallel.parallel_threads = 4;
+    parallel.parallel_min_rows = 0;
+    runtime::TableRegistry tables;
+    const auto run = [&](const std::string& src, const runtime::ExecutionContext& exec) {
+        auto parsed = parser::parse(src);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE(lowered.has_value());
+        auto out = runtime::interpret(*lowered.value(), tables, nullptr, nullptr, nullptr, exec);
+        INFO((out.has_value() ? "" : out.error()));
+        REQUIRE(out.has_value());
+        return std::move(*out);
+    };
+    const auto column = [](const runtime::Table& t, const char* name) {
+        const auto* entry = t.find_entry(name);
+        REQUIRE(entry != nullptr);
+        std::vector<std::optional<std::int64_t>> out;
+        const auto& values = std::get<Column<std::int64_t>>(*entry->column);
+        for (std::size_t r = 0; r < t.rows(); ++r) {
+            out.push_back(runtime::is_null(*entry, r) ? std::nullopt : std::optional{values[r]});
+        }
+        return out;
+    };
+    for (const bool null_key : {false, true}) {
+        tables.insert_or_assign("lraw", table(left, "l", null_key));
+        tables.insert_or_assign("lhs", run("as_timeframe(lraw, \"ts\");", serial));
+        for (const auto& [order, rows] : orders) {
+            tables.insert_or_assign("raw", table(rows, "r", null_key));
+            tables.insert_or_assign("sorted", run("as_timeframe(raw, \"ts\");", serial));
+            for (const char* on :
+                 {"ts", "{ts, lkey = rkey}", "{ts, lsymbol = rsymbol}", "{ts, llevel = rlevel}",
+                  "{ts, lkey = rkey, lsymbol = rsymbol}", "{ts, lkey = rkey} nulls equal"}) {
+                for (const char* direction : {"asof join", "forward asof join"}) {
+                    for (const char* ties : {"", " ties all"}) {
+                        const std::string on_text = on;
+                        // `ties` goes before `nulls equal`.
+                        const auto nulls = on_text.find(" nulls");
+                        const auto clause =
+                            on_text.substr(0, nulls) + ties +
+                            (nulls == std::string::npos ? "" : on_text.substr(nulls));
+                        const auto query = [&](const std::string& right) {
+                            return "lhs " + std::string(direction) + " " + right + " on " + clause +
+                                   ";";
+                        };
+                        INFO(order << ", " << null_key << ": " << query("raw"));
+                        const auto want = run(query("sorted"), serial);
+                        for (const auto* exec : {&serial, &parallel}) {
+                            const auto got = run(query("as_timeframe(raw, \"ts\")"), *exec);
+                            CHECK(column(got, "lrow") == column(want, "lrow"));
+                            CHECK(column(got, "rrow") == column(want, "rrow"));
+                            CHECK(got.time_index() == want.time_index());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // A unique build side probes in parallel by counting each range's matches and
 // writing the pairs straight into place. The output -- rows and their order --
 // must be the serial probe's, for hashed (Int64, String) and dictionary-resolved

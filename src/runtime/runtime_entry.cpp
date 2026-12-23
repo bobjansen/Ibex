@@ -1737,13 +1737,6 @@ auto chunk_is_clean(const Chunk& chunk) -> bool {
                                 [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
 }
 
-/// Whether `table` holds no poison: no row state and no poisoned cell.
-auto table_is_clean(const Table& table) -> bool {
-    return table.row_state.empty() &&
-           std::ranges::none_of(table.columns,
-                                [](const ColumnEntry& entry) { return entry.validity.poisoned(); });
-}
-
 /// The probe chunks of a poison join that hold poison, kept for
 /// `PoisonProbeJoinOperator` while the clean ones stream past.
 struct PoisonedProbeChunks {

@@ -8853,6 +8853,12 @@ auto ReplSession::erase(std::string_view name) -> bool {
            impl_->resources.erase(key) != 0;
 }
 
+auto ReplSession::has_table(std::string_view name) const -> bool {
+    const std::string key(name);
+    return impl_->tables.contains(key) || impl_->lazy_tables.contains(key) ||
+           impl_->lazy_tables.plans.contains(key);
+}
+
 auto ReplSession::table_binding(std::string_view name)
     -> std::expected<runtime::Table, std::string> {
     const std::string key(name);

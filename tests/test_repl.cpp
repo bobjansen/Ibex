@@ -4205,6 +4205,23 @@ TEST_CASE("ReplSession: a call's own tables and scalars last for that call", "[r
     CHECK_FALSE(session.table_binding("nothing").has_value());
 }
 
+TEST_CASE("ReplSession: has_table sees a plan binding without running it", "[repl][session]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    CHECK_FALSE(session.has_table("t"));
+    REQUIRE(session.execute("let t = Table { v = [1, 2, 3] }; let x = 1;").ok);
+    REQUIRE(
+        session
+            .execute("let p = t[update { r = case { v == 2 => panic(\"v is 2\"), else => v } }];")
+            .ok);
+    CHECK(session.has_table("t"));
+    CHECK(session.has_table("p"));
+    CHECK_FALSE(session.has_table("x"));
+    CHECK_FALSE(session.table_binding("p").has_value());  // running it panics
+    CHECK(session.erase("p"));
+    CHECK_FALSE(session.has_table("p"));
+}
+
 TEST_CASE("ReplSession: bound scalars act as literals in the statement's plan", "[repl][session]") {
     // `fill_null` takes only a literal fill value, so `^fill` used to be an
     // error: a bound scalar reached the kernel as a reference. A call's own

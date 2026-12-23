@@ -39,11 +39,7 @@ ibex_new_binding_name <- function(session, kind = "source") {
     repeat {
         ibex_dplyr_state$binding_id <- ibex_dplyr_state$binding_id + 1L
         candidate <- sprintf("__ibex_dplyr_%s_%08d", kind, ibex_dplyr_state$binding_id)
-        occupied <- tryCatch({
-            .Call(ibex_c_session_table_info, session, candidate)
-            TRUE
-        }, error = function(e) FALSE)
-        if (!occupied) {
+        if (is.null(.Call(ibex_c_session_table_generation, session, candidate))) {
             return(candidate)
         }
     }
@@ -85,24 +81,23 @@ ibex_table_info <- function(session, source) {
     .Call(ibex_c_session_table_info, session, source)
 }
 
+# Every verb asks this, so it must not run anything: `ibex_table_info()` decodes
+# a Parquet source and runs a binding held as a plan.
 ibex_assert_live <- function(x) {
-    info <- tryCatch(
-        ibex_table_info(x$session, x$source),
-        error = function(e) {
-            rlang::abort(
-                "This ibex_tbl was invalidated because its session was reset or finalized.",
-                parent = e,
-                class = "ibex_invalid_session"
-            )
-        }
-    )
-    if (!identical(as.numeric(info$generation), as.numeric(x$generation))) {
+    generation <- .Call(ibex_c_session_table_generation, x$session, x$source)
+    if (is.null(generation)) {
+        rlang::abort(
+            "This ibex_tbl was invalidated because its session was reset or finalized.",
+            class = "ibex_invalid_session"
+        )
+    }
+    if (!identical(generation, as.numeric(x$generation))) {
         rlang::abort(
             "This ibex_tbl was invalidated because its session was reset.",
             class = "ibex_invalid_session"
         )
     }
-    invisible(info)
+    invisible(x)
 }
 
 new_ibex_tbl <- function(session, source, schema, generation, steps = list(), groups = character(),
@@ -224,7 +219,9 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
     input_name <- paste0(binding, "_input")
     session_eval(
         session,
-        paste0("let ", binding, " = ", input_name, ";"),
+        # Without collect() the binding is a plan over a hidden table, and every
+        # statement walks all plans the session holds.
+        paste0("let ", binding, " = collect(", input_name, ");"),
         tables = stats::setNames(list(x), input_name)
     )
     info <- ibex_table_info(session, binding)
@@ -764,8 +761,7 @@ compute.ibex_tbl <- function(x, name = NULL, temporary = TRUE, ...) {
     binding <- ibex_new_binding_name(x$session, "compute")
     ibex_execute_plan(x, function(query, observed) {
         code <- sub(";$", "", query$code)
-        if (observed) code <- paste0("collect(", code, ")")
-        session_eval(x$session, paste0("let ", binding, " = ", code, ";"),
+        session_eval(x$session, paste0("let ", binding, " = collect(", code, ");"),
                      scalars = if (length(query$scalars)) query$scalars else NULL)
     })
     info <- ibex_table_info(x$session, binding)

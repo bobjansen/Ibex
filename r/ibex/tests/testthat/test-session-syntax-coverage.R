@@ -164,3 +164,31 @@ test_that("a local Parquet plugin source supports a lazy constructor", {
     expect_s3_class(query, "ibex_tbl")
     expect_identical(dplyr::collect(query), tibble::tibble(x = 3))
 })
+
+test_that("verbs do not run the table they are applied to", {
+    # Asking for a table's description runs a table that is held as a plan.
+    lazy <- ibex_tbl(data.frame(g = c("a", "a", "b"), x = c(1, 2, 4)), fallback = "error")
+    computed <- dplyr::compute(dplyr::mutate(lazy, y = x * 2))
+    local_mocked_bindings(ibex_table_info = function(...) stop("described a table"))
+    for (input in list(lazy, computed)) {
+        query <- dplyr::filter(dplyr::mutate(input, z = x + 1), z > 2)
+        expect_identical(dplyr::collect(dplyr::select(query, z)), tibble::tibble(z = c(3, 5)))
+    }
+})
+
+test_that("compute() keeps its rows when the Parquet file it read is gone", {
+    paths <- default_plugin_paths()
+    modules <- file.path(paths, paste0("parquet", .Platform$dynlib.ext))
+    skip_if_not(any(file.exists(modules)), "Parquet plugin not on the plugin path")
+    path <- tempfile(fileext = ".parquet")
+    on.exit(unlink(path))
+    session <- create_session(plugin_paths = paths)
+    session_eval(session, sprintf(
+        'import "parquet"; parquet::write(Table { x = [1, null, 3] }, "%s");', path
+    ))
+    computed <- ibex_read_parquet(path, session = session, fallback = "error") |>
+        dplyr::filter(x > 1) |>
+        dplyr::compute()
+    unlink(path)
+    expect_identical(dplyr::collect(computed), tibble::tibble(x = 3))
+})

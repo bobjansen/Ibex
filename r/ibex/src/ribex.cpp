@@ -1194,6 +1194,17 @@ extern "C" SEXP ibex_c_session_table_info(SEXP session_sexp, SEXP name_sexp) {
     return *info;
 }
 
+/// The session's generation when it holds a table named `name`, else NULL. Runs
+/// nothing, so every verb can afford to ask.
+extern "C" SEXP ibex_c_session_table_generation(SEXP session_sexp, SEXP name_sexp) {
+    auto session = session_from_sexp(session_sexp);
+    auto name = scalar_string(name_sexp, "'name'");
+    if (!session.has_value() || !name.has_value() || !(*session)->repl->has_table(*name)) {
+        return R_NilValue;
+    }
+    return Rf_ScalarReal(static_cast<double>((*session)->generation));
+}
+
 extern "C" SEXP ibex_c_session_erase(SEXP session_sexp, SEXP name_sexp) {
     auto session = session_from_sexp(session_sexp);
     auto name = scalar_string(name_sexp, "'name'");

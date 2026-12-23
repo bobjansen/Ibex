@@ -137,6 +137,10 @@ class ReplSession {
     [[nodiscard]] auto environment() const -> std::vector<EnvironmentTable>;
     [[nodiscard]] auto erase(std::string_view name) -> bool;
 
+    /// Whether `name` is bound to a table. Neither decodes a lazy binding nor
+    /// runs a plan binding, unlike `table_binding`.
+    [[nodiscard]] auto has_table(std::string_view name) const -> bool;
+
     /// The table bound to `name`, decoding a lazy binding in full.
     [[nodiscard]] auto table_binding(std::string_view name)
         -> std::expected<runtime::Table, std::string>;

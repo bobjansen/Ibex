@@ -1541,6 +1541,16 @@ TEST_CASE("Lower grouped tail to IR") {
     REQUIRE(topk->keep_mode() == ir::TopKNode::KeepMode::Last);
 }
 
+TEST_CASE("is_null() of an aggregate takes one argument") {
+    for (const char* source : {"df[select { m = is_null(max(x), 1) }, by g];",
+                               "df[resample 1m, select { m = is_null(max(x), 1) }];"}) {
+        INFO(source);
+        auto result = parser::lower(require_parse(source));
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().message == "is_null expects exactly one positional argument");
+    }
+}
+
 TEST_CASE("Lowering rejects nested aggregate input") {
     auto program = require_parse("df[select { symbol, bad = sum(mean(price)) }, by symbol];");
     auto result = parser::lower(program);

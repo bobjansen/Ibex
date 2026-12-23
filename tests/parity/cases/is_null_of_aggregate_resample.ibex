@@ -1,0 +1,4 @@
+// As is_null_of_aggregate, per 2ns bucket: [0, 2) holds x 1, [2, 4) only nulls.
+let t = as_timeframe(Table { ts = [1, 2, 3], x = [1, null, null] }, "ts");
+t[resample 2ns, select { n = count(), none = is_null(max(x, default = null)),
+    some = is_not_null(max(x, default = null)) }][select { n, none, some }][order { n asc }];

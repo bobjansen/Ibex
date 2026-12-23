@@ -5975,6 +5975,31 @@ class Lowerer {
         return std::nullopt;
     }
 
+    /// Lowers `is_null(x)` and `is_not_null(x)`, with `child` lowering `x`: they
+    /// are `x is null` and `x is not null`, and the same IR node. None for any
+    /// other node, and where the program has a function of that name.
+    auto lower_null_test(
+        const Expr& expr,
+        const std::function<std::expected<ir::Expr, LowerError>(const Expr&)>& child)
+        -> std::optional<std::expected<ir::Expr, LowerError>> {
+        const auto* call = std::get_if<CallExpr>(&expr.node);
+        if (call == nullptr || functions_.contains(call->callee) ||
+            (call->callee != "is_null" && call->callee != "is_not_null")) {
+            return std::nullopt;
+        }
+        if (call->args.size() != 1 || !call->named_args.empty()) {
+            return std::unexpected(
+                LowerError{.message = call->callee + " expects exactly one positional argument"});
+        }
+        auto operand = child(*call->args.front());
+        if (!operand.has_value()) {
+            return std::unexpected(operand.error());
+        }
+        return ir::Expr{.node =
+                            ir::IsNullExpr{.operand = ir::make_expr_ptr(std::move(operand.value())),
+                                           .negated = call->callee == "is_not_null"}};
+    }
+
     /// Lowers `is_in(x, list)`, with `child` lowering `x`. None for any other
     /// node, and where the program has a function of that name. A frontend whose
     /// NaNs are equal writes `__ibex_nan_high_in`.
@@ -6119,21 +6144,9 @@ class Lowerer {
             if (const auto it = functions_.find(call->callee); it != functions_.end()) {
                 return inline_scalar_udf(*it->second, *call);
             }
-            // Function-call form for null checks: `is_null(col)` and
-            // `is_not_null(col)` are sugar for the postfix `col is null` /
-            // `col is not null` and lower to the same IsNullExpr node.
-            if (call->callee == "is_null" || call->callee == "is_not_null") {
-                if (call->args.size() != 1 || !call->named_args.empty()) {
-                    return std::unexpected(LowerError{
-                        .message = call->callee + " expects exactly one positional argument"});
-                }
-                auto operand = lower_expr_to_ir(*call->args.front());
-                if (!operand.has_value()) {
-                    return std::unexpected(operand.error());
-                }
-                return ir::Expr{
-                    .node = ir::IsNullExpr{.operand = ir::make_expr_ptr(std::move(operand.value())),
-                                           .negated = call->callee == "is_not_null"}};
+            if (auto null_test = lower_null_test(
+                    expr, [this](const Expr& operand) { return lower_expr_to_ir(operand); })) {
+                return std::move(*null_test);
             }
             // rep([e0, e1, ...], ...) — array-literal first arg. Expand the
             // elements as positional literal args and mark with __array_len so
@@ -6510,6 +6523,9 @@ class Lowerer {
             }
             if (auto member = lower_is_in(expr, lower_agg_expr)) {
                 return std::move(*member);
+            }
+            if (auto null_test = lower_null_test(expr, lower_agg_expr)) {
+                return std::move(*null_test);
             }
             if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
                 auto func = ir::aggregate_func(call->callee);
@@ -7097,6 +7113,9 @@ class Lowerer {
         lower_agg_expr = [&](const Expr& expr) -> std::expected<ir::Expr, LowerError> {
             if (auto member = lower_is_in(expr, lower_agg_expr)) {
                 return std::move(*member);
+            }
+            if (auto null_test = lower_null_test(expr, lower_agg_expr)) {
+                return std::move(*null_test);
             }
             if (auto structural = lower_structural(expr, lower_agg_expr)) {
                 return std::move(*structural);

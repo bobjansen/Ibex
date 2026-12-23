@@ -1,0 +1,2 @@
+// Worked out by hand: the table the case must give.
+Table { n = [1, 2], none = [false, true], some = [true, false] }[order { n asc }];

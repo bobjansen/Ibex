@@ -1,0 +1,5 @@
+// `is_null(x)` is `x is null` around an aggregate too, and of a group key.
+let t = Table { g = ["a", "a", "b", null], x = [1, null, null, 4] };
+t[select { none = is_null(max(x, default = null)), some = is_not_null(max(x, default = null)),
+           op = max(x, default = null) is null, key = is_null(g),
+           pick = case { is_null(max(x, default = null)) => -1, else => count() } }, by g][order { pick asc }];

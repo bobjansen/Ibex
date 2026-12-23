@@ -266,6 +266,9 @@ Float64 and potentially nullable time keys use the native predicate path
 and keep every pair ranked first. That search can be quadratic in the input
 sizes.
 
+Factor keys match by their text, whatever the levels of either side. The key
+column keeps the left table's levels, where dplyr adds those of the right.
+
 An in-memory source starts with observable encounter order. Filters and
 row-local updates preserve it, projections retain it only while every ordering
 key survives, and aggregation/distinct/grouped update discard it. `arrange()`

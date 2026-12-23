@@ -3540,7 +3540,7 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
     types <- unname(x$schema$types[left_pos])
     if (!identical(types, unname(y$schema$types[right_pos])) ||
         !all(types[!equi] %in% c("Int64", "Float64", "Date", "Timestamp")) ||
-        !all(types[equi] %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp"))) {
+        !all(types[equi] %in% c("Int64", "Float64", "Bool", "String", "Categorical", "Date", "Timestamp"))) {
         ibex_unsupported("Native predicate joins require matching key types and numeric or temporal inequality keys.")
     }
 

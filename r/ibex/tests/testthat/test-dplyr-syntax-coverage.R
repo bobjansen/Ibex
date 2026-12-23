@@ -765,6 +765,37 @@ test_that("indexed closest joins keep all ties and restore independent input ord
     }
 })
 
+test_that("inequality and rolling joins match factor keys by their text", {
+    trades <- tibble::tibble(
+        symbol = factor(c("b", "a", "b", NA, "c", "a"), levels = c("c", "b", "a")),
+        side = factor(c("u", "v", "u", "v", "u", "u")), at = c(3L, 6L, 0L, 4L, 5L, 2L), size = 1:6
+    )
+    quotes <- tibble::tibble(
+        symbol = factor(c("a", "b", "x", "a", "b", NA, "a")),
+        side = factor(c("v", "u", "u", "v", "u", "v", "u"), levels = c("v", "u")),
+        ts = c(1L, 1L, 1L, 5L, 5L, 2L, 5L), mid = c(10, 20, 30, 40, 50, 60, 70)
+    )
+    # The key keeps the levels of the left table, where dplyr adds the right's.
+    text <- function(data) dplyr::mutate(data, symbol = as.character(symbol))
+    spec <- list(
+        dplyr::join_by(symbol, closest(at >= ts)), dplyr::join_by(symbol, closest(at < ts)),
+        dplyr::join_by(symbol, side, closest(at >= ts)), dplyr::join_by(symbol, at >= ts)
+    )
+    for (by in spec) for (join in list(dplyr::left_join, dplyr::inner_join)) for (na in c("na", "never")) {
+        for (time in list(as.integer, as.double)) {
+            x <- dplyr::mutate(trades, at = time(at))
+            y <- dplyr::mutate(quotes, ts = time(ts))
+            lazy <- join(ibex_tbl(x, fallback = "error"), ibex_tbl(y, fallback = "error"), by = by, na_matches = na)
+            result <- dplyr::collect(lazy)
+            expect_s3_class(result$symbol, "factor")
+            expect_equal(text(result), text(join(x, y, by = by, na_matches = na)), ignore_attr = "levels")
+        }
+    }
+    # A factor against text needs dplyr's conversion.
+    expect_error(dplyr::left_join(ibex_tbl(trades, fallback = "error"), ibex_tbl(text(quotes), fallback = "error"),
+                                  by = spec[[1]]), class = "ibex_translation_error")
+})
+
 test_that("indexed closest uses private timestamps for integer ordering keys", {
     left <- tibble::tibble(k = c(3L, 1L, 3L))
     right <- tibble::tibble(key = c(2L, 2L), value = c("a", "b"))

@@ -640,6 +640,60 @@ test_that("%/% rounds toward minus infinity like R", {
     }
 })
 
+test_that("cumsum() runs over a table or its groups like R", {
+    input <- tibble::tibble(
+        g = c("a", "b", "a", "b", "a", "c", "b", "a"),
+        i = 1:8, n = c(1L, NA, 3L, 4L, NA, 6L, 7L, 8L),
+        x = c(0.5, 1.5, -2, 4, 8, 16, 32, 64), y = c(1, 2, NA, 4, NaN, 6, 7, 8),
+        z = c(1, NaN, 3, 4, 5, 6, 7, 8), up = c(TRUE, FALSE, TRUE, TRUE, FALSE, TRUE, FALSE, TRUE),
+        maybe = c(TRUE, TRUE, NA, TRUE, FALSE, TRUE, NA, TRUE),
+        d = as.Date("2024-01-01") + 0:7
+    )
+    runs <- list(
+        function(data, ...) dplyr::mutate(data, a = cumsum(i), b = cumsum(x), c = cumsum(up), ...),
+        function(data, ...) dplyr::mutate(data, a = cumsum(n), b = cumsum(y), c = cumsum(maybe), e = cumsum(z), ...),
+        function(data, ...) dplyr::mutate(data, vwap = cumsum(x * i) / cumsum(i), a = cumsum(x = x) + 1, ...),
+        function(data, ...) dplyr::mutate(data, a = cumsum(x / sum(x)), b = cumsum(x) / sum(x),
+                                          c = cumsum(x - mean(x)), ...),
+        function(data, ...) dplyr::mutate(data, run = cumsum(up != dplyr::lag(up, default = FALSE)), ...),
+        function(data, ...) dplyr::mutate(data, a = dplyr::lag(x), b = cumsum(a), e = cumsum(dplyr::lead(i)),
+                                          f = cumsum(cumsum(i)), ...),
+        function(data, ...) dplyr::mutate(data, one = 1L, row = cumsum(one), ...),
+        function(data, ...) dplyr::mutate(data, a = cumsum(dplyr::if_else(is.na(n), 0L, n)), ...),
+        function(data, ...) dplyr::mutate(data, dplyr::across(c(i, x), cumsum), ...),
+        function(data, ...) dplyr::filter(dplyr::mutate(data, a = cumsum(i), ...), a > 5),
+        # The sum of complete data is complete, so mean() needs no `na.rm`.
+        function(data, ...) dplyr::summarise(dplyr::mutate(data, a = cumsum(x * i) / cumsum(i), ...), a = mean(a))
+    )
+    for (run in runs) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), run(input))
+        expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "error"), .by = g)), run(input, .by = g))
+    }
+    empty <- input[0, ]
+    expect_equal(dplyr::collect(runs[[2]](ibex_tbl(empty, fallback = "error"))), runs[[2]](empty))
+
+    refused <- list(
+        function(data) dplyr::mutate(data, a = cumsum(dplyr::n())),
+        function(data) dplyr::mutate(data, a = cumsum(sum(i))),
+        function(data) dplyr::mutate(data, a = cumsum(2)),
+        function(data) dplyr::summarise(data, a = max(cumsum(x))),
+        function(data) dplyr::filter(data, cumsum(x) > 5)
+    )
+    for (run in refused) {
+        expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")
+        expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "collect"))), run(input))
+    }
+    for (bad in c("d", "g")) {
+        expect_error(dplyr::mutate(ibex_tbl(input, fallback = "error"), a = cumsum(.data[[bad]])),
+                     class = "ibex_translation_error")
+    }
+    cumsum <- function(x) x
+    expect_error(dplyr::mutate(ibex_tbl(input, fallback = "error"), a = cumsum(x)),
+                 class = "ibex_translation_error")
+})
+
 test_that("dates and logical values take part in arithmetic like R", {
     input <- tibble::tibble(
         g = c(1, 1, 2), n = c(1L, -2L, NA), x = c(1.5, 2, NA), flag = c(TRUE, FALSE, NA),

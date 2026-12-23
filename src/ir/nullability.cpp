@@ -110,6 +110,11 @@ auto expr_nullability(const Expr& expr, const SchemaInfo& input) -> Nullability 
             // clock that names none, and makes a null of it.)
             return expr_nullability(*call->args.front(), input);
         }
+        if ((call->callee == "cumsum" || call->callee == "cumprod") && call->args.size() == 1 &&
+            call->args[0] != nullptr) {
+            // A running total of present values is present in every row.
+            return expr_nullability(*call->args[0], input);
+        }
         if (fn_kind(call->callee) == FnKind::Generator) {
             // `rand_*`, `seq` and `rep` draw or tile values and never make a
             // null of their own, so they are present when their arguments are

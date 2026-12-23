@@ -939,7 +939,7 @@ ibex_call_identity <- function(head, env) {
     known <- list(
         abs = base::abs, log = base::log, sqrt = base::sqrt, exp = base::exp,
         ceiling = base::ceiling, floor = base::floor, trunc = base::trunc,
-        pmin = base::pmin, pmax = base::pmax, sum = base::sum, mean = base::mean,
+        pmin = base::pmin, pmax = base::pmax, cumsum = base::cumsum, sum = base::sum, mean = base::mean,
         min = base::min, max = base::max, median = stats::median, cor = stats::cor, sd = stats::sd,
         is.na = base::is.na, is.nan = base::is.nan,
         coalesce = dplyr::coalesce, between = dplyr::between, if_else = dplyr::if_else, first = dplyr::first,
@@ -1443,6 +1443,25 @@ ibex_translate_floor_division <- function(left, right, state, expr) {
                          " < 0)) => ", quotient, " - 1.0, else => ", quotient, " })"), "Float64")
 }
 
+# The running sum of `value`, missing from its first missing row on, as in R.
+ibex_translate_cumsum <- function(value, expr) {
+    value <- ibex_arithmetic_operand(value, expr)
+    if (!value$type %in% c("Int64", "Float64")) {
+        ibex_unsupported(paste0("Native `cumsum()` does not add ", value$type, " values."), expr)
+    }
+    # R sums `cumsum(n())` or `cumsum(1)` over one value and repeats that.
+    if (!length(value$refs)) ibex_unsupported("Native `cumsum()` requires a column.", expr)
+    code <- ibex_call("cumsum", list(value$code))
+    if (value$nullable) {
+        # The core leaves the sum after a null undefined.
+        zero <- if (value$type == "Float64") "0.0" else "0"
+        missing <- ibex_fragment("case { ", ibex_call("is_null", list(value$code)), " => 1, else => 0 }")
+        code <- ibex_fragment("(case { ", ibex_call("cumsum", list(missing)), " > 0 => null, else => ",
+                              ibex_call("cumsum", list(ibex_call("coalesce", list(value$code, zero)))), " })")
+    }
+    ibex_expr_result(code, value$type, value$nullable, value$aggregate, value$refs, ordered = TRUE)
+}
+
 # `value`, or the number it always is: `expr` when it reads no data, as in
 # `sent + 5 * 60`. The translation has vetted its calls.
 ibex_fold_number <- function(value, expr, quo_env, state) {
@@ -1764,6 +1783,16 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                     refs = c(value$refs, key$refs)))
         }
         return(ibex_expr_result(code, value$type, refs = value$refs, ordered = TRUE))
+    }
+    if (identity == "base::cumsum") {
+        if (!identical(context, "update") || inside_aggregate) {
+            ibex_unsupported("Native cumsum() requires a mutate field.", expr)
+        }
+        if (length(args) != 1L || !arg_names %in% c("", "x")) {
+            ibex_unsupported("`cumsum()` takes one argument.", expr)
+        }
+        return(ibex_translate_cumsum(
+            ibex_translate_expr(args[[1L]], quo_env, x, context, state), expr))
     }
     if (startsWith(identity, "ibex::")) {
         fn <- sub(".*::", "", identity)

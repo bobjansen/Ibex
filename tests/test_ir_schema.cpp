@@ -903,6 +903,17 @@ TEST_CASE("schema: relabelling a time zone keeps the column's proof", "[ir][sche
     CHECK(nulls_of(s, "shifted") == Nullability::Maybe);
 }
 
+TEST_CASE("schema: a running total is null-free when its argument is", "[ir][schema]") {
+    auto s = schema_of(
+        "t[update { total = cumsum(a * 2), product = cumprod(a), unproved = cumsum(b), "
+        "shifted = cumsum(lag(a, 1, default = null)) }];",
+        nullable_sources());
+    CHECK(nulls_of(s, "total") == Nullability::Never);
+    CHECK(nulls_of(s, "product") == Nullability::Never);
+    CHECK(nulls_of(s, "unproved") == Nullability::Maybe);
+    CHECK(nulls_of(s, "shifted") == Nullability::Maybe);
+}
+
 TEST_CASE("schema: an order-dependent call is not proved by its argument", "[ir][schema]") {
     // `a` is null-free, but `lag(a)` is null in the first row regardless: the
     // rule has to turn on the function's shape, not just its arguments.

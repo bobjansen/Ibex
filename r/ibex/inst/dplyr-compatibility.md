@@ -161,13 +161,14 @@ Independent captures receive distinct rendered names, and a shared capture
 keeps one binding when the same plan is reused. Display redacts values only
 at scalar references.
 
-Ibex aggregates skip nulls. For a nullable input, native aggregate translation
-therefore requires an explicit `na.rm = TRUE` (or `na_rm = TRUE` for
-`first`/`last`).
+Ibex aggregates skip nulls. Without `na.rm = TRUE`, a native `sum()`, `mean()`,
+`min()` or `max()` of a nullable input also counts its nulls and is `NA` where
+there are any. `NA` wins over `NaN`, where R's `sum()` and `mean()` let their
+order decide. `first()` and `last()` need `na_rm = TRUE` for a nullable input.
 
 Whether an input *is* nullable is decided by Ibex, not by the backend: each verb
 hands the plan it has built to the core's schema inference and takes the answer
-back. So a column the plan proves null-free needs no `na.rm`, and the proofs are
+back. So a column the plan proves null-free needs no such count, and the proofs are
 the core's — a `filter` proves the columns its predicate had to read (`x > 0`
 and `!is.na(x)` alike, since a null predicate drops its row just as a false one
 does), an inner join proves its key columns, and a left join withdraws every
@@ -193,8 +194,7 @@ whose unit R picks from the data.
 With `na.rm = TRUE`, floating-point reductions translate NaN to null before
 aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.
 `sum()`, `mean()`, `min()`, `max()` and `sd()` read a logical as zero and one,
-so `sum(x > 1)` stays native. A missing logical makes the result `NA` without `na.rm = TRUE`, as a missing
-value or a `NaN` does in `sd()`. `median()` of a logical, and `sum()`, `mean()`,
+so `sum(x > 1)` stays native. Without `na.rm = TRUE`, a missing value or a `NaN` makes `sd()` `NA`. `median()` of a logical, and `sum()`, `mean()`,
 `median()` and `sd()` of text, dates or timestamps, use local dplyr. `cor()` of
 two numeric columns is missing when either has a missing value, as with R's
 default `use = "everything"`; its other arguments use local dplyr.

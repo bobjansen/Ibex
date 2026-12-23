@@ -233,10 +233,12 @@ test_that("a windowed mutate() takes several min() and max() fields", {
     expect_equal(grouped$high, c(20, 20, 30, 30))
     expect_equal(grouped$low, c(20, 10, 30, 15))
 
-    # A column that may hold NA, or one overwritten by such a value, still asks
-    # for na.rm.
-    expect_error(dplyr::mutate(windowed, high = max(price), low = min(gap)), "na.rm")
-    expect_error(dplyr::mutate(windowed, price = gap, low = min(price)), "na.rm")
+    # NA in just the windows that hold the missing value, also where such a
+    # column has overwritten another.
+    gaps <- dplyr::collect(dplyr::mutate(windowed, high = max(price), low = min(gap)))
+    expect_equal(gaps$high, result$high)
+    expect_equal(gaps$low, c(1, NA, NA, 3))
+    expect_equal(dplyr::collect(dplyr::mutate(windowed, price = gap, low = min(price)))$low, c(1, NA, NA, 3))
 })
 
 test_that("TimeFrame windows render lazily and execute rolling expressions", {
@@ -816,7 +818,7 @@ test_that("joins on a unique bound right side order by the left row number alone
     }
 })
 
-test_that("nullable aggregate semantics require explicit na.rm", {
+test_that("a missing value makes an aggregate missing without na.rm", {
     input <- tibble::tibble(g = c("a", "a"), x = c(1, NA_real_))
 
     native <- ibex_tbl(input, fallback = "error") |>
@@ -824,11 +826,43 @@ test_that("nullable aggregate semantics require explicit na.rm", {
         dplyr::summarise(total = sum(x, na.rm = TRUE), .groups = "drop")
     expect_equal(dplyr::collect(native), input |> dplyr::group_by(g) |> dplyr::summarise(total = sum(x, na.rm = TRUE), .groups = "drop"))
 
-    expect_error(
-        ibex_tbl(input, fallback = "error") |>
-            dplyr::summarise(total = sum(x)),
-        class = "ibex_translation_error"
+    ts <- as.POSIXct("2024-01-01", tz = "Asia/Tokyo")
+    input <- tibble::tibble(
+        g = c("a", "a", "b", "b", "c", "c", "d"),
+        i = c(1L, NA, 3L, 4L, NA, NA, 7L), x = c(1, 2, NA, 4, NA, NA, 0.5), y = c(1, NaN, 3, 4, NA, 6, 7),
+        b = c(TRUE, FALSE, NA, TRUE, NA, NA, FALSE), s = c("q", NA, "p", "r", NA, NA, "z"),
+        d = as.Date("2024-01-01") + i, t = ts + i
     )
+    runs <- list(
+        function(t, ...) dplyr::summarise(t, dplyr::across(c(i, x, y, b), list(sum = sum, mean = mean)), ...),
+        function(t, ...) dplyr::summarise(t, dplyr::across(c(i, x, y, b, s, d, t), list(min = min, max = max)), ...),
+        function(t, ...) dplyr::summarise(t, a = sum(i * 2) / dplyr::n(), b = max(x) - min(x), c = mean(i > 3), ...),
+        function(t, ...) dplyr::mutate(t, a = i - mean(i), b = x / sum(x), c = max(d), e = d == max(d), ...),
+        function(t, ...) dplyr::mutate(t, a = max(i) == 7L, b = min(t) < max(t), ...),
+        function(t, ...) dplyr::filter(t, x >= mean(x), ...),
+        function(t, ...) dplyr::filter(t, i == max(i), ...),
+        # A NaN makes the comparison, and so the sum, missing.
+        function(t, ...) dplyr::summarise(dplyr::mutate(t, a = dplyr::if_else(y > 2, 1L, 0L)), a = sum(a), ...)
+    )
+    for (data in list(input, input[c(3, 5, 6), ], input[c(4, 7), ])) {
+        for (run in runs) {
+            lazy <- ibex_tbl(data, fallback = "error")
+            expect_equal(dplyr::collect(run(lazy)), run(data))
+            expect_equal(dplyr::collect(run(lazy, .by = g)), run(data, .by = g))
+        }
+    }
+    # Of no rows, R's extremum of dates is infinite.
+    empty <- dplyr::filter(input, g == "none")
+    late <- as.Date("2030-01-01")
+    for (run in list(
+        function(t) dplyr::summarise(t, dplyr::across(c(i, x, b), list(sum = sum, mean = mean, max = max))),
+        function(t) dplyr::summarise(t, a = max(d) < late, b = min(d) < late, c = max(d) == max(d))
+    )) {
+        lazy <- dplyr::filter(ibex_tbl(input, fallback = "error"), g == "none")
+        expect_equal(dplyr::collect(run(lazy)), suppressWarnings(run(empty)))
+    }
+    # An endpoint keeps its position, which the core's does not.
+    expect_error(dplyr::summarise(ibex_tbl(input, fallback = "error"), a = dplyr::first(x)), "na_rm")
 })
 
 test_that("as.Date translates to the native Date cast and buckets on UTC", {
@@ -948,28 +982,28 @@ test_that("column nullability is inferred by Ibex for the whole plan", {
     expect_identical(dplyr::filter(query, x > 0 | g == "a")$schema$nullable, c(FALSE, TRUE))
 })
 
-test_that("a proved column lifts the na.rm requirement on aggregates", {
+test_that("a proved column lifts the na_rm requirement on endpoints", {
     # The payoff, and the reason the accuracy matters rather than only the
-    # bookkeeping: the aggregate gate reads nullability, so a better proof is
+    # bookkeeping: the gate of first() and last() reads nullability, so a better proof is
     # the difference between running natively and falling back to dplyr.
     input <- tibble::tibble(g = c("a", "a", "b"), x = c(1, NA_real_, 3))
 
     expect_error(
         ibex_tbl(input, fallback = "error") |>
             dplyr::group_by(g) |>
-            dplyr::summarise(m = mean(x)),
+            dplyr::summarise(m = dplyr::first(x)),
         class = "ibex_translation_error"
     )
 
     native <- ibex_tbl(input, fallback = "error") |>
         dplyr::filter(!is.na(x)) |>
         dplyr::group_by(g) |>
-        dplyr::summarise(m = mean(x), .groups = "drop")
+        dplyr::summarise(m = dplyr::first(x), .groups = "drop")
     expect_s3_class(native, "ibex_tbl")
     expect_equal(
         dplyr::collect(native),
         input |> dplyr::filter(!is.na(x)) |> dplyr::group_by(g) |>
-            dplyr::summarise(m = mean(x), .groups = "drop")
+            dplyr::summarise(m = dplyr::first(x), .groups = "drop")
     )
 })
 
@@ -1845,8 +1879,8 @@ test_that("a value computed from a present capture is known to be present", {
                                       a = sum(a), b = max(b)))
     same(function(t) dplyr::summarise(dplyr::mutate(t, a = k + 1L, b = k > 1L), a = sum(a), b = sum(b)))
     none <- NA_integer_
-    expect_error(dplyr::summarise(dplyr::mutate(lazy, a = dplyr::coalesce(i, none)), a = sum(a)), "nullable")
-    expect_error(dplyr::summarise(dplyr::mutate(lazy, a = k + none), a = sum(a)), "nullable")
+    expect_true(dplyr::mutate(lazy, a = dplyr::coalesce(i, none))$schema$nullable[[4]])
+    expect_true(dplyr::mutate(lazy, a = k + none)$schema$nullable[[4]])
 })
 
 test_that("a default takes the type of the input where it keeps its value", {

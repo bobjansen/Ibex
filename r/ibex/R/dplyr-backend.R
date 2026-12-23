@@ -1111,7 +1111,8 @@ ibex_compare_extrema <- function(left, right, operator) {
             type = extremum$type %||% value$type,
             code = extremum$code %||% value$code,
             place = if (!is.null(extremum)) {
-                ibex_fragment("case { ", missing, " => ", if (extremum$fn == "min") "1" else "-1", ", else => 0 }")
+                ibex_fragment("case { ", if (is.null(extremum$missing)) "" else ibex_fragment(extremum$missing, " => null, "),
+                              missing, " => ", if (extremum$fn == "min") "1" else "-1", ", else => 0 }")
             } else if (value$nullable) {
                 ibex_fragment("case { ", missing, " => null, else => 0 }")
             } else {
@@ -1928,12 +1929,12 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             value$aggregate) {
             ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
         }
-        # Without na.rm a missing logical makes the result NA. The core skips
-        # it, so the case around the reduction below counts them.
+        # Without na.rm a missing value makes the result NA. The core skips it,
+        # so the case around the reduction below counts them.
         missing_test <- NULL
         extremum <- NULL
-        if (value$type == "Bool" && value$nullable && !na_rm &&
-            fn %in% c("sum", "mean", "min", "max", "sd")) {
+        if (value$nullable && !na_rm &&
+            (fn %in% c("sum", "mean", "min", "max") || (fn == "sd" && value$type == "Bool"))) {
             missing_test <- ibex_call("is_null", list(value$code))
             value$nullable <- FALSE
         }
@@ -2014,11 +2015,17 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             missing_test <- list(kind = "fragment", parts = tests, sep = " || ")
         }
         if (!is.null(missing_test)) {
-            missing <- ibex_call("sum", list(ibex_fragment("case { ", missing_test, " => 1, else => 0 }")))
-            code <- ibex_fragment("(case { ", missing, " > 0 => null, else => ", code, " })")
+            count <- ibex_call("sum", list(ibex_fragment("case { ", missing_test, " => 1, else => 0 }")))
+            missing <- ibex_fragment(count, " > 0")
+            gate <- function(code) ibex_fragment("(case { ", missing, " => null, else => ", code, " })")
+            code <- gate(code)
+            if (!is.null(extremum)) {
+                extremum$code <- gate(extremum$code)
+                extremum$missing <- missing
+            }
         }
         result <- ibex_expr_result(code, type, TRUE, TRUE, value$refs)
-        if (!is.null(extremum) && is.null(missing_test)) result$extremum <- c(extremum, list(of = code))
+        if (!is.null(extremum)) result$extremum <- c(extremum, list(of = code))
         return(result)
     }
 

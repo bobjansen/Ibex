@@ -187,6 +187,21 @@ auto aggregate_table(const Table& input, const std::vector<ir::ColumnRef>& group
     return result;
 }
 
+auto aggregate_whole_table(const Table& input, ir::AggSpec aggregation)
+    -> std::expected<Table, std::string> {
+    const std::vector<ir::AggSpec> aggregations{std::move(aggregation)};
+    auto result = aggregate_table(input, {}, aggregations, nullptr);
+    if (!result.has_value() || result->rows() != 0) {
+        return result;
+    }
+    Table row;
+    for (auto& entry : global_aggregate_of_empty(result->columns, aggregations)) {
+        row.add_column_shared(std::move(entry.name), std::move(entry.column),
+                              std::move(entry.validity));
+    }
+    return row;
+}
+
 namespace {
 
 /// Whether `agg` picks one of a Date or Timestamp column's values by its order
@@ -3057,7 +3072,7 @@ auto eval_aggregate_call_scalar(const ir::CallExpr& node, const Table& input,
                 .column = ir::ColumnRef{.name = ""},
                 .alias = "__agg_broadcast",
             };
-            auto agg = aggregate_table(input, {}, std::vector<ir::AggSpec>{std::move(spec)});
+            auto agg = aggregate_whole_table(input, std::move(spec));
             if (!agg) {
                 return std::unexpected(agg.error());
             }
@@ -3170,7 +3185,7 @@ auto eval_aggregate_call_scalar(const ir::CallExpr& node, const Table& input,
         .param = param,
         .paired = ir::ColumnRef{.name = std::move(paired_name)},
     };
-    auto agg = aggregate_table(*effective_input, {}, std::vector<ir::AggSpec>{std::move(spec)});
+    auto agg = aggregate_whole_table(*effective_input, std::move(spec));
     if (!agg) {
         return std::unexpected(agg.error());
     }
@@ -3367,8 +3382,7 @@ auto broadcast_aggregate_column(const Table& input, const ir::FieldSpec& field,
             return std::unexpected(spec.error());
         }
         if (spec->has_value()) {
-            auto aggregated =
-                aggregate_table(input, {}, std::vector<ir::AggSpec>{std::move(**spec)});
+            auto aggregated = aggregate_whole_table(input, std::move(**spec));
             if (!aggregated) {
                 return std::unexpected(aggregated.error());
             }

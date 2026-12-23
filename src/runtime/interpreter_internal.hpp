@@ -2090,6 +2090,10 @@ using JoinRunner =
 [[nodiscard]] auto global_aggregate_of_empty(const std::vector<ColumnEntry>& empty_columns,
                                              const std::vector<ir::AggSpec>& aggregations)
     -> std::vector<ColumnEntry>;
+/// `aggregation` over all of `input` as one group: always one row, that of
+/// `global_aggregate_of_empty` where `input` has none.
+[[nodiscard]] auto aggregate_whole_table(const Table& input, ir::AggSpec aggregation)
+    -> std::expected<Table, std::string>;
 /// A sum over no values is 0 (SPEC §3): the null results of each `sum` in
 /// `aggregations` become valid zeros, poisoned rows kept. `aggregate_table`
 /// applies it; executors whose kernels bypass it call it on their output.

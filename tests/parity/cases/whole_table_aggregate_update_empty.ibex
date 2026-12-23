@@ -1,0 +1,7 @@
+// Whole-table aggregates broadcast over a table without rows: no rows, and
+// every column present, whatever the type of its aggregate.
+let t = Table { s = ["x", null], x = [1.5, 2.0], n = [1, 2], d = [date"2026-01-01", null] }[filter x > 9.0];
+t[update { text = max(s, default = null), day = min(d, default = null), some = first(s, default = null),
+           mid = median(x, default = null), both = cov(x, x, default = null), rows = count(),
+           known = max(s, default = "none"), gone = max(d, default = null) is null,
+           later = d < max(d, default = null), total = sum(n) }];

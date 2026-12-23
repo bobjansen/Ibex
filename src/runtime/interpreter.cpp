@@ -1252,7 +1252,7 @@ auto aggregate_series(std::string_view name, const ColumnValue& column, double p
         .alias = "__agg",
         .param = param,
     };
-    auto agg = aggregate_table(t, {}, std::vector<ir::AggSpec>{std::move(spec)});
+    auto agg = aggregate_whole_table(t, std::move(spec));
     if (!agg.has_value()) {
         return std::unexpected(agg.error());
     }

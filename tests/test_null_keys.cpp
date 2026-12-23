@@ -591,6 +591,77 @@ TEST_CASE("NaN keys: an as-of join's NaN equality key matches nothing", "[nulls]
     }
 }
 
+// Each NaN right key used to be entered as a key of its own, under one hash,
+// until the hash table gave up.
+TEST_CASE("NaN keys: an as-of join takes any number of NaN right keys", "[nulls][keys][nan]") {
+    constexpr std::int64_t kRows = 20'000;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Column<Timestamp> ts;
+    Column<double> k;
+    Column<std::int64_t> g;
+    Column<std::int64_t> rv;
+    for (std::int64_t i = 0; i < kRows; ++i) {
+        ts.push_back(Timestamp{i});
+        k.push_back(i % 2 == 0 ? nan : 1.0);
+        g.push_back(4);
+        rv.push_back(i);
+    }
+    runtime::Table lhs;
+    lhs.add_column("ts", Column<Timestamp>{Timestamp{100}, Timestamp{100}, Timestamp{kRows}});
+    lhs.add_column("k", Column<double>{nan, 1.0, 1.0});
+    lhs.add_column("g", Column<std::int64_t>{4, 4, 4});
+    lhs.set_properties(runtime::TableProperties::time_frame("ts"));
+    runtime::TableRegistry tables;
+    tables.emplace("lhs", std::move(lhs));
+    for (const bool second_key : {false, true}) {
+        INFO("second key " << second_key);
+        runtime::Table rhs;
+        rhs.add_column("ts", ts);
+        rhs.add_column("k", k);
+        rhs.add_column(second_key ? "g" : "other", g);
+        rhs.add_column("rv", rv);
+        rhs.set_properties(runtime::TableProperties::time_frame("ts"));
+        tables.insert_or_assign("rhs", std::move(rhs));
+        for (const std::size_t threads : {1U, 4U}) {
+            runtime::ExecutionContext exec;
+            exec.parallel_threads = threads;
+            exec.parallel_min_rows = 0;
+            auto parsed = parser::parse(second_key ? "lhs asof join rhs on { ts, k, g };"
+                                                   : "lhs asof join rhs on { ts, k };");
+            REQUIRE(parsed.has_value());
+            auto lowered = parser::lower(*parsed);
+            REQUIRE(lowered.has_value());
+            const auto out =
+                runtime::interpret(*lowered.value(), tables, nullptr, nullptr, nullptr, exec);
+            REQUIRE(out.has_value());
+            CHECK(nulls(*out, "rv") == std::vector<bool>{true, false, false});
+            const auto matched = ints(*out, "rv");
+            CHECK(matched[1] == 99);
+            CHECK(matched[2] == kRows - 1);
+        }
+    }
+}
+
+// A null key holds an arbitrary value, NaN included, and under `nulls equal`
+// it still pairs with the other side's nulls.
+TEST_CASE("NaN keys: an as-of join pairs nulls that hold NaN", "[nulls][keys][nan]") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto side = [&](const char* value) {
+        runtime::Table t;
+        t.add_column("ts", Column<Timestamp>{Timestamp{5}, Timestamp{6}});
+        t.add_column("k", Column<double>{nan, nan}, runtime::ValidityBitmap{false, true});
+        t.add_column(value, Column<std::int64_t>{10, 20});
+        t.set_properties(runtime::TableProperties::time_frame("ts"));
+        return t;
+    };
+    runtime::TableRegistry tables;
+    tables.emplace("lhs", side("lv"));
+    tables.emplace("rhs", side("rv"));
+    const auto out = run("lhs asof join rhs on { ts, k } nulls equal;", tables);
+    CHECK(nulls(out, "rv") == std::vector<bool>{false, true});
+    CHECK(ints(out, "rv")[0] == 10);
+}
+
 // Float64 ORDER: every NaN, whatever its sign or payload, ties with every
 // other NaN and sorts above +inf, so it lands last under `asc` and first under
 // `desc`; -0.0 ties with 0.0; null stays last under both (Polars, DuckDB and

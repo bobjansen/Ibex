@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -2190,6 +2191,15 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                                     return;  // left/right key types differ -> generic path
                                 }
                                 const auto& lc = *lcp;
+                                // A NaN key matches nothing, itself included: a
+                                // dictionary would take each one for a new key.
+                                const auto is_nan_key = [&](std::size_t row) {
+                                    if constexpr (std::is_floating_point_v<KeyV>) {
+                                        return std::isnan(rc[row]);
+                                    } else {
+                                        return false;
+                                    }
+                                };
                                 // One worker: a single pass that buckets each right
                                 // row as it hashes it. The parallel form below makes
                                 // more passes over the rows, which only pays when
@@ -2198,6 +2208,9 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                                     robin_hood::unordered_map<KeyV, std::size_t> dict;
                                     std::vector<std::vector<std::size_t>> buckets;
                                     for (std::size_t r = 0; r < n_right; ++r) {
+                                        if (is_nan_key(r)) {
+                                            continue;
+                                        }
                                         auto [it, inserted] =
                                             dict.try_emplace(rc[r], buckets.size());
                                         if (inserted) {
@@ -2240,6 +2253,10 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                                                  [&](std::size_t r, std::size_t b, std::size_t e) {
                                                      auto& map = local[r];
                                                      for (std::size_t i = b; i < e; ++i) {
+                                                         if (is_nan_key(i)) {
+                                                             rcode[i] = kNoGroup;
+                                                             continue;
+                                                         }
                                                          auto [it, inserted] = map.try_emplace(
                                                              rc[i], static_cast<std::uint32_t>(
                                                                         local_keys[r].size()));
@@ -2265,7 +2282,9 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                                         ranges, n_right,
                                         [&](std::size_t r, std::size_t b, std::size_t e) {
                                             for (std::size_t i = b; i < e; ++i) {
-                                                rcode[i] = remap[r][rcode[i]];
+                                                if (rcode[i] != kNoGroup) {
+                                                    rcode[i] = remap[r][rcode[i]];
+                                                }
                                             }
                                         });
                                 }
@@ -2348,6 +2367,16 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                     robin_hood::unordered_map<Key, std::vector<std::size_t>, KeyHash, KeyEqIeee>
                         right_groups;
                     right_groups.reserve(n_right);
+                    // What a null's cell holds does not count.
+                    const auto has_nan_value = [](const Key& key) {
+                        for (std::size_t i = 0; i < key.values.size(); ++i) {
+                            const auto* number = std::get_if<double>(&key.values[i]);
+                            if (number != nullptr && !key.is_null(i) && std::isnan(*number)) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
                     for (std::size_t r = 0; r < n_right; ++r) {
                         if (right_eq_is_null(r)) {
                             continue;  // never a candidate for any left row
@@ -2358,6 +2387,9 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                             group.values.push_back(scalar_from_column(*col, r));
                         }
                         mark_nulls(group, right_eq_validity, r);
+                        if (has_nan_value(group)) {
+                            continue;  // matches nothing, itself included
+                        }
                         right_groups[group].push_back(r);
                     }
 

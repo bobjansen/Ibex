@@ -185,6 +185,63 @@ auto make_time_index(Table& t, const std::string& column) -> std::optional<std::
     return std::nullopt;
 }
 
+/// `t`, with a valid time index `column`, as the TimeFrame `as_timeframe` makes.
+auto sort_by_time_index(const Table& t, const std::string& column, const ExecutionContext& exec)
+    -> std::expected<Table, std::string> {
+    auto sorted = order_table(t, {{.name = column, .ascending = true}}, exec);
+    if (sorted.has_value()) {
+        sorted->set_properties(TableProperties::time_frame(column));
+    }
+    return sorted;
+}
+
+/// Whether a window over `update` reads its input only through its groups, so
+/// that it cannot tell how the rows of different groups are interleaved. A
+/// guard, a `rank` or a `panic` is run by, or reported through, the whole input.
+auto window_reads_only_groups(const ir::UpdateNode& update) -> bool {
+    return !update.group_by().empty() && update.guard() == nullptr &&
+           std::ranges::none_of(update.fields(), [](const ir::FieldSpec& field) {
+               return field.carry_poison || ir::contains_rank(field.expr) ||
+                      ir::contains_panic(field.expr);
+           });
+}
+
+/// The input of a grouped window promoted by an `as_timeframe` directly below
+/// it. A grouped window lays its rows out group by group, so rows that lie in
+/// time order within each group need not be sorted by time first: they come as
+/// they are, with the groups the sort would lead to. Otherwise sorted, and no
+/// groups.
+auto window_source_as_stored(const ir::AsTimeframeNode& node,
+                             const std::vector<ir::ColumnRef>& group_by,
+                             const TableRegistry& registry, const ScalarRegistry* scalars,
+                             const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<std::pair<Table, std::optional<ExecutionScope>>, std::string> {
+    auto table = materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+    if (!table.has_value()) {
+        return std::unexpected(std::move(table.error()));
+    }
+    if (auto refused = make_time_index(*table, node.column())) {
+        return std::unexpected(std::move(*refused));
+    }
+    if (table_is_clean(*table)) {
+        // No order across the rows is claimed, as after the window.
+        table->set_properties(
+            TableProperties::recovered(std::vector<ir::OrderKey>{}, node.column(), {}));
+        auto scope = ExecutionScope::grouped_as_if_time_sorted(*table, group_by, exec);
+        if (!scope.has_value()) {
+            return std::unexpected(std::move(scope.error()));
+        }
+        if (scope->has_value()) {
+            return std::pair{std::move(*table), std::move(*scope)};
+        }
+    }
+    auto sorted = sort_by_time_index(*table, node.column(), exec);
+    if (!sorted.has_value()) {
+        return std::unexpected(std::move(sorted.error()));
+    }
+    return std::pair{std::move(*sorted), std::optional<ExecutionScope>{}};
+}
+
 /// The right side of an as-of join promoted by an `as_timeframe` directly below
 /// it, without the sort: the join finds out whether it needs one
 /// (`AsofRightOrder`). A side holding poison is sorted here, as before.
@@ -499,9 +556,24 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (!update_node.tuple_fields().empty()) {
                 return std::unexpected("window: a window update does not support tuple fields");
             }
-            // Evaluate the source (grandchild) without the window context.
-            auto source =
-                materialize_plan(*child_node.children().front(), registry, scalars, externs, exec);
+            // Evaluate the source (grandchild) without the window context. Over
+            // an `as_timeframe` it may come unsorted, with its groups decided.
+            const ir::Node& source_node = *child_node.children().front();
+            std::optional<ExecutionScope> scope;
+            std::expected<Table, std::string> source;
+            if (source_node.kind() == ir::NodeKind::AsTimeframe &&
+                window_reads_only_groups(update_node)) {
+                auto entered = window_source_as_stored(
+                    ir::node_cast<ir::AsTimeframeNode>(source_node), update_node.group_by(),
+                    registry, scalars, externs, exec);
+                if (!entered.has_value()) {
+                    return std::unexpected(std::move(entered.error()));
+                }
+                source = std::move(entered->first);
+                scope = std::move(entered->second);
+            } else {
+                source = materialize_plan(source_node, registry, scalars, externs, exec);
+            }
             if (!source.has_value()) {
                 return source;
             }
@@ -529,9 +601,12 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     windowed_update_table(std::move(source.value()), update_node.fields(),
                                           win.duration(), scalars, externs, exec, win.aligned());
             } else {
-                auto scope = ExecutionScope::grouped(*source, update_node.group_by(), exec);
                 if (!scope.has_value()) {
-                    return std::unexpected(std::move(scope.error()));
+                    auto grouped = ExecutionScope::grouped(*source, update_node.group_by(), exec);
+                    if (!grouped.has_value()) {
+                        return std::unexpected(std::move(grouped.error()));
+                    }
+                    scope = std::move(*grouped);
                 }
                 windowed = grouped_windowed_update_table(
                     std::move(source.value()), update_node.fields(), win.duration(),
@@ -577,12 +652,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (auto refused = make_time_index(*child, atf.column())) {
                 return std::unexpected(std::move(*refused));
             }
-            auto sorted = order_table(*child, {{.name = atf.column(), .ascending = true}}, exec);
-            if (!sorted.has_value()) {
-                return sorted;
-            }
-            sorted->set_properties(TableProperties::time_frame(atf.column()));
-            return sorted;
+            return sort_by_time_index(*child, atf.column(), exec);
         }
         case ir::NodeKind::CollectPoison: {
             // A key's poison, collected where its operator reads it.

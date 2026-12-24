@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -93,6 +94,16 @@ class ExecutionScope {
         -> std::expected<ExecutionScope, std::string>;
     /// One partition holding every row, in order.
     [[nodiscard]] static auto whole(std::size_t rows) -> ExecutionScope;
+    /// The partitions `grouped` would decide once `table` is sorted by its time
+    /// index, over the rows as they are: a row list per partition in the same
+    /// order, naming rows of `table`. Nullopt when the sort is needed after all
+    /// -- a partition is not in time order as it is -- or when it is cheap or
+    /// its order is worth claiming: the rows are sorted already, or sorting
+    /// them lays them out partition by partition.
+    [[nodiscard]] static auto grouped_as_if_time_sorted(const Table& table,
+                                                        const std::vector<ir::ColumnRef>& group_by,
+                                                        const ExecutionContext& exec)
+        -> std::expected<std::optional<ExecutionScope>, std::string>;
 
     [[nodiscard]] auto rows() const noexcept -> std::size_t { return rows_; }
     [[nodiscard]] auto partition_count() const noexcept -> std::size_t {
@@ -111,6 +122,9 @@ class ExecutionScope {
     [[nodiscard]] auto is_laid_out() const noexcept -> bool;
 
    private:
+    /// The same partitions, `order[p]` as partition `p`.
+    [[nodiscard]] auto in_order(std::span<const std::size_t> order) const -> ExecutionScope;
+
     std::shared_ptr<const GroupedRowPlan> plan_;
     std::size_t rows_ = 0;
 };

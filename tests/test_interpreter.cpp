@@ -54,6 +54,7 @@
 #include <variant>
 #include <vector>
 
+#include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
 #include "physical_plan.hpp"
 #include "pipeline_executor_internal.hpp"
@@ -10718,6 +10719,105 @@ TEST_CASE("updates over the same groups run as one", "[update][canonicalize]") {
         if (!c.z.empty()) {
             const auto& z = std::get<Column<double>>(*out->find("z"));
             CHECK(std::vector<double>(z.begin(), z.end()) == c.z);
+        }
+    }
+}
+
+// A grouped window straight on `as_timeframe` skips the sort when its groups are
+// in time order as stored: the same table comes out, rows and claims alike.
+TEST_CASE("a grouped window over as_timeframe needs no sort by time", "[window][timeframe]") {
+    struct Layout {
+        const char* name;
+        bool as_stored;  // whether the sort can be skipped
+        std::size_t groups;
+        std::size_t per_group;
+        std::int64_t (*time)(std::size_t group, std::size_t row);
+        bool by_group;  // stored a group at a time, or interleaved
+    };
+    const std::array layouts{
+        Layout{"same start", true, 5, 60,
+               [](std::size_t, std::size_t r) { return std::int64_t(r); }, true},
+        // The groups come out by first time: 4, 3, ... and ties as stored.
+        Layout{"later groups start earlier", true, 5, 60,
+               [](std::size_t g, std::size_t r) { return std::int64_t(10 - (g / 2) + (r / 3)); },
+               true},
+        Layout{"one group out of order", false, 5, 60,
+               [](std::size_t g, std::size_t r) {
+                   return g == 3 && r == 30 ? std::int64_t{2} : std::int64_t(r);
+               },
+               true},
+        Layout{"one group after another once sorted", false, 5, 60,
+               [](std::size_t g, std::size_t r) { return std::int64_t(1000 * (9 - g) + r); }, true},
+        Layout{"sorted already", false, 5, 60,
+               [](std::size_t, std::size_t r) { return std::int64_t(r); }, false},
+        Layout{"interleaved, backwards", false, 5, 60,
+               [](std::size_t, std::size_t r) { return std::int64_t(100 - r); }, false},
+    };
+    for (const auto& layout : layouts) {
+        CAPTURE(layout.name);
+        const std::size_t rows = layout.groups * layout.per_group;
+        Column<std::int64_t> group;
+        Column<Timestamp> ts;
+        Column<double> x;
+        Column<std::int64_t> id;
+        runtime::ValidityBitmap group_valid(rows, true);
+        for (std::size_t i = 0; i < rows; ++i) {
+            const std::size_t g = layout.by_group ? i / layout.per_group : i % layout.groups;
+            const std::size_t r = layout.by_group ? i % layout.per_group : i / layout.groups;
+            group.push_back(static_cast<std::int64_t>(g));
+            group_valid.set(i, g != 1);  // a null key is a group of its own
+            ts.push_back(Timestamp{layout.time(g, r) * 1'000'000'000});
+            x.push_back(static_cast<double>((i * 31) % 17));
+            id.push_back(static_cast<std::int64_t>(i));
+        }
+        runtime::Table t;
+        t.add_column("g", std::move(group), std::move(group_valid));
+        t.add_column("ts", std::move(ts));
+        t.add_column("x", std::move(x));
+        t.add_column("id", std::move(id));
+        runtime::TableRegistry registry;
+        registry.emplace("t", t);
+
+        // Sorted by a query of its own, so the window sees a plain TimeFrame.
+        auto sorted = runtime::interpret(*require_ir("as_timeframe(t, \"ts\");"), registry);
+        REQUIRE(sorted.has_value());
+        registry.emplace("s", *sorted);
+
+        const std::vector<ir::ColumnRef> by{ir::ColumnRef{.name = "g"}};
+        auto stored = t;
+        stored.set_properties(
+            runtime::TableProperties::recovered(std::vector<ir::OrderKey>{}, "ts", {}));
+        const auto scope = runtime::ExecutionScope::grouped_as_if_time_sorted(stored, by, {});
+        REQUIRE(scope.has_value());
+        CHECK(scope->has_value() == layout.as_stored);
+
+        const std::string window =
+            "[window 7s, update { m = rolling_mean(x), n = rolling_count(), "
+            "p = lag(x, 1, default = null) + m }, by g]";
+        for (const char* rest : {";", "[window 3s, update { q = rolling_sum(m) }, by g];",
+                                 "[update { d = x - lag(x, 1, default = 0.0) }, by g];"}) {
+            CAPTURE(rest);
+            for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+                runtime::ExecutionContext exec;
+                exec.parallel_threads = threads;
+                exec.parallel_grain = 50;
+                exec.parallel_min_rows = 0;
+                const auto run = [&](const std::string& source) {
+                    auto out = runtime::interpret(*require_ir((source + window + rest).c_str()),
+                                                  registry, nullptr, nullptr, nullptr, exec);
+                    REQUIRE(out.has_value());
+                    return std::move(*out);
+                };
+                const auto got = run("as_timeframe(t, \"ts\")");
+                const auto expected = run("s");
+                const auto same = runtime::compare_tables(expected, got);
+                CHECK(!same.has_value());
+                CHECK(got.time_index() == expected.time_index());
+                CHECK(got.properties().grouped_by() == expected.properties().grouped_by());
+                REQUIRE(got.ordering().has_value() == expected.ordering().has_value());
+                CHECK((!got.ordering().has_value() ||
+                       got.ordering()->size() == expected.ordering()->size()));
+            }
         }
     }
 }

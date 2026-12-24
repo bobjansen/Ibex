@@ -3960,6 +3960,78 @@ struct WindowTask {
 
 }  // namespace
 
+auto ExecutionScope::in_order(std::span<const std::size_t> order) const -> ExecutionScope {
+    GroupedRowPlan plan;
+    plan.row_gid_storage = make_owned_array<std::uint32_t>(rows_);
+    plan.rows.flat = make_owned_array<std::size_t>(rows_);
+    plan.rows.offsets.reserve(order.size() + 1);
+    plan.rows.offsets.push_back(0);
+    for (std::size_t p = 0; p < order.size(); ++p) {
+        const auto rows = partition(order[p]);
+        std::ranges::copy(rows, plan.rows.flat.get() + plan.rows.offsets.back());
+        for (const std::size_t row : rows) {
+            plan.row_gid_storage[row] = static_cast<std::uint32_t>(p);
+        }
+        plan.rows.offsets.push_back(plan.rows.offsets.back() + rows.size());
+    }
+    ExecutionScope scope;
+    scope.plan_ = std::make_shared<const GroupedRowPlan>(std::move(plan));
+    scope.rows_ = rows_;
+    return scope;
+}
+
+auto ExecutionScope::grouped_as_if_time_sorted(const Table& table,
+                                               const std::vector<ir::ColumnRef>& group_by,
+                                               const ExecutionContext& exec)
+    -> std::expected<std::optional<ExecutionScope>, std::string> {
+    const auto ticks = TimeIndexTicks::of(table);
+    const std::size_t rows = table.rows();
+    if (group_by.empty() || !ticks.has_value() || rows < 2) {
+        return std::nullopt;
+    }
+    // Rows stored a partition at a time step back in time once per partition.
+    // Rows that do so often are not, and finding their groups only to sort
+    // them anyway would be wasted.
+    constexpr std::size_t kRowsPerStepBack = 16;
+    constexpr std::size_t kFewStepsBack = 64;
+    std::size_t steps_back = 0;
+    for (std::size_t row = 1; row < rows; ++row) {
+        steps_back += (*ticks)[row] < (*ticks)[row - 1] ? 1 : 0;
+    }
+    if (steps_back == 0 || steps_back > std::max(rows / kRowsPerStepBack, kFewStepsBack)) {
+        return std::nullopt;
+    }
+    auto scope = grouped(table, group_by, exec);
+    if (!scope.has_value()) {
+        return std::unexpected(std::move(scope.error()));
+    }
+    const std::size_t count = scope->partition_count();
+    for (std::size_t p = 0; p < count; ++p) {
+        const auto indices = scope->partition(p);
+        for (std::size_t i = 1; i < indices.size(); ++i) {
+            if ((*ticks)[indices[i]] < (*ticks)[indices[i - 1]]) {
+                return std::nullopt;
+            }
+        }
+    }
+    // A stable sort by time meets the partitions by their first time, and those
+    // that share it in the order they have now.
+    const auto first_time = [&](std::size_t p) { return (*ticks)[scope->partition(p).front()]; };
+    std::vector<std::size_t> order(count);
+    for (std::size_t p = 0; p < count; ++p) {
+        order[p] = p;
+    }
+    std::ranges::stable_sort(order, {}, first_time);
+    bool one_after_another = true;
+    for (std::size_t i = 1; i < count && one_after_another; ++i) {
+        one_after_another = (*ticks)[scope->partition(order[i - 1]).back()] <= first_time(order[i]);
+    }
+    if (one_after_another) {
+        return std::nullopt;
+    }
+    return std::ranges::is_sorted(order) ? std::move(*scope) : scope->in_order(order);
+}
+
 /// Per-group windowed update: partition the input by `group_by`, run the
 /// regular `windowed_update_table` on each per-group slice, then scatter the
 /// new field columns back into a single full-sized output. The rolling

@@ -11,18 +11,16 @@ ibex_dplyr_state$released <- new.env(parent = emptyenv())
 
 ibex_quote_identifier <- function(name) {
     stopifnot(is.character(name), length(name) == 1L, !is.na(name))
-    if (grepl("\\$\\{", name)) {
+    # Asked for every name in every step, and nearly always a plain one.
+    if (!grepl("[$\\\\`]", name)) return(paste0("`", name, "`"))
+    if (grepl("${", name, fixed = TRUE)) {
         rlang::abort(
             paste0("Ibex cannot currently quote a column name containing '${': ", encodeString(name)),
             class = "ibex_unsupported"
         )
     }
-    characters <- strsplit(name, "", fixed = TRUE)[[1]]
-    escaped <- paste0(
-        ifelse(characters %in% c("\\", "`"), paste0("\\", characters), characters),
-        collapse = ""
-    )
-    paste0("`", escaped, "`")
+    name <- gsub("([\\\\`])", "\\\\\\1", name)
+    paste0("`", name, "`")
 }
 
 # A double-quoted Ibex string literal. Used for join suffixes, which are data
@@ -365,7 +363,9 @@ ibex_append_step <- function(x, step, schema = x$schema, groups = x$groups,
     x$groups <- groups
     x$ordering <- ordering
     x$captured_scalars <- scalars
-    x$schema <- ibex_infer_plan_schema(x)
+    inferred <- ibex_infer_plan_schema(x)
+    x$schema <- inferred$schema
+    x["rendered"] <- list(inferred$rendered)
     x
 }
 
@@ -378,8 +378,10 @@ ibex_infer_plan_schema <- function(x) {
     # the steps so far carry it already. A pending window refuses to render, which
     # would lose every proof.
     x$pending_window <- NULL
+    rendered <- NULL
     inferred <- tryCatch({
         query <- ibex_compile_plan(x)
+        rendered <- query$rendered
         .Call(
             ibex_c_session_infer_schema, x$session, query$code,
             if (length(query$scalars)) query$scalars else NULL
@@ -393,7 +395,7 @@ ibex_infer_plan_schema <- function(x) {
         schema$types[known] <- types[known]
         schema$categorical[known] <- types[known] == "Categorical"
     }
-    schema
+    list(schema = schema, rendered = rendered)
 }
 
 ibex_render_expr <- function(expr, captures, redact) {
@@ -448,22 +450,44 @@ ibex_compile_plan <- function(x, redact = FALSE, observe = NULL) {
     bound <- stats::setNames(scalars, bindings)
     # An environment, which finds each of many names at once.
     captures <- list2env(as.list(stats::setNames(bindings, ids)), parent = emptyenv())
-    code <- ibex_render_steps(x, captures, redact, observe, bound)
-    list(code = code, scalars = bound)
+    # The next step adds to this query's text, so keep it for `ibex_append_step()`.
+    # A run that observes joins puts other text in their place.
+    from <- if (!redact && is.null(observe)) x$rendered
+    code <- ibex_render_steps(x, captures, redact, observe, bound,
+                              from = if (ibex_still_rendered(from, x, bindings, ids)) from)
+    list(
+        code = code, scalars = bound,
+        rendered = if (!redact && is.null(observe)) {
+            list(code = code, steps = length(x$steps), ids = ids, bindings = bindings)
+        }
+    )
+}
+
+# Whether the text kept with a plan is still that of its first steps: each value
+# captured by then goes by the name it had. A later step may have claimed one.
+ibex_still_rendered <- function(rendered, x, bindings, ids) {
+    if (is.null(rendered) || rendered$steps > length(x$steps)) return(FALSE)
+    held <- seq_along(rendered$ids)
+    identical(rendered$ids, ids[held]) && identical(rendered$bindings, bindings[held])
 }
 
 ibex_render_window <- function(window) {
     paste0("window ", window$duration, if (isTRUE(window$aligned)) " aligned" else "")
 }
 
-ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NULL) {
+ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NULL, from = NULL) {
     ibex_assert_live(x)
     if (!is.null(x$pending_window)) {
         rlang::abort("window() must be followed by mutate() before execution.",
                      class = "ibex_unsupported")
     }
     code <- x$source
-    for (step in x$steps) {
+    steps <- x$steps
+    if (!is.null(from)) {
+        code <- substr(from$code, 1L, nchar(from$code) - 1L)  # without its `;`
+        steps <- steps[-seq_len(from$steps)]
+    }
+    for (step in steps) {
         code <- switch(
             step$kind,
             filter = paste0(code, "[filter ", paste(vapply(step$predicates, ibex_render_expr, character(1), captures, redact), collapse = " && "), "]"),
@@ -753,7 +777,8 @@ ibex_execute_plan <- function(x, execute) {
         }
         paste0(binding, dropped)
     }
-    query <- ibex_compile_plan(x, observe = observe)
+    observed <- any(vapply(x$steps, function(step) identical(step$kind, "join"), logical(1)))
+    query <- ibex_compile_plan(x, observe = if (observed) observe)
     execute(query, length(bindings) > 0L)
 }
 
@@ -962,35 +987,40 @@ ibex_called_function <- function(name, env) {
     tryCatch(get0(name, envir = env, mode = "function"), error = function(e) NULL)
 }
 
+# The functions the translator knows by their bare names: the function each name
+# has to run, and what the translator calls it. Built once, on first use.
+ibex_known_calls <- function() {
+    if (!is.null(ibex_dplyr_state$known_calls)) return(ibex_dplyr_state$known_calls)
+    names <- list(
+        base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
+                 "mean", "min", "max", "is.na", "is.nan", "as.Date"),
+        stats = c("median", "cor", "sd"),
+        dplyr = c("coalesce", "between", "if_else", "first", "last", "n", "min_rank", "dense_rank", "row_number",
+                  "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all"),
+        ibex = c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max", "rolling_count", "rolling_median",
+                 "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis",
+                 "rolling_first", "rolling_last", "window_start", "window_end")
+    )
+    known <- new.env(parent = emptyenv())
+    for (package in names(names)) {
+        for (name in names[[package]]) {
+            known[[name]] <- list(fn = get(name, envir = asNamespace(package)),
+                                  identity = paste0(package, "::", name))
+        }
+    }
+    ibex_dplyr_state$known_calls <- known
+    known
+}
+
 ibex_call_identity <- function(head, env) {
     if (is.call(head) && identical(head[[1]], as.name("::")) && length(head) == 3L) {
         return(paste0(as.character(head[[2]]), "::", as.character(head[[3]])))
     }
     if (!is.symbol(head)) return(NULL)
     name <- as.character(head)
-    known <- list(
-        abs = base::abs, log = base::log, sqrt = base::sqrt, exp = base::exp,
-        ceiling = base::ceiling, floor = base::floor, trunc = base::trunc,
-        pmin = base::pmin, pmax = base::pmax, cumsum = base::cumsum, sum = base::sum, mean = base::mean,
-        min = base::min, max = base::max, median = stats::median, cor = stats::cor, sd = stats::sd,
-        is.na = base::is.na, is.nan = base::is.nan,
-        coalesce = dplyr::coalesce, between = dplyr::between, if_else = dplyr::if_else, first = dplyr::first,
-        last = dplyr::last, n = dplyr::n, min_rank = dplyr::min_rank,
-        dense_rank = dplyr::dense_rank, row_number = dplyr::row_number,
-        cume_dist = dplyr::cume_dist, desc = dplyr::desc, lag = dplyr::lag, lead = dplyr::lead,
-        as.Date = base::as.Date, across = dplyr::across, if_any = dplyr::if_any, if_all = dplyr::if_all
-    )
-    rolling <- c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max",
-                 "rolling_count", "rolling_median", "rolling_std", "rolling_ewma",
-                 "rolling_quantile", "rolling_skew", "rolling_kurtosis", "rolling_first",
-                 "rolling_last", "window_start", "window_end")
-    for (rolling_name in rolling) known[[rolling_name]] <- get(rolling_name, envir = asNamespace("ibex"))
-    if (!name %in% names(known)) return(NULL)
-    if (!identical(ibex_called_function(name, env), known[[name]])) return(NULL)
-    if (name %in% rolling) return(paste0("ibex::", name))
-    paste0(if (name %in% c("coalesce", "between", "if_else", "first", "last", "n",
-                      "min_rank", "dense_rank", "row_number", "cume_dist", "desc", "lag", "lead",
-                      "across", "if_any", "if_all")) "dplyr" else if (name %in% c("median", "cor", "sd")) "stats" else "base", "::", name)
+    known <- ibex_known_calls()[[name]]
+    if (is.null(known) || !identical(ibex_called_function(name, env), known$fn)) return(NULL)
+    known$identity
 }
 
 # Whether every where() in the selection `expr` asks only for a column's type,

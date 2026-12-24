@@ -2159,3 +2159,29 @@ test_that("a result's factors come from its codes, also of a part of a table", {
     expect_identical(nrow(none), 0L)
     expect_s3_class(none$level, "factor")
 })
+
+test_that("a plan's kept text stays that of its own steps", {
+    local <- data.frame(g = c(1L, 1L, 2L), v = c(1, 2, 3))
+    lazy <- ibex_tbl(local, fallback = "error")
+    fresh <- function(x) {
+        x$rendered <- NULL
+        ibex_compile_plan(x)
+    }
+    limit <- 1
+    base <- dplyr::filter(lazy, v > !!limit)
+    # Two plans from one start, each with a value of its own.
+    left <- dplyr::mutate(base, w = v * !!3)
+    right <- dplyr::mutate(base, w = v * !!5)
+    # A column named as a captured value is, so that the value takes another name.
+    named <- dplyr::mutate(base, `__ibex_dplyr_scalar_0001` = v + 1)
+    joined <- dplyr::left_join(dplyr::select(left, g, w), dplyr::summarise(right, m = max(w), .by = g), by = "g")
+    for (plan in list(base, left, right, named, dplyr::filter(named, v < !!10), joined)) {
+        kept <- ibex_compile_plan(plan)
+        expect_identical(kept$code, fresh(plan)$code)
+        expect_identical(kept$scalars, fresh(plan)$scalars)
+    }
+    expect_equal(dplyr::collect(left)$w, c(6, 9))
+    expect_equal(dplyr::collect(right)$w, c(10, 15))
+    expect_equal(dplyr::collect(dplyr::filter(named, v < !!3))$`__ibex_dplyr_scalar_0001`, 3)
+    expect_equal(dplyr::collect(joined)$m, c(10, 15))
+})

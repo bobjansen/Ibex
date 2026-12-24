@@ -12885,21 +12885,20 @@ TEST_CASE("rank: fast and general paths agree", "[rank][interpreter]") {
 
     Column<Categorical> sym(dict);
     Column<double> plain;
-    Column<double> nullable;
-    runtime::ValidityBitmap all_true;
+    // A second order key, which only the general path takes.
+    Column<std::int64_t> one;
     for (std::size_t r = 0; r < kRows; ++r) {
         sym.push_code(static_cast<Column<Categorical>::code_type>(r % 4));
         // Heavy ties (many repeats) and a few negatives, so tie runs are long
         // and the descending/ascending code paths both see sign changes.
         const double v = static_cast<double>((r * 37) % 23) - 8.0;
         plain.push_back(v);
-        nullable.push_back(v);
-        all_true.push_back(true);
+        one.push_back(1);
     }
     runtime::Table t;
     t.add_column("sym", std::move(sym));
     t.add_column("fast", std::move(plain));
-    t.add_column("gen", std::move(nullable), std::move(all_true));
+    t.add_column("one", std::move(one));
     runtime::TableRegistry registry;
     registry.emplace("t", t);
 
@@ -12932,8 +12931,9 @@ TEST_CASE("rank: fast and general paths agree", "[rank][interpreter]") {
                     "t[update { rk = rank(fast, method = " + std::string(method) +
                     ", ascending = " + dir + ") }" + by + "];";
                 const std::string gen =
-                    "t[update { rk = rank(gen, method = " + std::string(method) +
-                    ", ascending = " + dir + ") }" + by + "];";
+                    "t[update { rk = rank(order { fast " +
+                    std::string(std::string_view{dir} == "true" ? "asc" : "desc") +
+                    ", one asc }, method = " + method + ") }" + by + "];";
                 CHECK(ranks(fast.c_str()) == ranks(gen.c_str()));
             }
         }
@@ -12960,6 +12960,292 @@ TEST_CASE("rank: fast and general paths agree", "[rank][interpreter]") {
         for (const std::size_t threads : {2U, 3U, 5U, 8U}) {
             CAPTURE(threads);
             CHECK(at(true, threads) == serial);
+        }
+    }
+}
+
+// Every type of group key, nulls included, and every kind of order key, alone
+// and inside an expression, against ranks counted from their definition.
+TEST_CASE("rank: any group key ranks as counted by hand, also in an expression",
+          "[rank][nulls][parallel]") {
+    constexpr std::size_t kRows = 450;
+    Column<std::int64_t> num;
+    Column<std::int64_t> wide;
+    Column<Timestamp> ts;
+    Column<Date> day;
+    Column<bool> flag;
+    Column<std::string> text;
+    Column<double> level;
+    Column<Categorical>::codes_storage codes;
+    // Two codes carry the text "a", so they are one group.
+    const std::vector<std::string> dictionary{"a", "b", "c", "a", "unused"};
+    Column<double> x;
+    Column<std::string> name;
+    runtime::ValidityBitmap valid(kRows, true);
+    std::vector<std::size_t> group(kRows);
+    std::vector<int> value(kRows);
+    std::vector<int> name_value(kRows);
+    for (std::size_t r = 0; r < kRows; ++r) {
+        const std::size_t g = (r / 3 * 5) % 11;
+        group[r] = g;
+        num.push_back(static_cast<std::int64_t>(g) - 4);
+        const auto step = static_cast<std::int64_t>(g);
+        wide.push_back(g % 2 == 0 ? std::numeric_limits<std::int64_t>::min() + step
+                                  : std::numeric_limits<std::int64_t>::max() - step);
+        ts.push_back(Timestamp{(static_cast<std::int64_t>(g) - 4) * 1'000'000'007});
+        day.push_back(Date{static_cast<std::int32_t>(g) - 4});
+        flag.push_back(g % 2 == 1);
+        text.push_back(g == 0 ? "" : "key " + std::to_string(g));
+        level.push_back(g == 5   ? std::numeric_limits<double>::quiet_NaN()
+                        : g == 6 ? (r % 2 == 0 ? 0.0 : -0.0)
+                                 : static_cast<double>(g + 1) / 2.0);
+        codes.push_back(static_cast<Column<Categorical>::code_type>(g % 4));
+        value[r] = static_cast<int>((r * 37) % 17);
+        x.push_back(static_cast<double>(value[r]) - 8.5);
+        name_value[r] = static_cast<int>((r * 11) % 7);
+        name.push_back("n" + std::to_string(name_value[r]));
+        if (r % 7 == 2) {
+            valid.set(r, false);
+        }
+    }
+    runtime::Table t;
+    const auto add = [&](const std::string& column, const auto& values) {
+        t.add_column(column, values);
+        t.add_column(column + "_null", values, valid);
+    };
+    add("num", num);
+    add("wide", wide);
+    add("ts", ts);
+    add("day", day);
+    add("flag", flag);
+    add("text", text);
+    add("level", level);
+    add("cat", Column<Categorical>(dictionary, codes));
+    t.add_column("x", x);
+    t.add_column("name", name);
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+
+    const auto group_of = [&](std::string_view key, std::size_t r) -> std::size_t {
+        if (key.ends_with("_null") && !valid[r]) {
+            return 1000;
+        }
+        if (key.starts_with("flag")) {
+            return group[r] % 2;
+        }
+        return key.starts_with("cat") ? group[r] % 4 % 3 : group[r];
+    };
+    const std::vector<std::vector<std::string>> bys = {
+        {"num"},       {"wide"},        {"wide_null"},
+        {"ts"},        {"day"},         {"flag"},
+        {"text"},      {"level"},       {"cat"},
+        {"num_null"},  {"ts_null"},     {"day_null"},
+        {"flag_null"}, {"text_null"},   {"level_null"},
+        {"cat_null"},  {"cat", "flag"}, {"text_null", "flag"}};
+    for (const auto& by : bys) {
+        const auto same = [&](std::size_t a, std::size_t b) {
+            return std::ranges::all_of(
+                by, [&](const auto& key) { return group_of(key, a) == group_of(key, b); });
+        };
+        std::vector<bool> same_group;
+        same_group.reserve(kRows * kRows);
+        for (std::size_t r = 0; r < kRows; ++r) {
+            for (std::size_t o = 0; o < kRows; ++o) {
+                same_group.push_back(same(o, r));
+            }
+        }
+        std::string keys;
+        for (const auto& key : by) {
+            keys += (keys.empty() ? "" : ", ") + key;
+        }
+        for (const std::string_view order : {"x", "name", "[name, x desc]"}) {
+            const auto before = [&](std::size_t a, std::size_t b) {
+                if (order == "x") {
+                    return value[a] < value[b];
+                }
+                if (order == "name" || name_value[a] != name_value[b]) {
+                    return name_value[a] < name_value[b];
+                }
+                return value[a] > value[b];
+            };
+            std::vector<std::int64_t> want(kRows, 1);
+            std::vector<std::int64_t> size(kRows, 0);
+            for (std::size_t r = 0; r < kRows; ++r) {
+                for (std::size_t o = 0; o < kRows; ++o) {
+                    if (same_group[(r * kRows) + o]) {
+                        ++size[r];
+                        want[r] += before(o, r) ? 1 : 0;
+                    }
+                }
+            }
+            const std::string rank = order.starts_with("[")
+                                         ? "rank(order { name asc, x desc }, method = min)"
+                                         : "rank(" + std::string(order) + ", method = min)";
+            const std::string source = "t[update { r = " + rank + ", s = " + rank +
+                                       " / count(), n = count() }, by { " + keys + " }];";
+            CAPTURE(source);
+            auto ir = require_ir(source.c_str());
+            for (const std::size_t threads : {1U, 5U}) {
+                CAPTURE(threads);
+                runtime::ExecutionContext exec;
+                exec.parallel_threads = threads;
+                exec.parallel_min_rows = 0;
+                exec.operator_grain_policy.update_bucket_rows = 1;
+                const auto out = runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, exec);
+                REQUIRE(out.has_value());
+                const auto& ranks = std::get<Column<std::int64_t>>(*out->find("r"));
+                const auto& shares = std::get<Column<double>>(*out->find("s"));
+                const auto& counts = std::get<Column<std::int64_t>>(*out->find("n"));
+                std::size_t wrong = 0;
+                for (std::size_t r = 0; r < kRows; ++r) {
+                    const bool right =
+                        ranks[r] == want[r] && counts[r] == size[r] &&
+                        shares[r] == static_cast<double>(want[r]) / static_cast<double>(size[r]);
+                    wrong += right ? 0U : 1U;
+                }
+                CHECK(wrong == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("rank: a rank written over its group key leaves the groups as they were",
+          "[rank][update]") {
+    runtime::Table t;
+    t.add_column("g", Column<std::int64_t>{1, 1, 2, 2});
+    t.add_column("x", Column<double>{4.0, 3.0, 2.0, 1.0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    auto ir =
+        require_ir("t[update { g = rank(x, method = min), b = rank(x, method = min) }, by { g }];");
+    const auto out = runtime::interpret(*ir, registry);
+    REQUIRE(out.has_value());
+    for (const char* name : {"g", "b"}) {
+        CAPTURE(name);
+        const auto& ranks = std::get<Column<std::int64_t>>(*out->find(name));
+        CHECK(std::vector<std::int64_t>(ranks.begin(), ranks.end()) ==
+              std::vector<std::int64_t>{2, 1, 2, 1});
+    }
+}
+
+TEST_CASE("rank: a nullable key ranks as counted by hand", "[rank][nulls][parallel]") {
+    constexpr std::size_t kRows = 1200;
+    std::vector<std::optional<double>> key(kRows);
+    std::vector<std::size_t> group(kRows);
+    Column<double> x;
+    Column<std::int64_t> n;
+    Column<std::int64_t> g;
+    runtime::ValidityBitmap valid(kRows, true);
+    for (std::size_t r = 0; r < kRows; ++r) {
+        // Group 6 holds nothing but nulls; the cells below them vary.
+        group[r] = (r * 7) % 13;
+        const double v = static_cast<double>((r * 37) % 41) - 20.0;
+        if (r % 5 == 3 || group[r] == 6) {
+            valid.set(r, false);
+        } else {
+            key[r] = v;
+        }
+        x.push_back(v);
+        n.push_back(static_cast<std::int64_t>(v));
+        g.push_back(static_cast<std::int64_t>(group[r]));
+    }
+    runtime::Table t;
+    t.add_column("x", std::move(x), valid);
+    t.add_column("n", std::move(n), valid);
+    t.add_column("g", std::move(g));
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+
+    // The rank of row r among its peers, from its definition; nullopt is null.
+    const auto expected = [&](std::size_t r, std::string_view method, std::string_view na, bool asc,
+                              bool grouped) -> std::optional<double> {
+        if (!key[r].has_value() && na == "keep") {
+            return std::nullopt;
+        }
+        // -1, 0 or 1 as row a's key comes before, with or after row b's.
+        const auto order = [&](std::size_t a, std::size_t b) -> int {
+            if (!key[a].has_value() || !key[b].has_value()) {
+                const int nulls =
+                    static_cast<int>(!key[a].has_value()) - static_cast<int>(!key[b].has_value());
+                return na == "top" ? -nulls : nulls;
+            }
+            const int cmp = (*key[a] > *key[b]) - (*key[a] < *key[b]);
+            return asc ? cmp : -cmp;
+        };
+        std::size_t before = 0;
+        std::size_t ties = 0;
+        std::size_t earlier_ties = 0;
+        std::set<std::optional<double>> distinct_before;
+        for (std::size_t o = 0; o < kRows; ++o) {
+            if (grouped && group[o] != group[r]) {
+                continue;
+            }
+            const int cmp = order(o, r);
+            if (cmp < 0) {
+                ++before;
+                distinct_before.insert(key[o]);
+            } else if (cmp == 0) {
+                ++ties;
+                earlier_ties += static_cast<std::size_t>(o < r);
+            }
+        }
+        if (method == "dense") {
+            return static_cast<double>(distinct_before.size() + 1);
+        }
+        if (method == "min") {
+            return static_cast<double>(before + 1);
+        }
+        if (method == "max") {
+            return static_cast<double>(before + ties);
+        }
+        if (method == "first") {
+            return static_cast<double>(before + earlier_ties + 1);
+        }
+        return static_cast<double>(before) + (static_cast<double>(ties + 1) / 2.0);
+    };
+
+    for (const std::string_view method : {"dense", "min", "max", "average", "first"}) {
+        for (const std::string_view na : {"keep", "top", "bottom"}) {
+            for (const bool asc : {true, false}) {
+                for (const bool grouped : {false, true}) {
+                    std::vector<std::optional<double>> want(kRows);
+                    for (std::size_t r = 0; r < kRows; ++r) {
+                        want[r] = expected(r, method, na, asc, grouped);
+                    }
+                    for (const std::string_view column : {"x", "n"}) {
+                        const std::string source = "t[update { rk = rank(" + std::string(column) +
+                                                   ", method = " + std::string(method) +
+                                                   ", na_option = " + std::string(na) +
+                                                   ", ascending = " + (asc ? "true" : "false") +
+                                                   ") }" + (grouped ? ", by g" : "") + "];";
+                        auto ir = require_ir(source.c_str());
+                        for (const std::size_t threads : {1U, 5U}) {
+                            CAPTURE(source, threads);
+                            runtime::ExecutionContext exec;
+                            exec.parallel_threads = threads;
+                            exec.parallel_min_rows = 0;
+                            auto out =
+                                runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, exec);
+                            REQUIRE(out.has_value());
+                            const auto* entry = out->find_entry("rk");
+                            REQUIRE(entry != nullptr);
+                            std::vector<std::optional<double>> got(kRows);
+                            for (std::size_t r = 0; r < kRows; ++r) {
+                                if (entry->validity.has_value() && !(*entry->validity)[r]) {
+                                    continue;
+                                }
+                                if (const auto* i =
+                                        std::get_if<Column<std::int64_t>>(entry->column.get())) {
+                                    got[r] = static_cast<double>((*i)[r]);
+                                } else {
+                                    got[r] = std::get<Column<double>>(*entry->column)[r];
+                                }
+                            }
+                            CHECK(got == want);
+                        }
+                    }
+                }
+            }
         }
     }
 }

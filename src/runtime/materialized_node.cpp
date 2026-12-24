@@ -247,29 +247,6 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                                             exec);
             }
             if (!update.group_by().empty()) {
-                const bool all_rank = std::all_of(
-                    update.fields().begin(), update.fields().end(), [](const ir::FieldSpec& f) {
-                        return std::holds_alternative<ir::RankExpr>(f.expr.node);
-                    });
-                // Pure-rank grouped update has a fast path: rank only needs
-                // group keys + ordering, so it skips the gather/scatter dance.
-                if (all_rank && update.tuple_fields().empty()) {
-                    Table result = std::move(child.value());
-                    for (const auto& field : update.fields()) {
-                        const auto* rank = std::get_if<ir::RankExpr>(&field.expr.node);
-                        auto res = evaluate_rank_column(result, *rank, update.group_by(), exec);
-                        if (!res) {
-                            return std::unexpected(res.error());
-                        }
-                        if (res->validity.has_value()) {
-                            result.add_column(field.alias, std::move(res->column),
-                                              std::move(*res->validity));
-                        } else {
-                            result.add_column(field.alias, std::move(res->column));
-                        }
-                    }
-                    return result;
-                }
                 if (!update.tuple_fields().empty()) {
                     return std::unexpected(
                         "update + by: tuple-bound fields are not yet supported in grouped updates");

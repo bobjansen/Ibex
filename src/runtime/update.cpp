@@ -3506,7 +3506,8 @@ auto try_native_grouped_ordered_field(const Table& input, const std::vector<ir::
 /// materialized update into one group pass per field.
 [[nodiscard]] auto is_grouped_direct_field_candidate(const Table& input, const ir::FieldSpec& field)
     -> bool {
-    if (ir::evaluation_needs(field.expr).row_local()) {
+    if (ir::evaluation_needs(field.expr).row_local() ||
+        std::holds_alternative<ir::RankExpr>(field.expr.node)) {
         return true;
     }
     // A field mixing group state into row-local terms is admitted on exactly
@@ -6564,6 +6565,17 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
                                  std::move(*result->validity));
             else
                 input.add_column(field.alias, std::move(result->column));
+            apply_table_properties(input, derive_grouped_update_properties(input, fields));
+            return input;
+        }
+    }
+    if (fields.size() == 1) {
+        if (const auto* rank = std::get_if<ir::RankExpr>(&fields.front().expr.node)) {
+            auto ranked = evaluate_rank_column(input, *rank, group_by, exec, &grouped);
+            if (!ranked.has_value()) {
+                return std::unexpected(std::move(ranked.error()));
+            }
+            add_computed_column(input, fields.front().alias, std::move(*ranked));
             apply_table_properties(input, derive_grouped_update_properties(input, fields));
             return input;
         }

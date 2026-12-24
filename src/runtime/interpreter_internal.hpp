@@ -2630,9 +2630,12 @@ struct FieldedUpdate {
                                         const ScalarRegistry* scalars,
                                         const ExternRegistry* externs, const ExecutionContext& exec)
     -> std::expected<FieldedUpdate, std::string>;
+/// `grouping` is the grouping to rank within when the caller has decided it
+/// already; `group_by` is then not read.
 [[nodiscard]] auto evaluate_rank_column(const Table& input, const ir::RankExpr& rank,
                                         const std::vector<ir::ColumnRef>& group_by,
-                                        const ExecutionContext& exec)
+                                        const ExecutionContext& exec,
+                                        const GroupedRowPlan* grouping = nullptr)
     -> std::expected<ComputedColumn, std::string>;
 [[nodiscard]] auto compare_scalar_for_order(const ScalarValue& lhs, const ScalarValue& rhs) -> int;
 [[nodiscard]] auto invoke_extern_call(const ir::ExternCallNode& ec, const ScalarRegistry* scalars,

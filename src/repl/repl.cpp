@@ -176,6 +176,9 @@ class LazyTableRegistry : public robin_hood::unordered_map<std::string, runtime:
     /// observed schema so that the no-answer check rests on it and not on the
     /// data (`ir::SchemaInfo::declared`).
     robin_hood::unordered_map<std::string, std::shared_ptr<const ir::SchemaInfo>> declared;
+    /// The `__let` aliases bound, in whichever registry, so that ending a
+    /// statement need not look through every table for them.
+    std::vector<std::string> aliases;
 };
 
 /// Hidden names a plan binding's captured tables and sources live under.
@@ -266,23 +269,19 @@ void rename_scans(ir::NodePtr& node, const std::map<std::string, std::string>& t
 /// statement reuse those columns, then release them like any other scan.
 void end_statement(runtime::TableRegistry& tables, LazyTableRegistry& lazy_tables,
                    const runtime::LazyTablePtr& newly_bound = {}) {
-    std::set<std::string> scanned;
-    for (const auto& [name, binding] : lazy_tables.plans) {
-        collect_scan_names(*binding.plan, scanned);
-    }
-    for (auto it = tables.begin(); it != tables.end();) {
-        it = is_plan_alias(it->first) && !scanned.contains(it->first) ? tables.erase(it)
-                                                                      : std::next(it);
-    }
-    for (auto it = lazy_tables.begin(); it != lazy_tables.end();) {
-        it = is_plan_alias(it->first) && !scanned.contains(it->first)
-                 ? lazy_tables.LazyTableRegistry::Sources::erase(it)
-                 : std::next(it);
-    }
-    for (auto it = lazy_tables.declared.begin(); it != lazy_tables.declared.end();) {
-        it = is_plan_alias(it->first) && !scanned.contains(it->first)
-                 ? lazy_tables.declared.erase(it)
-                 : std::next(it);
+    if (!lazy_tables.aliases.empty()) {
+        std::set<std::string> scanned;
+        for (const auto& [name, binding] : lazy_tables.plans) {
+            collect_scan_names(*binding.plan, scanned);
+        }
+        std::erase_if(lazy_tables.aliases, [&](const std::string& alias) {
+            if (scanned.contains(alias)) {
+                return false;
+            }
+            tables.erase(alias);
+            lazy_tables.erase(alias);
+            return true;
+        });
     }
     for (const auto& [name, lazy] : lazy_tables) {
         if (lazy != newly_bound) {
@@ -3521,6 +3520,50 @@ auto eval_scalar_on_runtime(parser::Expr& expr, runtime::TableRegistry& tables,
     return std::get<runtime::ScalarValue>(std::move(*value));
 }
 
+/// The tables, sources and plans that evaluating one expression can read.
+struct BindingsInReach {
+    runtime::TableRegistry tables;
+    LazyTableRegistry lazy_tables;
+};
+
+/// The bindings `expr` mentions, and what the plans among them scan. A session
+/// can hold thousands of tables, and describing or copying them all would make
+/// every statement cost more the more it holds.
+///
+/// Every binding, when `expr` calls a function of the user's: its body may name
+/// any of them.
+auto bindings_in_reach(const parser::Expr& expr, const runtime::TableRegistry& tables,
+                       const LazyTableRegistry& lazy_tables, const FunctionRegistry& functions)
+    -> BindingsInReach {
+    const auto names = parser::mentioned_names(expr);
+    if (std::ranges::any_of(names,
+                            [&](const std::string& name) { return functions.contains(name); })) {
+        return {.tables = tables, .lazy_tables = lazy_tables};
+    }
+    BindingsInReach reach;
+    const auto add = [&](const std::string& name) {
+        if (const auto it = tables.find(name); it != tables.end()) {
+            reach.tables.insert_or_assign(name, it->second);
+        }
+        if (const auto it = lazy_tables.find(name); it != lazy_tables.end()) {
+            reach.lazy_tables.insert_or_assign(name, it->second);
+        }
+        if (const auto it = lazy_tables.declared.find(name); it != lazy_tables.declared.end()) {
+            reach.lazy_tables.declared.insert_or_assign(name, it->second);
+        }
+    };
+    for (const auto& name : names) {
+        add(name);
+        if (const auto it = lazy_tables.plans.find(name); it != lazy_tables.plans.end()) {
+            reach.lazy_tables.plans.insert_or_assign(name, it->second);
+            std::set<std::string> scanned;
+            collect_scan_names(*it->second.plan, scanned);
+            std::ranges::for_each(scanned, add);
+        }
+    }
+    return reach;
+}
+
 auto build_lower_context(const runtime::TableRegistry& tables, const LazyTableRegistry& lazy_tables,
                          const runtime::ScalarRegistry& scalars, const ColumnRegistry& columns,
                          const ModelRegistry& models, const FunctionRegistry& functions,
@@ -3541,8 +3584,10 @@ auto eval_scalar_reads(parser::Expr& expr, runtime::TableRegistry& tables,
                        const ExternDeclRegistry& extern_decls,
                        const runtime::ExternRegistry& externs)
     -> std::expected<runtime::ScalarValue, std::string> {
-    parser::LowerContext context = build_lower_context(
-        tables, lazy_tables, scalars, columns, models, functions, compile_time_lists, extern_decls);
+    const auto reach = bindings_in_reach(expr, tables, lazy_tables, functions);
+    parser::LowerContext context =
+        build_lower_context(reach.tables, reach.lazy_tables, scalars, columns, models, functions,
+                            compile_time_lists, extern_decls);
     int counter = 0;
     auto lowered = parser::lower_scalar_reads(expr, context, counter);
     if (!lowered.has_value()) {
@@ -4286,8 +4331,10 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
                                    " (available: " + format_table_names(tables, lazy_tables) + ")");
         }
     }
-    parser::LowerContext context = build_lower_context(
-        tables, lazy_tables, scalars, columns, models, functions, compile_time_lists, extern_decls);
+    const auto reach = bindings_in_reach(expr, tables, lazy_tables, functions);
+    parser::LowerContext context =
+        build_lower_context(reach.tables, reach.lazy_tables, scalars, columns, models, functions,
+                            compile_time_lists, extern_decls);
     auto lowered = parser::lower_expr(expr, context);
     if (!lowered) {
         return std::unexpected(lowered.error().message);
@@ -4343,7 +4390,7 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
     // keep their poison up to there when nothing between reads it.
     // A `let` may have bound a poisoned table: the scans of it pass its
     // poison on to the fields and operators that carry it.
-    const ir::SourcePoison poisoned_sources = source_poison(*lowered.value(), tables);
+    const ir::SourcePoison poisoned_sources = source_poison(*lowered.value(), reach.tables);
     ir::mark_poison_carrying(*lowered.value(), &poisoned_sources);
     const bool keep_poison = let_value_keeping_poison() == &expr;
 
@@ -4368,8 +4415,9 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
             sink.used = true;
             chunk_sink = sink.sink;
         }
-        return optimize_and_execute_plan(std::move(*lowered), tables, lazy_callees, externs,
-                                         scalars, false, lazy_tables, chunk_sink, keep_poison);
+        return optimize_and_execute_plan(std::move(*lowered), reach.tables, lazy_callees, externs,
+                                         scalars, false, reach.lazy_tables, chunk_sink,
+                                         keep_poison);
     }
 
     // Projection pushdown. Ask the plan which columns it actually reads from
@@ -4388,20 +4436,21 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
     runtime::configure_parallel_from_env(exec);
     exec.collect_poison = !keep_poison;
 
-    const runtime::TableRegistry* eval_tables = &tables;
+    const runtime::TableRegistry* eval_tables = &reach.tables;
     runtime::TableRegistry projected;
-    auto narrowed = detail::narrow_demanded_tables(ir::required_columns(*lowered.value()), tables);
+    auto narrowed =
+        detail::narrow_demanded_tables(ir::required_columns(*lowered.value()), reach.tables);
     if (!narrowed.empty()) {
-        projected = tables;
+        projected = reach.tables;
         for (auto& [name, table] : narrowed) {
             projected.insert_or_assign(name, std::move(table));
         }
         eval_tables = &projected;
     }
-    if (!lazy_tables.empty()) {
+    if (!reach.lazy_tables.empty()) {
         const auto resolve_lazy = [&](const std::string& name) -> runtime::LazyTable* {
-            const auto it = lazy_tables.find(name);
-            return it == lazy_tables.end() ? nullptr : it->second.get();
+            const auto it = reach.lazy_tables.find(name);
+            return it == reach.lazy_tables.end() ? nullptr : it->second.get();
         };
 
         // Same as the whole-script driver: prove the ascriptions and joins
@@ -4416,7 +4465,7 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
             lowered.value(),
             [&](const std::string& name) { return resolve_lazy(name) != nullptr; });
         if (eval_tables != &projected) {
-            projected = tables;
+            projected = reach.tables;
         }
         if (auto ok = decode_demanded_lazy_sources(ir::required_columns(*lowered.value()), absorbed,
                                                    resolve_lazy, exec, &scalars, projected,
@@ -4572,8 +4621,9 @@ auto stated_let_schema(const parser::Expr& value, const std::optional<parser::Ty
                        const CompileTimeListRegistry& compile_time_lists,
                        const ExternDeclRegistry& extern_decls)
     -> std::shared_ptr<const ir::SchemaInfo> {
-    auto context = build_lower_context(tables, lazy_tables, scalars, columns, models, functions,
-                                       compile_time_lists, extern_decls);
+    const auto reach = bindings_in_reach(value, tables, lazy_tables, functions);
+    auto context = build_lower_context(reach.tables, reach.lazy_tables, scalars, columns, models,
+                                       functions, compile_time_lists, extern_decls);
     std::shared_ptr<const ir::SchemaInfo> stated;
     if (auto lowered = parser::lower_expr(value, context); lowered.has_value()) {
         stated = stated_plan_schema(*lowered.value(), context.source_schemas);
@@ -4627,6 +4677,7 @@ void bind_table_let(const std::string& name, runtime::Table table, runtime::Tabl
         lazy_tables.declared.insert_or_assign(alias, std::move(declared));
     }
     tables.insert_or_assign(alias, std::move(table));
+    lazy_tables.aliases.push_back(alias);
     lazy_tables.plans.insert_or_assign(
         name, PlanBinding{.plan = std::make_shared<const ir::ScanNode>(ir::NodeId{0}, alias),
                           .schema = std::move(schema)});
@@ -4684,8 +4735,10 @@ auto try_bind_plan_let(const parser::LetStmt& let, runtime::TableRegistry& table
     if (!table_positions_are_plans(value)) {
         return std::nullopt;
     }
-    parser::LowerContext context = build_lower_context(
-        tables, lazy_tables, scalars, columns, models, functions, compile_time_lists, extern_decls);
+    const auto reach = bindings_in_reach(value, tables, lazy_tables, functions);
+    parser::LowerContext context =
+        build_lower_context(reach.tables, reach.lazy_tables, scalars, columns, models, functions,
+                            compile_time_lists, extern_decls);
     auto lowered = parser::lower_expr(value, context);
     if (!lowered.has_value()) {
         return std::nullopt;
@@ -4744,6 +4797,9 @@ auto try_bind_plan_let(const parser::LetStmt& let, runtime::TableRegistry& table
         schema.set_declared(stated_plan_schema(*plan, context.source_schemas));
     }
     rename_scans(plan, aliases);
+    for (const auto& [name, alias] : aliases) {
+        lazy_tables.aliases.push_back(alias);
+    }
     for (auto& [alias, table] : captured_tables) {
         tables.insert_or_assign(alias, std::move(table));
     }
@@ -5001,8 +5057,10 @@ auto try_bind_ascribed_lazy_source(parser::Expr& expr, runtime::TableRegistry& t
         return std::nullopt;  // not a lazy source
     }
     const std::string& temp = rewrites.temp_names.front();
-    parser::LowerContext context = build_lower_context(
-        tables, lazy_tables, scalars, columns, models, functions, compile_time_lists, extern_decls);
+    const auto reach = bindings_in_reach(expr, tables, lazy_tables, functions);
+    parser::LowerContext context =
+        build_lower_context(reach.tables, reach.lazy_tables, scalars, columns, models, functions,
+                            compile_time_lists, extern_decls);
     auto lowered = parser::lower_expr(expr, context);
     if (!lowered) {
         return std::nullopt;  // the eager path reports it
@@ -7706,8 +7764,10 @@ void print_physical_explain(const parser::Expr& expr, const runtime::TableRegist
                             const CompileTimeListRegistry& compile_time_lists,
                             const ExternDeclRegistry& extern_decls,
                             const runtime::ExternRegistry& externs) {
-    parser::LowerContext context = build_lower_context(
-        tables, lazy_tables, scalars, columns, models, functions, compile_time_lists, extern_decls);
+    const auto reach = bindings_in_reach(expr, tables, lazy_tables, functions);
+    parser::LowerContext context =
+        build_lower_context(reach.tables, reach.lazy_tables, scalars, columns, models, functions,
+                            compile_time_lists, extern_decls);
 
     auto lowered = parser::lower_expr(expr, context);
     if (!lowered.has_value()) {
@@ -8901,8 +8961,10 @@ auto ReplSession::infer_schema(std::string_view expression, const runtime::Scala
     if (statement == nullptr || statement->expr == nullptr) {
         return std::nullopt;
     }
+    const auto reach =
+        bindings_in_reach(*statement->expr, impl_->tables, impl_->lazy_tables, impl_->functions);
     parser::LowerContext context = build_lower_context(
-        impl_->tables, impl_->lazy_tables, impl_->scalars, impl_->columns, impl_->models,
+        reach.tables, reach.lazy_tables, impl_->scalars, impl_->columns, impl_->models,
         impl_->functions, impl_->compile_time_lists, impl_->extern_decls);
     for (const auto& [name, value] : scalars) {
         context.lexical_names.insert(name);

@@ -195,6 +195,11 @@ using CallPredicate = std::function<bool(std::string_view)>;
 [[nodiscard]] auto clause_contains_call_if(const Clause& clause, const CallPredicate& matches)
     -> bool;
 
+/// Every name written anywhere in `expr`: identifiers, whatever they turn out
+/// to name, map sources and callees. What lowering `expr` can look up, except
+/// what the bodies of the functions it calls name.
+[[nodiscard]] auto mentioned_names(const Expr& expr) -> robin_hood::unordered_set<std::string>;
+
 using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 
 /// True when a call to table function `fn` has to run statement by statement

@@ -4758,6 +4758,59 @@ TEST_CASE("ReplSession: infer_schema lowers against the session's bindings", "[r
     CHECK(computed->find("sum")->type == ibex::ir::ColumnType::Int64);
 }
 
+// A statement is lowered and run against the tables it can read, not all the
+// session holds. Each of these reads one it does not name in an obvious place.
+TEST_CASE("ReplSession: a statement reaches every table it reads", "[repl][session]") {
+    ibex::runtime::ExternRegistry registry;
+    ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+    REQUIRE(session
+                .execute("let t = Table { k = [1, 2, 3], v = [10, 20, 30] };"
+                         "let u = Table { k = [2, 3, 4], w = [5, 6, 7] };"
+                         "let one = Table { n = [2] };"
+                         "let extra = Table { a = [7, 8, 9] };"
+                         "let unread = Table { z = [0] };")
+                .ok);
+    REQUIRE(session.execute("let plan = t[filter k > 1]; let nested = plan[select { k }];").ok);
+    REQUIRE(session.execute("fn big() -> DataFrame { t[filter v > 10]; }").ok);
+
+    const auto rows_of = [&](const std::string& source) -> std::string {
+        INFO(source);
+        const auto result = session.execute(source);
+        INFO(result.error);
+        REQUIRE(result.ok);
+        REQUIRE(result.table.has_value());
+        std::string out;
+        for (const auto& entry : result.table->columns) {
+            out += entry.name + ":";
+            const auto* ints = std::get_if<ibex::Column<std::int64_t>>(&*entry.column);
+            REQUIRE(ints != nullptr);
+            for (const auto value : *ints) {
+                out += std::to_string(value) + ",";
+            }
+        }
+        return out;
+    };
+    CHECK(rows_of("t join u on k;") == "k:2,3,v:20,30,w:5,6,");
+    CHECK(rows_of("plan;") == "k:2,3,v:20,30,");
+    CHECK(rows_of("nested join u on k;") == "k:2,3,w:5,6,");
+    CHECK(rows_of("big();") == "k:2,3,v:20,30,");
+    CHECK(rows_of("big()[select { v }];") == "v:20,30,");
+    CHECK(rows_of("t[filter k == scalar(one[select { n = min(n) }])];") == "k:2,v:20,");
+    CHECK(rows_of("t[where k > 1 update { (v) = extra }];") == "k:1,2,3,v:10,8,9,");
+    CHECK(rows_of("t[update = extra];") == "k:1,2,3,v:10,20,30,a:7,8,9,");
+    CHECK(rows_of("t[update { (b) = extra }];") == "k:1,2,3,v:10,20,30,b:7,8,9,");
+    // The plan reads the table it was made from, whatever the name now holds.
+    REQUIRE(session.execute("let t = Table { k = [9], v = [90] };").ok);
+    CHECK(rows_of("nested;") == "k:2,3,");
+    REQUIRE(session.execute("let plan = 0;").ok);
+    CHECK(rows_of("nested;") == "k:2,3,");
+
+    const auto unknown = session.execute("missing[select { k }];");
+    REQUIRE_FALSE(unknown.ok);
+    CHECK_THAT(unknown.error, Catch::Matchers::ContainsSubstring("unknown table: missing") &&
+                                  Catch::Matchers::ContainsSubstring("unread"));
+}
+
 TEST_CASE("ReplSession: a call's own Series last as long as the call", "[repl][session]") {
     ibex::runtime::ExternRegistry registry;
     ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);

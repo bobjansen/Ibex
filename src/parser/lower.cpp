@@ -882,17 +882,26 @@ void for_each_row_child(E& expr, const Fn& fn) {
 
 }  // namespace
 
-auto contains_call_if(const Expr& expr, const CallPredicate& matches) -> bool {
+namespace {
+
+template <typename Match>
+auto any_in_clause(const Clause& clause, const Match& matches) -> bool;
+
+/// True when `matches` holds for `expr`, for an expression anywhere in it, or
+/// for a clause of a block anywhere in it. Visits every one until then.
+// NOLINTNEXTLINE(misc-no-recursion)
+template <typename Match>
+auto any_in_expr(const Expr& expr, const Match& matches) -> bool {
+    if (matches(expr)) {
+        return true;
+    }
     return std::visit(
         [&](const auto& node) -> bool {
             using T = std::decay_t<decltype(node)>;
             const auto in = [&](const ExprPtr& child) {
-                return child != nullptr && contains_call_if(*child, matches);
+                return child != nullptr && any_in_expr(*child, matches);
             };
             if constexpr (std::is_same_v<T, CallExpr>) {
-                if (matches(node.callee)) {
-                    return true;
-                }
                 return std::ranges::any_of(node.args, in) ||
                        std::ranges::any_of(node.named_args,
                                            [&](const NamedArg& a) { return in(a.value); });
@@ -918,7 +927,7 @@ auto contains_call_if(const Expr& expr, const CallPredicate& matches) -> bool {
                                            [&](const TableColumnDef& c) { return in(c.expr); });
             } else if constexpr (std::is_same_v<T, BlockExpr>) {
                 return in(node.base) || std::ranges::any_of(node.clauses, [&](const Clause& c) {
-                           return clause_contains_call_if(c, matches);
+                           return any_in_clause(c, matches);
                        });
             } else if constexpr (std::is_same_v<T, JoinExpr>) {
                 return in(node.left) || in(node.right) ||
@@ -926,7 +935,7 @@ auto contains_call_if(const Expr& expr, const CallPredicate& matches) -> bool {
             } else if constexpr (std::is_same_v<T, StreamExpr>) {
                 return in(node.source) || std::ranges::any_of(node.sink_args, in) ||
                        std::ranges::any_of(node.transform, [&](const Clause& c) {
-                           return clause_contains_call_if(c, matches);
+                           return any_in_clause(c, matches);
                        });
             } else {
                 return false;  // IdentifierExpr, LiteralExpr
@@ -935,12 +944,17 @@ auto contains_call_if(const Expr& expr, const CallPredicate& matches) -> bool {
         expr.node);
 }
 
-auto clause_contains_call_if(const Clause& clause, const CallPredicate& matches) -> bool {
+// NOLINTNEXTLINE(misc-no-recursion)
+template <typename Match>
+auto any_in_clause(const Clause& clause, const Match& matches) -> bool {
+    if (matches(clause)) {
+        return true;
+    }
     return std::visit(
         [&](const auto& c) -> bool {
             using T = std::decay_t<decltype(c)>;
             const auto in = [&](const ExprPtr& expr) {
-                return expr != nullptr && contains_call_if(*expr, matches);
+                return expr != nullptr && any_in_expr(*expr, matches);
             };
             const auto in_fields = [&](const std::vector<Field>& fields) {
                 return std::ranges::any_of(fields, [&](const Field& f) { return in(f.expr); });
@@ -956,10 +970,15 @@ auto clause_contains_call_if(const Clause& clause, const CallPredicate& matches)
                 return in(c.predicate);
             } else if constexpr (std::is_same_v<T, SelectClause> ||
                                  std::is_same_v<T, UpdateClause>) {
+                if constexpr (std::is_same_v<T, UpdateClause>) {
+                    if (in(c.merge_expr) || in(c.guard)) {
+                        return true;
+                    }
+                }
                 return in_fields(c.fields) || in_tuple_fields(c.tuple_fields) ||
                        in_map_fields(c.map_fields);
             } else if constexpr (std::is_same_v<T, DistinctClause> ||
-                                 std::is_same_v<T, RenameClause>) {
+                                 std::is_same_v<T, RenameClause> || std::is_same_v<T, MapClause>) {
                 return in_fields(c.fields);
             } else if constexpr (std::is_same_v<T, ByClause>) {
                 return in_fields(c.keys);
@@ -975,6 +994,63 @@ auto clause_contains_call_if(const Clause& clause, const CallPredicate& matches)
             }
         },
         clause);
+}
+
+struct MatchCall {
+    const CallPredicate* matches;
+
+    auto operator()(const Expr& expr) const -> bool {
+        const auto* call = std::get_if<CallExpr>(&expr.node);
+        return call != nullptr && (*matches)(call->callee);
+    }
+    auto operator()(const Clause& /*clause*/) const -> bool { return false; }
+};
+
+/// Matches nothing, so that the walk visits everything.
+struct CollectNames {
+    robin_hood::unordered_set<std::string>* names;
+
+    auto operator()(const Expr& expr) const -> bool {
+        if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
+            names->insert(ident->name);
+        } else if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
+            names->insert(call->callee);
+        } else if (const auto* stream = std::get_if<StreamExpr>(&expr.node)) {
+            names->insert(stream->sink_callee);
+        }
+        return false;
+    }
+    auto operator()(const Clause& clause) const -> bool {
+        const auto add_sources = [&](const std::vector<MapField>& fields) {
+            for (const auto& field : fields) {
+                for (const auto& binding : field.bindings) {
+                    names->insert(binding.source_name);
+                }
+            }
+        };
+        if (const auto* select = std::get_if<SelectClause>(&clause)) {
+            add_sources(select->map_fields);
+        } else if (const auto* update = std::get_if<UpdateClause>(&clause)) {
+            add_sources(update->map_fields);
+        }
+        return false;
+    }
+};
+
+}  // namespace
+
+auto contains_call_if(const Expr& expr, const CallPredicate& matches) -> bool {
+    return any_in_expr(expr, MatchCall{&matches});
+}
+
+auto clause_contains_call_if(const Clause& clause, const CallPredicate& matches) -> bool {
+    return any_in_clause(clause, MatchCall{&matches});
+}
+
+auto mentioned_names(const Expr& expr) -> robin_hood::unordered_set<std::string> {
+    robin_hood::unordered_set<std::string> names;
+    static_cast<void>(any_in_expr(expr, CollectNames{&names}));
+    return names;
 }
 
 namespace {

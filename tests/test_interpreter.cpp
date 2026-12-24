@@ -12710,6 +12710,113 @@ TEST_CASE("grouped ordered fixed-width kernels own state per CSR group",
 // A single Categorical group key skips hashing entirely: its codes are dense,
 // so each CODE resolves to a group id once. Two things that path must not get
 // wrong, neither of which the happy case exercises.
+TEST_CASE("grouped update: several group keys number each key once", "[update][groupby]") {
+    // Keys of every type, some null, against groups found by comparing the
+    // cells one by one. The Categorical has one text under two codes; the
+    // payload under a null differs from row to row; `wide` spreads its values
+    // too far for a table of them; `one` splits nothing. A Float64 key takes
+    // the general path, where -0.0 and 0.0 are one group and so are NaNs.
+    constexpr std::size_t kRows = 4'000;
+    std::vector<std::vector<std::string>> cells(kRows);
+    Column<Categorical>::codes_storage codes;
+    Column<std::string> text;
+    Column<std::int64_t> wide;
+    Column<std::int64_t> small;
+    Column<Date> day;
+    Column<bool> flag;
+    Column<double> real;
+    Column<std::int64_t> one;
+    Column<std::int64_t> v;
+    std::vector<bool> small_valid;
+    std::vector<bool> cat_valid;
+    const std::vector<std::string> dictionary{"a", "b", "a", "c"};
+    const std::vector<double> reals{0.0, -0.0, std::numeric_limits<double>::quiet_NaN(), 1.5};
+    for (std::size_t row = 0; row < kRows; ++row) {
+        // Runs of equal keys, then keys that change from row to row.
+        const std::size_t at = row < kRows / 2 ? row / 40 : (row * 7'919) % 1'009;
+        cat_valid.push_back(at % 6 != 5);
+        codes.push_back(
+            static_cast<Column<Categorical>::code_type>(cat_valid.back() ? at % 4 : row % 4));
+        text.push_back("t" + std::to_string(at % 5));
+        wide.push_back(static_cast<std::int64_t>(at % 3) * 4'000'000'000'000'000'000 -
+                       4'000'000'000'000'000'000);
+        small_valid.push_back(at % 7 != 6);
+        small.push_back(static_cast<std::int64_t>(small_valid.back() ? at % 7 : row));
+        day.push_back(Date{static_cast<std::int32_t>(at % 4) - 2});
+        flag.push_back(at % 2 == 0);
+        real.push_back(reals[at % 4]);
+        one.push_back(42);
+        v.push_back(static_cast<std::int64_t>(row));
+        cells[row] = {cat_valid.back() ? dictionary[at % 4] : "null",
+                      std::to_string(at % 5),
+                      std::to_string(at % 3),
+                      small_valid.back() ? std::to_string(at % 7) : "null",
+                      std::to_string(at % 4),
+                      std::to_string(at % 2),
+                      at % 4 < 2 ? "0" : std::to_string(at % 4),
+                      "42"};
+    }
+    runtime::Table table;
+    table.add_column("cat", Column<Categorical>(dictionary, std::move(codes)), cat_valid);
+    table.add_column("text", std::move(text));
+    table.add_column("wide", std::move(wide));
+    table.add_column("small", std::move(small), small_valid);
+    table.add_column("day", std::move(day));
+    table.add_column("flag", std::move(flag));
+    table.add_column("real", std::move(real));
+    table.add_column("one", std::move(one));
+    table.add_column("v", std::move(v));
+    const std::vector<std::string> names{"cat", "text", "wide", "small",
+                                         "day", "flag", "real", "one"};
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(table));
+    for (const std::vector<std::size_t>& keys :
+         std::vector<std::vector<std::size_t>>{{0, 4},
+                                               {4, 0},
+                                               {1, 3},
+                                               {2, 5},
+                                               {7, 0},
+                                               {0, 7},
+                                               {0, 3, 1},
+                                               {3, 2, 5, 4},
+                                               {0, 6},
+                                               {6, 3},
+                                               {0, 1, 2, 3, 4, 5, 7}}) {
+        std::string by;
+        for (const std::size_t key : keys) {
+            by += (by.empty() ? "" : ", ") + names[key];
+        }
+        INFO("by " << by);
+        std::map<std::vector<std::string>, std::pair<std::int64_t, std::int64_t>> last_of;
+        std::vector<std::int64_t> previous(kRows, -1);
+        std::vector<std::int64_t> place(kRows);
+        for (std::size_t row = 0; row < kRows; ++row) {
+            std::vector<std::string> key;
+            for (const std::size_t k : keys) {
+                key.push_back(cells[row][k]);
+            }
+            auto& [last, count] = last_of.try_emplace(key, -1, 0).first->second;
+            previous[row] = std::exchange(last, static_cast<std::int64_t>(row));
+            place[row] = ++count;
+        }
+        const auto ir = require_ir(
+            ("t[update { p = lag(v, 1, default = -1), n = cumsum(1) }, by { " + by + " }];")
+                .c_str());
+        for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+            INFO("threads " << threads);
+            runtime::ExecutionContext exec;
+            exec.parallel_threads = threads;
+            exec.parallel_min_rows = 0;
+            const auto out = runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, exec);
+            REQUIRE(out.has_value());
+            const auto& p = std::get<Column<std::int64_t>>(*out->find("p"));
+            const auto& n = std::get<Column<std::int64_t>>(*out->find("n"));
+            CHECK(std::vector<std::int64_t>(p.begin(), p.end()) == previous);
+            CHECK(std::vector<std::int64_t>(n.begin(), n.end()) == place);
+        }
+    }
+}
+
 TEST_CASE("grouped update: categorical group key edge cases", "[update][groupby][categorical]") {
     SECTION("two codes for the same string are one group") {
         // Nothing forbids a dictionary carrying a value twice — a remap can

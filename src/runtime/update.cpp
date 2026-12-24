@@ -1681,6 +1681,327 @@ inline void clear_validity_bit(std::uint64_t* words, std::size_t bit) noexcept {
     return workers < 2 ? 0 : workers;
 }
 
+template <typename KeyValue>
+struct HashedKeyIndex {
+    using Value = KeyValue;
+    robin_hood::unordered_flat_map<Value, std::uint32_t> ids;
+
+    auto find_or_add(Value value, std::uint32_t next) -> std::uint32_t {
+        return ids.emplace(value, next).first->second;
+    }
+};
+
+/// For values that are all below a small bound: a table answers for a hash.
+struct CodeKeyIndex {
+    using Value = std::size_t;
+    std::vector<std::uint32_t> ids;
+
+    explicit CodeKeyIndex(std::size_t bound)
+        : ids(bound, std::numeric_limits<std::uint32_t>::max()) {}
+
+    auto find_or_add(std::size_t code, std::uint32_t next) -> std::uint32_t {
+        std::uint32_t& id = ids[code];
+        if (id == std::numeric_limits<std::uint32_t>::max()) {
+            id = next;
+        }
+        return id;
+    }
+};
+
+/// The distinct values one range of rows holds, in order of first appearance.
+template <typename Value>
+struct KeyRange {
+    static constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
+    std::vector<Value> met;  // the null group's entry is a placeholder
+    std::uint32_t null_id = kNone;
+    std::vector<std::uint32_t> global;
+};
+
+/// Runs `body(range, first_row, end_row)` for every range, each on a worker
+/// when there are several.
+template <typename Value, typename Body>
+void for_key_ranges(std::vector<KeyRange<Value>>& ranges, std::size_t rows, const Body& body) {
+    if (ranges.size() < 2) {
+        body(ranges[0], std::size_t{0}, rows);
+        return;
+    }
+    const std::size_t span = (rows + ranges.size() - 1) / ranges.size();
+    auto batch = process_worker_pool().submit(ranges.size(), [&](std::size_t w) {
+        const std::size_t lo = std::min(rows, w * span);
+        body(ranges[w], lo, std::min(rows, lo + span));
+    });
+    batch.wait();
+}
+
+/// Number the distinct values of one key column in order of first appearance,
+/// nulls as a value of their own, and return how many there are.
+///
+/// Each of `ranges` equal row ranges numbers the values it meets in an index of
+/// its own, a copy of `empty_index`; the ranges' lists are then merged in row
+/// order, which gives the serial numbering, and the rows renumbered. An index's
+/// `find_or_add(value, next)` returns the value's number, `next` if it is new.
+/// Values with equal `merge_key`s are one group.
+///
+/// Called with named function objects: MSVC 14.52 fails with an internal error
+/// on lambdas made inside a generic lambda here.
+template <typename Index, typename ValueAt, typename MergeKey>
+auto number_key_values(std::size_t rows, std::size_t ranges, const ValidityBitmap* validity,
+                       const ValueAt& value_at, const Index& empty_index, const MergeKey& merge_key,
+                       std::span<std::uint32_t> row_gid) -> std::size_t {
+    using Value = Index::Value;
+    using Range = KeyRange<Value>;
+    constexpr std::uint32_t kNone = Range::kNone;
+    if (rows == 0) {
+        return 0;
+    }
+    std::vector<Range> found(std::max<std::size_t>(ranges, 1));
+    for_key_ranges(found, rows, [&](Range& range, std::size_t lo, std::size_t hi) {
+        Index index = empty_index;
+        std::optional<Value> last;
+        std::uint32_t last_id = 0;
+        for (std::size_t r = lo; r < hi; ++r) {
+            const auto next = static_cast<std::uint32_t>(range.met.size());
+            if (validity != nullptr && !(*validity)[r]) {
+                if (range.null_id == kNone) {
+                    range.null_id = next;
+                    range.met.emplace_back();
+                }
+                row_gid[r] = range.null_id;
+                continue;
+            }
+            // Neighbouring rows often share a key.
+            if (const Value value = value_at(r); !last.has_value() || value != *last) {
+                last_id = index.find_or_add(value, next);
+                if (last_id == next) {
+                    range.met.push_back(value);
+                }
+                last = value;
+            }
+            row_gid[r] = last_id;
+        }
+    });
+
+    robin_hood::unordered_flat_map<typename MergeKey::Result, std::uint32_t> all;
+    std::uint32_t count = 0;
+    std::uint32_t null_group = kNone;
+    bool renumber = false;
+    for (Range& range : found) {
+        range.global.reserve(range.met.size());
+        for (std::uint32_t id = 0; id < range.met.size(); ++id) {
+            std::uint32_t group = count;
+            if (id == range.null_id) {
+                if (null_group == kNone) {
+                    null_group = count;
+                }
+                group = null_group;
+            } else {
+                group = all.emplace(merge_key(range.met[id]), count).first->second;
+            }
+            count += group == count ? 1U : 0U;
+            renumber = renumber || group != id;
+            range.global.push_back(group);
+        }
+    }
+    if (renumber) {
+        for_key_ranges(found, rows, [&](Range& range, std::size_t lo, std::size_t hi) {
+            const std::uint32_t* const global = range.global.data();
+            for (std::size_t r = lo; r < hi; ++r) {
+                row_gid[r] = global[row_gid[r]];
+            }
+        });
+    }
+    return count;
+}
+
+/// The least of `rows` values and how many there are from it to the greatest,
+/// or nullopt when that is over `limit`. Widely spread values are given up on
+/// after a block of rows.
+template <typename ValueAt>
+auto small_value_range(std::size_t rows, std::uint64_t limit, const ValueAt& value_at)
+    -> std::optional<std::pair<std::int64_t, std::size_t>> {
+    constexpr std::size_t kBlock = 4096;
+    std::int64_t lo = std::numeric_limits<std::int64_t>::max();
+    std::int64_t hi = std::numeric_limits<std::int64_t>::min();
+    for (std::size_t begin = 0; begin < rows; begin += kBlock) {
+        const std::size_t end = std::min(rows, begin + kBlock);
+        for (std::size_t r = begin; r < end; ++r) {
+            const std::int64_t value = value_at(r);
+            lo = std::min(lo, value);
+            hi = std::max(hi, value);
+        }
+        // Unsigned, as the difference of two int64s may not fit one.
+        if (static_cast<std::uint64_t>(hi) - static_cast<std::uint64_t>(lo) >= limit) {
+            return std::nullopt;
+        }
+    }
+    if (rows == 0) {
+        return std::nullopt;
+    }
+    return std::pair{lo, static_cast<std::size_t>(hi - lo) + 1};
+}
+
+/// A key column's cell as an integer that is equal where the cells are.
+template <typename ColT>
+struct IntegerKeyAt {
+    const ColT* column;
+
+    auto operator()(std::size_t row) const -> std::int64_t {
+        if constexpr (std::is_same_v<ColT, Column<Timestamp>>) {
+            return (*column)[row].nanos;
+        } else if constexpr (std::is_same_v<ColT, Column<Date>>) {
+            return (*column)[row].days;
+        } else {
+            return static_cast<std::int64_t>((*column)[row]);
+        }
+    }
+};
+
+/// The same, counted from the least value.
+template <typename ColT>
+struct IntegerKeyOffsetAt {
+    IntegerKeyAt<ColT> value_at;
+    std::int64_t least;
+
+    auto operator()(std::size_t row) const -> std::size_t {
+        return static_cast<std::size_t>(value_at(row) - least);
+    }
+};
+
+struct TextKeyAt {
+    const Column<std::string>* column;
+
+    auto operator()(std::size_t row) const -> std::string_view { return (*column)[row]; }
+};
+
+struct CodeKeyAt {
+    const Column<Categorical>* column;
+
+    auto operator()(std::size_t row) const -> std::size_t {
+        return static_cast<std::size_t>(column->code_at(row));
+    }
+};
+
+template <typename Value>
+struct MergeByValue {
+    using Result = Value;
+
+    auto operator()(Value value) const -> Value { return value; }
+};
+
+/// Nothing forbids two codes from carrying the same string (a remap can produce
+/// that), and those are one group.
+struct MergeByText {
+    using Result = std::string_view;
+    const std::vector<std::string>* dictionary;
+
+    auto operator()(std::size_t code) const -> std::string_view { return (*dictionary)[code]; }
+};
+
+template <typename ColT>
+auto number_integer_key(const ColT& column, const ValidityBitmap* validity, std::size_t rows,
+                        std::size_t workers, std::span<std::uint32_t> row_gid) -> std::size_t {
+    constexpr std::uint64_t kMaxTableCells = std::uint64_t{1} << 16U;
+    const IntegerKeyAt<ColT> value_at{&column};
+    if (const auto range = small_value_range(rows, kMaxTableCells, value_at)) {
+        return number_key_values(rows, workers, validity,
+                                 IntegerKeyOffsetAt<ColT>{value_at, range->first},
+                                 CodeKeyIndex{range->second}, MergeByValue<std::size_t>{}, row_gid);
+    }
+    return number_key_values(rows, workers, validity, value_at, HashedKeyIndex<std::int64_t>{},
+                             MergeByValue<std::int64_t>{}, row_gid);
+}
+
+/// Group ids for one key column whose cells can be read as plain values, or
+/// nullopt for a Float64 or Decimal one, whose equality is not that of its
+/// bits.
+auto number_single_key(const ColumnValue& column, const ValidityBitmap* validity, std::size_t rows,
+                       const ExecutionContext& exec, std::span<std::uint32_t> row_gid)
+    -> std::optional<std::size_t> {
+    const std::size_t workers = std::max<std::size_t>(bucketing_worker_count(exec, rows), 1);
+    if (const auto* ints = std::get_if<Column<std::int64_t>>(&column)) {
+        return number_integer_key(*ints, validity, rows, workers, row_gid);
+    }
+    if (const auto* times = std::get_if<Column<Timestamp>>(&column)) {
+        return number_integer_key(*times, validity, rows, workers, row_gid);
+    }
+    if (const auto* dates = std::get_if<Column<Date>>(&column)) {
+        return number_integer_key(*dates, validity, rows, workers, row_gid);
+    }
+    if (const auto* flags = std::get_if<Column<bool>>(&column)) {
+        return number_integer_key(*flags, validity, rows, workers, row_gid);
+    }
+    if (const auto* text = std::get_if<Column<std::string>>(&column)) {
+        return number_key_values(rows, workers, validity, TextKeyAt{text},
+                                 HashedKeyIndex<std::string_view>{},
+                                 MergeByValue<std::string_view>{}, row_gid);
+    }
+    if (const auto* codes = std::get_if<Column<Categorical>>(&column)) {
+        constexpr std::size_t kMaxCodeCells = std::size_t{1} << 22U;
+        const auto& dictionary = codes->dictionary();
+        return number_key_values(rows, workers * dictionary.size() <= kMaxCodeCells ? workers : 1,
+                                 validity, CodeKeyAt{codes}, CodeKeyIndex{dictionary.size()},
+                                 MergeByText{&dictionary}, row_gid);
+    }
+    return std::nullopt;
+}
+
+/// Two columns' group ids as one value: equal where both are.
+struct PairKeyAt {
+    const std::uint32_t* first;
+    const std::uint32_t* second;
+    std::size_t second_count;
+
+    auto operator()(std::size_t row) const -> std::size_t {
+        return (static_cast<std::size_t>(first[row]) * second_count) + second[row];
+    }
+};
+
+/// Group ids for several key columns: each is numbered alone, then the numbers
+/// are paired up and numbered again, a column at a time. No row's key is boxed
+/// or hashed as text. nullopt where one column is outside `number_single_key`.
+auto number_key_columns(const std::vector<const ColumnValue*>& columns,
+                        const std::vector<const ValidityBitmap*>& validity, std::size_t rows,
+                        const ExecutionContext& exec, std::span<std::uint32_t> row_gid)
+    -> std::optional<std::size_t> {
+    if (columns.empty() || std::ranges::any_of(columns, [](const ColumnValue* column) {
+            return std::holds_alternative<Column<double>>(*column) ||
+                   std::holds_alternative<Column<Decimal>>(*column);
+        })) {
+        return std::nullopt;
+    }
+    auto count = number_single_key(*columns[0], validity[0], rows, exec, row_gid);
+    if (!count.has_value() || columns.size() == 1) {
+        return count;
+    }
+    constexpr std::size_t kMaxTableCells = std::size_t{1} << 22U;
+    const std::size_t workers = std::max<std::size_t>(bucketing_worker_count(exec, rows), 1);
+    const auto next_gid = make_owned_array<std::uint32_t>(rows);
+    for (std::size_t c = 1; c < columns.size(); ++c) {
+        const auto next = number_single_key(*columns[c], validity[c], rows, exec,
+                                            std::span<std::uint32_t>{next_gid.get(), rows});
+        if (!next.has_value()) {
+            return std::nullopt;
+        }
+        if (*next < 2) {
+            continue;  // one value throughout splits nothing
+        }
+        // A row's pair is read before its number is written over the first half.
+        const PairKeyAt pair_at{
+            .first = row_gid.data(), .second = next_gid.get(), .second_count = *next};
+        // Both counts fit 32 bits, so the product fits 64.
+        const std::size_t cells = *count * *next;
+        if (cells <= std::min(kMaxTableCells / workers, std::max(rows, std::size_t{1} << 16U))) {
+            count = number_key_values(rows, workers, nullptr, pair_at, CodeKeyIndex{cells},
+                                      MergeByValue<std::size_t>{}, row_gid);
+        } else {
+            count =
+                number_key_values(rows, workers, nullptr, pair_at, HashedKeyIndex<std::size_t>{},
+                                  MergeByValue<std::size_t>{}, row_gid);
+        }
+    }
+    return count;
+}
+
 /// Assign every row a dense group id, writing them into `row_gid`, and return
 /// the group count. Ids are in order of first appearance, at any thread count.
 ///
@@ -1705,49 +2026,8 @@ inline void clear_validity_bit(std::uint64_t* words, std::size_t bit) noexcept {
                                     const std::vector<const ValidityBitmap*>& group_validity,
                                     std::size_t rows, const ExecutionContext& exec,
                                     std::span<std::uint32_t> row_gid) -> std::size_t {
-    // A single Categorical key needs no hashing at all. Its codes are already
-    // dense dictionary indices, so resolve each CODE to a group id once — 252
-    // of them for `by symbol` — and the per-row work becomes one array read.
-    // The in-place key path below still hashes the dictionary string a row at
-    // a time (`KeyCol::text` -> `hash_key_row` -> `_Hash_bytes`), which
-    // measured ~24% of the window suite once the boxing above it was gone.
-    //
-    // Resolved through the dictionary text rather than by using the code as
-    // the group id: nothing forbids two codes carrying the same string (a
-    // remap can produce that), and those must land in one group.
-    if (group_columns.size() == 1) {
-        if (const auto* cat = std::get_if<Column<Categorical>>(group_columns[0])) {
-            constexpr std::uint32_t kUnset = std::numeric_limits<std::uint32_t>::max();
-            const ValidityBitmap* validity = group_validity[0];
-            const auto& dict = cat->dictionary();
-            std::vector<std::uint32_t> code_gid(dict.size(), kUnset);
-            robin_hood::unordered_flat_map<std::string_view, std::uint32_t> by_text;
-            std::uint32_t next_gid = 0;
-            std::uint32_t null_gid = kUnset;  // nulls form one group of their own
-            for (std::size_t r = 0; r < rows; ++r) {
-                if (validity != nullptr && !(*validity)[r]) {
-                    if (null_gid == kUnset) {
-                        null_gid = next_gid++;
-                    }
-                    row_gid[r] = null_gid;
-                    continue;
-                }
-                const auto code = static_cast<std::size_t>(cat->code_at(r));
-                std::uint32_t gid = code_gid[code];
-                if (gid == kUnset) {
-                    // Filled lazily in row order, so ids stay in order of first
-                    // appearance — the same numbering the paths below produce.
-                    auto [it, inserted] = by_text.emplace(std::string_view{dict[code]}, next_gid);
-                    if (inserted) {
-                        ++next_gid;
-                    }
-                    gid = it->second;
-                    code_gid[code] = gid;
-                }
-                row_gid[r] = gid;
-            }
-            return next_gid;
-        }
+    if (const auto count = number_key_columns(group_columns, group_validity, rows, exec, row_gid)) {
+        return *count;
     }
 
     // Bucket rows by group key — the row indices land in original
@@ -1909,14 +2189,14 @@ inline void clear_validity_bit(std::uint64_t* words, std::size_t bit) noexcept {
     out.offsets.assign(group_count + 1, 0);
     out.flat = make_owned_array<std::size_t>(rows);
 
-    // The private histograms are a workers x groups matrix, so threading only
-    // pays while that stays small. High cardinality keeps the serial pass,
-    // which is also where it is least penalised: with many groups the
-    // increments hit many different counters, and the dependency chain that
-    // makes a few-group histogram slow breaks up on its own.
-    constexpr std::size_t kMaxHistogramCells = 1U << 16U;
+    // The private histograms are a workers x groups matrix, which must stay
+    // small beside the rows it organizes: past that, clearing and summing it
+    // costs more than the split saves.
+    constexpr std::size_t kSmallHistogramCells = std::size_t{1} << 16U;
+    constexpr std::size_t kMaxHistogramCells = std::size_t{1} << 22U;
     std::size_t workers = bucketing_worker_count(exec, rows);
-    if (workers >= 2 && workers * group_count > kMaxHistogramCells) {
+    if (workers >= 2 &&
+        workers * group_count > std::clamp(rows, kSmallHistogramCells, kMaxHistogramCells)) {
         workers = 0;
     }
 

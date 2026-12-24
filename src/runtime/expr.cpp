@@ -3846,6 +3846,12 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     if (call.args.empty() || call.args.size() % 2 == 0) {
         return std::unexpected("case: expected condition/value arm pairs followed by else");
     }
+    if (!carry) {
+        // Arms that cannot fail need not be kept from the rows that skip them.
+        if (auto blended = try_numeric_case(call, input, range, ctx.scalars, type)) {
+            return std::move(*blended);
+        }
+    }
     const std::size_t n = range.count;
     const std::size_t arms = call.args.size() / 2;  // the else arm is index `arms`
     const std::size_t no_arm = arms + 1;            // carry: a poisoned condition's rows
@@ -4150,6 +4156,94 @@ auto unary_math_over_column(UnaryMath fn, const ColResult& arg, std::size_t n, E
     return std::nullopt;
 }
 
+/// `coalesce` over evaluated Int64 or Float64 argument columns, a bare NULL
+/// among them being an empty argument: the first one's column, its null rows
+/// taken from the next that has a value. A column without nulls is the answer
+/// as it stands, which is what a rolling function's `default` mostly meets.
+/// nullopt for other types, which the per-row path handles.
+auto coalesce_over_columns(std::vector<std::optional<ColResult>>& args, std::size_t n,
+                           ExprType type) -> std::optional<ComputedColumn> {
+    const auto covers = [&](const std::optional<ColResult>& arg) {
+        return !arg.has_value() || std::holds_alternative<Column<std::int64_t>>(deref_col(*arg)) ||
+               (type == ExprType::Double &&
+                std::holds_alternative<Column<double>>(deref_col(*arg)));
+    };
+    const auto first = std::ranges::find_if(args, [](const auto& arg) { return arg.has_value(); });
+    if ((type != ExprType::Int && type != ExprType::Double) || first == args.end() ||
+        !std::ranges::all_of(args, covers)) {
+        return std::nullopt;
+    }
+    const auto run = [&]<typename T>(std::type_identity<T>) -> ComputedColumn {
+        // `body(at)`: a reader of the argument's values by row.
+        const auto with_values = [](const ColResult& arg, const auto& body) {
+            if constexpr (std::is_same_v<T, double>) {
+                if (const auto* doubles = std::get_if<Column<double>>(&deref_col(arg))) {
+                    body([at = doubles->data() + arg.offset](std::size_t i) { return at[i]; });
+                    return;
+                }
+            }
+            const auto ints = std::get<Column<std::int64_t>>(deref_col(arg)).integer_view();
+            body([at = ints + arg.offset](std::size_t i) { return static_cast<T>(at[i]); });
+        };
+        ColResult& source = **first;
+        std::optional<ValidityBitmap> validity;
+        if (const auto* valid = source.get_validity()) {
+            validity = gather_validity(std::optional<ValidityBitmap>{*valid}, source.offset,
+                                       source.offset + n);
+        }
+        Column<T> out;
+        auto* owned = std::get_if<ColumnValue>(&source.data);
+        auto* same = owned != nullptr ? std::get_if<Column<T>>(owned) : nullptr;
+        if (same != nullptr && source.offset == 0 && same->size() == n) {
+            out = std::move(*same);
+        } else {
+            out.resize_for_overwrite(n);
+            with_values(source, [&, dst = out.data()](const auto& value_at) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    dst[i] = value_at(i);
+                }
+            });
+        }
+        if (!validity.has_value()) {
+            return ComputedColumn{.column = std::move(out), .validity = std::nullopt};
+        }
+        std::vector<std::size_t> open;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!(*validity)[i]) {
+                open.push_back(i);
+            }
+        }
+        auto* const dst = out.data();
+        for (auto next = std::next(first); next != args.end() && !open.empty(); ++next) {
+            if (!next->has_value()) {
+                continue;
+            }
+            const ColResult& arg = **next;
+            const auto* valid = arg.get_validity();
+            with_values(arg, [&](const auto& value_at) {
+                std::erase_if(open, [&](std::size_t i) {
+                    if (valid != nullptr && !(*valid)[arg.offset + i]) {
+                        return false;
+                    }
+                    dst[i] = value_at(i);
+                    validity->set(i, true);
+                    return true;
+                });
+            });
+        }
+        if (open.empty()) {
+            validity.reset();
+        }
+        for (const std::size_t i : open) {
+            dst[i] = T{};
+        }
+        return ComputedColumn{.column = std::move(out),
+                              .validity = Nullness::fresh(std::move(validity))};
+    };
+    return type == ExprType::Double ? run(std::type_identity<double>{})
+                                    : run(std::type_identity<std::int64_t>{});
+}
+
 // Only failed conversions reach the default. Like a case arm, a row-local
 // default sees just those rows, while a window function needs the original frame.
 auto fill_cast_failures(const ir::Expr& fallback, const Table& input, RowRange range,
@@ -4330,6 +4424,12 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
             if (auto applied = unary_math_over_column(*unary, *first, n, type)) {
                 return std::move(*applied);
             }
+        }
+    }
+
+    if (call.callee == "coalesce") {
+        if (auto merged = coalesce_over_columns(args, n, type)) {
+            return std::move(*merged);
         }
     }
 

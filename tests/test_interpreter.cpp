@@ -4243,6 +4243,89 @@ TEST_CASE("coalesce takes later arguments only where earlier ones are null",
     CHECK(mismatch.error().find("share one type") != std::string::npos);
 }
 
+TEST_CASE("coalesce over a computed numeric column fills only its null rows",
+          "[interpreter][coalesce]") {
+    // A rolling function's `default` is a coalesce over its column. Windows of
+    // two rows, so rows whose window holds no value are null; the arguments
+    // after it hold payloads under their own nulls that must not come through.
+    constexpr std::size_t kRows = 200;
+    Column<std::int64_t> i;
+    Column<double> d;
+    Column<std::int64_t> b;
+    Column<double> bd;
+    Column<double> full;
+    std::vector<bool> valid;
+    std::vector<bool> b_valid;
+    for (std::size_t row = 0; row < kRows; ++row) {
+        valid.push_back(row % 5 == 0 || row % 7 == 0);
+        b_valid.push_back(row % 3 != 0);
+        i.push_back(valid.back() ? static_cast<std::int64_t>(row) : 9'999);
+        d.push_back(valid.back() ? static_cast<double>(row) + 0.5 : 9'999.0);
+        b.push_back(b_valid.back() ? -static_cast<std::int64_t>(row) : 7'777);
+        bd.push_back(static_cast<double>(b[row]));
+        full.push_back(static_cast<double>(row) * 0.25);
+    }
+    runtime::Table table;
+    table.add_column("i", i, valid);
+    table.add_column("d", d, valid);
+    table.add_column("b", b, b_valid);
+    table.add_column("bd", bd, b_valid);
+    table.add_column("full", full);
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    auto result = runtime::interpret(
+        *require_ir(
+            "t[update { il = coalesce(rolling_max(i, 2), null), ib = coalesce(rolling_max(i, 2), "
+            "b),"
+            " ibz = coalesce(rolling_max(i, 2), b, 0), dn = coalesce(rolling_max(d, 2), null),"
+            " dz = coalesce(rolling_max(d, 2), 0), db = coalesce(rolling_max(d, 2), bd, null),"
+            " dbf = coalesce(rolling_max(d, 2), bd, full),"
+            " whole = coalesce(rolling_max(full, 2), null) }];"),
+        registry);
+    INFO((result.has_value() ? "" : result.error()));
+    REQUIRE(result.has_value());
+    const auto cell = [&](const char* name, std::size_t row) -> std::optional<double> {
+        const auto* entry = result->find_entry(name);
+        REQUIRE(entry != nullptr);
+        const auto* ints = std::get_if<Column<std::int64_t>>(&*entry->column);
+        const double value = ints != nullptr ? static_cast<double>((*ints)[row])
+                                             : std::get<Column<double>>(*entry->column)[row];
+        if (runtime::is_null(*entry, row)) {
+            CHECK(value == 0.0);
+            return std::nullopt;
+        }
+        return value;
+    };
+    for (std::size_t row = 0; row < kRows; ++row) {
+        INFO("row " << row);
+        std::optional<double> ri;
+        std::optional<double> rd;
+        for (std::size_t at = row == 0 ? 0 : row - 1; at <= row; ++at) {
+            if (valid[at]) {
+                ri = static_cast<double>(at);
+                rd = static_cast<double>(at) + 0.5;
+            }
+        }
+        const std::optional<double> other =
+            b_valid[row] ? std::optional{-static_cast<double>(row)} : std::nullopt;
+        CHECK(cell("il", row) == ri);
+        CHECK(cell("ib", row) == (ri ? ri : other));
+        CHECK(cell("ibz", row) == (ri ? ri : std::optional{other.value_or(0.0)}));
+        CHECK(cell("dn", row) == rd);
+        CHECK(cell("dz", row) == std::optional{rd.value_or(0.0)});
+        CHECK(cell("db", row) == (rd ? rd : other));
+        CHECK(cell("dbf", row) == (rd      ? rd
+                                   : other ? other
+                                           : std::optional{static_cast<double>(row) * 0.25}));
+        CHECK(cell("whole", row) == std::optional{static_cast<double>(row) * 0.25});
+    }
+    for (const char* name : {"ibz", "dz", "dbf", "whole"}) {
+        CHECK_FALSE(result->find_entry(name)->validity.has_value());
+    }
+    CHECK(std::holds_alternative<Column<std::int64_t>>(*result->find("ib")));
+    CHECK(std::holds_alternative<Column<double>>(*result->find("dbf")));
+}
+
 TEST_CASE("Unary math runs over columns for Int and computed arguments", "[interpreter][math]") {
     // floor/ceil/trunc of an Int are the Int; abs of an Int stays Int and wraps
     // at the minimum like the other guarded integer operations. Math over a
@@ -10401,6 +10484,173 @@ TEST_CASE("round in an update is range-native under a split", "[update][parallel
         CHECK(run(true) == expected);
         CHECK(run(false) == expected);
     }
+}
+
+// A `null` arm is a call the function registry does not list. Refusing it as an
+// unknown function kept the answer and lost the split, so ask the rule itself.
+TEST_CASE("a case or coalesce with a null arm is range-native under a split",
+          "[update][parallel][case]") {
+    constexpr std::size_t kRows = 4096;
+    Column<double> v;
+    v.reserve(kRows);
+    for (std::size_t r = 0; r < kRows; ++r) {
+        v.push_back(r % 7 == 0 ? std::numeric_limits<double>::quiet_NaN()
+                               : static_cast<double>(r % 100));
+    }
+    runtime::Table t;
+    t.add_column("v", std::move(v));
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+
+    auto ir = require_ir(
+        "t[update { a = case { is_nan(v) => null, v > 50.0 => 1.0, else => case { "
+        "is_null(null_if_nan(v)) => null, v < 10.0 => -1.0, else => 0.0 } }, "
+        "b = case { is_nan(v) => 2.0, else => null }, "
+        "c = coalesce(null_if_nan(v), null) }];");
+    const auto* update = dynamic_cast<const ir::UpdateNode*>(ir.get());
+    REQUIRE(update != nullptr);
+    REQUIRE(update->fields().size() == 3);
+    for (const auto& field : update->fields()) {
+        CAPTURE(field.alias);
+        CHECK(runtime::is_range_native_expr(field.expr));
+    }
+
+    for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+        CAPTURE(threads);
+        runtime::ExecutionContext exec;
+        exec.parallel_threads = threads;
+        exec.parallel_grain = 300;  // not a multiple of a validity word
+        exec.parallel_min_rows = 0;
+        auto out = runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, exec);
+        REQUIRE(out.has_value());
+        const auto cell = [&](const char* name, std::size_t row) -> std::optional<double> {
+            const auto* entry = out->find_entry(name);
+            REQUIRE(entry != nullptr);
+            if (runtime::is_null(*entry, row)) {
+                return std::nullopt;
+            }
+            return std::get<Column<double>>(*entry->column)[row];
+        };
+        bool same = true;
+        for (std::size_t r = 0; r < kRows; ++r) {
+            const bool nan = r % 7 == 0;
+            const auto x = static_cast<double>(r % 100);
+            const auto a = nan        ? std::optional<double>{}
+                           : x > 50.0 ? std::optional{1.0}
+                           : x < 10.0 ? std::optional{-1.0}
+                                      : std::optional{0.0};
+            same = same && cell("a", r) == a &&
+                   cell("b", r) == (nan ? std::optional{2.0} : std::nullopt) &&
+                   cell("c", r) == (nan ? std::nullopt : std::optional{x});
+        }
+        CHECK(same);
+    }
+}
+
+// `case` over numeric columns has a blended kernel (numeric_case.cpp): check it
+// against the rules row by row, over nulls, NaNs and both widths of Int64.
+TEST_CASE("a numeric case follows three-valued logic on every row", "[update][case]") {
+    constexpr std::size_t kRows = 5000;  // several blocks, and a part of one
+    using Cell = std::optional<double>;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<Cell> x(kRows);
+    std::vector<Cell> k(kRows);
+    std::vector<Cell> y(kRows);
+    Column<double> x_values;
+    Column<std::int64_t> k_values;
+    Column<double> y_values;
+    runtime::ValidityBitmap x_valid(kRows, true);
+    runtime::ValidityBitmap k_valid(kRows, true);
+    runtime::ValidityBitmap y_valid(kRows, true);
+    for (std::size_t r = 0; r < kRows; ++r) {
+        const auto number = static_cast<double>((r * 37) % 11) - 5.0;
+        x[r] = r % 7 == 0 ? Cell{} : r % 5 == 0 ? Cell{nan} : Cell{number};
+        k[r] = r % 6 == 0 ? Cell{} : Cell{static_cast<double>(r % 9)};
+        y[r] = r % 4 == 0 ? Cell{} : Cell{static_cast<double>(r) + 0.5};
+        x_values.push_back(x[r].value_or(99.0));
+        k_values.push_back(static_cast<std::int64_t>(k[r].value_or(4.0)));
+        y_values.push_back(y[r].value_or(7.0));
+        x_valid.set(r, x[r].has_value());
+        k_valid.set(r, k[r].has_value());
+        y_valid.set(r, y[r].has_value());
+    }
+    runtime::Table t;
+    t.add_column("x", std::move(x_values), std::move(x_valid));
+    t.add_column("k", std::move(k_values), std::move(k_valid));
+    t.add_column("y", std::move(y_values), std::move(y_valid));
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    runtime::ScalarRegistry scalars;
+    scalars.emplace("two", 2.0);
+    scalars.emplace("k", 1.0);  // the column of that name wins, unless written ^k
+
+    const auto present = [](const Cell& cell) { return cell.has_value() && !std::isnan(*cell); };
+    struct Op {
+        const char* text;
+        bool (*holds)(double, double);
+    };
+    const std::array<Op, 6> ops{{
+        {.text = "<", .holds = [](double a, double b) { return a < b; }},
+        {.text = "<=", .holds = [](double a, double b) { return a <= b; }},
+        {.text = ">", .holds = [](double a, double b) { return a > b; }},
+        {.text = ">=", .holds = [](double a, double b) { return a >= b; }},
+        {.text = "==", .holds = [](double a, double b) { return a == b; }},
+        {.text = "!=", .holds = [](double a, double b) { return a != b; }},
+    }};
+    for (const auto& op : ops) {
+        const std::string clean = std::string("null_if_nan(x) ") + op.text + " ^two";
+        const std::string whole = std::string("k ") + op.text + " 4";
+        const std::string source = "t[update { a = case { is_null(" + clean + ") => null, " +
+                                   clean + " => ^k, else => case { k is null => y, " + whole +
+                                   " => -1, else => 0.0 } }, " + "b = case { is_nan(x) => 7, " +
+                                   whole + " => k, else => null }, " +
+                                   "c = case { x is null => y, else => 1.5 } }];";
+        CAPTURE(source);
+        auto ir = require_ir(source.c_str());
+        for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+            runtime::ExecutionContext exec;
+            exec.parallel_threads = threads;
+            exec.parallel_grain = 1300;
+            exec.parallel_min_rows = 0;
+            auto out = runtime::interpret(*ir, registry, &scalars, nullptr, nullptr, exec);
+            REQUIRE(out.has_value());
+            std::size_t wrong = 0;
+            for (std::size_t r = 0; r < kRows; ++r) {
+                const bool k_holds = k[r].has_value() && op.holds(*k[r], 4.0);
+                const Cell a = !present(x[r])         ? Cell{}
+                               : op.holds(*x[r], 2.0) ? Cell{1.0}
+                               : !k[r].has_value()    ? y[r]
+                               : k_holds              ? Cell{-1.0}
+                                                      : Cell{0.0};
+                const Cell b = x[r].has_value() && std::isnan(*x[r]) ? Cell{7.0}
+                               : k_holds                             ? k[r]
+                                                                     : Cell{};
+                const Cell c = x[r].has_value() ? Cell{1.5} : y[r];
+                const auto cell = [&](const char* name) -> Cell {
+                    const auto* entry = out->find_entry(name);
+                    if (runtime::is_null(*entry, r)) {
+                        return std::nullopt;
+                    }
+                    if (const auto* ints = std::get_if<Column<std::int64_t>>(&*entry->column)) {
+                        return static_cast<double>((*ints)[r]);
+                    }
+                    return std::get<Column<double>>(*entry->column)[r];
+                };
+                wrong += cell("a") != a || cell("b") != b || cell("c") != c ? 1 : 0;
+            }
+            CHECK(wrong == 0);
+        }
+    }
+
+    // And that this kernel is what ran, for the shape a generated if_else() has.
+    auto ir = require_ir(
+        "t[update { a = case { is_null(null_if_nan(x) > 2.0) => null, "
+        "null_if_nan(x) > 2.0 => 1.0, else => 0.0 } }];");
+    const auto& field = dynamic_cast<const ir::UpdateNode&>(*ir).fields().front();
+    const auto& call = std::get<ir::CallExpr>(field.expr.node);
+    CHECK(runtime::try_numeric_case(call, t, runtime::RowRange::whole(kRows), nullptr,
+                                    runtime::ExprType::Double)
+              .has_value());
 }
 
 TEST_CASE("round's mode is a RoundMode, bare or qualified, and never a column", "[round][enum]") {

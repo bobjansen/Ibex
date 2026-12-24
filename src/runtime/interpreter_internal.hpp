@@ -1560,6 +1560,12 @@ struct ZeroDivisorSearch {
 [[nodiscard]] auto filter_table(const Table& input, const ir::Expr& predicate,
                                 const ScalarRegistry* scalars, const ExternRegistry* externs)
     -> std::expected<Table, std::string>;
+/// `case` over `range` of `input` when its tests compare a numeric column with
+/// a constant or ask whether it is null or NaN, and its values are constants,
+/// nulls or columns of `type`; nullopt for any other (numeric_case.cpp).
+[[nodiscard]] auto try_numeric_case(const ir::CallExpr& call, const Table& input, RowRange range,
+                                    const ScalarRegistry* scalars, ExprType type)
+    -> std::optional<ComputedColumn>;
 /// True when every sub-expression of `expr` is evaluated by a range-aware path,
 /// so evaluating it under a partial `RowRange` touches only that range's rows.
 ///

@@ -3766,8 +3766,16 @@ auto is_range_native_expr(const ir::Expr& expr) -> bool {
                         return false;
                     }
                 }
-                return std::ranges::all_of(node.args,
-                                           [](const auto& a) { return is_range_native_expr(*a); });
+                // A `null` arm is no value to evaluate: `case` and `coalesce`
+                // leave the rows that take it null. Refused as an unknown
+                // function, it kept every case with one on a single core.
+                const bool takes_null_arms = node.callee == "__case" || node.callee == "coalesce";
+                return std::ranges::all_of(node.args, [&](const auto& arg) {
+                    const auto* call = std::get_if<ir::CallExpr>(&arg->node);
+                    const bool null_arm =
+                        call != nullptr && call->callee == "__null" && call->args.empty();
+                    return (takes_null_arms && null_arm) || is_range_native_expr(*arg);
+                });
             } else {
                 // RankExpr and anything added later. Excluded by default, which
                 // is the safe direction: a false negative only costs a gather,

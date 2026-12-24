@@ -613,27 +613,64 @@ struct AsofCursor {
     }
 };
 
-/// Rows grouped by code, stably: `rows[begin[g], begin[g + 1])` are the rows
-/// whose code is `g`, ascending. A `kNoGroup` row is left out. Counted per
-/// (range, code) and scattered in row order, so the result is the serial one.
+/// Rows grouped by code, stably: the rows whose code is `g`, ascending. A
+/// `kNoGroup` row is left out. Where every code's rows already lie together,
+/// as in a table sorted by the key, they are `[begin[g], end[g])` themselves;
+/// otherwise `rows[begin[g], end[g])`, counted per (range, code) and scattered
+/// in row order, so the result is the serial one.
 struct CodeBuckets {
     std::vector<std::size_t> begin;
+    std::vector<std::size_t> end;
     ::ibex::detail::NoInitVector<std::size_t> rows;
+    bool in_place = false;
+
+    /// `body(size, row_at)` for the rows of code `g`.
+    template <typename Body>
+    void visit(std::size_t g, const Body& body) const {
+        const std::size_t first = begin[g];
+        const std::size_t size = end[g] - first;
+        if (in_place) {
+            body(size, [first](std::size_t i) { return first + i; });
+        } else {
+            body(size, [at = rows.data() + first](std::size_t i) { return at[i]; });
+        }
+    }
 };
 
-auto bucket_rows_by_code(const std::uint32_t* codes, std::size_t n, std::size_t groups,
+/// `code_at(row)` is the row's code. The scan for codes that lie together ends
+/// at the first one seen again, soon where the keys interleave.
+template <typename CodeAt>
+auto bucket_rows_by_code(const CodeAt& code_at, std::size_t n, std::size_t groups,
                          std::size_t ranges) -> CodeBuckets {
+    CodeBuckets out;
+    out.begin.assign(groups, 0);
+    out.end.assign(groups, 0);
+    out.in_place = true;
+    for (std::size_t i = 0; i < n && out.in_place;) {
+        const std::uint32_t code = code_at(i);
+        const std::size_t first = i;
+        do {
+            ++i;
+        } while (i < n && code_at(i) == code);
+        if (code == kNoGroup) {
+            continue;
+        }
+        out.in_place = out.end[code] == 0;
+        out.begin[code] = first;
+        out.end[code] = i;
+    }
+    if (out.in_place) {
+        return out;
+    }
     std::vector<std::size_t> counts(ranges * groups, 0);
     for_fixed_ranges(ranges, n, [&](std::size_t r, std::size_t b, std::size_t e) {
         std::size_t* local = counts.data() + (r * groups);
         for (std::size_t i = b; i < e; ++i) {
-            if (codes[i] != kNoGroup) {
-                ++local[codes[i]];
+            if (const std::uint32_t code = code_at(i); code != kNoGroup) {
+                ++local[code];
             }
         }
     });
-    CodeBuckets out;
-    out.begin.assign(groups + 1, 0);
     std::size_t total = 0;
     for (std::size_t g = 0; g < groups; ++g) {
         out.begin[g] = total;
@@ -642,17 +679,50 @@ auto bucket_rows_by_code(const std::uint32_t* codes, std::size_t n, std::size_t 
             counts[(r * groups) + g] = total;  // this range's first slot for g
             total += c;
         }
+        out.end[g] = total;
     }
-    out.begin[groups] = total;
     out.rows.resize(total);
     for_fixed_ranges(ranges, n, [&](std::size_t r, std::size_t b, std::size_t e) {
         std::size_t* next = counts.data() + (r * groups);
         for (std::size_t i = b; i < e; ++i) {
-            if (codes[i] != kNoGroup) {
-                out.rows[next[codes[i]]++] = i;
+            if (const std::uint32_t code = code_at(i); code != kNoGroup) {
+                out.rows[next[code]++] = i;
             }
         }
     });
+    return out;
+}
+
+/// Codes shared by two Categorical key columns: for each dictionary entry the
+/// right dictionary's first entry with that text, `kNoGroup` for a left entry
+/// the right lacks. Hashes each dictionary once instead of each row's text.
+struct SharedCodes {
+    std::vector<std::uint32_t> left;
+    std::vector<std::uint32_t> right;
+    bool left_misses = false;
+};
+
+auto share_codes(const Column<Categorical>& left, const Column<Categorical>& right) -> SharedCodes {
+    SharedCodes out;
+    const auto& right_text = right.dictionary();
+    robin_hood::unordered_map<std::string_view, std::uint32_t> first;
+    first.reserve(right_text.size());
+    out.right.reserve(right_text.size());
+    for (const auto& text : right_text) {
+        out.right.push_back(
+            first.try_emplace(text, static_cast<std::uint32_t>(out.right.size())).first->second);
+    }
+    if (left.dictionary_identity() == right.dictionary_identity()) {
+        out.left = out.right;
+        return out;
+    }
+    const auto& left_text = left.dictionary();
+    out.left.reserve(left_text.size());
+    for (const auto& text : left_text) {
+        const auto it = first.find(text);
+        out.left.push_back(it == first.end() ? kNoGroup : it->second);
+        out.left_misses = out.left_misses || it == first.end();
+    }
     return out;
 }
 
@@ -667,8 +737,8 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                        const ir::JoinSuffixPolicy& suffix,
                        const std::vector<ir::OrderKey>& pending_order, ir::NullMatch null_match,
                        const ir::JoinExpect& expect, ir::MatchSelection take,
-                       const ExecutionContext* exec, AsofOptions asof, AsofRightOrder right_order)
-    -> std::expected<Table, std::string>;
+                       const ExecutionContext* exec, AsofOptions asof, AsofRowOrder right_order,
+                       AsofRowOrder left_order) -> std::expected<Table, std::string>;
 
 }  // namespace
 
@@ -681,8 +751,8 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                      const ir::JoinSuffixPolicy& suffix,
                      const std::vector<ir::OrderKey>& pending_order, ir::NullMatch null_match,
                      const ir::JoinExpect& expect, ir::MatchSelection take,
-                     const ExecutionContext* exec, AsofOptions asof, AsofRightOrder right_order)
-    -> std::expected<Table, std::string> {
+                     const ExecutionContext* exec, AsofOptions asof, AsofRowOrder right_order,
+                     AsofRowOrder left_order) -> std::expected<Table, std::string> {
     const bool expand_keys = ir::join_expands_poisoned_keys(kind, predicate != nullptr, keys.size(),
                                                             null_match, expect, take, suffix);
     return join_carrying_poison(left, right, kind, keys, predicate, suffix, expand_keys,
@@ -690,7 +760,7 @@ auto join_table_impl(const Table& left, const Table& right, ir::JoinKind kind,
                                     return join_table_kernel(l, r, kind, keys, predicate, scalars,
                                                              mask_evaluator, suffix, pending_order,
                                                              null_match, expect, take, exec, asof,
-                                                             right_order);
+                                                             right_order, left_order);
                                 });
 }
 
@@ -703,8 +773,8 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                        const ir::JoinSuffixPolicy& suffix,
                        const std::vector<ir::OrderKey>& pending_order, ir::NullMatch null_match,
                        const ir::JoinExpect& expect, ir::MatchSelection take,
-                       const ExecutionContext* exec, AsofOptions asof, AsofRightOrder right_order)
-    -> std::expected<Table, std::string> {
+                       const ExecutionContext* exec, AsofOptions asof, AsofRowOrder right_order,
+                       AsofRowOrder left_order) -> std::expected<Table, std::string> {
     if (predicate == nullptr && kind != ir::JoinKind::Cross && keys.empty()) {
         return std::unexpected("join requires at least one key");
     }
@@ -2038,11 +2108,12 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                                      });
                     return ok.load();
                 };
-                const bool left_sorted = sorted(left_times, n_left);
+                // A side in another order is only read by the single-key path below,
+                // and only once it has seen each key's rows ascend.
+                const bool left_by_time = sorted(left_times, n_left);
+                const bool left_sorted = left_by_time || left_order == AsofRowOrder::AsStored;
                 const bool right_by_time = sorted(right_times, n_right);
-                // Only the single-key path below reads a right side in another
-                // order, and only once it has seen each key's rows ascend.
-                const bool right_sorted = right_by_time || right_order == AsofRightOrder::AsStored;
+                const bool right_sorted = right_by_time || right_order == AsofRowOrder::AsStored;
                 if (!left_sorted || !right_sorted) {
                     const char* which = (!left_sorted && !right_sorted)
                                             ? "both sides are"
@@ -2125,7 +2196,10 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                     std::size_t first = kNull;
                     std::size_t next = kNull;
                 };
-                std::vector<TiedRows> ties(asof.all_ties ? n_right : 0);
+                // Built only where a key holds one time twice; without that every
+                // left row has one match at most, as without `ties all`.
+                std::vector<TiedRows> ties;
+                std::atomic<bool> any_tie{false};
                 const auto link_ties = [&](std::size_t size, const auto& row_at) {
                     if (size == 0) {
                         return;
@@ -2143,11 +2217,101 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                         previous = row;
                     }
                 };
+                // One key's right rows, before anything is read from them: note a
+                // time held twice, and false where the times descend.
+                const auto scan_right_rows = [&](std::size_t size, const auto& row_at) {
+                    bool tied = false;
+                    for (std::size_t i = 1; i < size; ++i) {
+                        const std::int64_t before = time_at(row_at(i - 1));
+                        const std::int64_t t = time_at(row_at(i));
+                        if (t < before) {
+                            return false;
+                        }
+                        tied = tied || t == before;
+                    }
+                    if (tied) {
+                        any_tie.store(true, std::memory_order_relaxed);
+                    }
+                    return true;
+                };
+                // Every left row's match, given both sides' rows by a key code:
+                // one two-pointer merge per code, codes claimed by workers. False
+                // where some key's rows turn out not to ascend in time.
+                const auto merge_by_code = [&](const auto& right_code_at, const auto& left_code_at,
+                                               std::size_t groups) {
+                    // The per-(range, key) counts are bounded: a high
+                    // cardinality key gets fewer ranges.
+                    constexpr std::size_t kMaxCountCells = std::size_t{1} << 22;
+                    const auto bucket_ranges = [&](std::size_t n) {
+                        const std::size_t r = asof_range_count(exec, n);
+                        return std::max<std::size_t>(
+                            1, std::min(r, kMaxCountCells / std::max<std::size_t>(groups, 1)));
+                    };
+                    const CodeBuckets right_rows =
+                        bucket_rows_by_code(right_code_at, n_right, groups, bucket_ranges(n_right));
+                    const CodeBuckets left_rows =
+                        bucket_rows_by_code(left_code_at, n_left, groups, bucket_ranges(n_left));
+                    const auto each_group = [&](const auto& body) {
+                        std::atomic<std::size_t> next_group{0};
+                        const auto claim = [&] {
+                            while (true) {
+                                const std::size_t g =
+                                    next_group.fetch_add(1, std::memory_order_relaxed);
+                                if (g >= groups || key_descends.load(std::memory_order_relaxed)) {
+                                    return;
+                                }
+                                body(g);
+                            }
+                        };
+                        const std::size_t workers =
+                            std::min(asof_range_count(exec, std::max(n_left, n_right)), groups);
+                        if (workers < 2) {
+                            claim();
+                        } else {
+                            auto batch = process_worker_pool().submit(
+                                workers, [&](std::size_t) { claim(); });
+                            batch.wait();
+                        }
+                    };
+                    each_group([&](std::size_t g) {
+                        right_rows.visit(g, [&](std::size_t size, const auto& row_at) {
+                            if ((asof.all_ties || !right_by_time) &&
+                                !scan_right_rows(size, row_at)) {
+                                key_descends.store(true, std::memory_order_relaxed);
+                                return;
+                            }
+                            left_rows.visit(g, [&](std::size_t left_size, const auto& left_row_at) {
+                                AsofCursor cursor;
+                                std::int64_t before = std::numeric_limits<std::int64_t>::min();
+                                for (std::size_t k = 0; k < left_size; ++k) {
+                                    const std::size_t l = left_row_at(k);
+                                    const std::int64_t t = time_value_to_int(left_times[l]);
+                                    if (t < before) {
+                                        key_descends.store(true, std::memory_order_relaxed);
+                                        return;
+                                    }
+                                    before = t;
+                                    right_idx[l] = cursor.match(t, size, row_at, time_at, asof);
+                                }
+                            });
+                        });
+                    });
+                    if (key_descends.load(std::memory_order_relaxed)) {
+                        return false;
+                    }
+                    if (asof.all_ties && any_tie.load(std::memory_order_relaxed)) {
+                        ties.resize(n_right);
+                        each_group([&](std::size_t g) { right_rows.visit(g, link_ties); });
+                    }
+                    return true;
+                };
                 const bool single_key = left_eq_keys.size() == 1 && !has_null_eq_keys;
-                if (!right_by_time && !single_key) {
+                if (!(left_by_time && right_by_time) && !single_key) {
                     // Sorted below.
                 } else if (left_eq_keys.empty()) {
-                    if (asof.all_ties) {
+                    if (asof.all_ties && scan_right_rows(n_right, std::identity{}) &&
+                        any_tie.load(std::memory_order_relaxed)) {
+                        ties.resize(n_right);
                         link_ties(n_right, std::identity{});
                     }
                     // Independent left ranges start at the first possible exact match
@@ -2188,233 +2352,256 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                     // usable hash (Timestamp/Date) or a left/right column type mismatch.
                     const ColumnValue& rcol = *right_eq_keys[0];
                     const ColumnValue& lcol = *left_eq_keys[0];
-                    std::visit(
-                        [&](const auto& rc) {
-                            using ColT = std::decay_t<decltype(rc)>;
-                            using KeyV = std::decay_t<decltype(rc[std::size_t{0}])>;
-                            if constexpr (std::is_same_v<KeyV, std::string_view> ||
-                                          std::is_arithmetic_v<KeyV>) {
-                                const auto* lcp = std::get_if<ColT>(&lcol);
-                                if (lcp == nullptr) {
-                                    return;  // left/right key types differ -> generic path
-                                }
-                                const auto& lc = *lcp;
-                                // A NaN key matches nothing, itself included: a
-                                // dictionary would take each one for a new key.
-                                const auto is_nan_key = [&](std::size_t row) {
-                                    if constexpr (std::is_floating_point_v<KeyV>) {
-                                        return std::isnan(rc[row]);
-                                    } else {
-                                        return false;
+                    const auto* rcat = std::get_if<Column<Categorical>>(&rcol);
+                    const auto* lcat = std::get_if<Column<Categorical>>(&lcol);
+                    // Two Categorical keys: through the dictionaries, unless a
+                    // filter left fewer rows than those have entries.
+                    if (rcat != nullptr && lcat != nullptr &&
+                        rcat->dictionary_size() + lcat->dictionary_size() <= n_left + n_right) {
+                        const SharedCodes shared = share_codes(*lcat, *rcat);
+                        const auto* rcodes = rcat->codes_data();
+                        const auto* lcodes = lcat->codes_data();
+                        const auto left_code_at = [&](std::size_t l) {
+                            return shared.left[static_cast<std::size_t>(lcodes[l])];
+                        };
+                        if (shared.left_misses) {
+                            for_fixed_ranges(asof_range_count(exec, n_left), n_left,
+                                             [&](std::size_t, std::size_t b, std::size_t e) {
+                                                 for (std::size_t l = b; l < e; ++l) {
+                                                     if (left_code_at(l) == kNoGroup) {
+                                                         right_idx[l] = kNull;
+                                                     }
+                                                 }
+                                             });
+                        }
+                        grouped_done = merge_by_code(
+                            [&](std::size_t r) {
+                                return shared.right[static_cast<std::size_t>(rcodes[r])];
+                            },
+                            left_code_at, shared.right.size());
+                    } else {
+                        std::visit(
+                            [&](const auto& rc) {
+                                using ColT = std::decay_t<decltype(rc)>;
+                                using KeyV = std::decay_t<decltype(rc[std::size_t{0}])>;
+                                if constexpr (std::is_same_v<KeyV, std::string_view> ||
+                                              std::is_arithmetic_v<KeyV>) {
+                                    const auto* lcp = std::get_if<ColT>(&lcol);
+                                    if (lcp == nullptr) {
+                                        return;  // left/right key types differ -> generic path
                                     }
-                                };
-                                // One worker: a single pass that buckets each right
-                                // row as it hashes it. The parallel form below makes
-                                // more passes over the rows, which only pays when
-                                // they are split across workers.
-                                if (asof_range_count(exec, n_right) < 2) {
-                                    robin_hood::unordered_map<KeyV, std::size_t> dict;
-                                    std::vector<std::vector<std::size_t>> buckets;
-                                    for (std::size_t r = 0; r < n_right; ++r) {
-                                        if (is_nan_key(r)) {
-                                            continue;
+                                    const auto& lc = *lcp;
+                                    // A NaN key matches nothing, itself included: a
+                                    // dictionary would take each one for a new key.
+                                    const auto is_nan_key = [&](std::size_t row) {
+                                        if constexpr (std::is_floating_point_v<KeyV>) {
+                                            return std::isnan(rc[row]);
+                                        } else {
+                                            return false;
                                         }
-                                        auto [it, inserted] =
-                                            dict.try_emplace(rc[r], buckets.size());
-                                        if (inserted) {
-                                            buckets.emplace_back();
-                                        }
-                                        auto& rows = buckets[it->second];
-                                        if (!right_by_time && !rows.empty() &&
-                                            time_at(r) < time_at(rows.back())) {
-                                            key_descends.store(true, std::memory_order_relaxed);
-                                            return;
-                                        }
-                                        rows.push_back(r);
-                                    }
-                                    if (asof.all_ties) {
-                                        for (const auto& rows : buckets) {
-                                            link_ties(rows.size(),
-                                                      [&](std::size_t i) { return rows[i]; });
-                                        }
-                                    }
-                                    // per-key merge cursors advance through `pos`.
-                                    // NOLINTNEXTLINE(misc-const-correctness)
-                                    std::vector<AsofCursor> cursor(buckets.size());
-                                    for (std::size_t l = 0; l < n_left; ++l) {
-                                        const auto it = dict.find(lc[l]);
-                                        if (it == dict.end()) {
-                                            right_idx[l] = kNull;
-                                            continue;
-                                        }
-                                        const auto& rows = buckets[it->second];
-                                        right_idx[l] = cursor[it->second].match(
-                                            time_value_to_int(left_times[l]), rows.size(),
-                                            [&](std::size_t i) { return rows[i]; }, time_at, asof);
-                                    }
-                                    grouped_done = true;
-                                    return;
-                                }
-                                // 1. Codes for the right keys: each fixed range
-                                //    numbers its keys in a local dictionary;
-                                //    those merge in range order into one.
-                                const std::size_t ranges = asof_range_count(exec, n_right);
-                                std::vector<robin_hood::unordered_map<KeyV, std::uint32_t>> local(
-                                    ranges);
-                                std::vector<std::vector<KeyV>> local_keys(ranges);
-                                // The first and last time of each key in a
-                                // range, kept for a right side not in time order.
-                                struct KeySpan {
-                                    std::int64_t first;
-                                    std::int64_t last;
-                                };
-                                std::vector<std::vector<KeySpan>> spans(ranges);
-                                ::ibex::detail::NoInitVector<std::uint32_t> rcode(n_right);
-                                for_fixed_ranges(
-                                    ranges, n_right,
-                                    [&](std::size_t r, std::size_t b, std::size_t e) {
-                                        auto& map = local[r];
-                                        for (std::size_t i = b; i < e; ++i) {
-                                            if (is_nan_key(i)) {
-                                                rcode[i] = kNoGroup;
+                                    };
+                                    // One worker: a single pass that buckets each right
+                                    // row as it hashes it. The parallel form below makes
+                                    // more passes over the rows, which only pays when
+                                    // they are split across workers.
+                                    if (asof_range_count(exec, n_right) < 2) {
+                                        robin_hood::unordered_map<KeyV, std::size_t> dict;
+                                        std::vector<std::vector<std::size_t>> buckets;
+                                        for (std::size_t r = 0; r < n_right; ++r) {
+                                            if (is_nan_key(r)) {
                                                 continue;
                                             }
-                                            auto [it, inserted] = map.try_emplace(
-                                                rc[i],
-                                                static_cast<std::uint32_t>(local_keys[r].size()));
+                                            auto [it, inserted] =
+                                                dict.try_emplace(rc[r], buckets.size());
                                             if (inserted) {
-                                                local_keys[r].push_back(rc[i]);
+                                                buckets.emplace_back();
                                             }
-                                            rcode[i] = it->second;
-                                            if (right_by_time) {
-                                                continue;
-                                            }
-                                            const std::int64_t t = time_at(i);
-                                            if (inserted) {
-                                                spans[r].push_back({t, t});
-                                                continue;
-                                            }
-                                            auto& last = spans[r][it->second].last;
-                                            if (t < last ||
-                                                ((i & 0xFFFU) == 0 &&
-                                                 key_descends.load(std::memory_order_relaxed))) {
+                                            auto& rows = buckets[it->second];
+                                            if (!right_by_time && !rows.empty() &&
+                                                time_at(r) < time_at(rows.back())) {
                                                 key_descends.store(true, std::memory_order_relaxed);
                                                 return;
                                             }
-                                            last = t;
+                                            rows.push_back(r);
                                         }
-                                    });
-                                if (key_descends.load(std::memory_order_relaxed)) {
-                                    return;
-                                }
-                                robin_hood::unordered_map<KeyV, std::uint32_t> dict;
-                                std::vector<std::vector<std::uint32_t>> remap(ranges);
-                                for (std::size_t r = 0; r < ranges; ++r) {
-                                    remap[r].reserve(local_keys[r].size());
-                                    for (const auto& key : local_keys[r]) {
-                                        auto [it, inserted] = dict.try_emplace(
-                                            key, static_cast<std::uint32_t>(dict.size()));
-                                        remap[r].push_back(it->second);
-                                    }
-                                }
-                                const std::size_t groups = dict.size();
-                                if (!right_by_time) {
-                                    // Each key again from one range to the next.
-                                    std::vector<std::int64_t> latest(
-                                        groups, std::numeric_limits<std::int64_t>::min());
-                                    for (std::size_t r = 0; r < ranges; ++r) {
-                                        for (std::size_t k = 0; k < spans[r].size(); ++k) {
-                                            auto& last = latest[remap[r][k]];
-                                            if (spans[r][k].first < last) {
-                                                key_descends.store(true, std::memory_order_relaxed);
-                                                return;
+                                        // Whether a time repeats only shows in the scan,
+                                        // whose answer is known: the rows ascend.
+                                        if (asof.all_ties) {
+                                            for (const auto& rows : buckets) {
+                                                (void)scan_right_rows(
+                                                    rows.size(),
+                                                    [&](std::size_t i) { return rows[i]; });
                                             }
-                                            last = spans[r][k].last;
+                                            if (any_tie.load(std::memory_order_relaxed)) {
+                                                ties.resize(n_right);
+                                                for (const auto& rows : buckets) {
+                                                    link_ties(rows.size(), [&](std::size_t i) {
+                                                        return rows[i];
+                                                    });
+                                                }
+                                            }
                                         }
+                                        // per-key merge cursors advance through `pos`.
+                                        // NOLINTNEXTLINE(misc-const-correctness)
+                                        std::vector<AsofCursor> cursor(buckets.size());
+                                        std::vector<std::int64_t> latest(
+                                            left_by_time ? 0 : buckets.size(),
+                                            std::numeric_limits<std::int64_t>::min());
+                                        for (std::size_t l = 0; l < n_left; ++l) {
+                                            const auto it = dict.find(lc[l]);
+                                            if (it == dict.end()) {
+                                                right_idx[l] = kNull;
+                                                continue;
+                                            }
+                                            const auto& rows = buckets[it->second];
+                                            const std::int64_t t = time_value_to_int(left_times[l]);
+                                            if (!left_by_time) {
+                                                if (t < latest[it->second]) {
+                                                    key_descends.store(true,
+                                                                       std::memory_order_relaxed);
+                                                    return;
+                                                }
+                                                latest[it->second] = t;
+                                            }
+                                            right_idx[l] = cursor[it->second].match(
+                                                t, rows.size(),
+                                                [&](std::size_t i) { return rows[i]; }, time_at,
+                                                asof);
+                                        }
+                                        grouped_done = true;
+                                        return;
                                     }
-                                }
-                                if (ranges > 1) {
+                                    // 1. Codes for the right keys: each fixed range
+                                    //    numbers its keys in a local dictionary;
+                                    //    those merge in range order into one.
+                                    const std::size_t ranges = asof_range_count(exec, n_right);
+                                    std::vector<robin_hood::unordered_map<KeyV, std::uint32_t>>
+                                        local(ranges);
+                                    std::vector<std::vector<KeyV>> local_keys(ranges);
+                                    // The first and last time of each key in a
+                                    // range, kept for a right side not in time order.
+                                    struct KeySpan {
+                                        std::int64_t first;
+                                        std::int64_t last;
+                                    };
+                                    std::vector<std::vector<KeySpan>> spans(ranges);
+                                    ::ibex::detail::NoInitVector<std::uint32_t> rcode(n_right);
                                     for_fixed_ranges(
                                         ranges, n_right,
                                         [&](std::size_t r, std::size_t b, std::size_t e) {
+                                            auto& map = local[r];
                                             for (std::size_t i = b; i < e; ++i) {
-                                                if (rcode[i] != kNoGroup) {
-                                                    rcode[i] = remap[r][rcode[i]];
+                                                if (is_nan_key(i)) {
+                                                    rcode[i] = kNoGroup;
+                                                    continue;
+                                                }
+                                                auto [it, inserted] = map.try_emplace(
+                                                    rc[i], static_cast<std::uint32_t>(
+                                                               local_keys[r].size()));
+                                                if (inserted) {
+                                                    local_keys[r].push_back(rc[i]);
+                                                }
+                                                rcode[i] = it->second;
+                                                if (right_by_time) {
+                                                    continue;
+                                                }
+                                                const std::int64_t t = time_at(i);
+                                                if (inserted) {
+                                                    spans[r].push_back({t, t});
+                                                    continue;
+                                                }
+                                                auto& last = spans[r][it->second].last;
+                                                if (t < last || ((i & 0xFFFU) == 0 &&
+                                                                 key_descends.load(
+                                                                     std::memory_order_relaxed))) {
+                                                    key_descends.store(true,
+                                                                       std::memory_order_relaxed);
+                                                    return;
+                                                }
+                                                last = t;
+                                            }
+                                        });
+                                    if (key_descends.load(std::memory_order_relaxed)) {
+                                        return;
+                                    }
+                                    robin_hood::unordered_map<KeyV, std::uint32_t> dict;
+                                    std::vector<std::vector<std::uint32_t>> remap(ranges);
+                                    for (std::size_t r = 0; r < ranges; ++r) {
+                                        remap[r].reserve(local_keys[r].size());
+                                        for (const auto& key : local_keys[r]) {
+                                            auto [it, inserted] = dict.try_emplace(
+                                                key, static_cast<std::uint32_t>(dict.size()));
+                                            remap[r].push_back(it->second);
+                                        }
+                                    }
+                                    const std::size_t groups = dict.size();
+                                    if (!right_by_time) {
+                                        // Each key again from one range to the next.
+                                        std::vector<std::int64_t> latest(
+                                            groups, std::numeric_limits<std::int64_t>::min());
+                                        for (std::size_t r = 0; r < ranges; ++r) {
+                                            for (std::size_t k = 0; k < spans[r].size(); ++k) {
+                                                auto& last = latest[remap[r][k]];
+                                                if (spans[r][k].first < last) {
+                                                    key_descends.store(true,
+                                                                       std::memory_order_relaxed);
+                                                    return;
+                                                }
+                                                last = spans[r][k].last;
+                                            }
+                                        }
+                                    }
+                                    if (ranges > 1) {
+                                        for_fixed_ranges(
+                                            ranges, n_right,
+                                            [&](std::size_t r, std::size_t b, std::size_t e) {
+                                                for (std::size_t i = b; i < e; ++i) {
+                                                    if (rcode[i] != kNoGroup) {
+                                                        rcode[i] = remap[r][rcode[i]];
+                                                    }
+                                                }
+                                            });
+                                    }
+                                    // 2. Left codes: a read-only lookup per row. A key
+                                    //    the right lacks matches nothing.
+                                    ::ibex::detail::NoInitVector<std::uint32_t> lcode(n_left);
+                                    for_fixed_ranges(
+                                        asof_range_count(exec, n_left), n_left,
+                                        [&](std::size_t, std::size_t b, std::size_t e) {
+                                            for (std::size_t l = b; l < e; ++l) {
+                                                const auto it = dict.find(lc[l]);
+                                                lcode[l] = it == dict.end() ? kNoGroup : it->second;
+                                                if (lcode[l] == kNoGroup) {
+                                                    right_idx[l] =
+                                                        kNull;  // no such key on the right
                                                 }
                                             }
                                         });
+                                    // 3. One merge per key.
+                                    grouped_done = merge_by_code(
+                                        [&](std::size_t r) { return rcode[r]; },
+                                        [&](std::size_t l) { return lcode[l]; }, groups);
                                 }
-                                // 2. Left codes: a read-only lookup per row. A key
-                                //    the right lacks matches nothing.
-                                ::ibex::detail::NoInitVector<std::uint32_t> lcode(n_left);
-                                for_fixed_ranges(
-                                    asof_range_count(exec, n_left), n_left,
-                                    [&](std::size_t, std::size_t b, std::size_t e) {
-                                        for (std::size_t l = b; l < e; ++l) {
-                                            const auto it = dict.find(lc[l]);
-                                            lcode[l] = it == dict.end() ? kNoGroup : it->second;
-                                            if (lcode[l] == kNoGroup) {
-                                                right_idx[l] = kNull;  // no such key on the right
-                                            }
-                                        }
-                                    });
-                                // 3. Both sides' rows by key, row order kept. The
-                                //    per-(range, key) counts are bounded: a high
-                                //    cardinality key gets fewer ranges.
-                                constexpr std::size_t kMaxCountCells = std::size_t{1} << 22;
-                                const auto bucket_ranges = [&](std::size_t n) {
-                                    const std::size_t r = asof_range_count(exec, n);
-                                    return std::max<std::size_t>(
-                                        1, std::min(r, kMaxCountCells /
-                                                           std::max<std::size_t>(groups, 1)));
-                                };
-                                const CodeBuckets right_rows = bucket_rows_by_code(
-                                    rcode.data(), n_right, groups, bucket_ranges(n_right));
-                                const CodeBuckets left_rows = bucket_rows_by_code(
-                                    lcode.data(), n_left, groups, bucket_ranges(n_left));
-                                // 4. One two-pointer merge per key, keys claimed by
-                                //    workers.
-                                std::atomic<std::size_t> next_group{0};
-                                const auto merge_groups = [&] {
-                                    while (true) {
-                                        const std::size_t g =
-                                            next_group.fetch_add(1, std::memory_order_relaxed);
-                                        if (g >= groups) {
-                                            return;
-                                        }
-                                        const std::size_t rb = right_rows.begin[g];
-                                        const std::size_t re = right_rows.begin[g + 1];
-                                        if (asof.all_ties) {
-                                            link_ties(re - rb, [&](std::size_t i) {
-                                                return right_rows.rows[rb + i];
-                                            });
-                                        }
-                                        AsofCursor cursor;
-                                        for (std::size_t k = left_rows.begin[g];
-                                             k < left_rows.begin[g + 1]; ++k) {
-                                            const auto l = left_rows.rows[k];
-                                            right_idx[l] = cursor.match(
-                                                time_value_to_int(left_times[l]), re - rb,
-                                                [&](std::size_t i) {
-                                                    return right_rows.rows[rb + i];
-                                                },
-                                                time_at, asof);
-                                        }
-                                    }
-                                };
-                                const std::size_t merge_workers =
-                                    std::min(asof_range_count(exec, n_left), groups);
-                                if (merge_workers < 2) {
-                                    merge_groups();
-                                } else {
-                                    auto batch = process_worker_pool().submit(
-                                        merge_workers, [&](std::size_t) { merge_groups(); });
-                                    batch.wait();
-                                }
-                                grouped_done = true;
-                            }
-                        },
-                        rcol);
+                            },
+                            rcol);
+                    }
+                }
+
+                if (!grouped_done && !left_by_time) {
+                    const ExecutionContext serial;
+                    Table unordered = left;
+                    unordered.set_properties(TableProperties{});
+                    auto by_time =
+                        order_table(unordered, {{.name = keys[time_pos].left, .ascending = true}},
+                                    exec != nullptr ? *exec : serial);
+                    if (!by_time.has_value()) {
+                        return std::unexpected(std::move(by_time.error()));
+                    }
+                    by_time->set_properties(TableProperties::time_frame(keys[time_pos].left));
+                    return join_table_kernel(*by_time, right, kind, keys, predicate, scalars,
+                                             mask_evaluator, suffix, pending_order, null_match,
+                                             expect, take, exec, asof, right_order,
+                                             AsofRowOrder::ByTime);
                 }
 
                 if (!grouped_done && !right_by_time) {
@@ -2431,7 +2618,8 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                     by_time->set_properties(TableProperties::time_frame(keys[time_pos].right));
                     return join_table_kernel(left, *by_time, kind, keys, predicate, scalars,
                                              mask_evaluator, suffix, pending_order, null_match,
-                                             expect, take, exec, asof, AsofRightOrder::ByTime);
+                                             expect, take, exec, asof, AsofRowOrder::ByTime,
+                                             left_order);
                 }
 
                 if (!grouped_done) {
@@ -2467,6 +2655,8 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                     }
 
                     if (asof.all_ties) {
+                        any_tie.store(true, std::memory_order_relaxed);
+                        ties.resize(n_right);
                         for (const auto& [key, rows] : right_groups) {
                             link_ties(rows.size(), [&](std::size_t i) { return rows[i]; });
                         }
@@ -2501,7 +2691,7 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                     }
                 }
 
-                if (asof.all_ties) {
+                if (asof.all_ties && any_tie.load(std::memory_order_relaxed)) {
                     std::vector<std::size_t> left_pairs;
                     std::vector<std::size_t> right_pairs;
                     left_pairs.reserve(n_left);

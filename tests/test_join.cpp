@@ -3264,6 +3264,161 @@ TEST_CASE("join: an asof join reads an unsorted right side as if sorted",
     }
 }
 
+// Under an `order` that restores the left rows, an as-of join reads an unsorted
+// left side as it is stored, and matches Categorical keys through their
+// dictionaries. Every answer must be the one over sides sorted beforehand,
+// also where the `order` cannot restore the rows: a repeated or descending
+// first key, a `head` in between, or a right column of the same name.
+TEST_CASE("join: an asof join under an order reads an unsorted left side as if sorted",
+          "[join][asof][parallel]") {
+    struct Row {
+        std::int64_t key;
+        std::int64_t time;
+    };
+    const auto table = [](const std::vector<Row>& rows, const std::string& side,
+                          std::int64_t first_entry) {
+        Column<Timestamp> ts;
+        Column<std::int64_t> key;
+        Column<std::string> symbol;
+        Column<Categorical>::codes_storage codes;
+        std::vector<std::string> dict;
+        for (std::int64_t k = 0; k < 9; ++k) {
+            dict.push_back("S" + std::to_string((k + first_entry) % 9));
+        }
+        Column<std::int64_t> row;
+        Column<std::int64_t> id;
+        Column<std::int64_t> block;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            ts.push_back(Timestamp{rows[i].time});
+            key.push_back(rows[i].key);
+            symbol.push_back("S" + std::to_string(rows[i].key));
+            codes.push_back(
+                static_cast<Column<Categorical>::code_type>((rows[i].key + 9 - first_entry) % 9));
+            row.push_back(static_cast<std::int64_t>(i));
+            // Both span keys, so that rows stored key by key are in this order
+            // but not, among equals, in time order.
+            id.push_back(static_cast<std::int64_t>(side == "l" ? i : i / 900));
+            block.push_back(static_cast<std::int64_t>(i / 700));
+        }
+        runtime::Table out;
+        out.add_column("ts", std::move(ts));
+        out.add_column(side + "key", std::move(key));
+        out.add_column(side + "symbol", std::move(symbol));
+        out.add_column(side + "cat", Column<Categorical>(std::move(dict), std::move(codes)));
+        out.add_column(side + "row", std::move(row));
+        out.add_column("id", std::move(id));
+        out.add_column(side + "block", std::move(block));
+        return out;
+    };
+    // Keys 0-6 on the right and 1-8 on the left, so each side has some alone.
+    const auto rows_by_key = [](std::int64_t from, std::int64_t to, std::int64_t per_key,
+                                std::int64_t step) {
+        std::vector<Row> rows;
+        for (std::int64_t k = from; k < to; ++k) {
+            for (std::int64_t i = 0; i < per_key; ++i) {
+                rows.push_back({.key = k, .time = (i * step) - 40});
+            }
+        }
+        return rows;
+    };
+    const auto shuffle = [](std::vector<Row> rows) {
+        for (std::size_t i = rows.size() - 1; i > 0; --i) {
+            std::swap(rows[i], rows[(i * 7'919) % (i + 1)]);
+        }
+        return rows;
+    };
+    const auto left_by_key = rows_by_key(1, 9, 300, 7);
+    auto one_early = left_by_key;
+    one_early[899].time = -50;
+    auto by_time = left_by_key;
+    std::ranges::stable_sort(by_time, {}, &Row::time);
+    const std::vector<std::pair<std::string, std::vector<Row>>> lefts{
+        {"by key", left_by_key},
+        {"one row early", one_early},
+        {"by time", by_time},
+        {"shuffled", shuffle(left_by_key)}};
+    auto tied = rows_by_key(0, 7, 400, 10);
+    for (auto& row : tied) {
+        row.time -= row.time % 30;
+    }
+    const std::vector<std::pair<std::string, std::vector<Row>>> rights{
+        {"by key", rows_by_key(0, 7, 400, 5)},
+        {"with ties", tied},
+        {"shuffled", shuffle(rows_by_key(0, 7, 400, 5))}};
+
+    runtime::ExecutionContext serial;
+    serial.parallel_threads = 1;
+    runtime::ExecutionContext parallel;
+    parallel.parallel_threads = 4;
+    parallel.parallel_min_rows = 0;
+    runtime::TableRegistry tables;
+    const auto run = [&](const std::string& src, const runtime::ExecutionContext& exec) {
+        auto parsed = parser::parse(src);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE(lowered.has_value());
+        auto out = runtime::interpret(*lowered.value(), tables, nullptr, nullptr, nullptr, exec);
+        INFO((out.has_value() ? "" : out.error()));
+        REQUIRE(out.has_value());
+        return std::move(*out);
+    };
+    const auto column = [](const runtime::Table& t, const char* name) {
+        const auto* entry = t.find_entry(name);
+        REQUIRE(entry != nullptr);
+        std::vector<std::optional<std::int64_t>> out;
+        const auto& values = std::get<Column<std::int64_t>>(*entry->column);
+        for (std::size_t r = 0; r < t.rows(); ++r) {
+            out.push_back(runtime::is_null(*entry, r) ? std::nullopt : std::optional{values[r]});
+        }
+        return out;
+    };
+    const auto ordering = [](const runtime::Table& t) {
+        std::string out;
+        if (const auto& keys = t.properties().ordering(); keys.has_value()) {
+            for (const auto& key : *keys) {
+                out += key.name + (key.ascending ? " asc " : " desc ");
+            }
+        }
+        return out;
+    };
+    for (const auto& [left_name, left] : lefts) {
+        tables.insert_or_assign("l", table(left, "l", 0));
+        tables.insert_or_assign("lsorted", run("as_timeframe(l, \"ts\");", serial));
+        for (const auto& [right_name, right] : rights) {
+            tables.insert_or_assign("r", table(right, "r", 4));
+            tables.insert_or_assign("rsorted", run("as_timeframe(r, \"ts\");", serial));
+            for (const char* on : {"ts", "{ts, lkey = rkey}", "{ts, lsymbol = rsymbol}",
+                                   "{ts, lcat = rcat}", "{ts, lkey = rkey, lsymbol = rsymbol}"}) {
+                for (const char* ties : {"", " ties all"}) {
+                    for (const char* rest :
+                         {"[order { lrow asc, rrow asc }]", "[order lrow][select { lrow, rrow }]",
+                          "[order { lblock asc, lrow asc }]", "[order lblock]", "[order id]",
+                          "[order { lrow desc }]", "[head 50][order lrow]",
+                          "[order { id asc, lrow asc, rrow asc }]", ""}) {
+                        const auto query = [&](const std::string& l, const std::string& r) {
+                            return "(" + l + " asof join " + r + " on " + on + ties +
+                                   " suffix { \"_l\", \"\" })" + rest + ";";
+                        };
+                        INFO(left_name << ", " << right_name << ": " << query("l", "r"));
+                        const auto want = run(query("lsorted", "rsorted"), serial);
+                        for (const auto* exec : {&serial, &parallel}) {
+                            const auto got = run(
+                                query("as_timeframe(l, \"ts\")", "as_timeframe(r, \"ts\")"), *exec);
+                            CHECK(column(got, "lrow") == column(want, "lrow"));
+                            CHECK(column(got, "rrow") == column(want, "rrow"));
+                            CHECK(got.time_index() == want.time_index());
+                            // Rows found in order already claim the keys asked for;
+                            // sorted ones also the time index, as the last key.
+                            CHECK(ordering(want).starts_with(ordering(got)));
+                            CHECK(ordering(got).empty() == ordering(want).empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // A unique build side probes in parallel by counting each range's matches and
 // writing the pairs straight into place. The output -- rows and their order --
 // must be the serial probe's, for hashed (Int64, String) and dictionary-resolved

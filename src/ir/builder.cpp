@@ -148,6 +148,7 @@ auto Builder::clone_node(const ir::Node& node) -> ir::NodePtr {
             clone = this->join(join.kind(), join.keys(), std::move(pred_clone), join.suffix(),
                                join.null_match(), join.expect(), join.take(), join.asof());
             ir::node_cast<ir::JoinNode>(*clone).set_pending_order(join.pending_order());
+            ir::node_cast<ir::JoinNode>(*clone).set_order_follows(join.order_follows());
             break;
         }
         case ir::NodeKind::Melt: {

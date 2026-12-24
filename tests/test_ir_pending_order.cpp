@@ -92,3 +92,23 @@ TEST_CASE("pending order: canonicalize lifts an order above a filter first",
     auto keys = pending_of("(lhs join rhs on id)[order { id asc }][filter id > 0];");
     CHECK(keys == std::vector<std::pair<std::string, bool>>{{"id", true}});
 }
+
+TEST_CASE("pending order: a join knows whether the order sorts exactly its rows",
+          "[ir][pending_order]") {
+    // An as-of join may give up its time order only then: a `head` in between
+    // keeps other rows of a join in another order.
+    const auto follows = [](std::string_view src) {
+        auto parsed = parser::parse(src);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE(lowered.has_value());
+        const auto* join = find_join(*lowered.value());
+        REQUIRE(join != nullptr);
+        return join->order_follows();
+    };
+    CHECK(follows("(lhs asof join rhs on ts)[order id];"));
+    CHECK(follows("(lhs asof join rhs on ts)[order id][select { id, v }];"));
+    CHECK_FALSE(follows("lhs asof join rhs on ts;"));
+    CHECK_FALSE(follows("(lhs asof join rhs on ts)[head 5][order id];"));
+    CHECK_FALSE(follows("(lhs asof join rhs on ts)[update { n = lag(v, 1) }][order id];"));
+}

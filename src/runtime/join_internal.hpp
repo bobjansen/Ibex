@@ -47,13 +47,15 @@ inline auto join_predicate_mask(const ir::Expr& predicate, const Table& table,
     return compute_mask(predicate, table, scalars, rows, nullptr);
 }
 
-/// How an as-of join's right side arrives. `ByTime` is what every TimeFrame
+/// How a side of an as-of join arrives. `ByTime` is what every TimeFrame
 /// promises. `AsStored` is a table whose promotion left out the sort: the join
 /// reads it as it stands where each equality key's rows ascend in time, which
 /// is all the search needs, and sorts it (stably, as `as_timeframe` does)
-/// otherwise. The answer is the same: the right side's row order shows only
-/// between rows of one key and one time, and a stable sort keeps that.
-enum class AsofRightOrder : std::uint8_t { ByTime, AsStored };
+/// otherwise. For the right side the answer is the same: its row order shows
+/// only between rows of one key and one time, and a stable sort keeps that. A
+/// left side gives its order to the output, so it may only come as stored when
+/// an `order` above cannot tell (`JoinNode::order_follows`).
+enum class AsofRowOrder : std::uint8_t { ByTime, AsStored };
 
 /// `pending_order` is what an `order` directly above this join will ask for
 /// (`ir::JoinNode::pending_order`), or empty. It can only shift which side is
@@ -65,8 +67,8 @@ enum class AsofRightOrder : std::uint8_t { ByTime, AsStored };
     const ir::JoinSuffixPolicy& suffix = {}, const std::vector<ir::OrderKey>& pending_order = {},
     ir::NullMatch null_match = ir::NullMatch::Never, const ir::JoinExpect& expect = {},
     ir::MatchSelection take = ir::MatchSelection::All, const ExecutionContext* exec = nullptr,
-    AsofOptions asof = {}, AsofRightOrder right_order = AsofRightOrder::ByTime)
-    -> std::expected<Table, std::string>;
+    AsofOptions asof = {}, AsofRowOrder right_order = AsofRowOrder::ByTime,
+    AsofRowOrder left_order = AsofRowOrder::ByTime) -> std::expected<Table, std::string>;
 
 /// Which column the fused left-join aggregate should read, given the `Update`
 /// nodes between the aggregate and the join, ordered aggregate-first. Returns

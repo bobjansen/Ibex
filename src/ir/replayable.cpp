@@ -119,6 +119,7 @@ auto clone_node_shallow(const Node& node, std::uint64_t& next) -> NodePtr {
                                                     join.suffix(), join.null_match(), join.expect(),
                                                     join.take(), join.asof());
             clone->set_pending_order(join.pending_order());
+            clone->set_order_follows(join.order_follows());
             return clone;
         }
         case NodeKind::Aggregate: {

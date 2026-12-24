@@ -70,6 +70,11 @@ void annotate_pending_orders(Node& root) {
         }
     }
 
+    // An earlier run's claim may be about an `order` since rewritten away.
+    if (root.kind() == NodeKind::Join) {
+        node_cast<JoinNode>(root).set_order_follows(false);
+    }
+
     if (root.kind() != NodeKind::Order || root.children().empty() ||
         root.children().front() == nullptr) {
         return;
@@ -83,6 +88,11 @@ void annotate_pending_orders(Node& root) {
     }
     if (auto* join = join_below(*root.mutable_children().front())) {
         join->set_pending_order(order.keys());
+        const Node* below = root.children().front().get();
+        while (below->kind() == NodeKind::Project) {
+            below = below->children().front().get();
+        }
+        join->set_order_follows(below == join);
     }
 }
 

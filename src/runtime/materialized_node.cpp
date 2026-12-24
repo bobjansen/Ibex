@@ -26,6 +26,7 @@
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -242,13 +243,44 @@ auto window_source_as_stored(const ir::AsTimeframeNode& node,
     return std::pair{std::move(*sorted), std::optional<ExecutionScope>{}};
 }
 
-/// The right side of an as-of join promoted by an `as_timeframe` directly below
-/// it, without the sort: the join finds out whether it needs one
-/// (`AsofRightOrder`). A side holding poison is sorted here, as before.
-auto asof_right_as_stored(const ir::AsTimeframeNode& node, const TableRegistry& registry,
-                          const ScalarRegistry* scalars, const ExternRegistry* externs,
-                          const ExecutionContext& exec)
-    -> std::expected<std::pair<Table, AsofRightOrder>, std::string> {
+/// Whether an `order` right above `join` puts back the order of the rows the
+/// join's left side was promoted from: its first key is a column of theirs that
+/// strictly ascends. Then rows equal on that key come from one left row, whose
+/// matches lie next to each other however the left side is ordered.
+auto order_restores_left_rows(const ir::JoinNode& join, const Table& left,
+                              const ExecutionContext& exec) -> bool {
+    if (!join.order_follows() || join.pending_order().empty() ||
+        !join.pending_order().front().ascending) {
+        return false;
+    }
+    const auto* entry = left.find_entry(join.pending_order().front().name);
+    if (entry == nullptr || entry->validity.has_value()) {
+        return false;
+    }
+    const auto* rows = std::get_if<Column<std::int64_t>>(&*entry->column);
+    if (rows == nullptr) {
+        return false;
+    }
+    std::atomic<bool> ascends{true};
+    for_row_ranges(&exec, left.rows(), [&](std::size_t begin, std::size_t end) {
+        const auto values = rows->integer_view();
+        for (std::size_t i = std::max<std::size_t>(begin, 1); i < end; ++i) {
+            if (values[i] <= values[i - 1]) {
+                ascends.store(false, std::memory_order_relaxed);
+                return;
+            }
+        }
+    });
+    return ascends.load();
+}
+
+/// A side of an as-of join promoted by an `as_timeframe` directly below it,
+/// without the sort where `may_skip` allows: the join finds out whether it
+/// needs one (`AsofRowOrder`). A side holding poison is sorted here, as before.
+auto asof_side_as_stored(const ir::AsTimeframeNode& node, const TableRegistry& registry,
+                         const ScalarRegistry* scalars, const ExternRegistry* externs,
+                         const ExecutionContext& exec, const auto& may_skip)
+    -> std::expected<std::pair<Table, AsofRowOrder>, std::string> {
     auto table = materialize_plan(*node.children().front(), registry, scalars, externs, exec);
     if (!table.has_value()) {
         return std::unexpected(std::move(table.error()));
@@ -256,16 +288,14 @@ auto asof_right_as_stored(const ir::AsTimeframeNode& node, const TableRegistry& 
     if (auto refused = make_time_index(*table, node.column())) {
         return std::unexpected(std::move(*refused));
     }
-    auto order = AsofRightOrder::AsStored;
-    if (!table_is_clean(*table)) {
-        table = order_table(*table, {{.name = node.column(), .ascending = true}}, exec);
-        if (!table.has_value()) {
-            return std::unexpected(std::move(table.error()));
-        }
-        order = AsofRightOrder::ByTime;
+    if (table_is_clean(*table) && may_skip(*table)) {
+        return std::pair{std::move(*table), AsofRowOrder::AsStored};
     }
-    table->set_properties(TableProperties::time_frame(node.column()));
-    return std::pair{std::move(*table), order};
+    auto sorted = sort_by_time_index(*table, node.column(), exec);
+    if (!sorted.has_value()) {
+        return std::unexpected(std::move(sorted.error()));
+    }
+    return std::pair{std::move(*sorted), AsofRowOrder::ByTime};
 }
 
 }  // namespace
@@ -780,27 +810,53 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (join.children().size() != 2) {
                 return std::unexpected("join node expects exactly two children");
             }
-            auto left = materialize_plan(*join.children()[0], registry, scalars, externs, exec);
-            if (!left) {
-                return std::unexpected(left.error());
-            }
-            const ir::Node& right_node = *join.children()[1];
-            auto right_order = AsofRightOrder::ByTime;
-            auto right = [&] -> std::expected<Table, std::string> {
+            const auto side = [&](const ir::Node& child, AsofRowOrder& row_order,
+                                  const auto& may_skip) -> std::expected<Table, std::string> {
                 if (join.kind() != ir::JoinKind::Asof ||
-                    right_node.kind() != ir::NodeKind::AsTimeframe) {
-                    return materialize_plan(right_node, registry, scalars, externs, exec);
+                    child.kind() != ir::NodeKind::AsTimeframe) {
+                    return materialize_plan(child, registry, scalars, externs, exec);
                 }
-                auto stored = asof_right_as_stored(ir::node_cast<ir::AsTimeframeNode>(right_node),
-                                                   registry, scalars, externs, exec);
+                auto stored = asof_side_as_stored(ir::node_cast<ir::AsTimeframeNode>(child),
+                                                  registry, scalars, externs, exec, may_skip);
                 if (!stored) {
                     return std::unexpected(std::move(stored.error()));
                 }
-                right_order = stored->second;
+                row_order = stored->second;
                 return std::move(stored->first);
-            }();
+            };
+            auto left_order = AsofRowOrder::ByTime;
+            auto left = side(*join.children()[0], left_order, [&](const Table& rows) {
+                return order_restores_left_rows(join, rows, exec);
+            });
+            if (!left) {
+                return std::unexpected(left.error());
+            }
+            if (left_order == AsofRowOrder::AsStored) {
+                // The order its rows do have, not the one a TimeFrame implies.
+                left->set_properties(TableProperties::recovered(
+                    std::vector<ir::OrderKey>{
+                        {.name = join.pending_order().front().name, .ascending = true}},
+                    ir::node_cast<ir::AsTimeframeNode>(*join.children()[0]).column(), {}));
+            }
+            auto right_order = AsofRowOrder::ByTime;
+            auto right = side(*join.children()[1], right_order, [](const Table&) { return true; });
             if (!right) {
                 return std::unexpected(right.error());
+            }
+            if (right_order == AsofRowOrder::AsStored) {
+                right->set_properties(TableProperties::time_frame(
+                    ir::node_cast<ir::AsTimeframeNode>(*join.children()[1]).column()));
+            }
+            if (left_order == AsofRowOrder::AsStored &&
+                right->find(join.pending_order().front().name) != nullptr) {
+                // Both sides have a column of that name, so the `order` may be
+                // by the right one.
+                left = sort_by_time_index(
+                    *left, ir::node_cast<ir::AsTimeframeNode>(*join.children()[0]).column(), exec);
+                if (!left) {
+                    return std::unexpected(left.error());
+                }
+                left_order = AsofRowOrder::ByTime;
             }
             // Only joins `plan_join` does not stream reach here (predicate,
             // nulls equal, expect, take, outer kinds, wider keys).
@@ -808,7 +864,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             return join_table_impl(left.value(), right.value(), join.kind(), join.keys(), pred,
                                    scalars, join_predicate_mask, join.suffix(),
                                    join.pending_order(), join.null_match(), join.expect(),
-                                   join.take(), &exec, join.asof(), right_order);
+                                   join.take(), &exec, join.asof(), right_order, left_order);
         }
         case ir::NodeKind::Melt: {
             const auto& mn = ir::node_cast<ir::MeltNode>(node);

@@ -1294,6 +1294,14 @@ class JoinNode final : public Node {
     }
     void set_pending_order(std::vector<OrderKey> keys) { pending_order_ = std::move(keys); }
 
+    /// Whether the `order` behind `pending_order()` sorts exactly this join's
+    /// rows, with at most column cuts between. Unlike the hint above this is
+    /// about results: it lets an as-of join, whose rows otherwise come out in
+    /// time order, emit them in any order that `order` cannot tell apart. A
+    /// `head` between the two would keep other rows, so it is not set there.
+    [[nodiscard]] auto order_follows() const noexcept -> bool { return order_follows_; }
+    void set_order_follows(bool follows) noexcept { order_follows_ = follows; }
+
     /// Rewrite the key list in place for optimizer transformations that retain
     /// matching semantics while changing physical spellings or folded-output
     /// metadata.
@@ -1319,6 +1327,7 @@ class JoinNode final : public Node {
     MatchSelection take_ = MatchSelection::All;
     AsofOptions asof_;
     std::vector<OrderKey> pending_order_;
+    bool order_follows_ = false;
     bool carry_poison_ = false;
 };
 

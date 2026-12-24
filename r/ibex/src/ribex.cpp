@@ -303,6 +303,111 @@ auto build_column_with_validity(R_xlen_t size, PushFn&& push)
                                : std::nullopt};
 }
 
+/// How the rows of a character vector are divided over the worker pool.
+struct RowRanges {
+    std::size_t rows = 0;
+    std::size_t count = 1;
+    std::size_t grain = 0;
+
+    /// `body(range, begin, end)` for every range. Ranges start at a multiple of
+    /// 64 rows, so that two of them never write to one validity word.
+    ///
+    /// A body reads R strings from a pool thread. That is safe for `CHAR` and
+    /// `LENGTH` of the elements of a plain vector, which only read memory, while
+    /// this thread waits and so cannot collect. Nothing else in R's API is.
+    template <typename Body>
+    void run(const Body& body) const {
+        const auto one = [&](std::size_t range) {
+            body(range, std::min(rows, range * grain), std::min(rows, (range + 1) * grain));
+        };
+        if (count == 1) {
+            one(0);
+            return;
+        }
+        auto batch = ibex::runtime::process_worker_pool().submit(count, one);
+        batch.wait();
+    }
+};
+
+auto split_rows(std::size_t rows) -> RowRanges {
+    constexpr std::size_t kMinRows = 32768;
+    constexpr std::size_t kAlign = 64;
+    std::size_t count = std::min(ibex::runtime::compute_thread_count(), rows / kMinRows);
+    if (count > 1) {
+        count = std::min(count, ibex::runtime::process_worker_pool().size());
+    }
+    count = std::max<std::size_t>(count, 1);
+    const std::size_t grain = ((rows + count - 1) / count + kAlign - 1) / kAlign * kAlign;
+    return {.rows = rows, .count = count, .grain = grain};
+}
+
+/// Bind an R character vector as a String column: measure every string, then
+/// copy each to its place.
+auto build_strings(const std::string& name, SEXP column_sexp, R_xlen_t size)
+    -> std::pair<ibex::runtime::ColumnValue, std::optional<ibex::runtime::ValidityBitmap>> {
+    const auto rows = static_cast<std::size_t>(size);
+    // Asked for here: a deferred vector allocates its strings on this call.
+    const SEXP* const values = STRING_PTR_RO(column_sexp);
+    const SEXP missing = NA_STRING;
+    const RowRanges ranges = split_rows(rows);
+
+    struct Measured {
+        std::size_t chars = 0;
+        bool has_nulls = false;
+    };
+    std::vector<Measured> measured(ranges.count);
+    ranges.run([&](std::size_t range, std::size_t begin, std::size_t end) {
+        Measured found;
+        for (std::size_t i = begin; i < end; ++i) {
+            if (values[i] == missing) {
+                found.has_nulls = true;
+            } else {
+                found.chars += static_cast<std::size_t>(LENGTH(values[i]));
+            }
+        }
+        measured[range] = found;
+    });
+
+    std::vector<std::size_t> starts(ranges.count);
+    std::size_t chars = 0;
+    bool has_nulls = false;
+    for (std::size_t range = 0; range < ranges.count; ++range) {
+        starts[range] = chars;
+        chars += measured[range].chars;
+        has_nulls = has_nulls || measured[range].has_nulls;
+    }
+    if (chars > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::runtime_error("column '" + name +
+                                 "' holds more than 4 GiB of text; bind it as a factor instead");
+    }
+
+    ibex::Column<std::string> column;
+    column.resize_for_gather(rows, chars);
+    std::uint32_t* const offsets = column.offsets_data();
+    char* const text = column.chars_data();
+    ibex::runtime::ValidityBitmap validity;
+    if (has_nulls) {
+        validity.assign(rows, true);
+    }
+    offsets[0] = 0;
+    ranges.run([&](std::size_t range, std::size_t begin, std::size_t end) {
+        std::size_t at = starts[range];
+        for (std::size_t i = begin; i < end; ++i) {
+            if (values[i] == missing) {
+                validity.set(i, false);
+            } else {
+                const auto length = static_cast<std::size_t>(LENGTH(values[i]));
+                std::memcpy(text + at, CHAR(values[i]), length);
+                at += length;
+            }
+            offsets[i + 1] = static_cast<std::uint32_t>(at);
+        }
+    });
+    return std::pair{ibex::runtime::ColumnValue{std::move(column)},
+                     has_nulls ? std::optional<ibex::runtime::ValidityBitmap>(std::move(validity))
+                               : std::nullopt};
+}
+
 /// Bind an R character vector as a Categorical column.
 ///
 /// Every other Ibex frontend already hands string columns over dictionary
@@ -322,66 +427,127 @@ auto build_column_with_validity(R_xlen_t size, PushFn&& push)
 /// text, so the same characters can arrive as two distinct CHARSXPs. Two
 /// dictionary entries holding equal text would split one group in two, so a
 /// pointer miss falls through to a lookup by text and only a text miss appends
-/// to the dictionary. The by-text map owns its keys: a `string_view` into
-/// `dictionary` would dangle the moment a short (SSO) entry moved under a
-/// reallocation.
+/// to the dictionary. That map is also the index the column needs, so it is
+/// handed over rather than built a second time.
+///
+/// Each range of rows numbers its own strings by pointer. The ranges' strings
+/// are then numbered together, in row order, so the dictionary lists them by
+/// first appearance however many ranges there were.
 auto build_categorical_from_strings(SEXP column_sexp, R_xlen_t size)
     -> std::pair<ibex::runtime::ColumnValue, std::optional<ibex::runtime::ValidityBitmap>> {
-    using code_type = ibex::Column<ibex::Categorical>::code_type;
-
-    std::vector<std::string> dictionary;
-    ibex::Column<ibex::Categorical>::codes_storage codes;
-    codes.reserve(static_cast<std::size_t>(size));
+    using Categorical = ibex::Column<ibex::Categorical>;
+    using code_type = Categorical::code_type;
     // Keyed by the pointer's integer value, not by `const void*`: the pointer
     // specialization hashes by identity, and CHARSXPs are aligned, so every
     // key landed in a handful of buckets. That is not a slow hash, it is a
     // quadratic scan -- 8M lookups against 252 colliding entries took 7.8s,
     // against 25ms once the value is mixed.
-    robin_hood::unordered_map<std::uintptr_t, code_type> by_pointer;
-    robin_hood::unordered_map<std::string, code_type> by_text;
+    using PointerCodes = robin_hood::unordered_map<std::uintptr_t, code_type>;
 
-    bool has_nulls = false;
-    ibex::runtime::ValidityBitmap validity;
-
+    const auto rows = static_cast<std::size_t>(size);
     const SEXP* const values = STRING_PTR_RO(column_sexp);
-    SEXP last = nullptr;
-    code_type last_code = 0;
-    for (R_xlen_t i = 0; i < size; ++i) {
-        SEXP value = values[i];
-        // Neighbouring rows often hold the same string.
-        if (value == last) {
-            codes.push_back(last_code);
-            continue;
-        }
-        if (value == NA_STRING) {
-            if (!has_nulls) {
-                has_nulls = true;
-                validity.assign(static_cast<std::size_t>(size), true);
-            }
-            validity.set(static_cast<std::size_t>(i), false);
-            codes.push_back(0);
-            continue;
-        }
+    const SEXP missing = NA_STRING;
+    const RowRanges ranges = split_rows(rows);
 
-        const auto [slot, inserted] =
-            by_pointer.try_emplace(reinterpret_cast<std::uintptr_t>(value), 0);
-        if (inserted) {
-            std::string text(CHAR(value));
-            if (const auto seen = by_text.find(text); seen != by_text.end()) {
-                slot->second = seen->second;
-            } else {
-                const auto code = static_cast<code_type>(dictionary.size());
-                by_text.emplace(text, code);
-                dictionary.push_back(std::move(text));
-                slot->second = code;
+    Categorical::codes_storage codes(rows);
+    code_type* const out = codes.data();
+    std::vector<std::vector<SEXP>> found(ranges.count);
+    // Not vector<bool>: ranges write their own element at the same time.
+    std::vector<char> range_has_nulls(ranges.count, 0);
+    ranges.run([&](std::size_t range, std::size_t begin, std::size_t end) {
+        PointerCodes by_pointer;
+        std::vector<SEXP> strings;
+        SEXP last = nullptr;
+        code_type last_code = 0;
+        for (std::size_t i = begin; i < end; ++i) {
+            const SEXP value = values[i];
+            // Neighbouring rows often hold the same string.
+            if (value != last) {
+                if (value == missing) {
+                    range_has_nulls[range] = 1;
+                    out[i] = 0;
+                    continue;
+                }
+                const auto [slot, inserted] =
+                    by_pointer.try_emplace(reinterpret_cast<std::uintptr_t>(value),
+                                           static_cast<code_type>(strings.size() + 1));
+                if (inserted) {
+                    strings.push_back(value);
+                }
+                last = value;
+                last_code = slot->second;
             }
+            out[i] = last_code;
         }
-        last = value;
-        last_code = slot->second;
-        codes.push_back(last_code);
+        found[range] = std::move(strings);
+    });
+
+    auto dictionary = std::make_shared<std::vector<std::string>>();
+    auto by_text = std::make_shared<Categorical::index_map>();
+    PointerCodes by_pointer;
+    // At least this many are distinct.
+    std::size_t distinct = 0;
+    for (const auto& strings : found) {
+        distinct = std::max(distinct, strings.size());
+    }
+    dictionary->reserve(distinct);
+    by_text->reserve(distinct);
+    if (ranges.count > 1) {
+        by_pointer.reserve(distinct);
+    }
+    std::vector<std::vector<code_type>> renumbered(ranges.count);
+    for (std::size_t range = 0; range < ranges.count; ++range) {
+        renumbered[range].reserve(found[range].size() + 1);
+        renumbered[range].push_back(0);
+        for (const SEXP value : found[range]) {
+            const auto next = static_cast<code_type>(dictionary->size());
+            code_type code = next;
+            // One range has met each pointer once already.
+            const auto known = ranges.count == 1
+                                   ? by_pointer.end()
+                                   : by_pointer.find(reinterpret_cast<std::uintptr_t>(value));
+            if (known != by_pointer.end()) {
+                code = known->second;
+            } else {
+                const std::string_view text(CHAR(value), static_cast<std::size_t>(LENGTH(value)));
+                const auto [slot, inserted] = by_text->try_emplace(std::string(text), next);
+                code = slot->second;
+                if (inserted) {
+                    dictionary->emplace_back(text);
+                }
+                if (ranges.count > 1) {
+                    by_pointer.emplace(reinterpret_cast<std::uintptr_t>(value), code);
+                }
+            }
+            renumbered[range].push_back(code);
+        }
     }
 
-    ibex::Column<ibex::Categorical> column(std::move(dictionary), std::move(codes));
+    const bool has_nulls = std::ranges::find(range_has_nulls, 1) != range_has_nulls.end();
+    ibex::runtime::ValidityBitmap validity;
+    if (has_nulls) {
+        validity.assign(rows, true);
+    }
+    // Without a branch on the row: missing values in no pattern mispredict it.
+    auto* const words = has_nulls ? validity.words_data() : nullptr;
+    ranges.run([&](std::size_t range, std::size_t begin, std::size_t end) {
+        const code_type* const final_codes = renumbered[range].data();
+        for (std::size_t block = begin; block < end; block += 64) {
+            const std::size_t stop = std::min(end, block + 64);
+            std::uint64_t present = 0;
+            for (std::size_t i = block; i < stop; ++i) {
+                // Code 0 is a missing value, and what one becomes.
+                const code_type local = out[i];
+                present |= std::uint64_t{local != 0} << (i - block);
+                out[i] = final_codes[static_cast<std::size_t>(local)];
+            }
+            if (words != nullptr) {
+                words[block / 64] = present;
+            }
+        }
+    });
+
+    Categorical column(std::move(dictionary), std::move(by_text), std::move(codes));
     return std::pair{ibex::runtime::ColumnValue{std::move(column)},
                      has_nulls ? std::optional<ibex::runtime::ValidityBitmap>(std::move(validity))
                                : std::nullopt};
@@ -593,13 +759,7 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
                 if (encode_strings) {
                     return build_categorical_from_strings(column_sexp, size);
                 }
-                return build_column_with_validity<std::string>(size, [&](R_xlen_t i) {
-                    SEXP value = STRING_ELT(column_sexp, i);
-                    if (value == NA_STRING) {
-                        return std::pair{std::string{}, false};
-                    }
-                    return std::pair{std::string(CHAR(value)), true};
-                });
+                return build_strings(name, column_sexp, size);
             default:
                 return std::unexpected("column '" + name + "' has unsupported R type");
         }

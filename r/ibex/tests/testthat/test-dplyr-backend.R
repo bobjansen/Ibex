@@ -362,6 +362,40 @@ test_that("categorical_strings binds character columns as Categorical", {
     )
 })
 
+test_that("a text column long enough to be read in parallel arrives as it was", {
+    n <- 300007L
+    key <- (seq_len(n) * 7919L) %% 5003L
+    text <- paste0(strrep("x", key %% 23L), key)
+    text[key == 11L] <- ""
+    late <- c(rep("first", n - 3L), "second", NA, "third")
+    df <- data.frame(plain = text, gaps = replace(text, key %% 5L == 0L, NA), late = late,
+                     all_na = rep(NA_character_, n), unique = as.character(seq_len(n)))
+    for (encoded in c(FALSE, TRUE)) {
+        # Data frames of a few rows are read in one piece.
+        for (rows in list(seq_len(n), 1:70, integer())) {
+            input <- df[rows, , drop = FALSE]
+            rownames(input) <- NULL
+            session <- create_session()
+            out <- as.data.frame(session_eval(session, "src;", tables = list(
+                src = if (encoded) structure(input, ibex_categorical_strings = TRUE) else input)))
+            for (name in names(input)) {
+                expect_identical(as.character(out[[name]]), input[[name]], label = paste(name, encoded, length(rows)))
+            }
+            if (encoded && length(rows)) {
+                # The dictionary lists the strings by first appearance.
+                expect_identical(levels(out$gaps), unique(stats::na.omit(input$gaps)), ignore_attr = TRUE)
+            }
+        }
+    }
+    # The same bytes in two encodings are two R strings, here in different parts.
+    marked <- "caf\u00e9"
+    unmarked <- marked
+    Encoding(unmarked) <- "bytes"
+    input <- structure(data.frame(g = c(rep(marked, n), unmarked)), ibex_categorical_strings = TRUE)
+    out <- session_eval(create_session(), "src;", tables = list(src = input))
+    expect_identical(nlevels(as.data.frame(out)$g), 1L)
+})
+
 test_that("the display name is the caller's expression, not the data", {
     # `substitute(x)` reports the promise's expression only until something
     # rebinds `x`. Both the nanoarrow conversion and `categorical_strings`

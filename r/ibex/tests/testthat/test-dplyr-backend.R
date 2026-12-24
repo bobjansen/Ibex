@@ -2061,6 +2061,38 @@ test_that("if_else uses a typed case and handles missing conditions", {
                  dplyr::mutate(input, v = dplyr::if_else(flag, 1, 2, ptype = double())))
 })
 
+test_that("ifelse() answers as R does where its types agree", {
+    day <- as.Date("2026-01-02")
+    df <- tibble::tibble(flag = c(TRUE, FALSE, NA, TRUE), i = c(1L, NA, 3L, 4L), x = c(2, 0, NA, NaN),
+                         s = c("a", "b", NA, "c"), d = as.Date("2026-01-01") + 0:3,
+                         p = as.POSIXct("2026-01-01", tz = "UTC") + 0:3, f = factor(c("u", "v", "u", NA)))
+    lazy <- ibex_tbl(df, fallback = "error")
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = ifelse(flag, i, x), b = ifelse(x > 1, "high", "low"),
+                                   c = ifelse(is.na(s), "none", s), e = ifelse(flag, i, NA),
+                                   g = ifelse(no = -x, test = d > day, yes = x),
+                                   h = base::ifelse(flag, x > 1, FALSE), j = ifelse(i > 1L, ifelse(flag, 1, 2), 3),
+                                   k = ifelse(d == day, 1L, 0L), l = ifelse(TRUE, "a", "b")))
+    same(function(t) dplyr::filter(t, ifelse(flag, x > 0, FALSE)))
+    same(function(t) dplyr::summarise(t, a = sum(ifelse(f == "u", i, 0L), na.rm = TRUE), .by = flag))
+
+    refused <- rlang::exprs(
+        ifelse(flag, d, d), ifelse(flag, p, NA), ifelse(flag, f, f), ifelse(flag, i, s), ifelse(i, 1, 2),
+        ifelse(TRUE, x, 0), ifelse(flag, x), ifelse(flag, x, max(x))
+    )
+    for (call in refused) {
+        expect_error(dplyr::mutate(lazy, a = !!call), "Cannot translate `ifelse(", fixed = TRUE,
+                     class = "ibex_translation_error")
+    }
+    replay <- ibex_tbl(df, fallback = "collect")
+    expect_equal(dplyr::mutate(replay, a = ifelse(flag, d, d), b = ifelse(flag, i, s)),
+                 dplyr::mutate(df, a = ifelse(flag, d, d), b = ifelse(flag, i, s)))
+    ifelse <- function(test, yes, no) no
+    expect_error(dplyr::mutate(lazy, a = ifelse(flag, 1, 2)), class = "ibex_translation_error")
+})
+
 test_that("mutate retains columns and places only new ones", {
     input <- tibble::tibble(g = c("b", "a", "b"), x = c(1, 2, 4), w = c(2, 3, 5),
                             spare = c(TRUE, FALSE, TRUE))

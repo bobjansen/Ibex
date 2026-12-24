@@ -993,7 +993,7 @@ ibex_known_calls <- function() {
     if (!is.null(ibex_dplyr_state$known_calls)) return(ibex_dplyr_state$known_calls)
     names <- list(
         base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
-                 "mean", "min", "max", "is.na", "is.nan", "as.Date"),
+                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse"),
         stats = c("median", "cor", "sd"),
         dplyr = c("coalesce", "between", "if_else", "first", "last", "n", "min_rank", "dense_rank", "row_number",
                   "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all"),
@@ -1205,10 +1205,27 @@ ibex_refuse_infinite_time <- function(values, expr) {
     }
 }
 
-ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggregate) {
-    matched <- tryCatch(match.call(dplyr::if_else, expr), error = function(e) NULL)
-    if (is.null(matched) || !all(c("condition", "true", "false") %in% names(matched)) ||
-        any(!names(matched)[-1L] %in% c("condition", "true", "false", "missing")) ||
+# ifelse() as the if_else() it equals. It differs in keeping no class, so that a
+# date comes out as a number, and in mixing any types.
+ibex_translate_ifelse <- function(expr, quo_env, x, context, state, inside_aggregate) {
+    matched <- tryCatch(as.list(match.call(base::ifelse, expr))[-1L], error = function(e) NULL)
+    if (!setequal(names(matched), c("test", "yes", "no"))) {
+        ibex_unsupported("Native ifelse() requires test, yes and no.", expr)
+    }
+    arms <- list(condition = matched$test, true = matched$yes, false = matched$no)
+    value <- ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate, arms)
+    if (value$type %in% c("Date", "Timestamp")) {
+        ibex_unsupported("ifelse() turns dates and times into numbers. if_else() keeps them.", expr)
+    }
+    value
+}
+
+# `matched` holds the arguments by if_else()'s names.
+ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggregate,
+                                   matched = tryCatch(as.list(match.call(dplyr::if_else, expr))[-1L],
+                                                      error = function(e) NULL)) {
+    if (!all(c("condition", "true", "false") %in% names(matched)) ||
+        any(!names(matched) %in% c("condition", "true", "false", "missing")) ||
         is.null(matched$true) || is.null(matched$false)) {
         ibex_unsupported("Native if_else() requires condition, true and false, with optional missing.", expr)
     }
@@ -1811,6 +1828,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     if (identity == "dplyr::if_else") {
         return(ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate))
+    }
+    if (identity == "base::ifelse") {
+        return(ibex_translate_ifelse(expr, quo_env, x, context, state, inside_aggregate))
     }
     if (identity %in% c("dplyr::n")) {
         if (length(args)) ibex_unsupported("`n()` takes no arguments.", expr)

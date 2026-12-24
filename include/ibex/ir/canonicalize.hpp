@@ -71,6 +71,10 @@ namespace ibex::ir {
 ///  R22. `Filter(Project(x))` → `Project(Filter(x))` for subset-evaluable predicates
 ///       whose non-lexical column references all survive the projection. Hidden
 ///       input columns must not shadow an unqualified scalar binding.
+///  R23. `Update(g, by, Update(f, by, x))` → `Update(f ++ g, by, x)`, and the same through
+///       two equal `window`s, for unguarded updates over the same keys that write neither a
+///       key nor a column twice and hold no `panic`. Fields run in order, so `g` still reads
+///       what `f` wrote; the groups are found once.
 ///
 /// Pure on IR: takes ownership and returns the rewritten tree. The emitted
 /// operator tree is identical to what `build_operator` would produce via its

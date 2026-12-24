@@ -10653,6 +10653,75 @@ TEST_CASE("a numeric case follows three-valued logic on every row", "[update][ca
               .has_value());
 }
 
+// Rule R23 of canonicalize.
+TEST_CASE("updates over the same groups run as one", "[update][canonicalize]") {
+    runtime::Table t;
+    t.add_column("ts", Column<Timestamp>{Timestamp{0}, Timestamp{1'000'000'000},
+                                         Timestamp{2'000'000'000}, Timestamp{3'000'000'000}});
+    t.add_column("g", Column<std::int64_t>{1, 2, 1, 2});
+    t.add_column("x", Column<double>{1.0, 10.0, 3.0, 30.0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    const auto updates = [](const ir::Node& root) {
+        std::size_t count = 0;
+        const auto walk = [&count](const auto& self, const ir::Node& node) -> void {
+            count += node.kind() == ir::NodeKind::Update ? 1 : 0;
+            for (const auto& child : node.children()) {
+                self(self, *child);
+            }
+        };
+        walk(walk, root);
+        return count;
+    };
+    struct Case {
+        const char* source;
+        std::size_t updates;
+        std::vector<double> z;
+    };
+    const std::vector<Case> cases{
+        // `z` reads the column the first update adds.
+        {.source = "t[update { p = lag(x, 1, default = 0.0) }, by g]"
+                   "[update { z = p + sum(x) }, by g];",
+         .updates = 1,
+         .z = {4.0, 40.0, 5.0, 50.0}},
+        {.source = "as_timeframe(t, \"ts\")[window 3s, update { m = rolling_sum(x) }, by g]"
+                   "[window 3s, update { z = m + rolling_max(x) }, by g];",
+         .updates = 1,
+         .z = {2.0, 7.0, 20.0, 70.0}},
+        // Another window, other groups, an overwritten key, a guard, and a
+        // column written twice keep their own updates.
+        {.source = "as_timeframe(t, \"ts\")[window 3s, update { m = rolling_sum(x) }, by g]"
+                   "[window 1s, update { z = m + rolling_max(x) }, by g];",
+         .updates = 2,
+         .z = {}},
+        {.source = "t[update { p = sum(x) }, by g][update { z = p + sum(x) }, by { g, x }];",
+         .updates = 2,
+         .z = {5.0, 50.0, 7.0, 70.0}},
+        {.source = "t[update { g = min(g) * 0 }, by g][update { z = sum(x) }, by g];",
+         .updates = 2,
+         .z = {44.0, 44.0, 44.0, 44.0}},
+        {.source = "t[update { z = 0.0 + sum(x) }, by g]"
+                   "[where x > 5.0 update { z = max(x) }, by g];",
+         .updates = 2,
+         .z = {4.0, 30.0, 4.0, 30.0}},
+        {.source = "t[update { x = x + sum(x) }, by g][update { x = x + sum(x) }, by g]"
+                   "[select { z = x }];",
+         .updates = 3,  // the select computes `z` in one of its own
+         .z = {17.0, 170.0, 19.0, 190.0}},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.source);
+        auto ir = require_ir(c.source);
+        CHECK(updates(*ir) == c.updates);
+        auto out = runtime::interpret(*ir, registry);
+        REQUIRE(out.has_value());
+        if (!c.z.empty()) {
+            const auto& z = std::get<Column<double>>(*out->find("z"));
+            CHECK(std::vector<double>(z.begin(), z.end()) == c.z);
+        }
+    }
+}
+
 TEST_CASE("round's mode is a RoundMode, bare or qualified, and never a column", "[round][enum]") {
     runtime::Table t;
     t.add_column("x", Column<double>{2.5, -2.5, 3.5, 1.2});

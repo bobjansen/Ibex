@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -757,6 +758,89 @@ auto try_filter_past_update(NodePtr node) -> TryResult {
     return {.changed = true, .node = std::move(update_owned)};
 }
 
+/// Whether the grouped update `next` can run as further fields of the update
+/// `first` below it. Fields run in order, each reading the ones before it, so
+/// this needs only that both see the same groups.
+auto joins_grouped_update(const UpdateNode& first, const UpdateNode& next) -> bool {
+    const auto same_key = [](const ColumnRef& a, const ColumnRef& b) {
+        return a.name == b.name && a.lexical == b.lexical;
+    };
+    if (next.group_by().empty() ||
+        !std::ranges::equal(first.group_by(), next.group_by(), same_key)) {
+        return false;
+    }
+    robin_hood::unordered_set<std::string> written;
+    for (const auto* update : {&first, &next}) {
+        if (update->guard() != nullptr || !update->tuple_fields().empty() ||
+            update->carry_poison() || update->children().size() != 1) {
+            return false;
+        }
+        for (const auto& field : update->fields()) {
+            // A `panic` stays with the operator that collects it.
+            if (field.carry_poison || contains_panic(field.expr) ||
+                !written.insert(field.alias).second ||
+                std::ranges::any_of(update->group_by(), [&](const ColumnRef& key) {
+                    return key.name == field.alias;
+                })) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Move the fields of `from` behind those of `into`.
+void append_fields(UpdateNode& into, UpdateNode& from) {
+    auto& fields = into.mutable_fields();
+    fields.reserve(fields.size() + from.fields().size());
+    std::ranges::move(from.mutable_fields(), std::back_inserter(fields));
+}
+
+// R23: two updates over the same groups become one, which finds the groups --
+// and with `window` lays the rows out by them -- once. Generated queries write
+// one update per column.
+//   Update(Update(x)) → Update(x)
+//   Window(Update(Window(Update(x)))) → Window(Update(x)), same window
+auto try_join_grouped_updates(NodePtr node) -> TryResult {
+    if (node->kind() == NodeKind::Update) {
+        auto& next = node_cast<UpdateNode>(*node);
+        if (next.children().size() != 1 || next.children().front()->kind() != NodeKind::Update) {
+            return {.changed = false, .node = std::move(node)};
+        }
+        auto& first = node_cast<UpdateNode>(*next.children().front());
+        if (!joins_grouped_update(first, next)) {
+            return {.changed = false, .node = std::move(node)};
+        }
+        append_fields(first, next);
+        return {.changed = true, .node = take_unique_child(*node)};
+    }
+    if (node->kind() != NodeKind::Window || node->children().size() != 1 ||
+        node->children().front()->kind() != NodeKind::Update) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    const auto& outer = node_cast<WindowNode>(*node);
+    auto& next = node_cast<UpdateNode>(*node->mutable_children().front());
+    if (next.children().size() != 1 || next.children().front()->kind() != NodeKind::Window) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    auto& inner = node_cast<WindowNode>(*next.mutable_children().front());
+    const auto plain = [](const WindowNode& window) {
+        return !window.select_only() && !window.carry_poison();
+    };
+    if (!plain(outer) || !plain(inner) || outer.duration() != inner.duration() ||
+        outer.aligned() != inner.aligned() || inner.children().size() != 1 ||
+        inner.children().front()->kind() != NodeKind::Update) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    auto& first = node_cast<UpdateNode>(*inner.mutable_children().front());
+    if (!joins_grouped_update(first, next)) {
+        return {.changed = false, .node = std::move(node)};
+    }
+    append_fields(first, next);
+    NodePtr update = take_unique_child(*node);
+    return {.changed = true, .node = take_unique_child(*update)};
+}
+
 // R18: Filter(Aggregate(x)) → Aggregate(Filter(x)) when the predicate only
 // references group_by columns. Group_by columns pass through the aggregate
 // unchanged, so filtering them above is observably the same as below — but
@@ -1078,7 +1162,7 @@ using RuleFn = TryResult (*)(NodePtr);
 // by later ones. Rule names mirror the Rx labels in canonicalize.hpp.
 // Shrink the size when removing a rule: a missing initializer is a null RuleFn,
 // and the driver calls it (942 tests segfaulted the one time that happened).
-constexpr std::array<std::pair<std::string_view, RuleFn>, 18> kRules{{
+constexpr std::array<std::pair<std::string_view, RuleFn>, 19> kRules{{
     {"R19:filter-merge", try_filter_merge},
     {"R17:simplify-predicate", try_simplify_predicate},
     {"R1:filter-past-order", try_filter_past_order},
@@ -1091,6 +1175,7 @@ constexpr std::array<std::pair<std::string_view, RuleFn>, 18> kRules{{
     {"R13-14:limit-collapse", try_limit_collapse},
     {"R15:order-drop-pinned-keys", try_order_drop_pinned_keys},
     {"R12:filter-past-update", try_filter_past_update},
+    {"R23:join-grouped-updates", try_join_grouped_updates},
     {"R18:filter-past-aggregate", try_filter_past_aggregate},
     {"R20:project-prune-above-aggregate", try_project_prune_above_aggregate},
     {"R21:project-collapse", try_project_collapse},

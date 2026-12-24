@@ -52,6 +52,30 @@ These native forms preserve encounter order and
 grouping columns still present in the result. Each input can carry its own
 scalar captures.
 
+### Group, don't loop
+
+Each query costs a few milliseconds to plan, however small its table. A loop over
+`split()` data pays that for every piece, and leaves nothing to run in parallel.
+Keep the data in one table and name the piece in `.by`:
+
+```r
+# One query per symbol
+trades |>
+  split(~symbol) |>
+  lapply(\(x) ibex_tbl(x) |> mutate(ret = price / lag(price) - 1) |>
+    summarise(symbol = first(symbol), vol = sd(ret, na.rm = TRUE)) |> collect()) |>
+  bind_rows()
+
+# One query for all of them
+ibex_tbl(trades) |>
+  mutate(ret = price / lag(price) - 1, .by = symbol) |>
+  summarise(vol = sd(ret, na.rm = TRUE), .by = symbol) |>
+  collect()
+```
+
+When the data arrives as a list of tables, bind it once first:
+`ibex_tbl(dplyr::bind_rows(tables))`.
+
 The R bridge keeps `NA` distinct from `NaN`. Native numeric reductions use R's
 zero for an empty sum and NaN for an empty mean. Floating-point minimum and
 maximum use positive and negative infinity respectively when no values remain.

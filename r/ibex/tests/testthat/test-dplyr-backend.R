@@ -2113,3 +2113,49 @@ test_that("%in% takes a long list", {
         expect_lt(nchar(plan$code), 200L)
     }
 })
+
+test_that("a bound column keeps every value and what is missing", {
+    session <- create_session()
+    zone <- "UTC"
+    data <- data.frame(
+        number = c(1.5, NA, NaN, -0, Inf, 2^53),
+        integer = c(1L, NA, -3L, 0L, .Machine$integer.max, 7L),
+        flag = c(TRUE, NA, FALSE, TRUE, FALSE, NA),
+        # Whole and fractional seconds, on both sides of 1970.
+        time = as.POSIXct(c(1700000000, NA, 1700000000.25, -1.5, -86400, 0), origin = "1970-01-01", tz = zone),
+        day = as.Date(c(20000, NA, -1, 0, 1, 2), origin = "1970-01-01"),
+        whole_day = structure(c(20000L, NA, -1L, 0L, 1L, 2L), class = "Date")
+    )
+    data$row <- 1:6
+    data$text <- c("b", "a", NA, "a", "", "\u00e9t\u00e9")
+    data$level <- factor(c("x", NA, "\u00e9", "x", "x", "\u00e9"), levels = c("\u00e9", "unused", "x"))
+    for (encoded in c(FALSE, TRUE)) {
+        lazy <- ibex_tbl(data, session = session, categorical_strings = encoded)
+        # A filter, so that the values come back from Ibex.
+        got <- as.data.frame(dplyr::collect(dplyr::filter(lazy, row > 0L)))
+        expect_identical(is.nan(got$number), is.nan(data$number))
+        expect_identical(got$number, data$number)
+        expect_identical(as.integer(got$integer), data$integer)
+        expect_identical(got$flag, data$flag)
+        expect_equal(as.numeric(got$time), as.numeric(data$time), tolerance = 0)
+        expect_identical(as.numeric(got$day), as.numeric(data$day))
+        expect_identical(as.numeric(got$whole_day), as.numeric(data$day))
+        expect_identical(as.character(got$text), data$text)
+        expect_identical(as.character(got$level), as.character(data$level))
+        expect_s3_class(got$level, "factor")
+    }
+    expect_error(ibex_tbl(data.frame(t = as.POSIXct(1e300, tz = zone)), session = session),
+                 "column 't' is out of range for Ibex Timestamp")
+    expect_error(ibex_tbl(data.frame(d = as.Date(Inf)), session = session), "column 'd' must be finite")
+})
+
+test_that("a result's factors come from its codes, also of a part of a table", {
+    session <- create_session()
+    data <- data.frame(id = 1:5, level = factor(c("b", NA, "a", "b", "a")))
+    lazy <- ibex_tbl(data, session = session)
+    got <- dplyr::collect(dplyr::filter(lazy, id > 1L))
+    expect_identical(as.character(got$level), c(NA, "a", "b", "a"))
+    none <- dplyr::collect(dplyr::filter(lazy, id > 9L))
+    expect_identical(nrow(none), 0L)
+    expect_s3_class(none$level, "factor")
+})

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -35,6 +36,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -267,6 +269,11 @@ auto build_scalar_from_r(SEXP value, const std::string& name)
     }
 }
 
+/// R's NA, told from other NaNs. Asking R costs a call, so only for a NaN.
+auto is_na(double value) -> bool {
+    return std::isnan(value) && R_IsNA(value) != 0;
+}
+
 template <typename T, typename PushFn>
 auto build_column_with_validity(R_xlen_t size, PushFn&& push)
     -> std::pair<ibex::runtime::ColumnValue, std::optional<ibex::runtime::ValidityBitmap>> {
@@ -336,8 +343,16 @@ auto build_categorical_from_strings(SEXP column_sexp, R_xlen_t size)
     bool has_nulls = false;
     ibex::runtime::ValidityBitmap validity;
 
+    const SEXP* const values = STRING_PTR_RO(column_sexp);
+    SEXP last = nullptr;
+    code_type last_code = 0;
     for (R_xlen_t i = 0; i < size; ++i) {
-        SEXP value = STRING_ELT(column_sexp, i);
+        SEXP value = values[i];
+        // Neighbouring rows often hold the same string.
+        if (value == last) {
+            codes.push_back(last_code);
+            continue;
+        }
         if (value == NA_STRING) {
             if (!has_nulls) {
                 has_nulls = true;
@@ -361,7 +376,9 @@ auto build_categorical_from_strings(SEXP column_sexp, R_xlen_t size)
                 slot->second = code;
             }
         }
-        codes.push_back(slot->second);
+        last = value;
+        last_code = slot->second;
+        codes.push_back(last_code);
     }
 
     ibex::Column<ibex::Categorical> column(std::move(dictionary), std::move(codes));
@@ -409,12 +426,22 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
             if (TYPEOF(column_sexp) != REALSXP) {
                 return std::unexpected("column '" + name + "' POSIXct data must be numeric");
             }
+            const double* const values = REAL_RO(column_sexp);
+            const std::string context = "column '" + name + "'";
             auto built = build_column_with_validity<ibex::Timestamp>(size, [&](R_xlen_t i) {
-                const double value = REAL(column_sexp)[i];
-                if (ISNA(value)) {
+                const double value = values[i];
+                if (is_na(value)) {
                     return std::pair{ibex::Timestamp{}, false};
                 }
-                auto ts = parse_timestamp_seconds(value, "column '" + name + "'");
+                // A whole number of seconds needs no rounding.
+                constexpr double kWholeLimit = 9.0e9;
+                if (value > -kWholeLimit && value < kWholeLimit) {
+                    const auto whole = static_cast<std::int64_t>(value);
+                    if (static_cast<double>(whole) == value) {
+                        return std::pair{ibex::Timestamp{whole * 1'000'000'000}, true};
+                    }
+                }
+                auto ts = parse_timestamp_seconds(value, context);
                 if (!ts.has_value()) {
                     throw std::runtime_error(ts.error());
                 }
@@ -430,20 +457,29 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
             if (TYPEOF(column_sexp) != REALSXP && TYPEOF(column_sexp) != INTSXP) {
                 return std::unexpected("column '" + name + "' Date data must be numeric");
             }
+            const std::string context = "column '" + name + "'";
+            if (TYPEOF(column_sexp) == INTSXP) {
+                const int* const values = INTEGER_RO(column_sexp);
+                return build_column_with_validity<ibex::Date>(size, [&](R_xlen_t i) {
+                    const bool valid = values[i] != NA_INTEGER;
+                    return std::pair{valid ? ibex::Date{values[i]} : ibex::Date{}, valid};
+                });
+            }
+            const double* const values = REAL_RO(column_sexp);
             return build_column_with_validity<ibex::Date>(size, [&](R_xlen_t i) {
-                double value = 0.0;
-                if (TYPEOF(column_sexp) == REALSXP) {
-                    value = REAL(column_sexp)[i];
-                    if (ISNA(value)) {
-                        return std::pair{ibex::Date{}, false};
-                    }
-                } else {
-                    if (INTEGER(column_sexp)[i] == NA_INTEGER) {
-                        return std::pair{ibex::Date{}, false};
-                    }
-                    value = static_cast<double>(INTEGER(column_sexp)[i]);
+                const double value = values[i];
+                if (is_na(value)) {
+                    return std::pair{ibex::Date{}, false};
                 }
-                auto date = parse_date_days(value, "column '" + name + "'");
+                // A whole number of days needs no rounding.
+                constexpr double kWholeLimit = 2.0e9;
+                if (value > -kWholeLimit && value < kWholeLimit) {
+                    const auto whole = static_cast<std::int32_t>(value);
+                    if (static_cast<double>(whole) == value) {
+                        return std::pair{ibex::Date{whole}, true};
+                    }
+                }
+                auto date = parse_date_days(value, context);
                 if (!date.has_value()) {
                     throw std::runtime_error(date.error());
                 }
@@ -462,9 +498,10 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
             if (TYPEOF(column_sexp) != REALSXP) {
                 return std::unexpected("column '" + name + "' integer64 data must be numeric");
             }
+            const double* const values = REAL_RO(column_sexp);
             return build_column_with_validity<std::int64_t>(size, [&](R_xlen_t i) {
                 std::int64_t value = 0;
-                std::memcpy(&value, &REAL(column_sexp)[i], sizeof(value));
+                std::memcpy(&value, &values[i], sizeof(value));
                 // bit64 spells NA as the smallest int64 rather than R's NA
                 // real, so ISNA() would not see it.
                 if (value == std::numeric_limits<std::int64_t>::min()) {
@@ -497,10 +534,12 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
             column.reserve(static_cast<std::size_t>(size));
             bool has_nulls = false;
             ibex::runtime::ValidityBitmap validity;
+            const int* const codes = INTEGER_RO(column_sexp);
+            const R_xlen_t level_count = XLENGTH(levels);
             for (R_xlen_t i = 0; i < size; ++i) {
-                const int value = INTEGER(column_sexp)[i];
+                const int value = codes[i];
                 const bool valid = value != NA_INTEGER;
-                if (valid && (value < 1 || value > XLENGTH(levels))) {
+                if (valid && (value < 1 || value > level_count)) {
                     return std::unexpected("column '" + name + "' factor has an out-of-range code");
                 }
                 if (!valid && !has_nulls) {
@@ -520,30 +559,36 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
         }
 
         switch (TYPEOF(column_sexp)) {
-            case LGLSXP:
+            case LGLSXP: {
+                const int* const values = LOGICAL_RO(column_sexp);
                 return build_column_with_validity<bool>(size, [&](R_xlen_t i) {
-                    const int value = LOGICAL(column_sexp)[i];
+                    const int value = values[i];
                     if (value == NA_LOGICAL) {
                         return std::pair{false, false};
                     }
                     return std::pair{value != 0, true};
                 });
-            case INTSXP:
+            }
+            case INTSXP: {
+                const int* const values = INTEGER_RO(column_sexp);
                 return build_column_with_validity<std::int64_t>(size, [&](R_xlen_t i) {
-                    const int value = INTEGER(column_sexp)[i];
+                    const int value = values[i];
                     if (value == NA_INTEGER) {
                         return std::pair{std::int64_t{0}, false};
                     }
                     return std::pair{static_cast<std::int64_t>(value), true};
                 });
-            case REALSXP:
+            }
+            case REALSXP: {
+                const double* const values = REAL_RO(column_sexp);
                 return build_column_with_validity<double>(size, [&](R_xlen_t i) {
-                    const double value = REAL(column_sexp)[i];
-                    if (ISNA(value)) {
+                    const double value = values[i];
+                    if (is_na(value)) {
                         return std::pair{0.0, false};
                     }
                     return std::pair{value, true};
                 });
+            }
             case STRSXP:
                 if (encode_strings) {
                     return build_categorical_from_strings(column_sexp, size);
@@ -954,6 +999,91 @@ extern "C" SEXP ibex_c_int64_precision_risk(SEXP column_sexp) {
         }
     }
     return Rf_ScalarLogical(FALSE);
+}
+
+namespace {
+
+auto is_null_at(const ArrowArray& array, int64_t row) -> bool {
+    if (array.null_count == 0 || array.n_buffers < 1 || array.buffers[0] == nullptr) {
+        return false;
+    }
+    const auto bit = static_cast<uint64_t>(row + array.offset);
+    const auto* bits = static_cast<const uint8_t*>(array.buffers[0]);
+    return ((bits[bit / 8] >> (bit % 8)) & 1U) == 0;
+}
+
+/// The factor a dictionary column is, its parts copied as they stand, or
+/// `R_NilValue` for one with other than int32 codes over plain text.
+auto dictionary_factor(const ArrowArray& codes, const ArrowSchema& schema) -> SEXP {
+    const ArrowArray* const text = codes.dictionary;
+    if (text == nullptr || std::string_view(schema.format) != "i" ||
+        std::string_view(schema.dictionary->format) != "u" || text->length > INT_MAX) {
+        return R_NilValue;
+    }
+    SEXP levels = PROTECT(Rf_allocVector(STRSXP, text->length));
+    if (text->length > 0) {
+        const auto* const offsets = static_cast<const int32_t*>(text->buffers[1]) + text->offset;
+        const auto* const chars = static_cast<const char*>(text->buffers[2]);
+        for (int64_t i = 0; i < text->length; ++i) {
+            const int size = offsets[i + 1] - offsets[i];
+            SET_STRING_ELT(levels, i,
+                           is_null_at(*text, i) ? NA_STRING
+                           : size == 0 ? R_BlankString
+                                       : Rf_mkCharLenCE(chars + offsets[i], size, CE_UTF8));
+        }
+    }
+    SEXP out = PROTECT(Rf_allocVector(INTSXP, codes.length));
+    int* const values = INTEGER(out);
+    const auto* const source =
+        codes.length > 0 ? static_cast<const int32_t*>(codes.buffers[1]) + codes.offset : nullptr;
+    for (int64_t i = 0; i < codes.length; ++i) {
+        // Zero-based in Arrow and one-based in R.
+        values[i] = is_null_at(codes, i) ? NA_INTEGER : source[i] + 1;
+    }
+    Rf_setAttrib(out, R_LevelsSymbol, levels);
+    SEXP factor_class = PROTECT(Rf_mkString("factor"));
+    Rf_setAttrib(out, R_ClassSymbol, factor_class);
+    UNPROTECT(3);
+    return out;
+}
+
+}  // namespace
+
+/// What R needs to know of a result's columns, asked once for all of them:
+/// `list(dictionary =, int64 =, factors =)`. `factors` holds a factor for each
+/// dictionary column it can be made for, and NULL otherwise.
+extern "C" SEXP ibex_c_result_columns(SEXP array_sexp, SEXP schema_sexp) {
+    const auto* array = static_cast<const ArrowArray*>(R_ExternalPtrAddr(array_sexp));
+    const auto* schema = static_cast<const ArrowSchema*>(R_ExternalPtrAddr(schema_sexp));
+    if (array == nullptr || array->release == nullptr || schema == nullptr ||
+        schema->release == nullptr || array->n_children != schema->n_children) {
+        Rf_error("a result's array and schema must be live and match");
+    }
+    const auto count = static_cast<R_xlen_t>(schema->n_children);
+    SEXP dictionary = PROTECT(Rf_allocVector(LGLSXP, count));
+    SEXP int64 = PROTECT(Rf_allocVector(LGLSXP, count));
+    SEXP factors = PROTECT(Rf_allocVector(VECSXP, count));
+    for (R_xlen_t i = 0; i < count; ++i) {
+        const ArrowSchema& column = *schema->children[i];
+        const bool encoded = column.dictionary != nullptr;
+        LOGICAL(dictionary)[i] = encoded ? TRUE : FALSE;
+        // Timestamps are int64 too but spell themselves differently.
+        LOGICAL(int64)[i] = std::string_view(column.format) == "l" ? TRUE : FALSE;
+        if (encoded && array->offset == 0) {
+            SET_VECTOR_ELT(factors, i, dictionary_factor(*array->children[i], column));
+        }
+    }
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, 3));
+    SEXP names = PROTECT(Rf_allocVector(STRSXP, 3));
+    SET_VECTOR_ELT(out, 0, dictionary);
+    SET_VECTOR_ELT(out, 1, int64);
+    SET_VECTOR_ELT(out, 2, factors);
+    SET_STRING_ELT(names, 0, Rf_mkChar("dictionary"));
+    SET_STRING_ELT(names, 1, Rf_mkChar("int64"));
+    SET_STRING_ELT(names, 2, Rf_mkChar("factors"));
+    Rf_setAttrib(out, R_NamesSymbol, names);
+    UNPROTECT(5);
+    return out;
 }
 
 extern "C" SEXP ibex_c_arrow_buffer_addresses(SEXP array_sexp) {

@@ -97,7 +97,8 @@ as_ibex_result <- function(payload, format) {
         return(array)
     }
 
-    result <- warn_int64_precision(convert_ibex_array(array, schema), schema)
+    columns <- .Call(ibex_c_result_columns, array, schema)
+    result <- warn_int64_precision(convert_ibex_array(array, schema, columns), columns$int64)
     if (isTRUE(payload$scalar)) {
         # `[1L]`, not `[[1L]]`: single brackets keep Date, POSIXct (and its
         # zone), factor and integer64 classes.
@@ -117,26 +118,25 @@ as_ibex_result <- function(payload, format) {
 # the dictionary is large: a column of 10M distinct values took 7.5s, against
 # 1.5s to convert the same dictionary as plain character. So assemble each
 # factor from its parts: the codes as integers, the dictionary as character.
+# `ibex_c_result_columns()` does that for the codes and text Ibex exports.
 # Every other column keeps the conversion `as.data.frame()` would have chosen.
-convert_ibex_array <- function(array, schema) {
-    children <- schema$children
-    if (!length(children)) {
-        return(as.data.frame(array))
-    }
-    is_dictionary <- vapply(children, function(child) !is.null(child$dictionary), logical(1))
-    if (!any(is_dictionary) || array$offset != 0L) {
+convert_ibex_array <- function(array, schema, known) {
+    if (!any(known$dictionary) || array$offset != 0L) {
         return(as.data.frame(array))
     }
 
-    columns <- lapply(seq_along(children), function(i) {
-        child <- array$children[[i]]
-        if (is_dictionary[[i]]) {
-            dictionary_to_factor(child, children[[i]])
+    types <- schema$children
+    children <- array$children
+    columns <- lapply(seq_along(types), function(i) {
+        if (!is.null(known$factors[[i]])) {
+            known$factors[[i]]
+        } else if (known$dictionary[[i]]) {
+            dictionary_to_factor(children[[i]], types[[i]])
         } else {
-            nanoarrow::convert_array(child, to = nanoarrow::infer_nanoarrow_ptype(children[[i]]))
+            nanoarrow::convert_array(children[[i]], to = nanoarrow::infer_nanoarrow_ptype(types[[i]]))
         }
     })
-    names(columns) <- names(children)
+    names(columns) <- names(types)
     structure(columns, class = "data.frame", row.names = c(NA_integer_, -as.integer(array$length)))
 }
 
@@ -165,19 +165,12 @@ dictionary_to_factor <- function(child, child_schema) {
 # no longer anything to tell them apart. Warn, name the columns, and leave the
 # data alone: a caller who needs those values intact can reach for bit64 on
 # the way in and knows to do something different on the way out.
-warn_int64_precision <- function(data, schema) {
-    children <- schema$children
-    if (!is.data.frame(data) || !length(children) || length(children) != length(data)) {
-        return(data)
-    }
-    lossy <- vapply(seq_along(children), function(i) {
-        # "l" is Arrow's format string for int64. Timestamps are int64 too but
-        # spell themselves differently, and nanoarrow already warns for those.
-        if (!identical(children[[i]]$format, "l")) {
-            return(FALSE)
-        }
-        .Call(ibex_c_int64_precision_risk, data[[i]])
-    }, logical(1))
+#
+# `int64` says which columns were Int64. Timestamps are not, and nanoarrow
+# already warns for those.
+warn_int64_precision <- function(data, int64) {
+    lossy <- int64
+    for (i in which(int64)) lossy[[i]] <- .Call(ibex_c_int64_precision_risk, data[[i]])
     if (any(lossy)) {
         rlang::warn(paste0(
             "Int64 values at or beyond 2^53 were converted to double and may have ",

@@ -9,6 +9,7 @@ SEXP ibex_c_eval_file(SEXP path_sexp, SEXP plugin_paths_sexp, SEXP tables_sexp, 
 SEXP ibex_c_eval_ibex(SEXP query_sexp, SEXP plugin_paths_sexp, SEXP tables_sexp, SEXP scalars_sexp);
 SEXP ibex_c_arrow_buffer_addresses(SEXP array_sexp);
 SEXP ibex_c_int64_precision_risk(SEXP column_sexp);
+SEXP ibex_c_result_columns(SEXP array_sexp, SEXP schema_sexp);
 SEXP ibex_c_create_session(SEXP plugin_paths_sexp);
 SEXP ibex_c_reset_session(SEXP session_sexp);
 SEXP ibex_c_session_eval_ibex(SEXP session_sexp, SEXP query_sexp, SEXP tables_sexp,
@@ -32,6 +33,7 @@ static const R_CallMethodDef call_methods[] = {
     {"ibex_c_eval_file", (DL_FUNC)&ibex_c_eval_file, 4},
     {"ibex_c_eval_ibex", (DL_FUNC)&ibex_c_eval_ibex, 4},
     {"ibex_c_int64_precision_risk", (DL_FUNC)&ibex_c_int64_precision_risk, 1},
+    {"ibex_c_result_columns", (DL_FUNC)&ibex_c_result_columns, 2},
     {"ibex_c_reset_session", (DL_FUNC)&ibex_c_reset_session, 1},
     {"ibex_c_session_eval_file", (DL_FUNC)&ibex_c_session_eval_file, 4},
     {"ibex_c_session_eval_ibex", (DL_FUNC)&ibex_c_session_eval_ibex, 4},

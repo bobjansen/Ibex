@@ -3445,6 +3445,130 @@ TEST_CASE("median by integer and Categorical keys: parallel cell grouping matche
     }
 }
 
+TEST_CASE("plain aggregates beside median or count_distinct fold after grouping",
+          "[runtime][aggregate][median]") {
+    // count/sum/mean/min/max next to an aggregate that needs every row's group
+    // are folded per row range and merged. Null rows hold payloads a fold must
+    // not read; group 6 has one NaN; group 8 is all null. `last` has no such
+    // pass, so with it the row loop runs too and must not fold the rest twice.
+    // Whole numbers throughout, so every sum is exact in any order.
+    constexpr std::size_t kRows = 100'000;
+    struct Want {
+        std::int64_t rows = 0;
+        std::int64_t valid = 0;
+        std::int64_t sum = 0;
+        std::int64_t lo = std::numeric_limits<std::int64_t>::max();
+        std::int64_t hi = std::numeric_limits<std::int64_t>::min();
+        std::int64_t last_row = 0;
+    };
+    constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+    Column<std::int64_t> g;
+    Column<std::int64_t> wide;
+    Column<std::int64_t> i;
+    Column<double> d;
+    Column<std::int64_t> pos;
+    runtime::ValidityBitmap valid;
+    std::map<std::int64_t, Want> want;
+    std::vector<std::int64_t> order;
+    bool seen_nan = false;
+    for (std::size_t row = 0; row < kRows; ++row) {
+        const auto key = static_cast<std::int64_t>(row % 9);
+        const auto value = static_cast<std::int64_t>((row * 2'654'435'761ULL) % 100'003) - 50'000;
+        const bool ok = key != 8 && row % 11 != 4;
+        const bool nan = ok && key == 6 && !seen_nan && row > kRows / 2;
+        seen_nan = seen_nan || nan;
+        g.push_back(key);
+        wide.push_back(key * 1'000'000'007);
+        i.push_back(ok ? value : 1'000'000'000'000);
+        d.push_back(nan ? kNaN : ok ? static_cast<double>(value) : -1e15);
+        pos.push_back(static_cast<std::int64_t>(row));
+        valid.push_back(ok);
+        if (!want.contains(key)) {
+            order.push_back(key);
+        }
+        Want& w = want[key];
+        w.rows += 1;
+        w.last_row = static_cast<std::int64_t>(row);
+        if (ok) {
+            w.valid += 1;
+            w.sum += value;
+            w.lo = std::min(w.lo, value);
+            w.hi = std::max(w.hi, value);
+        }
+    }
+    runtime::Table t;
+    t.add_column("g", g);
+    t.add_column("w", wide);
+    t.add_column("i", i);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(runtime::ValidityBitmap(valid));
+    t.add_column("d", d);
+    t.columns.back().validity = ibex::runtime::Nullness::fresh(std::move(valid));
+    t.add_column("pos", pos);
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+
+    for (const std::string collected : {"median(i)", "count_distinct(i)"}) {
+        for (const std::string key : {"g", "w"}) {
+            for (const std::string extra : {"", ", last = last(pos)"}) {
+                INFO(collected << " by " << key << extra);
+                auto program = parser::parse(
+                    "t[select { c = " + collected +
+                    ", n = count(), si = sum(i), mi = mean(i), li = min(i), hi = max(i), "
+                    "sd = sum(d), md = mean(d), ld = min(d), hd = max(d)" +
+                    extra + " }, by " + key + "];");
+                REQUIRE(program.has_value());
+                auto ir = parser::lower(program.value());
+                REQUIRE(ir.has_value());
+                for (const std::size_t threads : {std::size_t{1}, std::size_t{8}}) {
+                    INFO("threads " << threads);
+                    runtime::ExecutionContext exec;
+                    exec.parallel_threads = threads;
+                    exec.parallel_min_rows = 0;
+                    const auto out =
+                        runtime::interpret(*ir.value(), registry, nullptr, nullptr, nullptr, exec);
+                    REQUIRE(out.has_value());
+                    REQUIRE(out->rows() == order.size());
+                    const auto ints = [&](const char* name) -> const Column<std::int64_t>& {
+                        return std::get<Column<std::int64_t>>(*out->find(name));
+                    };
+                    const auto dbls = [&](const char* name) -> const Column<double>& {
+                        return std::get<Column<double>>(*out->find(name));
+                    };
+                    for (std::size_t r = 0; r < order.size(); ++r) {
+                        INFO("group " << order[r]);
+                        const Want& w = want.at(order[r]);
+                        REQUIRE(ints("n")[r] == w.rows);
+                        if (!extra.empty()) {
+                            REQUIRE(ints("last")[r] == w.last_row);
+                        }
+                        for (const char* name : {"mi", "li", "hi", "md", "ld", "hd"}) {
+                            REQUIRE(runtime::is_null(*out->find_entry(name), r) == (w.valid == 0));
+                        }
+                        if (w.valid == 0) {
+                            continue;
+                        }
+                        REQUIRE(ints("si")[r] == w.sum);
+                        REQUIRE(ints("li")[r] == w.lo);
+                        REQUIRE(ints("hi")[r] == w.hi);
+                        const double mean =
+                            static_cast<double>(w.sum) / static_cast<double>(w.valid);
+                        REQUIRE(dbls("mi")[r] == mean);
+                        if (order[r] == 6) {
+                            REQUIRE(std::isnan(dbls("sd")[r]));
+                            REQUIRE(std::isnan(dbls("md")[r]));
+                            continue;
+                        }
+                        REQUIRE(dbls("sd")[r] == static_cast<double>(w.sum));
+                        REQUIRE(dbls("md")[r] == mean);
+                        REQUIRE(dbls("ld")[r] == static_cast<double>(w.lo));
+                        REQUIRE(dbls("hd")[r] == static_cast<double>(w.hi));
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("std, alone or beside median: the per-range moment pass skips nulls and merges ranges",
           "[runtime][aggregate][median]") {
     // std() alone (the chunked aggregate) or next to a collected aggregate

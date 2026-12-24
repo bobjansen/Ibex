@@ -528,13 +528,16 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
         return state;
     };
 
-    // Set once the aggregates are known: std() is folded by the moment pass
-    // after grouping rather than per row here.
-    bool moment_after_grouping = false;
+    // Set once the aggregates are known: the ones a pass after grouping folds,
+    // which update_state leaves alone. Empty when there are none.
+    std::vector<char> after_grouping;
     const auto update_state = [&](AggSlot* slots, std::size_t row) -> std::optional<std::string> {
         for (std::size_t i = 0; i < aggregations.size(); ++i) {
             const auto& agg = aggregations[i];
             AggSlot& slot = slots[i];
+            if (!after_grouping.empty() && after_grouping[i] != 0) {
+                continue;
+            }
             if (agg.func == ir::AggFunc::Count) {
                 slot.count += 1;
                 continue;
@@ -621,9 +624,6 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 // dominant cost of median/quantile by-group. CountDistinct fills a
                 // per-group set in its own pass after grouping for the same reason.
                 continue;
-            }
-            if (agg.func == ir::AggFunc::Stddev && moment_after_grouping) {
-                continue;  // the moment pass below, after grouping
             }
             if (agg.func == ir::AggFunc::Stddev) {
                 double x{};
@@ -1407,7 +1407,9 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
         std::vector<std::size_t> count_distinct_aggs;
         std::vector<std::size_t> paired_aggs;
         std::vector<std::size_t> moment_aggs;
+        std::vector<std::size_t> plain_aggs;
         for (std::size_t i = 0; i < plan.size(); ++i) {
+            const bool numeric = plan[i].int_col != nullptr || plan[i].dbl_col != nullptr;
             if (plan[i].func == ir::AggFunc::Median || plan[i].func == ir::AggFunc::Quantile ||
                 plan[i].func == ir::AggFunc::Skew || plan[i].func == ir::AggFunc::Kurtosis) {
                 collect_aggs.push_back(i);
@@ -1415,25 +1417,43 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 count_distinct_aggs.push_back(i);
             } else if (ir::agg_is_paired(plan[i].func)) {
                 paired_aggs.push_back(i);
-            } else if (plan[i].func == ir::AggFunc::Stddev &&
-                       (std::holds_alternative<Column<double>>(*agg_columns[i]) ||
-                        std::holds_alternative<Column<std::int64_t>>(*agg_columns[i]))) {
+            } else if (plan[i].func == ir::AggFunc::Stddev && numeric) {
                 moment_aggs.push_back(i);
+            } else if (plan[i].func == ir::AggFunc::Count ||
+                       (numeric &&
+                        (plan[i].func == ir::AggFunc::Sum ||
+                         plan[i].func == ir::AggFunc::SumOrNull ||
+                         plan[i].func == ir::AggFunc::Mean || plan[i].func == ir::AggFunc::Min ||
+                         plan[i].func == ir::AggFunc::Max))) {
+                plain_aggs.push_back(i);
             }
         }
-        // std() alongside a collected aggregate (h2o q6: median and sd by two
-        // ids) used to fold per row in the serial state loop -- the only
-        // serial pass left there. With row_gid already needed, it folds per
-        // row range after grouping instead, like cov/corr.
-        moment_after_grouping =
-            !moment_aggs.empty() &&
-            (!collect_aggs.empty() || !count_distinct_aggs.empty() || !paired_aggs.empty());
-        if (!moment_after_grouping) {
+        // std(), sum(), count() and the like alongside a collected aggregate
+        // (h2o q6: median and sd by two ids) used to fold per row in the serial
+        // state loop -- the only serial pass left there, and one such aggregate
+        // was enough to bring it back. With row_gid already needed, they fold
+        // per row range after grouping instead, like cov/corr.
+        const bool needs_row_gid =
+            !collect_aggs.empty() || !count_distinct_aggs.empty() || !paired_aggs.empty();
+        if (needs_row_gid) {
+            after_grouping.assign(plan.size(), 0);
+            for (const auto* aggs :
+                 {&collect_aggs, &count_distinct_aggs, &paired_aggs, &moment_aggs, &plain_aggs}) {
+                for (const std::size_t i : *aggs) {
+                    after_grouping[i] = 1;
+                }
+            }
+        } else {
             moment_aggs.clear();
+            plain_aggs.clear();
         }
+        // Whether any aggregate is left for the row loop to update.
+        const bool per_row_states =
+            after_grouping.empty() ||
+            std::ranges::any_of(after_grouping, [](char done) { return done == 0; });
         // Every path below writes each row's group id before anything reads it.
         ::ibex::detail::NoInitVector<std::uint32_t> row_gid;
-        if (!collect_aggs.empty() || !count_distinct_aggs.empty() || !paired_aggs.empty()) {
+        if (needs_row_gid) {
             row_gid.resize(rows);
         }
         // Fixed contiguous row ranges, one per worker, numbered in row order.
@@ -1491,15 +1511,9 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
         // records the first row of every cell, the earliest wins, and the
         // groups are created in that row order through the same index calls
         // the loop makes. The row loop then only updates the per-row states,
-        // and is skipped when every aggregate is collected below. A nullable
+        // and is skipped when a pass below folds every aggregate. A nullable
         // key has one more offset past its span for null; the index the
         // groups are created through already tells null from the payload.
-        // cov/corr are folded after grouping too, so they count here.
-        const bool collect_only =
-            !collect_aggs.empty() || !paired_aggs.empty()
-                ? collect_aggs.size() + paired_aggs.size() + moment_aggs.size() ==
-                      aggregations.size()
-                : false;
         std::vector<std::int64_t> cell_lo(key_cols.size(), 0);
         std::vector<std::uint64_t> cell_stride(key_cols.size(), 0);
         std::vector<std::uint64_t> cell_null(key_cols.size(), 0);
@@ -1684,7 +1698,7 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 });
                 group_cells([out](std::size_t row) { return out[row]; });
             }
-            for (std::size_t row = 0; !collect_only && row < rows; ++row) {
+            for (std::size_t row = 0; per_row_states && row < rows; ++row) {
                 if (auto err = update_state(states[row_gid[row]].slots.data(), row)) {
                     return std::unexpected(*err);
                 }
@@ -1714,6 +1728,9 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 row_gid[row] = gid;
             }
 
+            if (!per_row_states) {
+                continue;
+            }
             if (auto err = update_state(states[gid].slots.data(), row)) {
                 return std::unexpected(*err);
             }
@@ -1866,6 +1883,94 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 slot.count = static_cast<std::int64_t>(acc[g].n);
                 slot.double_value = acc[g].mean;
                 slot.m2 = acc[g].m2;
+            }
+        }
+
+        // count(), sum(), mean(), min() and max(): the same per-range fold,
+        // into slots `agg_combine` merges per group in range order.
+        for (const std::size_t ai : plain_aggs) {
+            const std::size_t n_groups = states.size();
+            const ir::AggFunc func = plan[ai].func;
+            const ExprType kind = plan[ai].kind;
+            const ValidityBitmap* vb = agg_validity[ai];
+            const auto fold = [&](std::span<AggSlotCore> acc, std::size_t begin, std::size_t end) {
+                if (func == ir::AggFunc::Count) {
+                    for (std::size_t row = begin; row < end; ++row) {
+                        acc[row_gid[row]].count += 1;
+                    }
+                    return;
+                }
+                const auto each = [&](const auto* data, const auto& add) {
+                    for (std::size_t row = begin; row < end; ++row) {
+                        if (vb == nullptr || (*vb)[row]) {
+                            add(acc[row_gid[row]], data[row]);
+                        }
+                    }
+                };
+                const auto run = [&](const auto* data) {
+                    constexpr bool kDouble =
+                        std::is_same_v<std::remove_cvref_t<decltype(*data)>, double>;
+                    if (func == ir::AggFunc::Mean) {
+                        each(data, [](AggSlotCore& slot, auto v) {
+                            slot.double_value += static_cast<double>(v);
+                            slot.count += 1;
+                        });
+                    } else if (func == ir::AggFunc::Min || func == ir::AggFunc::Max) {
+                        const bool is_min = func == ir::AggFunc::Min;
+                        each(data, [is_min](AggSlotCore& slot, auto v) {
+                            if constexpr (kDouble) {
+                                slot.double_value = !slot.present() ? v
+                                                    : is_min ? float_min(slot.double_value, v)
+                                                             : float_max(slot.double_value, v);
+                            } else {
+                                const auto value = static_cast<std::int64_t>(v);
+                                slot.int_value = !slot.present() ? value
+                                                 : is_min        ? std::min(slot.int_value, value)
+                                                                 : std::max(slot.int_value, value);
+                            }
+                            slot.mark_present();
+                        });
+                    } else {
+                        each(data, [](AggSlotCore& slot, auto v) {
+                            if constexpr (kDouble) {
+                                slot.double_value += v;
+                            } else {
+                                slot.int_value += static_cast<std::int64_t>(v);
+                            }
+                            slot.mark_present();
+                        });
+                    }
+                };
+                if (plan[ai].dbl_col != nullptr) {
+                    run(plan[ai].dbl_col->data());
+                } else {
+                    with_physical_values(*plan[ai].int_col, run);
+                }
+            };
+            std::vector<AggSlotCore> acc(n_groups);
+            constexpr std::size_t kMaxPartialGroups = std::size_t{1} << 20;
+            if (range_workers >= 2 && rows > 0 && n_groups * range_workers <= kMaxPartialGroups) {
+                std::vector<AggSlotCore> partial(range_workers * n_groups);
+                for_row_range(range_workers, [&](std::size_t r, std::size_t b, std::size_t e) {
+                    fold(std::span<AggSlotCore>(partial).subspan(r * n_groups, n_groups), b, e);
+                });
+                for (std::size_t r = 0; r < range_workers; ++r) {
+                    for (std::size_t g = 0; g < n_groups; ++g) {
+                        agg_combine(acc[g], partial[(r * n_groups) + g], func, kind);
+                    }
+                }
+            } else {
+                fold(acc, 0, rows);
+            }
+            for (std::size_t g = 0; g < n_groups; ++g) {
+                AggSlot& slot = states[g].slots[ai];
+                slot.count = acc[g].count;
+                slot.has_value = acc[g].present();
+                if (kind == ExprType::Double || func == ir::AggFunc::Mean) {
+                    slot.double_value = acc[g].double_value;
+                } else {
+                    slot.int_value = acc[g].int_value;
+                }
             }
         }
 

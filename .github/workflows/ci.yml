@@ -188,7 +188,14 @@ jobs:
             -DIBEX_BUILD_LIGHTGBM=OFF
 
       - name: Build
-        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+        env:
+          CL: -FS  # compilers in one project share a debug database
+        # Without these properties MSBuild compiles the files of a project one at
+        # a time. They share one limit, which /MP would apply to each project.
+        # PowerShell splits an unquoted `-p:` argument at the colon.
+        run: >-
+          cmake --build build --config ${{ matrix.build_type }} --parallel --
+          "-p:UseMultiToolTask=true" "-p:EnforceProcessCountAcrossBuilds=true"
 
       - name: Test
         run: |

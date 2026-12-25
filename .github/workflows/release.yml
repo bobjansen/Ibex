@@ -105,9 +105,12 @@ jobs:
 
       - name: Build
         shell: bash
+        env:
+          CL: -FS  # read by MSVC only; see the Windows build in ci.yml
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cmake --build build-release --config Release --parallel
+            cmake --build build-release --config Release --parallel -- \
+              -p:UseMultiToolTask=true -p:EnforceProcessCountAcrossBuilds=true
           else
             cmake --build build-release --parallel
           fi

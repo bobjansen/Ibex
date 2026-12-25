@@ -329,6 +329,39 @@ TEST_CASE("required_columns: distinct cannot be narrowed", "[ir][required_column
     CHECK(demand.at("t").all);
 }
 
+TEST_CASE("required_columns: an operator over the time index says it reads it",
+          "[ir][required_columns]") {
+    const auto resample = [](ir::NodePtr input) {
+        std::vector<ir::AggSpec> aggs;
+        aggs.push_back(ir::AggSpec{
+            .func = ir::AggFunc::Sum, .column = ir::ColumnRef{.name = "v"}, .alias = "s"});
+        return with_child(std::make_unique<ir::ResampleNode>(ir::NodeId{8}, std::chrono::minutes{1},
+                                                             refs({"k"}), std::move(aggs)),
+                          std::move(input));
+    };
+    // The scanned table is the TimeFrame: which column it is on is not known.
+    const auto unnamed = ir::required_columns(*resample(make_scan("t"))).at("t");
+    CHECK(unnamed.names == std::set<std::string>{"k", "v"});
+    CHECK(unnamed.time_index);
+    CHECK_FALSE(unnamed.all);
+
+    const auto named =
+        ir::required_columns(
+            *resample(with_child(std::make_unique<ir::AsTimeframeNode>(ir::NodeId{3}, "at"),
+                                 make_scan("t"))))
+            .at("t");
+    CHECK(named.names == std::set<std::string>{"at", "k", "v"});
+    CHECK_FALSE(named.time_index);
+
+    // A rewrite of the join must not drop it for want of a name.
+    auto join = std::make_unique<ir::JoinNode>(ir::NodeId{2}, ir::JoinKind::Inner,
+                                               std::vector<ir::JoinKey>{"id"});
+    const ir::Node* joined = join.get();
+    join->add_child(make_scan("left"));
+    join->add_child(std::make_unique<ir::ScanNode>(ir::NodeId{9}, "right"));
+    CHECK(ir::join_output_demand(*resample(std::move(join))).at(joined).all);
+}
+
 TEST_CASE("required_columns: an unmodelled node widens rather than under-reading",
           "[ir][required_columns]") {
     // Cov reads every numeric column and names none of them. The pass must not

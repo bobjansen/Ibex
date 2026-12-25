@@ -1312,9 +1312,23 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             }
             apply_join_nullability(join, left, right, plan, out);
 
+            // An asof join's result is a TimeFrame on its left time index; any
+            // other join's is a DataFrame.
+            std::optional<std::string> time_index;
+            if (join.kind() == JoinKind::Asof && left.time_index().has_value()) {
+                const auto index = std::ranges::find_if(plan, [&](const JoinOutputColumn& column) {
+                    return column.side == JoinOutputSide::Left &&
+                           left_names[column.source_index] == *left.time_index();
+                });
+                if (index != plan.end()) {
+                    time_index = index->name;
+                }
+            }
+
             const bool left_only = join.kind() == JoinKind::Semi || join.kind() == JoinKind::Anti;
             SchemaInfo result = SchemaInfo::known(
-                std::move(out), left_only ? left.is_open() : (left.is_open() || right.is_open()));
+                std::move(out), left_only ? left.is_open() : (left.is_open() || right.is_open()),
+                std::move(time_index));
             add_join_unique_keys(join, left, right, plan, result);
             return result;
         }

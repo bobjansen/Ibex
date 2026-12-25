@@ -76,14 +76,16 @@ auto empty_like(const ibex::runtime::ColumnValue& src) -> ibex::runtime::ColumnV
 /// file rewritten between two reads behaves.
 ///
 /// `decodes`, when given, records how many rows each decode served
-/// (`kWholeSource` for a decode with no selection).
+/// (`kWholeSource` for a decode with no selection). `read`, when given, collects
+/// the columns the decodes served.
 constexpr std::size_t kWholeSource = std::numeric_limits<std::size_t>::max();
 
 void register_live_source(ExternRegistry& registry, std::string name, std::shared_ptr<Table> live,
-                          const std::shared_ptr<std::vector<std::size_t>>& decodes = nullptr) {
+                          const std::shared_ptr<std::vector<std::size_t>>& decodes = nullptr,
+                          const std::shared_ptr<std::set<std::string>>& read = nullptr) {
     registry.register_lazy_table(
         std::move(name),
-        [live = std::move(live), decodes](const ibex::runtime::ExternArgs&)
+        [live = std::move(live), decodes, read](const ibex::runtime::ExternArgs&)
             -> std::expected<ibex::runtime::LazyTablePtr, std::string> {
             Table schema;
             for (const auto& col : live->columns) {
@@ -92,8 +94,12 @@ void register_live_source(ExternRegistry& registry, std::string name, std::share
             const std::size_t rows = live->rows();
             return std::make_shared<ibex::runtime::LazyTable>(
                 std::move(schema), rows,
-                [live, decodes](const std::vector<std::string>& names,
-                                const Selection* selection) -> std::expected<Table, std::string> {
+                [live, decodes, read](
+                    const std::vector<std::string>& names,
+                    const Selection* selection) -> std::expected<Table, std::string> {
+                    if (read != nullptr) {
+                        read->insert(names.begin(), names.end());
+                    }
                     if (decodes != nullptr) {
                         decodes->push_back(selection == nullptr ? kWholeSource : selection->size());
                     }
@@ -1020,4 +1026,120 @@ r;
     // v = 1: k 10, 12, 14, 11 -> 100 + 300 + 500 + 200; v = 2: k 11, 10, 13, 10.
     CHECK(rows_of(captured, {"v", "s", "c"}) ==
           std::set<std::vector<std::int64_t>>{{1, 1100, 4}, {2, 800, 4}});
+}
+
+TEST_CASE("e2e lazy: a TimeFrame query reads only the columns it uses", "[e2e][lazy][timeframe]") {
+    const auto minutes = [](std::vector<std::int64_t> values) {
+        Column<ibex::Timestamp> out;
+        for (const auto value : values) {
+            out.push_back(ibex::Timestamp{value * 60'000'000'000});
+        }
+        return out;
+    };
+    const auto ticks = [&](const char* value, const char* other) {
+        Table t = make_table({{"k", {1, 2, 1, 2}}});
+        t.add_column("ts", minutes({3, 0, 1, 2}));
+        t.add_column(value, Column<std::int64_t>{1, 2, 3, 4});
+        t.add_column(other, Column<std::int64_t>{9, 9, 9, 9});
+        t.add_column(std::string("unread_") + value, Column<std::int64_t>{0, 0, 0, 0});
+        return t;
+    };
+    struct Case {
+        std::string query;  // of `t` (k, ts, v, w) and `q` (k, ts, x, y)
+        std::vector<std::int64_t> s;
+        std::set<std::string> read;
+        std::set<std::string> read_right = {};
+    };
+    // In time order the rows are v = 2, 3, 4, 1 of k = 2, 1, 2, 1.
+    const std::vector<Case> cases{
+        {"as_timeframe(t, ts)[select { s = v }]", {2, 3, 4, 1}, {"ts", "v"}},
+        {"t[index { k, ts }][select { s = v }]", {3, 1, 2, 4}, {"k", "ts", "v"}},
+        {"as_timeframe(t, ts)[window 2m, select { s = rolling_sum(v) }]",
+         {2, 5, 7, 5},
+         {"ts", "v"}},
+        {"as_timeframe(t, ts)[window 2m, update { s = rolling_sum(v) }][select { s }]",
+         {2, 5, 7, 5},
+         {"ts", "v"}},
+        // The field takes the name of a column it does not read.
+        {"as_timeframe(t, ts)[window 2m, update { w = rolling_sum(v) }][select { s = w }]",
+         {2, 5, 7, 5},
+         {"ts", "v"}},
+        {"as_timeframe(t, ts)[update { s = rolling_sum(v, 2m) }][select { s }]",
+         {2, 5, 7, 5},
+         {"ts", "v"}},
+        {"as_timeframe(t, ts)[rename { at = ts }][window 2m, update { s = rolling_sum(v) }]"
+         "[select { s }]",
+         {2, 5, 7, 5},
+         {"ts", "v"}},
+        {"t[index { k, ts }, window 2m, select { s = rolling_sum(v) }, by k]",
+         {3, 1, 2, 4},
+         {"k", "ts", "v"}},
+        {"as_timeframe(t, ts)[resample 2m, select { s = sum(v) }]", {5, 5}, {"ts", "v"}},
+        {"as_timeframe(t, ts)[resample 2m, select { s = sum(v) + 1 }]", {6, 6}, {"ts", "v"}},
+        {"as_timeframe(t, ts)[resample 2m, select { s = count() }]", {2, 2}, {"ts"}},
+        {"(as_timeframe(t, ts) asof join as_timeframe(q, ts) on { k, ts })[select { s = v + x }]",
+         {4, 6, 8, 2},
+         {"k", "ts", "v"},
+         {"k", "ts", "x"}},
+        {"(as_timeframe(t, ts) asof join as_timeframe(q[select { ts, x }], ts) on ts)"
+         "[window 2m, select { s = rolling_sum(x) }]",
+         {2, 5, 7, 5},
+         {"ts"},
+         {"ts", "x"}},
+        {"as_timeframe(t join q[select { v = x }] on v, ts)"
+         "[window 2m, select { s = rolling_sum(v) }]",
+         {2, 5, 7, 5},
+         {"ts", "v"},
+         {"x"}},
+    };
+    for (const auto& test : cases) {
+        INFO(test.query);
+        ExternRegistry registry;
+        const auto left = std::make_shared<std::set<std::string>>();
+        const auto right = std::make_shared<std::set<std::string>>();
+        register_live_source(registry, "read_t", std::make_shared<Table>(ticks("v", "w")), nullptr,
+                             left);
+        register_live_source(registry, "read_q", std::make_shared<Table>(ticks("x", "y")), nullptr,
+                             right);
+        ibex::repl::ReplSession session(ibex::repl::ReplConfig{}, registry);
+        REQUIRE(session
+                    .execute("extern fn read_t() -> DataFrame from \"x.hpp\";\n"
+                             "extern fn read_q() -> DataFrame from \"x.hpp\";\n"
+                             "let t = read_t();\nlet q = read_q();")
+                    .ok);
+        const auto result = session.execute(test.query + ";");
+        INFO(result.error);
+        CHECK(i64(table_of(result), "s") == test.s);
+        CHECK(*left == test.read);
+        CHECK(*right == test.read_right);
+    }
+}
+
+TEST_CASE("e2e lazy: a shared TimeFrame keeps the time index no reader names",
+          "[e2e][lazy][timeframe]") {
+    // `bars` is read twice, so it is materialized once, cut down to what the
+    // readers name: neither names `ts`, which their windows measure on.
+    Table ticks = make_table({{"v", {1, 2, 3}}, {"unread", {0, 0, 0}}});
+    ticks.add_column("ts",
+                     Column<ibex::Timestamp>{ibex::Timestamp{0}, ibex::Timestamp{60'000'000'000},
+                                             ibex::Timestamp{120'000'000'000}});
+    for (const std::string bars :
+         {"as_timeframe(t, ts)[resample 1m, select { v = sum(v), w = count() }]",
+          "(as_timeframe(t, ts) asof join as_timeframe(t[select { ts, w = v }], ts) on ts)"}) {
+        for (const std::string window :
+             {"update { s = rolling_sum(v, 5m) }", "window 5m, update { s = rolling_sum(v) }"}) {
+            INFO(bars << " " << window);
+            const std::string script =
+                "extern fn read_t() -> DataFrame from \"x.hpp\";\n"
+                "extern fn capture(df: DataFrame) -> Int from \"x.hpp\";\n"
+                "let t = read_t();\nlet bars = " +
+                bars + ";\nlet a = bars[" + window +
+                "][select { s, v }];\n"
+                "let b = bars[update { r = rolling_sum(v, 1m) }][select { r, v }];\n"
+                "let c = a join b on v;\ncapture(c);\nc;\n";
+            const Table out = run_lazy_script(script.c_str(), {{"read_t", ticks}});
+            CHECK(rows_of(out, {"v", "s", "r"}) ==
+                  std::set<std::vector<std::int64_t>>{{1, 1, 1}, {2, 3, 2}, {3, 6, 3}});
+        }
+    }
 }

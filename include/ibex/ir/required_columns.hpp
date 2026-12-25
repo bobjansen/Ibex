@@ -21,8 +21,13 @@ namespace ibex::ir {
 /// The asymmetry is deliberate. Over-approximating costs a wider read;
 /// under-approximating drops a column the plan needs and yields an error or a
 /// wrong answer. So every case this pass cannot prove widens to `all`.
+///
+/// `time_index` means the plan also reads the source's time index, which a
+/// `window`, `resample`, asof join or duration window does without naming it.
+/// Whoever narrows a source to `names` must then keep that column too.
 struct ColumnDemand {
     bool all = false;
+    bool time_index = false;
     std::set<std::string> names;
 
     void add(std::string name) {
@@ -36,6 +41,7 @@ struct ColumnDemand {
         names.clear();
     }
     void merge(const ColumnDemand& other) {
+        time_index = time_index || other.time_index;
         if (all) {
             return;
         }

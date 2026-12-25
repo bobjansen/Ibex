@@ -7611,6 +7611,14 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
             if (columns.empty()) {
                 continue;
             }
+            // Read without being named; the empty name keeps it whatever it is
+            // called, for a schema that does not say.
+            if (it->second.time_index) {
+                const std::string index = schema.time_index().value_or("");
+                if (!it->second.names.contains(index)) {
+                    columns.push_back(ir::ColumnRef{.name = index});
+                }
+            }
             std::uint64_t max_id = 0;
             collect_shared_plan_max_id(*shared.plan, max_id);
             auto project =

@@ -90,6 +90,10 @@ void collect_refs(const Expr& expr, ColumnDemand& demand) {
                 }
                 for (const auto& named : n.named_args) {
                     collect_refs(named.value, demand);
+                    // `rolling_sum(v, 5m)` measures its window on the time index.
+                    if (named.name == "__window_ns") {
+                        demand.time_index = true;
+                    }
                 }
             } else if constexpr (std::is_same_v<T, RankExpr>) {
                 for (const auto& key : n.order_keys) {
@@ -104,7 +108,31 @@ void collect_refs(const Expr& expr, ColumnDemand& demand) {
 
 void add_refs(const std::vector<ColumnRef>& columns, ColumnDemand& demand) {
     for (const auto& column : columns) {
-        demand.add(column.name);
+        // An empty name is a projection's marker for the time index.
+        if (column.name.empty()) {
+            demand.time_index = true;
+        } else {
+            demand.add(column.name);
+        }
+    }
+}
+
+/// `need` for a node whose callers act on a column not being read. They look for
+/// names, so a time index whose name is not known here means every column.
+auto provable(ColumnDemand need) -> ColumnDemand {
+    if (need.time_index) {
+        need.widen();
+    }
+    return need;
+}
+
+void add_aggregate_reads(const AggSpec& spec, ColumnDemand& demand) {
+    // count() carries no column.
+    if (!spec.column.name.empty()) {
+        demand.add(spec.column.name);
+    }
+    if (!spec.paired.name.empty()) {
+        demand.add(spec.paired.name);
     }
 }
 
@@ -136,6 +164,7 @@ auto narrow_to_ascribed(const ColumnDemand& need, const std::vector<SchemaField>
         return need;
     }
     ColumnDemand narrowed;
+    narrowed.time_index = need.time_index;
     for (const auto& field : fields) {
         narrowed.add(field.name);
     }
@@ -205,7 +234,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             // reads.  A rewrite that removes the predicate needs to know
             // whether a referenced column was observable above it or existed
             // only as the predicate's marker.
-            out.filters[&node].merge(need);
+            out.filters[&node].merge(provable(need));
             ColumnDemand below = need;
             // A filter that carries row poison makes the hidden column
             // itself; its input need not have it.
@@ -221,6 +250,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
         // the input demand is exactly the projected columns.
         case NodeKind::Project: {
             ColumnDemand below;
+            below.time_index = need.time_index;
             add_refs(node_cast<ProjectNode>(node).columns(), below);
             visit_children(node, below, out);
             return;
@@ -233,13 +263,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             ColumnDemand below;
             add_refs(agg.group_by(), below);
             for (const auto& spec : agg.aggregations()) {
-                // count() carries no column.
-                if (!spec.column.name.empty()) {
-                    below.add(spec.column.name);
-                }
-                if (!spec.paired.name.empty()) {
-                    below.add(spec.paired.name);
-                }
+                add_aggregate_reads(spec, below);
             }
             visit_children(node, below, out);
             return;
@@ -259,6 +283,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
             ColumnDemand below;
+            below.time_index = need.time_index;
             if (need.all) {
                 // Update passes every input column through, so "all of the
                 // output" implies all of the input.
@@ -308,6 +333,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             const auto& rename = node_cast<RenameNode>(node);
             const ColumnNameMap names(rename.renames());
             ColumnDemand below;
+            below.time_index = need.time_index;
             if (need.all) {
                 below.widen();
             } else {
@@ -328,6 +354,60 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             }
             for (const auto& key : node_cast<OrderNode>(node).keys()) {
                 below.add(key.name);
+            }
+            visit_children(node, below, out);
+            return;
+        }
+
+        // These name the time index themselves, so nothing below has to.
+        case NodeKind::Index: {
+            ColumnDemand below = need;
+            below.time_index = false;
+            for (const auto& key : node_cast<IndexNode>(node).keys()) {
+                below.add(key.name);
+            }
+            visit_children(node, below, out);
+            return;
+        }
+
+        case NodeKind::AsTimeframe: {
+            ColumnDemand below = need;
+            below.time_index = false;
+            below.add(node_cast<AsTimeframeNode>(node).column());
+            visit_children(node, below, out);
+            return;
+        }
+
+        // The update below adds what its fields read. `window` + `select` keeps
+        // only those fields, the keys and the time index.
+        case NodeKind::Window: {
+            const auto& window = node_cast<WindowNode>(node);
+            if (window.children().size() != 1 || window.children().front() == nullptr ||
+                window.children().front()->kind() != NodeKind::Update) {
+                visit_children_widened(node, out);
+                return;
+            }
+            ColumnDemand below = need;
+            if (window.select_only()) {
+                below = ColumnDemand{};
+                for (const auto& field :
+                     node_cast<UpdateNode>(*window.children().front()).fields()) {
+                    below.add(field.alias);
+                }
+            }
+            below.time_index = true;
+            visit_children(node, below, out);
+            return;
+        }
+
+        // An aggregate over the buckets of the time index.
+        case NodeKind::Resample: {
+            const auto& resample = node_cast<ResampleNode>(node);
+            ColumnDemand below;
+            below.time_index = true;
+            add_refs(resample.group_by(), below);
+            for (const auto& spec : resample.aggregations()) {
+                add_aggregate_reads(spec, below);
             }
             visit_children(node, below, out);
             return;
@@ -394,19 +474,20 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
 
         case NodeKind::Join: {
             const auto& join = node_cast<JoinNode>(node);
-            // An asof join matches on each side's time index, which the node
-            // does not name — so it cannot be bounded here.
-            if (join.kind() == JoinKind::Asof) {
-                visit_children_widened(node, out);
-                return;
-            }
+            const bool asof = join.kind() == JoinKind::Asof;
+            // Only an asof join's output is a TimeFrame. A time index wanted of
+            // any other join is an error, not to be hidden by a rewrite.
+            const ColumnDemand wanted = asof ? need : provable(need);
             // What the plan reads from THIS join's output, before the keys are
             // added below. Recorded for `join_output_demand`, whose callers ask
-            // whether a key column is read above the join at all.
-            out.joins[&node].merge(need);
+            // whether a key column is read above the join at all. Not for an
+            // asof join: they rewrite joins on equal keys.
+            if (!asof) {
+                out.joins[&node].merge(wanted);
+            }
             ColumnDemand left_below;
             ColumnDemand right_below;
-            if (need.all) {
+            if (wanted.all) {
                 left_below.widen();
                 right_below.widen();
             } else {
@@ -435,7 +516,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
                     left_below.add(left_names.input_name(name));
                     right_below.add(right_names.input_name(name));
                 };
-                for (const auto& name : need.names) {
+                for (const auto& name : wanted.names) {
                     add_both(name);
                     if (!suffix.present) {
                         continue;
@@ -452,6 +533,9 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
                 left_below.add(key.left);
                 right_below.add(key.right);
             }
+            // Its keys must include both, and it names them if they do not.
+            left_below.time_index = asof;
+            right_below.time_index = asof;
             if (join.predicate().has_value()) {
                 collect_side_refs(*join.predicate(), left_below, JoinSide::Left);
                 collect_side_refs(*join.predicate(), right_below, JoinSide::Right);
@@ -508,10 +592,8 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
         // Distinct de-duplicates over every input column, so narrowing its
         // input would change which rows survive — not just which columns.
         case NodeKind::Distinct:
-        // Everything else — Window, Resample, AsTimeframe, Columns,
-        // Melt, Dcast, Cov, Corr, Transpose, Matmul, Rbind, Model, Stream —
-        // either reads columns this pass cannot name or
-        // consumes its input whole.
+        // Everything else — Columns, Melt, Dcast, Cov, Corr, Transpose, Matmul, Rbind, Model,
+        // Stream — either reads columns this pass cannot name or consumes its input whole.
         default:
             visit_children_widened(node, out);
             return;

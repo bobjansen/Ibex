@@ -347,6 +347,8 @@ auto node_kind_name_impl(ir::NodeKind kind) -> std::string_view {
             return "Model";
         case ir::NodeKind::AsTimeframe:
             return "AsTimeframe";
+        case ir::NodeKind::Index:
+            return "Index";
         default:
             return "Other";
     }

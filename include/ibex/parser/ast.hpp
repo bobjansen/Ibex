@@ -262,6 +262,8 @@ struct RenameClause {
 struct OrderClause {
     std::vector<OrderKey> keys;
     bool is_braced = false;
+    /// Written `index`: the result is a TimeFrame if a key is its time index.
+    bool is_index = false;
 };
 
 struct HeadClause {

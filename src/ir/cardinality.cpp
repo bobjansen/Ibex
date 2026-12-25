@@ -73,6 +73,7 @@ auto estimate(const Node& node, const SourceRowCounts& sources, const SourceSche
         case NodeKind::Rename:
         case NodeKind::Order:
         case NodeKind::AsTimeframe:
+        case NodeKind::Index:
         case NodeKind::Ascribe:
             return child();
 
@@ -292,6 +293,7 @@ auto distinct_below(const Node& node, const std::string& column, const SourceSta
         case NodeKind::TopK:
         case NodeKind::Ascribe:
         case NodeKind::AsTimeframe:
+        case NodeKind::Index:
             return distinct_through(node, column, stats);
 
         case NodeKind::Update: {

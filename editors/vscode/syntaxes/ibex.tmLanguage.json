@@ -193,7 +193,7 @@
     },
     "clause-keywords": {
       "name": "keyword.control.clause.ibex",
-      "match": "\\b(filter|select|update|distinct|order|head|tail|by|window|resample|rename|melt|dcast|cov|corr|transpose|model|map|in|where)\\b"
+      "match": "\\b(filter|select|update|distinct|order|index(?=\\s*[\\w{`])|head|tail|by|window|resample|rename|melt|dcast|cov|corr|transpose|model|map|in|where)\\b"
     },
     "join-keywords": {
       "name": "keyword.control.join.ibex",

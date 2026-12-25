@@ -71,6 +71,7 @@
           <tr><td><code>map { name = expr, ... }</code></td><td>Evaluate scalar fields once per input row and return exactly the named columns. Rows and fields run in order, so effectful extern calls are supported.</td></tr>
           <tr><td><code>by key</code></td><td>Group a <code>select</code> or <code>update</code>.</td></tr>
           <tr><td><code>order { keys }</code></td><td>Sort rows using ascending or descending keys.</td></tr>
+          <tr><td><code>index { keys }</code></td><td>Sort rows and keep the result as a table clustered on those keys. With one ascending <code>Date</code> or <code>Timestamp</code> key, the result is a <code>TimeFrame</code> on it.</td></tr>
           <tr><td><code>rename</code>, <code>distinct</code>, <code>head</code>, <code>tail</code></td><td>Rename, deduplicate, or limit rows.</td></tr>
         </tbody>
       </table>

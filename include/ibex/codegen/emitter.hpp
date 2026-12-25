@@ -253,6 +253,8 @@ class Emitter {
     /// Emit code for a node and all its children; returns the variable name
     /// that holds the result.
     auto emit_node(const ir::Node& node) -> std::string;
+    /// The comma-separated `OrderKey` initializers of a sort call.
+    void emit_order_keys(const std::vector<ir::OrderKey>& keys);
     /// `emit_node` for the root of a tree the program evaluates on its own:
     /// records the tree's source demand first, so its sources are narrowed.
     auto emit_root(const ir::Node& root) -> std::string;

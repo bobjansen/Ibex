@@ -107,6 +107,7 @@ auto filtered_present(const Node& node, const std::string& name) -> bool {
             case NodeKind::Project:
             case NodeKind::Distinct:
             case NodeKind::AsTimeframe:
+            case NodeKind::Index:
             case NodeKind::Window:
             case NodeKind::Ascribe:
                 break;
@@ -472,6 +473,7 @@ auto min_row_count(const Node& node, const SourceSchemas& sources) -> std::size_
         case NodeKind::Rename:
         case NodeKind::Window:
         case NodeKind::AsTimeframe:
+        case NodeKind::Index:
         case NodeKind::Ascribe:
         case NodeKind::Map:
             return child(0);  // a row in, a row out

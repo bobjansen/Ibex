@@ -811,6 +811,15 @@ auto Emitter::narrow_source(const ir::Node& source, std::string var) -> std::str
     return narrowed;
 }
 
+void Emitter::emit_order_keys(const std::vector<ir::OrderKey>& keys) {
+    bool first = true;
+    for (const auto& key : keys) {
+        *out_ << (first ? "" : ", ") << "ibex::ir::OrderKey{\"" << escape_string(key.name) << "\", "
+              << (key.ascending ? "true" : "false") << (key.nulls_first ? ", true}" : "}");
+        first = false;
+    }
+}
+
 // NOLINTNEXTLINE(readability-function-size): one exhaustive dispatcher keeps IR emission local.
 auto Emitter::emit_node(const ir::Node& node) -> std::string {
     const auto require_single_child = [](const ir::Node& parent,
@@ -871,14 +880,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             const auto child = emit_node(require_single_child(order, "OrderNode"));
             auto var = fresh_var();
             *out_ << "    auto " << var << " = ibex::ops::order(" << child << ", {";
-            bool first = true;
-            for (const auto& key : order.keys()) {
-                if (!first)
-                    *out_ << ", ";
-                first = false;
-                *out_ << "ibex::ir::OrderKey{\"" << escape_string(key.name) << "\", "
-                      << (key.ascending ? "true" : "false") << (key.nulls_first ? ", true}" : "}");
-            }
+            emit_order_keys(order.keys());
             // A sort that may unplace rows (a key may be poisoned) says so.
             *out_ << (order.unplaces_poisoned_keys() ? "}, true);\n" : "});\n");
             return var;
@@ -1159,6 +1161,16 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 }
                 *out_ << ")";
             }
+            *out_ << "});\n";
+            return var;
+        }
+
+        case ir::NodeKind::Index: {
+            const auto& index = ir::node_cast<ir::IndexNode>(node);
+            const auto child = emit_node(require_single_child(index, "IndexNode"));
+            auto var = fresh_var();
+            *out_ << "    auto " << var << " = ibex::ops::index(" << child << ", {";
+            emit_order_keys(index.keys());
             *out_ << "});\n";
             return var;
         }

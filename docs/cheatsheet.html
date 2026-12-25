@@ -109,7 +109,7 @@ df1 <span class="kw">join</span> df2 <span class="kw">on</span> { k1, k2 };</cod
     <h2>Time-indexed tables, windows, and resample</h2>
     <div class="grid-2">
       <article class="card">
-<pre><code><span class="kw">let</span> tf = <span class="fn-name">as_timeframe</span>(ticks, <span class="str">"ts"</span>);
+<pre><code><span class="kw">let</span> tf = <span class="fn-name">as_timeframe</span>(ticks, <span class="str">"ts"</span>);   <span class="cm">// or ticks[index ts]</span>
 
 tf[<span class="kw">window</span> <span class="num">1m</span>, <span class="kw">update</span> {
     rsum = <span class="fn-name">rolling_sum</span>(price),

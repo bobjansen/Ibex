@@ -215,7 +215,10 @@ prices[
 <span class="kw">let</span> tf = <span class="fn-name">as_timeframe</span>(
     Table { ts = [<span class="num">1000</span>, <span class="num">2000</span>, <span class="num">3000</span>], price = [<span class="num">10</span>, <span class="num">20</span>, <span class="num">30</span>] },
     <span class="str">"ts"</span>
-);</code></pre>
+);
+
+<span class="cm">// Or sort and promote in a block: each symbol's rows together, time index ts</span>
+<span class="kw">let</span> ticks = trades[<span class="kw">index</span> { symbol, ts }];</code></pre>
         </div>
       </div>
 

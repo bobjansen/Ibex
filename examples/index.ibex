@@ -1,0 +1,29 @@
+// `index` sorts a table and keeps it clustered on the keys. With an ascending
+// Date or Timestamp key the result is a TimeFrame on that column.
+let trades = Table {
+    symbol = ["B", "A", "B", "A", "B", "A"],
+    ts = [ts"2026-01-05T09:33:00", ts"2026-01-05T09:30:00", ts"2026-01-05T09:30:00",
+          ts"2026-01-05T09:32:00", ts"2026-01-05T09:31:00", ts"2026-01-05T09:31:00"],
+    price = [103.0, 100.0, 50.0, 104.0, 52.0, 101.0]
+};
+
+// Each symbol's rows together, in time order within the symbol.
+print("index { symbol, ts }:");
+trades[index { symbol, ts }];
+
+// One block can index and compute rolling values over the result.
+print("two-minute rolling mean per symbol:");
+trades[
+    index { symbol, ts },
+    window 2m,
+    update { m = rolling_mean(price, default = null) },
+    by symbol
+];
+
+// Time order over the whole table, with symbol breaking ties.
+print("index { ts, symbol }:");
+trades[index { ts, symbol }];
+
+// Without a time key the result is a DataFrame sorted on the keys.
+print("index symbol:");
+trades[select { symbol, price }][index symbol];

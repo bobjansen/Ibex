@@ -33,6 +33,8 @@ syn keyword ibexInclude     import from
 syn keyword ibexClause      filter select update distinct order head tail by
 syn keyword ibexClause      window resample rename melt dcast cov corr transpose
 syn keyword ibexClause      model map in where
+" Contextual: a clause only when keys follow it.
+syn match   ibexClause      /\<index\>\ze\s*[[:alnum:]_`{]/
 
 " Joins.
 syn keyword ibexJoin        join left right outer semi anti cross asof on suffix

@@ -160,6 +160,7 @@ auto column_origins(const Node& node, const SourceSchemas& sources) -> ColumnOri
         case NodeKind::Distinct:
         case NodeKind::Ascribe:
         case NodeKind::AsTimeframe:
+        case NodeKind::Index:
             return child_origins(node, sources);
 
         case NodeKind::Project:

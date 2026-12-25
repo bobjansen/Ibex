@@ -810,6 +810,7 @@ enum class NodeKind : std::uint8_t {
     Window,
     Resample,
     AsTimeframe,
+    Index,    ///< `index { keys }`: sort, and designate the time key.
     Ascribe,  ///< Runtime-checked schema ascription (`expr as DataFrame<{...}>`).
     Columns,
     ExternCall,
@@ -1174,6 +1175,21 @@ class AsTimeframeNode final : public Node {
 
    private:
     std::string column_;
+};
+
+/// Index node: `index { keys }`. Sorts by `keys` as an Order does, and makes the
+/// result a TimeFrame on its time key (`index_time_key`) or, without one, a
+/// DataFrame. A node of its own, not a flag on OrderNode: many passes drop, move
+/// or shorten an Order, which here would change the type of the result.
+class IndexNode final : public Node {
+   public:
+    IndexNode(NodeId id, std::vector<OrderKey> keys)
+        : Node(NodeKind::Index, id), keys_(std::move(keys)) {}
+
+    [[nodiscard]] auto keys() const noexcept -> const std::vector<OrderKey>& { return keys_; }
+
+   private:
+    std::vector<OrderKey> keys_;
 };
 
 /// Ascribe node: a runtime-checked schema ascription (`expr as DataFrame<{...}>`).
@@ -1784,6 +1800,7 @@ template <> inline constexpr NodeKind node_kind_v<RenameNode>      = NodeKind::R
 template <> inline constexpr NodeKind node_kind_v<WindowNode>      = NodeKind::Window;
 template <> inline constexpr NodeKind node_kind_v<ResampleNode>    = NodeKind::Resample;
 template <> inline constexpr NodeKind node_kind_v<AsTimeframeNode> = NodeKind::AsTimeframe;
+template <> inline constexpr NodeKind node_kind_v<IndexNode>       = NodeKind::Index;
 template <> inline constexpr NodeKind node_kind_v<AscribeNode>     = NodeKind::Ascribe;
 template <> inline constexpr NodeKind node_kind_v<ColumnsNode>     = NodeKind::Columns;
 template <> inline constexpr NodeKind node_kind_v<ExternCallNode>  = NodeKind::ExternCall;

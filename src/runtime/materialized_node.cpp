@@ -18,6 +18,7 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/index_keys.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -37,6 +38,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -144,6 +146,29 @@ auto tuple_target(const ir::TupleFieldSpec& tuple, const Table& src, std::size_t
     return tuple.aliases.empty() ? src.columns[index].name : tuple.aliases[index];
 }
 
+/// The error for a null in `column`, which `op` makes a time index, or nullopt.
+///
+/// A TimeFrame's whole contract is an ordering on its time index, and a null has
+/// no position in time -- it cannot be earlier or later than anything. Every
+/// operator that reads the index (asof, window, resample) would be asking where a
+/// row sits when the answer does not exist, so it is rejected where the TimeFrame
+/// is established.
+auto null_in_time_index(const Table& t, const std::string& column, std::string_view op)
+    -> std::optional<std::string> {
+    const auto* entry = t.find_entry(column);
+    if (entry == nullptr || !entry->validity.has_value()) {
+        return std::nullopt;
+    }
+    for (std::size_t r = 0; r < t.rows(); ++r) {
+        if (!(*entry->validity)[r]) {
+            return std::string(op) + ": time index '" + column + "' is null at row " +
+                   std::to_string(r) +
+                   "; a TimeFrame's index must have no nulls (drop or fill them first)";
+        }
+    }
+    return std::nullopt;
+}
+
 /// Check that `column` of `t` can be a time index and convert an Int one: what
 /// `as_timeframe` does before it sorts. Returns why it cannot.
 auto make_time_index(Table& t, const std::string& column) -> std::optional<std::string> {
@@ -168,22 +193,7 @@ auto make_time_index(Table& t, const std::string& column) -> std::optional<std::
         !std::holds_alternative<Column<Date>>(*col)) {
         return "as_timeframe: column '" + column + "' must be Timestamp, Date, or Int";
     }
-    // A TimeFrame's whole contract is an ordering on its time index, and
-    // a null has no position in time — it cannot be earlier or later
-    // than anything. Every operator that reads the index (asof, window,
-    // resample) would be asking where a row sits when the answer does
-    // not exist, so the index is required to be fully valid and the
-    // rejection happens here, where the TimeFrame is established.
-    if (const auto* entry = t.find_entry(column); entry != nullptr && entry->validity.has_value()) {
-        for (std::size_t r = 0; r < t.rows(); ++r) {
-            if (!(*entry->validity)[r]) {
-                return "as_timeframe: time index '" + column + "' is null at row " +
-                       std::to_string(r) +
-                       "; a TimeFrame's index must have no nulls (drop or fill them first)";
-            }
-        }
-    }
-    return std::nullopt;
+    return null_in_time_index(t, column, "as_timeframe");
 }
 
 /// `t`, with a valid time index `column`, as the TimeFrame `as_timeframe` makes.
@@ -192,6 +202,40 @@ auto sort_by_time_index(const Table& t, const std::string& column, const Executi
     auto sorted = order_table(t, {{.name = column, .ascending = true}}, exec);
     if (sorted.has_value()) {
         sorted->set_properties(TableProperties::time_frame(column));
+    }
+    return sorted;
+}
+
+/// `index { keys }`: `input` sorted by exactly `keys`, a TimeFrame if one of them
+/// is its time index and a DataFrame if not, whatever `input` was.
+auto index_table(Table input, const std::vector<ir::OrderKey>& keys, const ExecutionContext& exec)
+    -> std::expected<Table, std::string> {
+    for (const auto& key : keys) {
+        if (input.find(key.name) == nullptr) {
+            return std::unexpected("index: column '" + key.name +
+                                   "' not found (available: " + format_columns(input) + ")");
+        }
+    }
+    const auto time_index = ir::index_time_key(keys, [&](const std::string& name) {
+        const auto* column = input.find(name);
+        return std::holds_alternative<Column<Timestamp>>(*column) ||
+               std::holds_alternative<Column<Date>>(*column);
+    });
+    if (!time_index.has_value()) {
+        return std::unexpected(time_index.error());
+    }
+    if (time_index->has_value()) {
+        if (auto error = null_in_time_index(input, **time_index, "index")) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+    // Without the old time index, which `order_table` would add as a last key.
+    // The ordering stays, so rows already in this one are not sorted again.
+    input.set_properties(TableProperties::recovered(input.ordering(), std::nullopt, {},
+                                                    input.properties().ordering_basis()));
+    auto sorted = order_table(input, keys, exec);
+    if (sorted.has_value()) {
+        sorted->set_properties(TableProperties::recovered(keys, *time_index, {}));
     }
     return sorted;
 }
@@ -671,6 +715,14 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             // `normalize_time_index` leaves a group-major ordering alone rather
             // than rewriting it to the (false) "time index ascending".
             return project_table(windowed.value(), keep);
+        }
+        case ir::NodeKind::Index: {
+            auto child =
+                materialize_plan(*node.children().front(), registry, scalars, externs, exec);
+            if (!child.has_value()) {
+                return child;
+            }
+            return index_table(std::move(*child), ir::node_cast<ir::IndexNode>(node).keys(), exec);
         }
         case ir::NodeKind::AsTimeframe: {
             const auto& atf = ir::node_cast<ir::AsTimeframeNode>(node);

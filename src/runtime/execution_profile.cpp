@@ -127,6 +127,8 @@ thread_local std::uint64_t t_pool_park_ns = 0;
             return "resample";
         case AsTimeframe:
             return "as_timeframe";
+        case Index:
+            return "index";
         case Ascribe:
             return "ascribe";
         case CollectPoison:

@@ -476,6 +476,13 @@ auto rename(const runtime::Table& t, const std::vector<ir::RenameSpec>& renames)
     return delegate(std::move(rename_node), t);
 }
 
+auto index(const runtime::Table& t, const std::vector<ir::OrderKey>& keys) -> runtime::Table {
+    ir::Builder b;
+    auto index_node = b.index(keys);
+    index_node->add_child(b.scan(kSrcKey));
+    return delegate(std::move(index_node), t);
+}
+
 auto as_timeframe(const runtime::Table& t, const std::string& column) -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);

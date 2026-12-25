@@ -6,6 +6,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/expr_predicates.hpp>
+#include <ibex/ir/index_keys.hpp>
 #include <ibex/ir/join_output.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/nullability.hpp>
@@ -48,6 +49,10 @@ auto SchemaInfo::find(std::string_view name) const -> const SchemaField* {
 }
 
 namespace {
+
+auto is_time(std::optional<ColumnType> type) -> bool {
+    return type == ColumnType::Date || type == ColumnType::Timestamp;
+}
 
 // haystack/needles is self-documenting; UniqueKey is only a std::vector<std::string> alias,
 // not a genuinely confusable role.
@@ -1089,6 +1094,27 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             return SchemaInfo::known(std::move(fields), result.is_open(), result.time_index());
         }
 
+        case NodeKind::Index: {
+            const SchemaInfo input = child_schema(node, sources);
+            const auto& keys = node_cast<IndexNode>(node).keys();
+            // A key whose type is not known may or may not be the time index.
+            if (!input.is_known() || std::ranges::any_of(keys, [&](const OrderKey& key) {
+                    const auto* field = input.find(key.name);
+                    return field == nullptr || !field->type.has_value();
+                })) {
+                return SchemaInfo::unknown();
+            }
+            auto time_index = index_time_key(
+                keys, [&](const std::string& name) { return is_time(input.find(name)->type); });
+            if (!time_index.has_value()) {
+                return SchemaInfo::unknown();
+            }
+            SchemaInfo result =
+                SchemaInfo::known(input.fields(), input.is_open(), std::move(*time_index));
+            inherit_unique_keys(input, result);  // row-preserving
+            return result;
+        }
+
         case NodeKind::AsTimeframe: {
             // Designates the time-index column. An integer one is converted to
             // Timestamp at run time; a Date or Timestamp keeps its type, and an
@@ -1693,6 +1719,20 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
                 }
             }
             break;
+        case NodeKind::Index: {
+            const auto& keys = node_cast<IndexNode>(node).keys();
+            for (const auto& key : keys) {
+                if (input.find(key.name) == nullptr) {
+                    return missing_column("index", key.name);
+                }
+            }
+            const auto time_key = index_time_key(
+                keys, [&](const std::string& name) { return is_time(input.find(name)->type); });
+            if (!time_key.has_value()) {
+                return time_key.error();
+            }
+            break;
+        }
         case NodeKind::Rename: {
             std::vector<std::string_view> input_names;
             input_names.reserve(input.fields().size());

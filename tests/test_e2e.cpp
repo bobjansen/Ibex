@@ -4466,3 +4466,123 @@ TEST_CASE("E2E: resample does not depend on how a TimeFrame is clustered",
         CHECK(std::ranges::is_sorted(std::get<Column<Timestamp>>(*grouped.find("ts"))));
     }
 }
+
+// ─── index ───────────────────────────────────────────────────────────────────
+
+namespace {
+
+/// Rows out of order, with a time column `ts`, a second one `due` and a key `k`.
+const std::string kIndexTable =
+    "let t = Table(6)[update { k = rep([2, 1]), ts = Date(rep([3, 3, 1])), "
+    "due = Date(9 - seq(0)), v = seq(0) }];\n";
+
+}  // namespace
+
+TEST_CASE("E2E: index makes a TimeFrame on its time key wherever it stands", "[e2e][index]") {
+    // k, ts by row: (2,3) (1,3) (2,1) (1,3) (2,3) (1,1)
+    const auto by_key = run(kIndexTable + "t[index { k, ts }];", {});
+    CHECK(by_key.time_index() == "ts");
+    CHECK(col_i64(by_key, "v") == std::vector<std::int64_t>{5, 1, 3, 2, 0, 4});
+    CHECK(by_key.properties().satisfies(
+        {{.name = "k", .ascending = true}, {.name = "ts", .ascending = true}}));
+
+    const auto by_time = run(kIndexTable + "t[index { ts, k desc }];", {});
+    CHECK(by_time.time_index() == "ts");
+    CHECK(col_i64(by_time, "v") == std::vector<std::int64_t>{2, 5, 0, 4, 1, 3});
+
+    // The same rows as the two steps it replaces.
+    const auto steps = run(kIndexTable + "as_timeframe(t, ts)[order { k, ts }];", {});
+    CHECK(steps.time_index() == by_key.time_index());
+    CHECK(col_i64(steps, "v") == col_i64(by_key, "v"));
+
+    // Backwards in time is an order, not a time index; the other key is one.
+    CHECK_FALSE(run(kIndexTable + "t[index { ts desc }];", {}).time_index().has_value());
+    CHECK(run(kIndexTable + "t[index { ts desc, due }];", {}).time_index() == "due");
+}
+
+TEST_CASE("E2E: index without a time key is a DataFrame", "[e2e][index]") {
+    // Also from a TimeFrame, whose time index does not become a last key.
+    const auto out = run(kIndexTable + "as_timeframe(t, ts)[index k];", {});
+    CHECK_FALSE(out.time_index().has_value());
+    REQUIRE(out.ordering().has_value());
+    CHECK(out.ordering()->size() == 1);
+    CHECK(col_i64(out, "v") == std::vector<std::int64_t>{5, 1, 3, 2, 0, 4});
+    // Another time index replaces the first.
+    CHECK(run(kIndexTable + "as_timeframe(t, ts)[index due];", {}).time_index() == "due");
+}
+
+TEST_CASE("E2E: index runs before window and after resample", "[e2e][index]") {
+    const auto out = run(
+        kIndexTable + "t[index { k, ts }, window 2d, update { s = rolling_sum(v) }, by k];", {});
+    CHECK(col_i64(out, "s") == std::vector<std::int64_t>{5, 1, 4, 2, 0, 4});
+    // `order` stands in the same place.
+    const auto ordered = run(kIndexTable +
+                                 "as_timeframe(t, ts)[order { k, ts }, window 2d, "
+                                 "update { s = rolling_sum(v) }, by k];",
+                             {});
+    CHECK(col_i64(ordered, "s") == col_i64(out, "s"));
+
+    // The rows it reads may be clustered by the group as well as by time.
+    for (const std::string keys : {"ts", "{ k, ts }", "{ ts, k }"}) {
+        INFO(keys);
+        const auto bars = run(kClusteredTicks + "t[index " + keys +
+                                  "][resample 1m, select { s = sum(v) }, by k, "
+                                  "index { k desc, ts }];",
+                              {});
+        CHECK(bars.time_index() == "ts");
+        CHECK(col_i64(bars, "k") == std::vector<std::int64_t>{2, 2, 1, 1});
+        CHECK(col_i64(bars, "s") == std::vector<std::int64_t>{2, 4, 3, 1});
+    }
+}
+
+TEST_CASE("E2E: index states an order and its type", "[e2e][index]") {
+    const auto out = run(kIndexTable +
+                             "let r = t[select { k, ts, v }][index { k, ts }]"
+                             " as TimeFrame<{ k: Int64, ts: Date, v: Int64 }>;\n"
+                             "Table { k = [1, 2] } join r on k take first;",
+                         {});
+    CHECK(col_i64(out, "v") == std::vector<std::int64_t>{5, 2});
+}
+
+TEST_CASE("E2E: index refuses what it cannot index", "[e2e][index]") {
+    // The runtime check, for a table whose types are not known before.
+    runtime::Table u;
+    u.add_column("ts", Column<Date>{Date{1}});
+    u.add_column("due", Column<Date>{Date{2}});
+    const auto error_of = [&](const std::string& query) {
+        return run_error(kIndexTable + query, {{"u", u}});
+    };
+    CHECK(error_of("u[index { ts, due }];").contains("both 'ts' and 'due'"));
+    CHECK(error_of("u[index nope];").contains("column 'nope' not found"));
+    CHECK(error_of("t[update { ts = case { v > 2 => ts, else => null } }][index { k, ts }];")
+              .contains("time index 'ts' is null"));
+    // Only the time index: another key may be null.
+    CHECK(run(kIndexTable + "t[update { k = case { v > 2 => k, else => null } }][index { k, ts }];",
+              {})
+              .time_index() == "ts");
+
+    const auto rejected = [](const std::string& query) {
+        const auto parsed = parser::parse(kIndexTable + query);
+        if (!parsed.has_value()) {
+            return parsed.error().message;
+        }
+        const auto lowered = parser::lower(*parsed);
+        REQUIRE_FALSE(lowered.has_value());
+        return lowered.error().message;
+    };
+    CHECK(rejected("t[index { k, ts, due }];").contains("both 'ts' and 'due'"));
+    CHECK(rejected("t[index nope];").contains("nope"));
+    CHECK(rejected("t[index {}];").contains("at least one key"));
+    CHECK(rejected("t[order v, index k];").contains("order and index"));
+    CHECK(rejected("t[index v, index k];").contains("duplicate index"));
+}
+
+TEST_CASE("E2E: index stays a column name", "[e2e][index]") {
+    const std::string table = "let t = Table(3)[update { index = 2 - seq(0), v = seq(0) }];\n";
+    CHECK(run(table + "t[index];", {}).columns.size() == 1);
+    CHECK(col_i64(run(table + "t[index = v * 2];", {}), "index") ==
+          std::vector<std::int64_t>{0, 2, 4});
+    CHECK(run(table + "t[{ index, v }];", {}).columns.size() == 2);
+    CHECK(col_i64(run(table + "t[filter index > 0, index index];", {}), "v") ==
+          std::vector<std::int64_t>{1, 0});
+}

@@ -628,6 +628,7 @@ auto contains_expensive_node(const ir::Node& node) -> bool {
         case ir::NodeKind::Aggregate:
         case ir::NodeKind::Distinct:
         case ir::NodeKind::Order:
+        case ir::NodeKind::Index:
         case ir::NodeKind::TopK:
         case ir::NodeKind::Update:
         case ir::NodeKind::Window:
@@ -702,11 +703,12 @@ auto same_subquery_clause(const Clause& lhs, const Clause& rhs) -> bool {
             } else if constexpr (std::is_same_v<T, ByClause>) {
                 return same_subquery_fields(a.keys, b->keys);
             } else if constexpr (std::is_same_v<T, OrderClause>) {
-                return std::ranges::equal(
-                    a.keys, b->keys, [](const OrderKey& x, const OrderKey& y) {
-                        return x.name == y.name && x.ascending == y.ascending &&
-                               x.nulls_first == y.nulls_first;
-                    });
+                return a.is_index == b->is_index &&
+                       std::ranges::equal(
+                           a.keys, b->keys, [](const OrderKey& x, const OrderKey& y) {
+                               return x.name == y.name && x.ascending == y.ascending &&
+                                      x.nulls_first == y.nulls_first;
+                           });
             } else if constexpr (std::is_same_v<T, HeadClause> || std::is_same_v<T, TailClause>) {
                 return same_subquery_expr(a.count.get(), b->count.get());
             } else {
@@ -1354,6 +1356,7 @@ auto infer_output_column_names(const ir::Node& node) -> std::optional<std::vecto
             return names;
         }
         case NodeKind::AsTimeframe:
+        case NodeKind::Index:
         case NodeKind::Ascribe:
         case NodeKind::CollectPoison:
         case NodeKind::Filter:
@@ -4005,6 +4008,12 @@ class Lowerer {
             node = std::move(distinct);
         }
 
+        // A `window` computes the update itself, so the sort goes below both.
+        const bool window_update = state.window && state.update && !state.resample;
+        if (state.order && window_update) {
+            node = lower_order(*state.order, std::move(node));
+        }
+
         if (state.update) {
             auto expanded = expand_map_fields(state.update->fields, state.update->map_fields);
             if (!expanded.has_value()) {
@@ -4041,14 +4050,8 @@ class Lowerer {
         // `order` normally precedes `window` (canonical clause order). With
         // `resample`, though, the sort targets the emitted bars, not the input
         // ticks — so it is deferred until after the resample node below.
-        if (state.order && !state.resample) {
-            auto keys = lower_order(*state.order);
-            if (!keys.has_value()) {
-                return std::unexpected(keys.error());
-            }
-            auto order_node = builder_.order(std::move(keys.value()));
-            order_node->add_child(std::move(node));
-            node = std::move(order_node);
+        if (state.order && !state.resample && !window_update) {
+            node = lower_order(*state.order, std::move(node));
         }
 
         if (state.window) {
@@ -4127,13 +4130,7 @@ class Lowerer {
             // Deferred from the pre-window slot above: `order` on a resample
             // sorts the emitted bars (e.g. group them by symbol), not the input.
             if (state.order) {
-                auto keys = lower_order(*state.order);
-                if (!keys.has_value()) {
-                    return std::unexpected(keys.error());
-                }
-                auto order_node = builder_.order(std::move(keys.value()));
-                order_node->add_child(std::move(node));
-                node = std::move(order_node);
+                node = lower_order(*state.order, std::move(node));
             }
         }
 
@@ -4307,7 +4304,11 @@ class Lowerer {
             }
             if (std::holds_alternative<OrderClause>(clause)) {
                 if (order != nullptr) {
-                    error = "duplicate order clause";
+                    const auto& other = std::get<OrderClause>(clause);
+                    error = order->is_index != other.is_index
+                                ? "order and index in one block: `index` sorts the rows itself"
+                            : other.is_index ? "duplicate index clause"
+                                             : "duplicate order clause";
                     return false;
                 }
                 order = &std::get<OrderClause>(clause);
@@ -4594,15 +4595,17 @@ class Lowerer {
         return renames;
     }
 
-    static auto lower_order(const OrderClause& clause)
-        -> std::expected<std::vector<ir::OrderKey>, LowerError> {
+    auto lower_order(const OrderClause& clause, ir::NodePtr input) -> ir::NodePtr {
         std::vector<ir::OrderKey> keys;
         keys.reserve(clause.keys.size());
         for (const auto& key : clause.keys) {
             keys.push_back(ir::OrderKey{
                 .name = key.name, .ascending = key.ascending, .nulls_first = key.nulls_first});
         }
-        return keys;
+        auto node =
+            clause.is_index ? builder_.index(std::move(keys)) : builder_.order(std::move(keys));
+        node->add_child(std::move(input));
+        return node;
     }
 
     /// Shape recognised by the UDF inliner: zero or more `let` bindings

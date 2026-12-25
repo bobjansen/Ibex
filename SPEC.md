@@ -53,7 +53,7 @@ combination of clauses (Section 5.2), the stages below run in this order.
 3. `select`, `distinct`, or `update` reads the surviving columns under those
    names and produces the next schema. A `by` clause supplies grouping keys to
    the stage it groups.
-4. `order` sorts the rows using the columns available at this stage. With
+4. `order` or `index` sorts the rows using the columns available at this stage. With
    `resample`, the sort instead runs on the emitted bars.
 5. `window`, `resample`, `melt`, `dcast`, matrix clauses and `model` run at
    their respective stages, in that order. When `select` specifies a rolling
@@ -82,6 +82,7 @@ The canonical order is recommended for readability but not enforced.
 | `distinct`          | δ (duplicate removal)     | `DistinctNode`  |
 | `rename`            | ρ (renaming)              | `RenameNode`    |
 | `order`             | τ (ordering)              | `OrderNode`     |
+| `index`             | τ (ordering)              | `IndexNode`     |
 | `head`              | first-`n` row slice       | `HeadNode`      |
 | `tail`              | last-`n` row slice        | `TailNode`      |
 | `select` + `by`     | γ (aggregation)           | `AggregateNode` |
@@ -1560,6 +1561,7 @@ clause          = filter_clause
                 | rename_clause
                 | map_clause
                 | order_clause
+                | index_clause
                 | head_clause
                 | tail_clause
                 | by_clause
@@ -1586,6 +1588,8 @@ guard           = "where" expr ;   (* row guard: scopes the update to matching r
 
 order_clause    = "order"
                 | "order" order_keys ;
+
+index_clause    = "index" order_keys ;   (* contextual word; at least one key *)
 
 head_clause     = "head" expr ;
 tail_clause     = "tail" expr ;
@@ -1775,7 +1779,7 @@ Within a single block:
 | C4 | At most **one** `update` clause. |
 | C5 | `select`, `distinct`, and `update` are **mutually exclusive**. |
 | C5b | A `where <predicate>` row guard may prefix only an `update` clause (Section 5.3). The predicate must be `Bool`. Unlike `filter`, it does not change cardinality — non-matching rows are retained unchanged. |
-| C6 | At most **one** `order` clause. |
+| C6 | At most **one** `order` or `index` clause. |
 | C7 | At most **one** `head` clause and at most **one** `tail` clause. |
 | C8 | `head` and `tail` are **mutually exclusive**. |
 | C9 | At most **one** `by` clause. |
@@ -2290,6 +2294,42 @@ the index is explicit, its stated position and direction apply. The resulting
 remains a compile-time error, since an all-column sort has no meaning under the
 time-sorted invariant.
 
+**`index <keys>`**
+
+Sorts rows as `order` does, and says that the result is a table clustered on
+those keys:
+
+```
+let ticks = trades[index { symbol, ts }];     // TimeFrame<...>, time index ts
+let stock = parts[index sku];                 // DataFrame<...>
+```
+
+It establishes the same ordering constraint as `order` with the same keys. It
+differs in the type of the result:
+
+- When one of the keys is an ascending `Date` or `Timestamp` column, that column
+  is the time index and the result is a `TimeFrame` (Section 9.1). Its position
+  does not matter. `index { ts, symbol }` ascends in time over the whole table;
+  `index { symbol, ts }` ascends in time within each symbol, which is what
+  `by symbol` needs (Section 9.5). As for `as_timeframe`, the time index may not
+  contain nulls.
+- When several are, the time index is ambiguous and `index` is an error. Sort
+  with `order` instead, on `as_timeframe(t, column)` if a `TimeFrame` is wanted.
+- When none is, the result is a `DataFrame`, also when the operand was a
+  `TimeFrame`. An `Int` column is not converted, unlike in `as_timeframe`.
+
+At least one key is required. `index` runs where `order` would: before `window`,
+so one block can index and compute rolling values, and on the bars that
+`resample` returns, so a table to be resampled is indexed in a preceding block.
+
+```
+trades[index { symbol, ts }, window 5m, update { m = rolling_mean(price) }, by symbol]
+trades[index ts][resample 1m, select { close = last(price) }]
+```
+
+`index` is a contextual word: it is a clause only when keys follow it.
+`t[index]` and `t[index = x]` select a column of that name.
+
 **`head <n>`**
 
 Keeps the first `n` rows of the current result. When combined with `order`,
@@ -2569,6 +2609,7 @@ order.
 | `update` only         | `DataFrame<S'>` | S' = S ∪ new fields |
 | `rename` only         | Same type as input | S' = S with specified columns relabelled |
 | `order` only          | Same as input | Identical schema |
+| `index` only          | `TimeFrame<S>` or `DataFrame<S>` | A `TimeFrame` when a key is the time index (Section 5.3) |
 | `select` + `by`       | `DataFrame<S'>` | S' = listed fields (one row per group) |
 | `update` + `by`       | `DataFrame<S'>` | S' = S ∪ new fields (same row count) |
 | `window` + `update`   | `TimeFrame<S'>` | S' = S ∪ new fields |
@@ -3784,6 +3825,9 @@ type, except that an `Int` column is read as nanoseconds since the epoch and
 becomes a `Timestamp`; any other type is an error. The resulting `TimeFrame` maintains the
 sortedness invariant: rows are ordered by the index column in ascending order.
 If the input is not sorted, `as_timeframe` sorts it.
+
+The `index` clause (Section 5.3) also creates one: `trades[index timestamp]`, or
+`trades[index { symbol, timestamp }]` to keep each symbol's rows together.
 
 **The index may not contain nulls.** A `TimeFrame`'s contract is an ordering on
 its time index, and a null has no position in time — it is neither before nor

@@ -2277,6 +2277,19 @@ class Parser {
             }
             return OrderClause{.keys = std::move(keys->first), .is_braced = keys->second};
         }
+        if (starts_index_clause()) {
+            const Token word = advance();
+            auto keys = parse_order_keys();
+            if (!keys.has_value()) {
+                return std::nullopt;
+            }
+            if (keys->first.empty()) {
+                error_ = make_error(word, "index needs at least one key");
+                return std::nullopt;
+            }
+            return OrderClause{
+                .keys = std::move(keys->first), .is_braced = keys->second, .is_index = true};
+        }
         if (match(TokenKind::KeywordHead)) {
             auto count = parse_expression();
             if (!count) {
@@ -2427,6 +2440,14 @@ class Parser {
         }
         error_ = make_error(peek(), "expected clause");
         return std::nullopt;
+    }
+
+    /// `index` is contextual: a clause only before its keys. `t[index]` and
+    /// `t[index = x]` select a column of that name.
+    [[nodiscard]] auto starts_index_clause() const -> bool {
+        return check_contextual("index", TokenKind::LBrace) ||
+               check_contextual("index", TokenKind::Identifier) ||
+               check_contextual("index", TokenKind::QuotedIdentifier);
     }
 
     [[nodiscard]] auto starts_implicit_select_clause() const -> bool {

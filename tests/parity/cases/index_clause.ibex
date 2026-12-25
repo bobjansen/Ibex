@@ -1,0 +1,4 @@
+// `index` sorts, names the time index wherever it stands among the keys, and
+// runs before `window` in its block.
+let t = Table(600)[update { k = (seq(0) * 7919) % 7, ts = Date((seq(0) * 31) % 97), v = seq(0) }];
+t[index { k desc, ts }, window 5d, update { total = rolling_sum(v), prev = lag(v, 1, default = -1) }, by k];

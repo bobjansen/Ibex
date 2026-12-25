@@ -3709,6 +3709,27 @@ TEST_CASE("E2E: with_timezone handles the two irregular local times", "[e2e][tim
 
 // A Date names a day rather than a wall clock, so it becomes the day's first
 // instant even where the clocks skipped midnight.
+// The hour the clocks repeat is the earlier one wherever its row stands: after a
+// later time too, as where a table starts over with its next symbol.
+TEST_CASE("E2E: with_timezone does not depend on the order of the rows", "[e2e][timezone]") {
+    constexpr std::int64_t kHour = 3'600'000'000'000;
+    constexpr std::int64_t kNovember = 1'793'491'200'000'000'000;  // 2026-11-01T00:00:00Z
+    const auto wall = [&](double hours) {
+        return Timestamp{kNovember + static_cast<std::int64_t>(hours * kHour)};
+    };
+    runtime::Table t;
+    t.add_column("ts", Column<Timestamp>{wall(12), wall(1.5), wall(2), wall(-12), wall(1.5)});
+    const runtime::TableRegistry tables{{"t", t}};
+
+    const auto out = run("t[update { utc = with_timezone(ts, \"America/New_York\") }];", tables);
+    const auto& utc = std::get<Column<Timestamp>>(*out.find("utc"));
+    CHECK(utc[0].nanos == wall(17).nanos);
+    CHECK(utc[1].nanos == wall(5.5).nanos);
+    CHECK(utc[2].nanos == wall(7).nanos);
+    CHECK(utc[3].nanos == wall(-8).nanos);
+    CHECK(utc[4].nanos == wall(5.5).nanos);
+}
+
 TEST_CASE("E2E: with_timezone starts a date at its first instant", "[e2e][timezone]") {
     runtime::Table t;
     t.add_column("d", Column<Date>{Date{17839}, Date{19792}, Date{0}, Date{19905}},

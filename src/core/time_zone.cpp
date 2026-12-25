@@ -6,13 +6,16 @@
 // `locate_zone` lives here, and it is used under `IBEX_HAS_STD_CHRONO_TIME_ZONES`.
 // A tool that prunes includes cannot see into a disabled branch, so this one has
 // to survive an include-what-you-use pass run with the macro off.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <robin_hood.h>
 #include <stdexcept>
 #include <string>
@@ -23,11 +26,8 @@
 // POSIX-backed fallback out of the normal chrono-tzdb configuration so
 // include-what-you-use can analyse each configuration independently.
 #ifndef IBEX_HAS_STD_CHRONO_TIME_ZONES
-#include <algorithm>
-#include <cstdint>
 #include <filesystem>
 #include <limits>
-#include <optional>
 #include <system_error>
 #endif
 
@@ -324,6 +324,73 @@ auto local_bucket_start(std::string_view zone, std::int64_t nanos, std::int64_t 
     // A bucket boundary is normally a valid local time. If a transition skips
     // it, mktime-based conversion below follows chrono::choose::earliest.
     return local_time_to_sys(zone, boundary).value_or(nanos);
+}
+#endif
+
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+WallClock::WallClock(ZoneId zone)
+    : name_(&zone_name(zone)), zone_(std::chrono::locate_zone(*name_)) {}
+
+auto WallClock::resolve(std::int64_t nanos) -> std::optional<std::int64_t> {
+    // `to_sys` with a `choose` resolves a nonexistent local time instead of
+    // reporting it, so the classification comes from `get_info` directly. It
+    // also avoids exception machinery on the hot path.
+    using std::chrono::nanoseconds;
+    const auto* zone = static_cast<const std::chrono::time_zone*>(zone_);
+    const std::chrono::local_info info =
+        zone->get_info(std::chrono::local_time<nanoseconds>{nanoseconds{nanos}});
+    if (info.result == std::chrono::local_info::nonexistent) {
+        return std::nullopt;
+    }
+    // `first` is the interval in effect before any transition at this local
+    // time, so for an ambiguous reading it is the earlier of the two
+    // instants -- the conventional reading of a bare wall clock.
+    const std::int64_t offset = nanoseconds{info.first.offset}.count();
+    if (info.result == std::chrono::local_info::unique) {
+        offset_ = offset;
+        cache_begin_ = zone_change_nanos(info.first.begin) + offset;
+        cache_end_ = zone_change_nanos(info.first.end) + offset;
+        // Where the clocks went back into this interval, its first wall clocks were
+        // read before as well, and that earlier reading is the one that counts.
+        const std::int64_t before =
+            nanoseconds{zone->get_info(std::chrono::sys_time<nanoseconds>{
+                                           nanoseconds{cache_begin_ - offset - 1}})
+                            .offset}
+                .count();
+        cache_begin_ += std::max<std::int64_t>(before - offset, 0);
+    }
+    return nanos - offset;
+}
+
+auto WallClock::resolve_day_start(std::int64_t nanos) -> std::optional<std::int64_t> {
+    using std::chrono::nanoseconds;
+    using LocalTime = std::chrono::local_time<nanoseconds>;
+    const LocalTime midnight{nanoseconds{nanos}};
+    const std::chrono::local_info info =
+        static_cast<const std::chrono::time_zone*>(zone_)->get_info(midnight);
+    if (info.result != std::chrono::local_info::nonexistent) {
+        return resolve(nanos);
+    }
+    const auto transition = info.second.begin.time_since_epoch();
+    const LocalTime after{transition + info.second.offset};
+    if (std::chrono::floor<std::chrono::days>(after) != midnight) {
+        return std::nullopt;
+    }
+    return nanoseconds{transition}.count();
+}
+#else
+WallClock::WallClock(ZoneId zone) : name_(&zone_name(zone)) {
+    if (!is_known_zone(*name_)) {
+        throw std::runtime_error("unknown time zone '" + *name_ + "'");
+    }
+}
+
+auto WallClock::resolve(std::int64_t nanos) -> std::optional<std::int64_t> {
+    return local_time_to_sys(*name_, nanos);
+}
+
+auto WallClock::resolve_day_start(std::int64_t nanos) -> std::optional<std::int64_t> {
+    return local_day_start(*name_, nanos);
 }
 #endif
 

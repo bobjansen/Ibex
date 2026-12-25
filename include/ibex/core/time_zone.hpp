@@ -75,6 +75,50 @@ void bind_zone_table(ZoneTable* host) noexcept;
                                       std::int64_t duration_nanos) -> std::int64_t;
 #endif
 
+/// Reads wall clocks in one zone as the instants they denote.
+///
+/// The offset only changes at a transition -- twice a year for most zones -- so
+/// the last answer is cached and reused while the value still falls inside the
+/// local interval it covers. Timestamp columns are usually sorted, which makes
+/// that nearly every row.
+///
+/// Nothing here depends on whether the standard library has a tzdb, so a plugin
+/// built without that setting still agrees with the library on this layout.
+class WallClock {
+   public:
+    /// Throws std::runtime_error if the zone is not known.
+    explicit WallClock(ZoneId zone);
+
+    /// The instant of the wall clock `nanos`: the earlier one where the clock read
+    /// it twice, nullopt where it skipped it.
+    [[nodiscard]] auto instant(std::int64_t nanos) -> std::optional<std::int64_t> {
+        return cached(nanos) ? nanos - offset_ : resolve(nanos);
+    }
+
+    /// The first instant of the day whose midnight is the wall clock `nanos`:
+    /// midnight, or the transition that skipped it. Nullopt where the zone
+    /// skipped the whole day.
+    [[nodiscard]] auto day_start(std::int64_t nanos) -> std::optional<std::int64_t> {
+        return cached(nanos) ? nanos - offset_ : resolve_day_start(nanos);
+    }
+
+   private:
+    [[nodiscard]] auto cached(std::int64_t nanos) const -> bool {
+        return nanos >= cache_begin_ && nanos < cache_end_;
+    }
+    [[nodiscard]] auto resolve(std::int64_t nanos) -> std::optional<std::int64_t>;
+    [[nodiscard]] auto resolve_day_start(std::int64_t nanos) -> std::optional<std::int64_t>;
+
+    /// The zone's name, which lives as long as the process.
+    const std::string* name_;
+    /// Its `std::chrono::time_zone`, where the standard library has them.
+    [[maybe_unused]] const void* zone_ = nullptr;
+    /// The wall clocks `offset_` holds for; none at first.
+    std::int64_t cache_begin_ = 0;
+    std::int64_t cache_end_ = 0;
+    std::int64_t offset_ = 0;
+};
+
 /// What a column's VALUES mean, as opposed to where its rows sit.
 ///
 /// The distinction decides where this lives. Table metadata (ordering, time

@@ -309,9 +309,6 @@ struct LikeArg {
 
 /// The arguments common to the two zone casts, already validated and resolved.
 struct ZoneCallArgs {
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-    const std::chrono::time_zone* zone = nullptr;
-#endif
     const std::string* zone_text = nullptr;  // borrowed from the literal in `call`
     const ColumnEntry* entry = nullptr;
     const Column<Timestamp>* stamps = nullptr;
@@ -352,11 +349,7 @@ auto resolve_zone_call(std::string_view fn, const ir::CallExpr& call, const Tabl
         return std::unexpected(prefix + ": '" + col_ref->name + "' is not a Timestamp " +
                                (takes_dates ? "or Date column" : "column"));
     }
-    ZoneCallArgs result{.zone_text = zone_text, .entry = entry, .stamps = stamps, .dates = dates};
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-    result.zone = std::chrono::locate_zone(*zone_text);
-#endif
-    return result;
+    return ZoneCallArgs{.zone_text = zone_text, .entry = entry, .stamps = stamps, .dates = dates};
 }
 
 /// `in_timezone(ts, "Zone")` -- tag a Timestamp column with `Zone`, leaving every
@@ -383,99 +376,6 @@ auto eval_in_timezone(const ir::CallExpr& call, const Table& input)
     out.set_meta(ColumnMeta{.zone = intern_zone(*args->zone_text), .decimal = std::nullopt});
     return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = args->entry->validity};
 }
-
-/// Reads wall clocks in one zone as the instants they denote.
-///
-/// The offset only changes at a transition -- twice a year for most zones -- so
-/// the last answer is cached and reused while the value still falls inside the
-/// local interval it covers. Timestamp columns are usually sorted, which makes
-/// that nearly every row.
-class WallClock {
-   public:
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-    explicit WallClock(const ZoneCallArgs& args) : zone_(args.zone) {}
-#else
-    explicit WallClock(const ZoneCallArgs& args) : zone_(*args.zone_text) {}
-#endif
-
-    /// The instant of the wall clock `nanos`: the earlier one where the clock read
-    /// it twice, nullopt where it skipped it.
-    [[nodiscard]] auto instant(std::int64_t nanos) -> std::optional<std::int64_t> {
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-        const LocalTime wall{std::chrono::nanoseconds{nanos}};
-        if (cached(wall)) {
-            return (wall.time_since_epoch() - offset_).count();
-        }
-        return resolve(wall, zone_->get_info(wall));
-#else
-        return local_time_to_sys(zone_, nanos);
-#endif
-    }
-
-    /// The first instant of the day whose midnight is the wall clock `nanos`:
-    /// midnight, or the transition that skipped it. Nullopt where the zone
-    /// skipped the whole day.
-    [[nodiscard]] auto day_start(std::int64_t nanos) -> std::optional<std::int64_t> {
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-        const LocalTime midnight{std::chrono::nanoseconds{nanos}};
-        if (cached(midnight)) {
-            return (midnight.time_since_epoch() - offset_).count();
-        }
-        const std::chrono::local_info info = zone_->get_info(midnight);
-        if (info.result != std::chrono::local_info::nonexistent) {
-            return resolve(midnight, info);
-        }
-        const auto transition = info.second.begin.time_since_epoch();
-        const LocalTime after{transition + info.second.offset};
-        if (std::chrono::floor<std::chrono::days>(after) != midnight) {
-            return std::nullopt;
-        }
-        return std::chrono::nanoseconds{transition}.count();
-#else
-        return local_day_start(zone_, nanos);
-#endif
-    }
-
-   private:
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-    using LocalTime = std::chrono::local_time<std::chrono::nanoseconds>;
-
-    [[nodiscard]] auto cached(LocalTime wall) const -> bool {
-        return cache_valid_ && wall >= cache_begin_ && wall < cache_end_;
-    }
-
-    // `to_sys` with a `choose` resolves a nonexistent local time instead of
-    // reporting it, so the classification comes from `get_info` directly. It
-    // also avoids exception machinery on the hot path.
-    [[nodiscard]] auto resolve(LocalTime wall, const std::chrono::local_info& info)
-        -> std::optional<std::int64_t> {
-        cache_valid_ = info.result == std::chrono::local_info::unique;
-        if (info.result == std::chrono::local_info::nonexistent) {
-            return std::nullopt;
-        }
-        // `first` is the interval in effect before any transition at this local
-        // time, so for an ambiguous reading it is the earlier of the two
-        // instants -- the conventional reading of a bare wall clock.
-        const auto offset = std::chrono::duration_cast<std::chrono::nanoseconds>(info.first.offset);
-        if (cache_valid_) {
-            offset_ = offset;
-            cache_begin_ =
-                LocalTime{std::chrono::nanoseconds{zone_change_nanos(info.first.begin)} + offset};
-            cache_end_ =
-                LocalTime{std::chrono::nanoseconds{zone_change_nanos(info.first.end)} + offset};
-        }
-        return (wall.time_since_epoch() - offset).count();
-    }
-
-    const std::chrono::time_zone* zone_;
-    std::chrono::nanoseconds offset_{};
-    LocalTime cache_begin_;
-    LocalTime cache_end_;
-    bool cache_valid_ = false;
-#else
-    std::string_view zone_;
-#endif
-};
 
 /// `with_timezone(x, "Zone")` -- the instants a column's values denote in
 /// `Zone`, tagged with the zone.
@@ -518,7 +418,8 @@ auto eval_with_timezone(const ir::CallExpr& call, const Table& input)
         out.push_back(Timestamp{instant.value_or(0)});
     };
 
-    WallClock clock(*args);
+    const ZoneId zone = intern_zone(*args->zone_text);
+    WallClock clock(zone);
     if (args->stamps != nullptr) {
         for (std::size_t row = 0; row < rows; ++row) {
             append(row, clock.instant((*args->stamps)[row].nanos));
@@ -541,7 +442,7 @@ auto eval_with_timezone(const ir::CallExpr& call, const Table& input)
             append(row, clock.day_start(days * kNanosPerDay));
         }
     }
-    out.set_meta(ColumnMeta{.zone = intern_zone(*args->zone_text), .decimal = std::nullopt});
+    out.set_meta(ColumnMeta{.zone = zone, .decimal = std::nullopt});
 
     return ComputedColumn{.column = ColumnValue{std::move(out)}, .validity = std::move(validity)};
 }

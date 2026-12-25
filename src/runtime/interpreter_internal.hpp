@@ -115,22 +115,27 @@ class PredicateInput {
               const auto* input_table = static_cast<const Table*>(state);
               return input_table->find_entry(name);
           }),
-          table_(&table) {}
+          table_(&table),
+          properties_(&table.properties()) {}
 
-    PredicateInput(const void* state, RowsFn rows_fn, FindFn find_fn) noexcept
-        : state_(state), rows_(rows_fn), find_(find_fn) {}
+    PredicateInput(const void* state, RowsFn rows_fn, FindFn find_fn,
+                   const TableProperties* properties = nullptr) noexcept
+        : state_(state), rows_(rows_fn), find_(find_fn), properties_(properties) {}
 
     [[nodiscard]] auto rows() const noexcept -> std::size_t { return rows_(state_); }
     [[nodiscard]] auto find(const std::string& name) const noexcept -> const ColumnEntry* {
         return find_(state_, name);
     }
     [[nodiscard]] auto table() const noexcept -> const Table* { return table_; }
+    /// What the input claims about its rows' order; null when it was not given.
+    [[nodiscard]] auto properties() const noexcept -> const TableProperties* { return properties_; }
 
    private:
     const void* state_ = nullptr;
     RowsFn rows_ = nullptr;
     FindFn find_ = nullptr;
     const Table* table_ = nullptr;
+    const TableProperties* properties_ = nullptr;
 };
 
 // Column result: either a pointer into the table (zero-copy) or an owned computed column,

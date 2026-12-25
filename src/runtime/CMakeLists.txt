@@ -40,6 +40,7 @@ add_library(ibex_runtime STATIC
     numeric_case.cpp
     numeric_math.cpp
     lazy_table.cpp
+    sorted_filter_range.cpp
     static_range_filter.cpp
     model.cpp
     ops.cpp

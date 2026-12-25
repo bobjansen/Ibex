@@ -44,7 +44,8 @@ auto predicate_input(const ChunkView& view) -> PredicateInput {
             const auto& input = *static_cast<const ChunkView*>(state);
             const auto position = input.find_column(name);
             return position.has_value() ? &input.entry(*position) : nullptr;
-        }};
+        },
+        &view.properties()};
 }
 
 // A Chunk enables the Float64 is_nan mask path. The shape-only query is also

@@ -55,6 +55,7 @@
 #include "kernel_gather.hpp"
 #include "kernel_types.hpp"
 #include "runtime_internal.hpp"
+#include "sorted_filter_range.hpp"
 
 namespace ibex::runtime {
 
@@ -3378,6 +3379,10 @@ auto compute_filter_selection(const PredicateInput& input, const ir::Expr& predi
                               const ScalarRegistry* scalars, RowRange rows, std::size_t row_limit,
                               const ExternRegistry* externs)
     -> std::expected<FilterSelection, std::string> {
+    const auto bound = bind_filter_constants(
+        predicate, scalars, [&](const std::string& name) { return input.find(name) != nullptr; });
+    const ir::Expr& expr = bound ? *bound : predicate;
+
     // `n` and every index below are range-relative: the mask and the keep-word
     // blocks are both dense.
     const std::size_t n = rows.count;
@@ -3411,19 +3416,28 @@ auto compute_filter_selection(const PredicateInput& input, const ir::Expr& predi
         return false;
     };
 
-    const auto bound = bind_filter_constants(
-        predicate, scalars, [&](const std::string& name) { return input.find(name) != nullptr; });
-    const ir::Expr& expr = bound ? *bound : predicate;
+    // Sorted rows: only the keep words the search cannot rule out are
+    // evaluated, in whole words; the rest stay zero.
+    std::size_t first_word = 0;
+    if (const RowRange cut = sorted_filter_range(input, expr, rows); cut.count != n) {
+        first_word = (cut.begin - rows.begin) / 64;
+        const std::size_t first_row = first_word * 64;
+        const std::size_t end_row =
+            cut.count == 0 ? first_row : std::min(n, ((cut.end() - rows.begin + 63) / 64) * 64);
+        rows = {.begin = rows.begin + first_row, .count = end_row - first_row};
+    }
+    const std::size_t scanned = rows.count;
     // A fused conjunction packs each block's mask while it is still in L1: no
     // mask for the whole range is written and read back.
     if (auto leaves = try_fused_conjunction(expr, input, rows.begin)) {
         std::array<std::uint8_t, kFusedBlockRows> block{};
-        for (std::size_t first = 0; first < n; first += kFusedBlockRows) {
-            const std::size_t count = std::min(kFusedBlockRows, n - first);
+        for (std::size_t first = 0; first < scanned; first += kFusedBlockRows) {
+            const std::size_t count = std::min(kFusedBlockRows, scanned - first);
             fused_conjunction_block(*leaves, first, count, block.data());
             for (std::size_t base = 0; base < count; base += 64) {
                 const std::size_t lim = std::min<std::size_t>(64, count - base);
-                if (keep_word((first + base) / 64, pack_nonzero_bytes(block.data() + base, lim))) {
+                if (keep_word(first_word + ((first + base) / 64),
+                              pack_nonzero_bytes(block.data() + base, lim))) {
                     return sel;
                 }
             }
@@ -3439,14 +3453,14 @@ auto compute_filter_selection(const PredicateInput& input, const ir::Expr& predi
     // 3VL: keep row iff value[i]==1 AND (no valid vector OR valid[i]==1)
     const uint8_t* mp = mask_result->value.data();
     const uint8_t* vp = mask_result->valid ? mask_result->valid->data() : nullptr;
-    for (std::size_t w = 0; w < n_words; ++w) {
+    for (std::size_t w = 0; w * 64 < scanned; ++w) {
         const std::size_t base = w * 64;
-        const std::size_t lim = std::min<std::size_t>(64, n - base);
+        const std::size_t lim = std::min<std::size_t>(64, scanned - base);
         std::uint64_t bits = pack_nonzero_bytes(mp + base, lim);
         if (vp != nullptr) {
             bits &= pack_nonzero_bytes(vp + base, lim);
         }
-        if (keep_word(w, bits)) {
+        if (keep_word(first_word + w, bits)) {
             break;
         }
     }

@@ -201,6 +201,9 @@ Owner: `table_properties.hpp`.
   is no default. `normalized()` enforces the TimeFrame invariant at the
   single mutator. (`logical_rows` is not a property: it lives on the `Table`
   and the `Chunk`, §1.)
+* A filter trusts `ordering`: `sorted_filter_range` finds the rows a comparison
+  on the leading sort key can keep by binary search and never reads the others.
+  A false claim therefore loses rows, not only the order of the result.
 * `grouped_by` is the hazard flag that stops an unpartitioned
   order-dependent call (`lag`, `rolling_*`) from reading across a group
   boundary; slicing a group-major table into morsels does not make those

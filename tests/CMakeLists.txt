@@ -55,6 +55,7 @@ set(IBEX_TEST_SOURCES
     test_join_key_bitmap.cpp
     test_parquet_selection_check.cpp
     test_parquet_stats_range.cpp
+    test_sorted_filter_range.cpp
     test_static_range_filter.cpp
     test_ir_distinct_key_reduction.cpp
     test_ir_group_key_reduction.cpp

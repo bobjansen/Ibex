@@ -1,0 +1,12 @@
+// Filters on the leading sort keys, which search the sorted rows. Enough rows
+// that the search is used rather than a scan.
+let n = 9000;
+let t = Table(n)[update { k = (seq(0) * 7919) % 50, ts = (seq(0) * 31) % 997, v = seq(0) }];
+let s = t[order { k asc, ts desc, v asc }];
+let lo = 100;
+let point = s[filter k == 7 && ts >= lo && ts < 400, select { k, ts, v }];
+let wide = s[filter k > 40 && v % 3 == 0, select { hits = count(), total = sum(v) }, by k];
+let empty = s[filter k > 10 && k < 10];
+point[select { hits = count(), first_v = first(v, default = null), last_ts = last(ts, default = null), total = sum(v) }];
+wide[order k];
+empty;

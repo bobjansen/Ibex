@@ -2909,6 +2909,7 @@ auto capture_planner_line(std::string_view source, ibex::runtime::ExternRegistry
 
     std::ifstream in{path};
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();  // Windows does not remove an open file
     std::filesystem::remove(path);
     for (const auto& line : std::views::split(text, '\n')) {
         const std::string_view view{line.begin(), line.end()};
@@ -2939,6 +2940,7 @@ auto capture_script_stderr(std::string_view source, ibex::runtime::ExternRegistr
     static_cast<void>(close_file_descriptor(saved));
     std::ifstream in{path};
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();  // Windows does not remove an open file
     std::filesystem::remove(path);
     INFO(text);
     REQUIRE(ok);
@@ -2963,6 +2965,7 @@ auto capture_script_stdout(std::string_view source, ibex::runtime::ExternRegistr
     static_cast<void>(close_file_descriptor(saved));
     std::ifstream in{path};
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();  // Windows does not remove an open file
     std::filesystem::remove(path);
     INFO(text);
     REQUIRE(ok);

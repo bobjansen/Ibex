@@ -240,10 +240,11 @@ extern fn csv::write(df: DataFrame, path: String) -> Int from "csv.hpp";
 )")
                 .ok);
 
-    const std::string script = R"(fs::list(")" + src.string() + R"(", "*.csv")[map { )" +
-                               "source = path, " + "target = `" + dst.string() +
+    // A backslash in an Ibex string starts an escape, so the paths use `/`.
+    const std::string script = R"(fs::list(")" + src.generic_string() + R"(", "*.csv")[map { )" +
+                               "source = path, " + "target = `" + dst.generic_string() +
                                "/${stem}.out.csv`, " + "rows = csv::write(csv::read(path), `" +
-                               dst.string() + "/${stem}.out.csv`) }];";
+                               dst.generic_string() + "/${stem}.out.csv`) }];";
     const auto r = session.execute(script);
     INFO("script: " << script);
     INFO("error: " << r.error);

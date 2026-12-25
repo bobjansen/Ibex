@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -167,7 +168,8 @@ class Emitter {
     void emit(std::ostream& out, const ir::Node& root, const Config& config);
 
     /// Emit a translation unit that runs `script`'s steps in order, then
-    /// produces its result. Benchmark mode is not supported for a script.
+    /// produces its result. Benchmark mode times the steps and the result
+    /// together, and is refused for a script with effects.
     void emit(std::ostream& out, const Script& script, const Config& config);
 
     void emit(std::ostream& out, const ir::Node& root) { emit(out, root, Config{}); }
@@ -248,7 +250,11 @@ class Emitter {
 
     /// Pre-emit all ExternCall nodes in the subtree to the current output
     /// stream and cache their variable names in cached_vars_.
-    void collect_extern_calls(const ir::Node& node);
+    /// With `literal_args_only`, a call with any other argument is left where it is.
+    void collect_extern_calls(const ir::Node& node, bool literal_args_only = false);
+    /// The warmup and timed loops around the code `emit_body` emits, which
+    /// returns the variable holding the result.
+    void emit_bench_loops(const Config& config, const std::function<std::string()>& emit_body);
 
     /// Emit code for a node and all its children; returns the variable name
     /// that holds the result.

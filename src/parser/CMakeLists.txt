@@ -8,6 +8,7 @@ add_library(ibex_parser STATIC
     names.cpp
     parser.cpp
     resource_functions.cpp
+    script_passes.cpp
 )
 add_library(Ibex::parser ALIAS ibex_parser)
 

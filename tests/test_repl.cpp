@@ -3389,6 +3389,44 @@ read_path(path)[select { n = count() }];
         CHECK(std::ranges::all_of(paths, [](const auto& path) { return path == "chosen"; }));
     }
 
+    SECTION("a table evaluated once is not evaluated again for a scalar") {
+        // `drawn` gives another table at each call, so `d` is 0 only when
+        // every reader reads the same one.
+        ibex::runtime::ExternRegistry registry;
+        std::vector<std::string> paths;
+        register_sources(registry, paths);
+        std::int64_t calls = 0;
+        registry.register_table("drawn",
+                                [&calls](const ibex::runtime::ExternArgs&)
+                                    -> std::expected<ibex::runtime::ExternValue, std::string> {
+                                    ibex::runtime::Table table;
+                                    table.add_column("v", ibex::Column<std::int64_t>{++calls});
+                                    return ibex::runtime::ExternValue{std::move(table)};
+                                });
+        const std::string source = R"(
+extern fn drawn() -> DataFrame from "fake.hpp";
+extern fn read_path(path: String) -> DataFrame from "fake.hpp";
+let one = read_path("chosen")[filter a == 1];
+let t = drawn();
+)";
+        std::string planner;
+        const auto joined = capture_script_stdout(
+            source + "((t cross join t[select { w = v }]) cross join one)[select { d = v - w }];",
+            registry, planner);
+        CHECK(joined.find("| 0 |") != std::string::npos);
+        CHECK(planner == "planner: whole-script");
+        CHECK(calls == 2);  // the helper runs the script twice
+
+        calls = 0;
+        const auto scalar = capture_script_stdout(
+            source + "let m = scalar(t, v); (t cross join one)[select { d = v - ^m }];", registry,
+            planner);
+        CHECK(planner ==
+              "planner: statements (a deferred scalar reads a table that is evaluated once)");
+        CHECK(calls == 2);  // the helper runs the script twice
+        CHECK(scalar.find("| 0 |") != std::string::npos);
+    }
+
     SECTION("a scalar sourced from the lazy reader stays on the statement path") {
         ibex::runtime::ExternRegistry registry;
         std::vector<std::string> paths;

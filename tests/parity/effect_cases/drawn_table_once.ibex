@@ -1,0 +1,26 @@
+// A table that draws random values is one table however many places read it: a
+// `let` read directly, through another `let` and by a `scalar(...)`, a `let`
+// bound again, and a function's argument and local. Evaluated again, the draws
+// would differ and these differences would not be zero.
+fn spread(t: DataFrame) -> DataFrame {
+    let u = t[select { i, w = v }];
+    (u join t on i)[select { d = sum(Int64(v != w)) }];
+}
+fn drawn() -> DataFrame {
+    let t = Table(1000)[update { i = seq(), v = rand_int(1, 1000000000) }];
+    t[select { i, v }];
+}
+
+let t = Table(1000)[update { i = seq(), v = rand_int(1, 1000000000) }];
+let high = scalar(t[select { m = max(v, default = 0) }], m);
+let direct = t[select { d = max(v, default = 0) - ^high }];
+
+let u = drawn();
+let first = u[select { i, w = v }];
+let u = u[update { v = v + 1 }];
+let rebound = (first join u on i)[select { d = sum(v - w) - 1000 }];
+
+let kept = collect(drawn());
+let stacked = rbind(kept, kept)[distinct { i, v }][select { d = count() - 1000 }];
+
+rbind(direct, rebound, stacked, spread(t), spread(drawn()));

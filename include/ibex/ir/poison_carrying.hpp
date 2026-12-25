@@ -40,6 +40,9 @@ using SourcePoison = std::map<std::string, std::set<std::string>>;
 /// A `SourcePoison` key: the literal columns of every `Table { }` may hold
 /// poison (the testing hook `runtime::inject_source_poison` is on).
 inline constexpr const char* kLiteralSources = "\x1fliterals";
+/// Among a source's poisoned columns: any of its other columns may hold poison
+/// too (`PoisonState::any_column`).
+inline constexpr const char* kAnyColumn = "\x1fother_columns";
 /// The name this pass gives row poison, wherever it tracks what an operator
 /// may hold or collect (`CollectPoisonNode::columns`, projection lists): a row
 /// a filter kept because its predicate was poisoned may not exist. At run
@@ -136,7 +139,8 @@ class PoisonState {
     bool any_column_ = false;
     std::set<std::string> cleared_;
 };
-void mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr);
+/// Returns what the output of `root` may hold, before it is collected.
+auto mark_poison_carrying(Node& root, const SourcePoison* sources = nullptr) -> PoisonState;
 
 /// False under the test-only `IBEX_POISON_OPTIMIZATIONS=0`: the reference
 /// configuration (tests/parity/cases/README.md). Plans are then marked as if

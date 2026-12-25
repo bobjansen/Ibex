@@ -1,0 +1,8 @@
+// The one table keeps the poison of its cells: each reader collects only what
+// it reads, so a row that panics fails nothing here.
+let t = Table(4)[update { i = seq(), v = rand_int(1, 1000000000) }]
+                [update { p = case { i == 2 => panic("row 2"), else => i } }];
+let high = scalar(t[select { m = max(v, default = 0) }], m);
+let a = t[filter i < 2][select { i, p, below = v <= ^high }];
+let b = t[select { i, w = v }];
+(a join (t[select { i, v }] join b on i)[select { i, same = v == w }] on i)[order i];

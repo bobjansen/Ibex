@@ -8,6 +8,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
+#include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/schema.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/ops.hpp>
@@ -989,6 +990,16 @@ auto make_field(std::string alias, ir::Expr expr, bool carry_poison,
 auto checked_result(runtime::Table t) -> runtime::Table {
     if (auto error = runtime::collect_table_poison(t)) {
         throw std::runtime_error(*error);
+    }
+    runtime::clear_row_state(t);
+    return t;
+}
+
+auto bound_table(runtime::Table t) -> runtime::Table {
+    for (const char* state : {ir::kRowPoisonColumn, ir::kUnplacedColumn}) {
+        if (auto error = runtime::collect_columns_poison(t, {state}, false)) {
+            throw std::runtime_error(*error);
+        }
     }
     runtime::clear_row_state(t);
     return t;

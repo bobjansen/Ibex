@@ -93,7 +93,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <robin_hood.h>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1083,6 +1085,32 @@ auto table_function_needs_statements(const FunctionDecl& fn, const FunctionLooku
 
 }  // namespace
 
+auto evaluated_once(const Expr& expr, const FunctionLookup& lookup,
+                    const CallPredicate& once_extern) -> bool {
+    robin_hood::unordered_set<std::string> visiting;
+    const auto once = [&](const auto& self, const Expr& value) -> bool {
+        return contains_call_if(value, [&](std::string_view callee) {
+            if (const FunctionDecl* fn = lookup(callee); fn != nullptr) {
+                // A recursive call adds nothing its first visit does not.
+                return visiting.insert(fn->name).second &&
+                       std::ranges::any_of(fn->body, [&](const FnStmt& stmt) {
+                           const auto* let = std::get_if<LetStmt>(&stmt);
+                           const auto* last = std::get_if<ExprStmt>(&stmt);
+                           return (let != nullptr && self(self, *let->value)) ||
+                                  (last != nullptr && self(self, *last->expr));
+                       });
+            }
+            if (once_extern(callee)) {
+                return true;
+            }
+            const auto* builtin = ir::builtin_function_info(callee);
+            return builtin != nullptr && builtin->kind == ir::FnKind::Generator &&
+                   !builtin->repeatable;
+        });
+    };
+    return once(once, expr);
+}
+
 auto table_function_needs_statements(const FunctionDecl& fn, const FunctionLookup& lookup) -> bool {
     if (fn.return_type.kind != Type::Kind::DataFrame &&
         fn.return_type.kind != Type::Kind::TimeFrame) {
@@ -1817,9 +1845,11 @@ auto count_scans_of(const ir::Node& node, const std::string& name) -> std::size_
 /// `remaining` counts the scans still to be replaced across the whole script.
 /// The last one takes `plan` itself; each earlier one gets a clone, and a clone
 /// is a second evaluation, so it goes through `clone_replayable_subplan`. A
-/// refused clone sets `failed` and stops the walk.
+/// refused clone sets `failed` and stops the walk. With `copier`, for a plan that
+/// is only looked at, any clone will do.
 auto splice_shared_plan(ir::NodePtr node, const std::string& name, ir::NodePtr& plan,
-                        std::size_t& remaining, std::uint64_t& next, bool& failed) -> ir::NodePtr {
+                        std::size_t& remaining, std::uint64_t& next, bool& failed,
+                        ir::Builder* copier = nullptr) -> ir::NodePtr {
     if (node == nullptr || failed) {
         return node;
     }
@@ -1829,7 +1859,8 @@ auto splice_shared_plan(ir::NodePtr node, const std::string& name, ir::NodePtr& 
         if (remaining == 0) {
             return std::move(plan);
         }
-        auto clone = ir::clone_replayable_subplan(*plan, next);
+        auto clone = copier != nullptr ? copier->clone_node(*plan)
+                                       : ir::clone_replayable_subplan(*plan, next);
         if (clone == nullptr) {
             failed = true;
             return node;
@@ -1837,13 +1868,13 @@ auto splice_shared_plan(ir::NodePtr node, const std::string& name, ir::NodePtr& 
         return clone;
     }
     for (auto& child : node->mutable_children()) {
-        child = splice_shared_plan(std::move(child), name, plan, remaining, next, failed);
+        child = splice_shared_plan(std::move(child), name, plan, remaining, next, failed, copier);
     }
     if (node->kind() == ir::NodeKind::Construct) {
         for (auto& column : ir::node_cast<ir::ConstructNode>(*node).mutable_columns()) {
             if (column.expr_node != nullptr) {
                 column.expr_node = splice_shared_plan(std::move(column.expr_node), name, plan,
-                                                      remaining, next, failed);
+                                                      remaining, next, failed, copier);
             }
         }
     }
@@ -1851,7 +1882,7 @@ auto splice_shared_plan(ir::NodePtr node, const std::string& name, ir::NodePtr& 
         for (auto& field : ir::node_cast<ir::UpdateNode>(*node).mutable_tuple_fields()) {
             if (field.source != nullptr) {
                 field.source = splice_shared_plan(std::move(field.source), name, plan, remaining,
-                                                  next, failed);
+                                                  next, failed, copier);
             }
         }
     }
@@ -2302,7 +2333,20 @@ class Lowerer {
             if (!lowered.has_value()) {
                 return std::nullopt;
             }
-            return infer_output_column_names(*lowered.value());
+            if (auto names = infer_output_column_names(*lowered.value()); names.has_value()) {
+                return names;
+            }
+            // A scan of a table this script evaluates once: its schema says.
+            const auto schema = ir::infer_schema(*lowered.value(), source_schemas());
+            if (!schema.is_known() || schema.is_open()) {
+                return std::nullopt;
+            }
+            std::vector<std::string> names;
+            names.reserve(schema.fields().size());
+            for (const auto& field : schema.fields()) {
+                names.push_back(field.name);
+            }
+            return names;
         };
         std::optional<ResourceStep> pending_unbind;
         for (std::size_t position = 0; position < statements.size(); ++position) {
@@ -2395,7 +2439,7 @@ class Lowerer {
                             }
                             if (auto plan = lower_expr(*read.call->args.front());
                                 plan.has_value()) {
-                                discarded_exprs_.push_back(std::move(plan.value()));
+                                scalar_read_plans_.push_back(std::move(plan.value()));
                             }
                         }
                         continue;
@@ -2449,6 +2493,7 @@ class Lowerer {
                     }
                 }
                 if (bindings_ != nullptr) {
+                    const std::size_t shared_before = shared_bindings_.size();
                     if (value.value()->kind() == ir::NodeKind::Model) {
                         // A fitted model is a value of the program: fitted once,
                         // where the `let` is, and read by name afterwards.
@@ -2469,6 +2514,18 @@ class Lowerer {
                         shared_bindings_.push_back(SharedBinding{.name = let_stmt.name,
                                                                  .plan = std::move(value.value()),
                                                                  .position = position});
+                    } else if (share_repeated_bindings_ && runs_once(*let_stmt.value)) {
+                        // What it gives is not what a second evaluation would
+                        // give, so its readers read one table. A name bound
+                        // again needs a name of its own: a reader of the first
+                        // table may run after the second is bound.
+                        const bool unique = !let_stmt.is_mut && let_counts_[let_stmt.name] == 1;
+                        const bool movable =
+                            !is_collect_call(*let_stmt.value) &&
+                            !must_run_before_sinks(*value.value(), position, let_stmt.name);
+                        auto scan = bind_once(unique ? let_stmt.name : std::string{},
+                                              std::move(value.value()), movable);
+                        (*bindings_)[let_stmt.name] = std::move(scan);
                     } else if (share_repeated_bindings_ && !let_stmt.is_mut &&
                                let_counts_[let_stmt.name] == 1 &&
                                (is_collect_call(*let_stmt.value) ||
@@ -2498,6 +2555,11 @@ class Lowerer {
                     } else {
                         (*bindings_)[let_stmt.name] = std::move(value.value());
                     }
+                    // Where a `scalar(...)` read of this name, which is lowered
+                    // apart from the script, finds the table.
+                    if (shared_bindings_.size() > shared_before) {
+                        shared_lets_.insert_or_assign(position, shared_bindings_.back().name);
+                    }
                 }
                 continue;
             }
@@ -2517,7 +2579,7 @@ class Lowerer {
                             continue;
                         }
                         if (auto plan = lower_expr(*read.call->args.front()); plan.has_value()) {
-                            discarded_exprs_.push_back(std::move(plan.value()));
+                            scalar_read_plans_.push_back(std::move(plan.value()));
                         }
                     }
                     scalar_value_ = position + 1 == statements.size();
@@ -2635,28 +2697,40 @@ class Lowerer {
             (function_ != nullptr || !did_something)) {
             return std::unexpected(LowerError{.message = "no expression to lower"});
         }
-        return ScriptPlan{
-            .preamble = std::move(preamble_calls_),
-            .preamble_positions = std::move(preamble_positions_),
-            .preamble_binds = std::move(preamble_binds_),
-            .resource_steps = std::move(resource_steps_),
-            .shared_bindings = std::move(shared_bindings_),
-            .sinks = std::move(sinks),
-            .result = std::move(last_expr),
-            .result_binding = [&] -> std::optional<std::string> {
-                const auto* last = std::get_if<ExprStmt>(&statements.back());
-                if (last == nullptr) {
-                    return std::nullopt;
-                }
-                if (const auto* ident = std::get_if<IdentifierExpr>(&last->expr->node)) {
-                    return ident->name;
-                }
-                return std::nullopt;
-            }(),
-            .return_call = std::move(return_call_),
-            .return_expr = std::move(return_expr_),
-            .functions = {},
-            .discarded = std::move(discarded_exprs_)};
+        // The executors keep a binding's table by its name, so a name bound more
+        // than once names none.
+        const auto kept_name = [&](std::optional<std::string> name) {
+            return name.has_value() && let_counts_[*name] > 1 ? std::nullopt : std::move(name);
+        };
+        for (auto& sink : sinks) {
+            sink.input_binding = kept_name(std::move(sink.input_binding));
+        }
+        std::optional<std::string> result_binding;
+        if (const auto* last = std::get_if<ExprStmt>(&statements.back()); last != nullptr) {
+            if (const auto* ident = std::get_if<IdentifierExpr>(&last->expr->node)) {
+                result_binding = kept_name(ident->name);
+            }
+        }
+        settle_once_bindings(sinks, last_expr, result_binding);
+        std::ranges::move(scalar_read_plans_, std::back_inserter(discarded_exprs_));
+        scalar_read_plans_.clear();
+        return ScriptPlan{.preamble = std::move(preamble_calls_),
+                          .preamble_positions = std::move(preamble_positions_),
+                          .preamble_binds = std::move(preamble_binds_),
+                          .resource_steps = std::move(resource_steps_),
+                          .shared_bindings = std::move(shared_bindings_),
+                          .shared_lets = std::move(shared_lets_),
+                          .sinks = std::move(sinks),
+                          .result = std::move(last_expr),
+                          .result_binding = std::move(result_binding),
+                          .return_call = std::move(return_call_),
+                          .return_expr = std::move(return_expr_),
+                          .functions = {},
+                          .discarded = std::move(discarded_exprs_)};
+    }
+
+    void set_repeatable_externs(const std::set<std::string>* externs) {
+        repeatable_externs_ = externs;
     }
 
     void set_scalar_statements(std::span<const std::size_t> positions) {
@@ -2700,6 +2774,7 @@ class Lowerer {
         Lowerer body(&bindings, {}, table_externs_, sink_externs_, table_extern_decls_, {},
                      functions_);
         body.extern_decls_ = extern_decls_;
+        body.repeatable_externs_ = repeatable_externs_;
         body.function_ = &fn;
         for (const auto& param : fn.params) {
             if (param.type.kind == Type::Kind::Resource) {
@@ -2758,8 +2833,131 @@ class Lowerer {
     }
 
     void set_script_mode(bool on) { script_mode_ = on; }
+    [[nodiscard]] auto drawn_twice() const -> const std::optional<std::string>& {
+        return drawn_twice_;
+    }
 
    private:
+    /// Whether evaluating `expr` twice may give two different tables, or act
+    /// twice: it draws (`rand_*`), or calls an extern that is not known to be
+    /// repeatable, itself or through a function.
+    [[nodiscard]] auto runs_once(const Expr& expr) const -> bool {
+        return evaluated_once(
+            expr,
+            [this](std::string_view name) -> const FunctionDecl* {
+                const auto it = functions_.find(std::string(name));
+                return it == functions_.end() ? nullptr : it->second;
+            },
+            [this](std::string_view callee) {
+                const std::string name{callee};
+                if (!extern_decls_.contains(name) && !table_extern_decls_.contains(name)) {
+                    return false;
+                }
+                if (repeatable_externs_ != nullptr) {
+                    return !repeatable_externs_->contains(name);
+                }
+                // A caller that does not say which externs are: the ones that
+                // do not declare otherwise.
+                const auto it = extern_decls_.find(name);
+                return it != extern_decls_.end() && it->second->effects.has_value() &&
+                       (extern_effects(name).mask &
+                        (ir::kEffIoWrite | ir::kEffNondet | ir::kEffState)) != 0;
+            });
+    }
+
+    /// Make `plan` a binding of the current statement, evaluated once, and give
+    /// the scan every reader of it takes. `name` empty: a name of its own.
+    /// `settle_once_bindings` puts a plan with one reader back into it.
+    auto bind_once(std::string name, ir::NodePtr plan, bool movable) -> ir::NodePtr {
+        if (name.empty()) {
+            name = "__ibex_once_" + std::to_string(synthetic_counter_++);
+        }
+        if (auto schema = ir::infer_schema(*plan, source_schemas()); schema.is_known()) {
+            binding_schemas_.insert_or_assign(name, std::move(schema));
+        } else {
+            binding_schemas_.erase(name);
+        }
+        shared_bindings_.push_back(SharedBinding{
+            .name = name, .plan = std::move(plan), .position = current_position_, .once = true});
+        if (movable) {
+            movable_once_.insert(name);
+        }
+        return builder_.scan(name);
+    }
+
+    /// Decide each `bind_once` binding now that every reader is known: with none
+    /// it is dropped, and with one it goes back where that reader scans it, so
+    /// the reader's filters and columns reach it. Last first: a binding that
+    /// moves takes its own scans of earlier ones along.
+    void settle_once_bindings(std::vector<ScriptSink>& sinks, ir::NodePtr& result,
+                              const std::optional<std::string>& result_binding) {
+        for (std::size_t i = shared_bindings_.size(); i-- > 0;) {
+            if (!shared_bindings_[i].once) {
+                continue;
+            }
+            const std::string name = shared_bindings_[i].name;
+            const auto count = [&](const ir::NodePtr& plan) -> std::size_t {
+                return plan == nullptr ? 0 : count_scans_of(*plan, name);
+            };
+            const auto is_scan = [&](const ir::NodePtr& plan) {
+                return plan != nullptr && plan->kind() == ir::NodeKind::Scan && count(plan) == 1;
+            };
+            std::size_t scalar_readers = 0;
+            for (const auto& plan : scalar_read_plans_) {
+                scalar_readers += count(plan);
+            }
+            // The statements that name the same `let` and nothing else
+            // (`write(t, path); t;`) are one reader: the executors keep the
+            // table the first of them computed for the others.
+            std::vector<ir::NodePtr*> same;
+            std::set<std::string> same_names;
+            std::vector<ir::NodePtr*> readers;
+            std::size_t scans = 0;
+            const auto visit = [&](ir::NodePtr& plan, const std::optional<std::string>& cached) {
+                if (cached.has_value() && is_scan(plan)) {
+                    same.push_back(&plan);
+                    same_names.insert(*cached);
+                } else if (const auto found = count(plan); found != 0) {
+                    readers.push_back(&plan);
+                    scans += found;
+                }
+            };
+            for (auto& sink : sinks) {
+                visit(sink.input, sink.input_binding);
+            }
+            visit(result, result_binding);
+            for (std::size_t j = i + 1; j < shared_bindings_.size(); ++j) {
+                visit(shared_bindings_[j].plan, std::nullopt);
+            }
+            for (auto& plan : discarded_exprs_) {
+                visit(plan, std::nullopt);
+            }
+            const std::size_t total = scans + scalar_readers + same_names.size();
+            shared_bindings_[i].readers = total;
+            shared_bindings_[i].scalar_readers = scalar_readers;
+            if (total > 1 || scalar_readers != 0 || (total == 1 && !movable_once_.contains(name))) {
+                continue;
+            }
+            if (total == 1) {
+                ir::NodePtr plan = std::move(shared_bindings_[i].plan);
+                if (!same.empty()) {
+                    for (std::size_t k = 1; k < same.size(); ++k) {
+                        *same[k] = builder_.clone_node(*plan);
+                    }
+                    *same.front() = std::move(plan);
+                } else {
+                    std::size_t remaining = 1;
+                    std::uint64_t next = 0;
+                    bool failed = false;
+                    *readers.front() = splice_shared_plan(std::move(*readers.front()), name, plan,
+                                                          remaining, next, failed);
+                }
+            }
+            std::erase_if(shared_lets_, [&](const auto& entry) { return entry.second == name; });
+            shared_bindings_.erase(shared_bindings_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    }
+
     auto lower_expr(const Expr& expr) -> LowerResult {
         if (const auto* block = std::get_if<BlockExpr>(&expr.node)) {
             return lower_block(*block);
@@ -4844,6 +5042,9 @@ class Lowerer {
                                                          "' cannot be inlined"});
         }
 
+        // The tables of this call that must be evaluated once, when there is no
+        // script to bind them in.
+        std::vector<DrawnTable> drawn;
         std::vector<std::string> installed_bindings;
         robin_hood::unordered_map<std::string, ir::NodePtr> shadowed;
         const auto shadow = [&](const std::string& name, ir::NodePtr node) {
@@ -4890,6 +5091,9 @@ class Lowerer {
                     }
                     return lowered;
                 }
+                if (runs_once(*arg)) {
+                    lowered = bind_once_in_call(std::move(lowered.value()), drawn);
+                }
                 shadow(param.name, std::move(lowered.value()));
             } else {
                 auto lowered = lower_expr_to_ir(*arg);
@@ -4930,6 +5134,9 @@ class Lowerer {
                         return tbl;
                     }
                 }
+                if (runs_once(*let->value)) {
+                    tbl = bind_once_in_call(std::move(tbl.value()), drawn);
+                }
                 shadow(let->name, std::move(tbl.value()));
             } else {
                 auto scalar = lower_expr_to_ir(*let->value);
@@ -4945,7 +5152,54 @@ class Lowerer {
         if (!result.has_value()) {
             return result;
         }
+        for (auto& table : drawn | std::views::reverse) {
+            std::size_t readers = count_scans_of(*result.value(), table.name);
+            for (const auto& other : drawn) {
+                readers += other.plan == nullptr ? 0 : count_scans_of(*other.plan, table.name);
+            }
+            if (readers > 1) {
+                drawn_twice_ = fn.name +
+                               ": reads a table more than once that cannot be evaluated twice "
+                               "(it draws random values or calls an extern); bind the call's "
+                               "result, or its argument, with `let` first";
+            }
+            std::uint64_t next = 0;
+            bool failed = false;
+            const auto splice_into = [&](ir::NodePtr& plan) {
+                if (plan != nullptr && readers != 0) {
+                    plan = splice_shared_plan(std::move(plan), table.name, table.plan, readers,
+                                              next, failed, &builder_);
+                }
+            };
+            for (auto& other : drawn) {
+                if (&other != &table) {
+                    splice_into(other.plan);
+                }
+            }
+            splice_into(result.value());
+            table.plan = nullptr;
+        }
         return declared_table_type(std::move(result.value()), fn.return_type);
+    }
+
+    /// A table inside a call being inlined, scanned as `name` by its readers.
+    struct DrawnTable {
+        std::string name;
+        ir::NodePtr plan;
+    };
+
+    /// `bind_once` for a table a call takes or binds. An expression lowered on
+    /// its own has no statement to bind it at: the table waits in `drawn`.
+    auto bind_once_in_call(ir::NodePtr plan, std::vector<DrawnTable>& drawn) -> ir::NodePtr {
+        if (share_repeated_bindings_) {
+            return bind_once({}, std::move(plan), /*movable=*/true);
+        }
+        const std::string name = "__ibex_drawn_" + std::to_string(synthetic_counter_++);
+        if (auto schema = ir::infer_schema(*plan, source_schemas()); schema.is_known()) {
+            binding_schemas_.insert_or_assign(name, std::move(schema));
+        }
+        drawn.push_back(DrawnTable{.name = name, .plan = std::move(plan)});
+        return builder_.scan(name);
     }
 
     /// One `inner_column == outer(outer_column)` capture.
@@ -7700,6 +7954,16 @@ class Lowerer {
     TableRefCounts let_counts_;
     std::vector<SharedBinding> shared_bindings_;
     bool share_repeated_bindings_ = false;
+    /// The `bind_once` bindings that may move to a single reader: not those a
+    /// sink between the two conflicts with.
+    robin_hood::unordered_set<std::string> movable_once_;
+    /// See ScriptPlan::shared_lets.
+    std::map<std::size_t, std::string> shared_lets_;
+    /// Set when a call inlined outside a script read a drawn table twice.
+    std::optional<std::string> drawn_twice_;
+    /// The externs a plan may call again for a second reader; null when the
+    /// caller does not say.
+    const std::set<std::string>* repeatable_externs_ = nullptr;
     /// True inside lower_script: a table argument of an extern call becomes a
     /// shared binding at its statement, which only a script has a place to put.
     bool script_mode_ = false;
@@ -7717,6 +7981,9 @@ class Lowerer {
     std::vector<std::optional<CallBind>> preamble_binds_;
     /// Table expressions a later statement replaced as the script's value.
     std::vector<ir::NodePtr> discarded_exprs_;
+    /// The tables the program's `scalar(...)` lets and statements read. They are
+    /// lowered here to be checked and counted; the scalar layer runs its own.
+    std::vector<ir::NodePtr> scalar_read_plans_;
     /// The program's statements whose value is a scalar (`lower_script`'s
     /// `scalar_statements`), and whether the last one is.
     robin_hood::unordered_set<std::size_t> scalar_statements_;
@@ -7806,7 +8073,8 @@ auto lower(const Program& program) -> LowerResult {
 
 auto lower_script(const Program& program, const ir::SourceSchemas& reader_schemas,
                   std::span<const Program* const> prelude, bool assume_unknown_present,
-                  std::span<const std::size_t> scalar_statements) -> ScriptPlanResult {
+                  std::span<const std::size_t> scalar_statements,
+                  const std::set<std::string>* repeatable_externs) -> ScriptPlanResult {
     auto effects = analyze_effects(program);
     if (!effects.has_value()) {
         return std::unexpected(LowerError{.message = effects.error().format()});
@@ -7828,6 +8096,7 @@ auto lower_script(const Program& program, const ir::SourceSchemas& reader_schema
         }
     }
     lowerer.set_scalar_statements(scalar_statements);
+    lowerer.set_repeatable_externs(repeatable_externs);
     auto lowered = lowerer.lower_script(program);
     if (!lowered.has_value()) {
         return lowered;
@@ -8065,6 +8334,7 @@ auto lower_expr(const Expr& expr, LowerContext& context) -> LowerResult {
     lowerer.declare_series(context.series_lets, context.series_values);
     lowerer.set_script_mode(context.table_args_as_bindings);
     auto lowered = lowerer.lower_expression(expr);
+    context.drawn_twice = lowerer.drawn_twice();
     if (lowered.has_value()) {
         // The REPL supplies the complete set of in-scope lexical names and the
         // schemas of in-scope table bindings, so filter/computed-expression

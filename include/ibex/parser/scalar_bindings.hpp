@@ -10,6 +10,7 @@
 // (ibex_compile) and the parity runner need to reconstruct those bindings from
 // a parsed Program, so the logic lives here in one place.
 
+#include <ibex/ir/builder.hpp>
 #include <ibex/ir/model_accessors.hpp>
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/parser/ast.hpp>
@@ -18,8 +19,10 @@
 #include <ibex/parser/resource_functions.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <memory>
 #include <optional>
 #include <robin_hood.h>
@@ -185,6 +188,11 @@ struct ScalarBindingSet {
     if (!plan.has_value()) {
         return std::unexpected("scalar() argument is not a table: " + plan.error().message);
     }
+    // The scalar layer runs this plan; the REPL (no `table_args_as_bindings`)
+    // evaluates the expression itself and only reads what the plan says.
+    if (ctx.table_args_as_bindings && ctx.drawn_twice.has_value()) {
+        return std::unexpected("scalar(): " + *ctx.drawn_twice);
+    }
     std::optional<std::string> column;
     if (scalar_call->args.size() == 2) {
         column = ast_column_name(*scalar_call->args[1]);
@@ -327,8 +335,13 @@ struct ScalarBindingSet {
 // Walk a program's top-level statements and classify every scalar `let`.
 // Table-valued lets are lowered (so later scalar lets and subqueries can
 // reference them via the shared LowerContext) but not returned.
-[[nodiscard]] inline auto collect_scalar_binding_set(const Program& program,
-                                                     std::span<const Program* const> prelude = {})
+//
+// `shared_lets` is `ScriptPlan::shared_lets` of the same program, for a consumer
+// that runs its steps in order: a read of one of those tables scans it instead
+// of evaluating the `let` again.
+[[nodiscard]] inline auto collect_scalar_binding_set(
+    const Program& program, std::span<const Program* const> prelude = {},
+    const std::map<std::size_t, std::string>& shared_lets = {})
     -> std::expected<ScalarBindingSet, std::string> {
     ScalarBindingSet out;
     int deferred_counter = 0;
@@ -500,11 +513,18 @@ struct ScalarBindingSet {
 
         auto table_result = lower_expr(*let_stmt->value, lower_ctx);
         if (table_result) {
+            const auto shared = shared_lets.find(position);
             // Record the binding's schema so a later scalar(<table>) subquery
             // or table let that references it can resolve its columns.
             if (auto schema = ir::infer_schema(*table_result.value(), lower_ctx.source_schemas);
                 schema.is_known()) {
+                if (shared != shared_lets.end()) {
+                    lower_ctx.source_schemas.insert_or_assign(shared->second, schema);
+                }
                 lower_ctx.source_schemas.insert_or_assign(let_stmt->name, std::move(schema));
+            }
+            if (shared != shared_lets.end()) {
+                table_result = ir::Builder{}.scan(shared->second);
             }
             lower_ctx.bindings[let_stmt->name] = std::move(table_result.value());
             lower_ctx.lexical_names.insert(let_stmt->name);

@@ -5120,8 +5120,15 @@ kept[filter l_quantity > 45];
 ```
 
 `collect` takes exactly one argument. Applied to a table that is already
-materialized it changes nothing. A compiled program (`ibex_compile`) evaluates
-every table eagerly, so there `collect` is the identity.
+materialized it changes nothing. A compiled program (`ibex_compile`) holds the
+table `collect` gives in the same way.
+
+A `let` read in several places is one table with or without `collect` when
+evaluating it again could give another one: when it draws random values
+(`rand_*`) or calls an extern that is not a lazy reader. The same holds for a
+table a function takes as an argument or binds in its body. In a compiled
+program, a `scalar(...)` that calls a function which reads such an argument
+twice is refused; bind the call's result with `let` first.
 
 ### 12.6 Scalar Functions
 

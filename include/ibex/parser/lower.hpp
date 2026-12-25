@@ -7,12 +7,15 @@
 #include <ibex/ir/schema.hpp>
 #include <ibex/parser/ast.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <robin_hood.h>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -64,6 +67,13 @@ struct SharedBinding {
     /// the binding after every sink with a smaller `position` and before every
     /// sink with a larger one.
     std::size_t position = 0;
+    /// Its plan draws random values or calls an extern that may not be called
+    /// again: every reader must read this one table.
+    bool once = false;
+    /// With `once`, how many places read it, and how many of those are
+    /// `scalar(...)` reads of the program's scalar lets and statements.
+    std::size_t readers = 0;
+    std::size_t scalar_readers = 0;
 };
 
 /// What a preamble call's result is bound to: a scalar, which later queries read
@@ -111,6 +121,11 @@ struct ScriptPlan {
     /// Resource aliases and releases, each at its statement.
     std::vector<ResourceStep> resource_steps;
     std::vector<SharedBinding> shared_bindings;
+    /// The name a table `let` at a statement is scanned under, for each `let`
+    /// that is one of `shared_bindings`. The scalar layer lowers the program's
+    /// `scalar(...)` reads apart from the plan, and reads the same tables by it
+    /// (`collect_scalar_binding_set`).
+    std::map<std::size_t, std::string> shared_lets;
     std::vector<ScriptSink> sinks;
     ir::NodePtr result;
     /// Set when the final expression is a simple identifier.
@@ -183,6 +198,10 @@ struct LowerContext {
     /// (the scalar-binding classifier); the bindings made are dropped with the
     /// lowerer.
     bool table_args_as_bindings = false;
+    /// Set by `lower_expr`: why the plan it gave describes the expression but
+    /// must not run, when that plan evaluates a table twice that draws random
+    /// values or calls an extern.
+    std::optional<std::string> drawn_twice;
 };
 
 /// Lower a parsed Program into an IR node tree.
@@ -210,6 +229,12 @@ using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 /// result; the inliner refuses it. `lookup` finds user functions by name.
 [[nodiscard]] auto table_function_needs_statements(const FunctionDecl& fn,
                                                    const FunctionLookup& lookup) -> bool;
+
+/// Whether evaluating `expr` twice may give two different values, or act twice:
+/// it draws (`rand_*`), or calls an extern `once_extern` names, itself or in the
+/// body of a function it calls.
+[[nodiscard]] auto evaluated_once(const Expr& expr, const FunctionLookup& lookup,
+                                  const CallPredicate& once_extern) -> bool;
 
 /// Whether `callee` is a built-in call that gives a table. One that does not
 /// lower is an error to report, never a scalar or side-effect call to try next.
@@ -249,11 +274,17 @@ using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 /// whose value is a scalar (`ScalarBindingSet::statement_positions`), which the
 /// caller runs: they are skipped, and when the last statement is one the plan
 /// has no `result`.
+///
+/// `repeatable_externs` names the externs a plan may call once per reader: a
+/// planned script's lazy readers, whose filters and columns differ by reader. A
+/// table that calls any other is evaluated once, as one that draws random values
+/// is. Null: every extern that does not declare `nondet`, state or a write.
 [[nodiscard]] auto lower_script(const Program& program,
                                 const ir::SourceSchemas& reader_schemas = {},
                                 std::span<const Program* const> prelude = {},
                                 bool assume_unknown_present = false,
-                                std::span<const std::size_t> scalar_statements = {})
+                                std::span<const std::size_t> scalar_statements = {},
+                                const std::set<std::string>* repeatable_externs = nullptr)
     -> ScriptPlanResult;
 
 /// Lower a single expression with an external context.

@@ -7,6 +7,7 @@
 #include <ibex/parser/ast.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
+#include <ibex/parser/script_passes.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/pipeline.hpp>
 
@@ -18,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -720,6 +722,91 @@ kept[select { a }];
     std::size_t scans = 0;
     count_scans_of(*lowered->result, "kept", scans);
     CHECK(scans == 1);
+}
+
+TEST_CASE("lower_script evaluates a table that draws once", "[parser][lower]") {
+    const auto lower = [](const std::string& source,
+                          const std::set<std::string>* repeatable = nullptr) {
+        auto program = require_parse(source.c_str());
+        auto lowered = parser::lower_script(program, {}, {}, false, {}, repeatable);
+        REQUIRE(lowered.has_value());
+        return std::move(*lowered);
+    };
+    const auto scans = [](const ir::NodePtr& plan, const std::string& name) {
+        std::size_t count = 0;
+        count_scans_of(*plan, name, count);
+        return count;
+    };
+    const std::string draw = "Table(3)[update { v = rand_int(1, 1000000) }]";
+
+    SECTION("however cheap it is, and wherever it is read") {
+        for (const std::string reads : {"t join t on v;", "rbind(t, t);"}) {
+            const auto script = lower("let t = " + draw + "; " + reads);
+            REQUIRE(script.shared_bindings.size() == 1);
+            CHECK(script.shared_bindings[0].once);
+            CHECK(scans(script.result, "t") == 2);
+        }
+    }
+    SECTION("under a name of its own when the let is bound again") {
+        const auto script =
+            lower("let t = " + draw + "; let a = t; let t = t[select { v }]; a join t on v;");
+        REQUIRE(script.shared_bindings.size() == 1);
+        CHECK(script.shared_bindings[0].name != "t");
+        CHECK(scans(script.result, script.shared_bindings[0].name) == 2);
+    }
+    SECTION("as a function's argument, and as a let of its body") {
+        const auto argument =
+            lower("fn f(t: DataFrame) -> DataFrame { t join t on v; } f(" + draw + ");");
+        CHECK(argument.shared_bindings.size() == 1);
+        const auto body =
+            lower("fn f() -> DataFrame { let t = " + draw + "; t join t on v; } f();");
+        CHECK(body.shared_bindings.size() == 1);
+    }
+    SECTION("inline when it has one reader") {
+        const auto script = lower("let t = " + draw + "; t[filter v > 5];");
+        CHECK(script.shared_bindings.empty());
+        CHECK(scans(script.result, "t") == 0);
+    }
+    SECTION("counting the scalar reads, which are lowered apart") {
+        const auto script = lower("let t = " + draw +
+                                  "; let m = scalar(t[select { m = max(v, default = 0) }], m); "
+                                  "t[filter v == ^m];");
+        REQUIRE(script.shared_bindings.size() == 1);
+        CHECK(script.shared_bindings[0].readers == 2);
+        CHECK(script.shared_bindings[0].scalar_readers == 1);
+        CHECK(script.shared_lets.at(0) == "t");
+    }
+    SECTION("and an extern's table, unless it may be read again") {
+        const std::string source =
+            "extern fn read(path: String) -> DataFrame from \"reader.hpp\"; "
+            "let t = read(\"f\"); t join t on v;";
+        const std::set<std::string> none;
+        const std::set<std::string> readers{"read"};
+        CHECK(lower(source, &none).shared_bindings.size() == 1);
+        CHECK(lower(source, &readers).shared_bindings.empty());
+    }
+}
+
+TEST_CASE("narrow_shared_bindings keeps the columns the readers use", "[parser][lower]") {
+    auto program = require_parse(R"(
+let t = Table { a = [1, 2], b = [3, 4], c = [5, 6], d = [7, 8] }[update { v = rand_int(1, 9) }];
+let u = t[filter b > 0][update { w = rand_int(1, 9) }];
+let lo = u[select { a, w }];
+let hi = u[select { a, x = v }];
+lo join hi on a;
+)");
+    auto lowered = parser::lower_script(program);
+    REQUIRE(lowered.has_value());
+    REQUIRE(lowered->shared_bindings.size() == 1);
+    const auto before = ir::infer_schema(*lowered->shared_bindings[0].plan);
+    CHECK(before.find("c") != nullptr);
+    parser::narrow_shared_bindings(*lowered, {});
+    const auto after = ir::infer_schema(*lowered->shared_bindings[0].plan);
+    REQUIRE(after.is_known());
+    CHECK(after.fields().size() == 3);
+    for (const auto* name : {"a", "v", "w"}) {
+        CHECK(after.find(name) != nullptr);
+    }
 }
 
 TEST_CASE("lower_script optimizes a shared binding's plan like the result's", "[parser][lower]") {

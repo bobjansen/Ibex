@@ -1241,7 +1241,7 @@ TEST_CASE("emitter: a script runs its steps in order and a sink sees its input",
 
     const auto out = emit_script_to_string(script);
     const auto read_in = out.find("csv::read(\"in.csv\")");
-    const auto write = out.find("csv::write(t0, \"copy.csv\")");
+    const auto write = out.find("csv::write(ibex::ops::checked_result(t0), \"copy.csv\")");
     const auto read_out = out.find("csv::read(\"out.csv\")");
     REQUIRE(read_in != std::string::npos);
     REQUIRE(write != std::string::npos);
@@ -1290,7 +1290,54 @@ TEST_CASE("emitter: a scan of a shared binding resolves to the step that built i
 
     const auto out = emit_script_to_string(script);
     CHECK(contains(out, "auto t0 = ibex::ext::csv::read(\"in.csv\")"));
-    CHECK(contains(out, "ibex::ops::print(ibex::ops::checked_result(t0))"));
+    CHECK(contains(out, "auto t1 = ibex::ops::bound_table(t0)"));
+    CHECK(contains(out, "ibex::ops::print(ibex::ops::checked_result(t1))"));
+}
+
+TEST_CASE("emitter: a script of shared bindings is timed with its result", "[codegen]") {
+    ir::Builder b;
+    auto shared = b.filter(ibex::ops::filter_cmp(ir::CompareOp::Gt, ibex::ops::filter_col("x"),
+                                                 ibex::ops::filter_int(1)));
+    shared->add_child(make_source(b, "in.csv"));
+    auto result = b.scan("shared");
+
+    codegen::Emitter::Script script;
+    codegen::Emitter::Script::Step step;
+    step.kind = codegen::Emitter::Script::Step::Kind::SharedBinding;
+    step.name = "shared";
+    step.plan = shared.get();
+    script.steps.push_back(std::move(step));
+    script.result = result.get();
+
+    codegen::Emitter::Config config;
+    config.bench_mode = true;
+    std::ostringstream oss;
+    codegen::Emitter emitter;
+    emitter.emit(oss, script, config);
+    const auto out = oss.str();
+
+    // The file is read once, ahead of the loops; the binding is in both.
+    const auto read = out.find("csv::read(\"in.csv\")");
+    const auto warmup = out.find("// Warmup");
+    const auto timed = out.find("// Timed iterations");
+    REQUIRE(read != std::string::npos);
+    REQUIRE(warmup != std::string::npos);
+    REQUIRE(timed != std::string::npos);
+    CHECK(read < warmup);
+    CHECK(out.find("csv::read(\"in.csv\")", read + 1) == std::string::npos);
+    const auto first = out.find("ibex::ops::filter(");
+    REQUIRE(first != std::string::npos);
+    CHECK(warmup < first);
+    CHECK(first < timed);
+    CHECK(out.find("ibex::ops::filter(", timed) != std::string::npos);
+
+    // One with an effect is still not a benchmark.
+    codegen::Emitter::Script::Step sink;
+    sink.kind = codegen::Emitter::Script::Step::Kind::Sink;
+    sink.callee = "csv::write";
+    sink.plan = shared.get();
+    script.steps.push_back(std::move(sink));
+    CHECK_THROWS(emitter.emit(oss, script, config));
 }
 
 TEST_CASE("emitter: a bound sink and a bound call store their results as scalars", "[codegen]") {
@@ -1325,7 +1372,7 @@ TEST_CASE("emitter: a bound sink and a bound call store their results as scalars
     const auto registry = out.find("ibex::runtime::ScalarRegistry _ibex_scalars;");
     const auto rows = out.find(
         "_ibex_scalars.insert_or_assign(\"rows\", "
-        "ibex::runtime::ScalarValue(ibex::ext::csv::write(t0, "
+        "ibex::runtime::ScalarValue(ibex::ext::csv::write(ibex::ops::checked_result(t0), "
         "\"copy.csv\"))");
     const auto pong =
         out.find("_ibex_scalars.insert_or_assign(\"pong\", ibex::runtime::ScalarValue(ping(");
@@ -1373,7 +1420,7 @@ TEST_CASE("emitter: a deferred scalar step runs where it is, not before the othe
     emitter.emit(oss, script, config);
     const auto out = oss.str();
 
-    const auto write = out.find("csv::write(t0, \"rewritten.csv\")");
+    const auto write = out.find("csv::write(ibex::ops::checked_result(t0), \"rewritten.csv\")");
     const auto scalar_read = out.find("csv::read(\"scalar_source.csv\")");
     REQUIRE(write != std::string::npos);
     REQUIRE(scalar_read != std::string::npos);

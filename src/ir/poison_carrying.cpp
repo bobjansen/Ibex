@@ -1614,6 +1614,10 @@ auto settle(Node& node, const SourcePoison* sources, std::uint64_t& next_id, boo
             if (sources != nullptr) {
                 if (const auto it = sources->find(scan.source_name()); it != sources->end()) {
                     for (const auto& name : it->second) {
+                        if (name == kAnyColumn) {
+                            out.set_any_column();
+                            continue;
+                        }
                         out.insert(name);
                     }
                 }
@@ -1920,14 +1924,14 @@ auto plan_contains_panic(const Node& plan) -> bool {
            });
 }
 
-void mark_poison_carrying(Node& root, const SourcePoison* sources) {
+auto mark_poison_carrying(Node& root, const SourcePoison* sources) -> PoisonState {
     // Marking again (the interpreter re-marks a plan once its sources are
     // known) starts from the plan without the collectors the last marks put.
     remove_collectors(root);
     std::uint64_t next_id = 0;
     max_node_id(root, next_id);
     ++next_id;
-    (void)settle(root, sources, next_id, /*windowed=*/false);
+    return settle(root, sources, next_id, /*windowed=*/false);
 }
 
 auto poison_optimizations() -> bool {

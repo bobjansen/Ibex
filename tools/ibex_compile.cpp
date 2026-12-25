@@ -10,6 +10,7 @@
 #include <ibex/parser/parser.hpp>
 #include <ibex/parser/resource_functions.hpp>
 #include <ibex/parser/scalar_bindings.hpp>
+#include <ibex/parser/script_passes.hpp>
 
 #include <CLI/CLI.hpp>
 
@@ -26,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <robin_hood.h>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -415,26 +417,29 @@ auto run(int argc, char** argv) -> int {
 
     // Lower to IR. A script whose statements have effects (a table sink such as
     // `csv::write(df, path);`, or `let n = f(...);` binding an extern's result)
-    // cannot be one query plus constants: it is lowered as a whole script and
-    // emitted in statement order. Everything else keeps the single-plan path.
+    // cannot be one query plus constants, and one that reads a table in several
+    // places computes it once: it is lowered as a whole script and emitted in
+    // statement order. Everything else keeps the single-plan path.
     std::optional<ibex::parser::ScriptPlan> script_plan;
     // A statement whose value is a scalar is a scalar binding's to run, and
     // the program's last one is its value.
     const auto& scalar_positions = scalar_bindings->statement_positions;
     const bool scalar_value =
         !scalar_positions.empty() && scalar_positions.back() + 1 == program->statements.size();
-    auto scripted = ibex::parser::lower_script(*program, {}, {}, false, scalar_positions);
+    // No extern is repeatable: the program calls each where it is, reading all
+    // its columns, so a table two statements read is one call.
+    const std::set<std::string> repeatable;
+    auto scripted =
+        ibex::parser::lower_script(*program, {}, {}, false, scalar_positions, &repeatable);
     if (!scripted.has_value() && scripted.error().no_answer) {
         std::cerr << "ibex_compile: " << scripted.error().message << "\n";
         return 1;
     }
     if (scripted.has_value() &&
         (!scalar_positions.empty() || !scripted->sinks.empty() ||
+         !scripted->shared_bindings.empty() ||
          std::ranges::any_of(scripted->preamble_binds,
-                             [](const auto& bind) { return bind.has_value(); }) ||
-         std::ranges::any_of(scripted->shared_bindings, [](const auto& binding) {
-             return binding.plan != nullptr && binding.plan->kind() == ibex::ir::NodeKind::Model;
-         }))) {
+                             [](const auto& bind) { return bind.has_value(); }))) {
         script_plan = std::move(*scripted);
     }
     ibex::parser::LowerResult ir = ibex::ir::NodePtr{};
@@ -461,7 +466,29 @@ auto run(int argc, char** argv) -> int {
     config.bench_warmup = bench_warmup;
     config.bench_iters = bench_iters;
     if (script_plan.has_value()) {
-        // The script orders its deferred scalars itself, among its other steps.
+        // The script orders its deferred scalars itself, among its other steps,
+        // and they read the tables its steps made.
+        if (!script_plan->shared_lets.empty()) {
+            scalar_bindings = ibex::parser::collect_scalar_binding_set(*scalar_program, {},
+                                                                       script_plan->shared_lets);
+            if (!scalar_bindings) {
+                std::cerr << "ibex_compile: " << scalar_bindings.error() << "\n";
+                return 1;
+            }
+        }
+        std::vector<ibex::ir::DeferredScalarBinding*> scalar_reads;
+        for (auto& binding : scalar_bindings->deferred) {
+            scalar_reads.push_back(&binding);
+        }
+        for (auto& statement : scalar_bindings->statements) {
+            scalar_reads.push_back(&statement);
+        }
+        ibex::parser::narrow_shared_bindings(*script_plan, {}, scalar_reads);
+        ibex::ir::SourcePoison sources;
+        if (poison_literals || !ibex::ir::poison_optimizations()) {
+            sources.try_emplace(ibex::ir::kLiteralSources);
+        }
+        ibex::parser::mark_script_poison(*script_plan, scalar_reads, sources);
         for (const auto& binding : scalar_bindings->deferred) {
             config.runtime_scalar_names.push_back(binding.name);
         }

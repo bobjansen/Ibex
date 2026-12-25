@@ -19,6 +19,7 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -70,10 +71,15 @@ auto without_empty_bitmaps(ibex::runtime::Table table) -> ibex::runtime::Table {
 /// rewrites (`run_parity.sh` then sets `IBEX_PARITY_VALUES_ONLY`): another
 /// plan may build a column with a kernel that keeps an all-valid bitmap, so
 /// then only the values are compared.
+/// Set when the program computes a table once that this runner's single plan
+/// evaluates at each reader: the values must agree, but whether a column without
+/// nulls still has a bitmap depends on the operators it went through.
+bool plans_differ = false;
+
 auto compare_results(const ibex::runtime::Table& expected, const ibex::runtime::Table& actual)
     -> std::optional<ibex::runtime::TableMismatch> {
     static const bool values_only = std::getenv("IBEX_PARITY_VALUES_ONLY") != nullptr;
-    if (values_only) {
+    if (values_only || plans_differ) {
         return ibex::runtime::compare_tables(without_empty_bitmaps(expected),
                                              without_empty_bitmaps(actual));
     }
@@ -124,8 +130,8 @@ auto check_injection(const std::string& spec, const std::function<Run()>& interp
         // only failing matters: when several poisoned values could fail the
         // query, which one is reported may depend on where the plan collects.
         static const bool any_panic = std::getenv("IBEX_PARITY_ANY_PANIC") != nullptr;
-        if (any_panic ? !transpiled.error().contains("panic: ")
-                      : !transpiled.error().contains(poisoned.error().substr(at))) {
+        if (any_panic || plans_differ ? !transpiled.error().contains("panic: ")
+                                      : !transpiled.error().contains(poisoned.error().substr(at))) {
             std::cerr << where << "transpiled: collected '" << transpiled.error()
                       << "', the interpreter '" << poisoned.error() << "'\n";
             return false;
@@ -207,6 +213,11 @@ auto main(int argc, char* const* argv) -> int {
     if (!lowered) {
         std::cerr << lowered.error().message << '\n';
         return 1;
+    }
+    const std::set<std::string> repeatable;
+    if (const auto script = ibex::parser::lower_script(*parsed, {}, {}, false, {}, &repeatable);
+        script.has_value()) {
+        plans_differ = !script->shared_bindings.empty();
     }
     // Scalar `let` bindings are not lowered into IR — reconstruct the registry
     // the same way ibex_compile does so the interpreter reference resolves them.

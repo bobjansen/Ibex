@@ -11,9 +11,11 @@
 #include <ibex/ir/poison_carrying.hpp>
 #include <ibex/ir/required_columns.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <ostream>
 #include <ranges>
@@ -203,7 +205,17 @@ void Emitter::emit(std::ostream& out, const ir::Node& root, const Config& config
 }
 
 void Emitter::emit(std::ostream& out, const Script& script, const Config& config) {
-    if (config.bench_mode) {
+    using StepKind = Script::Step::Kind;
+    // A script that only names tables and scalars is a query in steps, and can
+    // be timed as one.
+    if (config.bench_mode && (script.result == nullptr || script.result_scalar.has_value() ||
+                              !script.functions.empty() ||
+                              std::ranges::any_of(script.steps, [](const Script::Step& step) {
+                                  return step.kind != StepKind::DeferredScalar &&
+                                         (step.kind != StepKind::SharedBinding ||
+                                          step.plan == nullptr ||
+                                          step.plan->kind() == ir::NodeKind::Model);
+                              }))) {
         throw std::runtime_error(
             "ibex_compile: a script with effects cannot be a benchmark harness");
     }
@@ -212,6 +224,24 @@ void Emitter::emit(std::ostream& out, const Script& script, const Config& config
     named_tables_.clear();
     resource_vars_.clear();
     model_vars_.clear();
+    if (config.bench_mode) {
+        // Data loading is setup, as for a single query; a call whose arguments a
+        // step computes stays with the steps.
+        for (const auto& step : script.steps) {
+            if (step.plan != nullptr) {
+                collect_extern_calls(*step.plan, /*literal_args_only=*/true);
+            }
+            if (step.deferred != nullptr) {
+                for (const auto& source : step.deferred->sources) {
+                    collect_extern_calls(*source.plan, /*literal_args_only=*/true);
+                }
+            }
+        }
+        collect_extern_calls(*script.result, /*literal_args_only=*/true);
+        emit_bench_loops(config, [&] { return emit_script_steps(script); });
+        emit_footer(out, config);
+        return;
+    }
     const std::string result_var = emit_script_steps(script);
     if (script.result_scalar.has_value()) {
         if (config.table_entry_point) {
@@ -232,7 +262,7 @@ void Emitter::emit(std::ostream& out, const Script& script, const Config& config
         out << "    return ibex::ops::checked_result(" << result_var << ");\n";
     } else if (config.print_result) {
         out << "    ibex::ops::print(ibex::ops::checked_result(" << result_var << "));\n";
-    } else if (!config.bench_mode) {
+    } else {
         // `--no-print` drops the display, not the collection: a panic the
         // result holds still fails the run.
         out << "    static_cast<void>(ibex::ops::checked_result(" << result_var << "));\n";
@@ -324,7 +354,13 @@ auto Emitter::emit_script_steps(const Script& script) -> std::string {
                     throw std::runtime_error("ibex_compile: shared binding has no plan");
                 }
                 last_model_.clear();
-                named_tables_[step.name] = emit_root(*step.plan);
+                std::string table = emit_root(*step.plan);
+                if (step.plan->kind() != ir::NodeKind::Model) {
+                    auto bound = fresh_var();
+                    out << "    auto " << bound << " = ibex::ops::bound_table(" << table << ");\n";
+                    table = std::move(bound);
+                }
+                named_tables_[step.name] = std::move(table);
                 // A binding that fits a model is also that model, by the same name.
                 if (step.plan->kind() == ir::NodeKind::Model) {
                     model_vars_[step.name] = last_model_;
@@ -351,7 +387,8 @@ auto Emitter::emit_script_steps(const Script& script) -> std::string {
                     }
                 }
                 emit_effect_call(step.bind, false, step.callee,
-                                 emit_call_args(step.args, /*leading_comma=*/true, input));
+                                 emit_call_args(step.args, /*leading_comma=*/true,
+                                                "ibex::ops::checked_result(" + input + ")"));
                 break;
             }
             case Script::Step::Kind::Call: {
@@ -702,37 +739,8 @@ void Emitter::emit_query(std::ostream& out, const ir::Node& root, const Config& 
         // Phase 1: emit ExternCall (data loading) nodes into main buffer (setup).
         collect_extern_calls(root);
 
-        // Phase 2: emit the query into a temporary buffer.
-        std::ostringstream query_buf;
-        auto* saved_out = out_;
-        out_ = &query_buf;
-        const auto result_var = emit_root(root);
-        out_ = saved_out;
-
-        // Re-indent query code by 4 extra spaces so it sits inside the loop body.
-        const std::string query_code = indent_code(query_buf.str(), 4);
-
-        // Warmup loop
-        out << "\n    // Warmup\n";
-        out << "    for (int _bench_w = 0; _bench_w < " << config.bench_warmup
-            << "; ++_bench_w) {\n";
-        out << query_code;
-        out << "        (void)" << result_var << ";\n";
-        out << "    }\n";
-
-        // Timed loop
-        out << "\n    // Timed iterations\n";
-        out << "    auto _bench_t0 = std::chrono::steady_clock::now();\n";
-        out << "    for (int _bench_i = 0; _bench_i < " << config.bench_iters
-            << "; ++_bench_i) {\n";
-        out << query_code;
-        out << "        (void)" << result_var << ";\n";
-        out << "    }\n";
-        out << "    auto _bench_t1 = std::chrono::steady_clock::now();\n";
-        out << "    double _avg_ms = std::chrono::duration<double, std::milli>"
-               "(_bench_t1 - _bench_t0).count() / "
-            << config.bench_iters << ";\n";
-        out << "    std::fprintf(stderr, \"avg_ms=%.3f\\n\", _avg_ms);\n";
+        // Phase 2: emit the query into the loops.
+        emit_bench_loops(config, [&] { return emit_root(root); });
     } else {
         const auto result_var = emit_root(root);
         if (config.table_entry_point) {
@@ -743,6 +751,38 @@ void Emitter::emit_query(std::ostream& out, const ir::Node& root, const Config& 
             out << "    static_cast<void>(ibex::ops::checked_result(" << result_var << "));\n";
         }
     }
+}
+
+void Emitter::emit_bench_loops(const Config& config,
+                               const std::function<std::string()>& emit_body) {
+    auto& out = *out_;
+    std::ostringstream query_buf;
+    out_ = &query_buf;
+    const auto result_var = emit_body();
+    out_ = &out;
+
+    // Re-indent query code by 4 extra spaces so it sits inside the loop body.
+    const std::string query_code = indent_code(query_buf.str(), 4);
+
+    // Warmup loop
+    out << "\n    // Warmup\n";
+    out << "    for (int _bench_w = 0; _bench_w < " << config.bench_warmup << "; ++_bench_w) {\n";
+    out << query_code;
+    out << "        (void)" << result_var << ";\n";
+    out << "    }\n";
+
+    // Timed loop
+    out << "\n    // Timed iterations\n";
+    out << "    auto _bench_t0 = std::chrono::steady_clock::now();\n";
+    out << "    for (int _bench_i = 0; _bench_i < " << config.bench_iters << "; ++_bench_i) {\n";
+    out << query_code;
+    out << "        (void)" << result_var << ";\n";
+    out << "    }\n";
+    out << "    auto _bench_t1 = std::chrono::steady_clock::now();\n";
+    out << "    double _avg_ms = std::chrono::duration<double, std::milli>"
+           "(_bench_t1 - _bench_t0).count() / "
+        << config.bench_iters << ";\n";
+    out << "    std::fprintf(stderr, \"avg_ms=%.3f\\n\", _avg_ms);\n";
 }
 
 void Emitter::emit_footer(std::ostream& out, const Config& config) {
@@ -756,11 +796,16 @@ void Emitter::emit_footer(std::ostream& out, const Config& config) {
     out_ = nullptr;
 }
 
-void Emitter::collect_extern_calls(const ir::Node& node) {
+void Emitter::collect_extern_calls(const ir::Node& node, bool literal_args_only) {
     if (cached_vars_.contains(&node))
         return;
     if (node.kind() == ir::NodeKind::ExternCall) {
         const auto& ec = ir::node_cast<ir::ExternCallNode>(node);
+        if (literal_args_only && !std::ranges::all_of(ec.args(), [](const ir::Expr& arg) {
+                return std::holds_alternative<ir::Literal>(arg.node);
+            })) {
+            return;
+        }
         auto var = fresh_var();
         *out_ << "    auto " << var << " = " << callee_name(ec.callee()) << "(";
         bool first = true;
@@ -778,7 +823,7 @@ void Emitter::collect_extern_calls(const ir::Node& node) {
         if (!child) {
             throw std::runtime_error("ibex_compile: IR contains a null child node");
         }
-        collect_extern_calls(*child);
+        collect_extern_calls(*child, literal_args_only);
     }
 }
 
@@ -2365,7 +2410,8 @@ auto Emitter::emit_raw_expr(const ir::Expr& expr) -> std::string {
                 }
                 if (const auto table = named_tables_.find(node.name);
                     table != named_tables_.end()) {
-                    return table->second;
+                    // The call receives the whole table, so it collects it.
+                    return "ibex::ops::checked_result(" + table->second + ")";
                 }
                 // A compile-time scalar `let` is emitted as its value. Anything
                 // else — a `scalar(...)` deferred `let`, a `let` bound to a

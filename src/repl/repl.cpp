@@ -35,6 +35,7 @@
 #include <ibex/parser/parser.hpp>
 #include <ibex/parser/resource_functions.hpp>
 #include <ibex/parser/scalar_bindings.hpp>
+#include <ibex/parser/script_passes.hpp>
 #include <ibex/repl/plugin_loader.hpp>
 #include <ibex/repl/repl.hpp>
 #include <ibex/runtime/extern_registry.hpp>
@@ -5565,8 +5566,9 @@ class ResourceCalls {
     }
 
     /// The call `expr` is, when it calls a table function that must run
-    /// statement by statement (`parser::table_function_needs_statements`):
-    /// one whose body reads a `let` out of a table with `scalar(...)`.
+    /// statement by statement: one whose body reads a `let` out of a table with
+    /// `scalar(...)` (`parser::table_function_needs_statements`), or that holds a
+    /// table that must be evaluated once.
     [[nodiscard]] auto as_statement_table_call(parser::Expr& expr) const -> parser::CallExpr* {
         // Returned as a mutable pointer below; misc-const-correctness misses
         // that the conditional return needs a non-const pointee.
@@ -5583,7 +5585,20 @@ class ResourceCalls {
             const auto it = functions_->find(std::string(name));
             return it == functions_->end() ? nullptr : &it->second;
         };
-        return parser::table_function_needs_statements(fn->second, lookup) ? call : nullptr;
+        if (parser::table_function_needs_statements(fn->second, lookup)) {
+            return call;
+        }
+        // Inlined, a table the call draws or gets from an extern would be
+        // evaluated again at each place the function reads it. A lazy reader
+        // gives the same table, and each place its own columns and filters.
+        const bool gives_table = fn->second.return_type.kind == parser::Type::Kind::DataFrame ||
+                                 fn->second.return_type.kind == parser::Type::Kind::TimeFrame;
+        const bool once =
+            gives_table && parser::evaluated_once(expr, lookup, [&](std::string_view name) {
+                const auto* function = externs_->find(std::string(name));
+                return function != nullptr && !function->lazy_table_func;
+            });
+        return once ? call : nullptr;
     }
 
     /// Runs such a call where it stands, as a statement would, and makes the
@@ -6804,18 +6819,6 @@ auto plan_calls_any_extern(const ir::Node& node, const std::set<std::string>& ca
     });
 }
 
-/// Highest NodeId anywhere in `node`'s subtree. Used to mint a fresh id for a
-/// synthetic node grafted onto a shared binding's plan, the same convention
-/// `join_pushdown.cpp`/`canonicalize.cpp` use for their own synthesized nodes.
-void collect_shared_plan_max_id(const ir::Node& node, std::uint64_t& out) {
-    out = std::max(out, node.id().value);
-    for (const auto& child : node.children()) {
-        if (child != nullptr) {
-            collect_shared_plan_max_id(*child, out);
-        }
-    }
-}
-
 /// Run the whole-script optimizer pipeline over one plan and execute it,
 /// returning the materialized result. Called once per shared binding, once per
 /// sink input, and once for the result plan by `try_execute_whole_script` --
@@ -7451,6 +7454,21 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
         }
     }
 
+    // The scalar bindings are evaluated next, apart from the script. One that
+    // shares a table that is evaluated once with another reader would read an
+    // evaluation of its own, so such a script runs its statements in order.
+    if (!scalar_bindings->deferred.empty()) {
+        if (const auto probe = parser::lower_script(program, {}, prelude,
+                                                    /*assume_unknown_present=*/true,
+                                                    /*scalar_statements=*/{}, &lazy_callees);
+            probe.has_value() &&
+            std::ranges::any_of(probe->shared_bindings, [](const parser::SharedBinding& shared) {
+                return shared.once && shared.scalar_readers != 0 && shared.readers > 1;
+            })) {
+            return decline("a deferred scalar reads a table that is evaluated once");
+        }
+    }
+
     runtime::TableRegistry base_tables = build_builtin_tables();
     runtime::ScalarRegistry scalars;
     if (auto materialized = runtime::materialize_deferred_scalar_bindings(
@@ -7477,7 +7495,8 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
     ir::SourceSchemas reader_schemas;
     // The probe only finds the readers; with no schemas yet it must not fail on
     // a check that those schemas decide.
-    if (auto probe = parser::lower_script(program, {}, prelude, true); probe.has_value()) {
+    if (auto probe = parser::lower_script(program, {}, prelude, true, {}, &lazy_callees);
+        probe.has_value()) {
         std::vector<ir::NodePtr> probe_plans;
         probe_plans.push_back(std::move(probe->result));
         for (auto& shared : probe->shared_bindings) {
@@ -7513,7 +7532,11 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
         }
     }
 
-    auto script = parser::lower_script(program, reader_schemas, prelude);
+    // The lazy readers may be read once per reader of their `let`, each with its
+    // own columns and filters; any other extern is called once.
+    auto script = parser::lower_script(program, reader_schemas, prelude,
+                                       /*assume_unknown_present=*/false,
+                                       /*scalar_statements=*/{}, &lazy_callees);
     if (!script.has_value() && script.error().no_answer) {
         // With the readers' schemas this is the exact check: a program error,
         // reported before the first statement runs rather than a shape for the
@@ -7541,92 +7564,15 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
         sink.input = runtime::bind_plan_constants(std::move(sink.input), scalars);
     }
 
-    // A shared binding's plan is evaluated on its own, inside `evaluate`,
-    // where `ir::required_columns` has no consumer above the plan's root and
-    // so must assume every column is wanted -- there is nothing there to
-    // prove otherwise. But every real consumer (the result plan, a sink's
-    // input, another shared binding's plan referencing this one by name) IS
-    // known already: the whole script was lowered together. Union their
-    // demand for this binding's name and, when it comes out bounded, pin it
-    // to the top of the binding's own plan with a synthetic Project so the
-    // materialization only ever decodes what something downstream reads —
-    // the same narrowing a manual `select {...}` right after the join would
-    // have gotten for free. Left unbounded (a bare reference, a `distinct`,
-    // ...) this changes nothing: the plan keeps reading everything, same as
-    // before.
-    {
-        std::map<std::string, ir::ColumnDemand> external_demand;
-        const auto absorb = [&](const ir::Node& plan) {
-            for (auto& [name, want] : ir::required_columns(plan)) {
-                external_demand[name].merge(want);
-            }
-        };
-        if (script->result) {
-            absorb(*script->result);
-        }
-        for (const auto& sink : script->sinks) {
-            if (sink.input) {
-                absorb(*sink.input);
-            }
-        }
-        for (const auto& shared : script->shared_bindings) {
-            if (shared.plan) {
-                absorb(*shared.plan);
-            }
-        }
-        for (auto& shared : script->shared_bindings) {
-            const auto it = external_demand.find(shared.name);
-            if (it == external_demand.end() || it->second.all || it->second.names.empty()) {
-                continue;
-            }
-            // `required_columns` doesn't track a bare name's provenance past
-            // an Aggregate/Project boundary -- it isn't schema-aware the way
-            // `infer_schema`/`check_column_refs` are, so a name it can't
-            // trace (q15's `max_revenue`, read from a *sibling* subquery over
-            // this same binding, not from this binding itself) gets
-            // attributed to every source visible nearby, this one included.
-            // That's the safe direction for what the pass is actually for --
-            // deciding what a base-table scan may skip decoding, where
-            // wanting one column too many costs nothing. Reusing that set as
-            // an exact projection list is a different job with the opposite
-            // safe direction, so it must not be trusted blind: intersect
-            // against the binding's own statically-known output schema
-            // (Ibex is typed at read time; this schema is not a guess, it's
-            // proven the same way `infer_schema` proves it anywhere else)
-            // and keep only names that plan can actually produce. An
-            // unprovable schema (`is_known` fails, or it's `open`) means
-            // declining the narrowing for this binding rather than acting on
-            // an incomplete one.
-            const auto schema = ir::infer_schema(*shared.plan, reader_schemas);
-            if (!schema.is_known() || schema.is_open()) {
-                continue;
-            }
-            std::vector<ir::ColumnRef> columns;
-            columns.reserve(it->second.names.size());
-            for (const auto& name : it->second.names) {
-                if (schema.find(name) != nullptr) {
-                    columns.push_back(ir::ColumnRef{.name = name});
-                }
-            }
-            if (columns.empty()) {
-                continue;
-            }
-            // Read without being named; the empty name keeps it whatever it is
-            // called, for a schema that does not say.
-            if (it->second.time_index) {
-                const std::string index = schema.time_index().value_or("");
-                if (!it->second.names.contains(index)) {
-                    columns.push_back(ir::ColumnRef{.name = index});
-                }
-            }
-            std::uint64_t max_id = 0;
-            collect_shared_plan_max_id(*shared.plan, max_id);
-            auto project =
-                std::make_unique<ir::ProjectNode>(ir::NodeId{max_id + 1}, std::move(columns));
-            project->add_child(std::move(shared.plan));
-            shared.plan = std::move(project);
-        }
-    }
+    // A table that is evaluated once and has a scalar binding as its one reader
+    // was evaluated for it above.
+    std::erase_if(script->shared_bindings, [](const parser::SharedBinding& shared) {
+        return shared.once && shared.scalar_readers != 0;
+    });
+
+    // Each shared binding keeps only the columns the rest of the script reads,
+    // so its materialization decodes no others.
+    parser::narrow_shared_bindings(*script, reader_schemas);
 
     // Bindings the lowerer marked as shared are evaluated exactly once, in
     // declaration order (a later one may scan an earlier one), each at its

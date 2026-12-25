@@ -105,7 +105,7 @@ if(NOT TARGET pdqsort)
     target_include_directories(pdqsort SYSTEM INTERFACE ${pdqsort_SOURCE_DIR})
 endif()
 
-if(NOT IBEX_MINIMAL_RUNTIME)
+if(NOT IBEX_MINIMAL_RUNTIME OR IBEX_MINIMAL_WITH_CSV)
     # fast_float — drop-in std::from_chars replacement for floats (Apache 2.0).
     # Much faster than libstdc++'s from_chars<double> on hot CSV ingest paths.
     FetchContent_Declare(
@@ -117,7 +117,9 @@ if(NOT IBEX_MINIMAL_RUNTIME)
     set(FASTFLOAT_TEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(fast_float)
     ibex_mark_target_system_headers(fast_float)
+endif()
 
+if(NOT IBEX_MINIMAL_RUNTIME)
     # nlohmann/json — header-only JSON library (MIT)
     FetchContent_Declare(
         nlohmann_json

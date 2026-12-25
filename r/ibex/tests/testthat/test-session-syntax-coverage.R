@@ -165,6 +165,112 @@ test_that("a local Parquet plugin source supports a lazy constructor", {
     expect_identical(dplyr::collect(query), tibble::tibble(x = 3))
 })
 
+test_that("ibex_read_parquet() finds its file after setwd()", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("parquet", .Platform$dynlib.ext)))),
+                "Parquet plugin not on the plugin path")
+    dir <- tempfile()
+    dir.create(dir)
+    old <- setwd(dir)
+    on.exit({setwd(old); unlink(dir, recursive = TRUE)})
+    session <- create_session(plugin_paths = paths)
+    session_eval(session, 'import "parquet"; parquet::write(Table { x = [1, 2] }, "a.parquet");')
+    lazy <- ibex_read_parquet("a.parquet", session = session, fallback = "error")
+    setwd(old)
+    expect_identical(dplyr::collect(lazy), tibble::tibble(x = c(1, 2)))
+    expect_error(ibex_read_parquet("a.parquet", session = session), "`path` does not exist: a.parquet", fixed = TRUE)
+})
+
+test_that("ibex_read_parquet() knows from the footer which columns have missing values", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("parquet", .Platform$dynlib.ext)))),
+                "Parquet plugin not on the plugin path")
+    skip_if_not_installed("arrow")
+    session <- create_session(plugin_paths = paths)
+    path <- tempfile(fileext = ".parquet")
+    on.exit(unlink(path))
+    data <- tibble::tibble(s = c("a", "a", "b"), t = as.POSIXct("2026-01-05", tz = "UTC") + 1:3,
+                           d = as.Date("2026-01-05") + 0:2, x = c(1, NA, 3))
+    arrow::write_parquet(data, path)
+    lazy <- ibex_read_parquet(path, session = session, fallback = "error")
+    expect_identical(lazy$schema$nullable, c(FALSE, FALSE, FALSE, TRUE))
+    expect_identical(lazy$schema$rows, 3)
+    # Still known after a verb, so that these stay native.
+    later <- dplyr::mutate(lazy, y = 1)
+    expect_identical(later$schema$nullable, c(FALSE, FALSE, FALSE, TRUE, FALSE))
+    expect_identical(dplyr::collect(dplyr::summarise(as_timeframe(later, t), t = max(t), .by = s)),
+                     dplyr::mutate(dplyr::summarise(data, t = max(t), .by = s), s = factor(s)))
+    expect_identical(dplyr::collect(lazy), dplyr::mutate(data, s = factor(s)))
+})
+
+# With every worker of the pool decoding a part of the file, each asks the pool
+# for more. In a process of its own, because it hangs if that goes wrong.
+test_that("a Parquet file of many row groups is read on several cores", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("parquet", .Platform$dynlib.ext)))),
+                "Parquet plugin not on the plugin path")
+    script <- tempfile(fileext = ".R")
+    path <- tempfile(fileext = ".parquet")
+    on.exit(unlink(c(script, path)))
+    writeLines(c(
+        sprintf(".libPaths(%s); library(ibex)", paste(deparse(.libPaths()), collapse = "")),
+        sprintf("path <- %s; session <- create_session(%s)", deparse(path), paste(deparse(paths), collapse = "")),
+        "n <- 2e6",
+        "data <- data.frame(g = rep(c('a', 'b', 'c', 'd'), n / 4), x = as.numeric(seq_len(n)))",
+        "for (i in 1:6) data[[paste0('z', i)]] <- data$x * i",
+        "session_eval(session, 'import \"parquet\";')",
+        "invisible(session_eval(session, sprintf('parquet::write(t, \"%s\", row_group_size = 200000);', path),",
+        "                       tables = list(t = data)))",
+        "lazy <- ibex_read_parquet(path, session = session, fallback = 'error')",
+        "for (i in 1:5) out <- dplyr::collect(dplyr::summarise(lazy, x = sum(x), z = sum(z6), .by = g))",
+        "stopifnot(all.equal(sum(out$x), n * (n + 1) / 2), all.equal(out$z, out$x * 6))",
+        "cat('finished')"
+    ), script)
+    old <- Sys.getenv("IBEX_CORES", NA)
+    on.exit(if (is.na(old)) Sys.unsetenv("IBEX_CORES") else Sys.setenv(IBEX_CORES = old), add = TRUE)
+    Sys.setenv(IBEX_CORES = "4")
+    out <- suppressWarnings(system2(file.path(R.home("bin"), "Rscript"), c("--vanilla", shQuote(script)),
+                                    stdout = TRUE, stderr = TRUE, timeout = 120))
+    expect_identical(tail(out, 1), "finished")
+})
+
+test_that("ibex_read_csv() returns a lazy table", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("csv", .Platform$dynlib.ext)))), "CSV plugin not on the plugin path")
+    session <- create_session(plugin_paths = paths)
+    path <- tempfile(fileext = ".csv")
+    on.exit(unlink(path))
+    read <- function(...) ibex_read_csv(path, ..., session = session, fallback = "error")
+
+    writeLines(c("s,d,x,n", '"a, ""b""",2026-01-05,1.5,1', "NA,NA,,", "c,2026-01-07,-2,3"), path)
+    whole <- tibble::tibble(s = c('a, "b"', NA, "c"), d = c("2026-01-05", NA, "2026-01-07"),
+                            x = c(1.5, NA, -2), n = c(1, NA, 3))
+    expect_s3_class(read(), "ibex_tbl")
+    expect_identical(dplyr::collect(read()), whole)
+    expect_identical(dplyr::collect(dplyr::summarise(read(), x = sum(x, na.rm = TRUE))), tibble::tibble(x = -0.5))
+
+    typed <- whole
+    typed$d <- as.Date(typed$d)
+    typed$s <- factor(typed$s, levels = unique(na.omit(typed$s)))
+    expect_identical(dplyr::collect(read(col_types = c(d = "date", s = "cat"))), typed)
+    all_typed <- read(col_types = c("cat", "date", "double", "int"))
+    expect_identical(all_typed$schema$nullable, rep(TRUE, 4))
+    expect_identical(dplyr::collect(all_typed), typed)
+    # Only the texts in `na` are missing.
+    expect_identical(dplyr::collect(read(na = "c"))$s, c('a, "b"', "NA", NA))
+    expect_identical(dplyr::collect(read(na = character()))$s, c('a, "b"', "NA", "c"))
+
+    writeLines(c("1\tx", "2\ty"), path)
+    expect_identical(dplyr::collect(read(delim = "\t", col_names = FALSE)), tibble::tibble(col1 = c(1, 2), col2 = c("x", "y")))
+
+    expect_error(read(delim = "ab"), "`delim` must be")
+    expect_error(read(col_names = "a"), "`col_names` must be")
+    expect_error(read(na = NA), "`na` must be")
+    expect_error(read(col_types = c(a = "int", "int")), "with a name for each or for none")
+    expect_error(read(col_types = c("a:b" = "int")), "cannot name a column with a comma or colon")
+    expect_error(ibex_read_csv("missing.csv"), "`path` does not exist: missing.csv", fixed = TRUE)
+})
+
 test_that("verbs do not run the table they are applied to", {
     # Asking for a table's description runs a table that is held as a plan.
     lazy <- ibex_tbl(data.frame(g = c("a", "a", "b"), x = c(1, 2, 4)), fallback = "error")

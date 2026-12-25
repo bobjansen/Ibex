@@ -77,6 +77,7 @@ option(IBEX_BUILD_ADBC "Build the bundled ADBC plugin" OFF)
 option(IBEX_BUILD_KAFKA "Build the bundled Kafka plugin" OFF)
 option(IBEX_KAFKA_VENDOR_AVROCPP "Vendor Apache Avro C++ for Kafka schema-registry decoding" ON)
 option(IBEX_MINIMAL_RUNTIME "Build only the runtime libraries needed by language bindings" OFF)
+option(IBEX_MINIMAL_WITH_CSV "Build the CSV plugin beside the minimal runtime" OFF)
 
 # WebAssembly (Emscripten) build: the interpreter compiled to WASM so the
 # browser UI can run queries with no local server. A spike — see wasm/README.md.
@@ -253,6 +254,10 @@ elseif(IBEX_BUILD_PYTHON_BRIDGE AND IBEX_BUILD_PARQUET)
     # The Python wheel (python/pyproject.toml) builds the minimal runtime, but
     # the bridge's scan_parquet still needs the Parquet backend (Ibex::parquet).
     add_subdirectory(libs/parquet)
+endif()
+if(IBEX_MINIMAL_RUNTIME AND IBEX_MINIMAL_WITH_CSV AND NOT IBEX_WASM)
+    # The R package bundles the plugin for read_csv().
+    add_subdirectory(libs/csv)
 endif()
 
 if(IBEX_WASM)

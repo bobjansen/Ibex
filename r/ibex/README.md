@@ -224,16 +224,34 @@ summary <- session_eval(sess, '
 ggplot(summary, aes(Species, avg_sepal)) + geom_col()
 ```
 
-Local Parquet files are first-class lazy sources. The bundled plugin is loaded
-automatically, so filters and projections stay in Ibex until collection:
+## Reading files
+
+`ibex_read_parquet()` and `ibex_read_csv()` return a lazy table straight from a
+file, so the data never becomes an R object:
 
 ```r
 library(dplyr)
 
 ibex_read_parquet("trades.parquet") |>
   filter(price > 10) |>
-  select(symbol, price) |>
+  mutate(notional = price * size) |>
+  summarise(vwap = sum(notional) / sum(size), .by = c(symbol, date)) |>
   collect()
+```
+
+This is the fastest way to use Ribex. Ibex sees the whole pipeline before it
+runs: here it reads five columns, however many the file has. Handing a data
+frame to `ibex_tbl()`, collecting halfway, or doing a step on the R side in
+between each copies the data once more. So keep one pipeline from the file to
+the result, and `collect()` only at the end. Use `compute()` for a table that
+several pipelines share; its rows stay in Ibex.
+
+`ibex_read_csv()` reads the whole file, but the rows stay in Ibex. It
+recognises numbers. Dates need `col_types`, and timestamps are read as text, so prefer
+Parquet for them. Text that serves as a key groups faster as `"cat"`:
+
+```r
+ibex_read_csv("trades.csv", col_types = c(symbol = "cat", date = "date"))
 ```
 
 R Markdown engine example:
@@ -258,7 +276,7 @@ ggplot(summary, aes(Species, avg_sepal)) + geom_col()
 ```
 ````
 
-The bundled Parquet plugin is discovered automatically. For development or
+The bundled Parquet and CSV plugins are discovered automatically. For development or
 custom plugin-backed queries, make sure the plugin path is discoverable:
 - set `IBEX_BUILD_DIR`
 - or set `IBEX_LIBRARY_PATH`

@@ -54,6 +54,8 @@ if [ ! -f "${IBEX_BUILD_DIR}/src/runtime/libibex_runtime.a" ]; then
   cmake -S "${IBEX_ROOT}" -B "${IBEX_BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DIBEX_MINIMAL_RUNTIME=ON \
+    -DIBEX_MINIMAL_WITH_CSV=ON \
+    -DCMAKE_DISABLE_FIND_PACKAGE_CURL=ON \
     -DIBEX_BUILD_TESTS=OFF \
     -DIBEX_BUILD_TOOLS=OFF \
     -DIBEX_BUILD_EXAMPLES=OFF \
@@ -62,8 +64,18 @@ if [ ! -f "${IBEX_BUILD_DIR}/src/runtime/libibex_runtime.a" ]; then
     -DIBEX_BUILD_LIGHTGBM=OFF \
     -DIBEX_USE_CCACHE=OFF
   cmake --build "${IBEX_BUILD_DIR}" --target \
-    ibex_core ibex_ir ibex_parser ibex_runtime ibex_interop --parallel
+    ibex_core ibex_ir ibex_parser ibex_runtime ibex_interop ibex_repl \
+    ibex_csv_plugin --parallel
 fi
+
+# Plugins the R package carries for ibex_read_csv() and ibex_read_parquet().
+rm -rf "${IBEX_PLUGIN_STAGE}"
+mkdir -p "${IBEX_PLUGIN_STAGE}"
+for file in "${IBEX_BUILD_DIR}"/tools/csv.*; do
+  if [ -f "${file}" ]; then
+    cp "${file}" "${IBEX_PLUGIN_STAGE}/"
+  fi
+done
 
 # Keep this in sync with configure: the standalone plugin links the same
 # static runtime as the bridge and stages Arrow DLLs beside parquet.dll.
@@ -79,8 +91,6 @@ if [ "${IBEX_R_BUILD_PARQUET:-ON}" = "ON" ]; then
   # raise IBEX_R_PARALLEL.
   cmake --build "${IBEX_PARQUET_BUILD_DIR}" --target ibex_parquet_plugin \
     --parallel "${IBEX_R_PARALLEL:-2}"
-  rm -rf "${IBEX_PLUGIN_STAGE}"
-  mkdir -p "${IBEX_PLUGIN_STAGE}"
   cp -R "${IBEX_ROOT}/libraries/." "${IBEX_PLUGIN_STAGE}/"
 fi
 

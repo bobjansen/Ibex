@@ -9,7 +9,7 @@ collection and `fallback = "collect"` makes it silent.
 
 | Area | Native contract | Falls back or errors |
 |---|---|---|
-| Sources | In-memory data frames, tibbles, nanoarrow-compatible tables, and local Parquet via `ibex_read_parquet()` with the plugin available | Other session-resident and plugin sources have no dplyr constructor |
+| Sources | In-memory data frames, tibbles, nanoarrow-compatible tables, and local files via `ibex_read_parquet()` and `ibex_read_csv()` | Other session-resident and plugin sources have no dplyr constructor |
 | Time series | `as_timeframe(timestamp)` promotes Timestamp, Date, or Int64-nanosecond data; `window("5m")` applies to the next native `mutate()`; rolling helpers and `window_start()` / `window_end()` translate lazily; `resample("1m", close = last(price), .by = symbol)` produces fixed bars | A missing/nullable index, invalid duration, local evaluation of a rolling marker, resampling without a TimeFrame, or `window()` followed by `summarise()`, `count()` or `tally()` |
 | `select`, `rename`, `relocate` | tidyselect is resolved against the stored schema in R; non-syntactic names are quoted centrally | `where()` with a predicate that reads values, here and in `.by`, `.before` and `.after`. A column name containing the Ibex template marker `${` is rejected until the lexer can quote it unambiguously |
 | `rename_with` | Runs the name function on the tidyselect-selected schema names and applies the rename lazily while preserving column order, grouping, and ordering | Invalid names or callback results are rejected by dplyr |

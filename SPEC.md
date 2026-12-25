@@ -6124,9 +6124,9 @@ dplyr's match warnings when `collect()` or `compute()` evaluates the join.
 Mutating equality joins also accept it when
 `relationship = "many-to-many"` is explicit and the keys have matching
 primitive types. That form preserves encounter order and surviving left
-grouping names. `ibex_read_parquet()` is a lazy constructor for local
-Parquet files when the plugin is installed. Translation checks registered R
-function identity so masked functions retain their local behavior.
+grouping names. `ibex_read_parquet()` and `ibex_read_csv()` are constructors for
+local files, whose rows then never pass through R. Translation checks registered
+R function identity so masked functions retain their local behavior.
 
 Unsupported expressions are decided at the verb boundary. `fallback = "error"`
 rejects them before executing the native prefix. `"warn"` collects that prefix

@@ -111,8 +111,8 @@ ibex_table_info <- function(session, source) {
     .Call(ibex_c_session_table_info, session, source)
 }
 
-# Every verb asks this, so it must not run anything: `ibex_table_info()` decodes
-# a Parquet source and runs a binding held as a plan.
+# Every verb asks this, so it must not run anything: `ibex_table_info()` runs a
+# binding held as a plan.
 ibex_assert_live <- function(x) {
     generation <- .Call(ibex_c_session_table_generation, x$session, x$source)
     if (is.null(generation)) {
@@ -275,35 +275,101 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
     )
 }
 
-#' Create a lazy Ibex table from a Parquet file
+#' Read a Parquet or CSV file as a lazy Ibex table
 #'
-#' The file remains a Parquet-backed Ibex source: filters and projections are
-#' planned by Ibex and can be pushed into the scan.  No R data frame is created
-#' until [dplyr::collect()] is called.
+#' Ibex reads the file itself, so the data does not pass through R: dplyr verbs
+#' add to the plan, and only the result of [dplyr::collect()] becomes an R
+#' object.
 #'
-#' @param path A local path to a Parquet file.
+#' `ibex_read_parquet()` reads nothing but the file's description at first. When the
+#' plan runs, it reads the columns the plan uses, and skips rows a filter rules
+#' out where it can. Timestamps arrive in UTC, whatever zone the file names.
+#'
+#' `ibex_read_csv()` reads the whole file at once, and its rows stay in Ibex. Numbers
+#' are recognised; dates need `col_types`, and timestamps are read as text.
+#'
+#' @param path A local path.
+#' @param delim The character between fields.
+#' @param col_names Whether the first row holds the column names. Without them
+#'   the columns are called `col1`, `col2` and so on.
+#' @param col_types A character vector of column types: `"int"`, `"double"`,
+#'   `"str"`, `"cat"` (text that collects as a factor and groups faster),
+#'   `"date"` or `"decimal(p,s)"`. With names, each is the type of the column of
+#'   that name. Without, they go by position. Other columns are inferred.
+#' @param na The texts read as `NA`. `""` is an empty field.
 #' @param session A persistent Ibex session. Defaults to the shared session
 #'   returned by [ibex_default_session()].
 #' @param name An optional display name used when printing the lazy table.
 #' @param fallback What to do when a dplyr expression cannot be translated:
 #'   warn and collect, error, or collect silently.
-#' @return An immutable lazy `ibex_tbl` backed by the Parquet file.
+#' @return An immutable lazy `ibex_tbl` backed by the file.
 #' @export
 ibex_read_parquet <- function(path, session = ibex_default_session(), name = NULL,
                               fallback = c("warn", "error", "collect")) {
-    if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
-        rlang::abort("`path` must be one non-empty, non-missing character string.")
-    }
-    fallback <- match.arg(fallback)
-
+    file <- ibex_file_path(path)
     # Declaring the extern is also the activation boundary for the R host: its
     # session loader finds parquet.so in default_plugin_paths() and registers it
     # once. Repeating the declaration in a session is harmless.
-    session_eval(session,
-                 'extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";')
-    binding <- ibex_new_binding_name(session, "parquet")
-    session_eval(session, paste0("let ", binding, " = parquet::read(",
-                                 ibex_quote_string(path), ");"))
+    ibex_file_tbl(session, "parquet", 'extern fn parquet::read(path: String) -> DataFrame from "parquet.hpp";',
+                  paste0("parquet::read(", ibex_quote_string(file), ")"), name %||% path, match.arg(fallback))
+}
+
+#' @rdname ibex_read_parquet
+#' @export
+ibex_read_csv <- function(path, delim = ",", col_names = TRUE, col_types = NULL, na = c("", "NA"),
+                          session = ibex_default_session(), name = NULL,
+                          fallback = c("warn", "error", "collect")) {
+    file <- ibex_file_path(path)
+    if (!is.character(delim) || length(delim) != 1L || is.na(delim) || nchar(delim, "bytes") != 1L) {
+        rlang::abort("`delim` must be a single one-byte character.")
+    }
+    if (!is.logical(col_names) || length(col_names) != 1L || is.na(col_names)) {
+        rlang::abort("`col_names` must be TRUE or FALSE.")
+    }
+    if (!is.character(na) || anyNA(na)) rlang::abort("`na` must be a character vector without missing values.")
+    na[!nzchar(na)] <- "<empty>"
+    call <- paste0(
+        # A type for every column makes the read lazy, and a CSV file cannot say
+        # which columns have missing values.
+        "collect(csv::read(", ibex_quote_string(file),
+        ", nulls = [", paste(vapply(na, ibex_quote_string, character(1)), collapse = ", "), "]",
+        ", delimiter = ", ibex_quote_string(delim),
+        ", has_header = ", if (col_names) "true" else "false",
+        ", schema = ", ibex_quote_string(ibex_csv_schema(col_types)), "))"
+    )
+    ibex_file_tbl(session, "csv", 'import "csv";', call, name %||% path, match.arg(fallback))
+}
+
+# The `schema` argument of csv::read() for `col_types`.
+ibex_csv_schema <- function(col_types) {
+    if (is.null(col_types)) return("")
+    columns <- names(col_types)
+    if (!is.character(col_types) || anyNA(col_types) || !all(nzchar(col_types)) ||
+        (!is.null(columns) && !all(nzchar(columns)))) {
+        rlang::abort("`col_types` must be a character vector of types, with a name for each or for none.")
+    }
+    if (any(grepl("[,:]", columns))) {
+        rlang::abort("`col_types` cannot name a column with a comma or colon in its name. Give the types by position.")
+    }
+    paste(c(if (!is.null(columns)) paste0(columns, ":", col_types) else col_types), collapse = ",")
+}
+
+# `path` as Ibex can open it later, also after setwd().
+ibex_file_path <- function(path) {
+    if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
+        rlang::abort("`path` must be one non-empty, non-missing character string.")
+    }
+    if (grepl("^[A-Za-z][A-Za-z0-9+.-]+://", path)) return(path)
+    if (!file.exists(path)) rlang::abort(paste0("`path` does not exist: ", path))
+    enc2utf8(normalizePath(path, winslash = "/"))
+}
+
+# The lazy table that `call`, a read by `plugin`, gives. `declaration` makes the
+# plugin known to the session.
+ibex_file_tbl <- function(session, plugin, declaration, call, display_name, fallback) {
+    session_eval(session, declaration)
+    binding <- ibex_new_binding_name(session, plugin)
+    session_eval(session, paste0("let ", binding, " = ", call, ";"))
     info <- ibex_table_info(session, binding)
     new_ibex_tbl(
         session = session,
@@ -316,7 +382,7 @@ ibex_read_parquet <- function(path, session = ibex_default_session(), name = NUL
             NULL
         },
         fallback_policy = fallback,
-        display_name = name %||% path,
+        display_name = display_name,
         time_index = if (length(info$time_index)) info$time_index[[1]] else NULL
     )
 }

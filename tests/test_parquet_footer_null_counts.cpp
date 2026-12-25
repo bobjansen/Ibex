@@ -35,20 +35,24 @@ auto written_reader() -> std::unique_ptr<parquet::arrow::FileReader> {
     arrow::DoubleBuilder holey_doubles;
     arrow::StringBuilder clean_strings;
     arrow::StringBuilder holey_strings;
+    arrow::TimestampBuilder micros(arrow::timestamp(arrow::TimeUnit::MICRO),
+                                   arrow::default_memory_pool());
     for (std::int64_t row = 0; row < kRows; ++row) {
         REQUIRE(ints.Append(row).ok());
         REQUIRE(clean_doubles.Append(static_cast<double>(row) / 2.0).ok());
         REQUIRE((row == 25 ? holey_doubles.AppendNull() : holey_doubles.Append(1.5)).ok());
         REQUIRE(clean_strings.Append("s").ok());
+        REQUIRE(micros.Append(row).ok());
         REQUIRE((row == 33 ? holey_strings.AppendNull() : holey_strings.Append("t")).ok());
     }
     const auto table = arrow::Table::Make(
         arrow::schema({arrow::field("i", arrow::int64()), arrow::field("d", arrow::float64()),
                        arrow::field("dn", arrow::float64()), arrow::field("s", arrow::utf8()),
-                       arrow::field("sn", arrow::utf8())}),
+                       arrow::field("sn", arrow::utf8()),
+                       arrow::field("us", arrow::timestamp(arrow::TimeUnit::MICRO))}),
         {ints.Finish().ValueOrDie(), clean_doubles.Finish().ValueOrDie(),
          holey_doubles.Finish().ValueOrDie(), clean_strings.Finish().ValueOrDie(),
-         holey_strings.Finish().ValueOrDie()});
+         holey_strings.Finish().ValueOrDie(), micros.Finish().ValueOrDie()});
     const auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
     REQUIRE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, kRowGroupRows,
                                        parquet::WriterProperties::Builder().build())
@@ -75,6 +79,9 @@ TEST_CASE("parquet footer: every column reports its null count, not only the int
     CHECK(nulls("s") == std::size_t{0});
     CHECK(nulls("dn") == std::size_t{1});
     CHECK(nulls("sn") == std::size_t{1});
+    // Its bounds are in microseconds and unusable, its null count is not.
+    CHECK(nulls("us") == std::size_t{0});
+    CHECK_FALSE(stats.at("us").min.has_value());
     // Only an integer has a range to prune on.
     CHECK(stats.at("i").min.has_value());
     CHECK_FALSE(stats.at("d").min.has_value());

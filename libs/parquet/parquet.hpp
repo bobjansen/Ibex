@@ -3450,17 +3450,17 @@ inline auto read_column_stats(const parquet::FileMetaData& metadata,
         if (!field)
             continue;
         // Footer bounds are in file units. Rescaled temporal columns must not
-        // use those bounds to prune predicates over nanosecond values.
-        if ((field->type()->id() == arrow::Type::TIME32 ||
-             field->type()->id() == arrow::Type::TIME64) &&
-            static_cast<const arrow::TimeType&>(*field->type()).unit() != arrow::TimeUnit::NANO)
-            continue;
-        if (field->type()->id() == arrow::Type::TIMESTAMP &&
-            static_cast<const arrow::TimestampType&>(*field->type()).unit() !=
-                arrow::TimeUnit::NANO)
-            continue;
+        // use those bounds to prune predicates over nanosecond values. Their
+        // null count holds in any unit.
+        const auto type = field->type()->id();
+        const bool rescaled =
+            ((type == arrow::Type::TIME32 || type == arrow::Type::TIME64) &&
+             static_cast<const arrow::TimeType&>(*field->type()).unit() != arrow::TimeUnit::NANO) ||
+            (type == arrow::Type::TIMESTAMP &&
+             static_cast<const arrow::TimestampType&>(*field->type()).unit() !=
+                 arrow::TimeUnit::NANO);
         leaves.push_back(leaf);
-        null_only.push_back(0);
+        null_only.push_back(rescaled ? 1 : 0);
     }
     const auto groups = static_cast<std::size_t>(metadata.num_row_groups());
     if (leaves.empty() || groups == 0) {

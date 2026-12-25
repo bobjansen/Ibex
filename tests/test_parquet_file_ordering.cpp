@@ -6,6 +6,8 @@
 // it), so most of what follows is about when there must be none.
 
 #include <ibex/core/column.hpp>
+#include <ibex/core/time.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
@@ -44,6 +46,7 @@
 #include <unistd.h>
 #endif
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "../libs/parquet/parquet.hpp"
@@ -197,6 +200,50 @@ TEST_CASE("Every Parquet reader returns the order a file was written in", "[parq
     const auto some = lazy->project_rows({"s", "x"}, runtime::Selection{1, 4}, exec);
     REQUIRE(some.has_value());
     CHECK(describe(some->ordering()) == "s desc, x asc");
+}
+
+// Both facts about a time column in one file: what its rows are sorted by, and the
+// zone its instants are shown in. The filter searches the sorted rows and the
+// aggregate folds them in parallel, and neither may lose the zone.
+TEST_CASE("A sorted Parquet file keeps the time zone of its keys", "[parquet][ordering]") {
+    constexpr std::int64_t kRows = 50'000;
+    constexpr std::int64_t kMinute = 60'000'000'000;
+    const auto new_york = intern_zone("America/New_York");
+    Column<std::int64_t> group;
+    Column<Timestamp> time;
+    time.set_meta(ColumnMeta{.zone = new_york, .decimal = std::nullopt});
+    for (std::int64_t row = 0; row < kRows; ++row) {
+        group.push_back(row / 25'000);
+        time.push_back(Timestamp{(row % 25'000) / 2 * kMinute});
+    }
+    Table table;
+    table.add_column("g", std::move(group));
+    table.add_column("t", std::move(time));
+    table.set_properties(TableProperties::sorted_by(
+        {{.name = "g", .ascending = true}, {.name = "t", .ascending = true}}));
+    const TempParquet file;
+    ext::parquet::write(table, file.path(), "zstd", 3, 10'000);
+
+    const auto times = [&](const Table& from) -> const Column<Timestamp>& {
+        const auto& column = std::get<Column<Timestamp>>(*from.find("t"));
+        CHECK(column.meta().zone == new_york);
+        return column;
+    };
+    const auto whole = ext::parquet::read(file.path());
+    CHECK(describe(whole.ordering()) == "g asc, t asc");
+    CHECK(times(whole).size() == kRows);
+
+    const auto range = run(file.path(),
+                           "file()[filter g == 1 && t >= ts\"1970-01-01T01:00:00Z\" && "
+                           "t < ts\"1970-01-01T02:00:00Z\"];");
+    REQUIRE(range.has_value());
+    REQUIRE(range->rows() == 120);
+    CHECK(times(*range)[0].nanos == 60 * kMinute);
+
+    const auto groups = run(file.path(), "file()[select { n = count() }, by { g, t }];");
+    REQUIRE(groups.has_value());
+    REQUIRE(groups->rows() == kRows / 2);
+    CHECK(times(*groups)[12'501].nanos == kMinute);
 }
 
 TEST_CASE("A Parquet file keeps direction and null placement", "[parquet][ordering]") {

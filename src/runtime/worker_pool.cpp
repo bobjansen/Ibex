@@ -60,7 +60,7 @@ struct WorkerPool::Batch::State {
     ExecutionProfileEntry* profile_entry = nullptr;
     bool account_wait = true;
     // When this batch was submitted from inside a task body, points at the
-    // submitting thread's `t_outstanding_nested` counter; the last task to
+    // submitting thread's `outstanding_nested` counter; the last task to
     // finish decrements it. Lets a cooperative waiter tell "I have nested work
     // in flight" (assist) from "I have not fanned out" (park plainly).
     std::atomic<std::int32_t>* nested_debit = nullptr;
@@ -133,16 +133,6 @@ namespace {
 // in three).
 std::atomic<std::uint64_t> g_submit_gen{0};
 
-// The generation of the task this thread is running, or 0 on a thread that is
-// not inside `run_task`. Saved and restored across nested `run_task` calls.
-thread_local std::uint64_t t_running_gen = 0;
-
-// Batches this thread has submitted that have not yet completed. Non-zero only
-// while a fan-out this thread kicked off is still running, which is the one
-// situation in which a cooperative ring wait on this thread has work to do.
-// Atomic because the decrement runs on whichever thread finishes the batch.
-thread_local std::atomic<std::int32_t> t_outstanding_nested{0};
-
 struct Task {
     std::shared_ptr<WorkerPool::Batch::State> state;
     std::size_t worker_id = 0;
@@ -166,7 +156,67 @@ struct TaskProfileFrame {
     TaskProfileFrame* parent = nullptr;
     std::uint64_t child_ns = 0;
 };
-thread_local TaskProfileFrame* t_current_task_frame = nullptr;
+
+struct StageLedger;
+
+/// What the pool knows of a thread.
+struct ThreadState {
+    /// The generation of the task this thread is running, or 0 on a thread that
+    /// is not inside `run_task`. Saved and restored across nested `run_task`
+    /// calls.
+    std::uint64_t running_gen = 0;
+    /// Batches this thread has submitted that have not yet completed. Non-zero
+    /// only while a fan-out this thread kicked off is still running, which is
+    /// the one situation in which a cooperative ring wait on this thread has
+    /// work to do. Atomic because the decrement runs on whichever thread
+    /// finishes the batch.
+    std::atomic<std::int32_t> outstanding_nested{0};
+    /// True on a thread owned by some WorkerPool. Set for the thread's whole
+    /// life, not per task, so it is correct anywhere down a task's call stack.
+    bool on_pool_thread = false;
+    bool on_stage_thread = false;
+    TaskProfileFrame* task_frame = nullptr;
+    /// This stage thread's slot, or null off a stage thread.
+    StageLedger* stage_ledger = nullptr;
+};
+
+auto own_thread_state() -> ThreadState& {
+    thread_local ThreadState state;
+    return state;
+}
+
+auto own_process_worker_pool() -> WorkerPool&;
+
+}  // namespace
+
+/// Everything a module that did not start the pool needs to take part in it.
+/// The pool alone is not enough. A plugin has its own copy of this file's
+/// globals, and a worker that looks itself up in those finds an ordinary thread:
+/// it then blocks on a nested batch instead of running it, and once every worker
+/// does so the query hangs.
+struct WorkerPoolHost {
+    WorkerPool& (*pool)();
+    ThreadState& (*thread)();
+    std::atomic<std::uint64_t>* submit_gen;
+};
+
+namespace {
+
+constinit const WorkerPoolHost g_own_host{
+    .pool = &own_process_worker_pool, .thread = &own_thread_state, .submit_gen = &g_submit_gen};
+
+/// The host's in a plugin, and otherwise this module's own.
+constinit std::atomic<const WorkerPoolHost*> g_host{&g_own_host};
+
+[[nodiscard]] auto thread_state() -> ThreadState& {
+    return g_host.load(std::memory_order_acquire)->thread();
+}
+
+[[nodiscard]] auto next_submit_gen() -> std::uint64_t {
+    return g_host.load(std::memory_order_acquire)
+               ->submit_gen->fetch_add(1, std::memory_order_relaxed) +
+           1;
+}
 
 /// Runs one worker body and settles its slot in the batch. Exceptions are
 /// captured rather than propagated: a throw out of a pool thread would
@@ -174,9 +224,10 @@ thread_local TaskProfileFrame* t_current_task_frame = nullptr;
 /// (lowest worker id wins) from `wait()`.
 void run_task(const Task& task) {
     auto& state = *task.state;
+    ThreadState& thread = thread_state();
     TaskProfileFrame frame;
-    frame.parent = t_current_task_frame;
-    t_current_task_frame = &frame;
+    frame.parent = thread.task_frame;
+    thread.task_frame = &frame;
     const auto profile_start = state.profile_entry == nullptr
                                    ? std::chrono::steady_clock::time_point{}
                                    : std::chrono::steady_clock::now();
@@ -186,15 +237,15 @@ void run_task(const Task& task) {
         (void)take_pool_park_ns();
     }
     std::exception_ptr caught;
-    const std::uint64_t outer_gen = t_running_gen;
-    t_running_gen = task.gen;
+    const std::uint64_t outer_gen = thread.running_gen;
+    thread.running_gen = task.gen;
     try {
         state.body(task.worker_id);
     } catch (...) {
         caught = std::current_exception();
     }
-    t_running_gen = outer_gen;
-    t_current_task_frame = frame.parent;
+    thread.running_gen = outer_gen;
+    thread.task_frame = frame.parent;
     // Attribute the worker's time BEFORE settling the batch. `profile_entry`
     // points into the query's profile state, and nothing here keeps that alive:
     // the moment `remaining` reaches zero the waiter may return, finish the
@@ -269,19 +320,6 @@ struct WorkerPool::Impl {
 [[noreturn]] void invariant_violation(std::string_view detail);
 
 namespace {
-
-// True on a thread owned by some WorkerPool. Set for the thread's whole life,
-// not per task, so it is correct anywhere down a task's call stack.
-//
-// Lives in this host TU rather than an inline variable in the header: bundled
-// plugins statically link runtime code and would otherwise each get their own
-// copy (the RTLD_LOCAL trap that also governs the pool singleton and the query
-// lease).
-thread_local bool t_on_pool_thread = false;
-
-// Same reasoning as `t_on_pool_thread`: a host TU rather than an inline header
-// variable, so a bundled plugin's statically linked copy cannot disagree.
-thread_local bool t_on_stage_thread = false;
 
 std::atomic<std::size_t> g_stage_threads_live{0};
 std::atomic<std::size_t> g_stage_threads_peak{0};
@@ -385,10 +423,6 @@ template <typename Ledger, typename Project>
     return sample;
 }
 
-/// This stage thread's slot, or null off a stage thread. Host TU rather than an
-/// inline header variable, same RTLD_LOCAL reason as `t_on_stage_thread`.
-thread_local StageLedger* t_stage_ledger = nullptr;
-
 }  // namespace
 
 auto sample_pool_idle() -> IdleSample {
@@ -406,14 +440,14 @@ auto sample_stage_live() -> IdleSample {
 }
 
 void stage_park_begin() noexcept {
-    if (t_stage_ledger != nullptr) {
-        interval_open(t_stage_ledger->park);
+    if (StageLedger* const ledger = thread_state().stage_ledger; ledger != nullptr) {
+        interval_open(ledger->park);
     }
 }
 
 void stage_park_end() noexcept {
-    if (t_stage_ledger != nullptr) {
-        interval_close(t_stage_ledger->park);
+    if (StageLedger* const ledger = thread_state().stage_ledger; ledger != nullptr) {
+        interval_close(ledger->park);
     }
 }
 
@@ -446,21 +480,22 @@ auto idle_between(const IdleSample& begin, const IdleSample& end) -> std::chrono
 }
 
 auto on_worker_pool_thread() noexcept -> bool {
-    return t_on_pool_thread;
+    return thread_state().on_pool_thread;
 }
 
 auto this_thread_has_outstanding_nested_work() noexcept -> bool {
-    return t_outstanding_nested.load(std::memory_order_relaxed) > 0;
+    return thread_state().outstanding_nested.load(std::memory_order_relaxed) > 0;
 }
 
 auto on_stage_thread() noexcept -> bool {
-    return t_on_stage_thread;
+    return thread_state().on_stage_thread;
 }
 
 StageThreadScope::StageThreadScope() noexcept {
-    t_on_stage_thread = true;
-    t_stage_ledger = &acquire_ledger<StageLedger>();
-    interval_open(t_stage_ledger->live);
+    ThreadState& thread = thread_state();
+    thread.on_stage_thread = true;
+    thread.stage_ledger = &acquire_ledger<StageLedger>();
+    interval_open(thread.stage_ledger->live);
     const std::size_t live = g_stage_threads_live.fetch_add(1, std::memory_order_relaxed) + 1;
     // Raise the peak monotonically. A plain `store(max)` would race two threads
     // starting at once into losing one of the increments.
@@ -471,7 +506,8 @@ StageThreadScope::StageThreadScope() noexcept {
 }
 
 StageThreadScope::~StageThreadScope() {
-    if (t_stage_ledger != nullptr) {
+    ThreadState& thread = thread_state();
+    if (thread.stage_ledger != nullptr) {
         // Closing the park here is defence, not a live path: every park site
         // opens its interval through a stack-scoped `RingWaitScope`, whose
         // destructor closes it on the cancelled path as well as the normal one.
@@ -482,13 +518,13 @@ StageThreadScope::~StageThreadScope() {
         // forever, inflating every later query's window with time no thread
         // spent. A future park site that forgets its scope should not be able to
         // corrupt an unrelated measurement.
-        interval_close(t_stage_ledger->park);
-        interval_close(t_stage_ledger->live);
-        release_ledger(*t_stage_ledger);
-        t_stage_ledger = nullptr;
+        interval_close(thread.stage_ledger->park);
+        interval_close(thread.stage_ledger->live);
+        release_ledger(*thread.stage_ledger);
+        thread.stage_ledger = nullptr;
     }
     g_stage_threads_live.fetch_sub(1, std::memory_order_relaxed);
-    t_on_stage_thread = false;
+    thread.on_stage_thread = false;
 }
 
 auto stage_thread_peak() noexcept -> std::size_t {
@@ -503,7 +539,7 @@ WorkerPool::WorkerPool(std::size_t threads)
     impl_->threads.reserve(threads_);
     for (std::size_t i = 0; i < threads_; ++i) {
         impl_->threads.emplace_back([this, &ledger = acquire_ledger<IntervalLedger>()] {
-            t_on_pool_thread = true;
+            thread_state().on_pool_thread = true;
             while (true) {
                 Task task;
                 {
@@ -550,6 +586,7 @@ WorkerPool::~WorkerPool() {
 }
 
 auto WorkerPool::try_run_one_pending() noexcept -> bool {
+    const std::uint64_t running_gen = thread_state().running_gen;
     Task task;
     {
         const std::scoped_lock lock(impl_->mutex);
@@ -558,7 +595,7 @@ auto WorkerPool::try_run_one_pending() noexcept -> bool {
         // unrelated pipeline worker; running one here can park on a resource
         // this thread's own progress depends on (a scan worker on its ring),
         // stranding the nested work the caller is actually waiting for.
-        if (impl_->queue.empty() || impl_->queue.front().gen <= t_running_gen) {
+        if (impl_->queue.empty() || impl_->queue.front().gen <= running_gen) {
             return false;
         }
         task = std::move(impl_->queue.front());
@@ -571,12 +608,13 @@ auto WorkerPool::try_run_one_pending() noexcept -> bool {
 auto WorkerPool::try_run_one_for_batch(const Batch::State* state) noexcept -> bool {
     // A stage can wait behind producers parked on other rings. Assist only
     // this batch: taking an unrelated producer could park the stage itself.
+    const std::uint64_t running_gen = thread_state().running_gen;
     Task task;
     {
         const std::scoped_lock lock(impl_->mutex);
-        const auto found =
-            std::find_if(impl_->queue.begin(), impl_->queue.end(), [state](const Task& pending) {
-                return pending.state.get() == state && pending.gen > t_running_gen;
+        const auto found = std::find_if(
+            impl_->queue.begin(), impl_->queue.end(), [state, running_gen](const Task& pending) {
+                return pending.state.get() == state && pending.gen > running_gen;
             });
         if (found == impl_->queue.end()) {
             return false;
@@ -602,10 +640,10 @@ auto WorkerPool::submit(std::size_t worker_count, std::function<void(std::size_t
     // Counting here needs no matching hook in Batch::wait() (which is
     // idempotent, and which the destructor may call again).
     record_execution_profile_barrier(state->profile_entry);
-    const std::uint64_t gen = g_submit_gen.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (t_running_gen != 0) {
-        t_outstanding_nested.fetch_add(1, std::memory_order_relaxed);
-        state->nested_debit = &t_outstanding_nested;
+    const std::uint64_t gen = next_submit_gen();
+    if (ThreadState& thread = thread_state(); thread.running_gen != 0) {
+        thread.outstanding_nested.fetch_add(1, std::memory_order_relaxed);
+        state->nested_debit = &thread.outstanding_nested;
     }
     if constexpr (kInlinePool) {
         for (std::size_t i = 0; i < count; ++i) {
@@ -819,10 +857,10 @@ auto WorkerPool::submit_unbarriered(std::function<void()> body) -> Batch {
     state->assist_one = [this, waiting = state.get()] {
         return on_stage_thread() ? try_run_one_for_batch(waiting) : try_run_one_pending();
     };
-    const std::uint64_t gen = g_submit_gen.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (t_running_gen != 0) {
-        t_outstanding_nested.fetch_add(1, std::memory_order_relaxed);
-        state->nested_debit = &t_outstanding_nested;
+    const std::uint64_t gen = next_submit_gen();
+    if (ThreadState& thread = thread_state(); thread.running_gen != 0) {
+        thread.outstanding_nested.fetch_add(1, std::memory_order_relaxed);
+        state->nested_debit = &thread.outstanding_nested;
     }
     if constexpr (kInlinePool) {
         run_task(Task{.state = state, .worker_id = 0, .gen = gen});
@@ -978,28 +1016,20 @@ auto own_process_worker_pool() -> WorkerPool& {
     return *state.pool;
 }
 
-/// Set in a plugin to the host's accessor; null in the host.
-std::atomic<WorkerPoolAccessor> g_bound_pool_accessor{nullptr};
-
 }  // namespace
 
 auto process_worker_pool() -> WorkerPool& {
-    if (const auto bound = g_bound_pool_accessor.load(std::memory_order_acquire);
-        bound != nullptr) {
-        return bound();
-    }
-    return own_process_worker_pool();
+    return g_host.load(std::memory_order_acquire)->pool();
 }
 
-void bind_worker_pool(WorkerPoolAccessor host) noexcept {
-    if (host != nullptr && host != &own_process_worker_pool) {
-        g_bound_pool_accessor.store(host, std::memory_order_release);
+void bind_worker_pool(const WorkerPoolHost* host) noexcept {
+    if (host != nullptr) {
+        g_host.store(host, std::memory_order_release);
     }
 }
 
-auto worker_pool_accessor() noexcept -> WorkerPoolAccessor {
-    const auto bound = g_bound_pool_accessor.load(std::memory_order_acquire);
-    return bound != nullptr ? bound : &own_process_worker_pool;
+auto worker_pool_host() noexcept -> const WorkerPoolHost* {
+    return g_host.load(std::memory_order_acquire);
 }
 
 auto existing_worker_pool_size() -> std::size_t {

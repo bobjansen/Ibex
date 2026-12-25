@@ -621,7 +621,7 @@ class ExternRegistry {
     /// Captured where the registry is constructed, which is the host.
     std::atomic<bool>* host_interrupt_flag_ = interrupt_flag_address();
     std::atomic<WarningSink>* host_warning_sink_ = warning_sink_address();
-    WorkerPoolAccessor host_worker_pool_ = worker_pool_accessor();
+    const WorkerPoolHost* host_worker_pool_ = worker_pool_host();
     std::vector<std::function<void()>> shutdown_hooks_;
 };
 

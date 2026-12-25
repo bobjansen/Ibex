@@ -25,7 +25,8 @@ namespace ibex::ir {
 /// than silently assumed pure, and so is a call whose callee is not a known
 /// built-in, since an extern is left unclassified on purpose (see
 /// `BuiltinFunctionInfo`) and planning must not assume it is reproducible.
-/// `FnKind::Generator` (`rand_*`) is refused outright.
+/// A generator is refused unless it is `repeatable`: `seq` and `rep` are, `rand_*`
+/// is not.
 ///
 /// Note that a reader is an `ExternCall` until `hoist_extern_sources` turns it
 /// into a `Scan`, so a caller running before that point will be refused a plan

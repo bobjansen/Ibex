@@ -26,7 +26,7 @@ namespace ibex::ir {
 ///               Scalar: their per-row eval receives the null and decides.
 ///               `rank` is the RankExpr
 ///               node, classified at the node level.
-///   Generator — produces a column from a sequence/pattern (rand_*, rep).
+///   Generator — produces a column from a sequence/pattern (rand_*, rep, seq).
 ///   Aggregate — reduces a column or group (sum/mean/.../kurtosis).
 enum class FnKind : std::uint8_t { Scalar, Transform, Generator, Aggregate };
 
@@ -95,6 +95,10 @@ struct BuiltinFunctionInfo {
     /// RowAtOffset distinguishes missing rows from null source cells.
     AnswerRequirement answer = AnswerRequirement::None;
     OrderedPoison ordered_poison = OrderedPoison::Collect;
+    /// Only meaningful for `kind == Generator`: the column depends on nothing but
+    /// the arguments and the number of rows (`seq`, `rep`), so a second
+    /// evaluation gives it again. `rand_*` draws from the shared stream.
+    bool repeatable = false;
 };
 
 /// A conversion fallback applies only to failed conversions of present values.

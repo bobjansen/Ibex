@@ -1,0 +1,10 @@
+// A `let` read twice is materialized once by the script runner and evaluated
+// again by a compiled program. `seq`, `rep` and the TimeFrame operators give the
+// same rows each time, so both have to accept them.
+let t = Table(60)[update { i = seq(), k = rep([1, 2, 3]) }][update { ts = Date((i * 7) % 60) }];
+let frame = t[index { k, ts }];
+let rolled = frame[window 9d, update { s = rolling_sum(i) }, by k];
+let grid = rolled[window 7d aligned, select { g = rolling_sum(s) }, by k];
+let a = rolled[select { i, s }] join frame[select { i, ts }] on i;
+let b = grid[select { k, ts, g }] join grid[select { k, ts, g2 = g }] on { k, ts };
+(a join b on ts)[select { i, s, k, g, g2 }, order i];

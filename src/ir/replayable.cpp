@@ -18,10 +18,10 @@ namespace {
 
 auto replayable_call(const CallExpr& call) -> bool {
     // An unknown callee is an extern: unclassified on purpose, so nothing may
-    // be assumed about repeating it. A generator draws from a shared RNG
-    // stream, so a second evaluation gives different values by design.
-    const auto kind = fn_kind(call.callee);
-    if (!kind.has_value() || *kind == FnKind::Generator) {
+    // be assumed about repeating it. `rand_*` draws from a shared RNG stream,
+    // so a second evaluation gives different values by design.
+    const auto* builtin = builtin_function_info(call.callee);
+    if (builtin == nullptr || (builtin->kind == FnKind::Generator && !builtin->repeatable)) {
         return false;
     }
     return std::ranges::all_of(call.args,
@@ -91,6 +91,23 @@ auto clone_node_shallow(const Node& node, std::uint64_t& next) -> NodePtr {
             return std::make_unique<DistinctNode>(id);
         case NodeKind::Order:
             return std::make_unique<OrderNode>(id, node_cast<OrderNode>(node).keys());
+        case NodeKind::Index:
+            return std::make_unique<IndexNode>(id, node_cast<IndexNode>(node).keys());
+        case NodeKind::AsTimeframe:
+            return std::make_unique<AsTimeframeNode>(id, node_cast<AsTimeframeNode>(node).column());
+        case NodeKind::Window: {
+            // What it computes is in the update below it.
+            const auto& window = node_cast<WindowNode>(node);
+            auto clone = std::make_unique<WindowNode>(id, window.duration());
+            clone->set_select_only(window.select_only());
+            clone->set_aligned(window.aligned());
+            return clone;
+        }
+        case NodeKind::Resample: {
+            const auto& resample = node_cast<ResampleNode>(node);
+            return std::make_unique<ResampleNode>(id, resample.duration(), resample.group_by(),
+                                                  resample.aggregations());
+        }
         case NodeKind::Head: {
             const auto& head = node_cast<HeadNode>(node);
             if (!is_replayable_expr(head.count_expr())) {

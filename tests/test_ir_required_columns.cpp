@@ -10,6 +10,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -94,6 +95,45 @@ TEST_CASE("a guarded update keeps its guard and the column it overwrites in part
     REQUIRE(demand.contains("t"));
     CHECK_FALSE(demand.at("t").all);
     CHECK(demand.at("t").names.contains("x"));
+}
+
+TEST_CASE("a plan is replayed unless it draws or runs code nobody has classified",
+          "[ir][replayable]") {
+    const auto calls = [](std::string callee) {
+        std::vector<ir::FieldSpec> fields;
+        fields.push_back(ir::FieldSpec{
+            .alias = "x",
+            .expr = ir::Expr{
+                .node = ir::CallExpr{.callee = std::move(callee), .args = {}, .named_args = {}}}});
+        return with_child(std::make_unique<ir::UpdateNode>(ir::NodeId{2}, std::move(fields)),
+                          make_scan("t"));
+    };
+    std::uint64_t next = 10;
+    for (const char* repeated : {"seq", "rep", "cumsum"}) {
+        INFO(repeated);
+        CHECK(ir::clone_replayable_subplan(*calls(repeated), next) != nullptr);
+    }
+    for (const char* once : {"rand_uniform", "rand_int", "some_extern"}) {
+        INFO(once);
+        CHECK(ir::clone_replayable_subplan(*calls(once), next) == nullptr);
+    }
+
+    auto window = std::make_unique<ir::WindowNode>(ir::NodeId{4}, std::chrono::minutes{5});
+    window->set_aligned(true);
+    window->set_select_only(true);
+    const auto framed = with_child(
+        std::move(window),
+        with_child(std::make_unique<ir::UpdateNode>(ir::NodeId{3}, std::vector<ir::FieldSpec>{}),
+                   with_child(std::make_unique<ir::AsTimeframeNode>(ir::NodeId{2}, "ts"),
+                              make_scan("t"))));
+    const auto copy = ir::clone_replayable_subplan(*framed, next);
+    REQUIRE(copy != nullptr);
+    const auto& copied = ir::node_cast<ir::WindowNode>(*copy);
+    CHECK(copied.duration() == std::chrono::minutes{5});
+    CHECK(copied.aligned());
+    CHECK(copied.select_only());
+    CHECK(ir::node_cast<ir::AsTimeframeNode>(*copied.children().front()->children().front())
+              .column() == "ts");
 }
 
 TEST_CASE("required_columns: a filter adds the columns its predicate reads",

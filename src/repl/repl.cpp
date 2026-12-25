@@ -8927,6 +8927,11 @@ auto ReplSession::has_table(std::string_view name) const -> bool {
            impl_->lazy_tables.plans.contains(key);
 }
 
+auto ReplSession::lazy_source(std::string_view name) const -> const runtime::LazyTable* {
+    const auto it = impl_->lazy_tables.find(std::string(name));
+    return it != impl_->lazy_tables.end() ? it->second.get() : nullptr;
+}
+
 auto ReplSession::table_binding(std::string_view name)
     -> std::expected<runtime::Table, std::string> {
     const std::string key(name);

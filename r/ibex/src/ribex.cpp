@@ -15,6 +15,7 @@
 #include <ibex/repl/repl.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -1054,11 +1055,22 @@ auto column_type_name(const ibex::runtime::ColumnValue& value) -> const char* {
 
 auto export_table_info(RSession& session, const std::string& name)
     -> std::expected<SEXP, std::string> {
-    auto bound = session.repl->table_binding(name);
+    // A file says what it holds in its metadata. Reading its rows to describe it
+    // would cost more than most queries over it.
+    const ibex::runtime::LazyTable* const lazy = session.repl->lazy_source(name);
+    auto bound = lazy != nullptr ? std::expected<ibex::runtime::Table, std::string>{lazy->schema()}
+                                 : session.repl->table_binding(name);
     if (!bound.has_value()) {
         return std::unexpected(bound.error());
     }
     const auto& table = *bound;
+    const auto may_be_null = [lazy](const ibex::runtime::ColumnEntry& entry) {
+        if (lazy == nullptr) {
+            return entry.validity.has_value();
+        }
+        const auto stats = lazy->column_stats().find(entry.name);
+        return stats == lazy->column_stats().end() || stats->second.null_count != std::size_t{0};
+    };
     const auto column_count = static_cast<R_xlen_t>(table.columns.size());
 
     SEXP out = PROTECT(Rf_allocVector(VECSXP, 11));
@@ -1080,7 +1092,7 @@ auto export_table_info(RSession& session, const std::string& name)
         const auto& entry = table.columns[static_cast<std::size_t>(i)];
         SET_STRING_ELT(names, i, Rf_mkCharCE(entry.name.c_str(), CE_UTF8));
         SET_STRING_ELT(types, i, Rf_mkChar(column_type_name(*entry.column)));
-        LOGICAL(nullable)[i] = entry.validity.has_value() ? TRUE : FALSE;
+        LOGICAL(nullable)[i] = may_be_null(entry) ? TRUE : FALSE;
         const auto* categorical_column =
             std::get_if<ibex::Column<ibex::Categorical>>(entry.column.get());
         LOGICAL(categorical)[i] = categorical_column != nullptr ? TRUE : FALSE;
@@ -1098,7 +1110,8 @@ auto export_table_info(RSession& session, const std::string& name)
     SET_VECTOR_ELT(out, 3, categorical);
     SET_VECTOR_ELT(out, 4, timezone);
 
-    SET_VECTOR_ELT(out, 5, Rf_ScalarReal(static_cast<double>(table.rows())));
+    SET_VECTOR_ELT(
+        out, 5, Rf_ScalarReal(static_cast<double>(lazy != nullptr ? lazy->rows() : table.rows())));
     const auto& ordering = table.ordering();
     const auto order_count = ordering.has_value() ? static_cast<R_xlen_t>(ordering->size()) : 0;
     SEXP order_names = PROTECT(Rf_allocVector(STRSXP, order_count));

@@ -141,6 +141,11 @@ class ReplSession {
     /// runs a plan binding, unlike `table_binding`.
     [[nodiscard]] auto has_table(std::string_view name) const -> bool;
 
+    /// The source `name` is bound to lazily, such as a Parquet file, or null. Its
+    /// schema, row count and column statistics are known without decoding it.
+    /// Valid until the session next executes something or erases the name.
+    [[nodiscard]] auto lazy_source(std::string_view name) const -> const runtime::LazyTable*;
+
     /// The table bound to `name`, decoding a lazy binding in full.
     [[nodiscard]] auto table_binding(std::string_view name)
         -> std::expected<runtime::Table, std::string>;

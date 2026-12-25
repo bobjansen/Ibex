@@ -9149,6 +9149,36 @@ TEST_CASE("rand_uniform generates correct number of rows in bounds") {
     }
 }
 
+TEST_CASE("rand_uniform never reaches its upper bound") {
+    // Four doubles lie in this range, so a draw close to the top rounds up to the
+    // bound unless the generator holds it back.
+    const double high = 1.0 + 0x1p-50;
+    std::vector<double> draws(10'003);
+    runtime::RngStream stream{42};
+    runtime::fill_uniform(stream, draws.data(), draws.size(), 1.0, high);
+    const auto [least, greatest] = std::ranges::minmax(draws);
+    CHECK(least >= 1.0);
+    CHECK(greatest < high);
+}
+
+TEST_CASE("rand_exponential is the logarithm of a uniform draw") {
+    std::vector<double> uniform(10'003);
+    std::vector<double> exponential(uniform.size());
+    runtime::RngStream uniform_stream{42};
+    runtime::RngStream exponential_stream{42};
+    runtime::fill_uniform(uniform_stream, uniform.data(), uniform.size(), 0.0, 1.0);
+    runtime::fill_exponential(exponential_stream, exponential.data(), exponential.size(), 1.0);
+    // The vector kernel takes the logarithm of 1 - u and the scalar one that of u.
+    double from_complement = 0.0;
+    double from_draw = 0.0;
+    for (std::size_t i = 0; i < uniform.size(); ++i) {
+        from_complement =
+            std::max(from_complement, std::abs(exponential[i] + std::log1p(-uniform[i])));
+        from_draw = std::max(from_draw, std::abs(exponential[i] + std::log(uniform[i])));
+    }
+    CHECK(std::min(from_complement, from_draw) < 1e-14);
+}
+
 TEST_CASE("rand_uniform with integer literals") {
     runtime::Table table;
     table.add_column("x", Column<std::int64_t>{1, 2, 3});

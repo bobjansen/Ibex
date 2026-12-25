@@ -15,7 +15,7 @@
 //   rng.fill_normal(u.data(), u.size());                 // N(0, 1)
 //   rng.fill_exponential(u.data(), u.size());            // Exp(1)
 //   rng.fill_bernoulli(u.data(), u.size(), 0.3);         // Bernoulli(0.3)
-//   rng.fill_gamma(u.data(), u.size(), 2.0);             // Gamma(alpha, 1), alpha >= 1
+//   rng.fill_gamma(u.data(), u.size(), 2.0);             // Gamma(alpha, 1), alpha > 0
 //   rng.fill_student_t(u.data(), u.size(), 5.0);         // Student's t(nu)
 //
 // SIMD tier is selected at compile time:
@@ -23,43 +23,37 @@
 //   -mavx2                            →   8-wide AVX2   (2×4 interleaved)
 //   (neither)                         →   4-wide portable (compiler auto-vec)
 //
-// AMD Zen 4 runtime detection: integer-only kernels (uniform, bernoulli) use
-// AVX-512 at full speed; FP-heavy kernels (normal) fall back to AVX2 because
-// 512-bit sqrt/div serialize on the 256-bit datapath.
+// Gamma/Student's t support any shape > 0 (alpha < 1 uses the boost method).
 //
-// Optional: #define ZORRO_USE_LIBMVEC before including, and link -lmvec -lm,
-// for exact vectorized log in the libmvec-backed normal/gamma/Student-t paths
-// and the AVX-512 exponential path (glibc only).
+// AVX-512 currently accelerates the integer-only kernels (uniform and
+// bernoulli). Log-heavy transforms use the AVX2 approximation/scalar paths
+// below rather than carrying extra libmvec-specific complexity in the public
+// header.
 //
-// Optional: #define ZORRO_EXACT_EXPONENTIAL_LOG before including to force the
-// exact AVX2 exponential path as well. By default, AVX2 exponential uses the
-// faster validated approximation.
+// This is Zorro 2c399db with changes for Ibex; keep them when updating:
+//   - fill_bernoulli to int64 and fill_int, and mul_shift53 beneath them
+//   - with ZORRO_USE_LIBMVEC, fill_normal takes its logarithms from libmvec
+//     (link -lmvec -lm, glibc only)
+//   - MSVC support
+//   - unaligned loads and stores, and an Rng aligned to 64 bytes
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
+#include <thread>
 
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(_MSC_VER)
 #include <immintrin.h>
 #endif
-#if defined(__AVX512F__)
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__GNUC__) || defined(__clang__)
-#include <cpuid.h>
-#endif
-#endif
 
-#ifdef ZORRO_USE_LIBMVEC
-#ifdef __AVX2__
+#if defined(ZORRO_USE_LIBMVEC) && defined(__AVX2__)
 extern "C" __m256d _ZGVdN4v_log(__m256d) noexcept;
-#endif
-#ifdef __AVX512F__
-extern "C" __m512d _ZGVeN8v_log(__m512d) noexcept;
-#endif
 #endif
 
 namespace zorro {
@@ -121,8 +115,15 @@ struct Xoshiro256pp {
     }
 };
 
-// ─── Portable multi-lane engines
-// ──────────────────────────────────────────────
+// ─── Portable multi-lane engines (legacy)
+// ───────────────────────────────────────
+
+// LEGACY: Xoshiro256pp_x2 and Xoshiro256pp_x4_portable were prototypes used to
+// find the best multi-lane design and are kept for benchmarks and comparison.
+// Prefer zorro::Rng. They seed lane k from `seed ^ stream_offsets[k]`, which
+// gives no non-overlap guarantee (lane k of seed s equals lane 0 of seed
+// s ^ offset), whereas Rng spaces lanes 2^192 steps apart with long_jump. Their
+// output streams also differ from Rng's, so results are not interchangeable.
 
 namespace detail {
 inline constexpr std::uint64_t stream_offsets[4] = {
@@ -149,6 +150,7 @@ inline auto mul_shift53(std::uint64_t a, std::uint64_t b) noexcept -> std::uint6
 }
 }  // namespace detail
 
+// Legacy prototype; see the note above. Prefer zorro::Rng.
 struct Xoshiro256pp_x2 {
     std::uint64_t s[4][2];
 
@@ -190,6 +192,7 @@ struct Xoshiro256pp_x2 {
     }
 };
 
+// Legacy prototype; see the note above. Prefer zorro::Rng.
 struct Xoshiro256pp_x4_portable {
     std::uint64_t s[4][4];
 
@@ -340,6 +343,15 @@ inline auto u64_to_pm1_avx2(__m256i bits) noexcept -> __m256d {
                          _mm256_set1_pd(1.0));
 }
 
+template <bool Scale>
+inline auto scale_uniform_avx2(__m256d u, __m256d lo, __m256d range, __m256d hi_open) noexcept
+    -> __m256d {
+    if constexpr (Scale)
+        return _mm256_min_pd(_mm256_add_pd(lo, _mm256_mul_pd(range, u)), hi_open);
+    else
+        return u;
+}
+
 inline auto floatbitmask64_avx2(__m256i bits) noexcept -> __m256d {
     const __m256i exponent = _mm256_set1_epi64x(0x3ff0000000000000ULL);
     const __m256i mantissa = _mm256_and_si256(
@@ -347,9 +359,9 @@ inline auto floatbitmask64_avx2(__m256i bits) noexcept -> __m256d {
     return _mm256_castsi256_pd(_mm256_or_si256(mantissa, exponent));
 }
 
-// Fast AVX2 approximation of -log(u) for u in (0, 1]. This is shared by the
-// exponential path today and is shaped so other log-based transforms can reuse
-// the same mantissa/exponent normalization later.
+// Fast AVX2 approximation of -log(u) for u in (0, 1]. This is used by the
+// public exponential path; more elaborate libmvec-backed variants live in the
+// benchmark harness rather than the public header.
 inline auto log2_3q_avx2(__m256d v, __m256d e) noexcept -> __m256d {
     const __m256d c0 = _mm256_set1_pd(0.22119417504560815);
     const __m256d c1 = _mm256_set1_pd(0.22007686931522777);
@@ -380,7 +392,8 @@ inline auto log2_3q_avx2(__m256d v, __m256d e) noexcept -> __m256d {
     const __m256d m2 = _mm256_mul_pd(v, scale);
     const __m256d a1 = _mm256_add_pd(e, m2);
     const __m256d s1 = _mm256_sub_pd(e, a1);
-    const __m256d a2 = _mm256_add_pd(m2, s1);
+    const __m256d log2_4_3 = _mm256_set1_pd(0.4150374992788438);
+    const __m256d a2 = _mm256_add_pd(_mm256_add_pd(m2, s1), log2_4_3);
     const __m256d m3 = _mm256_mul_pd(v, m1);
 #ifdef __FMA__
     return _mm256_fmadd_pd(fma6, m3, _mm256_add_pd(a1, a2));
@@ -396,7 +409,10 @@ inline auto exponent_words_to_log2_bias_avx2(__m256i exponent_words) noexcept ->
     const __m128i pair23 = _mm_unpacklo_epi32(hi, _mm_srli_si128(hi, 8));
     const __m128i packed = _mm_unpacklo_epi64(pair01, pair23);
     const __m256d exponent = _mm256_cvtepi32_pd(packed);
-    return _mm256_add_pd(exponent, _mm256_set1_pd(-1023.0 + 0.4150374992788438));
+    // Exact integer exponent only. Folding log2(4/3) in here (as -1023 + 0.415)
+    // rounds at ~1e-13 and shows up as a flat ~2e-14 bias in -ln(u); it is
+    // added later, next to the small terms.
+    return _mm256_sub_pd(exponent, _mm256_set1_pd(1023.0));
 }
 
 inline auto fast_neglog01_avx2(__m256d u) noexcept -> __m256d {
@@ -442,15 +458,6 @@ inline void seed_x8(std::uint64_t seed, std::uint64_t (&sa0)[4], std::uint64_t (
 
 #ifdef __AVX512F__
 
-inline auto cpu_is_amd() noexcept -> bool {
-    static const bool is_amd = [] {
-        unsigned eax, ebx, ecx, edx;
-        __cpuid(0, eax, ebx, ecx, edx);
-        return ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u;
-    }();
-    return is_amd;
-}
-
 template <int k>
 inline auto rotl64_avx512(__m512i x) noexcept -> __m512i {
     return _mm512_rol_epi64(x, k);
@@ -478,6 +485,15 @@ inline auto u64_to_uniform01_avx512(__m512i bits) noexcept -> __m512d {
 inline auto u64_to_pm1_avx512(__m512i bits) noexcept -> __m512d {
     return _mm512_sub_pd(_mm512_mul_pd(u64_to_uniform01_avx512(bits), _mm512_set1_pd(2.0)),
                          _mm512_set1_pd(1.0));
+}
+
+template <bool Scale>
+inline auto scale_uniform_avx512(__m512d u, __m512d lo, __m512d range, __m512d hi_open) noexcept
+    -> __m512d {
+    if constexpr (Scale)
+        return _mm512_min_pd(_mm512_add_pd(lo, _mm512_mul_pd(range, u)), hi_open);
+    else
+        return u;
 }
 
 inline void seed_x16(std::uint64_t seed, std::uint64_t (&sa0)[8], std::uint64_t (&sa1)[8],
@@ -525,96 +541,24 @@ class alignas(64) Rng {
 
     void fill_uniform(double* __restrict out, std::size_t count, double low = 0.0,
                       double high = 1.0) noexcept {
-#if defined(__AVX512F__)
-        const double range = high - low;
-        auto [a0, a1, a2, a3, b0, b1, b2, b3] = load_avx512();
-        const __m512d vlo = _mm512_set1_pd(low);
-        const __m512d vrng = _mm512_set1_pd(range);
-        std::size_t i = 0;
-        while (i + 16 <= count) {
-            _mm512_storeu_pd(
-                out + i,
-                _mm512_add_pd(vlo,
-                              _mm512_mul_pd(vrng, detail::u64_to_uniform01_avx512(
-                                                      detail::next_x8_avx512(a0, a1, a2, a3)))));
-            _mm512_storeu_pd(
-                out + i + 8,
-                _mm512_add_pd(vlo,
-                              _mm512_mul_pd(vrng, detail::u64_to_uniform01_avx512(
-                                                      detail::next_x8_avx512(b0, b1, b2, b3)))));
-            i += 16;
+        if (low == 0.0 && high == 1.0) {
+            fill_uniform_impl<false>(out, count, 0.0, 1.0, 1.0);
+            return;
         }
-        if (i + 8 <= count) {
-            _mm512_storeu_pd(
-                out + i,
-                _mm512_add_pd(vlo,
-                              _mm512_mul_pd(vrng, detail::u64_to_uniform01_avx512(
-                                                      detail::next_x8_avx512(a0, a1, a2, a3)))));
-            i += 8;
-        }
-        if (i < count) {
-            alignas(64) double tail[8];
-            _mm512_storeu_pd(
-                tail, _mm512_add_pd(
-                          vlo, _mm512_mul_pd(vrng, detail::u64_to_uniform01_avx512(
-                                                       detail::next_x8_avx512(a0, a1, a2, a3)))));
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
-                out[i] = tail[lane];
-        }
-        store_avx512(a0, a1, a2, a3, b0, b1, b2, b3);
-
-#elif defined(__AVX2__)
-        const double range = high - low;
-        auto [a0, a1, a2, a3, b0, b1, b2, b3] = load_avx2();
-        const __m256d vlo = _mm256_set1_pd(low);
-        const __m256d vrng = _mm256_set1_pd(range);
-        std::size_t i = 0;
-        while (i + 8 <= count) {
-            _mm256_storeu_pd(
-                out + i,
-                _mm256_add_pd(vlo, _mm256_mul_pd(vrng, detail::u64_to_uniform01_avx2(
-                                                           detail::next_x4_avx2(a0, a1, a2, a3)))));
-            _mm256_storeu_pd(
-                out + i + 4,
-                _mm256_add_pd(vlo, _mm256_mul_pd(vrng, detail::u64_to_uniform01_avx2(
-                                                           detail::next_x4_avx2(b0, b1, b2, b3)))));
-            i += 8;
-        }
-        if (i + 4 <= count) {
-            _mm256_storeu_pd(
-                out + i,
-                _mm256_add_pd(vlo, _mm256_mul_pd(vrng, detail::u64_to_uniform01_avx2(
-                                                           detail::next_x4_avx2(a0, a1, a2, a3)))));
-            i += 4;
-        }
-        if (i < count) {
-            alignas(32) double tail[4];
-            _mm256_storeu_pd(
-                tail,
-                _mm256_add_pd(vlo, _mm256_mul_pd(vrng, detail::u64_to_uniform01_avx2(
-                                                           detail::next_x4_avx2(a0, a1, a2, a3)))));
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
-                out[i] = tail[lane];
-        }
-        store_avx2(a0, a1, a2, a3, b0, b1, b2, b3);
-
-#else
-        fill_uniform_portable(out, count, low, high);
-#endif
+        // low + range * u can round up to `high` (tiny ranges, large offsets), so
+        // the scaled path clamps to the largest double below `high` (one vector
+        // min per step, no extra pass over memory).
+        double hi_open = std::nextafter(high, -std::numeric_limits<double>::infinity());
+        if (hi_open < low)
+            hi_open = low;
+        fill_uniform_impl<true>(out, count, low, high - low, hi_open);
     }
 
     // ── Normal N(mean, stddev) — Marsaglia polar method ──────────────────────
 
     void fill_normal(double* __restrict out, std::size_t count, double mean = 0.0,
                      double stddev = 1.0) noexcept {
-#if defined(__AVX512F__) && defined(ZORRO_USE_LIBMVEC)
-        if (!detail::cpu_is_amd()) {
-            fill_normal_avx512_vecpolar(out, count, mean, stddev);
-            return;
-        }
-        // AMD: fall through to AVX2
-        fill_normal_avx2(out, count, mean, stddev);
-#elif defined(__AVX2__)
+#ifdef __AVX2__
         fill_normal_avx2(out, count, mean, stddev);
 #else
         fill_normal_portable(out, count, mean, stddev);
@@ -625,9 +569,7 @@ class alignas(64) Rng {
 
     void fill_exponential(double* __restrict out, std::size_t count, double lambda = 1.0) noexcept {
         const double inv_lambda = 1.0 / lambda;
-#if defined(__AVX512F__) && defined(ZORRO_USE_LIBMVEC)
-        fill_exponential_avx512_veclog(out, count, inv_lambda);
-#elif defined(__AVX2__)
+#ifdef __AVX2__
         fill_exponential_avx2(out, count, inv_lambda);
 #else
         fill_exponential_portable(out, count, inv_lambda);
@@ -637,6 +579,18 @@ class alignas(64) Rng {
     // ── Bernoulli(p) → double (0.0 / 1.0) ───────────────────────────────────
 
     void fill_bernoulli(double* __restrict out, std::size_t count, double p) noexcept {
+        // p >= 1 would overflow the 64-bit threshold (2^64 is not representable),
+        // and p <= 0 / NaN must never succeed. Handle those explicitly.
+        if (!(p > 0.0)) {
+            for (std::size_t i = 0; i < count; ++i)
+                out[i] = 0.0;
+            return;
+        }
+        if (p >= 1.0) {
+            for (std::size_t i = 0; i < count; ++i)
+                out[i] = 1.0;
+            return;
+        }
         const auto threshold = static_cast<std::uint64_t>(p * 0x1.0p64);
 #if defined(__AVX512F__)
         fill_bernoulli_avx512(out, count, threshold);
@@ -676,8 +630,8 @@ class alignas(64) Rng {
         }
         if (i < count) {
             alignas(32) std::int64_t tail[4];
-            _mm256_store_si256(reinterpret_cast<__m256i*>(tail),
-                               sample(detail::next_x4_avx2(a0, a1, a2, a3)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(tail),
+                                sample(detail::next_x4_avx2(a0, a1, a2, a3)));
             for (std::size_t lane = 0; i < count; ++lane, ++i)
                 out[i] = tail[lane];
         }
@@ -712,7 +666,7 @@ class alignas(64) Rng {
         auto [a0, a1, a2, a3, b0, b1, b2, b3] = load_avx2();
         alignas(32) std::uint64_t w[4];
         const auto map = [&](__m256i r, std::size_t base, std::size_t n) noexcept {
-            _mm256_store_si256(reinterpret_cast<__m256i*>(w), r);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w), r);
             for (std::size_t k = 0; k < n; ++k)
                 out[base + k] =
                     lo + static_cast<std::int64_t>(detail::mul_shift53(w[k] >> 11, span));
@@ -752,14 +706,32 @@ class alignas(64) Rng {
 #endif
     }
 
-    // ── Gamma(alpha, 1) — Marsaglia & Tsang, alpha >= 1 ──────────────────────
+    // ── Gamma(alpha, 1) — Marsaglia & Tsang; alpha < 1 via the boost ─────────
+    //
+    // For alpha < 1: X = Gamma(alpha + 1) * U^(1/alpha). alpha <= 0 or NaN
+    // yields NaN output.
 
     void fill_gamma(double* __restrict out, std::size_t count, double alpha) noexcept {
-#ifdef __AVX2__
-        fill_gamma_avx2(out, count, alpha);
-#else
-        fill_gamma_portable(out, count, alpha);
-#endif
+        if (!(alpha > 0.0)) {
+            for (std::size_t i = 0; i < count; ++i)
+                out[i] = std::numeric_limits<double>::quiet_NaN();
+            return;
+        }
+        if (alpha >= 1.0) {
+            fill_gamma_ge1(out, count, alpha);
+            return;
+        }
+        static constexpr std::size_t kChunk = 128;
+        double u[kChunk];
+        const double inv_alpha = 1.0 / alpha;
+        for (std::size_t i = 0; i < count;) {
+            const std::size_t n = count - i < kChunk ? count - i : kChunk;
+            fill_gamma_ge1(out + i, n, alpha + 1.0);
+            fill_uniform_impl<false>(u, n, 0.0, 1.0, 1.0);
+            for (std::size_t k = 0; k < n; ++k)
+                out[i + k] *= std::exp(std::log1p(-u[k]) * inv_alpha);  // 1-u in (0,1]
+            i += n;
+        }
     }
 
     // ── Student's t(nu) = N(0,1) / sqrt(Gamma(nu/2, 1) / (nu/2)) ─────────────
@@ -773,6 +745,80 @@ class alignas(64) Rng {
     }
 
    private:
+    void fill_gamma_ge1(double* __restrict out, std::size_t count, double alpha) noexcept {
+#ifdef __AVX2__
+        fill_gamma_avx2(out, count, alpha);
+#else
+        fill_gamma_portable(out, count, alpha);
+#endif
+    }
+
+    template <bool Scale>
+    void fill_uniform_impl(double* __restrict out, std::size_t count, double low, double range,
+                           double hi_open) noexcept {
+#if defined(__AVX512F__)
+        auto [a0, a1, a2, a3, b0, b1, b2, b3] = load_avx512();
+        const __m512d vlo = _mm512_set1_pd(low);
+        const __m512d vrng = _mm512_set1_pd(range);
+        const __m512d vhi = _mm512_set1_pd(hi_open);
+        auto gen = [&](__m512i& s0, __m512i& s1, __m512i& s2, __m512i& s3) {
+            return detail::scale_uniform_avx512<Scale>(
+                detail::u64_to_uniform01_avx512(detail::next_x8_avx512(s0, s1, s2, s3)), vlo, vrng,
+                vhi);
+        };
+        std::size_t i = 0;
+        while (i + 16 <= count) {
+            _mm512_storeu_pd(out + i, gen(a0, a1, a2, a3));
+            _mm512_storeu_pd(out + i + 8, gen(b0, b1, b2, b3));
+            i += 16;
+        }
+        if (i + 8 <= count) {
+            _mm512_storeu_pd(out + i, gen(a0, a1, a2, a3));
+            i += 8;
+        }
+        if (i < count) {
+            alignas(64) double tail[8];
+            _mm512_storeu_pd(tail, gen(a0, a1, a2, a3));
+            for (std::size_t lane = 0; lane < sizeof(tail) / sizeof(tail[0]) && i < count;
+                 ++lane, ++i)
+                out[i] = tail[lane];
+        }
+        store_avx512(a0, a1, a2, a3, b0, b1, b2, b3);
+
+#elif defined(__AVX2__)
+        auto [a0, a1, a2, a3, b0, b1, b2, b3] = load_avx2();
+        const __m256d vlo = _mm256_set1_pd(low);
+        const __m256d vrng = _mm256_set1_pd(range);
+        const __m256d vhi = _mm256_set1_pd(hi_open);
+        auto gen = [&](__m256i& s0, __m256i& s1, __m256i& s2, __m256i& s3) {
+            return detail::scale_uniform_avx2<Scale>(
+                detail::u64_to_uniform01_avx2(detail::next_x4_avx2(s0, s1, s2, s3)), vlo, vrng,
+                vhi);
+        };
+        std::size_t i = 0;
+        while (i + 8 <= count) {
+            _mm256_storeu_pd(out + i, gen(a0, a1, a2, a3));
+            _mm256_storeu_pd(out + i + 4, gen(b0, b1, b2, b3));
+            i += 8;
+        }
+        if (i + 4 <= count) {
+            _mm256_storeu_pd(out + i, gen(a0, a1, a2, a3));
+            i += 4;
+        }
+        if (i < count) {
+            alignas(32) double tail[4];
+            _mm256_storeu_pd(tail, gen(a0, a1, a2, a3));
+            for (std::size_t lane = 0; lane < sizeof(tail) / sizeof(tail[0]) && i < count;
+                 ++lane, ++i)
+                out[i] = tail[lane];
+        }
+        store_avx2(a0, a1, a2, a3, b0, b1, b2, b3);
+
+#else
+        fill_uniform_portable<Scale>(out, count, low, range, hi_open);
+#endif
+    }
+
     // ── State storage ────────────────────────────────────────────────────────
     //
     // Two interleaved groups (a, b) of SIMD-width lanes.
@@ -853,23 +899,35 @@ class alignas(64) Rng {
     // ── Portable (no SIMD intrinsics) ────────────────────────────────────────
 
 #ifndef __AVX2__
-    void fill_uniform_portable(double* __restrict out, std::size_t count, double low,
-                               double high) noexcept {
-        const double range = high - low;
+    template <bool Scale>
+    void fill_uniform_portable(double* __restrict out, std::size_t count, double low, double range,
+                               double hi_open) noexcept {
+        auto conv = [&](std::uint64_t x) {
+            if constexpr (Scale) {
+                const double v = low + bits_to_01(x) * range;
+                return v < hi_open ? v : hi_open;
+            } else {
+                (void)low;
+                (void)range;
+                (void)hi_open;
+                return bits_to_01(x);
+            }
+        };
         std::uint64_t result[4];
         std::size_t i = 0;
         while (i + 4 <= count) {
             next_x4_portable(result);
-            out[i] = low + bits_to_01(result[0]) * range;
-            out[i + 1] = low + bits_to_01(result[1]) * range;
-            out[i + 2] = low + bits_to_01(result[2]) * range;
-            out[i + 3] = low + bits_to_01(result[3]) * range;
+            out[i] = conv(result[0]);
+            out[i + 1] = conv(result[1]);
+            out[i + 2] = conv(result[2]);
+            out[i + 3] = conv(result[3]);
             i += 4;
         }
         if (i < count) {
             next_x4_portable(result);
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
-                out[i] = low + bits_to_01(result[lane]) * range;
+            for (std::size_t lane = 0; lane < sizeof(result) / sizeof(result[0]) && i < count;
+                 ++lane, ++i)
+                out[i] = conv(result[lane]);
         }
     }
 
@@ -907,9 +965,18 @@ class alignas(64) Rng {
         }
         if (i < count) {
             next_x4_portable(result);
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
+            for (std::size_t lane = 0; lane < sizeof(result) / sizeof(result[0]) && i < count;
+                 ++lane, ++i)
                 out[i] = -std::log(bits_to_01(result[lane]) + 1e-300) * inv_lambda;
         }
+    }
+
+    // 0.0 / 1.0 without cvtsi2sd (its false dependency serialises the loop).
+    static auto bool_to_double(bool b) noexcept -> double {
+        const std::uint64_t bits = static_cast<std::uint64_t>(b) * 0x3ff0000000000000ULL;
+        double d;
+        std::memcpy(&d, &bits, sizeof d);
+        return d;
     }
 
     void fill_bernoulli_portable(double* __restrict out, std::size_t count,
@@ -918,16 +985,17 @@ class alignas(64) Rng {
         std::size_t i = 0;
         while (i + 4 <= count) {
             next_x4_portable(result);
-            out[i] = result[0] < threshold ? 1.0 : 0.0;
-            out[i + 1] = result[1] < threshold ? 1.0 : 0.0;
-            out[i + 2] = result[2] < threshold ? 1.0 : 0.0;
-            out[i + 3] = result[3] < threshold ? 1.0 : 0.0;
+            out[i] = bool_to_double(result[0] < threshold);
+            out[i + 1] = bool_to_double(result[1] < threshold);
+            out[i + 2] = bool_to_double(result[2] < threshold);
+            out[i + 3] = bool_to_double(result[3] < threshold);
             i += 4;
         }
         if (i < count) {
             next_x4_portable(result);
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
-                out[i] = result[lane] < threshold ? 1.0 : 0.0;
+            for (std::size_t lane = 0; lane < sizeof(result) / sizeof(result[0]) && i < count;
+                 ++lane, ++i)
+                out[i] = bool_to_double(result[lane] < threshold);
         }
     }
 
@@ -970,7 +1038,7 @@ class alignas(64) Rng {
         while (i < count) {
             const std::size_t chunk = count - i < kChunk ? count - i : kChunk;
             fill_normal_portable(z_buf, chunk, 0.0, 1.0);
-            fill_gamma_portable(g_buf, chunk, shape);
+            fill_gamma(g_buf, chunk, shape);
             for (std::size_t k = 0; k < chunk; ++k)
                 out[i + k] = z_buf[k] / std::sqrt(g_buf[k] * inv_half_nu);
             i += chunk;
@@ -1119,33 +1187,6 @@ class alignas(64) Rng {
     void fill_exponential_avx2(double* __restrict out, std::size_t count,
                                double inv_lambda) noexcept {
         auto [a0, a1, a2, a3, b0, b1, b2, b3] = load_avx2();
-#if defined(ZORRO_USE_LIBMVEC) && defined(ZORRO_EXACT_EXPONENTIAL_LOG)
-        const __m256d neg_inv = _mm256_set1_pd(-inv_lambda);
-        std::size_t i = 0;
-        while (i + 8 <= count) {
-            _mm256_storeu_pd(out + i,
-                             _mm256_mul_pd(neg_inv, _ZGVdN4v_log(detail::u64_to_uniform01_avx2(
-                                                        detail::next_x4_avx2(a0, a1, a2, a3)))));
-            _mm256_storeu_pd(out + i + 4,
-                             _mm256_mul_pd(neg_inv, _ZGVdN4v_log(detail::u64_to_uniform01_avx2(
-                                                        detail::next_x4_avx2(b0, b1, b2, b3)))));
-            i += 8;
-        }
-        while (i + 4 <= count) {
-            _mm256_storeu_pd(out + i,
-                             _mm256_mul_pd(neg_inv, _ZGVdN4v_log(detail::u64_to_uniform01_avx2(
-                                                        detail::next_x4_avx2(a0, a1, a2, a3)))));
-            i += 4;
-        }
-        if (i < count) {
-            alignas(32) double tail[4];
-            _mm256_storeu_pd(tail,
-                             _mm256_mul_pd(neg_inv, _ZGVdN4v_log(detail::u64_to_uniform01_avx2(
-                                                        detail::next_x4_avx2(a0, a1, a2, a3)))));
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
-                out[i] = tail[lane];
-        }
-#else
         const __m256d one = _mm256_set1_pd(1.0);
         const __m256d inv = _mm256_set1_pd(inv_lambda);
         // The approximation is keyed to u in (0, 1], so we generate Exp(1) via
@@ -1176,10 +1217,10 @@ class alignas(64) Rng {
                 tail, _mm256_mul_pd(inv, detail::fast_neglog01_avx2(_mm256_sub_pd(
                                              one, detail::u64_to_uniform01_avx2(
                                                       detail::next_x4_avx2(a0, a1, a2, a3))))));
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
+            for (std::size_t lane = 0; lane < sizeof(tail) / sizeof(tail[0]) && i < count;
+                 ++lane, ++i)
                 out[i] = tail[lane];
         }
-#endif
         store_avx2(a0, a1, a2, a3, b0, b1, b2, b3);
     }
 
@@ -1220,7 +1261,8 @@ class alignas(64) Rng {
             _mm256_storeu_pd(tail, _mm256_and_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(
                                                      thresh_vec, _mm256_xor_si256(ra, sign_flip))),
                                                  one_d));
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
+            for (std::size_t lane = 0; lane < sizeof(tail) / sizeof(tail[0]) && i < count;
+                 ++lane, ++i)
                 out[i] = tail[lane];
         }
         store_avx2(a0, a1, a2, a3, b0, b1, b2, b3);
@@ -1235,128 +1277,6 @@ class alignas(64) Rng {
 
         static constexpr int kBuf = 64;
         alignas(32) double buf_x[kBuf];
-
-#ifdef ZORRO_USE_LIBMVEC
-        const __m256d one = _mm256_set1_pd(1.0);
-        const __m256d zero = _mm256_setzero_pd();
-        const __m256d neg2 = _mm256_set1_pd(-2.0);
-        const __m256d half = _mm256_set1_pd(0.5);
-        const __m256d safe_val = _mm256_set1_pd(0.5);
-        const __m256d d_vec = _mm256_set1_pd(d);
-        const __m256d c_vec = _mm256_set1_pd(c);
-        const __m256d mt_coeff = _mm256_set1_pd(0.0331);
-
-        std::size_t i = 0;
-        while (i < count) {
-            // Phase 1: vectorized polar → buf_x
-            int n = 0;
-            while (n < kBuf) {
-                // Group a
-                {
-                    const __m256d u1 =
-                        detail::u64_to_pm1_avx2(detail::next_x4_avx2(a0, a1, a2, a3));
-                    const __m256d u2 =
-                        detail::u64_to_pm1_avx2(detail::next_x4_avx2(a0, a1, a2, a3));
-                    const __m256d s = _mm256_add_pd(_mm256_mul_pd(u1, u1), _mm256_mul_pd(u2, u2));
-                    const __m256d acc = _mm256_and_pd(_mm256_cmp_pd(s, one, _CMP_LT_OQ),
-                                                      _mm256_cmp_pd(s, zero, _CMP_GT_OQ));
-                    const int bits = _mm256_movemask_pd(acc);
-                    if (bits) {
-                        const __m256d sf = _mm256_blendv_pd(safe_val, s, acc);
-                        const __m256d fac = _mm256_sqrt_pd(
-                            _mm256_div_pd(_mm256_mul_pd(neg2, _ZGVdN4v_log(sf)), sf));
-                        alignas(32) double xa[4], xa2[4];
-                        _mm256_storeu_pd(xa, _mm256_mul_pd(u1, fac));
-                        _mm256_storeu_pd(xa2, _mm256_mul_pd(u2, fac));
-                        for (int lane = 0; lane < 4 && n < kBuf; ++lane) {
-                            if (bits & (1 << lane)) {
-                                buf_x[n++] = xa[lane];
-                                if (n < kBuf)
-                                    buf_x[n++] = xa2[lane];
-                            }
-                        }
-                    }
-                }
-                // Group b
-                {
-                    const __m256d u1 =
-                        detail::u64_to_pm1_avx2(detail::next_x4_avx2(b0, b1, b2, b3));
-                    const __m256d u2 =
-                        detail::u64_to_pm1_avx2(detail::next_x4_avx2(b0, b1, b2, b3));
-                    const __m256d s = _mm256_add_pd(_mm256_mul_pd(u1, u1), _mm256_mul_pd(u2, u2));
-                    const __m256d acc = _mm256_and_pd(_mm256_cmp_pd(s, one, _CMP_LT_OQ),
-                                                      _mm256_cmp_pd(s, zero, _CMP_GT_OQ));
-                    const int bits = _mm256_movemask_pd(acc);
-                    if (bits) {
-                        const __m256d sf = _mm256_blendv_pd(safe_val, s, acc);
-                        const __m256d fac = _mm256_sqrt_pd(
-                            _mm256_div_pd(_mm256_mul_pd(neg2, _ZGVdN4v_log(sf)), sf));
-                        alignas(32) double xb[4], xb2[4];
-                        _mm256_storeu_pd(xb, _mm256_mul_pd(u1, fac));
-                        _mm256_storeu_pd(xb2, _mm256_mul_pd(u2, fac));
-                        for (int lane = 0; lane < 4 && n < kBuf; ++lane) {
-                            if (bits & (1 << lane)) {
-                                buf_x[n++] = xb[lane];
-                                if (n < kBuf)
-                                    buf_x[n++] = xb2[lane];
-                            }
-                        }
-                    }
-                }
-            }
-            // Phase 2: vectorized MT acceptance using group a for uniforms
-            int k = 0;
-            for (; k + 4 <= n && i < count; k += 4) {
-                const __m256d x = _mm256_load_pd(buf_x + k);
-                const __m256d u =
-                    detail::u64_to_uniform01_avx2(detail::next_x4_avx2(a0, a1, a2, a3));
-                const __m256d vr = _mm256_add_pd(one, _mm256_mul_pd(c_vec, x));
-                const __m256d vr_pos = _mm256_cmp_pd(vr, zero, _CMP_GT_OQ);
-                const __m256d sv = _mm256_blendv_pd(one, vr, vr_pos);
-                const __m256d v = _mm256_mul_pd(sv, _mm256_mul_pd(sv, sv));
-                const __m256d x2 = _mm256_mul_pd(x, x);
-                const __m256d x4 = _mm256_mul_pd(x2, x2);
-                const __m256d fast_thresh = _mm256_sub_pd(one, _mm256_mul_pd(mt_coeff, x4));
-                const __m256d fast_acc = _mm256_cmp_pd(u, fast_thresh, _CMP_LT_OQ);
-                const __m256d log_u = _ZGVdN4v_log(u);
-                const __m256d log_v = _ZGVdN4v_log(v);
-                const __m256d slow_rhs = _mm256_add_pd(
-                    _mm256_mul_pd(half, x2),
-                    _mm256_mul_pd(d_vec, _mm256_add_pd(_mm256_sub_pd(one, v), log_v)));
-                const __m256d slow_acc = _mm256_cmp_pd(log_u, slow_rhs, _CMP_LT_OQ);
-                const __m256d accept = _mm256_and_pd(vr_pos, _mm256_or_pd(fast_acc, slow_acc));
-                const int accept_bits = _mm256_movemask_pd(accept);
-                if (accept_bits) {
-                    alignas(32) double gv[4];
-                    _mm256_storeu_pd(gv, _mm256_mul_pd(d_vec, v));
-                    for (int lane = 0; lane < 4 && i < count; ++lane) {
-                        if (accept_bits & (1 << lane))
-                            out[i++] = gv[lane];
-                    }
-                }
-            }
-            // Scalar tail
-            for (; k < n && i < count; ++k) {
-                const double x = buf_x[k];
-                const double vr = 1.0 + c * x;
-                if (vr <= 0.0)
-                    continue;
-                const double v = vr * vr * vr;
-                alignas(32) double utail[4];
-                _mm256_storeu_pd(
-                    utail, detail::u64_to_uniform01_avx2(detail::next_x4_avx2(a0, a1, a2, a3)));
-                const double u = utail[0];
-                const double x2 = x * x;
-                if (u < 1.0 - 0.0331 * x2 * x2) {
-                    out[i++] = d * v;
-                    continue;
-                }
-                if (std::log(u) < 0.5 * x2 + d * (1.0 - v + std::log(v))) {
-                    out[i++] = d * v;
-                }
-            }
-        }
-#else
         // SIMD RNG + scalar polar + scalar MT
         alignas(32) double tmp_u1[4], tmp_u2[4];
         std::size_t i = 0;
@@ -1435,7 +1355,6 @@ class alignas(64) Rng {
                 }
             }
         }
-#endif
         store_avx2(a0, a1, a2, a3, b0, b1, b2, b3);
     }
 
@@ -1449,7 +1368,7 @@ class alignas(64) Rng {
         while (i < count) {
             const std::size_t chunk = count - i < kChunk ? count - i : kChunk;
             fill_normal_avx2(z_buf, chunk, 0.0, 1.0);
-            fill_gamma_avx2(g_buf, chunk, shape);
+            fill_gamma(g_buf, chunk, shape);
             for (std::size_t k = 0; k < chunk; ++k)
                 out[i + k] = z_buf[k] / std::sqrt(g_buf[k] * inv_half_nu);
             i += chunk;
@@ -1487,128 +1406,48 @@ class alignas(64) Rng {
             const __mmask8 ma = _mm512_cmp_epu64_mask(detail::next_x8_avx512(a0, a1, a2, a3),
                                                       thresh_vec, _MM_CMPINT_LT);
             _mm512_storeu_pd(tail, _mm512_maskz_mov_pd(ma, one_d));
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
+            for (std::size_t lane = 0; lane < sizeof(tail) / sizeof(tail[0]) && i < count;
+                 ++lane, ++i)
                 out[i] = tail[lane];
         }
         store_avx512(a0, a1, a2, a3, b0, b1, b2, b3);
     }
-
-#ifdef ZORRO_USE_LIBMVEC
-    void fill_normal_avx512_vecpolar(double* __restrict out, std::size_t count, double mean,
-                                     double stddev) noexcept {
-        auto [a0, a1, a2, a3, b0, b1, b2, b3] = load_avx512();
-        const __m512d one = _mm512_set1_pd(1.0);
-        const __m512d zero = _mm512_setzero_pd();
-        const __m512d neg2 = _mm512_set1_pd(-2.0);
-        const __m512d safe_val = _mm512_set1_pd(0.5);
-        const __m512d vmean = _mm512_set1_pd(mean);
-        const __m512d vstd = _mm512_set1_pd(stddev);
-
-        std::size_t i = 0;
-        while (i < count) {
-            // Group a
-            {
-                const __m512d u1 =
-                    detail::u64_to_pm1_avx512(detail::next_x8_avx512(a0, a1, a2, a3));
-                const __m512d u2 =
-                    detail::u64_to_pm1_avx512(detail::next_x8_avx512(a0, a1, a2, a3));
-                const __m512d s = _mm512_add_pd(_mm512_mul_pd(u1, u1), _mm512_mul_pd(u2, u2));
-                const __mmask8 accept = _mm512_cmp_pd_mask(s, one, _CMP_LT_OQ) &
-                                        _mm512_cmp_pd_mask(s, zero, _CMP_GT_OQ);
-                if (accept) {
-                    const __m512d safe_s = _mm512_mask_blend_pd(accept, safe_val, s);
-                    const __m512d factor = _mm512_sqrt_pd(
-                        _mm512_div_pd(_mm512_mul_pd(neg2, _ZGVeN8v_log(safe_s)), safe_s));
-                    const __m512d n1 =
-                        _mm512_add_pd(vmean, _mm512_mul_pd(vstd, _mm512_mul_pd(u1, factor)));
-                    const __m512d n2 =
-                        _mm512_add_pd(vmean, _mm512_mul_pd(vstd, _mm512_mul_pd(u2, factor)));
-                    alignas(64) double t1[8], t2[8];
-                    const int n = __builtin_popcount(accept);
-                    _mm512_mask_compressstoreu_pd(t1, accept, n1);
-                    _mm512_mask_compressstoreu_pd(t2, accept, n2);
-                    for (int k = 0; k < n && i < count; ++k) {
-                        out[i++] = t1[k];
-                        if (i < count)
-                            out[i++] = t2[k];
-                    }
-                }
-            }
-            if (i >= count)
-                break;
-            // Group b
-            {
-                const __m512d u1 =
-                    detail::u64_to_pm1_avx512(detail::next_x8_avx512(b0, b1, b2, b3));
-                const __m512d u2 =
-                    detail::u64_to_pm1_avx512(detail::next_x8_avx512(b0, b1, b2, b3));
-                const __m512d s = _mm512_add_pd(_mm512_mul_pd(u1, u1), _mm512_mul_pd(u2, u2));
-                const __mmask8 accept = _mm512_cmp_pd_mask(s, one, _CMP_LT_OQ) &
-                                        _mm512_cmp_pd_mask(s, zero, _CMP_GT_OQ);
-                if (accept) {
-                    const __m512d safe_s = _mm512_mask_blend_pd(accept, safe_val, s);
-                    const __m512d factor = _mm512_sqrt_pd(
-                        _mm512_div_pd(_mm512_mul_pd(neg2, _ZGVeN8v_log(safe_s)), safe_s));
-                    const __m512d n1 =
-                        _mm512_add_pd(vmean, _mm512_mul_pd(vstd, _mm512_mul_pd(u1, factor)));
-                    const __m512d n2 =
-                        _mm512_add_pd(vmean, _mm512_mul_pd(vstd, _mm512_mul_pd(u2, factor)));
-                    alignas(64) double t1[8], t2[8];
-                    const int n = __builtin_popcount(accept);
-                    _mm512_mask_compressstoreu_pd(t1, accept, n1);
-                    _mm512_mask_compressstoreu_pd(t2, accept, n2);
-                    for (int k = 0; k < n && i < count; ++k) {
-                        out[i++] = t1[k];
-                        if (i < count)
-                            out[i++] = t2[k];
-                    }
-                }
-            }
-        }
-        store_avx512(a0, a1, a2, a3, b0, b1, b2, b3);
-    }
-
-    void fill_exponential_avx512_veclog(double* __restrict out, std::size_t count,
-                                        double inv_lambda) noexcept {
-        auto [a0, a1, a2, a3, b0, b1, b2, b3] = load_avx512();
-        const __m512d neg_inv = _mm512_set1_pd(-inv_lambda);
-        std::size_t i = 0;
-        while (i + 16 <= count) {
-            _mm512_storeu_pd(out + i,
-                             _mm512_mul_pd(neg_inv, _ZGVeN8v_log(detail::u64_to_uniform01_avx512(
-                                                        detail::next_x8_avx512(a0, a1, a2, a3)))));
-            _mm512_storeu_pd(out + i + 8,
-                             _mm512_mul_pd(neg_inv, _ZGVeN8v_log(detail::u64_to_uniform01_avx512(
-                                                        detail::next_x8_avx512(b0, b1, b2, b3)))));
-            i += 16;
-        }
-        if (i + 8 <= count) {
-            _mm512_storeu_pd(out + i,
-                             _mm512_mul_pd(neg_inv, _ZGVeN8v_log(detail::u64_to_uniform01_avx512(
-                                                        detail::next_x8_avx512(a0, a1, a2, a3)))));
-            i += 8;
-        }
-        if (i < count) {
-            alignas(64) double tail[8];
-            _mm512_storeu_pd(tail,
-                             _mm512_mul_pd(neg_inv, _ZGVeN8v_log(detail::u64_to_uniform01_avx512(
-                                                        detail::next_x8_avx512(a0, a1, a2, a3)))));
-            for (std::size_t lane = 0; i < count; ++lane, ++i)
-                out[i] = tail[lane];
-        }
-        store_avx512(a0, a1, a2, a3, b0, b1, b2, b3);
-    }
-#endif  // ZORRO_USE_LIBMVEC
 #endif  // __AVX512F__
 };
 
 // ─── Convenience: thread-local singleton ─────────────────────────────────────
 
+namespace detail {
+
+// 64-bit seed for the thread-local generator. A single std::random_device()
+// call yields only 32 bits, which makes seed collisions between many threads
+// or processes plausible, and random_device may throw (we are noexcept), so
+// fall back to clock + thread id + a process-wide counter, which is distinct
+// per thread even when the clock is coarse.
+inline auto entropy_seed() noexcept -> std::uint64_t {
+    static std::atomic<std::uint64_t> counter{0};
+    std::uint64_t mix = counter.fetch_add(1, std::memory_order_relaxed);
+    mix ^= static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    mix ^= static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()))
+           << 1;
+    std::uint64_t seed = splitmix64(mix);
+    try {
+        std::random_device rd;
+        seed ^= (static_cast<std::uint64_t>(rd()) << 32) | rd();
+    } catch (...) {
+    }
+    return seed;
+}
+
+}  // namespace detail
+
+// One generator per thread, each seeded independently from entropy_seed().
 inline auto get_rng() noexcept -> Rng& {
-    alignas(64) static thread_local Rng rng{std::random_device{}()};
+    static thread_local Rng rng{detail::entropy_seed()};
     return rng;
 }
 
+// Reseeds the *calling thread's* generator only; other threads keep theirs.
 inline void reseed(std::uint64_t seed) noexcept {
     get_rng() = Rng{seed};
 }

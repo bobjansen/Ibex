@@ -916,8 +916,8 @@ case { qty > 2 => qty, else => 0 };   // [0, 5, 3]
 ```
 
 `TimeFrame<S>` is a `DataFrame<S>` with the additional invariant that exactly
-one column of type `Timestamp` is designated as the time index, and rows are
-sorted by that index in ascending order.
+one column of type `Timestamp` or `Date` is designated as the time index, and
+rows are sorted by that index in ascending order.
 
 DataFrame values may carry an **ordering constraint**: an optional declaration
 that rows are ordered by a list of keys with directions (e.g. `{ symbol asc,
@@ -3758,15 +3758,18 @@ registry lookup required for literal columns.
 
 ### 9.1 TimeFrame Construction
 
-A `TimeFrame` is created from a `DataFrame` by designating a `Timestamp`
-column as the time index:
+A `TimeFrame` is created from a `DataFrame` by designating a `Timestamp` or
+`Date` column as the time index:
 
 ```
 let tf = as_timeframe(trades, timestamp);
 ```
 
-The second argument must be an unqualified identifier naming a `Timestamp`
-column in the first argument's schema. The resulting `TimeFrame` maintains the
+The second argument names a column of the first argument, either as an
+unqualified identifier or as a string literal (`"timestamp"`). An identifier is
+always the column, even when a binding has the same name. The column keeps its
+type, except that an `Int` column is read as nanoseconds since the epoch and
+becomes a `Timestamp`; any other type is an error. The resulting `TimeFrame` maintains the
 sortedness invariant: rows are ordered by the index column in ascending order.
 If the input is not sorted, `as_timeframe` sorts it.
 

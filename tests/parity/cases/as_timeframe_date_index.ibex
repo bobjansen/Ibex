@@ -1,0 +1,5 @@
+// `as_timeframe` on a Date column keeps it a Date, takes the column bare, and
+// can be ascribed with the type it has.
+let t = Table(5)[update { day = Date(20000 - 3 * seq(0)), v = seq(0) }];
+let tf = as_timeframe(t, day) as TimeFrame<{ day: Date, v: Int64 }>;
+tf[window 4d, update { s = rolling_sum(v) }];

@@ -3036,12 +3036,19 @@ class Lowerer {
             if (!base.has_value()) {
                 return base;
             }
-            const auto* lit = std::get_if<LiteralExpr>(&call.args[1]->node);
-            const std::string* col_name = lit ? std::get_if<std::string>(&lit->value) : nullptr;
+            // The column is named, not read, so a bare name is the column even
+            // where a binding shares it. `^name` asks for the binding.
+            const Expr& column = *call.args[1];
+            const std::string* col_name = nullptr;
+            if (const auto* ident = std::get_if<IdentifierExpr>(&column.node)) {
+                col_name = ident->lexical ? nullptr : &ident->name;
+            } else if (const auto* lit = std::get_if<LiteralExpr>(&column.node)) {
+                col_name = std::get_if<std::string>(&lit->value);
+            }
             if (col_name == nullptr) {
                 return std::unexpected(LowerError{
-                    .message =
-                        "as_timeframe: second argument must be a string literal column name"});
+                    .message = "as_timeframe: second argument must be a column name, such as ts "
+                               "or \"ts\""});
             }
             auto node = builder_.as_timeframe(*col_name);
             node->add_child(std::move(base.value()));

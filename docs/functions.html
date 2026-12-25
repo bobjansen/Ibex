@@ -97,7 +97,7 @@
     <article class="card">
       <table class="function-table">
         <tbody>
-          <tr><td><code>as_timeframe(df, "time_col")</code></td><td>Convert a table to a time-indexed table using <code>time_col</code>.</td></tr>
+          <tr><td><code>as_timeframe(df, time_col)</code></td><td>Convert a table to a time-indexed table using the Timestamp or Date column <code>time_col</code>. The name may also be quoted.</td></tr>
           <tr><td><code>scalar(df, col)</code></td><td>Extract one value from a one-row table. A null cell yields a null scalar.</td></tr>
           <tr><td><code>scalar(one_col_df)</code></td><td>Extract from a one-column table; an empty table yields a null scalar, which can be handled with <code>coalesce</code>.</td></tr>
           <tr><td><code>exists(df[filter k == outer(j)])</code></td><td>In a <code>filter</code>: true when at least one inner row matches the <code>outer(...)</code> captures. A whole <code>&amp;&amp;</code> term is a semi join (<code>!exists</code> an anti join); under <code>||</code> it is a mark join. Never null.</td></tr>

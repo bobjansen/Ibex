@@ -9,6 +9,7 @@
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -469,6 +470,21 @@ TEST_CASE("schema: as_timeframe designates the time index (promoting it to Times
     REQUIRE(s.time_index() == "ts");
     REQUIRE(type_of(s, "ts") == ColumnType::Timestamp);  // promoted from Int64
     REQUIRE(type_of(s, "px") == ColumnType::Float64);
+}
+
+TEST_CASE("schema: as_timeframe keeps the index type it does not convert", "[ir][schema]") {
+    // Only integers are converted at run time: a Date index stays a Date, and
+    // a column of unknown type may be one.
+    const auto type = GENERATE(as<std::optional<ColumnType>>{}, ColumnType::Date,
+                               ColumnType::Timestamp, std::nullopt);
+    SourceSchemas sources{{"src", SchemaInfo::known({{.name = "day", .type = type}})}};
+    ibex::ir::AsTimeframeNode atf(ibex::ir::NodeId{2}, "day");
+    atf.add_child(std::make_unique<ibex::ir::ScanNode>(ibex::ir::NodeId{1}, "src"));
+    auto s = ibex::ir::infer_schema(atf, sources);
+    REQUIRE(s.is_known());
+    REQUIRE(s.time_index() == "day");
+    REQUIRE(s.find("day") != nullptr);
+    REQUIRE(s.find("day")->type == type);
 }
 
 TEST_CASE("schema: resample over a time-indexed input is closed", "[ir][schema]") {

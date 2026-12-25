@@ -3580,6 +3580,18 @@ TEST_CASE("E2E: a grouped windowed update writes back overwritten columns",
     }
 }
 
+TEST_CASE("E2E: a TimeFrame on a Date index can be ascribed", "[e2e][timeframe]") {
+    // Built in the script, so that the ascription is checked against the
+    // inferred schema as well as the value.
+    auto out =
+        run("let t = Table(3)[update { day = Date(3 - seq(0)), v = 30 - 10 * seq(0) }];\n"
+            "as_timeframe(t, day) as TimeFrame<{ day: Date, v: Int64 }>;",
+            {});
+    CHECK(std::holds_alternative<Column<Date>>(*out.find("day")));
+    CHECK(out.time_index() == "day");
+    CHECK(col_i64(out, "v") == std::vector<std::int64_t>{10, 20, 30});
+}
+
 TEST_CASE("E2E: a rejected built-in table call is an error, not a side-effect call",
           "[e2e][lower]") {
     const auto error_of = [](const std::string& call) {
@@ -3607,6 +3619,38 @@ TEST_CASE("E2E: a rejected built-in table call is an error, not a side-effect ca
     auto rejected = parser::collect_scalar_binding_set(*let);
     REQUIRE_FALSE(rejected.has_value());
     CHECK(rejected.error() == "let 'x': rbind expects at least 2 table arguments");
+}
+
+TEST_CASE("E2E: as_timeframe takes its column quoted or bare", "[e2e][timeframe]") {
+    runtime::Table t;
+    t.add_column("ts", Column<Timestamp>{Timestamp{3}, Timestamp{1}, Timestamp{2}});
+    t.add_column("v", Column<std::int64_t>{30, 10, 20});
+    // A table and a scalar named like the column: the argument is a column.
+    runtime::Table other;
+    other.add_column("x", Column<std::int64_t>{1});
+    const runtime::TableRegistry tables{{"t", t}, {"ts", other}};
+
+    for (const char* source :
+         {"as_timeframe(t, ts);", "as_timeframe(t, \"ts\");", "as_timeframe(t, `ts`);",
+          "let v = 7;\nlet tf = as_timeframe(t[filter v > 0], ts);\ntf[select { ts, v }];",
+          "fn index(d: DataFrame) -> TimeFrame { as_timeframe(d, ts); }\nindex(t);"}) {
+        INFO(source);
+        auto out = run(source, tables);
+        CHECK(out.time_index() == "ts");
+        CHECK(col_i64(out, "v") == std::vector<std::int64_t>{10, 20, 30});
+    }
+    for (const char* source :
+         {"as_timeframe(d, ^ts);", "as_timeframe(d, 3);", "as_timeframe(d, ts + 1);"}) {
+        INFO(source);
+        auto parsed =
+            parser::parse("let d = Table(2)[update { ts = seq(0) }];\n" + std::string(source));
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE_FALSE(lowered.has_value());
+        CHECK(lowered.error().message.find("must be a column name") != std::string::npos);
+    }
+    CHECK(run_error("as_timeframe(t, nope);", tables).find("'nope' not found") !=
+          std::string::npos);
 }
 
 // `grouped_by` is a hazard flag: it records that adjacent rows may belong to

@@ -1090,8 +1090,9 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
         }
 
         case NodeKind::AsTimeframe: {
-            // Designates the time-index column. The index column is materialised
-            // as a Timestamp (integer time columns are converted at run time).
+            // Designates the time-index column. An integer one is converted to
+            // Timestamp at run time; a Date or Timestamp keeps its type, and an
+            // unknown type stays unknown, since it may be either.
             const auto& atf = node_cast<AsTimeframeNode>(node);
             const SchemaInfo input = child_schema(node, sources);
             if (!input.is_known()) {
@@ -1099,7 +1100,8 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             }
             std::vector<SchemaField> out = input.fields();
             for (auto& field : out) {
-                if (field.name == atf.column()) {
+                if (field.name == atf.column() &&
+                    (field.type == ColumnType::Int64 || field.type == ColumnType::Int32)) {
                     field.type = ColumnType::Timestamp;
                 }
             }

@@ -1780,6 +1780,20 @@ auto import_table_impl(const ArrowArray& array, const ArrowSchema& schema,
         !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
     }
+    if (time_index.has_value() && !ordering.has_value()) {
+        // A producer that states no order for a time index may have laid the
+        // rows out by something else. Left unstated, the ordering would default
+        // to the index ascending, so look before that is claimed.
+        const auto& index = *table.find_entry(*time_index);
+        ordering.emplace();
+        bool ascending = true;
+        for (std::size_t row = 1; ascending && row < table.rows(); ++row) {
+            ascending = row_at_or_before(index, row - 1, row, true, false);
+        }
+        if (ascending) {
+            ordering->push_back({.name = *time_index, .ascending = true});
+        }
+    }
     table.set_properties(runtime::TableProperties::recovered(
         std::move(ordering), std::move(time_index), std::move(grouped_by)));
 

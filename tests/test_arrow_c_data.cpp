@@ -1327,6 +1327,31 @@ TEST_CASE("Arrow C Data round-trips the group-major claim", "[interop][arrow][pr
     array.release(&array);
 }
 
+TEST_CASE("Arrow C Data does not invent an order for a time index",
+          "[interop][arrow][properties]") {
+    for (const bool ascending : {true, false}) {
+        ibex::runtime::Table source;
+        source.add_column("ts",
+                          ibex::Column<ibex::Timestamp>{ibex::Timestamp{1}, ibex::Timestamp{3},
+                                                        ibex::Timestamp{ascending ? 3 : 2}});
+        // Rows laid out by a key the table no longer has.
+        source.set_properties(
+            ibex::runtime::TableProperties::recovered(std::vector<ibex::ir::OrderKey>{}, "ts", {}));
+
+        ArrowArray array{};
+        ArrowSchema schema{};
+        REQUIRE(ibex::interop::export_table_to_arrow(source, &array, &schema).has_value());
+        const auto imported = ibex::interop::import_table_from_arrow(array, schema);
+        REQUIRE(imported.has_value());
+        CHECK(imported->time_index() == std::optional<std::string>{"ts"});
+        REQUIRE(imported->ordering().has_value());
+        CHECK(imported->ordering()->size() == (ascending ? 1U : 0U));
+
+        schema.release(&schema);
+        array.release(&array);
+    }
+}
+
 // Export reaches for a column's raw buffer — `codes_buffer_data()` for a
 // categorical, `words_data()` for a bool. Both used to answer from a member
 // mirrored by every mutation; they now resolve the storage in use instead, and

@@ -130,6 +130,11 @@ auto TableProperties::derive(const TableProperties& input, const KeyColumnFate& 
         }
         if (preserved) {
             out.ordering_ = std::move(kept);
+        } else if (out.time_index_.has_value()) {
+            // The rows keep their time index but were laid out by a key that is
+            // gone: (symbol, ts) without `symbol` is not ascending in `ts`.
+            // Stated as no ordering, or `normalized` would claim that it is.
+            out.ordering_.emplace();
         }
     }
     // The grouping outlives anything row-preserving or row-removing: dropping

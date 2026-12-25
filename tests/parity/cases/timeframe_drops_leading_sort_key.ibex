@@ -1,0 +1,7 @@
+// A TimeFrame ordered by (symbol, ts) is not ascending in ts once symbol is
+// gone, so sorting it by ts has work to do.
+let t = as_timeframe(Table(4000)[update { ts = Date(seq(0)), symbol = (seq(0) * 7) % 13, v = seq(0) }], "ts");
+let s = collect(t[order { symbol, ts }]);
+let dropped = collect(s[select { ts, v }]);
+let by_ts = collect(dropped[order ts]);
+by_ts[filter ts >= date"1980-01-01" && ts < date"1980-02-01"];

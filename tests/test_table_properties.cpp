@@ -92,6 +92,20 @@ TEST_CASE("Ordering is all-or-nothing across its keys", "[runtime][properties]")
         TableProperties::derive(input, drop("b"), RowTransform::Preserve).ordering().has_value());
 }
 
+TEST_CASE("A time index is not claimed sorted once the key ahead of it is gone",
+          "[runtime][properties]") {
+    const auto input = TableProperties::recovered(ordering_of({"symbol", "ts"}), "ts", {});
+    for (const auto& fate : {ibex::runtime::KeyColumnFate{drop("symbol")},
+                             ibex::runtime::KeyColumnFate{overwrite("symbol")}}) {
+        // As a table stores it: `normalized` fills in an ordering left unstated.
+        const auto out = TableProperties::derive(input, fate, RowTransform::Preserve).normalized();
+        CHECK(out.time_index() == std::optional<std::string>{"ts"});
+        REQUIRE(out.ordering().has_value());
+        CHECK(out.ordering()->empty());
+        CHECK_FALSE(out.satisfies(ordering_of({"ts"})));
+    }
+}
+
 TEST_CASE("A dropped grouping key voids the whole grouping claim", "[runtime][properties]") {
     const auto input = TableProperties::grouped({"symbol", "venue"});
 

@@ -17,6 +17,15 @@
 #define IBEX_PLUGIN_EXPORT
 #endif
 
+// For an inline function that has to run in the module that calls it. macOS keeps
+// one copy of an inline function for the whole process, also with RTLD_LOCAL, so
+// a plugin that calls one may end up in the host's. A hidden one is not shared.
+#ifdef _WIN32
+#define IBEX_MODULE_LOCAL
+#else
+#define IBEX_MODULE_LOCAL [[gnu::visibility("hidden")]]
+#endif
+
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/interrupt.hpp>
 #include <ibex/runtime/lazy_table.hpp>
@@ -445,7 +454,7 @@ class ExternRegistry {
     [[nodiscard]] auto rng() const noexcept -> const RngBridge& { return rng_; }
 
     /// Register a scalar-returning extern function.
-    void register_scalar(std::string name, ScalarKind kind, ExternFn func) {
+    IBEX_MODULE_LOCAL void register_scalar(std::string name, ScalarKind kind, ExternFn func) {
         use_host_runtime_state();
         registry_.insert_or_assign(std::move(name), ExternFunction{
                                                         .func = std::move(func),
@@ -465,8 +474,8 @@ class ExternRegistry {
     /// number of rows it passed. By default it is called once over all the rows
     /// a clause evaluates; `elementwise` lets the runtime split them into
     /// ranges and call it concurrently (see `ExternFunction::elementwise`).
-    void register_column(std::string name, ScalarKind element, ExternColumnFn func,
-                         bool elementwise = false) {
+    IBEX_MODULE_LOCAL void register_column(std::string name, ScalarKind element,
+                                           ExternColumnFn func, bool elementwise = false) {
         use_host_runtime_state();
         ExternFunction ef;
         ef.column_func = std::move(func);
@@ -477,7 +486,7 @@ class ExternRegistry {
     }
 
     /// Register a table-returning extern function.
-    void register_table(std::string name, ExternFn func) {
+    IBEX_MODULE_LOCAL void register_table(std::string name, ExternFn func) {
         use_host_runtime_state();
         registry_.insert_or_assign(std::move(name), ExternFunction{.func = std::move(func),
                                                                    .table_consumer_func = {},
@@ -492,7 +501,7 @@ class ExternRegistry {
     /// Register an extern function that returns a resource (e.g. opens a
     /// connection). Functions that only take a resource register as usual
     /// with `register_scalar` or `register_table`.
-    void register_resource(std::string name, ExternFn func) {
+    IBEX_MODULE_LOCAL void register_resource(std::string name, ExternFn func) {
         use_host_runtime_state();
         registry_.insert_or_assign(std::move(name),
                                    ExternFunction{.func = std::move(func),
@@ -512,7 +521,7 @@ class ExternRegistry {
     ///
     /// If a regular `register_table` entry already exists for this name,
     /// both are stored; the interpreter prefers the chunked path.
-    void register_chunked_table(std::string name, ExternChunkedTableFn func) {
+    IBEX_MODULE_LOCAL void register_chunked_table(std::string name, ExternChunkedTableFn func) {
         use_host_runtime_state();
         const auto it = registry_.find(name);
         if (it != registry_.end()) {
@@ -531,7 +540,7 @@ class ExternRegistry {
     /// references. Stored alongside any existing `register_table` entry for the
     /// same name, which remains the fallback for callers that want the whole
     /// table at once.
-    void register_lazy_table(std::string name, ExternLazyTableFn func) {
+    IBEX_MODULE_LOCAL void register_lazy_table(std::string name, ExternLazyTableFn func) {
         use_host_runtime_state();
         const auto it = registry_.find(name);
         if (it != registry_.end()) {
@@ -549,9 +558,9 @@ class ExternRegistry {
     /// The registered function receives the DataFrame as a first argument, followed by the
     /// remaining scalar arguments.  Used for write operations such as csv::write and
     /// parquet::write.
-    void register_scalar_table_consumer(std::string name, ScalarKind kind,
-                                        ExternTableConsumerFn func,
-                                        ExternChunkConsumerFn chunk_func = {}) {
+    IBEX_MODULE_LOCAL void register_scalar_table_consumer(std::string name, ScalarKind kind,
+                                                          ExternTableConsumerFn func,
+                                                          ExternChunkConsumerFn chunk_func = {}) {
         use_host_runtime_state();
         ExternFunction ef;
         ef.table_consumer_func = std::move(func);
@@ -589,7 +598,7 @@ class ExternRegistry {
     }
 
     /// Register a model method (the `method =` value, e.g. "lightgbm").
-    void register_model(std::string name, ModelOps ops) {
+    IBEX_MODULE_LOCAL void register_model(std::string name, ModelOps ops) {
         use_host_runtime_state();
         models_.insert_or_assign(std::move(name), std::move(ops));
     }
@@ -603,12 +612,13 @@ class ExternRegistry {
     }
 
    private:
-    /// Every `register_*` runs in the module that registers: in a plugin, it
+    /// Every `register_*` runs in the module that registers, which is what
+    /// IBEX_MODULE_LOCAL is for on each of them: in a plugin, it
     /// points the plugin's interrupt checks at the host's Ctrl+C flag, its
     /// warnings at the host's sink, its worker pool at the host's pool, and its
     /// time zone names at the host's table, which the plugin's own copies never
     /// see (see interrupt.hpp, warnings.hpp, worker_pool.hpp and time_zone.hpp).
-    void use_host_runtime_state() const noexcept {
+    IBEX_MODULE_LOCAL void use_host_runtime_state() const noexcept {
         bind_interrupt_flag(host_interrupt_flag_);
         bind_warning_sink(host_warning_sink_);
         bind_worker_pool(host_worker_pool_);

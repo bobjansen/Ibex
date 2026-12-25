@@ -205,9 +205,14 @@ Owner: `table_properties.hpp`.
   on the leading sort key can keep by binary search and never reads the others.
   A false claim therefore loses rows, not only the order of the result.
 * `ordering` keeps its leading keys when a later one is dropped or overwritten,
-  and `ordering_shortened()` records that it did. Exploiting sorted rows needs
-  only `ordering`; asking whether the user stated an order (`take first`) needs
-  both. Passing a claim on by hand (a join's left side, Arrow) passes both.
+  and `ordering_basis()` records that it did, or that a source such as a Parquet
+  file made the claim. Exploiting sorted rows needs only `ordering`; asking
+  whether the user stated an order (`take first`) needs both. Passing a claim on
+  by hand (a join's left side, Arrow) passes both.
+* A source's claim must hold across all of its chunks, not only within each.
+  `LazyTable::set_ordering` takes it, and every decode hands on what its columns
+  still support. The Parquet writer compares the rows at each seam between the
+  tables pushed to it, and the reader believes a claim only in a file Ibex wrote.
 * `grouped_by` is the hazard flag that stops an unpartitioned
   order-dependent call (`lag`, `rolling_*`) from reading across a group
   boundary; slicing a group-major table into morsels does not make those

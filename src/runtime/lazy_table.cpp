@@ -9,6 +9,7 @@
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/like.hpp>
 #include <ibex/runtime/regex.hpp>
+#include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -190,6 +191,23 @@ auto LazyTable::project_uncached(const std::set<std::string>& names, const Execu
     return out;
 }
 
+void LazyTable::set_ordering(std::vector<ir::OrderKey> keys) {
+    properties_ =
+        TableProperties::recovered(std::move(keys), std::nullopt, {}, OrderingBasis::Source);
+}
+
+void LazyTable::claim_ordering(Table& out) const {
+    if (!properties_.ordering().has_value()) {
+        return;
+    }
+    out.set_properties(TableProperties::derive(
+        properties_,
+        [&](const std::string& name) {
+            return out.find_entry(name) != nullptr ? KeyFate::kept(name) : KeyFate::dropped();
+        },
+        RowTransform::Subset));
+}
+
 auto LazyTable::narrowed(const std::set<std::string>& names) const -> std::shared_ptr<LazyTable> {
     auto view = std::make_shared<LazyTable>(*this);
     Table schema;
@@ -245,6 +263,7 @@ auto LazyTable::project(const std::set<std::string>& names, const ExecutionConte
     // an unfiltered scan, say. Carry it so such a projection stays empty rather
     // than forcing a column to be decoded for its length alone.
     out.logical_rows = rows_;
+    claim_ordering(out);
     return out;
 }
 
@@ -833,6 +852,17 @@ auto LazyTable::project_where(const std::set<std::string>& names,
                               const std::vector<ir::Expr>& conjuncts, const ExecutionContext& exec,
                               const ScalarRegistry* scalars, const DynamicScanFilter* dynamic,
                               const std::string* dynamic_key) -> std::expected<Table, std::string> {
+    auto out = decode_where(names, conjuncts, exec, scalars, dynamic, dynamic_key);
+    if (out.has_value()) {
+        claim_ordering(*out);
+    }
+    return out;
+}
+
+auto LazyTable::decode_where(const std::set<std::string>& names,
+                             const std::vector<ir::Expr>& conjuncts, const ExecutionContext& exec,
+                             const ScalarRegistry* scalars, const DynamicScanFilter* dynamic,
+                             const std::string* dynamic_key) -> std::expected<Table, std::string> {
     const bool membership =
         dynamic != nullptr && dynamic_key != nullptr && dynamic->has_membership();
     if (conjuncts.empty() && !membership) {
@@ -1207,6 +1237,18 @@ auto LazyTable::project_where_unit(const std::set<std::string>& names,
                                    const std::vector<ir::Expr>& conjuncts, const SourceUnit& unit,
                                    const ExecutionContext& exec, const ScalarRegistry* scalars,
                                    const DynamicScanFilter* dynamic, const std::string* dynamic_key)
+    -> std::expected<Table, std::string> {
+    auto out = decode_where_unit(names, conjuncts, unit, exec, scalars, dynamic, dynamic_key);
+    if (out.has_value()) {
+        claim_ordering(*out);
+    }
+    return out;
+}
+
+auto LazyTable::decode_where_unit(const std::set<std::string>& names,
+                                  const std::vector<ir::Expr>& conjuncts, const SourceUnit& unit,
+                                  const ExecutionContext& exec, const ScalarRegistry* scalars,
+                                  const DynamicScanFilter* dynamic, const std::string* dynamic_key)
     -> std::expected<Table, std::string> {
     const bool membership =
         dynamic != nullptr && dynamic_key != nullptr && dynamic->has_membership();
@@ -1634,6 +1676,7 @@ auto LazyTable::project_rows(const std::set<std::string>& names, const Selection
         out.add_column_from(entry->name, *entry);
     }
     out.logical_rows = selected.size();
+    claim_ordering(out);
     return out;
 }
 

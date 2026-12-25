@@ -222,6 +222,13 @@ class LazyTable {
         -> std::shared_ptr<LazyTable>;
     [[nodiscard]] auto rows() const noexcept -> std::size_t { return rows_; }
 
+    /// The order the source says its rows are in. It must hold across the whole
+    /// source: every decode is given what is left of it for its columns, and a
+    /// unit's rows are taken to follow those of the unit before.
+    void set_ordering(std::vector<ir::OrderKey> keys);
+    /// Give `out`, some of this source's rows in source order, that claim.
+    void claim_ordering(Table& out) const;
+
     /// Forget every column decoded so far. The cache saves work while one
     /// query runs (a key proof and the scan after it); a REPL session clears
     /// it between statements, so it never holds memory nobody asked for.
@@ -495,6 +502,21 @@ class LazyTable {
                                                const ExecutionContext& exec,
                                                const SourceUnit* unit = nullptr)
         -> std::expected<std::optional<Selection>, std::string>;
+    /// `project_where` and `project_where_unit` before the result is given the
+    /// source's ordering.
+    [[nodiscard]] auto decode_where(const std::set<std::string>& names,
+                                    const std::vector<ir::Expr>& conjuncts,
+                                    const ExecutionContext& exec, const ScalarRegistry* scalars,
+                                    const DynamicScanFilter* dynamic,
+                                    const std::string* dynamic_key)
+        -> std::expected<Table, std::string>;
+    [[nodiscard]] auto decode_where_unit(const std::set<std::string>& names,
+                                         const std::vector<ir::Expr>& conjuncts,
+                                         const SourceUnit& unit, const ExecutionContext& exec,
+                                         const ScalarRegistry* scalars,
+                                         const DynamicScanFilter* dynamic,
+                                         const std::string* dynamic_key)
+        -> std::expected<Table, std::string>;
     [[nodiscard]] auto acquire_reader() -> std::expected<LazySourceReaderPtr, std::string>;
     void release_reader(LazySourceReaderPtr reader);
 
@@ -504,6 +526,8 @@ class LazyTable {
     LazySourceReaderFactory reader_factory_;
     std::shared_ptr<ReaderPool> reader_pool_;
     SourceColumnStats stats_;
+    /// Only an ordering, and `OrderingBasis::Source`.
+    TableProperties properties_;
     KeyFilterScanFn key_filter_scan_;
     robin_hood::unordered_map<std::string, ColumnEntry> cache_;
 };

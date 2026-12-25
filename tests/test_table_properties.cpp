@@ -25,6 +25,7 @@
 namespace {
 
 using ibex::runtime::KeyFate;
+using ibex::runtime::OrderingBasis;
 using ibex::runtime::RowTransform;
 using ibex::runtime::TableProperties;
 
@@ -91,32 +92,32 @@ TEST_CASE("Ordering keeps the keys ahead of the first one lost", "[runtime][prop
 
     const auto whole = after(keep_all());
     CHECK(whole.satisfies(ordering_of({"a", "b", "c"})));
-    CHECK_FALSE(whole.ordering_shortened());
+    CHECK(whole.ordering_basis() == OrderingBasis::Stated);
 
     // Rewritten values describe the row order no better than a missing column.
     for (const auto& lost_b : {after(drop("b")), after(overwrite("b"))}) {
         REQUIRE(lost_b.ordering().has_value());
         CHECK(lost_b.ordering()->size() == 1);  // not (a, c): c only broke ties of b
         CHECK(lost_b.satisfies(ordering_of({"a"})));
-        CHECK(lost_b.ordering_shortened());
+        CHECK(lost_b.ordering_basis() == OrderingBasis::Shortened);
     }
 
     // Without the first key nothing is known about where the rows are.
     CHECK_FALSE(after(drop("a")).ordering().has_value());
     CHECK_FALSE(after(overwrite("a")).ordering().has_value());
-    CHECK_FALSE(after(drop("a")).ordering_shortened());
+    CHECK(after(drop("a")).ordering_basis() == OrderingBasis::Stated);
 }
 
 TEST_CASE("An ordering stays shortened until a new one is stated", "[runtime][properties]") {
     const auto input = TableProperties::sorted_by(ordering_of({"a", "b"}));
     const auto shortened = TableProperties::derive(input, drop("b"), RowTransform::Preserve);
-    CHECK(
-        TableProperties::derive(shortened, keep_all(), RowTransform::Subset).ordering_shortened());
-    CHECK(shortened.normalized().ordering_shortened());
-    CHECK(shortened.with_grouping({"g"}).ordering_shortened());
-    CHECK_FALSE(shortened.with_ordering(ordering_of({"a"})).ordering_shortened());
-    CHECK_FALSE(
-        TableProperties::derive(shortened, keep_all(), RowTransform::Reorder).ordering_shortened());
+    CHECK(TableProperties::derive(shortened, keep_all(), RowTransform::Subset).ordering_basis() ==
+          OrderingBasis::Shortened);
+    CHECK(shortened.normalized().ordering_basis() == OrderingBasis::Shortened);
+    CHECK(shortened.with_grouping({"g"}).ordering_basis() == OrderingBasis::Shortened);
+    CHECK(shortened.with_ordering(ordering_of({"a"})).ordering_basis() == OrderingBasis::Stated);
+    CHECK(TableProperties::derive(shortened, keep_all(), RowTransform::Reorder).ordering_basis() ==
+          OrderingBasis::Stated);
 }
 
 TEST_CASE("An empty ordering is stated only beside a time index", "[runtime][properties]") {
@@ -129,13 +130,23 @@ TEST_CASE("An empty ordering is stated only beside a time index", "[runtime][pro
         TableProperties::derive(input, drop("ts"), RowTransform::Preserve).ordering().has_value());
 }
 
+TEST_CASE("An ordering from a source stays one whatever is dropped", "[runtime][properties]") {
+    const auto input = TableProperties::recovered(ordering_of({"a", "b"}), std::nullopt, {},
+                                                  OrderingBasis::Source);
+    CHECK(TableProperties::derive(input, keep_all(), RowTransform::Subset).ordering_basis() ==
+          OrderingBasis::Source);
+    CHECK(TableProperties::derive(input, drop("b"), RowTransform::Preserve).ordering_basis() ==
+          OrderingBasis::Source);
+    CHECK(input.with_ordering(ordering_of({"a"})).ordering_basis() == OrderingBasis::Stated);
+}
+
 TEST_CASE("Dropping the time index keeps the order of the keys ahead of it",
           "[runtime][properties]") {
     const auto input = TableProperties::recovered(ordering_of({"symbol", "ts"}), "ts", {});
     const auto out = TableProperties::derive(input, drop("ts"), RowTransform::Preserve);
     CHECK_FALSE(out.time_index().has_value());
     CHECK(out.satisfies(ordering_of({"symbol"})));
-    CHECK(out.ordering_shortened());
+    CHECK(out.ordering_basis() == OrderingBasis::Shortened);
 }
 
 TEST_CASE("A time index is not claimed sorted once the key ahead of it is gone",

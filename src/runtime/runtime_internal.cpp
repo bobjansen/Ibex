@@ -122,7 +122,10 @@ auto TableProperties::derive(const TableProperties& input, const KeyColumnFate& 
                             .nulls_first = key.nulls_first});
         }
         if (!kept.empty()) {
-            out.ordering_shortened_ = input.ordering_shortened() || kept.size() < keys.size();
+            out.ordering_basis_ =
+                input.ordering_basis() == OrderingBasis::Stated && kept.size() < keys.size()
+                    ? OrderingBasis::Shortened
+                    : input.ordering_basis();
             out.ordering_ = std::move(kept);
         } else if (out.time_index_.has_value()) {
             // The rows keep their time index but were laid out by a key that is

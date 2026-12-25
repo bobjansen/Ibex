@@ -979,7 +979,7 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
     auto claim_carried_ordering = [&] {
         if (!carried_ordering.empty()) {
             output.set_properties(output.properties().with_ordering(
-                carried_ordering, left.properties().ordering_shortened()));
+                carried_ordering, left.properties().ordering_basis()));
         }
     };
 
@@ -1087,11 +1087,16 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                      "` needs the right input to state an order, and this one carries none; add "
                      "`order` to it, or use `take any` if the choice does not matter";
     } else if ((take == ir::MatchSelection::First || take == ir::MatchSelection::Last) &&
-               right.properties().ordering_shortened()) {
+               right.properties().ordering_basis() != OrderingBasis::Stated) {
+        const bool from_source = right.properties().ordering_basis() == OrderingBasis::Source;
         take_error = "`take " + std::string(take == ir::MatchSelection::First ? "first" : "last") +
-                     "` needs the right input to state an order, and a later key of the one it was "
-                     "sorted by has been dropped or overwritten; keep that column, add `order` to "
-                     "the input again, or use `take any` if the choice does not matter";
+                     "` needs the right input to state an order, and " +
+                     (from_source ? "only the file it was read from says that it has one; add "
+                                    "`order` to the input"
+                                  : "a later key of the one it was sorted by has been dropped or "
+                                    "overwritten; keep that column, add `order` to the input "
+                                    "again") +
+                     ", or use `take any` if the choice does not matter";
     }
 
     const auto keep_lowest_index =

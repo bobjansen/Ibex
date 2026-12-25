@@ -1350,19 +1350,21 @@ TEST_CASE("Arrow C Data checks an ordering claim with NaN above every number",
     CHECK_FALSE(accepts({0.0, nan, 1.0}, false));
 }
 
-TEST_CASE("Arrow C Data round-trips a shortened ordering", "[interop][arrow][properties]") {
-    for (const bool shortened : {true, false}) {
+TEST_CASE("Arrow C Data round-trips why an ordering is believed", "[interop][arrow][properties]") {
+    using ibex::runtime::OrderingBasis;
+    for (const auto basis :
+         {OrderingBasis::Stated, OrderingBasis::Shortened, OrderingBasis::Source}) {
         ibex::runtime::Table source;
         source.add_column("symbol", ibex::Column<std::int64_t>{1, 1, 2});
         source.set_properties(ibex::runtime::TableProperties::recovered(
             std::vector<ibex::ir::OrderKey>{{.name = "symbol", .ascending = true}}, std::nullopt,
-            {}, shortened));
+            {}, basis));
         ArrowArray array{};
         ArrowSchema schema{};
         REQUIRE(ibex::interop::export_table_to_arrow(source, &array, &schema).has_value());
         const auto imported = ibex::interop::import_table_from_arrow(array, schema);
         REQUIRE(imported.has_value());
-        CHECK(imported->properties().ordering_shortened() == shortened);
+        CHECK(imported->properties().ordering_basis() == basis);
         CHECK(imported->ordering().has_value());
         schema.release(&schema);
         array.release(&array);

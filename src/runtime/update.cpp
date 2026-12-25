@@ -4653,7 +4653,7 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
         output, TableProperties::derive(
                     TableProperties::recovered(slice_source.ordering(), output.time_index(),
                                                std::move(grouping),
-                                               slice_source.properties().ordering_shortened()),
+                                               slice_source.properties().ordering_basis()),
                     [&](const std::string& name) -> KeyFate {
                         const bool overwritten = std::ranges::any_of(
                             fields, [&](const ir::FieldSpec& f) { return f.alias == name; });

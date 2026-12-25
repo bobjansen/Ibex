@@ -34,6 +34,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/row_order.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
@@ -42,6 +43,7 @@
 #include <arrow/api.h>
 #include <arrow/filesystem/filesystem.h>
 #include <arrow/util/config.h>
+#include <charconv>
 #if defined(ARROW_S3) && !defined(IBEX_ARROW_S3_MODULE_FILE) && !defined(IBEX_PARQUET_LOCAL_ONLY)
 #include <arrow/filesystem/s3fs.h>
 #endif
@@ -1202,6 +1204,86 @@ inline auto local_file_version(const arrow::io::RandomAccessFile& input)
 #endif
 }
 
+/// The order a file's rows are in is a footer entry of Ibex's own,
+/// `ibex.file_ordering`: `<rows>;<column>:asc,<column>:desc_nulls_first`, the
+/// columns by position. It is believed only in a file Ibex wrote. Tools that
+/// rewrite a file commonly copy such entries whatever they did to the rows
+/// (pyarrow keeps them on its Table through a filter or a shuffle), but each
+/// puts its own name in `created_by`. Not `ibex.ordering`, the entry on Arrow
+/// data in memory: pyarrow would hand this one on as if it were that.
+inline constexpr std::string_view kFileOrderingKey = "ibex.file_ordering";
+inline constexpr std::string_view kFileCreatedBy = "ibex version 1.0.0 (build parquet-cpp-arrow)";
+
+inline auto format_file_ordering(std::int64_t rows, const std::vector<ibex::ir::OrderKey>& keys,
+                                 const arrow::Schema& schema) -> std::string {
+    std::string out = std::to_string(rows);
+    char separator = ';';
+    for (const auto& key : keys) {
+        out += separator;
+        out += std::to_string(schema.GetFieldIndex(key.name));
+        out += key.ascending ? ":asc" : ":desc";
+        out += key.nulls_first ? "_nulls_first" : "";
+        separator = ',';
+    }
+    return out;
+}
+
+/// The ordering `metadata` claims, or none: also when anything about the entry
+/// is not as Ibex writes it, since only speed is lost.
+inline auto parquet_file_ordering(const parquet::FileMetaData& metadata,
+                                  const arrow::Schema& schema) -> std::vector<ibex::ir::OrderKey> {
+    const auto entries = metadata.key_value_metadata();
+    if (entries == nullptr || metadata.created_by() != kFileCreatedBy) {
+        return {};
+    }
+    const auto found = entries->Get(std::string{kFileOrderingKey});
+    if (!found.ok()) {
+        return {};
+    }
+    std::string_view text = *found;
+    const auto number = [&](char end) -> std::optional<std::int64_t> {
+        std::int64_t value = 0;
+        const auto [at, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || at == text.data() + text.size() || *at != end) {
+            return std::nullopt;
+        }
+        text.remove_prefix(static_cast<std::size_t>(at - text.data()) + 1);
+        return value;
+    };
+    if (number(';') != metadata.num_rows()) {
+        return {};
+    }
+    std::vector<ibex::ir::OrderKey> keys;
+    while (!text.empty()) {
+        const auto column = number(':');
+        if (!column.has_value() || *column < 0 || *column >= schema.num_fields()) {
+            return {};
+        }
+        const auto direction = text.substr(0, text.find(','));
+        text.remove_prefix(std::min(text.size(), direction.size() + 1));
+        const bool ascending = direction.starts_with("asc");
+        const auto nulls =
+            direction.substr(std::min<std::size_t>(direction.size(), ascending ? 3 : 4));
+        if ((!ascending && !direction.starts_with("desc")) ||
+            (!nulls.empty() && nulls != "_nulls_first")) {
+            return {};
+        }
+        keys.push_back({.name = schema.field(static_cast<int>(*column))->name(),
+                        .ascending = ascending,
+                        .nulls_first = !nulls.empty()});
+    }
+    return keys;
+}
+
+/// Put the file's ordering on `rows`, a Table or Chunk of all its columns.
+template <typename Rows>
+void claim_parquet_ordering(Rows& rows, std::vector<ibex::ir::OrderKey> keys) {
+    if (!keys.empty()) {
+        rows.set_properties(ibex::runtime::TableProperties::recovered(
+            std::move(keys), std::nullopt, {}, ibex::runtime::OrderingBasis::Source));
+    }
+}
+
 /// Everything `read_parquet_lazy` derives from a file's footer, none of it
 /// mutable once built: shared by every LazyTable opened on that version.
 struct ParsedParquetFooter {
@@ -1211,6 +1293,8 @@ struct ParsedParquetFooter {
     std::shared_ptr<const std::map<std::string, int>> indices;
     std::vector<int> dictionary_columns;
     ibex::runtime::SourceColumnStats stats;
+    /// Empty when the file claims none (`parquet_file_ordering`).
+    std::vector<ibex::ir::OrderKey> ordering;
 };
 
 /// A process-wide cache of parsed footers, validated on every use.
@@ -5344,13 +5428,14 @@ inline auto read_parquet_lazy(std::string_view path) -> ibex::runtime::LazyTable
 
         factory_state = std::make_shared<ParquetLazyReaderFactoryState>(
             input, parquet_metadata, std::move(metadata_reader), path_string);
-        auto parsed = std::make_shared<ParsedParquetFooter>(
-            ParsedParquetFooter{.version = version.value_or(LocalFileVersion{}),
-                                .metadata = parquet_metadata,
-                                .schema = arrow_schema,
-                                .indices = std::move(indices),
-                                .dictionary_columns = factory_state->dictionary_columns(),
-                                .stats = read_column_stats(*parquet_metadata, *arrow_schema)});
+        auto parsed = std::make_shared<ParsedParquetFooter>(ParsedParquetFooter{
+            .version = version.value_or(LocalFileVersion{}),
+            .metadata = parquet_metadata,
+            .schema = arrow_schema,
+            .indices = std::move(indices),
+            .dictionary_columns = factory_state->dictionary_columns(),
+            .stats = read_column_stats(*parquet_metadata, *arrow_schema),
+            .ordering = parquet_file_ordering(*parquet_metadata, *arrow_schema)});
         if (version.has_value()) {
             const auto after = local_file_version(*factory_state->input());
             if (after.has_value() && parsed_footer_cache_entry(*version, *after)) {
@@ -5374,8 +5459,12 @@ inline auto read_parquet_lazy(std::string_view path) -> ibex::runtime::LazyTable
         }
     };
 
-    return std::make_shared<ibex::runtime::LazyTable>(
+    auto lazy = std::make_shared<ibex::runtime::LazyTable>(
         schema_table_from_arrow(*footer->schema), rows, std::move(reader_factory), footer->stats);
+    if (!footer->ordering.empty()) {
+        lazy->set_ordering(footer->ordering);
+    }
+    return lazy;
 }
 
 namespace ibex::ext::parquet {
@@ -5398,7 +5487,10 @@ inline auto read(std::string_view path) -> ibex::runtime::Table {
     }
     const auto rows = static_cast<std::size_t>(reader->parquet_reader()->metadata()->num_rows());
     try {
-        return direct_decode_table(*reader, *schema, fields, nullptr, rows);
+        auto table = direct_decode_table(*reader, *schema, fields, nullptr, rows);
+        claim_parquet_ordering(
+            table, parquet_file_ordering(*reader->parquet_reader()->metadata(), *schema));
+        return table;
     } catch (const std::exception& e) {
         throw std::runtime_error("parquet::read: failed to load table: " + path_string + " (" +
                                  e.what() + ")");
@@ -5458,6 +5550,7 @@ class ChunkedParquetSourceOperator final : public ibex::runtime::Operator {
             if (chunk.columns.empty()) {
                 chunk.logical_rows = table.logical_rows;
             }
+            claim_parquet_ordering(chunk, ordering_);
             return std::optional<ibex::runtime::Chunk>{std::move(chunk)};
         } catch (const std::exception& e) {
             return std::unexpected("parquet::read: failed to read row group from " + path_ + " (" +
@@ -5484,12 +5577,14 @@ class ChunkedParquetSourceOperator final : public ibex::runtime::Operator {
         source_rows_ = static_cast<std::size_t>(metadata.num_rows());
         field_indices_.resize(static_cast<std::size_t>(schema_->num_fields()));
         std::iota(field_indices_.begin(), field_indices_.end(), 0);
+        ordering_ = parquet_file_ordering(metadata, *schema_);
     }
 
     std::string path_;
     std::unique_ptr<parquet::arrow::FileReader> reader_;
     std::shared_ptr<arrow::Schema> schema_;
     std::vector<int> field_indices_;
+    std::vector<ibex::ir::OrderKey> ordering_;
     std::size_t source_rows_ = 0;
     std::size_t next_source_row_ = 0;
     int next_group_ = 0;
@@ -5622,6 +5717,7 @@ class Writer {
             ->data_pagesize(page_size)
             ->disable_write_page_index()
             ->enable_store_decimal_as_integer()
+            ->created_by(std::string{kFileCreatedBy})
             ->version(::parquet::ParquetVersion::PARQUET_2_6);
         if (codec == arrow::Compression::ZSTD) {
             builder.compression_level(level);
@@ -5671,6 +5767,7 @@ class Writer {
             }
             columns.push_back(&input->columns[found->second]);
         }
+        note_ordering(input);
         for (std::size_t start = 0; start < input->rows();) {
             const auto count = std::min(input->rows() - start, group_rows_ - pending_.rows);
             pending_.pieces.push_back({input, columns, start, count});
@@ -5698,6 +5795,10 @@ class Writer {
         const auto serialized = value(arrow::ipc::SerializeSchema(*schema_));
         const auto metadata = arrow::key_value_metadata(
             {"ARROW:schema"}, {arrow::util::base64_encode(serialized->ToString())});
+        if (!ordering_.empty()) {
+            metadata->Append(std::string{kFileOrderingKey},
+                             format_file_ordering(rows_, ordering_, *schema_));
+        }
         ::parquet::WriteFileMetaData(*footer_->Finish(metadata), sink_.get());
         check(sink_->Close());
         output_.publish();
@@ -5737,6 +5838,52 @@ class Writer {
     static auto value(arrow::Result<T> result) -> T {
         check(result.status());
         return std::move(result).ValueOrDie();
+    }
+
+    /// Keep in `ordering_` what the rows pushed so far are all ordered by. Each
+    /// input claims an order for its own rows only, so the first row of one is
+    /// compared with the last of the one before.
+    void note_ordering(const std::shared_ptr<const runtime::Table>& input) {
+        if (input->rows() == 0) {
+            return;
+        }
+        const auto previous = std::exchange(last_input_, input);
+        if (previous != nullptr && ordering_.empty()) {
+            return;
+        }
+        std::vector<ir::OrderKey> claimed;
+        if (const auto& ordering = input->ordering(); ordering.has_value()) {
+            claimed = *ordering;
+        }
+        if (previous == nullptr) {
+            // A column stored as another type may tie values that differ here,
+            // and the keys after it are only in order within a tie.
+            const auto stored_as_is = [&](const ir::OrderKey& key) {
+                const auto* entry = input->find_entry(key.name);
+                const auto field = schema_->GetFieldByName(key.name);
+                return entry != nullptr && field != nullptr &&
+                       field->type()->Equals(column_to_arrow_field(*entry)->type());
+            };
+            ordering_.assign(claimed.begin(), std::ranges::find_if_not(claimed, stored_as_is));
+            return;
+        }
+        const auto same_key = [](const ir::OrderKey& a, const ir::OrderKey& b) {
+            return a.name == b.name && a.ascending == b.ascending && a.nulls_first == b.nulls_first;
+        };
+        ordering_.erase(std::ranges::mismatch(ordering_, claimed, same_key).in1, ordering_.end());
+        for (std::size_t i = 0; i < ordering_.size(); ++i) {
+            const auto& key = ordering_[i];
+            const auto order = runtime::compare_rows(
+                *previous->find_entry(key.name), previous->rows() - 1, *input->find_entry(key.name),
+                0, key.ascending, key.nulls_first);
+            if (order < 0) {
+                break;  // in order whatever the later keys say
+            }
+            if (order > 0) {
+                ordering_.resize(i);  // still ordered by the keys that tied
+                break;
+            }
+        }
     }
 
     void seal_group() {
@@ -6656,6 +6803,8 @@ class Writer {
     std::shared_ptr<arrow::Schema> schema_;
     std::shared_ptr<::parquet::SchemaDescriptor> descriptor_;
     std::unique_ptr<::parquet::FileMetaDataBuilder> footer_;
+    std::vector<ir::OrderKey> ordering_;
+    std::shared_ptr<const runtime::Table> last_input_;
     Output output_;
     std::shared_ptr<arrow::io::FileOutputStream> sink_;
     // Join encoding tasks before any member they reference is destroyed.

@@ -2089,7 +2089,7 @@ struct JoinProbe {
         }
         if (!carried_ordering.empty()) {
             output.set_properties(output.properties().with_ordering(
-                carried_ordering, left_side.properties().ordering_shortened()));
+                carried_ordering, left_side.properties().ordering_basis()));
         }
         return output;
     }

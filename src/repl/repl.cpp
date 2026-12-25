@@ -45,6 +45,7 @@
 #include <ibex/runtime/poison_inject.hpp>
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/table_format.hpp>
+#include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/warnings.hpp>
 
 #include <algorithm>
@@ -2544,9 +2545,12 @@ void peek_table(const runtime::Table& table, std::size_t max_rows = 5) {
                     keys += "_nulls_first";
                 }
             }
-            ibex::formatting::print(
-                "  ordered by: {}{}", keys,
-                table.properties().ordering_shortened() ? " (later keys dropped)" : "");
+            const auto basis = table.properties().ordering_basis();
+            ibex::formatting::print("  ordered by: {}{}", keys,
+                                    basis == runtime::OrderingBasis::Shortened
+                                        ? " (later keys dropped)"
+                                    : basis == runtime::OrderingBasis::Source ? " (says the source)"
+                                                                              : "");
         }
         if (!table.grouped_by().empty()) {
             std::string keys;

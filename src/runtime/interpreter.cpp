@@ -380,7 +380,7 @@ auto materialize_deferred_scan_rows(const DeferredScan& scan, const Selection& r
         }
     }
     out.logical_rows = rows.size();
-    normalize_time_index(out);
+    scan.lazy->claim_ordering(out);
     return out;
 }
 

@@ -11086,6 +11086,11 @@ class ChunkedSortedAggregateOperator final : public Operator {
             out_ordering_.assign(
                 first.ordering()->begin(),
                 first.ordering()->begin() + static_cast<std::ptrdiff_t>(group_by_->size()));
+            // One row per group is in no longer order than this, so only a
+            // source's claim stays less than a stated one.
+            if (first.properties().ordering_basis() == OrderingBasis::Source) {
+                out_basis_ = OrderingBasis::Source;
+            }
         }
         cur_slots_.assign(n_aggs_, AggSlotCore{});
         cur_scratch_.assign(n_aggs_ * kMomentScratch, 0.0);
@@ -11897,7 +11902,8 @@ class ChunkedSortedAggregateOperator final : public Operator {
         Chunk out;
         out.columns = std::move(out_columns_);
         if (!out_ordering_.empty()) {
-            out.set_properties(TableProperties::sorted_by(out_ordering_));
+            out.set_properties(
+                TableProperties::recovered(out_ordering_, std::nullopt, {}, out_basis_));
         }
         reset_output();
         return out;
@@ -11930,6 +11936,7 @@ class ChunkedSortedAggregateOperator final : public Operator {
     std::vector<ColumnValue> key_templates_;
     std::vector<std::uint8_t> track_validity_;
     std::vector<ir::OrderKey> out_ordering_;
+    OrderingBasis out_basis_ = OrderingBasis::Stated;
 
     // Open-group state.
     std::vector<AggSlotCore> cur_slots_;

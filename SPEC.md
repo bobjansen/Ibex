@@ -2267,6 +2267,9 @@ Preservation rules (normative minimums):
 - An ordering that lost later keys this way is **shortened**, and stays so until
   `order` states a new one. It may be exploited like any other, but it does not
   count as a stated order for `take first` and `take last` (Section 5.6).
+- An ordering read back from a file (`parquet::read`, Section 12.1) may be
+  exploited but does not count as a stated order either: whether a script is
+  accepted never depends on which file it reads.
 - `distinct`, `by` (aggregation or grouped update), and any `join` drop ordering
   unless the implementation can prove a specific order. For `join` this is not a
   gap to be closed later: row order is deliberately outside the join contract
@@ -4670,6 +4673,14 @@ as dictionary codes, including one a reader chose to store that way, is
 written as an Arrow dictionary column, which Polars and pyarrow read back as
 Categorical; other text is written as String, with dictionary encoding where
 useful.
+
+The file records the ordering constraint of the rows written (Section 5.3), and
+`parquet::read` gives it back, so that a following `order` on the same leading
+keys need not sort and a `by` on them need not hash. A streamed write records
+only the keys that hold across the whole file. The record is believed only in a
+file Ibex itself wrote: a file rewritten by another tool reads as unordered. A
+`TimeFrame` is read back as a DataFrame ordered by its time index;
+`as_timeframe` makes it one again without sorting.
 
 **`args::parse`** turns a spec string and an argument vector into a table with a
 **fixed schema** — one row per argument:

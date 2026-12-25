@@ -22,6 +22,7 @@
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/pipeline.hpp>
 #include <ibex/runtime/poison.hpp>
+#include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -1924,10 +1925,11 @@ class PoisonProbeJoinOperator final : public Operator {
     std::optional<Chunk> carrier_;
 };
 
-/// Whether `props` claims nothing about the rows.
+/// Whether no operator has claimed anything about the rows. What a source says
+/// of its rows does not count: a scan that says so still streams.
 auto claims_nothing(const TableProperties& props) -> bool {
-    return !props.ordering().has_value() && !props.time_index().has_value() &&
-           props.grouped_by().empty();
+    return (!props.ordering().has_value() || props.ordering_basis() == OrderingBasis::Source) &&
+           !props.time_index().has_value() && props.grouped_by().empty();
 }
 
 /// `first`, then the rest of `rest`'s chunks, unchanged.

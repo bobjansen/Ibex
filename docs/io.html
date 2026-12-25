@@ -486,6 +486,13 @@ python3 demo/kafka/ohlc_ws_client.py --port 8776</code></pre>
           physical encoding of a Parquet decimal up to 38 digits; a wider
           (Decimal256) column is refused by name rather than approximated.
         </p>
+        <p>
+          The file remembers what its rows were sorted by. Write
+          <code>trades[order { symbol, ts }]</code>, and after
+          <code>parquet::read</code> an <code>order symbol</code> does not sort
+          again and a <code>by symbol</code> runs faster. A file rewritten by
+          another tool reads as unordered.
+        </p>
 <pre><code><span class="kw">import</span> <span class="str">"parquet"</span>;
 
 <span class="kw">let</span> n = <span class="fn-name">parquet::write</span>(prices, <span class="str">"out/prices.parquet"</span>);</code></pre>

@@ -23,6 +23,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -88,6 +89,13 @@ auto check_same(const std::string& name, const std::string& content,
         const auto mismatch = ibex::runtime::compare_tables(*serial.table, *parallel.table);
         INFO((mismatch ? mismatch->message() : std::string{}));
         CHECK_FALSE(mismatch.has_value());
+        // Not part of that comparison: the zone of a timestamp column.
+        const auto zone = [](const ibex::runtime::ColumnEntry& entry) {
+            return std::visit([](const auto& column) { return column.meta().zone; }, *entry.column);
+        };
+        for (std::size_t c = 0; c < serial.table->columns.size(); ++c) {
+            CHECK(zone(serial.table->columns[c]) == zone(parallel.table->columns[c]));
+        }
     }
     return ran;
 }
@@ -177,6 +185,10 @@ TEST_CASE("parallel csv read matches serial on timestamps", "[csv][parallel]") {
         content += "," + std::to_string(r) + "\n";
     }
     CHECK(check_same("ibex_par_stamps.csv", content, {"NA"}, true, "t:timestamp"));
+    CHECK(check_same("ibex_par_stamps_zone.csv", content, {"NA"}, true,
+                     "t:timestamp(America/New_York)"));
+    CHECK(check_same("ibex_par_stamps_zone_all.csv", content, {"NA"}, true,
+                     "t:timestamp(America/New_York),x:int"));
     check_same("ibex_par_stamps_bad.csv", content, {}, true, "t:timestamp,x:int");
 }
 

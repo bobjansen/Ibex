@@ -452,8 +452,8 @@ TEST_CASE("Read CSV - schema hint 'date' parses YYYY-MM-DD into days-since-epoch
 TEST_CASE("Read CSV - schema hint 'timestamp' parses instants") {
     const auto parsed = [](std::string_view text) -> std::optional<std::int64_t> {
         std::int64_t nanos{};
-        return ibex::csv::detail::csv_try_timestamp(text, nanos) ? std::optional{nanos}
-                                                                 : std::nullopt;
+        return ibex::csv::detail::CsvTimestampParser{}.parse(text, nanos) ? std::optional{nanos}
+                                                                          : std::nullopt;
     };
     constexpr std::int64_t kSecond = 1'000'000'000;
     constexpr std::int64_t kNoon = 1'767'614'400 * kSecond;  // 2026-01-05T12:00:00Z
@@ -500,6 +500,56 @@ TEST_CASE("Read CSV - schema hint 'timestamp' parses instants") {
     }
 }
 
+TEST_CASE("Read CSV - schema hint 'timestamp(Zone)' reads local times") {
+    using ibex::csv::detail::CsvTimestampParser;
+    constexpr std::int64_t kHour = 3'600'000'000'000;
+    constexpr std::int64_t kNoon = 1'767'614'400'000'000'000;  // 2026-01-05T12:00:00Z
+    CsvTimestampParser new_york{ibex::intern_zone("America/New_York")};
+    const auto parsed = [&](std::string_view text) -> std::optional<std::int64_t> {
+        std::int64_t nanos{};
+        return new_york.parse(text, nanos) ? std::optional{nanos} : std::nullopt;
+    };
+    CHECK(parsed("2026-01-05 07:00:00") == kNoon);
+    CHECK(parsed("2026-01-05") == kNoon - (7 * kHour));
+    // A time that says where it stands is not a local time.
+    CHECK(parsed("2026-01-05 12:00:00Z") == kNoon);
+    CHECK(parsed("2026-01-05T13:00:00+01:00") == kNoon);
+    CHECK(parsed("2026-07-05 08:00:00.5") == kNoon + (181 * 24 * kHour) + 500'000'000);
+    // 01:30 came twice on 1 November, and 02:30 not at all on 8 March.
+    CHECK(parsed("2026-11-01 01:30:00") == kNoon + (((299 * 24) + 17) * kHour) + (kHour / 2));
+    CHECK_FALSE(parsed("2026-03-08 02:30:00").has_value());
+    CHECK(parsed("2026-03-08 03:00:00") == kNoon + (((61 * 24) + 19) * kHour));
+    CHECK_FALSE(parsed("2262-04-10 00:00:00").has_value());
+    CHECK_FALSE(parsed("noon").has_value());
+
+    // Havana skipped the midnight of 8 March, and that day began at 01:00.
+    std::int64_t nanos{};
+    CsvTimestampParser havana{ibex::intern_zone("America/Havana")};
+    CHECK(havana.parse("2026-03-08", nanos));
+    CHECK(nanos == kNoon + (((61 * 24) + 17) * kHour));
+    CHECK_FALSE(havana.parse("2026-03-08 00:00:00", nanos));
+}
+
+TEST_CASE("Read CSV - schema type 'timestamp(Zone)' names a known zone") {
+    using ibex::csv::detail::csv_parse_schema;
+    const auto hint = csv_parse_schema("a:int, t:timestamp( America/New_York ),u:timestamp(UTC)");
+    REQUIRE(hint.entries.size() == 3);
+    CHECK(hint.entries[1].meta.zone == ibex::intern_zone("America/New_York"));
+    CHECK_FALSE(hint.entries[2].meta.zone.has_value());
+    CHECK_THROWS_WITH(csv_parse_schema("t:timestamp(Mars/Olympus)"),
+                      "csv::read: unknown time zone 'Mars/Olympus' in schema type "
+                      "'timestamp(Mars/Olympus)'");
+    CHECK_THROWS(csv_parse_schema("t:timestamp()"));
+    CHECK_THROWS(csv_parse_schema("t:timestamp(UTC"));
+
+    const auto path = tmp("ibex_test_schema_zone_skipped.csv");
+    write_text_file(path, "t\n2026-03-08 01:30:00\n2026-03-08 02:30:00\n");
+    CHECK_THROWS_WITH(ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", true,
+                                           "timestamp(America/New_York)"),
+                      "csv::read: column 't' row 1: '2026-03-08 02:30:00' does not exist in time "
+                      "zone America/New_York (the clocks skipped it)");
+}
+
 TEST_CASE("Read CSV - schema hint 'timestamp' with nulls and in chunks") {
     const auto path = tmp("ibex_test_schema_hint_timestamp.csv");
     write_text_file(path, "t,x\n1970-01-01 00:00:01,1\nNA,2\n");
@@ -516,7 +566,31 @@ TEST_CASE("Read CSV - schema hint 'timestamp' with nulls and in chunks") {
         ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", true, "t:timestamp"),
         "csv::read: column 't' row 1 failed to parse as timestamp (expected YYYY-MM-DD HH:MM:SS)");
 
+    // The zone reaches the column with nulls, without them, and in chunks.
+    const auto new_york = ibex::intern_zone("America/New_York");
+    const auto check_zoned = [&](const ibex::runtime::ColumnValue& column, std::int64_t nanos) {
+        const auto& values = std::get<ibex::Column<ibex::Timestamp>>(column);
+        CHECK(values.meta().zone == new_york);
+        CHECK(values[0].nanos == nanos);
+    };
+    constexpr std::int64_t kLocal = ((5 * 3600) + 1) * 1'000'000'000LL;
+    check_zoned(*ibex::ext::csv::read(path.string(), ibex::Column<std::string>{"NA"}, ",", true,
+                                      "t:timestamp(America/New_York),x:int")
+                     .find("t"),
+                kLocal);
     write_text_file(path, "1970-01-01 00:00:01\n1970-01-01 00:00:02\n");
+    check_zoned(*ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", false,
+                                      "timestamp(America/New_York)")
+                     .find("col1"),
+                kLocal);
+    ibex::csv::detail::ChunkedCsvSourceOperator zoned(
+        path.string(), {"t"}, {ibex::csv::detail::CsvColumnKind::Timestamp}, ',', 1,
+        {ibex::ColumnMeta{.zone = new_york, .decimal = std::nullopt}});
+    const auto zoned_chunk = zoned.next();
+    REQUIRE(zoned_chunk.has_value());
+    REQUIRE(zoned_chunk->has_value());
+    check_zoned(*(**zoned_chunk).columns[0].column, kLocal);
+
     ibex::csv::detail::ChunkedCsvSourceOperator op(
         path.string(), {"t"}, {ibex::csv::detail::CsvColumnKind::Timestamp}, ',', 1);
     for (const std::int64_t second : {1, 2}) {

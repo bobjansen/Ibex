@@ -254,8 +254,13 @@ that serves as a key groups faster as `"cat"`:
 ibex_read_csv("trades.csv", col_types = c(symbol = "cat", time = "timestamp"))
 ```
 
-A timestamp in a CSV file is taken as UTC, unless it ends in an offset such as
-`+01:00`. In a Parquet file it keeps the time zone the file names.
+In a Parquet file a timestamp keeps the time zone the file names. A CSV file has
+no place for one, so its timestamps are taken as UTC unless they end in an offset
+such as `+01:00`. If they are local times, name the zone with `tz`:
+
+```r
+ibex_read_csv("trades.csv", col_types = c(time = "timestamp"), tz = "America/New_York")
+```
 
 R Markdown engine example:
 

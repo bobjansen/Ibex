@@ -300,6 +300,21 @@ test_that("ibex_read_csv() returns a lazy table", {
     stamps <- as.POSIXct(c("2026-01-05 09:30:00", "2026-01-05 09:30:00", "2026-01-06 00:00:00", NA), tz = "UTC") +
         c(0.5, 0, 0, 0)
     expect_equal(dplyr::collect(read(col_types = "timestamp")), tibble::tibble(t = stamps))
+
+    # Local times, in winter, in summer, and with an offset of their own.
+    writeLines(c("t,u", "2026-01-05 09:30:00,2026-01-05 09:30:00", "2026-07-05 09:30:00,NA", "2026-01-05T12:00:00Z,NA"), path)
+    local <- read(col_types = c(t = "timestamp", u = "timestamp(Europe/London)"), tz = "America/New_York")
+    expect_equal(dplyr::collect(local), tibble::tibble(
+        t = as.POSIXct(c("2026-01-05 09:30:00", "2026-07-05 09:30:00", "2026-01-05 07:00:00"), tz = "America/New_York"),
+        u = as.POSIXct(c("2026-01-05 09:30:00", NA, NA), tz = "Europe/London")
+    ))
+    expect_identical(dplyr::collect(read(col_types = "timestamp"))$t[1], as.POSIXct("2026-01-05 09:30:00", tz = "UTC"))
+    expect_error(read(col_types = "timestamp", tz = "Mars/Olympus"), "unknown time zone 'Mars/Olympus'")
+    expect_error(read(col_types = "timestamp", tz = ""), "`tz` must be the name of a time zone")
+    expect_error(read(col_types = "str", tz = "Europe/London"), "`tz` applies to the columns")
+    expect_error(read(tz = "Europe/London"), "`tz` applies to the columns")
+    writeLines(c("t", "2026-03-08 02:30:00"), path)
+    expect_error(read(col_types = "timestamp", tz = "America/New_York"), "the clocks skipped it")
     expect_error(ibex_read_csv("missing.csv"), "`path` does not exist: missing.csv", fixed = TRUE)
 })
 

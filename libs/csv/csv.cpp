@@ -11,7 +11,7 @@
 
 #include "csv.hpp"
 
-#include <ibex/core/decimal.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
@@ -112,10 +112,10 @@ auto try_make_chunked_csv_source(const CsvReadArgs& read)
     const auto& hint = read.options.schema;
     std::vector<std::string> col_names;
     std::vector<csv_detail::CsvColumnKind> col_kinds;
-    std::vector<ibex::DecimalType> col_decimals;
+    std::vector<ibex::ColumnMeta> col_metas;
     col_names.reserve(hint.entries.size());
     col_kinds.reserve(hint.entries.size());
-    col_decimals.reserve(hint.entries.size());
+    col_metas.reserve(hint.entries.size());
     for (std::size_t i = 0; i < hint.entries.size(); ++i) {
         const auto& entry = hint.entries[i];
         if (entry.kind == csv_detail::CsvColumnKind::Infer) {
@@ -123,12 +123,12 @@ auto try_make_chunked_csv_source(const CsvReadArgs& read)
         }
         col_names.push_back(entry.name.value_or("col" + std::to_string(i + 1)));
         col_kinds.push_back(entry.kind);
-        col_decimals.push_back(entry.decimal);
+        col_metas.push_back(entry.meta);
     }
     try {
         auto op = std::make_unique<csv_detail::ChunkedCsvSourceOperator>(
             read.path, std::move(col_names), std::move(col_kinds), read.options.delimiter,
-            kChunkedCsvRowsPerChunk, std::move(col_decimals));
+            kChunkedCsvRowsPerChunk, std::move(col_metas));
         return std::expected<ibex::runtime::OperatorPtr, std::string>{std::move(op)};
     } catch (const std::exception& e) {
         return std::expected<ibex::runtime::OperatorPtr, std::string>{

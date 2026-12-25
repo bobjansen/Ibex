@@ -8,6 +8,8 @@
 // read, and a never-read column is never checked).
 
 #include <ibex/core/column.hpp>
+#include <ibex/core/time.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/repl/repl.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -26,6 +28,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <variant>
 
 namespace {
 
@@ -67,6 +70,13 @@ void require_same(const ibex::runtime::Table& expected, const ibex::runtime::Tab
     const auto mismatch = ibex::runtime::compare_tables(expected, actual);
     INFO((mismatch ? mismatch->message() : std::string{}));
     REQUIRE_FALSE(mismatch.has_value());
+    // Not part of that comparison: the zone of a timestamp column.
+    const auto zone = [](const ibex::runtime::ColumnEntry& entry) {
+        return std::visit([](const auto& column) { return column.meta().zone; }, *entry.column);
+    };
+    for (std::size_t c = 0; c < expected.columns.size(); ++c) {
+        CHECK(zone(expected.columns[c]) == zone(actual.columns[c]));
+    }
 }
 
 void set_env(const char* name, const char* value) {
@@ -116,7 +126,7 @@ auto mixed_file(std::size_t rows, bool embedded_newlines, bool quotes = true) ->
 }
 
 constexpr const char* kMixedSchema =
-    "k:cat,v:int,d:double,s:str,day:date,amount:decimal(12,2),at:timestamp";
+    "k:cat,v:int,d:double,s:str,day:date,amount:decimal(12,2),at:timestamp(America/New_York)";
 
 }  // namespace
 
@@ -132,6 +142,8 @@ TEST_CASE("lazy csv::read equals the eager read on every column", "[csv][lazy]")
         REQUIRE(lazy.has_value());
         REQUIRE(lazy.value() != nullptr);
         const auto eager = detail::read_csv_with_options(path.string(), options);
+        CHECK(std::get<ibex::Column<ibex::Timestamp>>(*eager.find("at")).meta().zone ==
+              ibex::intern_zone("America/New_York"));
         CHECK(lazy.value()->rows() == eager.rows());
         for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
             auto table = lazy.value()->materialize(exec_with(threads));
@@ -167,8 +179,8 @@ TEST_CASE("lazy csv::read without a header uses the eager column names", "[csv][
     content.erase(0, content.find('\n') + 1);
     const auto path = temp_path("ibex_lazy_noheader.csv");
     write_file(path, content);
-    const auto options =
-        options_for({"NA"}, false, "cat,int,double,str,date,decimal(12,2),timestamp");
+    const auto options = options_for(
+        {"NA"}, false, "cat,int,double,str,date,decimal(12,2),timestamp(America/New_York)");
     auto lazy = detail::csv_lazy_read(path.string(), options);
     REQUIRE(lazy.has_value());
     REQUIRE(lazy.value() != nullptr);

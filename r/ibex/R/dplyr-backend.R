@@ -287,8 +287,9 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #'
 #' `ibex_read_csv()` reads the whole file at once, and its rows stay in Ibex. Numbers
 #' are recognised; dates and timestamps need `col_types`, or they are read as
-#' text. A timestamp looks like `2026-01-05 09:30:00`, and is UTC unless it ends in
-#' an offset such as `+01:00`.
+#' text. A timestamp looks like `2026-01-05 09:30:00`. A CSV file cannot say which
+#' time zone such times are in, so name it with `tz` if it is not UTC. A timestamp
+#' that ends in `Z` or an offset such as `+01:00` needs no such help.
 #'
 #' @param path A local path.
 #' @param delim The character between fields.
@@ -299,6 +300,12 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #'   `"date"`, `"timestamp"` or `"decimal(p,s)"`. With names, each is the type of the column of
 #'   that name. Without, they go by position. Other columns are inferred.
 #' @param na The texts read as `NA`. `""` is an empty field.
+#' @param tz The time zone of the timestamps in the file, such as
+#'   `"America/New_York"`, as in `data.table::fread()`. The columns also carry this
+#'   zone afterwards, so that days begin at its midnight. It applies to the columns
+#'   `col_types` calls `"timestamp"`; to give one column another zone, write its type
+#'   as `"timestamp(Europe/London)"`. A time the clocks skipped is an error, and one
+#'   they repeated is the earlier of the two.
 #' @param session A persistent Ibex session. Defaults to the shared session
 #'   returned by [ibex_default_session()].
 #' @param name An optional display name used when printing the lazy table.
@@ -319,7 +326,7 @@ ibex_read_parquet <- function(path, session = ibex_default_session(), name = NUL
 #' @rdname ibex_read_parquet
 #' @export
 ibex_read_csv <- function(path, delim = ",", col_names = TRUE, col_types = NULL, na = c("", "NA"),
-                          session = ibex_default_session(), name = NULL,
+                          tz = "UTC", session = ibex_default_session(), name = NULL,
                           fallback = c("warn", "error", "collect")) {
     file <- ibex_file_path(path)
     if (!is.character(delim) || length(delim) != 1L || is.na(delim) || nchar(delim, "bytes") != 1L) {
@@ -337,13 +344,19 @@ ibex_read_csv <- function(path, delim = ",", col_names = TRUE, col_types = NULL,
         ", nulls = [", paste(vapply(na, ibex_quote_string, character(1)), collapse = ", "), "]",
         ", delimiter = ", ibex_quote_string(delim),
         ", has_header = ", if (col_names) "true" else "false",
-        ", schema = ", ibex_quote_string(ibex_csv_schema(col_types)), "))"
+        ", schema = ", ibex_quote_string(ibex_csv_schema(col_types, tz)), "))"
     )
     ibex_file_tbl(session, "csv", 'import "csv";', call, name %||% path, match.arg(fallback))
 }
 
-# The `schema` argument of csv::read() for `col_types`.
-ibex_csv_schema <- function(col_types) {
+# The `schema` argument of csv::read() for `col_types`, with the timestamps in `tz`.
+ibex_csv_schema <- function(col_types, tz) {
+    if (!is.character(tz) || length(tz) != 1L || is.na(tz) || !nzchar(tz)) {
+        rlang::abort("`tz` must be the name of a time zone, such as \"America/New_York\".")
+    }
+    if (!identical(tz, "UTC") && !any(trimws(col_types) == "timestamp")) {
+        rlang::abort("`tz` applies to the columns that `col_types` calls \"timestamp\", and there are none.")
+    }
     if (is.null(col_types)) return("")
     columns <- names(col_types)
     if (!is.character(col_types) || anyNA(col_types) || !all(nzchar(col_types)) ||
@@ -352,6 +365,9 @@ ibex_csv_schema <- function(col_types) {
     }
     if (any(grepl("[,:]", columns))) {
         rlang::abort("`col_types` cannot name a column with a comma or colon in its name. Give the types by position.")
+    }
+    if (!identical(tz, "UTC")) {
+        col_types[trimws(col_types) == "timestamp"] <- paste0("timestamp(", tz, ")")
     }
     paste(c(if (!is.null(columns)) paste0(columns, ":", col_types) else col_types), collapse = ",")
 }

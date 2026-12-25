@@ -203,6 +203,34 @@ test_that("ibex_read_parquet() knows from the footer which columns have missing 
     expect_identical(dplyr::collect(lazy), dplyr::mutate(data, s = factor(s)))
 })
 
+test_that("timestamps from Parquet keep the time zone of the file", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("parquet", .Platform$dynlib.ext)))),
+                "Parquet plugin not on the plugin path")
+    skip_if_not_installed("arrow")
+    session <- create_session(plugin_paths = paths)
+    path <- tempfile(fileext = ".parquet")
+    out <- tempfile(fileext = ".parquet")
+    on.exit(unlink(c(path, out)))
+    # The first zone Ibex itself meets differs from the first one in the file.
+    ibex_tbl(data.frame(z = as.POSIXct("2026-01-05", tz = "Asia/Kolkata")), session = session)
+    at <- as.POSIXct("2026-01-05 22:30:00", tz = "America/New_York") + c(0, 3600, 7200)
+    data <- tibble::tibble(ny = at, tk = as.POSIXct(at, tz = "Asia/Tokyo"), utc = as.POSIXct(at, tz = "UTC"),
+                           x = c(1, 2, 4))
+    arrow::write_parquet(data, path)
+    lazy <- ibex_read_parquet(path, session = session, fallback = "error")
+    expect_identical(dplyr::collect(lazy), data)
+    expect_identical(dplyr::collect(dplyr::filter(lazy, x > 1)), dplyr::filter(data, x > 1))
+    # New York's day ends after the second row; in UTC all three share a day.
+    expect_identical(dplyr::collect(dplyr::summarise(lazy, x = sum(x), .by = ny)), data[c("ny", "x")])
+    days <- session_eval(session, paste0("as_timeframe(", lazy$source, ', "ny")[resample 1d, select { x = sum(x) }];'))
+    expect_equal(as.data.frame(days)$x, c(3, 4))
+    # And back into a file.
+    session_eval(session, 'import "parquet";')
+    invisible(session_eval(session, sprintf('parquet::write(%s, "%s");', lazy$source, out)))
+    expect_identical(attr(arrow::read_parquet(out)$ny, "tzone"), "America/New_York")
+})
+
 # With every worker of the pool decoding a part of the file, each asks the pool
 # for more. In a process of its own, because it hangs if that goes wrong.
 test_that("a Parquet file of many row groups is read on several cores", {

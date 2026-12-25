@@ -283,7 +283,7 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #'
 #' `ibex_read_parquet()` reads nothing but the file's description at first. When the
 #' plan runs, it reads the columns the plan uses, and skips rows a filter rules
-#' out where it can. Timestamps arrive in UTC, whatever zone the file names.
+#' out where it can. Timestamps keep the time zone the file names.
 #'
 #' `ibex_read_csv()` reads the whole file at once, and its rows stay in Ibex. Numbers
 #' are recognised; dates need `col_types`, and timestamps are read as text.

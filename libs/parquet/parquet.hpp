@@ -681,6 +681,17 @@ inline auto timestamp_to_nanoseconds(const arrow::DataType& type) {
     };
 }
 
+/// The zone an Arrow timestamp type names, as metadata for the column read from
+/// it. UTC is what a column without a zone means, so it is left unsaid.
+inline auto timestamp_meta(const arrow::DataType& type) -> ibex::ColumnMeta {
+    ibex::ColumnMeta meta;
+    const auto& zone = static_cast<const arrow::TimestampType&>(type).timezone();
+    if (!zone.empty() && zone != "UTC") {
+        meta.zone = ibex::intern_zone(zone);
+    }
+    return meta;
+}
+
 inline void append_timestamp_column(const std::shared_ptr<arrow::ChunkedArray>& chunked,
                                     const std::shared_ptr<arrow::DataType>& type,
                                     std::vector<ibex::Timestamp>& out) {
@@ -871,7 +882,9 @@ inline void populate_from_arrow_table(const std::shared_ptr<arrow::Table>& table
                 std::vector<ibex::Timestamp> values;
                 values.reserve(static_cast<std::size_t>(col->length()));
                 append_timestamp_column(col, col->type(), values);
-                emit(ibex::Column<ibex::Timestamp>{std::move(values)});
+                ibex::Column<ibex::Timestamp> stamps{std::move(values)};
+                stamps.set_meta(timestamp_meta(*col->type()));
+                emit(std::move(stamps));
                 break;
             }
             case arrow::Type::DECIMAL32:
@@ -927,9 +940,12 @@ inline auto schema_table_from_arrow(const arrow::Schema& schema) -> ibex::runtim
             case arrow::Type::DATE64:
                 out.add_column(field->name(), ibex::Column<ibex::Date>{});
                 break;
-            case arrow::Type::TIMESTAMP:
-                out.add_column(field->name(), ibex::Column<ibex::Timestamp>{});
+            case arrow::Type::TIMESTAMP: {
+                ibex::Column<ibex::Timestamp> stamps;
+                stamps.set_meta(timestamp_meta(*field->type()));
+                out.add_column(field->name(), std::move(stamps));
                 break;
+            }
             case arrow::Type::DECIMAL32:
             case arrow::Type::DECIMAL64:
             case arrow::Type::DECIMAL128:
@@ -2771,6 +2787,8 @@ inline auto plan_sharded_column(parquet::arrow::FileReader& reader, const arrow:
             planned.decode_range = sharded_numeric<parquet::Int64Type, ibex::Timestamp, false>(
                 planned.entry, leaf_index, selection, output_rows,
                 timestamp_to_nanoseconds(*field.type()));
+            std::get<ibex::Column<ibex::Timestamp>>(*planned.entry.column)
+                .set_meta(timestamp_meta(*field.type()));
             break;
         }
         case arrow::Type::DICTIONARY:
@@ -2949,6 +2967,7 @@ inline auto direct_column(parquet::arrow::FileReader& reader, const arrow::Field
         }
         case arrow::Type::TIMESTAMP: {
             ibex::Column<ibex::Timestamp> out;
+            out.set_meta(timestamp_meta(*field.type()));
             out.reserve(output_rows);
 
             const auto physical =

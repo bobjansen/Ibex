@@ -6,6 +6,7 @@
 // `locate_zone` lives here, and it is used under `IBEX_HAS_STD_CHRONO_TIME_ZONES`.
 // A tool that prunes includes cannot see into a disabled branch, so this one has
 // to survive an include-what-you-use pass run with the macro off.
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -32,8 +33,6 @@
 
 namespace ibex {
 
-namespace {
-
 /// Names live in a `deque` because its references are stable across growth:
 /// `zone_name` hands out a reference that must outlive later interning.
 struct ZoneTable {
@@ -42,12 +41,28 @@ struct ZoneTable {
     robin_hood::unordered_map<std::string, ZoneId> ids;
 };
 
+namespace {
+
+/// The table this module reads and writes: its own, or in a plugin the host's.
+auto table_slot() -> std::atomic<ZoneTable*>& {
+    static ZoneTable own;
+    static std::atomic<ZoneTable*> slot{&own};
+    return slot;
+}
+
 auto table() -> ZoneTable& {
-    static ZoneTable instance;
-    return instance;
+    return *table_slot().load(std::memory_order_acquire);
 }
 
 }  // namespace
+
+auto zone_table() noexcept -> ZoneTable* {
+    return &table();
+}
+
+void bind_zone_table(ZoneTable* host) noexcept {
+    table_slot().store(host, std::memory_order_release);
+}
 
 auto intern_zone(std::string_view name) -> ZoneId {
     auto& t = table();

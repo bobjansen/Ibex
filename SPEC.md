@@ -4733,7 +4733,8 @@ row-local filter sits directly above a source that is scanned once, predicate
 columns are decoded first and the surviving row indices are passed into the
 row-group decoder for late materialization of the remaining columns. The
 Parquet decoder appends directly to Ibex columns without constructing an
-intermediate Arrow table. Repeated scans of the same binding conservatively
+intermediate Arrow table. A timestamp column keeps the time zone the file names
+(section 2.4). Repeated scans of the same binding conservatively
 fall back to unfiltered projection pushdown, and the ordinary Filter node is
 retained so these optimizations do not change query semantics.
 

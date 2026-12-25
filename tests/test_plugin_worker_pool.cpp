@@ -4,6 +4,7 @@
 // A plugin has its own copy of the runtime, so it has to be told about the
 // host's worker pool and which threads belong to it.
 
+#include <ibex/core/time_zone.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/worker_pool.hpp>
@@ -74,4 +75,17 @@ TEST_CASE("a plugin can fan out from every pool worker at once", "[worker_pool][
                 })
         .wait();
     CHECK(ran == expected);
+}
+
+TEST_CASE("a time zone a plugin names is the same zone in the host", "[timezone][plugin]") {
+    // One the plugin does not know about, so that the two tables would differ.
+    const auto ours = intern_zone("Test/Host");
+    runtime::ExternRegistry registry;
+    load_plugin(registry);
+    const auto* const zone_id = registry.find("test::zone_id");
+    REQUIRE(zone_id != nullptr);
+    const auto id = static_cast<ZoneId>(call<std::int64_t>(*zone_id));
+    CHECK(id != ours);
+    CHECK(zone_name(id) == "Test/Plugin");
+    CHECK(zone_name(ours) == "Test/Host");
 }

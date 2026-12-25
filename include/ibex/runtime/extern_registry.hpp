@@ -605,13 +605,14 @@ class ExternRegistry {
    private:
     /// Every `register_*` runs in the module that registers: in a plugin, it
     /// points the plugin's interrupt checks at the host's Ctrl+C flag, its
-    /// warnings at the host's sink, and its worker pool at the host's pool,
-    /// which the plugin's own copies never see (see interrupt.hpp,
-    /// warnings.hpp and worker_pool.hpp).
+    /// warnings at the host's sink, its worker pool at the host's pool, and its
+    /// time zone names at the host's table, which the plugin's own copies never
+    /// see (see interrupt.hpp, warnings.hpp, worker_pool.hpp and time_zone.hpp).
     void use_host_runtime_state() const noexcept {
         bind_interrupt_flag(host_interrupt_flag_);
         bind_warning_sink(host_warning_sink_);
         bind_worker_pool(host_worker_pool_);
+        bind_zone_table(host_zone_table_);
     }
 
     robin_hood::unordered_map<std::string, ExternFunction> registry_;
@@ -622,6 +623,7 @@ class ExternRegistry {
     std::atomic<bool>* host_interrupt_flag_ = interrupt_flag_address();
     std::atomic<WarningSink>* host_warning_sink_ = warning_sink_address();
     const WorkerPoolHost* host_worker_pool_ = worker_pool_host();
+    ZoneTable* host_zone_table_ = zone_table();
     std::vector<std::function<void()>> shutdown_hooks_;
 };
 

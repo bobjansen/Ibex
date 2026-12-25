@@ -35,6 +35,13 @@ enum class ZoneId : std::uint16_t;
 /// The name behind an id. The reference is stable for the process lifetime.
 [[nodiscard]] auto zone_name(ZoneId id) -> const std::string&;
 
+/// The table behind `intern_zone` and `zone_name`. A plugin links its own copy of
+/// the runtime, so it is pointed at the host's table when it registers. Without
+/// that, an id from one of them would name another zone, or none, in the other.
+struct ZoneTable;
+[[nodiscard]] auto zone_table() noexcept -> ZoneTable*;
+void bind_zone_table(ZoneTable* host) noexcept;
+
 /// Whether `name` is available in the host's IANA time-zone database.
 [[nodiscard]] auto is_known_zone(std::string_view name) -> bool;
 

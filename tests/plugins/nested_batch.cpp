@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
-// A plugin whose function fans out over the process pool, as the Parquet
-// reader does. test_plugin_worker_pool.cpp calls it from the pool's workers.
+// A plugin that uses what it must share with its host: it fans out over the
+// process pool and names a time zone, as the Parquet reader does.
+// test_plugin_worker_pool.cpp calls it.
 
 #include <ibex/core/scalar_value.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
@@ -30,5 +32,11 @@ extern "C" IBEX_PLUGIN_EXPORT void ibex_register(ibex::runtime::ExternRegistry* 
         "test::on_worker", ibex::ScalarKind::Bool,
         [](const ibex::runtime::ExternArgs&) -> std::expected<ExternValue, std::string> {
             return ExternValue{ScalarValue{ibex::runtime::on_worker_pool_thread()}};
+        });
+    registry->register_scalar(
+        "test::zone_id", ibex::ScalarKind::Int,
+        [](const ibex::runtime::ExternArgs&) -> std::expected<ExternValue, std::string> {
+            const auto id = ibex::intern_zone("Test/Plugin");
+            return ExternValue{ScalarValue{static_cast<std::int64_t>(id)}};
         });
 }

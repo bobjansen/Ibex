@@ -2553,8 +2553,10 @@ class Lowerer {
                     }
                     // Not a table expression — check whether it's a scalar call
                     // (e.g. ws::listen(8765)) used purely for its side effect.
+                    // A rejected built-in table call is not one: its error stands.
                     if (const auto* call = std::get_if<CallExpr>(&expr_stmt.expr->node);
-                        call != nullptr && !table_externs_.contains(call->callee) &&
+                        call != nullptr && !is_builtin_table_call(call->callee) &&
+                        !table_externs_.contains(call->callee) &&
                         (!functions_.contains(call->callee) ||
                          (functions_.at(call->callee)->return_type.kind != Type::Kind::DataFrame &&
                           functions_.at(call->callee)->return_type.kind !=
@@ -2997,6 +2999,7 @@ class Lowerer {
         return builder_.construct(std::move(construct_cols));
     }
 
+    /// The names answered here are `is_builtin_table_call`'s.
     auto lower_table_call(const CallExpr& call) -> LowerResult {
         if (call.callee == "collect") {
             // Materialize at will. As a value it is its argument; what it

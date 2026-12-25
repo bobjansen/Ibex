@@ -211,6 +211,13 @@ using FunctionLookup = std::function<const FunctionDecl*(std::string_view)>;
 [[nodiscard]] auto table_function_needs_statements(const FunctionDecl& fn,
                                                    const FunctionLookup& lookup) -> bool;
 
+/// Whether `callee` is a built-in call that gives a table. One that does not
+/// lower is an error to report, never a scalar or side-effect call to try next.
+[[nodiscard]] inline auto is_builtin_table_call(std::string_view callee) -> bool {
+    return callee == "collect" || callee == "matmul" || callee == "as_timeframe" ||
+           callee == "rbind" || callee == "columns";
+}
+
 [[nodiscard]] auto lower(const Program& program) -> LowerResult;
 
 /// Lower a complete script while preserving table-consuming extern calls as

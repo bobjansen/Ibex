@@ -395,7 +395,8 @@ struct ScalarBindingSet {
         }
         if (const auto* call = std::get_if<CallExpr>(&value.node);
             call != nullptr &&
-            (scalar_externs.contains(call->callee) || lower_ctx.functions.contains(call->callee) ||
+            (is_builtin_table_call(call->callee) || scalar_externs.contains(call->callee) ||
+             lower_ctx.functions.contains(call->callee) ||
              lower_ctx.table_externs.contains(call->callee) ||
              lower_ctx.sink_externs.contains(call->callee) ||
              ir::is_model_table_accessor(call->callee) ||
@@ -536,10 +537,12 @@ struct ScalarBindingSet {
 
         // A call to a table function is a table let whose lowering failed, not
         // a scalar: report why it could not be lowered.
-        if (const auto* call = std::get_if<CallExpr>(&let_stmt->value->node);
-            call != nullptr && lower_ctx.functions.contains(call->callee)) {
-            const auto kind = lower_ctx.functions.at(call->callee)->return_type.kind;
-            if (kind == Type::Kind::DataFrame || kind == Type::Kind::TimeFrame) {
+        if (const auto* call = std::get_if<CallExpr>(&let_stmt->value->node); call != nullptr) {
+            const auto fn = lower_ctx.functions.find(call->callee);
+            const auto kind =
+                fn != lower_ctx.functions.end() ? fn->second->return_type.kind : Type::Kind::Scalar;
+            if (kind == Type::Kind::DataFrame || kind == Type::Kind::TimeFrame ||
+                is_builtin_table_call(call->callee)) {
                 return std::unexpected("let '" + let_stmt->name +
                                        "': " + table_result.error().message);
             }

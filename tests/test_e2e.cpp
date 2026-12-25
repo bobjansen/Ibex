@@ -11,6 +11,7 @@
 #include <ibex/format.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
+#include <ibex/parser/scalar_bindings.hpp>
 #include <ibex/repl/repl.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
@@ -3577,6 +3578,35 @@ TEST_CASE("E2E: a grouped windowed update writes back overwritten columns",
         // Per group: first row is its own mean, second is the mean of both.
         CHECK(col_dbl(out, "p") == std::vector<double>{1.0, 1.5, 3.0, 3.5});
     }
+}
+
+TEST_CASE("E2E: a rejected built-in table call is an error, not a side-effect call",
+          "[e2e][lower]") {
+    const auto error_of = [](const std::string& call) {
+        auto parsed = parser::parse("let d = Table(2)[update { x = seq(0) }];\n" + call + ";");
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        INFO(call);
+        REQUIRE_FALSE(lowered.has_value());
+        return lowered.error().message;
+    };
+    CHECK(error_of("as_timeframe(d)") == "as_timeframe expects 2 arguments");
+    CHECK(error_of("rbind(d)") == "rbind expects at least 2 table arguments");
+    CHECK(error_of("columns(d, d)") == "columns expects exactly 1 argument");
+    CHECK(error_of("matmul(d)") == "matmul expects exactly 2 arguments");
+    CHECK(error_of("collect(d, d)") == "collect expects exactly 1 argument");
+
+    // Nor is it a scalar to a script or to the compiler.
+    auto statement = parser::parse("let d = Table(2);\nrbind(d);");
+    REQUIRE(statement.has_value());
+    auto bindings = parser::collect_scalar_binding_set(*statement);
+    REQUIRE(bindings.has_value());
+    CHECK(bindings->statements.empty());
+    auto let = parser::parse("let d = Table(2);\nlet x = rbind(d);\nx;");
+    REQUIRE(let.has_value());
+    auto rejected = parser::collect_scalar_binding_set(*let);
+    REQUIRE_FALSE(rejected.has_value());
+    CHECK(rejected.error() == "let 'x': rbind expects at least 2 table arguments");
 }
 
 // `grouped_by` is a hazard flag: it records that adjacent rows may belong to

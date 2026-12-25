@@ -180,6 +180,8 @@ auto parse_date_days(double days, const std::string& context)
     return ibex::Date{static_cast<std::int32_t>(std::llround(days))};
 }
 
+constexpr std::int64_t kNanosPerSecond = 1'000'000'000;
+
 auto parse_timestamp_seconds(double seconds, const std::string& context)
     -> std::expected<ibex::Timestamp, std::string> {
     if (ISNA(seconds)) {
@@ -193,7 +195,11 @@ auto parse_timestamp_seconds(double seconds, const std::string& context)
         nanos > static_cast<long double>(std::numeric_limits<std::int64_t>::max())) {
         return std::unexpected(context + " is out of range for Ibex Timestamp");
     }
-    return ibex::Timestamp{static_cast<std::int64_t>(std::llround(nanos))};
+    // The whole seconds go apart: a `long double` is only a double on some
+    // platforms, which does not hold the nanoseconds of a present-day time.
+    const double whole = std::trunc(seconds);
+    return ibex::Timestamp{(static_cast<std::int64_t>(whole) * kNanosPerSecond) +
+                           std::llround((seconds - whole) * 1e9)};
 }
 
 auto build_scalar_from_r(SEXP value, const std::string& name)
@@ -303,7 +309,7 @@ auto build_column_with_validity(R_xlen_t size, PushFn&& push)
                                : std::nullopt};
 }
 
-/// How the rows of a character vector are divided over the worker pool.
+/// How the rows of an R vector are divided over the worker pool.
 struct RowRanges {
     std::size_t rows = 0;
     std::size_t count = 1;
@@ -312,7 +318,7 @@ struct RowRanges {
     /// `body(range, begin, end)` for every range. Ranges start at a multiple of
     /// 64 rows, so that two of them never write to one validity word.
     ///
-    /// A body reads R strings from a pool thread. That is safe for `CHAR` and
+    /// A body may read R strings from a pool thread. That is safe for `CHAR` and
     /// `LENGTH` of the elements of a plain vector, which only read memory, while
     /// this thread waits and so cannot collect. Nothing else in R's API is.
     template <typename Body>
@@ -604,7 +610,7 @@ auto build_column_from_r_vector(const std::string& name, SEXP column_sexp, bool 
                 if (value > -kWholeLimit && value < kWholeLimit) {
                     const auto whole = static_cast<std::int64_t>(value);
                     if (static_cast<double>(whole) == value) {
-                        return std::pair{ibex::Timestamp{whole * 1'000'000'000}, true};
+                        return std::pair{ibex::Timestamp{whole * kNanosPerSecond}, true};
                     }
                 }
                 auto ts = parse_timestamp_seconds(value, context);
@@ -1207,11 +1213,52 @@ auto dictionary_factor(const ArrowArray& codes, const ArrowSchema& schema) -> SE
     return out;
 }
 
+/// Converts a nanosecond timestamp column to a POSIXct vector. Returns
+/// `R_NilValue` for any other type of column.
+///
+/// Each value is rounded to the nearest double, so a time that came from R goes
+/// back unchanged. We don't leave this to nanoarrow because it multiplies the
+/// nanoseconds by 1e-9, and the rounding error in that changes about one in six
+/// whole-second times.
+auto timestamp_posixct(const ArrowArray& column, const ArrowSchema& schema) -> SEXP {
+    constexpr std::string_view kNanoseconds = "tsn:";
+    const std::string_view format = schema.format;
+    if (!format.starts_with(kNanoseconds)) {
+        return R_NilValue;
+    }
+    SEXP out = PROTECT(Rf_allocVector(REALSXP, column.length));
+    if (column.length > 0) {
+        double* const seconds = REAL(out);
+        const double missing = NA_REAL;
+        const auto* const nanos = static_cast<const int64_t*>(column.buffers[1]) + column.offset;
+        split_rows(static_cast<std::size_t>(column.length))
+            .run([&](std::size_t /*range*/, std::size_t begin, std::size_t end) {
+                for (std::size_t i = begin; i < end; ++i) {
+                    const int64_t whole = nanos[i] / kNanosPerSecond;
+                    const int64_t rest = nanos[i] % kNanosPerSecond;
+                    seconds[i] =
+                        is_null_at(column, static_cast<int64_t>(i))
+                            ? missing
+                            : static_cast<double>(whole) + (static_cast<double>(rest) / 1e9);
+                }
+            });
+    }
+    SEXP posixct = PROTECT(Rf_allocVector(STRSXP, 2));
+    SET_STRING_ELT(posixct, 0, Rf_mkChar("POSIXct"));
+    SET_STRING_ELT(posixct, 1, Rf_mkChar("POSIXt"));
+    Rf_setAttrib(out, R_ClassSymbol, posixct);
+    const char* const zone = schema.format + kNanoseconds.size();
+    SEXP tzone = PROTECT(Rf_mkString(*zone == '\0' ? "UTC" : zone));
+    Rf_setAttrib(out, Rf_install("tzone"), tzone);
+    UNPROTECT(3);
+    return out;
+}
+
 }  // namespace
 
 /// What R needs to know of a result's columns, asked once for all of them:
-/// `list(dictionary =, int64 =, factors =)`. `factors` holds a factor for each
-/// dictionary column it can be made for, and NULL otherwise.
+/// `list(dictionary =, int64 =, converted =)`. `converted` holds the R vector of
+/// each dictionary and timestamp column it can be made for, and NULL otherwise.
 extern "C" SEXP ibex_c_result_columns(SEXP array_sexp, SEXP schema_sexp) {
     const auto* array = static_cast<const ArrowArray*>(R_ExternalPtrAddr(array_sexp));
     const auto* schema = static_cast<const ArrowSchema*>(R_ExternalPtrAddr(schema_sexp));
@@ -1222,25 +1269,28 @@ extern "C" SEXP ibex_c_result_columns(SEXP array_sexp, SEXP schema_sexp) {
     const auto count = static_cast<R_xlen_t>(schema->n_children);
     SEXP dictionary = PROTECT(Rf_allocVector(LGLSXP, count));
     SEXP int64 = PROTECT(Rf_allocVector(LGLSXP, count));
-    SEXP factors = PROTECT(Rf_allocVector(VECSXP, count));
+    SEXP converted = PROTECT(Rf_allocVector(VECSXP, count));
     for (R_xlen_t i = 0; i < count; ++i) {
         const ArrowSchema& column = *schema->children[i];
         const bool encoded = column.dictionary != nullptr;
         LOGICAL(dictionary)[i] = encoded ? TRUE : FALSE;
         // Timestamps are int64 too but spell themselves differently.
         LOGICAL(int64)[i] = std::string_view(column.format) == "l" ? TRUE : FALSE;
-        if (encoded && array->offset == 0) {
-            SET_VECTOR_ELT(factors, i, dictionary_factor(*array->children[i], column));
+        if (array->offset == 0) {
+            const ArrowArray& values = *array->children[i];
+            SET_VECTOR_ELT(
+                converted, i,
+                encoded ? dictionary_factor(values, column) : timestamp_posixct(values, column));
         }
     }
     SEXP out = PROTECT(Rf_allocVector(VECSXP, 3));
     SEXP names = PROTECT(Rf_allocVector(STRSXP, 3));
     SET_VECTOR_ELT(out, 0, dictionary);
     SET_VECTOR_ELT(out, 1, int64);
-    SET_VECTOR_ELT(out, 2, factors);
+    SET_VECTOR_ELT(out, 2, converted);
     SET_STRING_ELT(names, 0, Rf_mkChar("dictionary"));
     SET_STRING_ELT(names, 1, Rf_mkChar("int64"));
-    SET_STRING_ELT(names, 2, Rf_mkChar("factors"));
+    SET_STRING_ELT(names, 2, Rf_mkChar("converted"));
     Rf_setAttrib(out, R_NamesSymbol, names);
     UNPROTECT(5);
     return out;

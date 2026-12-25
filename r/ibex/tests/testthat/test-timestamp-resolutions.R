@@ -101,6 +101,27 @@ test_that("a zoned index resamples on local days, not UTC days", {
     expect_equal(nrow(local), 365L)
 })
 
+test_that("a POSIXct comes back as the double it was", {
+    # 1e-9 is not a double, so scaling nanoseconds by it misses many of these.
+    # Long enough to be converted in parallel.
+    n <- 80000
+    whole <- seq(-2e9, 4e9, length.out = n) %/% 1
+    for (seconds in list(whole, round(whole + (seq_len(n) %% 1009) / 1009, 3),
+                         round(whole + (seq_len(n) %% 1009) / 1009, 6))) {
+        seconds[c(2, 40001, n)] <- NA
+        df <- data.frame(k = seq_len(n) + 0, t = as.POSIXct(seconds, tz = "Europe/Berlin"))
+        expect_no_warning(out <- eval_ibex("src;", tables = list(src = df)))
+        expect_identical(out, df)
+        out <- eval_ibex("src[filter k > 40000.0];", tables = list(src = df))
+        expect_identical(out$t, df$t[-seq_len(40000)])
+    }
+
+    one <- as.POSIXct(1000000007, tz = "UTC")
+    expect_identical(eval_ibex("x;", scalars = list(x = one)), one)
+    expect_identical(eval_ibex("src[update { u = x }];", tables = list(src = data.frame(k = 1)),
+                               scalars = list(x = one))$u, one)
+})
+
 test_that("a data.frame POSIXct keeps its zone", {
     zone <- "America/New_York"
     df <- data.frame(t = as.POSIXct(c("2013-01-01 23:30:00", NA), tz = zone), v = 1:2)

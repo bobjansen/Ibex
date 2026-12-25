@@ -118,18 +118,20 @@ as_ibex_result <- function(payload, format) {
 # the dictionary is large: a column of 10M distinct values took 7.5s, against
 # 1.5s to convert the same dictionary as plain character. So assemble each
 # factor from its parts: the codes as integers, the dictionary as character.
-# `ibex_c_result_columns()` does that for the codes and text Ibex exports.
-# Every other column keeps the conversion `as.data.frame()` would have chosen.
+# `ibex_c_result_columns()` does that for the codes and text Ibex exports. It
+# converts timestamps too, which nanoarrow rounds in the last digit. Every
+# other column keeps the conversion `as.data.frame()` would have chosen.
 convert_ibex_array <- function(array, schema, known) {
-    if (!any(known$dictionary) || array$offset != 0L) {
+    native <- !vapply(known$converted, is.null, logical(1))
+    if (!any(known$dictionary | native) || array$offset != 0L) {
         return(as.data.frame(array))
     }
 
     types <- schema$children
     children <- array$children
     columns <- lapply(seq_along(types), function(i) {
-        if (!is.null(known$factors[[i]])) {
-            known$factors[[i]]
+        if (native[[i]]) {
+            known$converted[[i]]
         } else if (known$dictionary[[i]]) {
             dictionary_to_factor(children[[i]], types[[i]])
         } else {
@@ -166,8 +168,8 @@ dictionary_to_factor <- function(child, child_schema) {
 # data alone: a caller who needs those values intact can reach for bit64 on
 # the way in and knows to do something different on the way out.
 #
-# `int64` says which columns were Int64. Timestamps are not, and nanoarrow
-# already warns for those.
+# `int64` says which columns were Int64. Timestamps are not: a POSIXct holds
+# seconds in a double whoever makes it.
 warn_int64_precision <- function(data, int64) {
     lossy <- int64
     for (i in which(int64)) lossy[[i]] <- .Call(ibex_c_int64_precision_risk, data[[i]])

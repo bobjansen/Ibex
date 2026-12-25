@@ -65,6 +65,7 @@ the same boundary `as.Date.POSIXct` uses, since its own `tz` default is
 `"UTC"`. Passing any other `tz`, a `format`, or a character column is not
 translated, because each would cut days somewhere Ibex's cast does not.
 
+A `POSIXct` value comes back as the number it went in as, to the nanosecond.
 A `POSIXct` column keeps its `tzone`. One without a zone takes the session's,
 which is the zone R prints it in, and a zone name Ibex does not know is read as
 UTC. `resample()` cuts on the calendar of the index's zone, so `resample("1d")`

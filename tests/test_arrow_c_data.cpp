@@ -1327,6 +1327,29 @@ TEST_CASE("Arrow C Data round-trips the group-major claim", "[interop][arrow][pr
     array.release(&array);
 }
 
+TEST_CASE("Arrow C Data checks an ordering claim with NaN above every number",
+          "[interop][arrow][properties]") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto accepts = [](ibex::Column<double> values, bool ascending) {
+        ibex::runtime::Table source;
+        source.add_column("x", std::move(values));
+        source.set_properties(
+            ibex::runtime::TableProperties::sorted_by({{.name = "x", .ascending = ascending}}));
+        ArrowArray array{};
+        ArrowSchema schema{};
+        REQUIRE(ibex::interop::export_table_to_arrow(source, &array, &schema).has_value());
+        const bool accepted = ibex::interop::import_table_from_arrow(array, schema).has_value();
+        schema.release(&schema);
+        array.release(&array);
+        return accepted;
+    };
+    CHECK(accepts({0.0, 1.0, nan, nan}, true));
+    CHECK(accepts({nan, 1.0, 0.0}, false));
+    // Compared with `<` alone, neither neighbour of the NaN is out of order.
+    CHECK_FALSE(accepts({1.0, nan, 0.0}, true));
+    CHECK_FALSE(accepts({0.0, nan, 1.0}, false));
+}
+
 TEST_CASE("Arrow C Data round-trips a shortened ordering", "[interop][arrow][properties]") {
     for (const bool shortened : {true, false}) {
         ibex::runtime::Table source;

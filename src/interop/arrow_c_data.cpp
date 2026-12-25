@@ -10,6 +10,7 @@
 #include <ibex/interop/arrow_c_data.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/row_order.hpp>
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
@@ -269,36 +270,10 @@ auto decode_metadata(const char* metadata)
     return out;
 }
 
-/// Is row `a` of `entry` ordered at-or-before row `b`, treating a null as
-/// greater than every value (Ibex sorts nulls last)?
+/// Is row `a` of `entry` ordered at-or-before row `b`?
 auto row_at_or_before(const runtime::ColumnEntry& entry, std::size_t a, std::size_t b,
                       bool ascending, bool nulls_first) -> bool {
-    const auto is_null = [&](std::size_t row) {
-        return entry.validity.has_value() && !(*entry.validity)[row];
-    };
-    if (is_null(a) || is_null(b)) {
-        // Nulls sort last whichever way the values run, so `desc` does not flip
-        // them — the same rule `order` follows -- or first for `*_nulls_first`.
-        return nulls_first ? is_null(a) : is_null(b);
-    }
-    return std::visit(
-        [&](const auto& col) -> bool {
-            using ColT = std::decay_t<decltype(col)>;
-            if constexpr (std::is_same_v<ColT, Column<Categorical>>) {
-                const std::string_view lhs =
-                    col.dictionary()[static_cast<std::size_t>(col.code_at(a))];
-                const std::string_view rhs =
-                    col.dictionary()[static_cast<std::size_t>(col.code_at(b))];
-                return ascending ? lhs <= rhs : rhs <= lhs;
-            } else if constexpr (std::is_same_v<ColT, Column<Timestamp>>) {
-                return ascending ? col[a].nanos <= col[b].nanos : col[b].nanos <= col[a].nanos;
-            } else if constexpr (std::is_same_v<ColT, Column<Date>>) {
-                return ascending ? col[a].days <= col[b].days : col[b].days <= col[a].days;
-            } else {
-                return ascending ? !(col[b] < col[a]) : !(col[a] < col[b]);
-            }
-        },
-        *entry.column);
+    return runtime::compare_rows(entry, a, entry, b, ascending, nulls_first) <= 0;
 }
 
 /// Check the `ibex.*` claims against the data they describe.

@@ -137,15 +137,7 @@ jobs:
           # The `slow` label is interpreter-codegen parity, about 16 minutes in
           # a sanitized Debug build. The Release leg runs it.
           CTEST_EXCLUDE_LABEL: ${{ matrix.build_type == 'Debug' && '-LE slow' || '' }}
-        run: |
-          # Everything except the known wall-clock-timing flake, fail-fast.
-          ctest --test-dir build --output-on-failure --parallel 4 $CTEST_EXCLUDE_LABEL \
-            -E '^StreamBuffered feeds a TimeBucket stream from a producer thread$'
-          # The StreamBuffered producer-thread test is a timing race, not a logic
-          # bug — retry just it so a transient miss doesn't fail CI.
-          ctest --test-dir build --output-on-failure \
-            -R '^StreamBuffered feeds a TimeBucket stream from a producer thread$' \
-            --repeat until-pass:3
+        run: ctest --test-dir build --output-on-failure --parallel 4 $CTEST_EXCLUDE_LABEL
 
       - name: Upload Polars compatibility report
         if: always() && matrix.build_type == 'Release'
@@ -162,6 +154,7 @@ jobs:
     needs: already-tested
     if: needs.already-tested.outputs.skip != 'true'
     strategy:
+      fail-fast: false
       matrix:
         build_type: [Debug, Release]
     runs-on: windows-latest
@@ -200,11 +193,8 @@ jobs:
       - name: Test
         run: |
           chcp 65001
-          ctest --test-dir build --build-config ${{ matrix.build_type }} --output-on-failure --parallel 4 `
-            -E '^StreamBuffered feeds a TimeBucket stream from a producer thread$'
-          ctest --test-dir build --build-config ${{ matrix.build_type }} --output-on-failure `
-            -R '^StreamBuffered feeds a TimeBucket stream from a producer thread$' `
-            --repeat until-pass:3
+          # The step reports its last command only, so keep ctest last.
+          ctest --test-dir build --build-config ${{ matrix.build_type }} --output-on-failure --parallel 4
 
   # LLVM Clang with -Werror — the regular legs use g++ (Linux), AppleClang
   # (macOS) and MSVC (Windows), so clang-specific -Werror issues used to

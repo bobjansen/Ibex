@@ -1,0 +1,30 @@
+name: Already tested
+
+# Tells the workflow that calls it whether this push to main needs no run: a
+# fast-forward merge puts the very commit on main that its pull request tested.
+# Any other push gives `false`, and so does a lookup that fails.
+on:
+  workflow_call:
+    outputs:
+      skip:
+        value: ${{ jobs.lookup.outputs.skip }}
+
+jobs:
+  lookup:
+    runs-on: ubuntu-24.04
+    outputs:
+      skip: ${{ steps.lookup.outputs.skip }}
+    steps:
+      - id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The calling workflow: owner/repo/.github/workflows/ci.yml@refs/...
+          WORKFLOW: ${{ github.workflow_ref }}
+        run: |
+          skip=false
+          if [ "$GITHUB_EVENT_NAME $GITHUB_REF" = "push refs/heads/main" ]; then
+            file="${WORKFLOW%%@*}"
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/${file##*/}/runs?head_sha=$GITHUB_SHA&event=pull_request&status=success" --jq .total_count) || passed=0
+            if [ "$passed" -gt 0 ]; then skip=true; fi
+          fi
+          echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"

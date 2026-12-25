@@ -19,7 +19,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  already-tested:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/already-tested.yml
+
   macos:
+    needs: already-tested
+    if: needs.already-tested.outputs.skip != 'true'
     uses: ./.github/workflows/macos-tests.yml
     with:
       build_type: Release

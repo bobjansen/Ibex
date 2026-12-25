@@ -21,11 +21,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  already-tested:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/already-tested.yml
+
   # The same plugin, tests and demo on macOS (arm64). No database servers
   # here: the PostgreSQL and MariaDB tests are in adbc.yml's Linux job. This one
   # covers what is platform-specific -- the install script's macOS wheels and
   # tarballs, loading a driver by name, and the plugin as a dylib.
   adbc-macos:
+    needs: already-tested
+    if: needs.already-tested.outputs.skip != 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6

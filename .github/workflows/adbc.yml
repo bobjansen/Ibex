@@ -21,11 +21,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  already-tested:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/already-tested.yml
+
   # The plugin builds its driver manager from the pinned Apache release; the
   # SQLite driver comes from scripts/install_adbc_driver.sh, the pinned and
   # hash-checked route the docs recommend. Builds only the plugin, its
   # integration tests and the demo (the options grammar is covered by ibex_tests).
   adbc-linux:
+    needs: already-tested
+    if: needs.already-tested.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -108,6 +115,8 @@ jobs:
   # HKCU\SOFTWARE\ADBC\Drivers so the smoke test can load it by name. The
   # build is uploaded for trying on a Windows machine without a compiler.
   adbc-windows:
+    needs: already-tested
+    if: needs.already-tested.outputs.skip != 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6

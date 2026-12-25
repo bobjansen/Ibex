@@ -22,6 +22,7 @@
 // make their assignment deterministic and independent of OS thread identity.
 // reseed() resets the calling thread's default stream.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <zorro.hpp>
@@ -55,12 +56,17 @@ class alignas(64) RngStream {
     void reseed(std::uint64_t seed) noexcept;
 
     [[nodiscard]] auto scalar() noexcept -> Xoshiro256pp& { return scalar_; }
-    [[nodiscard]] auto simd() noexcept -> zorro::Rng& { return simd_; }
     [[nodiscard]] auto x4() noexcept -> Xoshiro256pp_x4_portable& { return x4_; }
 
    private:
+    /// Reaches `simd_`; defined in rng.cpp.
+    friend struct RngStreamSimd;
+
     Xoshiro256pp scalar_;
-    zorro::Rng simd_;
+    /// A `zorro::Rng`. Its size follows the instruction set a file is compiled
+    /// for, and a plugin need not share the runtime's, so the type stays inside
+    /// rng.cpp and this is room for the largest one.
+    alignas(64) std::array<std::byte, 512> simd_{};
     Xoshiro256pp_x4_portable x4_;
 };
 
@@ -71,10 +77,6 @@ auto get_rng_stream() noexcept -> RngStream&;
 // ─── Thread-local scalar engine (for std::distribution) ──────────────────────
 
 auto get_rng() noexcept -> Xoshiro256pp&;
-
-// ─── Thread-local SIMD-dispatched engine (for bulk double fills) ─────────────
-
-auto get_rng_simd() noexcept -> zorro::Rng&;
 
 // ─── Thread-local x4 portable engine (for integer fills) ─────────────────────
 

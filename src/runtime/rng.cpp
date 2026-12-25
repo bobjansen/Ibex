@@ -7,8 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <new>
 #include <random>
 #include <thread>
+#include <type_traits>
 
 #include "zorro.hpp"
 
@@ -50,11 +52,28 @@ auto derive_rng_seed(std::uint64_t master_seed, std::uint64_t stream_id) noexcep
     return mix(master_seed ^ mix(stream_id + 0x9E3779B97F4A7C15ULL));
 }
 
-RngStream::RngStream(std::uint64_t seed) noexcept : scalar_{seed}, simd_{seed}, x4_{seed} {}
+struct RngStreamSimd {
+    using Rng = zorro::Rng;
+    static_assert(sizeof(Rng) <= sizeof(RngStream::simd_) && alignof(Rng) <= 64);
+    // The stream is copied as bytes and never destroys the engine.
+    static_assert(std::is_trivially_copyable_v<Rng> && std::is_trivially_destructible_v<Rng>);
+
+    static void seed(RngStream& stream, std::uint64_t seed) noexcept {
+        ::new (stream.simd_.data()) Rng{seed};
+    }
+    static auto get(RngStream& stream) noexcept -> Rng& {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        return *std::launder(reinterpret_cast<Rng*>(stream.simd_.data()));
+    }
+};
+
+RngStream::RngStream(std::uint64_t seed) noexcept : scalar_{seed}, x4_{seed} {
+    RngStreamSimd::seed(*this, seed);
+}
 
 void RngStream::reseed(std::uint64_t seed) noexcept {
     scalar_ = Xoshiro256pp{seed};
-    simd_ = zorro::Rng{seed};
+    RngStreamSimd::seed(*this, seed);
     x4_ = Xoshiro256pp_x4_portable{seed};
 }
 
@@ -68,10 +87,6 @@ auto get_rng_stream() noexcept -> RngStream& {
 
 auto get_rng() noexcept -> Xoshiro256pp& {
     return get_rng_stream().scalar();
-}
-
-auto get_rng_simd() noexcept -> zorro::Rng& {
-    return get_rng_stream().simd();
 }
 
 auto get_rng_x4() noexcept -> Xoshiro256pp_x4_portable& {
@@ -88,7 +103,7 @@ void fill_uniform(double* __restrict out, std::size_t rows, double low, double h
 
 void fill_uniform(RngStream& stream, double* __restrict out, std::size_t rows, double low,
                   double high) noexcept {
-    stream.simd().fill_uniform(out, rows, low, high);
+    RngStreamSimd::get(stream).fill_uniform(out, rows, low, high);
 }
 
 void fill_normal(double* __restrict out, std::size_t rows, double mean, double stddev) noexcept {
@@ -97,7 +112,7 @@ void fill_normal(double* __restrict out, std::size_t rows, double mean, double s
 
 void fill_normal(RngStream& stream, double* __restrict out, std::size_t rows, double mean,
                  double stddev) noexcept {
-    stream.simd().fill_normal(out, rows, mean, stddev);
+    RngStreamSimd::get(stream).fill_normal(out, rows, mean, stddev);
 }
 
 void fill_exponential(double* __restrict out, std::size_t rows, double lambda) noexcept {
@@ -106,7 +121,7 @@ void fill_exponential(double* __restrict out, std::size_t rows, double lambda) n
 
 void fill_exponential(RngStream& stream, double* __restrict out, std::size_t rows,
                       double lambda) noexcept {
-    stream.simd().fill_exponential(out, rows, lambda);
+    RngStreamSimd::get(stream).fill_exponential(out, rows, lambda);
 }
 
 // Bulk int64 fills delegate to the SIMD-dispatched zorro engine (the same one
@@ -118,7 +133,7 @@ void fill_bernoulli(std::int64_t* __restrict out, std::size_t rows, double p) no
 
 void fill_bernoulli(RngStream& stream, std::int64_t* __restrict out, std::size_t rows,
                     double p) noexcept {
-    stream.simd().fill_bernoulli(out, rows, p);
+    RngStreamSimd::get(stream).fill_bernoulli(out, rows, p);
 }
 
 void fill_int(std::int64_t* __restrict out, std::size_t rows, std::int64_t lo,
@@ -128,7 +143,7 @@ void fill_int(std::int64_t* __restrict out, std::size_t rows, std::int64_t lo,
 
 void fill_int(RngStream& stream, std::int64_t* __restrict out, std::size_t rows, std::int64_t lo,
               std::uint64_t span) noexcept {
-    stream.simd().fill_int(out, rows, lo, span);
+    RngStreamSimd::get(stream).fill_int(out, rows, lo, span);
 }
 
 }  // namespace ibex::runtime

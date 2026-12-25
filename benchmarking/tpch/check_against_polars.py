@@ -35,7 +35,7 @@ order (q10). Otherwise they are compared by position, since the two
 implementations name a few columns differently (q18). Either case is reported
 as a note and does not fail the check. Numbers match within max(0.01, 1e-9 * |value|),
 because upstream Polars rounds some money columns to 2 decimals and float
-summation order differs between engines. Dates compare as days since the epoch,
+summation order differs between engines. Dates compare as `YYYY-MM-DD` text,
 which is what Ibex's `csv::write` emits.
 
 Usage (from the repo root, inside the project's uv environment):
@@ -69,7 +69,6 @@ PLUGIN_DIR = IBEX_ROOT / "build-release/tools"
 sys.path.insert(0, str(SCRIPT_DIR.parent))
 import bench_env  # noqa: E402
 
-EPOCH = datetime.date(1970, 1, 1)
 ABS_TOL = 0.01
 REL_TOL = 1e-9
 MAX_REPORTED = 5
@@ -127,7 +126,7 @@ def normalize(value: object) -> object:
     if isinstance(value, datetime.datetime):
         value = value.date()
     if isinstance(value, datetime.date):
-        return (value - EPOCH).days
+        return value.isoformat()
     return value
 
 

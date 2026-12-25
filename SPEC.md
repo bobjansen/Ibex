@@ -4832,6 +4832,12 @@ field that spans lines; the reader detects that and reads the file in one
 piece. Parallel and serial reads give identical results, so this changes only
 how long a read takes.
 
+`csv::write(df, path)` writes a header and one line per row, and returns the row
+count. A null is an empty field, and text is quoted where it has to be. A `Date`
+is written `YYYY-MM-DD`. A `Timestamp` is written in UTC with a `Z`, such as
+`2026-01-05T14:30:00.5Z`, whatever zone its column carries. Declare such columns
+`date` and `timestamp` to read them back.
+
 The JSON plugin supports three input formats:
 
 ```

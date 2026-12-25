@@ -3,6 +3,7 @@
 
 #include <ibex/core/column.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/runtime/interpreter.hpp>
 
 #include <catch2/catch_approx.hpp>
@@ -14,11 +15,13 @@
 #include <csv.hpp>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace {
 
@@ -698,6 +701,41 @@ TEST_CASE("Write CSV - null values written as empty fields") {
     REQUIRE_FALSE(is_null_at(reread, "note", 0));
     REQUIRE(is_null_at(reread, "note", 1));
     REQUIRE(is_null_at(reread, "note", 2));
+}
+
+TEST_CASE("Write CSV - dates and timestamps read back as they were") {
+    ibex::Column<ibex::Date> dates;
+    ibex::Column<ibex::Timestamp> stamps;
+    ibex::ColumnMeta zoned;
+    zoned.zone = ibex::intern_zone("America/New_York");
+    stamps.set_meta(zoned);
+    const std::vector<std::int32_t> days{0, -1, 20'458, -10'000};
+    const std::vector<std::int64_t> nanos{0, -750'000'000, 1'767'605'400'000'000'000, 1};
+    for (std::size_t i = 0; i < days.size(); ++i) {
+        dates.push_back(ibex::Date{days[i]});
+        stamps.push_back(ibex::Timestamp{nanos[i]});
+    }
+    ibex::runtime::Table table;
+    table.add_column("d", std::move(dates));
+    table.add_column("t", std::move(stamps));
+
+    const auto path = tmp("ibex_test_write_times.csv");
+    ibex::ext::csv::write(table, path.string());
+    std::ifstream in(path);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(text ==
+          "d,t\n"
+          "1970-01-01,1970-01-01T00:00:00Z\n"
+          "1969-12-31,1969-12-31T23:59:59.25Z\n"
+          "2026-01-05,2026-01-05T09:30:00Z\n"
+          "1942-08-16,1970-01-01T00:00:00.000000001Z\n");
+
+    const auto reread = ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", true,
+                                             "d:date,t:timestamp");
+    for (std::size_t i = 0; i < days.size(); ++i) {
+        CHECK(std::get<ibex::Column<ibex::Date>>(*reread.find("d"))[i].days == days[i]);
+        CHECK(std::get<ibex::Column<ibex::Timestamp>>(*reread.find("t"))[i].nanos == nanos[i]);
+    }
 }
 
 TEST_CASE("Write CSV - empty table writes only header") {

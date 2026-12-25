@@ -42,6 +42,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
+#include <ibex/runtime/table_format.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -3146,6 +3147,23 @@ inline void csv_write_double(std::ostream& out, double value) {
     out.write(buf.data(), static_cast<std::streamsize>(result.ptr - buf.data()));
 }
 
+/// Writes an instant as `YYYY-MM-DDTHH:MM:SS[.fraction]Z`: in UTC, whatever zone
+/// the column carries, and marked as such, so that no reader takes it for a local
+/// time. The fraction is as long as it needs to be, and absent when it is zero.
+inline void csv_write_timestamp(std::ostream& out, ibex::Timestamp value) {
+    // "YYYY-MM-DD HH:MM:SS.nnnnnnnnn"
+    std::string text = ibex::runtime::format_timestamp(value);
+    if (const auto space = text.find(' '); space != std::string::npos) {
+        text[space] = 'T';
+    }
+    text.erase(text.find_last_not_of('0') + 1);
+    if (text.ends_with('.')) {
+        text.pop_back();
+    }
+    text.push_back('Z');
+    out << text;
+}
+
 /// Write one cell of a column at row `r`, dispatching on the column variant.
 inline void csv_write_cell(std::ostream& out, const ibex::runtime::ColumnEntry& entry,
                            std::size_t r) {
@@ -3164,9 +3182,9 @@ inline void csv_write_cell(std::ostream& out, const ibex::runtime::ColumnEntry& 
             } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Categorical>>) {
                 csv_write_field(out, col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Date>>) {
-                out << col[r].days;
+                out << ibex::runtime::format_date(col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Timestamp>>) {
-                out << col[r].nanos;
+                csv_write_timestamp(out, col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Decimal>>) {
                 // Exactly `scale` fractional digits: the text csv::read's
                 // decimal(p,s) hint parses back to the same units.
@@ -3185,7 +3203,8 @@ namespace ibex::ext::csv {
 ///
 /// Returns the number of data rows written (excluding the header line).
 /// Null values are written as empty fields.  String fields containing commas,
-/// double-quotes, or newlines are quoted per RFC 4180.
+/// double-quotes, or newlines are quoted per RFC 4180.  Dates and timestamps are
+/// written as ISO 8601 text, which the reader's `date` and `timestamp` types take.
 inline auto write(const ibex::runtime::Table& table, std::string_view path) -> std::int64_t {
     std::string path_str{path};
     if (const std::filesystem::path parent = std::filesystem::path(path_str).parent_path();

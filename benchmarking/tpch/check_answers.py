@@ -17,7 +17,6 @@ Usage:
 import argparse
 import contextlib
 import csv
-import datetime
 import pathlib
 import re
 import subprocess
@@ -115,7 +114,6 @@ COLUMN_ALIASES = {
     "q18": {"o_orderdat": "o_orderdate", "col6": "sum_quantity"},
 }
 
-EPOCH = datetime.date(1970, 1, 1)
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -142,14 +140,9 @@ def read_ibex_output(stem: str) -> list[dict[str, str]]:
 
 
 def values_match(expected: str, actual: str, tol: float) -> bool:
-    # Date columns: the official answer renders "YYYY-MM-DD"; csv::write emits
-    # Ibex's internal Date representation (signed days since 1970-01-01).
+    # Both sides render a date as "YYYY-MM-DD".
     if DATE_RE.match(expected):
-        expected_days = (datetime.date.fromisoformat(expected) - EPOCH).days
-        try:
-            return expected_days == int(actual)
-        except ValueError:
-            return False
+        return expected == actual
     try:
         return abs(float(expected) - float(actual)) <= tol
     except ValueError:

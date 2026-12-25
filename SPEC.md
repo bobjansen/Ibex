@@ -4774,11 +4774,19 @@ column no entry covers is inferred as usual. Types:
 | `str` | `string` | `String` | (never) |
 | `cat` | `categorical` | `String`, dictionary-encoded | (never) |
 | `date` | | `Date` (`YYYY-MM-DD`) | error |
+| `timestamp` | | `Timestamp` (see below) | error |
 | `decimal(p,s)` | | `Decimal(p, s)`, parsed exactly | error |
 
 A declared column skips inference entirely; a null token (`nulls`) still reads
-as null in any of them, but an empty field in an `int`, `double`, `date` or
-`decimal` column is an error unless `nulls` includes `<empty>`.
+as null in any of them, but an empty field in an `int`, `double`, `date`,
+`timestamp` or `decimal` column is an error unless `nulls` includes `<empty>`.
+
+A `timestamp` is written `YYYY-MM-DD HH:MM[:SS[.fraction]]`, with a space or a
+`T` in the middle and up to nine digits of fraction. A `Z` or an offset such as
+`+01:00` may follow, and without one the time is UTC. A date alone is its
+midnight. For a file that holds the local times of one zone, follow the read
+with `with_timezone(ts, "Zone")` (section 2.4). Timestamps are never inferred: a
+column no entry declares reads as `String`.
 
 ```
 let trades = csv::read("trades.csv",

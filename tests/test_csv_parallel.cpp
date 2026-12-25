@@ -170,6 +170,16 @@ TEST_CASE("parallel csv read matches serial with a declared schema", "[csv][para
                      "high:cat,empty:int,quoted:str,na:int,date:date"));
 }
 
+TEST_CASE("parallel csv read matches serial on timestamps", "[csv][parallel]") {
+    std::string content = "t,x\n";
+    for (int r = 0; r < 4000; ++r) {
+        content += r % 13 == 0 ? "NA" : "2024-01-02T03:04:" + std::to_string(10 + (r % 50));
+        content += "," + std::to_string(r) + "\n";
+    }
+    CHECK(check_same("ibex_par_stamps.csv", content, {"NA"}, true, "t:timestamp"));
+    check_same("ibex_par_stamps_bad.csv", content, {}, true, "t:timestamp,x:int");
+}
+
 TEST_CASE("parallel csv read raises the serial error for a bad declared value", "[csv][parallel]") {
     // `mixed` holds one 1.5: as an int column, both paths must fail the same way.
     check_same("ibex_par_bad.csv", generate(5, 4000, false, false), {}, true, "mixed:int");

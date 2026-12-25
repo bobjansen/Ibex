@@ -25,7 +25,7 @@ ibex_read_csv(
 \item{path}{A local path.}
 \item{delim}{The character between fields.}
 \item{col_names}{Whether the first row holds the column names. Without them the columns are called \code{col1}, \code{col2} and so on.}
-\item{col_types}{A character vector of column types: \code{"int"}, \code{"double"}, \code{"str"}, \code{"cat"} (text that collects as a factor and groups faster), \code{"date"} or \code{"decimal(p,s)"}. With names, each is the type of the column of that name. Without, they go by position. Other columns are inferred.}
+\item{col_types}{A character vector of column types: \code{"int"}, \code{"double"}, \code{"str"}, \code{"cat"} (text that collects as a factor and groups faster), \code{"date"}, \code{"timestamp"} or \code{"decimal(p,s)"}. With names, each is the type of the column of that name. Without, they go by position. Other columns are inferred.}
 \item{na}{The texts read as \code{NA}. \code{""} is an empty field.}
 \item{session}{A persistent Ibex session. Defaults to the shared session returned by \code{ibex_default_session()}.}
 \item{name}{An optional display name used when printing the lazy table.}
@@ -44,7 +44,9 @@ plan runs, it reads the columns the plan uses, and skips rows a filter rules out
 where it can. Timestamps keep the time zone the file names.
 
 \code{ibex_read_csv()} reads the whole file at once, and its rows stay in Ibex. Numbers
-are recognised; dates need \code{col_types}, and timestamps are read as text.
+are recognised; dates and timestamps need \code{col_types}, or they are read as
+text. A timestamp looks like \code{2026-01-05 09:30:00}, and is UTC unless it
+ends in an offset such as \code{+01:00}.
 }
 \examples{
 \dontrun{

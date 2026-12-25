@@ -93,6 +93,7 @@ enum class CsvColumnKind : std::uint8_t {
     String,
     Categorical,
     Date,
+    Timestamp,
     /// `decimal(p,s)`: parsed exactly from the text, never through a double.
     Decimal,
 };
@@ -163,6 +164,9 @@ inline auto csv_parse_column_kind(std::string_view type_str) -> CsvColumnKind {
     }
     if (type_str == "date") {
         return CsvColumnKind::Date;
+    }
+    if (type_str == "timestamp") {
+        return CsvColumnKind::Timestamp;
     }
     if (type_str == "decimal") {
         throw std::runtime_error(
@@ -517,6 +521,89 @@ inline auto csv_try_date(std::string_view sv, std::int32_t& out) -> bool {
     return true;
 }
 
+/// Parses `YYYY-MM-DD HH:MM[:SS[.fraction]]`, with a `T` or a space in the
+/// middle and up to nine digits of fraction, into nanoseconds since the epoch.
+/// A `Z` or an offset such as `+01:00` may follow; without one the time is UTC.
+/// A date alone is its midnight, which is how R writes one.
+inline auto csv_try_timestamp(std::string_view sv, std::int64_t& out) -> bool {
+    std::int32_t days{};
+    if (sv.size() < 10 || !csv_try_date(sv.substr(0, 10), days)) {
+        return false;
+    }
+    sv.remove_prefix(10);
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    // Two digits, after `lead` unless that is 0.
+    const auto take_pair = [&](char lead, std::int64_t limit, std::int64_t& value) {
+        const std::size_t skip = lead == '\0' ? 0 : 1;
+        if (sv.size() < skip + 2 || (skip == 1 && sv[0] != lead) || !digit(sv[skip]) ||
+            !digit(sv[skip + 1])) {
+            return false;
+        }
+        value = ((sv[skip] - '0') * 10) + (sv[skip + 1] - '0');
+        sv.remove_prefix(skip + 2);
+        return value < limit;
+    };
+    std::int64_t seconds = std::int64_t{days} * 86'400;
+    std::int64_t nanos = 0;
+    if (!sv.empty()) {
+        if (sv[0] != 'T' && sv[0] != ' ') {
+            return false;
+        }
+        std::int64_t hour{};
+        std::int64_t minute{};
+        std::int64_t second{};
+        if (!take_pair(sv[0], 24, hour) || !take_pair(':', 60, minute)) {
+            return false;
+        }
+        if (!sv.empty() && sv[0] == ':') {
+            if (!take_pair(':', 60, second)) {
+                return false;
+            }
+            if (!sv.empty() && sv[0] == '.') {
+                std::size_t end = 1;
+                while (end < sv.size() && digit(sv[end])) {
+                    nanos = end < 10 ? (nanos * 10) + (sv[end] - '0') : nanos;
+                    ++end;
+                }
+                if (end == 1 || end > 10) {
+                    return false;
+                }
+                for (std::size_t i = end; i < 10; ++i) {
+                    nanos *= 10;
+                }
+                sv.remove_prefix(end);
+            }
+        }
+        seconds += (hour * 3600) + (minute * 60) + second;
+        if (sv == "Z") {
+            sv = {};
+        } else if (!sv.empty() && (sv[0] == '+' || sv[0] == '-')) {
+            const std::int64_t sign = sv[0] == '+' ? 1 : -1;
+            std::int64_t offset_hour{};
+            std::int64_t offset_minute{};
+            if (!take_pair(sv[0], 24, offset_hour) ||
+                (!sv.empty() && !take_pair(sv[0] == ':' ? ':' : '\0', 60, offset_minute))) {
+                return false;
+            }
+            seconds -= sign * ((offset_hour * 3600) + (offset_minute * 60));
+        }
+        if (!sv.empty()) {
+            return false;
+        }
+    }
+    constexpr std::int64_t kNanosPerSecond = 1'000'000'000;
+    constexpr std::int64_t kMaxSeconds =
+        std::numeric_limits<std::int64_t>::max() / kNanosPerSecond;  // exclusive: leaves room
+    if (seconds >= kMaxSeconds || seconds <= -kMaxSeconds) {
+        return false;
+    }
+    out = (seconds * kNanosPerSecond) + nanos;
+    return true;
+}
+
+inline constexpr std::string_view kCsvTimestampError =
+    " failed to parse as timestamp (expected YYYY-MM-DD HH:MM:SS)";
+
 /// Pull-based chunked CSV source. Requires a fully-specified schema with
 /// no Infer columns, no null handling, no header. Parses rows from the
 /// mmapped source into per-chunk builders; Categorical columns share a
@@ -558,6 +645,7 @@ class ChunkedCsvSourceOperator final : public ibex::runtime::Operator {
         std::vector<ibex::Column<std::string>> string_cols(n_cols);
         std::vector<ibex::Column<ibex::Categorical>::codes_storage> cat_codes(n_cols);
         std::vector<ibex::Column<ibex::Date>> date_cols(n_cols);
+        std::vector<ibex::Column<ibex::Timestamp>> timestamp_cols(n_cols);
         std::vector<ibex::Column<ibex::Decimal>> decimal_cols(n_cols);
 
         for (std::size_t c = 0; c < n_cols; ++c) {
@@ -583,6 +671,9 @@ class ChunkedCsvSourceOperator final : public ibex::runtime::Operator {
                     break;
                 case CsvColumnKind::Date:
                     date_cols[c].reserve(rows_per_chunk_);
+                    break;
+                case CsvColumnKind::Timestamp:
+                    timestamp_cols[c].reserve(rows_per_chunk_);
                     break;
                 case CsvColumnKind::Infer:
                     return std::unexpected(
@@ -664,6 +755,17 @@ class ChunkedCsvSourceOperator final : public ibex::runtime::Operator {
                         date_cols[c].push_back(ibex::Date{dv});
                         break;
                     }
+                    case CsvColumnKind::Timestamp: {
+                        std::int64_t nanos{};
+                        if (!csv_try_timestamp(sv, nanos)) {
+                            return std::unexpected("csv::read: column '" + col_names_[c] +
+                                                   "' row " +
+                                                   std::to_string(total_rows_ + rows_read) +
+                                                   std::string(kCsvTimestampError));
+                        }
+                        timestamp_cols[c].push_back(ibex::Timestamp{nanos});
+                        break;
+                    }
                     case CsvColumnKind::Infer:
                         break;
                 }
@@ -703,6 +805,9 @@ class ChunkedCsvSourceOperator final : public ibex::runtime::Operator {
                 }
                 case CsvColumnKind::Date:
                     column = std::move(date_cols[c]);
+                    break;
+                case CsvColumnKind::Timestamp:
+                    column = std::move(timestamp_cols[c]);
                     break;
                 case CsvColumnKind::Infer:
                     break;
@@ -1131,6 +1236,7 @@ enum class CsvSinkMode : std::uint8_t {
     Int,          ///< declared i64
     Double,       ///< declared f64
     Date,         ///< declared date
+    Timestamp,    ///< declared timestamp
     Decimal,      ///< declared decimal(p,s)
 };
 
@@ -1140,6 +1246,7 @@ struct CsvColumnSink {
     ibex::Column<std::int64_t> ints;
     ibex::Column<double> doubles;
     ibex::Column<ibex::Date> dates;
+    ibex::Column<ibex::Timestamp> timestamps;
     ibex::Column<ibex::Decimal> decimals;
     ibex::DecimalType decimal_type{};
     /// Range-local rows that are null (or, for an inferred column, empty).
@@ -1168,6 +1275,9 @@ struct CsvColumnSink {
             case CsvSinkMode::Date:
                 dates.reserve(rows);
                 break;
+            case CsvSinkMode::Timestamp:
+                timestamps.reserve(rows);
+                break;
             case CsvSinkMode::Decimal:
                 decimals.reserve(rows);
                 break;
@@ -1187,6 +1297,9 @@ struct CsvColumnSink {
                 break;
             case CsvSinkMode::Date:
                 dates.push_back(ibex::Date{});
+                break;
+            case CsvSinkMode::Timestamp:
+                timestamps.push_back(ibex::Timestamp{});
                 break;
             case CsvSinkMode::Decimal:
                 decimals.push_back(ibex::Decimal{});
@@ -1272,6 +1385,12 @@ struct CsvColumnSink {
                 std::int32_t days{};
                 rejected = !csv_try_date(sv, days);
                 dates.push_back(ibex::Date{days});
+                return;
+            }
+            case CsvSinkMode::Timestamp: {
+                std::int64_t nanos{};
+                rejected = !csv_try_timestamp(sv, nanos);
+                timestamps.push_back(ibex::Timestamp{nanos});
                 return;
             }
             case CsvSinkMode::Decimal: {
@@ -1381,6 +1500,9 @@ inline auto csv_choose_sinks(const char* body, const char* end, char delim,
                 break;
             case CsvColumnKind::Date:
                 modes[c] = CsvSinkMode::Date;
+                break;
+            case CsvColumnKind::Timestamp:
+                modes[c] = CsvSinkMode::Timestamp;
                 break;
             case CsvColumnKind::Decimal:
                 modes[c] = CsvSinkMode::Decimal;
@@ -1699,6 +1821,19 @@ inline auto csv_build_column_from_views(ibex::runtime::Table& table, const CsvSe
                 add(std::move(col));
                 return true;
             }
+            case CsvColumnKind::Timestamp: {
+                ibex::Column<ibex::Timestamp> col;
+                const bool ok = csv_build_fixed<ibex::Timestamp>(
+                    seg, nulls, ibex::Timestamp{}, col,
+                    [](std::string_view sv, ibex::Timestamp& slot) {
+                        return csv_try_timestamp(sv, slot.nanos);
+                    });
+                if (!ok) {
+                    return false;
+                }
+                add(std::move(col));
+                return true;
+            }
             case CsvColumnKind::Categorical:
                 add(*csv_build_categorical(seg, nulls, 0));
                 return true;
@@ -2003,6 +2138,11 @@ inline auto csv_read_parallel(const char* end, const CsvLayout& layout,
                     ranges, c, offsets, rows, workers,
                     [](const CsvColumnSink& s) -> const auto& { return s.dates; }));
                 break;
+            case CsvSinkMode::Timestamp:
+                add(csv_concat_sinks<ibex::Timestamp>(
+                    ranges, c, offsets, rows, workers,
+                    [](const CsvColumnSink& s) -> const auto& { return s.timestamps; }));
+                break;
             case CsvSinkMode::Decimal: {
                 auto col = csv_concat_sinks<ibex::Decimal>(
                     ranges, c, offsets, rows, workers,
@@ -2102,6 +2242,7 @@ inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& o
             ibex::Column<double> doubles;
             ibex::Column<std::string> strings;
             ibex::Column<ibex::Date> dates;
+            ibex::Column<ibex::Timestamp> timestamps;
             ibex::DecimalType decimal_type{};
             ibex::Column<ibex::Decimal> decimals;
             using code_type = ibex::Column<ibex::Categorical>::code_type;
@@ -2124,6 +2265,9 @@ inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& o
                         break;
                     case CsvColumnKind::Date:
                         dates.reserve(n);
+                        break;
+                    case CsvColumnKind::Timestamp:
+                        timestamps.reserve(n);
                         break;
                     case CsvColumnKind::Decimal:
                         decimals.reserve(n);
@@ -2173,6 +2317,16 @@ inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& o
                     dates.push_back(ibex::Date{dv});
                     return;
                 }
+                if (kind == CsvColumnKind::Timestamp) {
+                    std::int64_t nanos{};
+                    if (!csv_try_timestamp(sv, nanos)) {
+                        throw std::runtime_error("csv::read: column '" + std::string(name) +
+                                                 "' row " + std::to_string(row_index) +
+                                                 std::string(kCsvTimestampError));
+                    }
+                    timestamps.push_back(ibex::Timestamp{nanos});
+                    return;
+                }
                 if (kind == CsvColumnKind::Decimal) {
                     auto units = ibex::decimal::parse(sv, decimal_type);
                     if (!units) {
@@ -2207,6 +2361,8 @@ inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& o
                         return std::move(strings);
                     case CsvColumnKind::Date:
                         return std::move(dates);
+                    case CsvColumnKind::Timestamp:
+                        return std::move(timestamps);
                     case CsvColumnKind::Decimal: {
                         ibex::ColumnMeta meta;
                         meta.decimal = decimal_type;
@@ -2394,6 +2550,25 @@ inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& o
                                                  " failed to parse as date (expected YYYY-MM-DD)");
                     }
                     col.push_back(ibex::Date{dv});
+                }
+                if (has_nulls) {
+                    table.add_column(name, std::move(col), std::move(validity));
+                } else {
+                    table.add_column(name, std::move(col));
+                }
+                continue;
+            }
+            if (hint == CsvColumnKind::Timestamp) {
+                ibex::Column<ibex::Timestamp> col;
+                col.reserve(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    std::int64_t nanos{};
+                    if (!is_null(i) && !csv_try_timestamp(vals[i], nanos)) {
+                        throw std::runtime_error("csv::read: column '" + name + "' row " +
+                                                 std::to_string(i) +
+                                                 std::string(kCsvTimestampError));
+                    }
+                    col.push_back(ibex::Timestamp{nanos});
                 }
                 if (has_nulls) {
                     table.add_column(name, std::move(col), std::move(validity));
@@ -2870,6 +3045,9 @@ inline auto csv_lazy_read(std::string_view path, const CsvReadOptions& options)
                     break;
                 case CsvColumnKind::Date:
                     schema.add_column(layout.names[c], ibex::Column<ibex::Date>{});
+                    break;
+                case CsvColumnKind::Timestamp:
+                    schema.add_column(layout.names[c], ibex::Column<ibex::Timestamp>{});
                     break;
                 case CsvColumnKind::Decimal: {
                     ibex::Column<ibex::Decimal> column;

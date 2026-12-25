@@ -247,12 +247,15 @@ the result, and `collect()` only at the end. Use `compute()` for a table that
 several pipelines share; its rows stay in Ibex.
 
 `ibex_read_csv()` reads the whole file, but the rows stay in Ibex. It
-recognises numbers. Dates need `col_types`, and timestamps are read as text, so prefer
-Parquet for them. Text that serves as a key groups faster as `"cat"`:
+recognises numbers; dates and timestamps need `col_types`, or they are read as text. Text
+that serves as a key groups faster as `"cat"`:
 
 ```r
-ibex_read_csv("trades.csv", col_types = c(symbol = "cat", date = "date"))
+ibex_read_csv("trades.csv", col_types = c(symbol = "cat", time = "timestamp"))
 ```
+
+A timestamp in a CSV file is taken as UTC, unless it ends in an offset such as
+`+01:00`. In a Parquet file it keeps the time zone the file names.
 
 R Markdown engine example:
 

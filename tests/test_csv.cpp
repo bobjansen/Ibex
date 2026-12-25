@@ -7,14 +7,17 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <csv.hpp>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 
 namespace {
@@ -440,6 +443,87 @@ TEST_CASE("Read CSV - schema hint 'date' parses YYYY-MM-DD into days-since-epoch
     REQUIRE((*dates)[0].days == 0);
     REQUIRE((*dates)[1].days == 9568);   // matches parser.cpp's date"1996-03-13" literal
     REQUIRE((*dates)[2].days == 20646);  // matches parser.cpp's date"2026-07-12" literal
+}
+
+TEST_CASE("Read CSV - schema hint 'timestamp' parses instants") {
+    const auto parsed = [](std::string_view text) -> std::optional<std::int64_t> {
+        std::int64_t nanos{};
+        return ibex::csv::detail::csv_try_timestamp(text, nanos) ? std::optional{nanos}
+                                                                 : std::nullopt;
+    };
+    constexpr std::int64_t kSecond = 1'000'000'000;
+    constexpr std::int64_t kNoon = 1'767'614'400 * kSecond;  // 2026-01-05T12:00:00Z
+    CHECK(parsed("1970-01-01 00:00:00") == 0);
+    CHECK(parsed("2026-01-05 12:00:00") == kNoon);
+    CHECK(parsed("2026-01-05T12:00:00Z") == kNoon);
+    CHECK(parsed("2026-01-05 12:00") == kNoon);
+    CHECK(parsed("2026-01-05T12:00Z") == kNoon);
+    CHECK(parsed("2026-01-05") == kNoon - (43'200 * kSecond));
+    CHECK(parsed("2026-01-05 12:00:00.5") == kNoon + 500'000'000);
+    CHECK(parsed("2026-01-05 12:00:00.000000001Z") == kNoon + 1);
+    CHECK(parsed("2026-01-05 12:00:00.123456789") == kNoon + 123'456'789);
+    CHECK(parsed("1969-12-31 23:59:59.25") == -750'000'000);
+    CHECK(parsed("2026-01-05T13:00:00+01:00") == kNoon);
+    CHECK(parsed("2026-01-05T06:30:00-0530") == kNoon);
+    CHECK(parsed("2026-01-05T11:00:00-01") == kNoon);
+    CHECK(parsed("2026-01-05T17:30:00.5+05:30") == kNoon + 500'000'000);
+    for (const char* bad : {"",
+                            "2026-01-05 ",
+                            "2026-01-05T",
+                            "2026-01-05 12",
+                            "2026-01-05 24:00:00",
+                            "2026-01-05 12:60:00",
+                            "2026-01-05 12:00:60",
+                            "2026-02-30 12:00:00",
+                            "2026-01-05 12:00:00.",
+                            "2026-01-05 12:00:00.1234567890",
+                            "2026-01-05 12:00:00 Z",
+                            "2026-01-05 12:00:00ZZ",
+                            "2026-01-05 12:00:00+",
+                            "2026-01-05 12:00:00+1",
+                            "2026-01-05 12:00:00+01:",
+                            "2026-01-05 12:00:00+01:0",
+                            "2026-01-05 12:00:00+24:00",
+                            "2026-01-05Z",
+                            "2026-01-05 -1:00:00",
+                            "2026/01/05 12:00:00",
+                            "05-01-2026 12:00:00",
+                            "1767614400",
+                            "9999-12-31 00:00:00",
+                            "1600-01-01 00:00:00"}) {
+        INFO(bad);
+        CHECK_FALSE(parsed(bad).has_value());
+    }
+}
+
+TEST_CASE("Read CSV - schema hint 'timestamp' with nulls and in chunks") {
+    const auto path = tmp("ibex_test_schema_hint_timestamp.csv");
+    write_text_file(path, "t,x\n1970-01-01 00:00:01,1\nNA,2\n");
+    const auto table = ibex::ext::csv::read(path.string(), ibex::Column<std::string>{"NA"}, ",",
+                                            true, "t:timestamp,x:int");
+    const auto* entry = table.find_entry("t");
+    REQUIRE(entry != nullptr);
+    const auto* stamps = std::get_if<ibex::Column<ibex::Timestamp>>(entry->column.get());
+    REQUIRE(stamps != nullptr);
+    CHECK((*stamps)[0].nanos == 1'000'000'000);
+    CHECK_FALSE(ibex::runtime::is_null(*entry, 0));
+    CHECK(ibex::runtime::is_null(*entry, 1));
+    CHECK_THROWS_WITH(
+        ibex::ext::csv::read(path.string(), ibex::Column<std::string>{}, ",", true, "t:timestamp"),
+        "csv::read: column 't' row 1 failed to parse as timestamp (expected YYYY-MM-DD HH:MM:SS)");
+
+    write_text_file(path, "1970-01-01 00:00:01\n1970-01-01 00:00:02\n");
+    ibex::csv::detail::ChunkedCsvSourceOperator op(
+        path.string(), {"t"}, {ibex::csv::detail::CsvColumnKind::Timestamp}, ',', 1);
+    for (const std::int64_t second : {1, 2}) {
+        const auto chunk = op.next();
+        REQUIRE(chunk.has_value());
+        REQUIRE(chunk->has_value());
+        const auto* column =
+            std::get_if<ibex::Column<ibex::Timestamp>>((**chunk).columns[0].column.get());
+        REQUIRE(column != nullptr);
+        CHECK((*column)[0].nanos == second * 1'000'000'000);
+    }
 }
 
 TEST_CASE("Read CSV - schema hint 'date' parse failure throws") {

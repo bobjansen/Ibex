@@ -286,7 +286,9 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #' out where it can. Timestamps keep the time zone the file names.
 #'
 #' `ibex_read_csv()` reads the whole file at once, and its rows stay in Ibex. Numbers
-#' are recognised; dates need `col_types`, and timestamps are read as text.
+#' are recognised; dates and timestamps need `col_types`, or they are read as
+#' text. A timestamp looks like `2026-01-05 09:30:00`, and is UTC unless it ends in
+#' an offset such as `+01:00`.
 #'
 #' @param path A local path.
 #' @param delim The character between fields.
@@ -294,7 +296,7 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #'   the columns are called `col1`, `col2` and so on.
 #' @param col_types A character vector of column types: `"int"`, `"double"`,
 #'   `"str"`, `"cat"` (text that collects as a factor and groups faster),
-#'   `"date"` or `"decimal(p,s)"`. With names, each is the type of the column of
+#'   `"date"`, `"timestamp"` or `"decimal(p,s)"`. With names, each is the type of the column of
 #'   that name. Without, they go by position. Other columns are inferred.
 #' @param na The texts read as `NA`. `""` is an empty field.
 #' @param session A persistent Ibex session. Defaults to the shared session

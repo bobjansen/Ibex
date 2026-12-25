@@ -85,7 +85,7 @@ void set_env(const char* name, const char* value) {
 /// blank lines, quoted delimiters and escapes, and (optionally) quoted fields
 /// that span lines.
 auto mixed_file(std::size_t rows, bool embedded_newlines, bool quotes = true) -> std::string {
-    std::string out = "k,v,d,s,day,amount\n";
+    std::string out = "k,v,d,s,day,amount,at\n";
     for (std::size_t r = 0; r < rows; ++r) {
         if (r % 41 == 0) {
             out += '\n';
@@ -109,12 +109,14 @@ auto mixed_file(std::size_t rows, bool embedded_newlines, bool quotes = true) ->
         }
         out += ",2024-02-" + std::to_string(10 + (r % 18));
         out += "," + std::to_string(r % 1000) + "." + std::to_string(r % 100);
+        out += r % 11 == 0 ? ",NA" : ",2024-02-03 04:05:" + std::to_string(10 + (r % 50)) + ".25";
         out += r % 3 == 0 ? "\r\n" : (r % 7 == 0 ? "\r" : "\n");
     }
     return out;
 }
 
-constexpr const char* kMixedSchema = "k:cat,v:int,d:double,s:str,day:date,amount:decimal(12,2)";
+constexpr const char* kMixedSchema =
+    "k:cat,v:int,d:double,s:str,day:date,amount:decimal(12,2),at:timestamp";
 
 }  // namespace
 
@@ -165,7 +167,8 @@ TEST_CASE("lazy csv::read without a header uses the eager column names", "[csv][
     content.erase(0, content.find('\n') + 1);
     const auto path = temp_path("ibex_lazy_noheader.csv");
     write_file(path, content);
-    const auto options = options_for({"NA"}, false, "cat,int,double,str,date,decimal(12,2)");
+    const auto options =
+        options_for({"NA"}, false, "cat,int,double,str,date,decimal(12,2),timestamp");
     auto lazy = detail::csv_lazy_read(path.string(), options);
     REQUIRE(lazy.has_value());
     REQUIRE(lazy.value() != nullptr);

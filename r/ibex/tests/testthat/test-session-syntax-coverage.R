@@ -296,6 +296,10 @@ test_that("ibex_read_csv() returns a lazy table", {
     expect_error(read(na = NA), "`na` must be")
     expect_error(read(col_types = c(a = "int", "int")), "with a name for each or for none")
     expect_error(read(col_types = c("a:b" = "int")), "cannot name a column with a comma or colon")
+    writeLines(c("t", "2026-01-05 09:30:00.5", "2026-01-05T10:30:00+01:00", "2026-01-06", "NA"), path)
+    stamps <- as.POSIXct(c("2026-01-05 09:30:00", "2026-01-05 09:30:00", "2026-01-06 00:00:00", NA), tz = "UTC") +
+        c(0.5, 0, 0, 0)
+    expect_equal(dplyr::collect(read(col_types = "timestamp")), tibble::tibble(t = stamps))
     expect_error(ibex_read_csv("missing.csv"), "`path` does not exist: missing.csv", fixed = TRUE)
 })
 

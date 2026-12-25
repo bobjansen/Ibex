@@ -37,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-18 cmake ninja-build libcurl4-openssl-dev libuv1-dev
-          Rscript --vanilla -e 'install.packages(c("remotes", "nanoarrow", "rlang", "tibble", "tidyselect", "vctrs", "testthat"), repos = "https://cloud.r-project.org")'
+          Rscript --vanilla -e 'install.packages(c("remotes", "nanoarrow", "data.table", "rlang", "tibble", "tidyselect", "vctrs", "testthat"), repos = "https://cloud.r-project.org")'
           # vctrs 0.7 made vec_is_vector() defunct. dplyr 1.1.0 still calls it.
           if [ "${{ matrix.dplyr }}" = "1.1.0" ]; then
             Rscript --vanilla -e 'remotes::install_version("vctrs", version = "0.6.5", upgrade = "never", repos = "https://cloud.r-project.org")'

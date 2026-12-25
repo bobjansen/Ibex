@@ -1018,7 +1018,10 @@ ibex_call_identity <- function(head, env) {
     }
     if (!is.symbol(head)) return(NULL)
     name <- as.character(head)
-    known <- ibex_known_calls()[[name]]
+    known <- if (name == "fifelse" && isNamespaceLoaded("data.table")) {
+        # Ibex does not need data.table, which may be loaded after the first query.
+        list(fn = getExportedValue("data.table", name), identity = "data.table::fifelse")
+    } else ibex_known_calls()[[name]]
     if (is.null(known) || !identical(ibex_called_function(name, env), known$fn)) return(NULL)
     known$identity
 }
@@ -1220,10 +1223,23 @@ ibex_translate_ifelse <- function(expr, quo_env, x, context, state, inside_aggre
     value
 }
 
-# `matched` holds the arguments by if_else()'s names.
+# data.table's fifelse() as the if_else() it equals. It is stricter with dates
+# among timestamps, and an unset time zone counts as one.
+ibex_translate_fifelse <- function(expr, quo_env, x, context, state, inside_aggregate) {
+    matched <- tryCatch(as.list(match.call(function(test, yes, no, na) NULL, expr))[-1L], error = function(e) NULL)
+    if (!setequal(setdiff(names(matched), "na"), c("test", "yes", "no"))) {
+        ibex_unsupported("Native fifelse() requires test, yes and no, with optional na.", expr)
+    }
+    arms <- list(condition = matched$test, true = matched$yes, false = matched$no, missing = matched$na)
+    ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate, arms, fifelse = TRUE)
+}
+
+# `matched` holds the arguments by if_else()'s names. `fifelse` applies that
+# function's rules for dates and times.
 ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggregate,
                                    matched = tryCatch(as.list(match.call(dplyr::if_else, expr))[-1L],
-                                                      error = function(e) NULL)) {
+                                                      error = function(e) NULL),
+                                   fifelse = FALSE) {
     if (!all(c("condition", "true", "false") %in% names(matched)) ||
         any(!names(matched) %in% c("condition", "true", "false", "missing")) ||
         is.null(matched$true) || is.null(matched$false)) {
@@ -1263,7 +1279,7 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
         ibex_unsupported("Native if_else() cannot recycle a column against a scalar condition.", expr)
     }
 
-    branches <- ibex_dates_to_times(branches, x, state, expr)
+    if (!fifelse) branches <- ibex_dates_to_times(branches, x, state, expr)
     types <- setdiff(unique(vapply(branches, `[[`, character(1), "type")), "Unknown")
     type <- if (length(types) && all(types %in% c("Int64", "Float64"))) {
         if ("Float64" %in% types) "Float64" else "Int64"
@@ -1292,6 +1308,7 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
                               ", (!", condition$code, ") => ", codes[[2L]],
                               ", else => ", codes[[3L]], " }")
         code$zone_arms <- codes
+        code$first_zone <- fifelse
     }
     nullable <- branches[[1L]]$nullable || branches[[2L]]$nullable ||
         (condition$nullable && branches[[3L]]$nullable)
@@ -1831,6 +1848,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     if (identity == "base::ifelse") {
         return(ibex_translate_ifelse(expr, quo_env, x, context, state, inside_aggregate))
+    }
+    if (identity == "data.table::fifelse") {
+        return(ibex_translate_fifelse(expr, quo_env, x, context, state, inside_aggregate))
     }
     if (identity %in% c("dplyr::n")) {
         if (length(args)) ibex_unsupported("`n()` takes no arguments.", expr)
@@ -2602,6 +2622,7 @@ ibex_timestamp_zones <- function(code, x, scalars) {
         return(if (is.null(tzone) || !nzchar(tzone[[1L]])) "" else .Call(ibex_c_posixct_zone, value))
     }
     arms <- code$zone_arms %||% if (identical(code$name, "coalesce")) code$args
+    if (isTRUE(code$first_zone)) return(unlist(lapply(arms, ibex_timestamp_zones, x, scalars), use.names = FALSE))
     if (!is.null(arms)) {
         # vctrs' common type: a value without a zone gives way to one with.
         zones <- lapply(unname(arms), ibex_timestamp_zones, x, scalars)

@@ -2093,6 +2093,57 @@ test_that("ifelse() answers as R does where its types agree", {
     expect_error(dplyr::mutate(lazy, a = ifelse(flag, 1, 2)), class = "ibex_translation_error")
 })
 
+test_that("fifelse() answers as data.table does", {
+    skip_if_not_installed("data.table")
+    fifelse <- data.table::fifelse
+    berlin <- as.POSIXct("2026-01-01", tz = "Europe/Berlin")
+    unzoned <- as.POSIXct("2026-01-01")
+    day <- as.Date("2026-01-02")
+    df <- tibble::tibble(flag = c(TRUE, FALSE, NA, TRUE), i = c(1L, NA, 3L, 4L), x = c(2, 0, NA, NaN),
+                         s = c("a", "b", NA, "c"), d = as.Date("2026-01-01") + 0:3,
+                         p = as.POSIXct("2026-01-01", tz = "America/New_York") + 0:3, q = berlin + 0:3,
+                         f = factor(c("u", "v", "u", NA)))
+    lazy <- ibex_tbl(df, fallback = "error")
+    same <- function(verbs) {
+        expect_equal(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::mutate(t, a = fifelse(flag, i, x), b = fifelse(x > 1, "high", "low", "none"),
+                                   c = fifelse(flag, x, i, na = 9L), e = fifelse(flag, i, NA),
+                                   g = fifelse(no = -x, test = d > day, yes = x), h = fifelse(flag, 1L, NA, 2.5),
+                                   j = data.table::fifelse(flag, x > 1, FALSE, na = TRUE),
+                                   k = fifelse(flag, d, NA), l = fifelse(flag, NA, d, day), m = fifelse(flag, i, 0L, NULL)))
+    same(function(t) dplyr::filter(t, fifelse(flag, x > 0, FALSE, TRUE)))
+    same(function(t) dplyr::summarise(t, a = sum(fifelse(f == "u", i, 0L, 0L), na.rm = TRUE), .by = flag))
+
+    # The first branch that is not a plain NA gives the time zone, set or not.
+    zoned <- function(t) {
+        dplyr::mutate(t, a = fifelse(flag, p, q), b = fifelse(flag, q, p), c = fifelse(flag, NA, q, p),
+                      e = fifelse(flag, berlin, p), g = fifelse(flag, p, berlin), h = fifelse(flag, unzoned, p),
+                      j = fifelse(flag, NA, unzoned, berlin), k = fifelse(is.na(q), NA, p))
+    }
+    old_tz <- Sys.getenv("TZ", NA)
+    on.exit(if (is.na(old_tz)) Sys.unsetenv("TZ") else Sys.setenv(TZ = old_tz))
+    Sys.setenv(TZ = "Asia/Tokyo")
+    want <- zoned(df)
+    got <- dplyr::collect(zoned(lazy))
+    zone <- function(v) if (nzchar(attr(v, "tzone") %||% "")) attr(v, "tzone") else "Asia/Tokyo"
+    for (name in setdiff(names(want), names(df))) {
+        expect_equal(as.numeric(got[[name]]), as.numeric(want[[name]]), info = name)
+        expect_identical(zone(got[[name]]), zone(want[[name]]), info = name)
+    }
+
+    refused <- rlang::exprs(
+        fifelse(flag, d, p), fifelse(flag, p, NA, day), fifelse(flag, f, f), fifelse(flag, i, s),
+        fifelse(flag, x, 1, "a"), fifelse(i, 1, 2), fifelse(TRUE, x, 0), fifelse(flag, x), fifelse(flag, x, max(x))
+    )
+    for (call in refused) {
+        expect_error(dplyr::mutate(lazy, a = !!call), "Cannot translate `fifelse(", fixed = TRUE,
+                     class = "ibex_translation_error")
+    }
+    fifelse <- function(test, yes, no) no
+    expect_error(dplyr::mutate(lazy, a = fifelse(flag, 1, 2)), class = "ibex_translation_error")
+})
+
 test_that("mutate retains columns and places only new ones", {
     input <- tibble::tibble(g = c("b", "a", "b"), x = c(1, 2, 4), w = c(2, 3, 5),
                             spare = c(TRUE, FALSE, TRUE))

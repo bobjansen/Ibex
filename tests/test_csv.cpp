@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -736,6 +737,25 @@ TEST_CASE("Write CSV - dates and timestamps read back as they were") {
         CHECK(std::get<ibex::Column<ibex::Date>>(*reread.find("d"))[i].days == days[i]);
         CHECK(std::get<ibex::Column<ibex::Timestamp>>(*reread.find("t"))[i].nanos == nanos[i]);
     }
+}
+
+TEST_CASE("Write CSV - booleans") {
+    ibex::Column<bool> flags;
+    flags.push_back(true);
+    flags.push_back(false);
+    flags.push_back(false);
+    ibex::runtime::ValidityBitmap validity;
+    validity.assign(3, true);
+    validity.set(2, false);
+    ibex::runtime::Table table;
+    table.add_column("b", std::move(flags), std::move(validity));
+    table.add_column("n", ibex::Column<std::int64_t>{1, 2, 3});
+
+    const auto path = tmp("ibex_test_write_bool.csv");
+    ibex::ext::csv::write(table, path.string());
+    std::ifstream in(path);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(text == "b,n\ntrue,1\nfalse,2\n,3\n");
 }
 
 TEST_CASE("Write CSV - empty table writes only header") {

@@ -3185,7 +3185,10 @@ inline void csv_write_cell(std::ostream& out, const ibex::runtime::ColumnEntry& 
                 out << ibex::runtime::format_date(col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Timestamp>>) {
                 csv_write_timestamp(out, col[r]);
-            } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Decimal>>) {
+            } else if constexpr (std::is_same_v<ColT, ibex::Column<bool>>) {
+                out << (col[r] ? "true" : "false");
+            } else {
+                static_assert(std::is_same_v<ColT, ibex::Column<ibex::Decimal>>);
                 // Exactly `scale` fractional digits: the text csv::read's
                 // decimal(p,s) hint parses back to the same units.
                 out << ibex::decimal::to_string(col[r].units,

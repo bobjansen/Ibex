@@ -6698,6 +6698,7 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         return output;
     }
 
+    const bool time_ordered_groups = ordering_proves_group_time_order(input, group_by);
     const auto run_group =
         [&](std::span<const std::size_t> row_idx) -> std::expected<Table, std::string> {
         Table sub;
@@ -6722,8 +6723,13 @@ auto grouped_update_table_with_plan(Table input, const std::vector<ir::FieldSpec
         // the grouping -- a single group has no boundary to read across, and
         // claiming one would make the row-order guard reject a correct
         // unpartitioned call inside the slice.
+        // In time order only if the input's order proves it; if not, a duration
+        // window looks.
         if (input.time_index().has_value()) {
-            sub.set_properties(TableProperties::time_frame(*input.time_index()));
+            sub.set_properties(time_ordered_groups
+                                   ? TableProperties::time_frame(*input.time_index())
+                                   : TableProperties::recovered(std::vector<ir::OrderKey>{},
+                                                                input.time_index(), {}));
         }
 
         std::vector<ir::FieldSpec> pending_row_fields;

@@ -4411,3 +4411,58 @@ TEST_CASE("E2E: a long condition over a join is pushed down whole", "[e2e][filte
     CHECK(run("(a join b on k)[filter " + any + "];", tables).rows() == 1);
     CHECK(run("(a join b on k)[filter " + all + " && y != 6];", tables).rows() == 2);
 }
+
+// ─── time order of a TimeFrame sorted by other keys ──────────────────────────
+
+namespace {
+
+/// Two groups, each in time order, the second starting before the first ends.
+const std::string kClusteredTicks =
+    "let t = Table { k = [1, 2, 1, 2], ts = [ts\"2026-01-05T09:33:00\", "
+    "ts\"2026-01-05T09:30:00\", ts\"2026-01-05T09:31:00\", ts\"2026-01-05T09:31:30\"], "
+    "v = [1, 2, 3, 4], other = [1, 1, 1, 1] };\n"
+    "let o = collect(as_timeframe(t, ts)[order { k, ts }]);\n";
+
+}  // namespace
+
+TEST_CASE("E2E: a duration window refuses rows out of time order", "[e2e][window][timeframe]") {
+    for (const std::string query : {
+             "o[window 5m, update { s = rolling_sum(v) }];",
+             "o[window 5m aligned, update { s = rolling_sum(v) }];",
+             "o[window 5m, select { s = sum(v) }];",
+             "o[update { s = rolling_sum(v, 5m) }];",
+             "o[update { s = rolling_sum(v, 5m) }, by other];",
+         }) {
+        INFO(query);
+        CHECK(run_error(kClusteredTicks + query, {}).contains("time"));
+    }
+    CHECK(col_i64(run(kClusteredTicks + "o[update { s = rolling_sum(v, 5m) }, by k];", {}), "s") ==
+          std::vector<std::int64_t>{3, 4, 2, 6});
+    CHECK(col_i64(run(kClusteredTicks + "o[window 5m, update { s = rolling_sum(v) }, by k];", {}),
+                  "s") == std::vector<std::int64_t>{3, 4, 2, 6});
+    // A row count reads the rows as they stand.
+    CHECK(col_i64(run(kClusteredTicks + "o[update { s = rolling_sum(v, 2) }];", {}), "s") ==
+          std::vector<std::int64_t>{3, 4, 3, 6});
+    CHECK(
+        col_i64(run(kClusteredTicks + "o[order ts][window 5m, update { s = rolling_sum(v) }];", {}),
+                "s") == std::vector<std::int64_t>{2, 5, 9, 10});
+}
+
+TEST_CASE("E2E: resample does not depend on how a TimeFrame is clustered",
+          "[e2e][resample][timeframe]") {
+    // The middle bar has a row of each group.
+    for (const std::string source : {"o", "as_timeframe(t, ts)"}) {
+        INFO(source);
+        const auto bars =
+            run(kClusteredTicks + source +
+                    "[resample 1m, select { s = sum(v), hi = quantile(v, 1.0), n = count() }];",
+                {});
+        CHECK(col_i64(bars, "s") == std::vector<std::int64_t>{2, 7, 1});
+        CHECK(col_i64(bars, "n") == std::vector<std::int64_t>{1, 2, 1});
+        const auto grouped =
+            run(kClusteredTicks + source + "[resample 1m, select { s = sum(v) }, by k];", {});
+        // In time order, as the result says it is.
+        CHECK(col_i64(grouped, "s") == std::vector<std::int64_t>{2, 3, 4, 1});
+        CHECK(std::ranges::is_sorted(std::get<Column<Timestamp>>(*grouped.find("ts"))));
+    }
+}

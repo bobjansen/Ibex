@@ -4065,10 +4065,12 @@ An explicit `order` can retain the `TimeFrame` designation while changing
 its row order (Section 5.3). When an ascending time index follows leading
 sort keys, each group of those leading keys has ascending time order.
 Duration-based windows and rolling calls require nondecreasing timestamps
-within each partition they read. Use `by`
+within each partition they read, and are an error without them. Use `by`
 on the leading keys for the corresponding partitions, or restore global time
 order with a preceding `order` on the time index. Without `by`, the partition
 is the whole input. Row-offset calls use the current encounter order.
+`resample` puts its input in time order itself, so its bars do not depend on how
+the `TimeFrame` was sorted.
 
 ---
 

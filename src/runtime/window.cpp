@@ -28,6 +28,7 @@
 #include <cstring>
 #include <ctime>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <robin_hood.h>
@@ -666,6 +667,37 @@ auto rolling_bounds(const ir::CallExpr& call, const Table& table, WindowSpec spe
     return bounds;
 }
 
+namespace {
+
+/// The error for a duration window over rows that are not in time order, or
+/// nullopt. The kernels move both ends of the window forward only, so they would
+/// read a later row into an earlier row's window and miss one that belongs there.
+/// A TimeFrame may be in such an order: `order { symbol, ts }` keeps its index.
+auto rows_out_of_time_order(const ir::CallExpr& call, const Table& table, const std::int64_t* times)
+    -> std::optional<std::string> {
+    const auto& index = table.time_index();
+    if (!index.has_value()) {
+        return std::nullopt;
+    }
+    const std::string& name = *index;
+    if (table.properties().satisfies({{.name = name, .ascending = true}})) {
+        return std::nullopt;
+    }
+    const auto* const end = times + table.rows();
+    const auto* const later = std::adjacent_find(times, end, std::greater<>{});
+    if (later == end) {
+        return std::nullopt;
+    }
+    const auto row = static_cast<std::size_t>(later - times);
+    return call.callee + ": a duration window needs its rows in time order, and row " +
+           std::to_string(row + 1) + " is earlier in '" + name + "' than row " +
+           std::to_string(row) +
+           "\n  hint: add `by` with the keys the rows are sorted on before '" + name +
+           "', or `order " + name + "` first";
+}
+
+}  // namespace
+
 // RESOLVED for `rolling_sum`, OPEN for `rolling_std` (2026-08-02).
 //
 // Both were ~20% slower than before Arrow buffer adoption with unchanged kernel
@@ -695,6 +727,11 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
     }
     const auto count_n = bounds->count;
     const bool is_count = count_n != 0;
+    if (!is_count) {
+        if (auto error = rows_out_of_time_order(call, table, bounds->times())) {
+            return std::unexpected(std::move(*error));
+        }
+    }
     const bool aligned_dur = bounds->aligned;
     const auto* time_vals = bounds->times();
     const auto dur_val = bounds->duration;
@@ -2473,10 +2510,25 @@ auto poison_resample_buckets(const Table& input, ir::Duration bucket_dur,
 /// grouped fast path, and the generic aggregate). Tagging at each is one `return`
 /// away from a silent gap -- which is exactly how the first attempt at this
 /// missed the grouped fast path.
+///
+/// The kernels take each bucket's rows to be adjacent and the bars to come out in
+/// time order, so rows clustered some other way (`order { symbol, ts }` keeps the
+/// time index) are put in time order first.
 auto resample_table(const Table& input, ir::Duration bucket_dur,
                     const std::vector<ir::ColumnRef>& extra_group_by,
                     const std::vector<ir::AggSpec>& aggregations, const ExecutionContext* exec)
     -> std::expected<Table, std::string> {
+    if (const auto& index = input.time_index(); index.has_value()) {
+        const std::vector<ir::OrderKey> by_time{{.name = *index, .ascending = true}};
+        if (input.find(*index) != nullptr && !input.properties().satisfies(by_time)) {
+            auto sorted = order_table(input, by_time, exec != nullptr ? *exec : ExecutionContext{});
+            if (!sorted.has_value()) {
+                return sorted;
+            }
+            // In time order now, so this goes no deeper.
+            return resample_table(*sorted, bucket_dur, extra_group_by, aggregations, exec);
+        }
+    }
     auto result = resample_table_impl(input, bucket_dur, extra_group_by, aggregations, exec);
     if (!result.has_value()) {
         return result;

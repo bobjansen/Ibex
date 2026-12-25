@@ -1,0 +1,62 @@
+name: ADBC macOS
+
+# The macOS half of adbc.yml, run in the same cases. It is a workflow of its own
+# because a job that GitHub cancelled for want of a macOS machine can be
+# restarted only once every job in its workflow has finished.
+on:
+  push:
+    branches: [main, adbc, 'adbc-**']
+    # A push is skipped only if every file it changes matches. Anything else,
+    # including a new kind of file, runs. checks.yml covers documentation.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push to the same branch or pull request replaces the run before it.
+concurrency:
+  group: adbc-macos-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The same plugin, tests and demo on macOS (arm64). No database servers
+  # here: the PostgreSQL and MariaDB tests are in adbc.yml's Linux job. This one
+  # covers what is platform-specific -- the install script's macOS wheels and
+  # tarballs, loading a driver by name, and the plugin as a dylib.
+  adbc-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Install the ADBC drivers
+        run: scripts/install_adbc_driver.sh --dest "$RUNNER_TEMP/adbc-drivers" sqlite duckdb
+
+      - name: Configure
+        run: |
+          cmake -B build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DIBEX_WARNINGS_AS_ERRORS=ON \
+            -DIBEX_BUILD_TESTS=ON \
+            -DIBEX_BUILD_TOOLS=ON \
+            -DIBEX_BUILD_PARQUET=OFF \
+            -DIBEX_BUILD_PYTHON_BRIDGE=OFF \
+            -DIBEX_BUILD_LIGHTGBM=OFF \
+            -DIBEX_BUILD_KAFKA=OFF \
+            -DIBEX_BUILD_ADBC=ON \
+            -DADBC_DRIVER_SQLITE_LIBRARY="$(ls "$RUNNER_TEMP"/adbc-drivers/sqlite/libadbc_driver_sqlite.*)"
+
+      - name: Build
+        run: cmake --build build --parallel --target ibex_adbc_plugin ibex_adbc_tests ibex_repl_bin ibex_args_plugin ibex_csv_plugin
+
+      - name: Test
+        env:
+          ADBC_DRIVER_PATH: ${{ runner.temp }}/adbc-drivers
+          IBEX_TEST_DUCKDB_DRIVER: duckdb
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^adbc:'

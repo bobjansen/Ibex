@@ -79,27 +79,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
         build_type: [Debug, Release]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install dependencies (Linux)
-        if: runner.os == 'Linux'
+      - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-18 g++-13 cmake ninja-build libcurl4-openssl-dev python3-dev python3-venv
 
       - name: Install Python bridge test dependencies
-        if: runner.os == 'Linux' && matrix.build_type == 'Release'
+        if: matrix.build_type == 'Release'
         run: |
           python3 -m venv .venv
           .venv/bin/python -m pip install pandas ipython -r python/conformance/requirements.txt
 
       - name: Check out pinned Polars conformance tests
-        if: runner.os == 'Linux' && matrix.build_type == 'Release'
+        if: matrix.build_type == 'Release'
         uses: actions/checkout@v6
         with:
           repository: pola-rs/polars
@@ -107,8 +105,7 @@ jobs:
           path: .polars-upstream
           persist-credentials: false
 
-      - name: Configure (Linux)
-        if: runner.os == 'Linux'
+      - name: Configure
         env:
           IBEX_POLARS_UPSTREAM_DIR: ${{ matrix.build_type == 'Release' && format('{0}/.polars-upstream', github.workspace) || '' }}
         run: |
@@ -122,18 +119,6 @@ jobs:
             -DIBEX_BUILD_TOOLS=ON \
             -DIBEX_POLARS_UPSTREAM_DIR="$IBEX_POLARS_UPSTREAM_DIR" \
             -DIBEX_BUILD_LIGHTGBM=OFF
-      - name: Configure (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          cmake -B build \
-            -G Ninja \
-            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DIBEX_WARNINGS_AS_ERRORS=ON \
-            -DIBEX_ENABLE_SANITIZERS=${{ matrix.build_type == 'Debug' && 'ON' || 'OFF' }} \
-            -DIBEX_BUILD_TESTS=ON \
-            -DIBEX_BUILD_TOOLS=ON \
-            -DIBEX_BUILD_LIGHTGBM=OFF
 
       - name: Build
         run: cmake --build build --parallel
@@ -141,27 +126,28 @@ jobs:
       - name: Test
         env:
           # The `slow` label is interpreter-codegen parity, about 16 minutes in
-          # a sanitized Debug build. The Release legs run it.
+          # a sanitized Debug build. The Release leg runs it.
           CTEST_EXCLUDE_LABEL: ${{ matrix.build_type == 'Debug' && '-LE slow' || '' }}
         run: |
           # Everything except the known wall-clock-timing flake, fail-fast.
           ctest --test-dir build --output-on-failure --parallel 4 $CTEST_EXCLUDE_LABEL \
             -E '^StreamBuffered feeds a TimeBucket stream from a producer thread$'
-          # The StreamBuffered producer-thread test is a macOS timing race, not
-          # a logic bug — retry just it so a transient miss doesn't fail CI.
+          # The StreamBuffered producer-thread test is a timing race, not a logic
+          # bug — retry just it so a transient miss doesn't fail CI.
           ctest --test-dir build --output-on-failure \
             -R '^StreamBuffered feeds a TimeBucket stream from a producer thread$' \
             --repeat until-pass:3
 
       - name: Upload Polars compatibility report
-        if: always() && runner.os == 'Linux' && matrix.build_type == 'Release'
+        if: always() && matrix.build_type == 'Release'
         uses: actions/upload-artifact@v4
         with:
           name: polars-conformance
           path: build/polars-conformance-results/*.json
           if-no-files-found: ignore
 
-  # The ADBC jobs (Linux and Windows) live in adbc.yml.
+  # The macOS jobs are in macos-debug.yml and macos-release.yml, and the ADBC
+  # jobs in adbc.yml and adbc-macos.yml.
 
   build-and-test-windows:
     strategy:

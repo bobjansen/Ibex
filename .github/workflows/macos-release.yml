@@ -1,0 +1,25 @@
+name: macOS Release
+
+# GitHub cancels a job that has waited 15 minutes for a macOS machine, and it
+# can be restarted only once every job in its workflow has finished. Debug and
+# Release are therefore workflows of their own, apart from each other and from
+# the slow Windows jobs in ci.yml.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    branches: [main]
+
+# A newer push to the same branch or pull request replaces the run before it.
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    uses: ./.github/workflows/macos-tests.yml
+    with:
+      build_type: Release

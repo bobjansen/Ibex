@@ -197,6 +197,13 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
 endif()
 
 # Core library
+# A Windows program and its threads get 1 MB of stack unless it asks for more. A
+# condition with thousands of terms needs more than that, so ask for what Linux
+# gives.
+if(MSVC)
+    add_link_options("$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:/STACK:8388608>")
+endif()
+
 add_subdirectory(src/core)
 add_subdirectory(src/ir)
 add_subdirectory(src/parser)

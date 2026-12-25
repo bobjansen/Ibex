@@ -8,12 +8,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,6 +23,8 @@
 
 #include "../src/runtime/aggregate_chunked_internal.hpp"
 #include "../src/runtime/interpreter_internal.hpp"
+#include "../src/runtime/physical_plan.hpp"
+#include "../src/runtime/runtime_internal.hpp"
 
 using namespace ibex;
 
@@ -930,4 +934,213 @@ TEST_CASE("resample null-preserving edges keep bucket boundary nulls", "[aggrega
     CHECK(ints(*result, "l")[0] == 2);
     CHECK(ints(*result, "f")[1] == 3);
     CHECK(runtime::is_null(*result->find_entry("l"), 1));
+}
+
+namespace {
+/// The aggregate of `columns` cut into chunks of `chunk_rows`. Chunks of 8192
+/// rows or more are folded in morsels, smaller ones a group at a time, so the
+/// chunk size picks the path.
+auto sorted_aggregate(const std::vector<runtime::ColumnEntry>& columns,
+                      const std::vector<ir::ColumnRef>& keys, const std::vector<ir::AggSpec>& aggs,
+                      std::size_t chunk_rows, std::size_t threads) -> runtime::Table {
+    runtime::Table table;
+    for (const auto& entry : columns) {
+        if (entry.validity.has_value()) {
+            table.add_column(entry.name, runtime::ColumnValue(*entry.column),
+                             runtime::ValidityBitmap(*entry.validity));
+        } else {
+            table.add_column(entry.name, runtime::ColumnValue(*entry.column));
+        }
+    }
+    std::vector<ir::OrderKey> order;
+    for (const auto& key : keys) {
+        order.push_back({.name = key.name});
+    }
+    std::vector<runtime::Chunk> chunks;
+    for (std::size_t begin = 0; begin < table.rows(); begin += chunk_rows) {
+        const std::size_t end = std::min(table.rows(), begin + chunk_rows);
+        runtime::Chunk chunk;
+        std::vector<std::size_t> rows(end - begin);
+        std::iota(rows.begin(), rows.end(), begin);
+        for (const auto& entry : table.columns) {
+            chunk.add_column(entry.name, runtime::gather_column(*entry.column, rows.data(),
+                                                                rows.size(), nullptr));
+            if (entry.validity.has_value()) {
+                runtime::ValidityBitmap bits(rows.size(), true);
+                for (std::size_t r = 0; r < rows.size(); ++r) {
+                    bits.set(r, (*entry.validity)[rows[r]]);
+                }
+                chunk.columns.back().validity = runtime::Nullness::fresh(std::move(bits));
+            }
+        }
+        sorted(chunk, order);
+        chunks.push_back(std::move(chunk));
+    }
+    runtime::ExecutionContext exec;
+    exec.parallel_threads = threads;
+    runtime::physical::AggregateParallelism par;
+    par.accumulation.worker_cap = threads;
+    par.phase_policy.accumulation_morsel_rows = 1000;
+    auto out =
+        runtime::MaterializeOperator(runtime::make_chunked_aggregate_operator(
+                                         std::make_unique<AggregateChunks>(std::move(chunks)),
+                                         &keys, &aggs, exec, par, std::nullopt))
+            .run();
+    REQUIRE(out.has_value());
+    return std::move(*out);
+}
+
+void require_same_values(const runtime::Table& expected, const runtime::Table& actual) {
+    REQUIRE(actual.rows() == expected.rows());
+    REQUIRE(actual.columns.size() == expected.columns.size());
+    for (const auto& want : expected.columns) {
+        INFO("column " << want.name);
+        const auto* got = actual.find_entry(want.name);
+        REQUIRE(got != nullptr);
+        REQUIRE(got->column->index() == want.column->index());
+        std::size_t differing = 0;
+        for (std::size_t r = 0; r < expected.rows(); ++r) {
+            const bool null = runtime::is_null(want, r);
+            if (null != runtime::is_null(*got, r)) {
+                ++differing;
+            } else if (!null) {
+                const auto a = runtime::scalar_from_column(*want.column, r);
+                const auto b = runtime::scalar_from_column(*got->column, r);
+                const auto* x = std::get_if<double>(&a);
+                const auto* y = std::get_if<double>(&b);
+                const bool same = x != nullptr && y != nullptr
+                                      ? std::abs(*x - *y) <= 1e-9 * (1.0 + std::abs(*x))
+                                      : a == b;
+                differing += same ? 0 : 1;
+            }
+        }
+        REQUIRE(differing == 0);
+    }
+}
+}  // namespace
+
+TEST_CASE("sorted aggregate over large chunks matches the group-at-a-time path",
+          "[aggregate][sorted]") {
+    constexpr std::size_t kRows = 40'000;
+    // Rows per group: unique keys, runs shorter than a morsel (1000 rows), runs
+    // that end exactly on its edge, runs over several morsels, one group, and
+    // a mix whose lengths grow so the edges fall everywhere.
+    const std::size_t run = GENERATE(as<std::size_t>{}, 1, 7, 1000, 3700, 100'000, 0);
+    const std::size_t threads = GENERATE(as<std::size_t>{}, 1, 4);
+    const std::size_t chunk_rows = GENERATE(as<std::size_t>{}, 8192, 15'001, 40'000);
+    CAPTURE(run, threads, chunk_rows);
+
+    Column<std::int64_t> k;
+    Column<std::string> name;
+    Column<Categorical> cat;
+    Column<Date> day;
+    ibex::detail::NoInitVector<std::int32_t> narrow;
+    Column<std::int64_t> part;
+    Column<std::int64_t> i;
+    Column<double> d;
+    runtime::ValidityBitmap i_valid;
+    std::int64_t group = 0;
+    std::size_t in_group = 0;
+    std::size_t length = run == 0 ? 1 : run;
+    for (std::size_t r = 0; r < kRows; ++r) {
+        if (in_group == length) {
+            in_group = 0;
+            ++group;
+            length = run == 0 ? length + 13 : run;
+        }
+        ++in_group;
+        k.push_back(group);
+        name.push_back("group-" + std::to_string(1'000'000 + group));
+        cat.push_back("c" + std::to_string(group % 97));
+        day.push_back(Date{static_cast<std::int32_t>(group)});
+        narrow.push_back(static_cast<std::int32_t>(group));
+        part.push_back(static_cast<std::int64_t>(in_group / 50));
+        i.push_back(static_cast<std::int64_t>((r * 7919) % 1009));
+        d.push_back(static_cast<double>((r * 104'729) % 2003) / 4.0);
+        // Every third group is all null; the others have gaps.
+        i_valid.push_back(group % 3 != 1 && r % 5 != 0);
+    }
+    const std::vector<runtime::ColumnEntry> columns = [&] {
+        runtime::Table t;
+        t.add_column("k", std::move(k));
+        t.add_column("name", std::move(name));
+        t.add_column("cat", std::move(cat));
+        t.add_column("day", std::move(day));
+        t.add_column("narrow", Column<std::int64_t>::from_compact_int32(std::move(narrow)));
+        t.add_column("part", std::move(part));
+        t.add_column("i", std::move(i), std::move(i_valid));
+        t.add_column("d", std::move(d));
+        return t.columns;
+    }();
+
+    std::vector<ir::AggSpec> aggs{
+        {.func = ir::AggFunc::Count, .column = {}, .alias = "n"},
+    };
+    const std::vector<std::pair<ir::AggFunc, std::string>> funcs{
+        {ir::AggFunc::Sum, "sum"},   {ir::AggFunc::Mean, "mean"},  {ir::AggFunc::Min, "min"},
+        {ir::AggFunc::Max, "max"},   {ir::AggFunc::Stddev, "std"}, {ir::AggFunc::First, "first"},
+        {ir::AggFunc::Last, "last"},
+    };
+    for (const auto& [func, alias] : funcs) {
+        for (const char* column : {"i", "d"}) {
+            aggs.push_back(
+                {.func = func, .column = {.name = column}, .alias = alias + "_" + column});
+        }
+    }
+    SECTION("aggregates that merge") {}
+    SECTION("higher moments, which do not") {
+        aggs.push_back({.func = ir::AggFunc::Skew, .column = {.name = "d"}, .alias = "skew"});
+        aggs.push_back({.func = ir::AggFunc::Kurtosis, .column = {.name = "i"}, .alias = "kurt"});
+    }
+    for (const auto& keys :
+         std::vector<std::vector<ir::ColumnRef>>{{{.name = "k"}},
+                                                 {{.name = "name"}},
+                                                 {{.name = "cat"}},
+                                                 {{.name = "day"}},
+                                                 {{.name = "narrow"}},
+                                                 {{.name = "k"}, {.name = "part"}}}) {
+        const auto expected = sorted_aggregate(columns, keys, aggs, 501, 1);
+        const auto actual = sorted_aggregate(columns, keys, aggs, chunk_rows, threads);
+        require_same_values(expected, actual);
+        REQUIRE(actual.ordering().has_value());
+        REQUIRE(actual.ordering()->size() == keys.size());
+    }
+}
+
+TEST_CASE("sorted aggregate keeps null keys met inside a large chunk", "[aggregate][sorted]") {
+    // The first chunk's key has no nulls, which is what admits the sorted path;
+    // the second, large one ends in a null group.
+    runtime::Chunk first;
+    first.add_column("k", Column<std::int64_t>{0});
+    first.add_column("v", Column<std::int64_t>{1});
+    sorted(first);
+    Column<std::int64_t> k;
+    Column<std::int64_t> v;
+    runtime::ValidityBitmap valid;
+    for (std::int64_t r = 0; r < 9000; ++r) {
+        k.push_back(r < 8000 ? r / 2 : 0);
+        v.push_back(1);
+        valid.push_back(r < 8000);
+    }
+    runtime::Chunk later;
+    later.add_column("k", std::move(k));
+    later.columns[0].validity = runtime::Nullness::fresh(std::move(valid));
+    later.add_column("v", std::move(v));
+    sorted(later);
+    runtime::Chunk tail;
+    tail.add_column("k", Column<std::int64_t>{7});
+    tail.add_column("v", Column<std::int64_t>{5});
+    sorted(tail);
+    auto out =
+        aggregate_chunks({first, later, tail}, {{.name = "k"}},
+                         {{.func = ir::AggFunc::Sum, .column = {.name = "v"}, .alias = "s"}});
+    REQUIRE(out.has_value());
+    REQUIRE(out->rows() == 4002);
+    REQUIRE(ints(*out, "s")[0] == 3);
+    REQUIRE(ints(*out, "s")[3999] == 2);
+    REQUIRE_FALSE(runtime::is_null(*out->find_entry("k"), 3999));
+    REQUIRE(runtime::is_null(*out->find_entry("k"), 4000));
+    REQUIRE(ints(*out, "s")[4000] == 1000);
+    REQUIRE(ints(*out, "k")[4001] == 7);
+    REQUIRE(ints(*out, "s")[4001] == 5);
 }

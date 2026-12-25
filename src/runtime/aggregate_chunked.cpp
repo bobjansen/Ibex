@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <exception>
 #include <expected>
 #include <functional>
@@ -10861,6 +10862,13 @@ auto make_hash_aggregate_operator(OperatorPtr child, const std::vector<ir::Colum
 /// memory is O(one group + one output chunk) instead of O(all groups), and
 /// there is no hashing — group changes are detected by a typed equality scan.
 ///
+/// A chunk of `kEmitThreshold` rows or more is folded by `consume_batch`: its
+/// rows are cut into fixed-size morsels, the groups that begin and end inside
+/// one are written straight to the output by the worker that read them, and a
+/// group cut by a morsel edge is merged from its parts in row order — the same
+/// carry that joins a group spanning two chunks. Smaller chunks take the
+/// group-at-a-time path in `consume`.
+///
 /// Eligibility is decided from the first non-empty chunk. If the input is not
 /// sorted on the group_by keys (no `ordering`, or it doesn't cover them, or a
 /// group key is nullable), the operator transparently falls back to the
@@ -10907,6 +10915,7 @@ class ChunkedSortedAggregateOperator final : public Operator {
         ir::AggFunc func = ir::AggFunc::Sum;
         ExprType kind = ExprType::Int;
     };
+    static constexpr std::size_t kMomentScratch = 3;
 
     // Pull chunks until the first non-empty one, then choose sorted vs fallback.
     auto decide_strategy() -> std::expected<void, std::string> {
@@ -11084,6 +11093,22 @@ class ChunkedSortedAggregateOperator final : public Operator {
         return std::nullopt;
     }
 
+    /// An empty column of aggregate `i`'s result type.
+    [[nodiscard]] auto make_output_column(std::size_t i) const -> ColumnValue {
+        switch (plan_[i].func) {
+            case ir::AggFunc::Count:
+                return Column<std::int64_t>{};
+            case ir::AggFunc::Mean:
+            case ir::AggFunc::Stddev:
+            case ir::AggFunc::Skew:
+            case ir::AggFunc::Kurtosis:
+                return Column<double>{};
+            default:  // Sum / Min / Max / First / Last
+                return plan_[i].kind == ExprType::Double ? ColumnValue{Column<double>{}}
+                                                         : ColumnValue{Column<std::int64_t>{}};
+        }
+    }
+
     void reset_output() {
         out_columns_.clear();
         out_columns_.reserve(group_by_->size() + n_aggs_);
@@ -11095,23 +11120,7 @@ class ChunkedSortedAggregateOperator final : public Operator {
             out_columns_.push_back(std::move(entry));
         }
         for (std::size_t i = 0; i < n_aggs_; ++i) {
-            ColumnValue column;
-            switch (plan_[i].func) {
-                case ir::AggFunc::Count:
-                    column = Column<std::int64_t>{};
-                    break;
-                case ir::AggFunc::Mean:
-                case ir::AggFunc::Stddev:
-                case ir::AggFunc::Skew:
-                case ir::AggFunc::Kurtosis:
-                    column = Column<double>{};
-                    break;
-                default:  // Sum / Min / Max
-                    column = plan_[i].kind == ExprType::Double
-                                 ? ColumnValue{Column<double>{}}
-                                 : ColumnValue{Column<std::int64_t>{}};
-                    break;
-            }
+            ColumnValue column = make_output_column(i);
             std::visit([&](auto& c) { c.reserve(kEmitThreshold); }, column);
             ColumnEntry entry;
             entry.name = (*aggregations_)[i].alias;
@@ -11119,6 +11128,7 @@ class ChunkedSortedAggregateOperator final : public Operator {
             out_columns_.push_back(std::move(entry));
         }
         out_validity_.assign(n_aggs_, ValidityBitmap{});
+        out_has_null_.assign(n_aggs_, 0U);
         for (std::size_t i = 0; i < n_aggs_; ++i) {
             if (track_validity_[i] != 0U) {
                 out_validity_[i].reserve(kEmitThreshold);
@@ -11128,11 +11138,12 @@ class ChunkedSortedAggregateOperator final : public Operator {
     }
 
     // Drive input until we have a full output batch or hit EOF, then emit.
+    //
+    // A full batch is held until the next chunk arrives, so that at the end of
+    // the input the last open group joins it: one chunk in gives one chunk out,
+    // and a materializing consumer adopts it instead of concatenating.
     auto next_sorted() -> std::expected<std::optional<Chunk>, std::string> {
-        if (done_) {
-            return std::optional<Chunk>{};
-        }
-        while (!input_eof_ && pending_rows_ < kEmitThreshold) {
+        while (!input_eof_ && ready_.empty()) {
             auto chunk_res = child_->next();
             if (!chunk_res.has_value()) {
                 return std::unexpected(std::move(chunk_res.error()));
@@ -11144,23 +11155,33 @@ class ChunkedSortedAggregateOperator final : public Operator {
             if (chunk_res.value()->rows() == 0) {
                 continue;
             }
+            if (pending_rows_ >= kEmitThreshold) {
+                flush_pending();
+            }
             if (auto err = consume(*chunk_res.value())) {
                 return std::unexpected(*err);
             }
         }
-        if (input_eof_ && open_) {
-            close_group();
-            open_ = false;
-        }
-        if (pending_rows_ == 0) {
+        if (input_eof_ && !done_) {
             done_ = true;
+            if (open_) {
+                close_group();
+                open_ = false;
+            }
+            flush_pending();
+        }
+        if (ready_.empty()) {
             return std::optional<Chunk>{};
         }
-        Chunk out = take_pending();
-        if (input_eof_) {
-            done_ = true;
-        }
+        Chunk out = std::move(ready_.front());
+        ready_.pop_front();
         return std::optional<Chunk>{std::move(out)};
+    }
+
+    void flush_pending() {
+        if (pending_rows_ != 0) {
+            ready_.push_back(take_pending());
+        }
     }
 
     // Fold one chunk into the streaming state. Rows are scanned as runs of
@@ -11190,6 +11211,10 @@ class ChunkedSortedAggregateOperator final : public Operator {
         }
 
         const std::size_t rows = chunk.rows();
+        if (rows >= kEmitThreshold && batch_supported()) {
+            consume_batch(key_cols, agg_entries, rows);
+            return std::nullopt;
+        }
         std::size_t r = 0;
         while (r < rows) {
             if (!open_) {
@@ -11208,7 +11233,416 @@ class ChunkedSortedAggregateOperator final : public Operator {
         return std::nullopt;
     }
 
+    /// The aggregates `fold_morsel` has a kernel for.
+    [[nodiscard]] auto batch_supported() const -> bool {
+        return std::ranges::all_of(plan_,
+                                   [](const SlotPlan& plan) { return has_run_kernel(plan.func); });
+    }
+
+    [[nodiscard]] static constexpr auto has_run_kernel(ir::AggFunc func) -> bool {
+        return agg_is_combinable(func) || func == ir::AggFunc::Skew ||
+               func == ir::AggFunc::Kurtosis;
+    }
+
+    /// One aggregate's partial state for a group cut by a morsel edge.
+    struct PartialSlot {
+        AggSlotCore slot{};
+        std::array<double, kMomentScratch> scratch{};
+    };
+
+    /// A fixed row range of a batch.
+    struct RunMorsel {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+        /// Where each group that begins in the range begins, from `begin`.
+        ::ibex::detail::NoInitVector<std::uint32_t> starts;
+        /// Groups of the batch that begin before the range.
+        std::size_t first_group = 0;
+        /// Per aggregate: the rows before `starts[0]`, which continue an
+        /// earlier group, and the rows of the last group begun here, which a
+        /// later range may continue.
+        std::vector<PartialSlot> head;
+        std::vector<PartialSlot> tail;
+
+        [[nodiscard]] auto head_rows() const -> std::size_t {
+            return starts.empty() ? end - begin : starts.front();
+        }
+    };
+
+    /// Where one aggregate's finished groups are written.
+    struct RunOutput {
+        std::int64_t* ints = nullptr;
+        double* doubles = nullptr;
+        /// One byte per group rather than a bit, so that neighbouring morsels
+        /// never share a word; null when every group must have a value.
+        std::uint8_t* valid = nullptr;
+    };
+
+    /// Run `body(m)` for every m in [0, tasks), on the pool when the planned
+    /// accumulation phase may fan out.
+    template <typename Body>
+    void for_each_task(std::size_t tasks, const Body& body) const {
+        const std::size_t workers =
+            exec_->can_fan_out() && par_.accumulation.decline == physical::FanOutDecline::None
+                ? std::min(tasks, par_.accumulation.worker_cap)
+                : std::size_t{1};
+        if (workers < 2 || on_worker_pool_thread()) {
+            for (std::size_t m = 0; m < tasks; ++m) {
+                body(m);
+            }
+            return;
+        }
+        std::atomic<std::size_t> cursor{0};
+        auto batch = process_worker_pool().submit(workers, [&](std::size_t) {
+            for (std::size_t m = cursor.fetch_add(1, std::memory_order_relaxed); m < tasks;
+                 m = cursor.fetch_add(1, std::memory_order_relaxed)) {
+                body(m);
+            }
+        });
+        batch.wait();
+    }
+
+    /// Set `changed[r - begin]` for each row in [begin, end) whose key cell
+    /// differs from the row before it. `begin` must not be 0.
+    static void mark_key_changes(const ColumnEntry& key, std::size_t begin, std::size_t end,
+                                 std::uint8_t* changed) {
+        const auto mark = [&](const auto& differs) {
+            if (!key.validity.has_value()) {
+                for (std::size_t r = begin; r < end; ++r) {
+                    changed[r - begin] |= static_cast<std::uint8_t>(differs(r));
+                }
+                return;
+            }
+            for (std::size_t r = begin; r < end; ++r) {
+                const bool null = is_null(key, r);
+                const bool other = null != is_null(key, r - 1) || (!null && differs(r));
+                changed[r - begin] |= static_cast<std::uint8_t>(other);
+            }
+        };
+        std::visit(
+            [&](const auto& col) {
+                using ColT = std::decay_t<decltype(col)>;
+                if constexpr (std::is_same_v<ColT, Column<std::int64_t>>) {
+                    with_physical_values(col, [&](const auto* data) {
+                        mark([data](std::size_t r) { return data[r] != data[r - 1]; });
+                    });
+                } else if constexpr (std::is_same_v<ColT, Column<Categorical>>) {
+                    mark([&col](std::size_t r) { return col.code_at(r) != col.code_at(r - 1); });
+                } else if constexpr (std::is_same_v<ColT, Column<Date>>) {
+                    mark([&col](std::size_t r) { return col[r].days != col[r - 1].days; });
+                } else if constexpr (std::is_same_v<ColT, Column<Timestamp>>) {
+                    mark([&col](std::size_t r) { return col[r].nanos != col[r - 1].nanos; });
+                } else {
+                    mark([&col](std::size_t r) { return !(col[r] == col[r - 1]); });
+                }
+            },
+            std::as_const(*key.column));
+    }
+
+    /// Fill `morsel.starts`. The batch's row 0 has no row before it here, so
+    /// `first_row_starts` says whether it begins a group.
+    static void find_run_starts(const std::vector<const ColumnEntry*>& key_cols,
+                                bool first_row_starts, RunMorsel& morsel) {
+        const std::size_t rows = morsel.end - morsel.begin;
+        std::vector<std::uint8_t> changed(rows, 0);
+        const std::size_t skip = morsel.begin == 0 ? 1 : 0;
+        for (const auto* key : key_cols) {
+            mark_key_changes(*key, morsel.begin + skip, morsel.end, changed.data() + skip);
+        }
+        if (skip != 0) {
+            changed[0] = first_row_starts ? 1 : 0;
+        }
+        std::size_t count = 0;
+        for (const std::uint8_t flag : changed) {
+            count += flag;
+        }
+        // One spare slot: the write below is unconditional.
+        morsel.starts.resize(count + 1);
+        std::size_t out = 0;
+        for (std::size_t r = 0; r < rows; ++r) {
+            morsel.starts[out] = static_cast<std::uint32_t>(r);
+            out += changed[r];
+        }
+        morsel.starts.resize(count);
+    }
+
+    /// Write a finished group's value as row `row` of the aggregate's output.
+    static void store_group(const RunOutput& out, std::size_t row, ir::AggFunc func,
+                            const AggSlotCore& slot, const double* scratch) {
+        if (out.valid != nullptr) {
+            out.valid[row] = chunked_agg_valid(func, slot) ? 1 : 0;
+        }
+        if (func == ir::AggFunc::Count) {
+            out.ints[row] = slot.count;
+        } else if (out.doubles != nullptr) {
+            out.doubles[row] = finalize_double(func, slot, scratch);
+        } else {
+            out.ints[row] = slot.int_value;
+        }
+    }
+
+    /// One aggregate over one morsel. `Func` and `HasNulls` are constants so
+    /// that the per-group switch and the per-row null test fold away: with
+    /// near-unique keys a group is one row, and they would be the whole cost.
+    template <ir::AggFunc Func, bool HasNulls, typename T>
+    static void fold_runs(const RunMorsel& morsel, const ColumnEntry& entry, const T* data,
+                          const RunOutput& out, PartialSlot& head, PartialSlot& tail) {
+        const auto fold = [&](PartialSlot& into, std::size_t begin, std::size_t end) {
+            accumulate_typed(into.slot, into.scratch.data(), Func, data, entry, HasNulls,
+                             morsel.begin + begin, morsel.begin + end);
+        };
+        const std::size_t rows = morsel.end - morsel.begin;
+        fold(head, 0, morsel.head_rows());
+        if (morsel.starts.empty()) {
+            return;
+        }
+        const std::size_t last = morsel.starts.size() - 1;
+        for (std::size_t g = 0; g < last; ++g) {
+            PartialSlot group;
+            fold(group, morsel.starts[g], morsel.starts[g + 1]);
+            store_group(out, morsel.first_group + g, Func, group.slot, group.scratch.data());
+        }
+        fold(tail, morsel.starts[last], rows);
+    }
+
+    template <ir::AggFunc Func>
+    static void fold_column(const RunMorsel& morsel, const ColumnEntry& entry, ExprType kind,
+                            const RunOutput& out, PartialSlot& head, PartialSlot& tail) {
+        const auto run = [&](const auto* data) {
+            if (entry.validity.has_value()) {
+                fold_runs<Func, true>(morsel, entry, data, out, head, tail);
+            } else {
+                fold_runs<Func, false>(morsel, entry, data, out, head, tail);
+            }
+        };
+        if (kind == ExprType::Double) {
+            run(std::get<Column<double>>(std::as_const(*entry.column)).data());
+        } else {
+            with_physical_values(std::get<Column<std::int64_t>>(std::as_const(*entry.column)), run);
+        }
+    }
+
+    /// Fold every aggregate over one morsel: groups that begin and end inside
+    /// it go to the output, the two cut by its edges to `head` and `tail`.
+    void fold_morsel(const std::vector<const ColumnEntry*>& agg_entries,
+                     const std::vector<RunOutput>& outputs, RunMorsel& morsel) const {
+        morsel.head.assign(n_aggs_, PartialSlot{});
+        morsel.tail.assign(n_aggs_, PartialSlot{});
+        if (morsel.begin == 0 && open_) {
+            // The rows that continue the group the last chunk left open are
+            // folded into its state directly, so nothing has to be merged
+            // across chunks -- which the higher moments could not do.
+            for (std::size_t i = 0; i < n_aggs_; ++i) {
+                morsel.head[i].slot = cur_slots_[i];
+                std::copy_n(&cur_scratch_[i * kMomentScratch], kMomentScratch,
+                            morsel.head[i].scratch.begin());
+            }
+        }
+        for (std::size_t i = 0; i < n_aggs_; ++i) {
+            PartialSlot& head = morsel.head[i];
+            PartialSlot& tail = morsel.tail[i];
+            const auto fold = [&]<ir::AggFunc Func> {
+                fold_column<Func>(morsel, *agg_entries[i], plan_[i].kind, outputs[i], head, tail);
+            };
+            switch (plan_[i].func) {
+                case ir::AggFunc::Count:
+                    head.slot.count += static_cast<std::int64_t>(morsel.head_rows());
+                    for (std::size_t g = 0; g + 1 < morsel.starts.size(); ++g) {
+                        outputs[i].ints[morsel.first_group + g] =
+                            morsel.starts[g + 1] - morsel.starts[g];
+                    }
+                    if (!morsel.starts.empty()) {
+                        tail.slot.count = static_cast<std::int64_t>(morsel.end - morsel.begin -
+                                                                    morsel.starts.back());
+                    }
+                    break;
+                case ir::AggFunc::Sum:
+                case ir::AggFunc::SumOrNull:
+                    fold.template operator()<ir::AggFunc::Sum>();
+                    break;
+                case ir::AggFunc::Mean:
+                    fold.template operator()<ir::AggFunc::Mean>();
+                    break;
+                case ir::AggFunc::Min:
+                    fold.template operator()<ir::AggFunc::Min>();
+                    break;
+                case ir::AggFunc::Max:
+                    fold.template operator()<ir::AggFunc::Max>();
+                    break;
+                case ir::AggFunc::Stddev:
+                    fold.template operator()<ir::AggFunc::Stddev>();
+                    break;
+                case ir::AggFunc::Skew:
+                    fold.template operator()<ir::AggFunc::Skew>();
+                    break;
+                case ir::AggFunc::Kurtosis:
+                    fold.template operator()<ir::AggFunc::Kurtosis>();
+                    break;
+                case ir::AggFunc::First:
+                    fold.template operator()<ir::AggFunc::First>();
+                    break;
+                case ir::AggFunc::Last:
+                    fold.template operator()<ir::AggFunc::Last>();
+                    break;
+                default:
+                    invariant_violation("sorted aggregate: no run kernel for the aggregate");
+            }
+        }
+    }
+
+    /// Fold a large chunk. Every group that begins in it, but the last, ends in
+    /// it too; those become `pending`, and the last is left open.
+    void consume_batch(const std::vector<const ColumnEntry*>& key_cols,
+                       const std::vector<const ColumnEntry*>& agg_entries, std::size_t rows) {
+        // The cut depends on the rows and the policy, never on the worker
+        // count, so a float sum merged from parts is the same at any width.
+        // The higher moments have no merge: their groups are never cut.
+        const bool combinable = std::ranges::all_of(
+            plan_, [](const SlotPlan& plan) { return agg_is_combinable(plan.func); });
+        const std::size_t grain =
+            combinable ? std::min(rows, par_.phase_policy.accumulation_morsel_rows) : rows;
+        std::vector<RunMorsel> morsels((rows + grain - 1) / grain);
+        const bool first_row_starts = !open_ || !row_matches_open(key_cols, 0);
+        for_each_task(morsels.size(), [&](std::size_t m) {
+            morsels[m].begin = m * grain;
+            morsels[m].end = std::min(rows, (m + 1) * grain);
+            find_run_starts(key_cols, first_row_starts, morsels[m]);
+        });
+        std::size_t groups = 0;
+        for (auto& morsel : morsels) {
+            morsel.first_group = groups;
+            groups += morsel.starts.size();
+        }
+        const std::size_t closed = groups == 0 ? 0 : groups - 1;
+
+        // Room for the last group as well, so that closing it at the end of
+        // the input appends in place instead of copying the batch.
+        std::vector<ColumnValue> values(n_aggs_);
+        std::vector<std::vector<std::uint8_t>> valid(n_aggs_);
+        std::vector<RunOutput> outputs(n_aggs_);
+        for (std::size_t i = 0; i < n_aggs_; ++i) {
+            values[i] = make_output_column(i);
+            std::visit(
+                [&](auto& col) {
+                    using ColT = std::decay_t<decltype(col)>;
+                    if constexpr (std::is_same_v<ColT, Column<double>>) {
+                        col.resize_for_overwrite(groups);
+                        outputs[i].doubles = col.data();
+                    } else if constexpr (std::is_same_v<ColT, Column<std::int64_t>>) {
+                        col.resize_for_overwrite(groups);
+                        outputs[i].ints = col.data();
+                    }
+                },
+                values[i]);
+            if (track_validity_[i] != 0U &&
+                (agg_entries[i]->validity.has_value() || needs_several_values(plan_[i].func))) {
+                valid[i].resize(groups);
+                outputs[i].valid = valid[i].data();
+            }
+        }
+        Selection key_rows(groups);
+        for_each_task(morsels.size(), [&](std::size_t m) {
+            const RunMorsel& morsel = morsels[m];
+            for (std::size_t g = 0; g < morsel.starts.size(); ++g) {
+                key_rows[morsel.first_group + g] = morsel.begin + morsel.starts[g];
+            }
+            fold_morsel(agg_entries, outputs, morsels[m]);
+        });
+
+        // Join the groups the morsel edges cut, in row order. `cur_slots_` is
+        // the carry; the first morsel's head already holds what it held.
+        const auto carry = [&](const std::vector<PartialSlot>& part) {
+            for (std::size_t i = 0; i < n_aggs_; ++i) {
+                cur_slots_[i] = part[i].slot;
+                std::ranges::copy(part[i].scratch, &cur_scratch_[i * kMomentScratch]);
+            }
+        };
+        for (const auto& morsel : morsels) {
+            if (open_ && morsel.begin == 0) {
+                carry(morsel.head);
+            } else if (open_ && morsel.head_rows() != 0) {
+                for (std::size_t i = 0; i < n_aggs_; ++i) {
+                    agg_combine(cur_slots_[i], morsel.head[i].slot, plan_[i].func, plan_[i].kind,
+                                &cur_scratch_[i * kMomentScratch], morsel.head[i].scratch.data());
+                }
+            }
+            if (morsel.starts.empty()) {
+                continue;
+            }
+            if (open_) {
+                if (morsel.first_group == 0) {
+                    close_group();  // began in an earlier chunk
+                } else {
+                    for (std::size_t i = 0; i < n_aggs_; ++i) {
+                        store_group(outputs[i], morsel.first_group - 1, plan_[i].func,
+                                    cur_slots_[i], &cur_scratch_[i * kMomentScratch]);
+                    }
+                }
+            }
+            open_ = true;
+            carry(morsel.tail);
+        }
+        if (groups == 0) {
+            return;
+        }
+        set_open_key(key_cols, key_rows[closed]);
+        if (closed == 0) {
+            return;
+        }
+        flush_pending();
+        for (std::size_t k = 0; k < key_cols.size(); ++k) {
+            // A string column cannot be shortened in place, so it is gathered
+            // without the spare row.
+            const ColumnValue& key = *key_cols[k]->column;
+            const bool text = std::holds_alternative<Column<std::string>>(key);
+            ColumnValue gathered =
+                gather_column(key, key_rows.data(), text ? closed : groups, exec_);
+            if (!text) {
+                std::visit([&](auto& col) { col.resize(closed); }, gathered);
+            }
+            out_columns_[k].column = std::make_shared<ColumnValue>(std::move(gathered));
+            if (key_cols[k]->validity.has_value()) {
+                ValidityBitmap bits(closed, true);
+                for (std::size_t g = 0; g < closed; ++g) {
+                    if (is_null(*key_cols[k], key_rows[g])) {
+                        bits.set(g, false);
+                    }
+                }
+                out_columns_[k].validity = Nullness::fresh(std::move(bits));
+            }
+        }
+        for (std::size_t i = 0; i < n_aggs_; ++i) {
+            std::visit([&](auto& col) { col.resize(closed); }, values[i]);
+            out_columns_[group_by_->size() + i].column =
+                std::make_shared<ColumnValue>(std::move(values[i]));
+            if (track_validity_[i] == 0U) {
+                continue;
+            }
+            out_validity_[i].assign(closed, true);
+            for (std::size_t g = 0; g < closed && !valid[i].empty(); ++g) {
+                if (valid[i][g] == 0) {
+                    out_validity_[i].set(g, false);
+                    out_has_null_[i] = 1;
+                }
+            }
+        }
+        pending_rows_ = closed;
+    }
+
+    /// Aggregates that a group with values can still leave null.
+    [[nodiscard]] static constexpr auto needs_several_values(ir::AggFunc func) -> bool {
+        return func == ir::AggFunc::Stddev || func == ir::AggFunc::Skew ||
+               func == ir::AggFunc::Kurtosis;
+    }
+
     void start_group(const std::vector<const ColumnEntry*>& key_cols, std::size_t row) {
+        set_open_key(key_cols, row);
+        std::ranges::fill(cur_slots_, AggSlotCore{});
+        std::ranges::fill(cur_scratch_, 0.0);
+        open_ = true;
+    }
+
+    void set_open_key(const std::vector<const ColumnEntry*>& key_cols, std::size_t row) {
         open_key_.clear();
         open_key_.reserve(key_cols.size());
         open_key_null_.clear();
@@ -11216,9 +11650,6 @@ class ChunkedSortedAggregateOperator final : public Operator {
             open_key_.push_back(scalar_from_column(*col->column, row));
             open_key_null_.push_back(is_null(*col, row));
         }
-        std::ranges::fill(cur_slots_, AggSlotCore{});
-        std::ranges::fill(cur_scratch_, 0.0);
-        open_ = true;
     }
 
     // Whether `row` continues the currently open group. Only called at run
@@ -11294,9 +11725,10 @@ class ChunkedSortedAggregateOperator final : public Operator {
     /// `scratch` is this aggregate's per-group scratch (2 doubles for the
     /// higher moments); it stays a parameter so this helper remains static and
     /// has no reach into operator state.
-    static void accumulate_typed(AggSlotCore& slot, double* scratch, ir::AggFunc func, T data,
-                                 const ColumnEntry& entry, bool has_nulls, std::size_t start,
-                                 std::size_t end) {
+    IBEX_ALWAYS_INLINE static void accumulate_typed(AggSlotCore& slot, double* scratch,
+                                                    ir::AggFunc func, T data,
+                                                    const ColumnEntry& entry, bool has_nulls,
+                                                    std::size_t start, std::size_t end) {
         const auto valid = [&](std::size_t row) { return !has_nulls || (*entry.validity)[row]; };
         switch (func) {
             case ir::AggFunc::Sum:
@@ -11401,6 +11833,23 @@ class ChunkedSortedAggregateOperator final : public Operator {
         }
     }
 
+    /// The value of an aggregate whose result column is Float64.
+    [[nodiscard]] static auto finalize_double(ir::AggFunc func, const AggSlotCore& slot,
+                                              const double* scratch) -> double {
+        switch (func) {
+            case ir::AggFunc::Mean:
+                return slot.count == 0 ? 0.0 : slot.double_value / static_cast<double>(slot.count);
+            case ir::AggFunc::Stddev:
+                return agg_finalize_stddev(slot, scratch[0]);
+            case ir::AggFunc::Skew:
+                return agg_finalize_skew(slot, scratch[0], scratch[1]);
+            case ir::AggFunc::Kurtosis:
+                return agg_finalize_kurtosis(slot, scratch[0], scratch[2]);
+            default:  // Sum / Min / Max / First / Last
+                return slot.double_value;
+        }
+    }
+
     // Flush the open group's key + aggregate values into the output buffers.
     void close_group() {
         for (std::size_t i = 0; i < group_by_->size(); ++i) {
@@ -11417,39 +11866,19 @@ class ChunkedSortedAggregateOperator final : public Operator {
             ColumnValue& column = *out_columns_[group_by_->size() + i].column;
             const AggSlotCore& slot = cur_slots_[i];
             if (track_validity_[i] != 0U) {
-                out_validity_[i].push_back(chunked_agg_valid(plan_[i].func, slot));
+                const bool valid = chunked_agg_valid(plan_[i].func, slot);
+                out_validity_[i].push_back(valid);
+                if (!valid) {
+                    out_has_null_[i] = 1;
+                }
             }
-            switch (plan_[i].func) {
-                case ir::AggFunc::Count:
-                    append_scalar(column, ScalarValue{slot.count});
-                    break;
-                case ir::AggFunc::Mean:
-                    append_scalar(
-                        column, ScalarValue{slot.count == 0 ? 0.0
-                                                            : slot.double_value /
-                                                                  static_cast<double>(slot.count)});
-                    break;
-                case ir::AggFunc::Stddev:
-                    append_scalar(column, ScalarValue{agg_finalize_stddev(
-                                              slot, cur_scratch_[i * kMomentScratch])});
-                    break;
-                case ir::AggFunc::Skew:
-                    append_scalar(column, ScalarValue{agg_finalize_skew(
-                                              slot, cur_scratch_[i * kMomentScratch],
-                                              cur_scratch_[(i * kMomentScratch) + 1])});
-                    break;
-                case ir::AggFunc::Kurtosis:
-                    append_scalar(column, ScalarValue{agg_finalize_kurtosis(
-                                              slot, cur_scratch_[i * kMomentScratch],
-                                              cur_scratch_[(i * kMomentScratch) + 2])});
-                    break;
-                default:  // Sum / Min / Max
-                    if (plan_[i].kind == ExprType::Double) {
-                        append_scalar(column, ScalarValue{slot.double_value});
-                    } else {
-                        append_scalar(column, ScalarValue{slot.int_value});
-                    }
-                    break;
+            if (plan_[i].func == ir::AggFunc::Count) {
+                append_scalar(column, ScalarValue{slot.count});
+            } else if (std::holds_alternative<Column<double>>(column)) {
+                append_scalar(column, ScalarValue{finalize_double(
+                                          plan_[i].func, slot, &cur_scratch_[i * kMomentScratch])});
+            } else {
+                append_scalar(column, ScalarValue{slot.int_value});
             }
         }
         ++pending_rows_;
@@ -11460,14 +11889,7 @@ class ChunkedSortedAggregateOperator final : public Operator {
             if (track_validity_[i] == 0U || out_validity_[i].empty()) {
                 continue;
             }
-            bool has_null = false;
-            for (std::size_t r = 0; r < out_validity_[i].size(); ++r) {
-                if (!out_validity_[i][r]) {
-                    has_null = true;
-                    break;
-                }
-            }
-            if (has_null) {
+            if (out_has_null_[i] != 0U) {
                 out_columns_[group_by_->size() + i].validity =
                     Nullness::fresh(std::move(out_validity_[i]));
             }
@@ -11485,8 +11907,8 @@ class ChunkedSortedAggregateOperator final : public Operator {
     const std::vector<ir::ColumnRef>* group_by_;
     const std::vector<ir::AggSpec>* aggregations_;
     const ExecutionContext* exec_;
-    /// Forwarded verbatim to the hash aggregate fallback --
-    /// the sorted stream itself has no fan-out point (it emits group-at-a-time).
+    /// Forwarded verbatim to the hash aggregate fallback. The sorted stream
+    /// itself fans out under the `accumulation` phase (`consume_batch`).
     physical::AggregateParallelism par_{};
     std::optional<physical::AggregateColumnMapping> columns_;
     /// Also forwarded to the fallback only: the sorted stream emits each group
@@ -11517,7 +11939,6 @@ class ChunkedSortedAggregateOperator final : public Operator {
     /// [m2, m3, m4] per aggregate. Every moment aggregate needs m2 -- the
     /// higher ones read it on each update -- so the stride is uniform rather
     /// than per-function; this operator keeps one group's worth, not millions.
-    static constexpr std::size_t kMomentScratch = 3;
     std::vector<double> cur_scratch_;
     std::vector<ScalarValue> open_key_;
     std::vector<bool> open_key_null_;
@@ -11525,7 +11946,10 @@ class ChunkedSortedAggregateOperator final : public Operator {
     // Output buffers for closed groups awaiting emission.
     std::vector<ColumnEntry> out_columns_;
     std::vector<ValidityBitmap> out_validity_;
+    std::vector<std::uint8_t> out_has_null_;
     std::size_t pending_rows_ = 0;
+    /// Finished output chunks, in order.
+    std::deque<Chunk> ready_;
 };
 
 }  // namespace

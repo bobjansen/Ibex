@@ -1558,6 +1558,9 @@ auto export_table_impl(const std::shared_ptr<const runtime::Table>& table, Arrow
     }
     if (auto ord = ordering_metadata(table->ordering()); !ord.empty()) {
         metadata.emplace_back("ibex.ordering", std::move(ord));
+        if (table->properties().ordering_shortened()) {
+            metadata.emplace_back("ibex.ordering_shortened", "true");
+        }
     }
     if (auto grouped = grouped_by_metadata(table->grouped_by()); !grouped.empty()) {
         metadata.emplace_back("ibex.grouped_by", std::move(grouped));
@@ -1780,6 +1783,10 @@ auto import_table_impl(const ArrowArray& array, const ArrowSchema& schema,
         !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
     }
+    // Means nothing without the ordering it qualifies, which a consumer may
+    // have removed.
+    const bool shortened =
+        ordering.has_value() && find_metadata_value(*metadata, "ibex.ordering_shortened") == "true";
     if (time_index.has_value() && !ordering.has_value()) {
         // A producer that states no order for a time index may have laid the
         // rows out by something else. Left unstated, the ordering would default
@@ -1795,7 +1802,7 @@ auto import_table_impl(const ArrowArray& array, const ArrowSchema& schema,
         }
     }
     table.set_properties(runtime::TableProperties::recovered(
-        std::move(ordering), std::move(time_index), std::move(grouped_by)));
+        std::move(ordering), std::move(time_index), std::move(grouped_by), shortened));
 
     return table;
 }

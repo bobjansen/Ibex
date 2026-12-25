@@ -1,0 +1,8 @@
+// Rewriting and then dropping a later sort key keeps the order of the earlier
+// one, which the filter, the aggregate and the sort below all use.
+let t = Table(9000)[update { k = (seq(0) * 7919) % 50, ts = (seq(0) * 31) % 997, v = seq(0) }];
+let s = collect(t[order { k desc, ts }]);
+let rewritten = collect(s[update { ts = v % 7 }]);
+let dropped = collect(rewritten[filter k >= 20 && ts > 2, select { k, v }]);
+let sums = collect(dropped[filter k < 45, select { hits = count(), total = sum(v) }, by k]);
+sums[order { k desc }];

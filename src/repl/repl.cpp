@@ -2544,7 +2544,9 @@ void peek_table(const runtime::Table& table, std::size_t max_rows = 5) {
                     keys += "_nulls_first";
                 }
             }
-            ibex::formatting::print("  ordered by: {}", keys);
+            ibex::formatting::print(
+                "  ordered by: {}{}", keys,
+                table.properties().ordering_shortened() ? " (later keys dropped)" : "");
         }
         if (!table.grouped_by().empty()) {
             std::string keys;

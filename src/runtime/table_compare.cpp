@@ -124,7 +124,8 @@ auto compare_tables(const Table& expected, const Table& actual) -> std::optional
     if (expected.columns.size() != actual.columns.size())
         return mismatch("schema column count", std::to_string(expected.columns.size()),
                         std::to_string(actual.columns.size()));
-    if (!same_ordering(expected.ordering(), actual.ordering()))
+    if (!same_ordering(expected.ordering(), actual.ordering()) ||
+        expected.properties().ordering_shortened() != actual.properties().ordering_shortened())
         return mismatch("ordering", "different ordering", "different ordering");
     if (expected.time_index() != actual.time_index())
         return mismatch("time_index", expected.time_index().value_or("<none>"),

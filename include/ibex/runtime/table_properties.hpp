@@ -152,9 +152,11 @@ class TableProperties {
     /// three fields itself; it is not a way to assemble a claim field by field.
     [[nodiscard]] static auto recovered(std::optional<std::vector<ir::OrderKey>> ordering,
                                         std::optional<std::string> time_index,
-                                        std::vector<std::string> grouped_by) -> TableProperties {
+                                        std::vector<std::string> grouped_by,
+                                        bool ordering_shortened = false) -> TableProperties {
         TableProperties props;
         props.ordering_ = std::move(ordering);
+        props.ordering_shortened_ = ordering_shortened;
         props.time_index_ = std::move(time_index);
         props.grouped_by_ = std::move(grouped_by);
         return props;
@@ -164,11 +166,10 @@ class TableProperties {
     /// each ordering key, the time index, and each grouping key, then narrowing
     /// the result by what `transform` says happened to the rows.
     ///
-    /// Ordering is all-or-nothing: cleared unless every key survives
-    /// (rename-mapped, un-overwritten). Losing the time index also clears
-    /// ordering — a by-time ordering is void without its column (for a TimeFrame
-    /// the sole key *is* the time index, so this is already implied, but it
-    /// keeps the rule self-contained for non-TimeFrame callers).
+    /// Ordering keeps its leading keys, up to the first that does not survive
+    /// (rename-mapped, un-overwritten): rows ordered by (symbol, ts) are still
+    /// ordered by (symbol) without `ts`, and by nothing without `symbol`. See
+    /// `ordering_shortened`.
     ///
     /// `grouped_by` survives every transform but `Recombine`, including
     /// `Reorder`. That is deliberate: it is a hazard flag, not a capability. It
@@ -181,9 +182,12 @@ class TableProperties {
 
     /// Add an ordering to properties that carry the rest. For an operator that
     /// derives what it can and then states the order it imposed.
-    [[nodiscard]] auto with_ordering(std::vector<ir::OrderKey> keys) const -> TableProperties {
+    /// `shortened` is for an operator that passes another table's claim on.
+    [[nodiscard]] auto with_ordering(std::vector<ir::OrderKey> keys, bool shortened = false) const
+        -> TableProperties {
         TableProperties props = *this;
         props.ordering_ = std::move(keys);
+        props.ordering_shortened_ = shortened;
         return props;
     }
 
@@ -219,6 +223,13 @@ class TableProperties {
         -> const std::optional<std::vector<ir::OrderKey>>& {
         return ordering_;
     }
+
+    /// True when `ordering` is the leading part of a longer one whose later
+    /// keys were dropped or overwritten. The rows still lie in that longer
+    /// order, but the table can no longer say what it is, so an operation that
+    /// needs the user to have *stated* an order (`take first`) refuses it. One
+    /// that only exploits sorted rows need not ask.
+    [[nodiscard]] auto ordering_shortened() const noexcept -> bool { return ordering_shortened_; }
 
     /// True when the rows are already in `requested` order, so sorting by it
     /// would move nothing.
@@ -267,6 +278,7 @@ class TableProperties {
     std::optional<std::vector<ir::OrderKey>> ordering_;
     std::optional<std::string> time_index_;
     std::vector<std::string> grouped_by_;
+    bool ordering_shortened_ = false;
 };
 
 }  // namespace ibex::runtime

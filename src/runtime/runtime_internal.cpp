@@ -95,40 +95,34 @@ auto TableProperties::derive(const TableProperties& input, const KeyColumnFate& 
         // layout carries over. The operator states what it establishes itself.
         return out;
     }
-    // Time index first: whether it survives gates the ordering rule below. An
-    // overwritten time index counts as lost -- a column whose timestamps were
+    // An overwritten time index counts as lost -- a column whose timestamps were
     // rewritten no longer indexes anything, even though it is still there.
-    bool time_index_lost = false;
     if (input.time_index().has_value()) {
         if (const KeyFate result = fate(*input.time_index()); result.is_kept()) {
             out.time_index_ = result.name();
-        } else {
-            time_index_lost = true;
         }
     }
     // A reorder voids the input's ordering outright: the columns are all still
     // there, so `fate` would happily map every key, but the rows they described
     // have moved. The operator sets the new ordering after this returns.
     if (input.ordering().has_value() && transform != RowTransform::Reorder) {
+        const auto& keys = *input.ordering();
         std::vector<ir::OrderKey> kept;
-        kept.reserve(input.ordering()->size());
-        bool preserved = !time_index_lost;  // lose the time index -> lose ordering
-        if (preserved) {
-            for (const auto& key : *input.ordering()) {
-                // Dropped and overwritten are the same to an ordering: a key
-                // whose values were rewritten no longer describes the row order
-                // any more than a key that is gone.
-                const KeyFate result = fate(key.name);
-                if (!result.is_kept()) {
-                    preserved = false;
-                    break;
-                }
-                kept.push_back({.name = result.name(),
-                                .ascending = key.ascending,
-                                .nulls_first = key.nulls_first});
+        kept.reserve(keys.size());
+        for (const auto& key : keys) {
+            // Dropped and overwritten are the same to an ordering: a key whose
+            // values were rewritten no longer describes the row order any more
+            // than a key that is gone. The keys after it only broke its ties.
+            const KeyFate result = fate(key.name);
+            if (!result.is_kept()) {
+                break;
             }
+            kept.push_back({.name = result.name(),
+                            .ascending = key.ascending,
+                            .nulls_first = key.nulls_first});
         }
-        if (preserved) {
+        if (!kept.empty()) {
+            out.ordering_shortened_ = input.ordering_shortened() || kept.size() < keys.size();
             out.ordering_ = std::move(kept);
         } else if (out.time_index_.has_value()) {
             // The rows keep their time index but were laid out by a key that is

@@ -4162,9 +4162,7 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     // group layout, but has no window columns to evaluate or scatter.
     if (fields.empty()) {
         Table output = needs_permute ? std::move(permuted) : std::move(input);
-        apply_table_properties(output,
-                               TableProperties::recovered(output.ordering(), output.time_index(),
-                                                          std::move(grouping)));
+        apply_table_properties(output, output.properties().with_grouping(std::move(grouping)));
         return output;
     }
     const Table& slice_source = needs_permute ? permuted : input;
@@ -4652,16 +4650,16 @@ auto grouped_windowed_update_table(Table input, const std::vector<ir::FieldSpec>
     // story is the fate's, and stating only the first would let a stale key
     // survive its own overwrite.
     apply_table_properties(
-        output,
-        TableProperties::derive(
-            TableProperties::recovered(needs_permute ? permuted.ordering() : input.ordering(),
-                                       output.time_index(), std::move(grouping)),
-            [&](const std::string& name) -> KeyFate {
-                const bool overwritten = std::ranges::any_of(
-                    fields, [&](const ir::FieldSpec& f) { return f.alias == name; });
-                return overwritten ? KeyFate::overwritten() : KeyFate::kept(name);
-            },
-            RowTransform::Preserve));
+        output, TableProperties::derive(
+                    TableProperties::recovered(slice_source.ordering(), output.time_index(),
+                                               std::move(grouping),
+                                               slice_source.properties().ordering_shortened()),
+                    [&](const std::string& name) -> KeyFate {
+                        const bool overwritten = std::ranges::any_of(
+                            fields, [&](const ir::FieldSpec& f) { return f.alias == name; });
+                        return overwritten ? KeyFate::overwritten() : KeyFate::kept(name);
+                    },
+                    RowTransform::Preserve));
     return output;
 }
 

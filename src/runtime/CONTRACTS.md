@@ -204,6 +204,10 @@ Owner: `table_properties.hpp`.
 * A filter trusts `ordering`: `sorted_filter_range` finds the rows a comparison
   on the leading sort key can keep by binary search and never reads the others.
   A false claim therefore loses rows, not only the order of the result.
+* `ordering` keeps its leading keys when a later one is dropped or overwritten,
+  and `ordering_shortened()` records that it did. Exploiting sorted rows needs
+  only `ordering`; asking whether the user stated an order (`take first`) needs
+  both. Passing a claim on by hand (a join's left side, Arrow) passes both.
 * `grouped_by` is the hazard flag that stops an unpartitioned
   order-dependent call (`lag`, `rolling_*`) from reading across a group
   boundary; slicing a group-major table into morsels does not make those

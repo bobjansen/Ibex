@@ -637,6 +637,9 @@ employee[
             ordering a binding once is enough. A right input carrying no order
             is an error rather than a silent pick, since &ldquo;first&rdquo;
             would otherwise mean whichever match the executor happened to reach.
+            So is one that has since dropped or overwritten a later
+            <code>order</code> key, such as <code>ts</code> after
+            <code>order { symbol, ts }</code>.
             <code>take any</code> keeps one match and says the choice does not
             matter; which one is unspecified and must not be relied on.
           </p>

@@ -2258,9 +2258,15 @@ scans, but are not required to do so.
 Preservation rules (normative minimums):
 
 - `filter` preserves ordering.
-- `select` preserves ordering only if all ordering keys are passed through
-  unchanged (no computed replacement) and remain in the output schema.
-- `update` preserves ordering only if it does not update any ordering key.
+- `select` preserves the leading ordering keys: those before the first key that
+  is not passed through unchanged (dropped, or replaced by a computed column).
+  Rows ordered by `(symbol, ts)` stay ordered by `(symbol)` without `ts`, and
+  have no ordering constraint without `symbol`.
+- `update` preserves the leading ordering keys likewise: those before the first
+  key it updates.
+- An ordering that lost later keys this way is **shortened**, and stays so until
+  `order` states a new one. It may be exploited like any other, but it does not
+  count as a stated order for `take first` and `take last` (Section 5.6).
 - `distinct`, `by` (aggregation or grouped update), and any `join` drop ordering
   unless the implementation can prove a specific order. For `join` this is not a
   gap to be closed later: row order is deliberately outside the join contract
@@ -2863,6 +2869,9 @@ trades join quotes[order { ts asc }] on symbol take first
   `last`. Without one, "first" could only mean whichever match the executor
   happened to reach, which changes with the build side and is not something a
   query should depend on.
+- A **shortened** ordering claim (Section 5.3) is an error in the same way. After
+  `quotes[order { symbol, ts }][select { symbol, px }]` the first match would
+  still be the earliest quote, but by a column the value no longer has.
 - `any` keeps one match and states that the caller does not care which. Which
   one is **unspecified and must not be relied on**. The current implementation
   chooses the lowest-indexed match, so the same input rows give the same output

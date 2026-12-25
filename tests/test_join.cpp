@@ -2844,6 +2844,29 @@ TEST_CASE("join: take first refuses a right input with no stated order", "[join]
     CHECK(err.find("take any") != std::string::npos);
 }
 
+TEST_CASE("join: take first refuses an order that lost a later key", "[join][take]") {
+    auto tables = quotes_registry();
+    // Dropped, overwritten, and passed on by another join.
+    for (const std::string right :
+         {"quotes[order { sym, ts }][select { sym, px }]",
+          "quotes[order { sym, ts }][update { ts = 0 }]",
+          "(quotes[order { sym, ts }][select { sym, px }] semi join trades on sym)"}) {
+        for (const std::string side : {"first", "last"}) {
+            INFO(right << " take " << side);
+            const std::string query = "trades join " + right + " on sym take " + side + ";";
+            const auto err = interpret_error(query.c_str(), tables);
+            CHECK(err.find("state an order") != std::string::npos);
+            CHECK(err.find("dropped or overwritten") != std::string::npos);
+        }
+    }
+    // Stating it again, even by the keys that are left, is enough.
+    auto out = interpret_expr(
+        "(trades join quotes[order { sym, ts }][select { sym, px }][order { sym }] on sym take "
+        "first)[order { sym }];",
+        tables);
+    CHECK(col_i64(out, "px") == std::vector<std::int64_t>{11, 20});
+}
+
 TEST_CASE("join: take any needs no order and keeps one match", "[join][take]") {
     // Which one is unspecified, so this asserts only the row count and that the
     // surviving row is one of the two candidates.

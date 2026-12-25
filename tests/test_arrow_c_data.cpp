@@ -1327,6 +1327,25 @@ TEST_CASE("Arrow C Data round-trips the group-major claim", "[interop][arrow][pr
     array.release(&array);
 }
 
+TEST_CASE("Arrow C Data round-trips a shortened ordering", "[interop][arrow][properties]") {
+    for (const bool shortened : {true, false}) {
+        ibex::runtime::Table source;
+        source.add_column("symbol", ibex::Column<std::int64_t>{1, 1, 2});
+        source.set_properties(ibex::runtime::TableProperties::recovered(
+            std::vector<ibex::ir::OrderKey>{{.name = "symbol", .ascending = true}}, std::nullopt,
+            {}, shortened));
+        ArrowArray array{};
+        ArrowSchema schema{};
+        REQUIRE(ibex::interop::export_table_to_arrow(source, &array, &schema).has_value());
+        const auto imported = ibex::interop::import_table_from_arrow(array, schema);
+        REQUIRE(imported.has_value());
+        CHECK(imported->properties().ordering_shortened() == shortened);
+        CHECK(imported->ordering().has_value());
+        schema.release(&schema);
+        array.release(&array);
+    }
+}
+
 TEST_CASE("Arrow C Data does not invent an order for a time index",
           "[interop][arrow][properties]") {
     for (const bool ascending : {true, false}) {

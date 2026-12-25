@@ -2088,7 +2088,8 @@ struct JoinProbe {
             }
         }
         if (!carried_ordering.empty()) {
-            output.set_properties(output.properties().with_ordering(carried_ordering));
+            output.set_properties(output.properties().with_ordering(
+                carried_ordering, left_side.properties().ordering_shortened()));
         }
         return output;
     }

@@ -222,8 +222,8 @@ auto project_table(const Table& input, const std::vector<ir::ColumnRef>& columns
         // later mutation reseats a fresh column, so sharing is safe.
         output.add_column_from(col.name, *entry);
     }
-    // A key or the time index survives only if its column survives the
-    // selection; a dropped time index also voids the ordering.
+    // The time index survives only if its column does, and the ordering up to
+    // the first key whose column does not.
     apply_table_properties(output, TableProperties::derive(
                                        table_properties_of(input),
                                        [&](const std::string& name) -> KeyFate {

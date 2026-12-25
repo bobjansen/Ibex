@@ -352,9 +352,12 @@ auto WallClock::resolve(std::int64_t nanos) -> std::optional<std::int64_t> {
         cache_end_ = zone_change_nanos(info.first.end) + offset;
         // Where the clocks went back into this interval, its first wall clocks were
         // read before as well, and that earlier reading is the one that counts.
+        // A whole second back, not a nanosecond: MSVC looks the time up in
+        // milliseconds held in a double, where one nanosecond is lost.
+        constexpr std::int64_t kSecond = 1'000'000'000;
         const std::int64_t before =
             nanoseconds{zone->get_info(std::chrono::sys_time<nanoseconds>{
-                                           nanoseconds{cache_begin_ - offset - 1}})
+                                           nanoseconds{cache_begin_ - offset - kSecond}})
                             .offset}
                 .count();
         cache_begin_ += std::max<std::int64_t>(before - offset, 0);

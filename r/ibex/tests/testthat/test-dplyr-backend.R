@@ -2079,7 +2079,7 @@ test_that("ifelse() answers as R does where its types agree", {
     same(function(t) dplyr::summarise(t, a = sum(ifelse(f == "u", i, 0L), na.rm = TRUE), .by = flag))
 
     refused <- rlang::exprs(
-        ifelse(flag, d, d), ifelse(flag, p, NA), ifelse(flag, f, f), ifelse(flag, i, s), ifelse(i, 1, 2),
+        ifelse(flag, d, p), ifelse(flag, d, s), ifelse(flag, f, f), ifelse(flag, i, s), ifelse(i, 1, 2),
         ifelse(TRUE, x, 0), ifelse(flag, x), ifelse(flag, x, max(x))
     )
     for (call in refused) {
@@ -2087,10 +2087,30 @@ test_that("ifelse() answers as R does where its types agree", {
                      class = "ibex_translation_error")
     }
     replay <- ibex_tbl(df, fallback = "collect")
-    expect_equal(dplyr::mutate(replay, a = ifelse(flag, d, d), b = ifelse(flag, i, s)),
-                 dplyr::mutate(df, a = ifelse(flag, d, d), b = ifelse(flag, i, s)))
+    expect_equal(dplyr::mutate(replay, a = ifelse(flag, d, p), b = ifelse(flag, i, s)),
+                 dplyr::mutate(df, a = ifelse(flag, d, p), b = ifelse(flag, i, s)))
     ifelse <- function(test, yes, no) no
     expect_error(dplyr::mutate(lazy, a = ifelse(flag, 1, 2)), class = "ibex_translation_error")
+})
+
+test_that("ifelse() turns dates and times into the numbers R does", {
+    day <- as.Date("1969-12-30")
+    now <- as.POSIXct("2026-07-01 12:34:56.789", tz = "America/New_York")
+    no_day <- as.Date(NA)
+    df <- tibble::tibble(flag = c(TRUE, FALSE, NA, TRUE, TRUE), x = c(2, 0, NA, 1, 1),
+                         d = as.Date(c("2026-01-01", "2026-01-02", NA, NA, "1960-05-05")),
+                         p = as.POSIXct(c(1709996748.343, 1796345572.453, NA, NA, -304759503.211), tz = "America/New_York"))
+    lazy <- ibex_tbl(df, fallback = "error")
+    # Exact: the last digit of a double is what a rounded conversion loses.
+    same <- function(verbs) {
+        expect_identical(as.data.frame(dplyr::collect(verbs(lazy))), as.data.frame(verbs(df)))
+    }
+    same(function(t) dplyr::transmute(t, a = ifelse(flag, d, NA), b = ifelse(flag, NA, d), c = ifelse(flag, d, 0L),
+                                      e = ifelse(d > day, d, day), g = ifelse(flag, no_day, d), h = ifelse(flag, d, x)))
+    same(function(t) dplyr::transmute(t, a = ifelse(flag, p, NA), b = ifelse(flag, now, p), c = ifelse(flag, p, 1.5),
+                                      e = ifelse(p > now, p, now), g = ifelse(flag, p + 60, ifelse(is.na(p), 0, p))))
+    same(function(t) dplyr::summarise(t, a = max(ifelse(is.na(d), day, d)), .by = flag))
+    same(function(t) dplyr::filter(dplyr::transmute(t, a = ifelse(flag, p, 0)), a > 0))
 })
 
 test_that("fifelse() answers as data.table does", {

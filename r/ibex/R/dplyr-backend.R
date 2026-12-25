@@ -1208,6 +1208,32 @@ ibex_refuse_infinite_time <- function(values, expr) {
     }
 }
 
+# `values`, with dates and timestamps as the numbers R stores: days and seconds.
+ibex_times_to_numbers <- function(values, state, expr) {
+    types <- vapply(values, `[[`, character(1), "type")
+    if (all(c("Date", "Timestamp") %in% types)) {
+        ibex_unsupported("ifelse() mixes the days of a date with the seconds of a timestamp.", expr)
+    }
+    lapply(values, function(value) {
+        if (!value$type %in% c("Date", "Timestamp")) return(value)
+        if (is.list(value$code) && identical(value$code$kind, "capture")) {
+            number <- as.double(unclass(state$scalars[[value$code$id]]))
+            state$scalars[[value$code$id]] <- NULL
+            return(ibex_capture_scalar(state, number, expr))
+        }
+        if (value$type == "Date") {
+            value$code <- ibex_call("Float64", list(ibex_fragment("(", value$code, " - date\"1970-01-01\")")))
+        } else {
+            # A double does not hold today's nanoseconds, so the whole seconds go apart.
+            nanos <- ibex_fragment("(", value$code, " - timestamp\"1970-01-01T00:00:00\")")
+            part <- function(fn) ibex_call("Float64", list(ibex_call(fn, list(nanos, "1000000000"))))
+            value$code <- ibex_fragment("(", part("floordiv"), " + ", part("floormod"), " / 1000000000.0)")
+        }
+        value$type <- "Float64"
+        value
+    })
+}
+
 # ifelse() as the if_else() it equals. It differs in keeping no class, so that a
 # date comes out as a number, and in mixing any types.
 ibex_translate_ifelse <- function(expr, quo_env, x, context, state, inside_aggregate) {
@@ -1216,11 +1242,7 @@ ibex_translate_ifelse <- function(expr, quo_env, x, context, state, inside_aggre
         ibex_unsupported("Native ifelse() requires test, yes and no.", expr)
     }
     arms <- list(condition = matched$test, true = matched$yes, false = matched$no)
-    value <- ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate, arms)
-    if (value$type %in% c("Date", "Timestamp")) {
-        ibex_unsupported("ifelse() turns dates and times into numbers. if_else() keeps them.", expr)
-    }
-    value
+    ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate, arms, rules = "ifelse")
 }
 
 # data.table's fifelse() as the if_else() it equals. It is stricter with dates
@@ -1231,15 +1253,15 @@ ibex_translate_fifelse <- function(expr, quo_env, x, context, state, inside_aggr
         ibex_unsupported("Native fifelse() requires test, yes and no, with optional na.", expr)
     }
     arms <- list(condition = matched$test, true = matched$yes, false = matched$no, missing = matched$na)
-    ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate, arms, fifelse = TRUE)
+    ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate, arms, rules = "fifelse")
 }
 
-# `matched` holds the arguments by if_else()'s names. `fifelse` applies that
-# function's rules for dates and times.
+# `matched` holds the arguments by if_else()'s names. `rules` names the
+# function whose treatment of dates and times applies.
 ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggregate,
                                    matched = tryCatch(as.list(match.call(dplyr::if_else, expr))[-1L],
                                                       error = function(e) NULL),
-                                   fifelse = FALSE) {
+                                   rules = "if_else") {
     if (!all(c("condition", "true", "false") %in% names(matched)) ||
         any(!names(matched) %in% c("condition", "true", "false", "missing")) ||
         is.null(matched$true) || is.null(matched$false)) {
@@ -1279,7 +1301,8 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
         ibex_unsupported("Native if_else() cannot recycle a column against a scalar condition.", expr)
     }
 
-    if (!fifelse) branches <- ibex_dates_to_times(branches, x, state, expr)
+    branches <- switch(rules, if_else = ibex_dates_to_times(branches, x, state, expr),
+                       ifelse = ibex_times_to_numbers(branches, state, expr), fifelse = branches)
     types <- setdiff(unique(vapply(branches, `[[`, character(1), "type")), "Unknown")
     type <- if (length(types) && all(types %in% c("Int64", "Float64"))) {
         if ("Float64" %in% types) "Float64" else "Int64"
@@ -1308,7 +1331,7 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
                               ", (!", condition$code, ") => ", codes[[2L]],
                               ", else => ", codes[[3L]], " }")
         code$zone_arms <- codes
-        code$first_zone <- fifelse
+        code$first_zone <- rules == "fifelse"
     }
     nullable <- branches[[1L]]$nullable || branches[[2L]]$nullable ||
         (condition$nullable && branches[[3L]]$nullable)

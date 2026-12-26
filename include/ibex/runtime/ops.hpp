@@ -383,7 +383,8 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 [[nodiscard]] auto map(const runtime::Table& t, const std::vector<ir::FieldSpec>& fields)
     -> runtime::Table;
 
-[[nodiscard]] auto index(const runtime::Table& t, const std::vector<ir::OrderKey>& keys)
+[[nodiscard]] auto index(const runtime::Table& t, const std::vector<ir::OrderKey>& keys,
+                         const std::optional<std::string>& time_key = std::nullopt)
     -> runtime::Table;
 
 [[nodiscard]] auto as_timeframe(const runtime::Table& t, const std::string& column)

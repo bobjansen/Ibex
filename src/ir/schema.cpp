@@ -1096,17 +1096,23 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
 
         case NodeKind::Index: {
             const SchemaInfo input = child_schema(node, sources);
-            const auto& keys = node_cast<IndexNode>(node).keys();
+            const auto& index = node_cast<IndexNode>(node);
+            const auto& keys = index.keys();
+            const auto type_known = [&](const std::string& name) {
+                const auto* field = input.find(name);
+                return field != nullptr && field->type.has_value();
+            };
             // A key whose type is not known may or may not be the time index.
-            if (!input.is_known() || std::ranges::any_of(keys, [&](const OrderKey& key) {
-                    const auto* field = input.find(key.name);
-                    return field == nullptr || !field->type.has_value();
-                })) {
-                return SchemaInfo::unknown();
+            const bool decided = index.time_key().has_value()
+                                     ? type_known(*index.time_key())
+                                     : std::ranges::all_of(keys, type_known, &OrderKey::name);
+            auto time_index = std::expected<std::optional<std::string>, std::string>{};
+            if (input.is_known() && decided) {
+                time_index = index_time_key(keys, index.time_key(), [&](const std::string& name) {
+                    return is_time(input.find(name)->type);
+                });
             }
-            auto time_index = index_time_key(
-                keys, [&](const std::string& name) { return is_time(input.find(name)->type); });
-            if (!time_index.has_value()) {
+            if (!input.is_known() || !decided || !time_index.has_value()) {
                 return SchemaInfo::unknown();
             }
             SchemaInfo result =
@@ -1734,14 +1740,19 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
             }
             break;
         case NodeKind::Index: {
-            const auto& keys = node_cast<IndexNode>(node).keys();
+            const auto& index = node_cast<IndexNode>(node);
+            const auto& keys = index.keys();
             for (const auto& key : keys) {
                 if (input.find(key.name) == nullptr) {
                     return missing_column("index", key.name);
                 }
             }
-            const auto time_key = index_time_key(
-                keys, [&](const std::string& name) { return is_time(input.find(name)->type); });
+            // A named key of unknown type is checked when the rows are there.
+            const auto time_key =
+                index_time_key(keys, index.time_key(), [&](const std::string& name) {
+                    const auto& type = input.find(name)->type;
+                    return is_time(type) || (index.time_key().has_value() && !type.has_value());
+                });
             if (!time_key.has_value()) {
                 return time_key.error();
             }

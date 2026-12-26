@@ -1,0 +1,3 @@
+// `time` names the time index among several Date keys.
+let t = Table(600)[update { k = (seq(0) * 7919) % 7, ts = Date((seq(0) * 31) % 97), v = seq(0) }];
+t[update { due = Date(v % 13) }][index { k, due, ts }, time due, window 5d, update { total = rolling_sum(v) }, by k];

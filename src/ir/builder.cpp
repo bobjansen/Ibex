@@ -115,9 +115,11 @@ auto Builder::clone_node(const ir::Node& node) -> ir::NodePtr {
             clone = this->resample(rs.duration(), rs.group_by(), rs.aggregations());
             break;
         }
-        case ir::NodeKind::Index:
-            clone = this->index(ir::node_cast<ir::IndexNode>(node).keys());
+        case ir::NodeKind::Index: {
+            const auto& index = ir::node_cast<ir::IndexNode>(node);
+            clone = this->index(index.keys(), index.time_key());
             break;
+        }
         case ir::NodeKind::AsTimeframe: {
             const auto& atf = ir::node_cast<ir::AsTimeframeNode>(node);
             clone = this->as_timeframe(atf.column());

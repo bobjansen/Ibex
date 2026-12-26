@@ -116,8 +116,9 @@ class Builder {
                                               std::move(aggregations));
     }
 
-    [[nodiscard]] auto index(std::vector<OrderKey> keys) -> NodePtr {
-        return std::make_unique<IndexNode>(next_id(), std::move(keys));
+    [[nodiscard]] auto index(std::vector<OrderKey> keys,
+                             std::optional<std::string> time_key = std::nullopt) -> NodePtr {
+        return std::make_unique<IndexNode>(next_id(), std::move(keys), std::move(time_key));
     }
 
     [[nodiscard]] auto as_timeframe(std::string column) -> NodePtr {

@@ -206,9 +206,10 @@ auto sort_by_time_index(const Table& t, const std::string& column, const Executi
     return sorted;
 }
 
-/// `index { keys }`: `input` sorted by exactly `keys`, a TimeFrame if one of them
+/// `index { keys }, time named`: `input` sorted by exactly `keys`, a TimeFrame if one of them
 /// is its time index and a DataFrame if not, whatever `input` was.
-auto index_table(Table input, const std::vector<ir::OrderKey>& keys, const ExecutionContext& exec)
+auto index_table(Table input, const std::vector<ir::OrderKey>& keys,
+                 const std::optional<std::string>& named, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
     for (const auto& key : keys) {
         if (input.find(key.name) == nullptr) {
@@ -216,7 +217,7 @@ auto index_table(Table input, const std::vector<ir::OrderKey>& keys, const Execu
                                    "' not found (available: " + format_columns(input) + ")");
         }
     }
-    const auto time_index = ir::index_time_key(keys, [&](const std::string& name) {
+    const auto time_index = ir::index_time_key(keys, named, [&](const std::string& name) {
         const auto* column = input.find(name);
         return std::holds_alternative<Column<Timestamp>>(*column) ||
                std::holds_alternative<Column<Date>>(*column);
@@ -722,7 +723,8 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (!child.has_value()) {
                 return child;
             }
-            return index_table(std::move(*child), ir::node_cast<ir::IndexNode>(node).keys(), exec);
+            const auto& index = ir::node_cast<ir::IndexNode>(node);
+            return index_table(std::move(*child), index.keys(), index.time_key(), exec);
         }
         case ir::NodeKind::AsTimeframe: {
             const auto& atf = ir::node_cast<ir::AsTimeframeNode>(node);

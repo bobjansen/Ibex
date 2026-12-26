@@ -91,8 +91,10 @@ auto clone_node_shallow(const Node& node, std::uint64_t& next) -> NodePtr {
             return std::make_unique<DistinctNode>(id);
         case NodeKind::Order:
             return std::make_unique<OrderNode>(id, node_cast<OrderNode>(node).keys());
-        case NodeKind::Index:
-            return std::make_unique<IndexNode>(id, node_cast<IndexNode>(node).keys());
+        case NodeKind::Index: {
+            const auto& index = node_cast<IndexNode>(node);
+            return std::make_unique<IndexNode>(id, index.keys(), index.time_key());
+        }
         case NodeKind::AsTimeframe:
             return std::make_unique<AsTimeframeNode>(id, node_cast<AsTimeframeNode>(node).column());
         case NodeKind::Window: {

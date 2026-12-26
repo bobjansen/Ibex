@@ -1589,7 +1589,8 @@ guard           = "where" expr ;   (* row guard: scopes the update to matching r
 order_clause    = "order"
                 | "order" order_keys ;
 
-index_clause    = "index" order_keys ;   (* contextual word; at least one key *)
+index_clause    = "index" order_keys [ "," "time" col_name ] ;
+                                         (* contextual words; at least one key *)
 
 head_clause     = "head" expr ;
 tail_clause     = "tail" expr ;
@@ -2313,8 +2314,10 @@ differs in the type of the result:
   `index { symbol, ts }` ascends in time within each symbol, which is what
   `by symbol` needs (Section 9.5). As for `as_timeframe`, the time index may not
   contain nulls.
-- When several are, the time index is ambiguous and `index` is an error. Sort
-  with `order` instead, on `as_timeframe(t, column)` if a `TimeFrame` is wanted.
+- When several are, `time <column>` after the keys names the time index:
+  `index { symbol, recv, ts }, time recv`. It must be an ascending `Date` or
+  `Timestamp` key. Without it the time index is ambiguous and `index` is an
+  error.
 - When none is, the result is a `DataFrame`, also when the operand was a
   `TimeFrame`. An `Int` column is not converted, unlike in `as_timeframe`.
 
@@ -2327,8 +2330,9 @@ trades[index { symbol, ts }, window 5m, update { m = rolling_mean(price) }, by s
 trades[index ts][resample 1m, select { close = last(price) }]
 ```
 
-`index` is a contextual word: it is a clause only when keys follow it.
-`t[index]` and `t[index = x]` select a column of that name.
+`index` and `time` are contextual words. `index` is a clause only when keys
+follow it: `t[index]` and `t[index = x]` select a column of that name. `time`
+names the time index only between the keys and a column name.
 
 **`head <n>`**
 

@@ -264,6 +264,8 @@ struct OrderClause {
     bool is_braced = false;
     /// Written `index`: the result is a TimeFrame if a key is its time index.
     bool is_index = false;
+    /// The key written after `time`: the time index of an `index` clause.
+    std::optional<std::string> time_key = std::nullopt;
 };
 
 struct HeadClause {

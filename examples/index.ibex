@@ -24,6 +24,10 @@ trades[
 print("index { ts, symbol }:");
 trades[index { ts, symbol }];
 
+// With two time columns among the keys, `time` says which is the time index.
+print("index { symbol, recv, ts }, time recv:");
+trades[update { recv = ts + 250ms }][index { symbol, recv, ts }, time recv];
+
 // Without a time key the result is a DataFrame sorted on the keys.
 print("index symbol:");
 trades[select { symbol, price }][index symbol];

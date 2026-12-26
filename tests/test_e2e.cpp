@@ -4462,6 +4462,19 @@ TEST_CASE("E2E: the time order error names the keys to group by", "[e2e][window]
               .contains("add `by` with the keys the rows are sorted on before 'ts'"));
 }
 
+namespace {
+
+/// The error `query` over `kClusteredTicks` is refused with before it runs, or
+/// "" when it is not.
+auto refused_before_running(const std::string& query) -> std::string {
+    const auto parsed = parser::parse(kClusteredTicks + query);
+    REQUIRE(parsed.has_value());
+    const auto lowered = parser::lower(*parsed);
+    return lowered.has_value() ? "" : lowered.error().message;
+}
+
+}  // namespace
+
 TEST_CASE("E2E: resample does not depend on how a TimeFrame is clustered",
           "[e2e][resample][timeframe]") {
     // The middle bar has a row of each group.
@@ -4549,6 +4562,27 @@ TEST_CASE("E2E: index runs before window and after resample", "[e2e][index]") {
     }
 }
 
+TEST_CASE("E2E: index names its time index when several keys could be it", "[e2e][index]") {
+    const auto out = run(kIndexTable + "t[index { k, due, ts }, time due];", {});
+    CHECK(out.time_index() == "due");
+    // by row (k, due): (2,9) (1,8) (2,7) (1,6) (2,5) (1,4)
+    CHECK(col_i64(out, "v") == std::vector<std::int64_t>{5, 3, 1, 4, 2, 0});
+    CHECK(run(kIndexTable + "t[index { k, due, ts }, time ts];", {}).time_index() == "ts");
+    CHECK(run(kIndexTable + "t[index ts, time `ts`];", {}).time_index() == "ts");
+    CHECK(run(kIndexTable + "t[index { due, ts }, time due, head 1];", {}).rows() == 1);
+
+    // A Date before the time index may be the day it falls on.
+    const std::string days =
+        "let d = Table(3)[update { ts = ts\"2026-01-05T09:00:00\", day = Date(ts), v = 1 }];\n";
+    CHECK(run(days + "d[index { day, ts }, time ts][update { s = rolling_sum(v, 1h) }];", {})
+              .time_index() == "ts");
+
+    // `time` stays a column name.
+    const std::string named = "let n = Table(2)[update { time = Date(seq(0)), v = 1 - seq(0) }];\n";
+    CHECK(run(named + "n[index { v, time }, time time];", {}).time_index() == "time");
+    CHECK(run(named + "n[index time, time];", {}).columns.size() == 1);
+}
+
 TEST_CASE("E2E: index states an order and its type", "[e2e][index]") {
     const auto out = run(kIndexTable +
                              "let r = t[select { k, ts, v }][index { k, ts }]"
@@ -4567,7 +4601,11 @@ TEST_CASE("E2E: index refuses what it cannot index", "[e2e][index]") {
         return run_error(kIndexTable + query, {{"u", u}});
     };
     CHECK(error_of("u[index { ts, due }];").contains("both 'ts' and 'due'"));
+    CHECK(error_of("u[index { ts, due }];").contains("}, time ts`"));
     CHECK(error_of("u[index nope];").contains("column 'nope' not found"));
+    CHECK(error_of("t[index { k, ts }, time k];").contains("must be a Date or Timestamp column"));
+    CHECK(refused_before_running("t[index { k, ts }, time k];")
+              .contains("must be a Date or Timestamp column"));
     CHECK(error_of("t[update { ts = case { v > 2 => ts, else => null } }][index { k, ts }];")
               .contains("time index 'ts' is null"));
     // Only the time index: another key may be null.
@@ -4586,6 +4624,9 @@ TEST_CASE("E2E: index refuses what it cannot index", "[e2e][index]") {
     };
     CHECK(rejected("t[index { k, ts, due }];").contains("both 'ts' and 'due'"));
     CHECK(rejected("t[index nope];").contains("nope"));
+    CHECK(rejected("t[index { k, ts }, time due];").contains("must be an ascending key"));
+    CHECK(rejected("t[index { k, ts desc }, time ts];").contains("must be an ascending key"));
+    CHECK(rejected("t[order { k, ts }, time ts];").contains("expected"));
     CHECK(rejected("t[index {}];").contains("at least one key"));
     CHECK(rejected("t[order v, index k];").contains("order and index"));
     CHECK(rejected("t[index v, index k];").contains("duplicate index"));

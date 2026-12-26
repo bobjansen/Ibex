@@ -2287,8 +2287,25 @@ class Parser {
                 error_ = make_error(word, "index needs at least one key");
                 return std::nullopt;
             }
-            return OrderClause{
+            OrderClause clause{
                 .keys = std::move(keys->first), .is_braced = keys->second, .is_index = true};
+            if (starts_index_time()) {
+                advance();  // ','
+                advance();  // `time`
+                const Token name = peek();
+                auto time_key = consume_column_identifier("expected the time index");
+                if (!time_key.has_value()) {
+                    return std::nullopt;
+                }
+                const auto key = std::ranges::find(clause.keys, *time_key, &OrderKey::name);
+                if (key == clause.keys.end() || !key->ascending) {
+                    error_ = make_error(name, "the time index '" + *time_key +
+                                                  "' must be an ascending key of `index`");
+                    return std::nullopt;
+                }
+                clause.time_key = std::move(time_key);
+            }
+            return clause;
         }
         if (match(TokenKind::KeywordHead)) {
             auto count = parse_expression();
@@ -2448,6 +2465,18 @@ class Parser {
         return check_contextual("index", TokenKind::LBrace) ||
                check_contextual("index", TokenKind::Identifier) ||
                check_contextual("index", TokenKind::QuotedIdentifier);
+    }
+
+    /// `, time <column>` after the keys of `index`. `time` stays a column name:
+    /// no clause has a name directly after one.
+    [[nodiscard]] auto starts_index_time() const -> bool {
+        if (!check(TokenKind::Comma) || current_ + 2 >= tokens_.size()) {
+            return false;
+        }
+        const Token& word = tokens_[current_ + 1];
+        const TokenKind next = tokens_[current_ + 2].kind;
+        return word.kind == TokenKind::Identifier && word.lexeme == "time" &&
+               (next == TokenKind::Identifier || next == TokenKind::QuotedIdentifier);
     }
 
     [[nodiscard]] auto starts_implicit_select_clause() const -> bool {

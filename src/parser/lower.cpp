@@ -705,7 +705,7 @@ auto same_subquery_clause(const Clause& lhs, const Clause& rhs) -> bool {
             } else if constexpr (std::is_same_v<T, ByClause>) {
                 return same_subquery_fields(a.keys, b->keys);
             } else if constexpr (std::is_same_v<T, OrderClause>) {
-                return a.is_index == b->is_index &&
+                return a.is_index == b->is_index && a.time_key == b->time_key &&
                        std::ranges::equal(
                            a.keys, b->keys, [](const OrderKey& x, const OrderKey& y) {
                                return x.name == y.name && x.ascending == y.ascending &&
@@ -4800,8 +4800,8 @@ class Lowerer {
             keys.push_back(ir::OrderKey{
                 .name = key.name, .ascending = key.ascending, .nulls_first = key.nulls_first});
         }
-        auto node =
-            clause.is_index ? builder_.index(std::move(keys)) : builder_.order(std::move(keys));
+        auto node = clause.is_index ? builder_.index(std::move(keys), clause.time_key)
+                                    : builder_.order(std::move(keys));
         node->add_child(std::move(input));
         return node;
     }

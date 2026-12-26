@@ -1179,17 +1179,22 @@ class AsTimeframeNode final : public Node {
 
 /// Index node: `index { keys }`. Sorts by `keys` as an Order does, and makes the
 /// result a TimeFrame on its time key (`index_time_key`) or, without one, a
-/// DataFrame. A node of its own, not a flag on OrderNode: many passes drop, move
-/// or shorten an Order, which here would change the type of the result.
+/// DataFrame. `time_key` is the key a `time` after the keys names. A node of its own, not a flag on
+/// OrderNode: many passes drop, move or shorten an Order, which here would change the type of the
+/// result.
 class IndexNode final : public Node {
    public:
-    IndexNode(NodeId id, std::vector<OrderKey> keys)
-        : Node(NodeKind::Index, id), keys_(std::move(keys)) {}
+    IndexNode(NodeId id, std::vector<OrderKey> keys, std::optional<std::string> time_key)
+        : Node(NodeKind::Index, id), keys_(std::move(keys)), time_key_(std::move(time_key)) {}
 
     [[nodiscard]] auto keys() const noexcept -> const std::vector<OrderKey>& { return keys_; }
+    [[nodiscard]] auto time_key() const noexcept -> const std::optional<std::string>& {
+        return time_key_;
+    }
 
    private:
     std::vector<OrderKey> keys_;
+    std::optional<std::string> time_key_;
 };
 
 /// Ascribe node: a runtime-checked schema ascription (`expr as DataFrame<{...}>`).

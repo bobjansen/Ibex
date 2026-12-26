@@ -1216,7 +1216,11 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             auto var = fresh_var();
             *out_ << "    auto " << var << " = ibex::ops::index(" << child << ", {";
             emit_order_keys(index.keys());
-            *out_ << "});\n";
+            *out_ << "}";
+            if (index.time_key().has_value()) {
+                *out_ << ", \"" << escape_string(*index.time_key()) << "\"";
+            }
+            *out_ << ");\n";
             return var;
         }
 

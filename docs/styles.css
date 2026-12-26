@@ -1386,3 +1386,30 @@ table.bench {
 }
 
 .stat-tile .label code { overflow-wrap: anywhere; }
+
+/* ── Blog (docs/blog/build.py) ───────────────────────────────────────────── */
+
+.post { max-width: 46rem; }
+.post h1 { margin-top: 0.2rem; }
+.post h2 { margin-top: 2.2rem; }
+.post section h2 { margin-top: 0; }
+.post section { margin-top: 2rem; }
+.post .lead { margin-bottom: 1.8rem; }
+.post p, .post li { line-height: 1.65; }
+.post a { color: var(--accent); }
+.post img { max-width: 100%; height: auto; }
+.post table { display: block; overflow-x: auto; border-collapse: collapse; }
+
+.post th,
+.post td {
+  padding: 0.35rem 1rem 0.35rem 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+.post blockquote {
+  margin-left: 0;
+  padding-left: 1rem;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}

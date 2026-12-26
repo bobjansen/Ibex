@@ -2330,9 +2330,34 @@ trades[index { symbol, ts }, window 5m, update { m = rolling_mean(price) }, by s
 trades[index ts][resample 1m, select { close = last(price) }]
 ```
 
+**Naming the time index.** `, time <column>` directly after the keys says which
+key is the time index. It is needed when several keys could be, as with the time
+an exchange stamped a trade (`ts`) and the time it was received (`recv`):
+
+```
+trades[index { symbol, recv, ts }]             // ERROR: both could be the time index
+trades[index { symbol, recv, ts }, time recv]  // TimeFrame on recv
+
+// Trades received in the last minute, per symbol
+trades[index { symbol, recv, ts }, time recv,
+       window 1m, update { n = rolling_count() }, by symbol]
+```
+
+Only the keys decide how the rows are sorted: here by `symbol`, then `recv`,
+with `ts` breaking ties. `time` changes which column windows, `resample` and
+as-of joins measure time by. The position of the named key therefore still
+matters. `index { symbol, ts, recv }, time recv` sorts on `ts` first, so `recv`
+may go backwards within a symbol, and a duration window `by symbol` is then an
+error (Section 9.5). Put the time index directly after the keys to group by.
+
+A time column that is not a key needs no `time`: `index { symbol, recv }` keeps
+`ts` as an ordinary column. With one possible time index, naming it is allowed
+and changes nothing.
+
 `index` and `time` are contextual words. `index` is a clause only when keys
 follow it: `t[index]` and `t[index = x]` select a column of that name. `time`
-names the time index only between the keys and a column name.
+names the time index only between the keys and a column name, so
+`index { symbol, time }, time time` is valid.
 
 **`head <n>`**
 

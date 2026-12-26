@@ -218,7 +218,10 @@ prices[
 );
 
 <span class="cm">// Or sort and promote in a block: each symbol's rows together, time index ts</span>
-<span class="kw">let</span> ticks = trades[<span class="kw">index</span> { symbol, ts }];</code></pre>
+<span class="kw">let</span> ticks = trades[<span class="kw">index</span> { symbol, ts }];
+
+<span class="cm">// With two time columns among the keys, name the one to measure time by</span>
+<span class="kw">let</span> received = trades[<span class="kw">index</span> { symbol, recv, ts }, <span class="kw">time</span> recv];</code></pre>
         </div>
       </div>
 

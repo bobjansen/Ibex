@@ -4117,6 +4117,21 @@ within each partition they read, and are an error without them. Use `by`
 on the leading keys for the corresponding partitions, or restore global time
 order with a preceding `order` on the time index. Without `by`, the partition
 is the whole input. Row-offset calls use the current encounter order.
+
+After `index` with other keys before the time index, a duration window without
+`by` is a compile-time error where the schema is known, so whether it is
+accepted does not depend on the data:
+
+```
+trades[index { symbol, ts }][window 1m, update { n = rolling_count() }]  // ERROR: add `by symbol`
+```
+
+It is not an error when the program fixes those keys to one value, as
+`filter symbol == "AAPL"` does before or after the `index`. A `Date` or
+`Timestamp` key does not count either, since it may be the day of the time
+index. In those cases, after `head` or `tail`, with a `by`, and after `order`,
+the rows are checked when the window runs.
+
 `resample` puts its input in time order itself, so its bars do not depend on how
 the `TimeFrame` was sorted.
 

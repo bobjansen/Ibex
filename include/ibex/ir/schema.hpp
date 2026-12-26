@@ -34,6 +34,20 @@ namespace ibex::ir {
 /// silently: the point of the set is that a wrong answer is impossible.
 using UniqueKey = std::vector<std::string>;
 
+/// What the program says about a result's rows that lets a duration window over
+/// them be judged before the program runs (`check_column_refs`). It only ever
+/// refuses a program, so each fact is dropped wherever it might not hold.
+struct RowFacts {
+    /// Columns that may hold one value in every row, because a filter or an
+    /// update fixed them (`filter symbol == "AAPL"`). In doubt a column is
+    /// listed: being listed only withholds an error.
+    std::vector<std::string> single_valued;
+    /// The keys an `index` below sorts on before its time index, other than
+    /// Date and Timestamp keys: the rows are in time order within each
+    /// combination of them. Empty when nothing is known.
+    std::vector<std::string> time_within;
+};
+
 /// Result of schema propagation for a node: either a `Known` ordered list of
 /// columns, or `Unknown` (⊥) — the sound default that defeats static checking
 /// downstream and falls back to runtime validation.
@@ -106,9 +120,16 @@ class SchemaInfo {
     [[nodiscard]] auto declared() const noexcept -> const std::shared_ptr<const SchemaInfo>& {
         return declared_;
     }
-    void set_declared(std::shared_ptr<const SchemaInfo> declared) noexcept {
+    /// Takes the statement's row facts too: data never supplies any.
+    void set_declared(std::shared_ptr<const SchemaInfo> declared) {
         declared_ = std::move(declared);
+        if (declared_ != nullptr) {
+            row_facts_ = declared_->row_facts_;
+        }
     }
+
+    [[nodiscard]] auto row_facts() const noexcept -> const RowFacts& { return row_facts_; }
+    void set_row_facts(RowFacts facts) { row_facts_ = std::move(facts); }
 
     /// True when some unique key is a *subset* of `columns` — i.e. `columns`
     /// determines at most one row. The subset direction is the useful one: an
@@ -124,6 +145,7 @@ class SchemaInfo {
     std::size_t min_rows_ = 0;
     bool observed_ = false;
     std::shared_ptr<const SchemaInfo> declared_;
+    RowFacts row_facts_;
 };
 
 /// Maps a source/extern table name to its declared schema. An entry that is

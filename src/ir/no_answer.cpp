@@ -520,6 +520,7 @@ auto declared_facts(SourceSchemas sources) -> SourceSchemas {
             }
         }
         auto declared = SchemaInfo::known(std::move(fields), schema.is_open(), schema.time_index());
+        declared.set_row_facts(schema.row_facts());
         for (const auto& key : schema.unique_keys()) {
             declared.add_unique_key(key);
         }

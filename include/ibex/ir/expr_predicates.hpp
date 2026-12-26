@@ -134,6 +134,10 @@ struct BuiltinFunctionInfo {
 /// the row-order diagnostic.
 [[nodiscard]] auto find_order_dependent_call(const Expr& expr) -> std::string;
 
+/// A rolling call in `expr` over a duration, of its own or, `in_window`, of the
+/// `window` clause around it. Empty when there is none.
+[[nodiscard]] auto find_duration_window_call(const Expr& expr, bool in_window) -> std::string;
+
 /// The null behaviour of a *row-local* built-in, or `nullopt` when the name is
 /// not one: an unknown callee (a plugin, about which nothing is assumed) or a
 /// function whose kind rules the question out. `nullopt` means "no claim",

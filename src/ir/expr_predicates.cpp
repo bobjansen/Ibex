@@ -480,6 +480,23 @@ auto find_order_dependent_call(const Expr& expr) -> std::string {
     return found;
 }
 
+auto find_duration_window_call(const Expr& expr, bool in_window) -> std::string {
+    std::string found;
+    every_call(expr, [&](const CallExpr& call) {
+        if (is_rolling_func(call.callee)) {
+            const auto has = [&](std::string_view window) {
+                return std::ranges::find(call.named_args, window, &NamedArg::name) !=
+                       call.named_args.end();
+            };
+            if (has("__window_ns") || (in_window && !has("__window_n"))) {
+                found = call.callee;
+            }
+        }
+        return found.empty();
+    });
+    return found;
+}
+
 auto is_bucket_local_window_expr(const Expr& expr) -> bool {
     return every_call(expr, [](const CallExpr& call) {
         const auto kind = fn_kind(call.callee);

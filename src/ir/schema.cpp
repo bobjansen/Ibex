@@ -371,7 +371,133 @@ auto without_unique_keys(SchemaInfo info) -> SchemaInfo {
     if (!info.is_known()) {
         return info;
     }
-    return SchemaInfo::known(info.fields(), info.is_open(), info.time_index());
+    auto out = SchemaInfo::known(info.fields(), info.is_open(), info.time_index());
+    out.set_row_facts(info.row_facts());
+    return out;
+}
+
+/// Whether `info` may have a column `name`.
+auto may_have(const SchemaInfo& info, const std::string& name) -> bool {
+    return !info.is_known() || info.find(name) != nullptr;
+}
+
+auto lists(const std::vector<std::string>& names, const std::string& name) -> bool {
+    return std::ranges::find(names, name) != names.end();
+}
+
+/// Carry the single-valued columns of `input` that `out` still has, for an
+/// operator whose rows take their values from its rows.
+void inherit_single_valued(const SchemaInfo& input, SchemaInfo& out) {
+    RowFacts facts = out.row_facts();
+    for (const auto& name : input.row_facts().single_valued) {
+        if (may_have(out, name) && !lists(facts.single_valued, name)) {
+            facts.single_valued.push_back(name);
+        }
+    }
+    out.set_row_facts(std::move(facts));
+}
+
+/// Carry all of `input`'s row facts, for an operator that also keeps the rows
+/// in their order. The time order needs every key it is stated in.
+void inherit_row_facts(const SchemaInfo& input, SchemaInfo& out) {
+    inherit_single_valued(input, out);
+    const auto& within = input.row_facts().time_within;
+    if (input.time_index() == out.time_index() &&
+        std::ranges::all_of(within, [&](const std::string& key) { return may_have(out, key); })) {
+        RowFacts facts = out.row_facts();
+        facts.time_within = within;
+        out.set_row_facts(std::move(facts));
+    }
+}
+
+/// `info` for an operator that may put its rows in another order, or keep so
+/// few that they are in time order.
+auto without_time_order(SchemaInfo info) -> SchemaInfo {
+    RowFacts facts = info.row_facts();
+    facts.time_within.clear();
+    info.set_row_facts(std::move(facts));
+    return info;
+}
+
+/// Whether `expr` may have one value for all rows of `input`. A name `input`
+/// does not have is a scalar.
+auto is_single_valued(const Expr& expr, const SchemaInfo& input) -> bool {
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Literal>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, ColumnRef>) {
+                return node.lexical || input.find(node.name) == nullptr ||
+                       lists(input.row_facts().single_valued, node.name);
+            } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+                return is_single_valued(*node.left, input) && is_single_valued(*node.right, input);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                return fn_kind(node.callee) == FnKind::Scalar &&
+                       std::ranges::all_of(node.args, [&](const auto& arg) {
+                           return is_single_valued(*arg, input);
+                       });
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+/// Add to `names` the columns that rows passing `predicate` hold one value of:
+/// `column == value`, also as a part of an `&&`.
+void add_fixed_columns(const Expr& predicate, const SchemaInfo& input,
+                       std::vector<std::string>& names) {
+    if (const auto* logical = std::get_if<LogicalExpr>(&predicate.node);
+        logical != nullptr && logical->op == LogicalOp::And) {
+        add_fixed_columns(*logical->left, input, names);
+        add_fixed_columns(*logical->right, input, names);
+        return;
+    }
+    const auto* compare = std::get_if<CompareExpr>(&predicate.node);
+    if (compare == nullptr || compare->op != CompareOp::Eq) {
+        return;
+    }
+    const auto add = [&](const Expr& side, const Expr& other) {
+        const auto* column = std::get_if<ColumnRef>(&side.node);
+        if (column != nullptr && !column->lexical && is_single_valued(other, input) &&
+            !lists(names, column->name)) {
+            names.push_back(column->name);
+        }
+    };
+    add(*compare->left, *compare->right);
+    add(*compare->right, *compare->left);
+}
+
+/// The row facts of `update` over `input`. Its fields run in order.
+auto updated_row_facts(const UpdateNode& update, SchemaInfo input) -> RowFacts {
+    // The rows of a grouped update come out group by group.
+    if (!update.group_by().empty()) {
+        input = without_time_order(std::move(input));
+    }
+    const auto assign = [&](const std::string& name, bool single_valued) {
+        RowFacts facts = input.row_facts();
+        std::erase(facts.single_valued, name);
+        if (single_valued) {
+            facts.single_valued.push_back(name);
+        }
+        if (lists(facts.time_within, name)) {
+            facts.time_within.clear();
+        }
+        input.set_row_facts(std::move(facts));
+    };
+    for (const auto& field : update.fields()) {
+        assign(field.alias, update.guard() == nullptr && is_single_valued(field.expr, input));
+    }
+    for (const auto& tuple : update.tuple_fields()) {
+        for (const auto& alias : tuple.aliases) {
+            assign(alias, false);
+        }
+        if (tuple.aliases.empty()) {
+            input = without_time_order(std::move(input));  // merges another table's columns
+        }
+    }
+    return input.row_facts();
 }
 
 /// Carry `input`'s unique constraints into `out` for an operator that only
@@ -435,6 +561,7 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
     SchemaInfo result = SchemaInfo::known(std::move(out), open, std::move(time_index));
     // Row-preserving, so a key survives iff the projection keeps all its columns.
     inherit_unique_keys(input, result);
+    inherit_row_facts(input, result);
     return result;
 }
 
@@ -507,6 +634,9 @@ auto update_schema(const std::vector<FieldSpec>& fields,
 
 /// Apply a filter's proofs to the schema flowing through it.
 auto filtered_schema(const Expr& predicate, SchemaInfo input) -> SchemaInfo {
+    RowFacts facts = input.row_facts();
+    add_fixed_columns(predicate, input, facts.single_valued);
+    input.set_row_facts(std::move(facts));
     if (!input.is_known()) {
         return input;
     }
@@ -524,6 +654,7 @@ auto filtered_schema(const Expr& predicate, SchemaInfo input) -> SchemaInfo {
     // Row-dropping, so every unique key survives -- the same reason
     // `inherit_unique_keys` gives.
     inherit_unique_keys(input, result);
+    inherit_row_facts(input, result);
     return result;
 }
 
@@ -1014,6 +1145,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
         case NodeKind::Order:
         case NodeKind::Head:
         case NodeKind::Tail:
+            return without_time_order(child_schema(node, sources));
         case NodeKind::CollectPoison:
             return child_schema(node, sources);
 
@@ -1029,7 +1161,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             // construction -- but only once we know what "all columns" are. An
             // open schema may hide the column that separates two rows agreeing
             // on every listed one.
-            SchemaInfo out = child_schema(node, sources);
+            SchemaInfo out = without_time_order(child_schema(node, sources));
             if (out.is_known() && !out.is_open()) {
                 UniqueKey all;
                 all.reserve(out.fields().size());
@@ -1079,6 +1211,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             // it is null-free in every operand, so each proof has to survive a
             // vote rather than ride along with the schema it was written on.
             SchemaInfo result = without_unique_keys(child_schema(node, sources));
+            result.set_row_facts({});  // nor what one operand's rows have in common
             if (!result.is_known()) {
                 return result;
             }
@@ -1113,11 +1246,29 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                 });
             }
             if (!input.is_known() || !decided || !time_index.has_value()) {
-                return SchemaInfo::unknown();
+                SchemaInfo unknown;
+                inherit_single_valued(input, unknown);
+                return unknown;
+            }
+            RowFacts facts;
+            if (time_index->has_value()) {
+                for (const auto& key : keys) {
+                    if (key.name == **time_index) {
+                        break;
+                    }
+                    // A Date may be the day of the time index, and time then
+                    // ascends over all rows.
+                    if (type_known(key.name) && !is_time(input.find(key.name)->type) &&
+                        !lists(facts.time_within, key.name)) {
+                        facts.time_within.push_back(key.name);
+                    }
+                }
             }
             SchemaInfo result =
                 SchemaInfo::known(input.fields(), input.is_open(), std::move(*time_index));
             inherit_unique_keys(input, result);  // row-preserving
+            result.set_row_facts(std::move(facts));
+            inherit_single_valued(input, result);
             return result;
         }
 
@@ -1139,6 +1290,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             }
             SchemaInfo result = SchemaInfo::known(std::move(out), input.is_open(), atf.column());
             inherit_unique_keys(input, result);  // row-preserving
+            inherit_single_valued(input, result);
             return result;
         }
 
@@ -1176,14 +1328,22 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
             for (auto& key : keys) {
                 result.add_unique_key(std::move(key));
             }
+            RowFacts facts = input.row_facts();
+            for (auto* columns : {&facts.single_valued, &facts.time_within}) {
+                for (auto& name : *columns) {
+                    name = names.output_name(name);
+                }
+            }
+            result.set_row_facts(std::move(facts));
             return result;
         }
 
         case NodeKind::Update: {
             const auto& update = node_cast<UpdateNode>(node);
-            SchemaInfo result =
-                update_schema(update.fields(), update.tuple_fields(), child_schema(node, sources),
-                              update.guard() != nullptr);
+            const SchemaInfo input = child_schema(node, sources);
+            SchemaInfo result = update_schema(update.fields(), update.tuple_fields(), input,
+                                              update.guard() != nullptr);
+            result.set_row_facts(updated_row_facts(update, input));
             // `update = expr` merges every column of its source, under the
             // source's own names: known only when the source's schema is.
             for (const auto& tuple : update.tuple_fields()) {
@@ -1236,7 +1396,15 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                                           .type = expr_type(field.expr, input),
                                           .nulls = expr_nullability(field.expr, input)});
             }
-            return SchemaInfo::known(std::move(out));
+            SchemaInfo result = SchemaInfo::known(std::move(out));
+            RowFacts facts;
+            for (const auto& field : map_node.fields()) {
+                if (is_single_valued(field.expr, input)) {
+                    facts.single_valued.push_back(field.alias);
+                }
+            }
+            result.set_row_facts(std::move(facts));
+            return result;
         }
 
         case NodeKind::Aggregate: {
@@ -1275,6 +1443,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                 keys.push_back(key.name);
             }
             result.add_unique_key(std::move(keys));
+            inherit_single_valued(input, result);
             return result;
         }
 
@@ -1336,6 +1505,22 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                 std::move(out), left_only ? left.is_open() : (left.is_open() || right.is_open()),
                 std::move(time_index));
             add_join_unique_keys(join, left, right, plan, result);
+            RowFacts facts;
+            for (const auto& column : plan) {
+                const bool from_left = column.side == JoinOutputSide::Left;
+                const SchemaInfo& source = from_left ? left : right;
+                const std::string& name = source.fields()[column.source_index].name;
+                // A key equals the key of the other side.
+                const bool by_key =
+                    from_left && std::ranges::any_of(join.keys(), [&](const auto& key) {
+                        return key.left == name &&
+                               lists(right.row_facts().single_valued, key.right);
+                    });
+                if (by_key || lists(source.row_facts().single_valued, name)) {
+                    facts.single_valued.push_back(column.name);
+                }
+            }
+            result.set_row_facts(std::move(facts));
             return result;
         }
 
@@ -1402,6 +1587,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                 auto result =
                     SchemaInfo::known(std::move(kept), input.is_open(), input.time_index());
                 inherit_unique_keys(input, result);
+                inherit_row_facts(input, result);
                 return result;
             }
             std::vector<SchemaField> out = asc.schema();
@@ -1413,7 +1599,9 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                     field.nulls = from_input->nulls;
                 }
             }
-            return SchemaInfo::known(std::move(out), /*open=*/false);
+            SchemaInfo result = SchemaInfo::known(std::move(out), /*open=*/false);
+            inherit_single_valued(input, result);
+            return result;
         }
 
         case NodeKind::Columns:
@@ -1484,7 +1672,9 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                 }
             }
             out.push_back(SchemaField{.name = "value", .type = value_type, .nulls = value_nulls});
-            return SchemaInfo::known(std::move(out));
+            SchemaInfo result = SchemaInfo::known(std::move(out));
+            inherit_single_valued(input, result);
+            return result;
         }
 
         case NodeKind::Cov:
@@ -1555,6 +1745,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                 }
                 result.add_unique_key(std::move(keys));
             }
+            inherit_single_valued(input, result);
             return result;
         }
 
@@ -1570,14 +1761,14 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
         // time index and unique constraints pass through -- and the filter's
         // proofs come through with them, as they do for the unfused shapes.
         case NodeKind::FilterHead:
-            return filtered_schema(node_cast<FilterHeadNode>(node).predicate(),
-                                   child_schema(node, sources));
+            return without_time_order(filtered_schema(node_cast<FilterHeadNode>(node).predicate(),
+                                                      child_schema(node, sources)));
         case NodeKind::FilterTail:
-            return filtered_schema(node_cast<FilterTailNode>(node).predicate(),
-                                   child_schema(node, sources));
+            return without_time_order(filtered_schema(node_cast<FilterTailNode>(node).predicate(),
+                                                      child_schema(node, sources)));
         // Head(Order(x)): no predicate, so nothing to prove.
         case NodeKind::TopK:
-            return child_schema(node, sources);
+            return without_time_order(child_schema(node, sources));
 
         // Data-dependent output columns or not yet modelled: Unknown is sound.
         case NodeKind::Dcast:
@@ -1628,6 +1819,46 @@ namespace {
 
 auto missing_column(std::string_view clause, const std::string& name) -> std::string {
     return std::string(clause) + ": column '" + name + "' not found in input";
+}
+
+/// The error for a duration window over all rows of `input` when an `index` put
+/// them in time order only within each combination of other keys. With a `by`
+/// whether the rows of a group are in time order is for the data to say.
+/// `in_window`: a call without a window of its own takes a clause's duration.
+auto check_time_order(const UpdateNode& update, const SchemaInfo& input, bool in_window)
+    -> std::optional<std::string> {
+    const RowFacts& facts = input.row_facts();
+    if (!update.group_by().empty() || !input.time_index().has_value()) {
+        return std::nullopt;
+    }
+    std::string keys;
+    std::size_t count = 0;
+    for (const auto& key : facts.time_within) {
+        if (!lists(facts.single_valued, key)) {
+            keys.append(count == 0 ? "" : ", ").append(key);
+            ++count;
+        }
+    }
+    if (count == 0) {
+        return std::nullopt;
+    }
+    for (const auto& field : update.fields()) {
+        std::string error = find_duration_window_call(field.expr, in_window);
+        if (!error.empty()) {
+            const std::string& index = *input.time_index();
+            error.append(": a duration window needs its rows in time order, and `index` put '")
+                .append(index)
+                .append("' in order only within each ")
+                .append(keys)
+                .append("\n  hint: add `by ")
+                .append(count == 1 ? keys : "{ " + keys + " }")
+                .append("`, or `order ")
+                .append(index)
+                .append("` first");
+            return error;
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -1808,6 +2039,12 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
                 if (input.find(ref.name) == nullptr) {
                     return missing_column("by", ref.name);
                 }
+            }
+            return check_time_order(node_cast<UpdateNode>(node), input, false);
+        case NodeKind::Window:
+            if (const Node& below = *node.children().front(); below.kind() == NodeKind::Update) {
+                return check_time_order(node_cast<UpdateNode>(below), child_schema(below, sources),
+                                        true);
             }
             break;
         default:

@@ -4475,6 +4475,69 @@ auto refused_before_running(const std::string& query) -> std::string {
 
 }  // namespace
 
+TEST_CASE("E2E: a duration window over all rows of an index on other keys is refused",
+          "[e2e][index][window]") {
+    const std::string roll = "[window 5m, update { s = rolling_sum(v) }];";
+    CHECK(
+        refused_before_running("t[index { k, ts }]" + roll)
+            .contains("'ts' in order only within each k\n  hint: add `by k`, or `order ts` first"));
+    for (const std::string query : {
+             "t[index { k, ts }, window 5m, update { s = rolling_sum(v) }];",
+             "t[index { k, ts }, window 5m aligned, select { s = sum(v) }];",
+             "t[index { k, ts }][update { s = rolling_sum(v, 5m) }];",
+             "t[index { k, ts }][update { s = 1 + rolling_sum(v, 5m) }];",
+             "t[index { k, ts }][filter v > 1][update { w = v }][window 5m, update { s = "
+             "rolling_sum(v) }];",
+             "t[index { k, ts }][filter k != 1][update { s = rolling_sum(v, 5m) }];",
+             "let c = t[index { k, ts }];\nc[update { s = rolling_sum(v, 5m) }];",
+             // The filter was on another value than the one `k` has now.
+             "t[filter k == 1][update { k = v }][index { k, ts }][update { s = rolling_sum(v, 5m) "
+             "}];",
+         }) {
+        INFO(query);
+        CHECK(refused_before_running(query).contains("add `by k`"));
+    }
+    CHECK(refused_before_running("t[index { k, other, ts }][rename { g = k }]" + roll)
+              .contains("add `by { g, other }`"));
+    CHECK(refused_before_running("t[index { k, other, ts }][filter k == 1]" + roll)
+              .contains("add `by other`"));
+}
+
+TEST_CASE("E2E: a duration window over an index in time order runs", "[e2e][index][window]") {
+    const std::string roll = "[update { s = rolling_sum(v, 5m) }];";
+    for (const auto& query : std::initializer_list<std::string>{
+             "t[index { ts, k }]" + roll,
+             "t[index { k, ts }][order ts]" + roll,
+             "t[index { k, ts }][update { s = rolling_sum(v, 5m) }, by k];",
+             // A count window reads the rows as they stand.
+             "t[index { k, ts }][window 5m, update { s = rolling_sum(v, 2) }];",
+             // One value of `k`, however the program says so.
+             "t[index { k, ts }][filter k == 1]" + roll,
+             "t[index { k, ts }][filter v > 0 && 1 == k]" + roll,
+             "t[filter k == 1][index { k, ts }]" + roll,
+             "t[filter k == 1][select { g = k, ts, v }][index { g, ts }]" + roll,
+             "t[update { k = 7 }][index { k, ts }]" + roll,
+             "let a = t[filter k == 1];\nlet b = a[index { k, ts }];\nb" + roll,
+             "(t join Table { k = [1, 2], w = [5, 6] } on k)[filter k == 1][index { k, ts }]" +
+                 roll,
+             "let j = (t join Table { k = [1, 2], w = [5, 6] } on k)[filter k == 1];\n"
+             "j[index { k, ts }][update { s = rolling_sum(v, 5m) }] semi join j on ts;",
+             "t[filter k == 1][select { v = sum(v) }, by { k, ts }][index { k, ts }]" + roll,
+             "(t[filter k == 1] as DataFrame<{ k: Int64, ts: Timestamp, v: Int64 }>)"
+             "[index { k, ts }]" +
+                 roll,
+         }) {
+        INFO(query);
+        CHECK(refused_before_running(query).empty());
+        CHECK(run(kClusteredTicks + query, {}).rows() > 0);
+    }
+    // A scalar is one value too.
+    CHECK(
+        refused_before_running("let one = 1;\nt[filter k == one][index { k, ts }]" + roll).empty());
+    // A few rows may lie in one group: the data decides.
+    CHECK(run(kClusteredTicks + "t[index { k, ts }][head 2]" + roll, {}).rows() == 2);
+}
+
 TEST_CASE("E2E: resample does not depend on how a TimeFrame is clustered",
           "[e2e][resample][timeframe]") {
     // The middle bar has a row of each group.

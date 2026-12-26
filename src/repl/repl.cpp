@@ -4651,7 +4651,12 @@ auto stated_let_schema(const parser::Expr& value, const std::optional<parser::Ty
             .nulls = field.nullable ? ir::Nullability::Maybe : ir::Nullability::Never});
     }
     auto schema = ir::SchemaInfo::known(std::move(fields), declared->open);
-    schema.set_min_rows(stated != nullptr ? stated->min_rows() : 0);
+    if (stated != nullptr) {
+        schema.set_min_rows(stated->min_rows());
+        // As after an `as` with this type.
+        schema.set_row_facts(
+            {.single_valued = stated->row_facts().single_valued, .time_within = {}});
+    }
     return std::make_shared<const ir::SchemaInfo>(std::move(schema));
 }
 

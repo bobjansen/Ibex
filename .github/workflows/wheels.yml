@@ -48,7 +48,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  already-tested:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/already-tested.yml
+
   wheels:
+    needs: already-tested
+    # Always on main: its run fills the ccache that pull requests start from.
+    if: github.event_name != 'pull_request' || needs.already-tested.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:

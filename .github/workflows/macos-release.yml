@@ -12,6 +12,9 @@ on:
       - "docs/**"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
 
 # A newer push to the same branch or pull request replaces the run before it.
 concurrency:

@@ -260,6 +260,10 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $out -notmatch '\| 100 \|') { throw 'smoke script failed' }
 
   wheels:
+    # What the jobs of the called workflow ask for.
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/wheels.yml
     with:
       ref: ${{ inputs.tag || github.ref_name }}

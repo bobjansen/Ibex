@@ -1,7 +1,11 @@
 name: Already tested
 
-# Tells the workflow that calls it whether this push to main needs no run: a
-# fast-forward merge puts the very commit on main that its pull request tested.
+# Tells the workflow that calls it whether this push needs no run, because the
+# workflow passed on the same code before:
+# - on main, a fast-forward merge puts the very commit there that its pull
+#   request tested;
+# - on a pull request, only documentation changed since a commit that passed.
+#   `paths-ignore` cannot tell: it looks at all files of the pull request.
 # Any other push gives `false`, and so does a lookup that fails.
 on:
   workflow_call:
@@ -20,11 +24,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # The calling workflow: owner/repo/.github/workflows/ci.yml@refs/...
           WORKFLOW: ${{ github.workflow_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           skip=false
+          file="${WORKFLOW%%@*}"
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/${file##*/}/runs"
           if [ "$GITHUB_EVENT_NAME $GITHUB_REF" = "push refs/heads/main" ]; then
-            file="${WORKFLOW%%@*}"
-            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/${file##*/}/runs?head_sha=$GITHUB_SHA&event=pull_request&status=success" --jq .total_count) || passed=0
+            passed=$(gh api "$runs?head_sha=$GITHUB_SHA&event=pull_request&status=success" --jq .total_count) || passed=0
             if [ "$passed" -gt 0 ]; then skip=true; fi
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            tested=$(gh api -X GET "$runs" -f branch="$GITHUB_HEAD_REF" -f event=pull_request -f status=success -F per_page=1 --jq '.workflow_runs[0].head_sha // empty') || tested=""
+            if [ -n "$tested" ]; then
+              # `ahead`: nothing tested was taken back. The API lists at most
+              # 300 files; a renamed file counts under its old name too.
+              skip=$(gh api "repos/$GITHUB_REPOSITORY/compare/$tested...$HEAD_SHA" --jq '
+                (.status == "ahead" or .status == "identical") and (.files | length) < 300 and
+                ([.files[] | .filename, (.previous_filename // empty)]
+                  | all(startswith("docs/") or endswith(".md")))') || skip=false
+            fi
           fi
           echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"

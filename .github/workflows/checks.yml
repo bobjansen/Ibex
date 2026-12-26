@@ -1,7 +1,8 @@
 name: Checks
 
 # Seconds-long checks that read documentation too, so they run on every push.
-# The workflows that build Ibex skip pushes that only touch documentation.
+# The workflows that build Ibex skip pushes and pull requests that only touch
+# documentation.
 on:
   push:
     branches: [main]

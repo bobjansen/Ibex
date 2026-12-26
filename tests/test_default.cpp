@@ -132,6 +132,37 @@ TEST_CASE("default = panic fails only where a group with no answer is collected"
     CHECK(dropped->rows() == 2);
 }
 
+TEST_CASE("default = panic without a message names the call", "[default][panic]") {
+    const std::string table = "let t = Table { g = [1, 2], x = [1, 2], s = [\"1\", \"a\"] };\n";
+    const auto error_of = [&](const std::string& query) {
+        const auto result = run_with_scalars(table + query);
+        return result.has_value() ? std::string() : result.error();
+    };
+    CHECK(error_of("t[filter x > 5][select { m = mean(x, default = panic) }];") ==
+          "panic: mean(x) has no answer");
+    // As written, on one line and without what the default itself adds.
+    CHECK(error_of("t[filter x > 5][select { q = quantile(x *2,  // the median\n"
+                   "  0.5, default = panic) }];") == "panic: quantile(x *2, 0.5) has no answer");
+    CHECK(error_of("t[update { p = lag(x, 1, default = panic) }];") ==
+          "panic: lag(x, 1) has no answer");
+    CHECK(error_of("t[update { sd = rolling_std(x, 2, default = panic) }];") ==
+          "panic: rolling_std(x, 2) has no answer");
+    CHECK(error_of("t[update { n = Int64(s, default = panic) }];") ==
+          "panic: Int64(s) has no answer");
+    CHECK(error_of("t[update { n = Decimal(s, 10, 2, default = panic) }];") ==
+          "panic: Decimal(s, 10, 2) has no answer");
+    CHECK(error_of("let a = scalar(t[filter x > 5], x, default = panic);\nt[update { a = ^a }];")
+              .contains("scalar(t[filter x > 5], x) has no answer"));
+    // It waits until the value is needed, as with a message.
+    CHECK(error_of("t[update { n = Int64(s, default = panic) }][filter x == 1];").empty());
+
+    // Only there: elsewhere a panic says why.
+    CHECK(error_of("t[update { n = case { x > 1 => panic, else => x } }];")
+              .contains("expected '(' after 'panic'"));
+    CHECK(error_of("t[update { n = coalesce(x, panic) }];").contains("expected '(' after 'panic'"));
+    CHECK(error_of("t[select { n = sum(x, default = panic) }];").contains("always has an answer"));
+}
+
 TEST_CASE("default = is checked", "[default]") {
     // The default must have the aggregate's type.
     auto mistyped = run(std::string(kTable) + "t[select { m = min(x, default = 0.5) }, by g];");

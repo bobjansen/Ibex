@@ -154,7 +154,7 @@ prices[select { mean_price = mean(price, default = null) }, by symbol];
 ```
 
 A group whose `price` values are all null has no mean, so the call says what
-to give there: a value (`default = 0.0`), `null`, or `panic("...")` to fail.
+to give there: a value (`default = 0.0`), `null`, or `panic` to fail.
 A call that states nothing, and that the compiler cannot prove has an answer,
 is an error. `count` and `sum` always have an
 answer (0 for no values) and need no default.

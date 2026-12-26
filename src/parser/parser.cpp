@@ -1654,6 +1654,7 @@ class Parser {
             if (!consume(TokenKind::LParen, "expected '(' after Decimal in cast expression")) {
                 return nullptr;
             }
+            const std::size_t arguments = current_;
             auto arg = parse_expression();
             if (!arg) {
                 return nullptr;
@@ -1683,7 +1684,7 @@ class Parser {
             if (!scale.has_value()) {
                 return nullptr;
             }
-            auto parsed = parse_cast_default();
+            auto parsed = parse_cast_default("Decimal", arguments);
             if (!parsed.has_value()) {
                 return nullptr;
             }
@@ -1728,11 +1729,12 @@ class Parser {
             advance();
             std::string type_name(previous().lexeme);
             if (match(TokenKind::LParen)) {
+                const std::size_t arguments = current_;
                 auto arg = parse_expression();
                 if (!arg) {
                     return nullptr;
                 }
-                auto default_value = parse_cast_default();
+                auto default_value = parse_cast_default(type_name, arguments);
                 if (!default_value.has_value()) {
                     return nullptr;
                 }
@@ -1886,18 +1888,34 @@ class Parser {
         std::vector<ExprPtr> args;
         std::vector<NamedArg> named_args;
         bool seen_named = false;
+        // The arguments as written, for the message of a bare `default = panic`.
+        std::string written;
+        std::optional<std::size_t> bare_panic;  // its place in `named_args`
         if (!check(TokenKind::RParen)) {
             do {
+                const std::size_t begin = current_;
+                const auto add_written = [&] {
+                    written.append(written.empty() ? "" : ", ").append(source_text(begin));
+                };
                 // Named arg: identifier = expr (only when not followed by == or !=)
                 if (peek().kind == TokenKind::Identifier && peek_next().kind == TokenKind::Eq) {
                     seen_named = true;
                     std::string arg_name{peek().lexeme};
                     advance();  // consume identifier
                     advance();  // consume '='
+                    if (arg_name == "default" && starts_bare_panic() &&
+                        (default_is_native(callee) || default_is_refused(callee))) {
+                        advance();
+                        bare_panic = named_args.size();
+                        named_args.push_back(
+                            NamedArg{.name = std::move(arg_name), .value = nullptr});
+                        continue;
+                    }
                     auto val = parse_expression();
                     if (!val) {
                         return nullptr;
                     }
+                    add_written();
                     named_args.push_back(
                         NamedArg{.name = std::move(arg_name), .value = std::move(val)});
                 } else {
@@ -1909,12 +1927,16 @@ class Parser {
                     if (!arg) {
                         return nullptr;
                     }
+                    add_written();
                     args.push_back(std::move(arg));
                 }
             } while (match(TokenKind::Comma) && !check(TokenKind::RParen));
         }
         if (!consume(TokenKind::RParen, "expected ')' after argument list")) {
             return nullptr;
+        }
+        if (bare_panic.has_value()) {
+            named_args[*bare_panic].value = no_answer_panic(callee, written);
         }
         if (callee == "coalesce" && args.size() == 1 && named_args.empty()) {
             // There is no one-argument coalesce: `default = null` expands to
@@ -1968,17 +1990,57 @@ class Parser {
         return wrapped;
     }
 
+    /// `panic` without a message, as the whole value of an argument.
+    [[nodiscard]] auto starts_bare_panic() const -> bool {
+        return check(TokenKind::KeywordPanic) &&
+               (peek_next().kind == TokenKind::Comma || peek_next().kind == TokenKind::RParen);
+    }
+
+    /// `default = panic` on a call `callee(arguments)`: a panic that names it.
+    static auto no_answer_panic(const std::string& callee, const std::string& arguments)
+        -> ExprPtr {
+        std::vector<ExprPtr> args;
+        args.push_back(make_literal(callee + "(" + arguments + ") has no answer"));
+        auto expr = std::make_unique<Expr>();
+        expr->node = CallExpr{.callee = "panic", .args = std::move(args), .named_args = {}};
+        return expr;
+    }
+
+    /// The tokens from `begin` to the current one as written, with one space
+    /// where the source has any space, line break or comment.
+    [[nodiscard]] auto source_text(std::size_t begin) const -> std::string {
+        std::string out;
+        for (std::size_t i = begin; i < current_; ++i) {
+            const std::string_view lexeme = tokens_[i].lexeme;
+            if (i > begin) {
+                const std::string_view before = tokens_[i - 1].lexeme;
+                if (before.data() + before.size() != lexeme.data()) {
+                    out += ' ';
+                }
+            }
+            out += lexeme;
+        }
+        return out;
+    }
+
     /// A cast's `, default = d` before its ')': `d`, nullptr when there is
-    /// none, nullopt on a parse error.
-    auto parse_cast_default() -> std::optional<ExprPtr> {
+    /// none, nullopt on a parse error. The cast is `callee`, its arguments
+    /// start at token `arguments`.
+    auto parse_cast_default(const std::string& callee, std::size_t arguments)
+        -> std::optional<ExprPtr> {
         if (!check(TokenKind::Comma) || peek_next().kind != TokenKind::Identifier ||
             peek_next().lexeme != "default") {
             return ExprPtr{};
         }
+        const std::string written = source_text(arguments);
         advance();  // ','
         advance();  // 'default'
         if (!consume(TokenKind::Eq, "expected '=' after 'default'")) {
             return std::nullopt;
+        }
+        if (starts_bare_panic()) {
+            advance();
+            return no_answer_panic(callee, written);
         }
         auto value = parse_expression();
         if (!value) {

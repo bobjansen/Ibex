@@ -1538,7 +1538,8 @@ case_expr       = "case" [ expr ] "{" [ case_match { "," case_match } "," ]
                   "else" "=>" expr [ "," ] "}" ;
 case_match      = expr "=>" expr ;
 
-panic_expr      = "panic" "(" STRING_LIT ")" ;    (* Section 2.7 *)
+panic_expr      = "panic" "(" STRING_LIT ")"      (* Section 2.7 *)
+                | "panic" ;   (* only as `default = panic`, Section 7.1 *)
 
 arg_list        = arg { "," arg } [ "," ] ;
 
@@ -3473,11 +3474,16 @@ one of:
   `Float64` or `Decimal` result); the result is then never null;
 - `null`, which keeps the aggregate's own null and says so;
 - `panic("message")`, which poisons each group with no answer (§2.7): the
-  query fails only if such a group is collected.
+  query fails only if such a group is collected;
+- `panic`, the same with a message that names the call as written:
+  `mean(px, default = panic)` fails with `panic: mean(px) has no answer`. The
+  message may be left out wherever a built-in function or a cast takes
+  `default =`, and nowhere else.
 
 ```
 t[select { lo = min(px, default = 0.0), sd = std(r, default = 0.0) }, by sym]
 t[select { first_fill = first(px, default = panic("no price")) }, by sym]
+t[select { m = mean(px, default = panic) }]
 ```
 
 It applies wherever the aggregate stands: grouped or not, in `select`,

@@ -22,8 +22,7 @@ namespace ibex::ir {
 
 namespace {
 
-constexpr std::string_view kFix =
-    "add `default = <value>`, `default = null` or `default = panic(\"...\")`";
+constexpr std::string_view kFix = "add `default = <value>`, `default = null` or `default = panic`";
 
 using Needs = AnswerRequirement;
 

@@ -1215,6 +1215,7 @@ s;
     REQUIRE_FALSE(lowered.has_value());
     CHECK(lowered.error().no_answer);
     CHECK(lowered.error().message.starts_with("min(x) may have no answer"));
+    CHECK(lowered.error().message.contains("or `default = panic`"));
     CHECK(lowered.error().message.find("\nmax(x) may have no answer") != std::string::npos);
 
     auto stated = lower_resource_script(R"IBEX(

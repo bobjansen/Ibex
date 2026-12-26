@@ -109,7 +109,8 @@
         when a function has no answer. For example, <code>min(px, default = 0.0)</code>
         handles an empty group and <code>Int64(text, default = 0)</code> handles
         invalid input. In <code>lag(px, 1, default = panic("no previous price"))</code>,
-        the query fails only when it needs the fallback.</dd>
+        the query fails only when it needs the fallback. Without a message,
+        <code>default = panic</code> names the call that had no answer.</dd>
       <dt>TimeFrame joins</dt>
       <dd><code>trades nearest join quotes on { time, symbol }</code> finds the closest
         quote for each symbol. Use <code>asof join</code> for the last quote at or before

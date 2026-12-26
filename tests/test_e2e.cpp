@@ -4448,6 +4448,20 @@ TEST_CASE("E2E: a duration window refuses rows out of time order", "[e2e][window
                 "s") == std::vector<std::int64_t>{2, 5, 9, 10});
 }
 
+TEST_CASE("E2E: the time order error names the keys to group by", "[e2e][window][timeframe]") {
+    // `order` is judged by the rows it leaves.
+    const auto error_of = [](const std::string& keys, const std::string& rest) {
+        return run_error(kClusteredTicks + "as_timeframe(t, ts)[order " + keys + "]" + rest, {});
+    };
+    CHECK(error_of("{ k, ts }", "[window 5m, update { n = rolling_count() }];")
+              .contains("add `by k`, or `order ts` first"));
+    CHECK(error_of("{ k, other, ts }", "[update { s = rolling_sum(v, 5m) }];")
+              .contains("add `by { k, other }`, or `order ts` first"));
+    // `other` is no longer there to group by, and `k` alone is not the whole order.
+    CHECK(error_of("{ k, other, ts }", "[select { k, ts, v }][update { s = rolling_sum(v, 5m) }];")
+              .contains("add `by` with the keys the rows are sorted on before 'ts'"));
+}
+
 TEST_CASE("E2E: resample does not depend on how a TimeFrame is clustered",
           "[e2e][resample][timeframe]") {
     // The middle bar has a row of each group.

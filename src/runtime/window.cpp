@@ -689,11 +689,28 @@ auto rows_out_of_time_order(const ir::CallExpr& call, const Table& table, const 
         return std::nullopt;
     }
     const auto row = static_cast<std::size_t>(later - times);
+    // The keys sorted on before the time index, when the table still knows them.
+    std::string before;
+    std::size_t keys_before = 0;
+    bool index_is_key = false;
+    if (const auto& ordering = table.ordering(); ordering.has_value()) {
+        for (const auto& key : *ordering) {
+            if (key.name == name) {
+                index_is_key = key.ascending;
+                break;
+            }
+            before.append(keys_before == 0 ? "" : ", ").append(key.name);
+            ++keys_before;
+        }
+    }
+    std::string hint = "add `by` with the keys the rows are sorted on before '" + name + "'";
+    if (index_is_key && keys_before > 0) {
+        const std::string by = keys_before == 1 ? before : "{ " + before + " }";
+        hint = "the rows are in time order only within each " + before + "; add `by " + by + "`";
+    }
     return call.callee + ": a duration window needs its rows in time order, and row " +
            std::to_string(row + 1) + " is earlier in '" + name + "' than row " +
-           std::to_string(row) +
-           "\n  hint: add `by` with the keys the rows are sorted on before '" + name +
-           "', or `order " + name + "` first";
+           std::to_string(row) + "\n  hint: " + hint + ", or `order " + name + "` first";
 }
 
 }  // namespace

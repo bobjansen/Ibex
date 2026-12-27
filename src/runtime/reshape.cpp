@@ -960,6 +960,10 @@ auto rbind_table(const std::vector<const Table*>& tables,
                 return ColumnValue{std::move(dst)};
             },
             *ref_entry.column);
+        if (std::holds_alternative<Column<Timestamp>>(built)) {
+            // The zone of the first operand.
+            built = with_meta_of(std::move(built), *ref_entry.column);
+        }
 
         if (any_null) {
             ValidityBitmap validity;

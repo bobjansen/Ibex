@@ -1204,12 +1204,13 @@ ibex_optional_calls <- list(
     data.table = c("fifelse", "year", "month", "mday", "hour", "minute", "second", "wday"),
     lubridate = c("year", "month", "day", "mday", "hour", "minute", "second", "wday"),
     stringr = c("str_detect", "str_starts", "str_ends", "str_replace", "str_replace_all", "str_remove",
-                "str_remove_all", "str_length", "str_sub", "str_trim", "str_c")
+                "str_remove_all", "str_length", "str_sub", "str_trim", "str_c", "str_extract",
+                "str_to_upper", "str_to_lower")
 )
 
 ibex_text_calls <- list(
     base = c("grepl", "sub", "gsub", "startsWith", "endsWith", "nchar", "substr", "substring", "trimws",
-             "as.character", "paste", "paste0"),
+             "as.character", "paste", "paste0", "sprintf", "toupper", "tolower"),
     stringr = ibex_optional_calls$stringr
 )
 

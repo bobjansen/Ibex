@@ -8322,6 +8322,26 @@ TEST_CASE("min and max skip NaN unless every value is NaN, sql_max ranks it high
     }
 }
 
+TEST_CASE("quantile between two equal infinities is that infinity") {
+    const double inf = std::numeric_limits<double>::infinity();
+    runtime::Table table;
+    table.add_column("ts", Column<Timestamp>{Timestamp{1}, Timestamp{2}, Timestamp{3}});
+    table.add_column("v", Column<double>{inf, 1.0, inf});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+
+    auto one = runtime::interpret(*require_ir("t[select { q = quantile(v, 0.75) }];"), registry);
+    REQUIRE(one.has_value());
+    CHECK(std::get<Column<double>>(*one->find("q"))[0] == inf);
+
+    auto rolling = runtime::interpret(
+        *require_ir(
+            "as_timeframe(t, \"ts\")[window 5ns, update { q = rolling_quantile(v, 0.75) }];"),
+        registry);
+    REQUIRE(rolling.has_value());
+    CHECK(std::get<Column<double>>(*rolling->find("q"))[2] == inf);
+}
+
 TEST_CASE("median and quantile rank NaN above every number like Polars and DuckDB") {
     // NaN sorts above +inf (as in `order`), so it fills the top positions: a
     // selected position inside that tail is NaN, one below it is not. Expected

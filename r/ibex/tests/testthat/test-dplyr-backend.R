@@ -971,18 +971,16 @@ test_that("as.Date translates to the native Date cast and buckets on UTC", {
     )
 })
 
-test_that("as.Date declines the forms whose day boundaries would differ", {
+test_that("as.Date takes a time zone and declines text", {
     input <- tibble::tibble(
         ts = as.POSIXct("2024-01-15 23:00:00", tz = "UTC"),
         text = "2024-01-15"
     )
     source <- ibex_tbl(input, fallback = "error")
 
-    # A non-UTC `tz` cuts on different boundaries than Ibex's cast.
-    expect_error(
-        dplyr::mutate(source, day = as.Date(ts, tz = "America/New_York")),
-        class = "ibex_translation_error"
-    )
+    # Another `tz` cuts days there.
+    local <- dplyr::collect(dplyr::mutate(source, day = as.Date(ts, tz = "Asia/Tokyo")))
+    expect_identical(local$day, as.Date("2024-01-16"))
     # Ibex has no string parse for Date().
     expect_error(
         dplyr::mutate(source, day = as.Date(text)),

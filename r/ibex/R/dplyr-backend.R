@@ -1177,7 +1177,7 @@ ibex_known_calls <- function() {
     names <- list(
         base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
                  "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse", ibex_text_calls$base, ibex_number_calls$base,
-                 ibex_summary_calls$base),
+                 ibex_date_calls$base, ibex_summary_calls$base),
         stats = c("median", "cor", "sd", ibex_summary_calls$stats),
         dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "nth", "n", "n_distinct", "min_rank", "dense_rank", "row_number",
                   "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all",
@@ -1219,8 +1219,12 @@ ibex_call_identity <- function(head, env) {
 
 # Functions the translator knows from packages that Ibex does not depend on.
 ibex_optional_calls <- list(
-    data.table = c("fifelse", "year", "month", "mday", "hour", "minute", "second", "wday"),
-    lubridate = c("year", "month", "day", "mday", "hour", "minute", "second", "wday"),
+    data.table = c("fifelse", "year", "month", "mday", "hour", "minute", "second", "wday", "yday", "isoweek", "quarter"),
+    lubridate = c("year", "month", "day", "mday", "hour", "minute", "second", "wday", "yday", "week", "isoweek",
+                  "isoyear", "quarter", "semester", "days_in_month", "leap_year", "am", "pm", "date", "as_date",
+                  "make_date", "floor_date", "ceiling_date", "%m+%", "%m-%",
+                  "years", "weeks", "days", "hours", "minutes", "seconds",
+                  "dweeks", "ddays", "dhours", "dminutes", "dseconds"),
     stringr = c("str_detect", "str_starts", "str_ends", "str_replace", "str_replace_all", "str_remove",
                 "str_remove_all", "str_length", "str_sub", "str_trim", "str_c", "str_extract",
                 "str_to_upper", "str_to_lower"),
@@ -1562,42 +1566,6 @@ ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_ag
     refs <- if (!inside_aggregate) unlist(lapply(c(conditions, values), `[[`, "refs"), use.names = FALSE)
     nullable <- any(vapply(values[c(reached, last)], `[[`, logical(1), "nullable"))
     ibex_expr_result(code, typed$type, nullable, summary, refs = refs)
-}
-
-# year() and so on, of lubridate or data.table. The core reads an instant on the
-# UTC clock, and R on that of the column's zone.
-ibex_translate_date_part <- function(identity, expr, quo_env, x, context, state, inside_aggregate) {
-    package <- sub("::.*", "", identity)
-    part <- sub(".*::", "", identity)
-    if (!part %in% ibex_optional_calls[[package]] || length(expr) != 2L || !is.null(names(expr))) {
-        ibex_unsupported(paste0("Native ", part, "() takes one date or timestamp and nothing else."), expr)
-    }
-    value <- ibex_translate_expr(expr[[2L]], quo_env, x, context, state, inside_aggregate)
-    clock <- part %in% c("hour", "minute", "second")
-    if (!value$type %in% c("Timestamp", if (!clock) "Date")) {
-        ibex_unsupported(paste0("Native ", part, "() does not take ", value$type, " values."), expr)
-    }
-    if (value$type == "Timestamp" && !is.na(ibex_code_zone(value$code, x, state$scalars))) {
-        ibex_unsupported(paste0("Native ", part, "() of a timestamp needs one in UTC."), expr)
-    }
-    type <- "Int64"
-    code <- if (part == "wday") {
-        # Of the days since 1970-01-01, a Thursday. Sunday is day 1.
-        if (package == "lubridate" && !identical(as.numeric(getOption("lubridate.week.start", 7)), 7)) {
-            ibex_unsupported("Native wday() counts from Sunday.", expr)
-        }
-        days <- ibex_fragment("(", ibex_call("Date", list(value$code)), " - date\"1970-01-01\")")
-        ibex_fragment("(", ibex_call("floormod", list(ibex_fragment("(", days, " + 4)"), "7")), " + 1)")
-    } else if (part == "second" && package == "lubridate") {
-        # With its fraction, which data.table drops.
-        type <- "Float64"
-        nanos <- ibex_fragment("(", value$code, " - timestamp\"1970-01-01T00:00:00\")")
-        ibex_fragment("(", ibex_call("Float64", list(ibex_call("floormod", list(nanos, "60000000000")))),
-                      " / 1000000000.0)")
-    } else {
-        ibex_call(if (part == "mday") "day" else part, list(value$code))
-    }
-    ibex_expr_result(code, type, value$nullable, value$aggregate, value$refs, value$rank, value$ordered)
 }
 
 # n_distinct() of one row expression. The core counts the values that are not
@@ -2151,6 +2119,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             state$drops_missing <- drops_missing && operator %in% c("&", "|")
             ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate)
         }
+        if (operator %in% c("+", "-")) {
+            moved <- ibex_translate_period_arithmetic(operator, expr, quo_env, x, state, translate)
+            if (!is.null(moved)) return(moved)
+        }
         left <- translate(expr[[2]])
         right <- translate(expr[[3]])
         if (comparison) {
@@ -2252,7 +2224,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     identity <- ibex_call_identity(head, quo_env)
     number <- !is.null(identity) && identity %in% ibex_number_identities()
-    if (is.null(identity) || identity == "base::as.Date" || number) {
+    date <- !is.null(identity) && identity %in% ibex_date_identities()
+    if (is.null(identity) || identity == "base::as.Date" || number || date) {
         constant <- ibex_evaluate_constant(expr, quo_env, x, state)
         if (!is.null(constant)) return(constant)
     }
@@ -2286,8 +2259,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     if (identity %in% c(paste0("base::", ibex_text_calls$base), paste0("stringr::", ibex_text_calls$stringr))) {
         return(ibex_translate_text(identity, expr, quo_env, x, context, state, inside_aggregate))
     }
-    if (sub("::.*", "", identity) %in% c("lubridate", "data.table")) {
-        return(ibex_translate_date_part(identity, expr, quo_env, x, context, state, inside_aggregate))
+    if (date) {
+        return(ibex_translate_date(identity, expr, quo_env, x, context, state, inside_aggregate))
     }
     if (identity == "dplyr::n_distinct") {
         return(ibex_translate_n_distinct(expr, quo_env, x, context, state))
@@ -2674,18 +2647,24 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         return(result)
     }
     if (identity == "base::as.Date") {
-        # Ibex's `Date()` cast truncates an instant to its UTC calendar day,
-        # which is exactly `as.Date.POSIXct`'s own default (`tz = "UTC"`). Any
-        # other `tz` would cut on different boundaries, so it is not translated;
-        # neither is parsing a character vector, which Ibex has no `Date()`
-        # overload for.
-        if (length(codes) != 1L || any(nzchar(arg_names))) {
-            ibex_unsupported("Only `as.Date(x)` with no further arguments translates natively; a `tz` or `format` changes the day boundaries Ibex cuts on.", expr)
+        # The day in UTC whatever the zone of the time, as as.Date() has it, or in
+        # the zone that `tz` names.
+        zone <- if (identical(arg_names, c("", "tz"))) args[[2L]]
+        if (is.null(zone) && (length(codes) != 1L || any(nzchar(arg_names)))) {
+            ibex_unsupported("Only `as.Date(x)` and `as.Date(x, tz = )` translate natively.", expr)
         }
         if (!translated[[1]]$type %in% c("Timestamp", "Date")) {
             ibex_unsupported(paste0("`as.Date()` needs a Timestamp or Date column, not ", translated[[1]]$type, "."), expr)
         }
-        return(ibex_expr_result(ibex_call("Date", codes), "Date", nullable, aggregate, refs, rank, ordered))
+        if (!is.null(zone)) {
+            if (!rlang::is_string(zone) || translated[[1]]$type != "Timestamp") {
+                ibex_unsupported("The `tz` of a native as.Date() is one name, for a time.", expr)
+            }
+            state$scalars[[translated[[2L]]$code$id]] <- NULL
+            wall <- ibex_wall_clock(translated[[1L]], x, state, expr, if (zone == "UTC") NA_character_ else zone)
+            translated[[1L]]$code <- wall$code
+        }
+        return(ibex_expr_result(ibex_call("Date", list(translated[[1L]]$code)), "Date", nullable, aggregate, refs, rank, ordered))
     }
     if (identity == "base::is.nan") {
         if (length(codes) != 1L) ibex_unsupported("`is.nan()` requires one argument.", expr)
@@ -3084,6 +3063,7 @@ ibex_mutate_columns <- function(x, original, changed, used, keep, before, after)
 # column, "" for a captured POSIXct without a zone.
 ibex_timestamp_zones <- function(code, x, scalars) {
     if (!is.list(code)) return(character())
+    if (!is.null(code$known_zone)) return(code$known_zone)
     kind <- code$kind
     if (identical(kind, "column")) {
         type <- x$schema$types[match(code$name, x$schema$names)]

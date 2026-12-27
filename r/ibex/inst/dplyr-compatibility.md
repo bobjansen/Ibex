@@ -20,7 +20,11 @@ collection and `fallback = "collect"` makes it silent.
 | `mutate`, `transmute` | Sequential fields, row-local registered expressions, captured length-one scalars; grouped aggregates broadcast with Ibex `by`; `min_rank(x)`, `dense_rank(x)`, `row_number(x)`, and `cume_dist(x)`; `row_number()`, here and in `filter()`; `cumsum()` of a numeric or logical row expression; `lag()` and `lead()` with a literal non-negative offset and a scalar default of the column's type or a number that converts to it exactly, on numeric, logical, character, Date and `POSIXct` values; `order_by` on a numeric, logical, character, Date, or Timestamp column in a regular table. `mutate()` supports `.by`, all four `.keep` modes, and tidyselect placement of new columns with `.before` or `.after`. | Zero-column results, unknown/masked calls, arbitrary R closures, unsupported rank helpers, and ordered shifts with computed keys, TimeFrames, or grouping keys overwritten earlier in the verb |
 | Text, base R | `paste()`, `paste0()`, `as.character()`, `nchar()`, `substr()`, `substring()`, `trimws()`, `startsWith()`, `endsWith()`, `grepl()`, `sub()`, `gsub()`, `toupper()` and `tolower()` of text, and where R reads a factor as text, of that. `paste()` also joins integers, logicals and dates. `sprintf()` with one format of `%s`, `%d` and a width such as `%05d` | `collapse`, decimal numbers and timestamps, positions that differ by row, and patterns as below |
 | Text, stringr | `str_detect()`, `str_starts()`, `str_ends()` with `fixed()`, `str_replace()`, `str_replace_all()`, `str_remove()`, `str_remove_all()`, `str_length()`, `str_sub()` from the start, `str_trim()`, `str_c()`, `str_extract()`, `str_to_upper()` and `str_to_lower()` | Every other function, `negate`, `regex()`, a `group` or another locale, positions from the end, and patterns as below |
-| `year()`, `month()`, `day()`, `mday()`, `hour()`, `minute()`, `second()`, `wday()` | From lubridate or data.table, of a date or of a timestamp in UTC | Timestamps in any other zone, including a `POSIXct` without one where the session's is not UTC, labels, another first day of the week, and the clock of a date |
+| Parts of dates | `year()`, `month()`, `day()`, `mday()`, `wday()`, `yday()`, `hour()`, `minute()`, `second()`, `isoweek()` and `quarter()` of lubridate or data.table; lubridate's `week()`, `isoyear()`, `semester()`, `days_in_month()`, `leap_year()`, `am()`, `pm()`, `date()` and `as_date()`; `weekdays()`, `months()` and `quarters()`. All in the time zone of the column | Labels such as `month(label = TRUE)`, fiscal quarters, data.table's `week()`, and the clock of a date |
+| `floor_date()`, `ceiling_date()` | Seconds up to years, and several of them, such as `"15 minutes"` or `"2 months"`; `week_start` and `change_on_boundary` | A date rounded to less than a day, seasons, several hours outside UTC, `round_date()`, and a ceiling of several units that do not divide the next larger one, such as `"5 months"` |
+| Periods | A date or time plus or minus `years()`, `months()`, `weeks()`, `days()`, `hours()`, `minutes()`, `seconds()`, or a duration such as `dhours()`; `%m+%` and `%m-%` with months or years | A period that is a column of its own, a date moved by less than a day, sums of periods, and `%m+%` on a time outside UTC |
+| Dates as text | `format(x, "%Y-%m")` and `strftime(x, "...")` with one format | `format(x)` without a format; week numbers `%U` and `%W`; names of months and days where R's language is not English |
+| `make_date()`, `as.numeric(difftime(a, b, units = "mins"))` | Whole numbers; two dates or two times | A `difftime` as a column, and one without units |
 | Calls that use no column | Any call whose answer is one value, such as `as.Date("2026-01-10")`, `ymd_hms("2026-01-05 09:30:00")` or your own `limit(3)`: R evaluates it once | Calls that draw random numbers, give a warning, or look a name up, as `get("x")` does |
 | Numbers | `abs()`, `sqrt()`, `exp()`, `expm1()`, `log()` with any base, `log2()`, `log10()`, `log1p()`, `sin()`, `cos()`, `tan()`, their inverses and hyperbolic forms, `atan2()`, `x^y`, `round()` and `signif()` to a number of digits, `ceiling()`, `floor()`, `trunc()`, `sign()`, `is.finite()`, `is.infinite()`, `near()` and `xor()` | Every other function, such as `bitwAnd()`, and those that draw random numbers |
 | Casts | `as.integer()`, `as.numeric()`, `as.double()` and `as.logical()` of numbers, logicals and text, and to a number of dates and timestamps. Text that is not a number gives `NA`, without R's warning | Factors, `as.character()` of decimals and timestamps, `as.factor()` |
@@ -83,8 +87,13 @@ for grouping and sorting workloads.
 `as.Date(x)` on a `POSIXct` or `Date` column translates to Ibex's `Date()`
 cast, which truncates an instant to the calendar day containing it on **UTC** —
 the same boundary `as.Date.POSIXct` uses, since its own `tz` default is
-`"UTC"`. Of a column, passing any other `tz`, a `format`, or text is not
-translated, because each would cut days somewhere Ibex's cast does not.
+`"UTC"`. `as.Date(x, tz = "America/New_York")` cuts days there, as `date(x)`
+does in the zone of the column. Reading a column of text is not translated.
+
+Two answers differ in the hour that a clock repeats in autumn. `ceiling_date()`
+of a rounded time in it may give the other of the two moments with the same
+reading, and `floor_date()` does so in Lord Howe, where the clock moves by half
+an hour. The names of `days_in_month()` are dropped.
 
 A `POSIXct` value comes back as the number it went in as, to the nanosecond.
 A `POSIXct` column keeps its `tzone`. One without a zone takes the session's,

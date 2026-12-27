@@ -76,8 +76,8 @@ as the programmer (human or not).
 
 ## A panic is deferred
 
-Without the filter, the panic will be reached. Since, Trade B has no quantity,
-so it has no price:
+Without the filter, the panic is reached: trade B has no quantity, so it has no
+price:
 
 ```ibex
 let priced = trades[update {
@@ -95,10 +95,10 @@ priced[select { n = count() }];        // 3: counting needs no prices
 priced[select { total = sum(price) }]; // panic
 ```
 
-In this regard Ibex is explictly lazy: a panic only fires when a final result
-needs the value. During execution keeps exact track of which values resulted
-from a panic calculation (these are poisoned) and if and only if these are
-shown or written the panic will occur.
+In this regard Ibex is explicitly lazy: a panic only fires when a final result
+needs the value. During execution, Ibex keeps track of exactly which values came
+from a panic (these are *poisoned*). The panic only occurs when a result that
+depends on one is shown or written.
 
 So you can put a check next to the calculation it protects. Queries that never
 touch the bad row still work, and those that need its value cannot miss it.

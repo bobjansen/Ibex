@@ -1864,6 +1864,15 @@ ibex_arithmetic_operand <- function(value, expr) {
     value
 }
 
+# `values`, with a logical among numbers as the number it counts for.
+ibex_count_logicals <- function(values, expr) {
+    types <- vapply(values, `[[`, character(1), "type")
+    if (!"Bool" %in% types || !any(types %in% c("Int64", "Float64"))) return(values)
+    lapply(values, function(value) {
+        if (value$type == "Bool" && !isTRUE(value$plain_na)) ibex_arithmetic_operand(value, expr) else value
+    })
+}
+
 # `left %% right`. R's remainder takes the divisor's sign, where the core's `%`
 # takes the dividend's.
 ibex_translate_modulo <- function(left, right, state) {
@@ -2151,6 +2160,14 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             left <- ibex_arithmetic_operand(left, expr)
             right <- ibex_arithmetic_operand(right, expr)
             dates <- c("left", "right")[c(left$type, right$type) %in% c("Date", "Timestamp")]
+        } else if (comparison) {
+            text <- c(left$type, right$type) %in% c("String", "Categorical")
+            if (any(text) && !all(text)) {
+                ibex_unsupported("Native comparisons do not turn a value into text.", expr)
+            }
+            compared <- ibex_count_logicals(list(left, right), expr)
+            left <- compared[[1L]]
+            right <- compared[[2L]]
         }
         if (length(dates)) {
             if (length(dates) == 2L) {
@@ -2434,6 +2451,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         value <- ibex_translate_expr(value_args[[1]], quo_env, x, context, state, TRUE)
         if (identical(value$code$kind, "capture") && value$nullable) {
             ibex_unsupported(paste0("Native `", fn, "()` does not reduce a captured NA."), expr)
+        }
+        if (!any(all.vars(value_args[[1L]]) %in% c(x$schema$names, state$created, ".data"))) {
+            # R reduces the one value, and the core that value in every row.
+            ibex_unsupported(paste0("Native `", fn, "()` requires a column."), expr)
         }
         na_name <- if (fn %in% c("first", "last")) "na_rm" else "na.rm"
         endpoints <- fn %in% c("first", "last")

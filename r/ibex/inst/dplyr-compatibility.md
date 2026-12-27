@@ -209,6 +209,9 @@ replace, a pattern may hold no group or alternative and has to match something,
 and in base R it may repeat one thing only. Any other pattern uses local dplyr, and
 so does a replacement that refers to a group. With `fixed` any text will do.
 
+A comparison of text with a number, for which R turns the number into text, uses
+local dplyr. So does a reduction of a constant, as in `sum(1)`.
+
 Arithmetic reads a logical as zero and one. A date plus or minus a whole number
 of days is a date; the count may be an integer column or a captured number such
 as the `30` in `placed + 30`. A timestamp likewise moves by seconds, as in

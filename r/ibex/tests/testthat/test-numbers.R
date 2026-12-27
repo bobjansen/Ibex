@@ -25,3 +25,16 @@ test_that("arrange() puts NaN last with NA", {
     expect_native(function(t) dplyr::select(dplyr::arrange(t, dplyr::desc(x)), n), data)
     expect_native(function(t) dplyr::arrange(dplyr::group_by(t, n), dplyr::desc(x)), data)
 })
+
+test_that("a constant is reduced once", {
+    lazy <- ibex_tbl(numbers, fallback = "error")
+    expect_error(dplyr::summarise(lazy, a = sum(1)), class = "ibex_translation_error")
+    expect_error(dplyr::summarise(lazy, a = sum(is.na(3))), class = "ibex_translation_error")
+    expect_equal(dplyr::collect(suppressMessages(dplyr::summarise(ibex_tbl(numbers), a = sum(TRUE))))$a, 1)
+})
+
+test_that("a logical compares with a number as zero or one", {
+    expect_native(function(t) dplyr::mutate(t, a = b > 0, c = b == i))
+    expect_native(function(t) dplyr::filter(t, b >= 1))
+    expect_error(dplyr::filter(ibex_tbl(numbers, fallback = "error"), s == 1), class = "ibex_translation_error")
+})

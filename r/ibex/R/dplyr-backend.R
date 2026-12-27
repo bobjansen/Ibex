@@ -2499,7 +2499,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         }
         type <- if (fn == "mean") "Float64" else value$type
         fallback <- switch(fn, sum = list(), mean = list(default = "0.0 / 0.0"),
-                           median = list(default = "0.0 / 0.0"), sd = list(default = "null"),
+                           median = list(default = "null"), sd = list(default = "null"),
                            min = list(default = if (type == "Float64") "1.0 / 0.0" else "null"),
                            max = list(default = if (type == "Float64") "-1.0 / 0.0" else "null"),
                            list(default = "null"))

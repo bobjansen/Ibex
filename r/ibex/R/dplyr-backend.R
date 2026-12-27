@@ -600,7 +600,7 @@ ibex_plan_names <- function(x) {
         names <- c(names, step$names, step$groups,
                    vapply(step$fields, `[[`, character(1), "name"),
                    unlist(step$mappings, use.names = FALSE))
-        if (identical(step$kind, "join")) names <- c(names, ibex_plan_names(step$right))
+        if (step$kind %in% c("join", "rbind")) names <- c(names, ibex_plan_names(step$right))
     }
     names
 }
@@ -688,6 +688,9 @@ ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NUL
                 if (length(step$groups)) paste0(", by { ", paste(vapply(step$groups, ibex_quote_identifier, character(1)), collapse = ", "), " }") else "",
                 "]"
             ),
+            melt = paste0(code, "[melt { ", paste(vapply(step$names, ibex_quote_identifier, character(1)), collapse = ", "), " }]"),
+            rbind = paste0("rbind(", code, ", ",
+                           sub(";$", "", ibex_render_steps(step$right, captures, redact, observe, scalars)), ")"),
             distinct = paste0(code, "[distinct { ", paste(vapply(step$names, ibex_quote_identifier, character(1)), collapse = ", "), " }]"),
             join = paste0(
                 "(", code,
@@ -897,6 +900,12 @@ ibex_abort_join_promise <- function(promise, row, relationship) {
 # Materialize observed pairs at their join boundary so a downstream filter,
 # projection or slice cannot remove the evidence before the warning is checked.
 # Keep the intermediate in the native session and scan it once for repeats.
+ibex_plan_joins <- function(x) {
+    any(vapply(x$steps, function(step) {
+        step$kind == "join" || (step$kind == "rbind" && ibex_plan_joins(step$right))
+    }, logical(1)))
+}
+
 ibex_execute_plan <- function(x, execute) {
     bindings <- new.env(parent = emptyenv())
     on.exit({
@@ -944,7 +953,7 @@ ibex_execute_plan <- function(x, execute) {
         }
         paste0(binding, dropped)
     }
-    observed <- any(vapply(x$steps, function(step) identical(step$kind, "join"), logical(1)))
+    observed <- ibex_plan_joins(x)
     query <- ibex_compile_plan(x, observe = if (observed) observe)
     execute(query, length(bindings) > 0L)
 }
@@ -1021,16 +1030,21 @@ ibex_unsupported <- function(message, expr = NULL) {
 
 ibex_fallback <- function(x, verb, condition, replay) {
     expression <- condition$expression %||% condition$message
+    problem <- if (isTRUE(condition$whole_verb)) {
+        paste0("Ibex has no native ", verb, "()")
+    } else {
+        paste0("Ibex cannot translate `", expression, "` in ", verb, "()")
+    }
     if (identical(x$fallback_policy, "error")) {
         rlang::abort(
-            paste0("Cannot translate `", expression, "` in ", verb, "(). Call collect() explicitly or choose a collection fallback."),
+            paste0(sub("^Ibex cannot", "Cannot", problem), ". Call collect() explicitly or choose a collection fallback."),
             parent = condition,
             class = "ibex_translation_error"
         )
     }
     if (identical(x$fallback_policy, "warn")) {
         rlang::warn(
-            paste0("Ibex cannot translate `", expression, "` in ", verb, "(); collected native prefix and continuing in local dplyr."),
+            paste0(problem, "; collected native prefix and continuing in local dplyr."),
             class = "ibex_fallback_warning"
         )
     }
@@ -3479,10 +3493,14 @@ ibex_slice_ends <- function(.data, dots, n, prop, by, direction) {
         private <- head(setdiff(candidates, occupied), 2L)
         position <- private[[1L]]
         out <- ibex_add_private_field(.data, position, ibex_call("cumsum", list("1")), "Int64")
-        first_in_group <- ibex_call("min", list(list(kind = "column", name = position),
-                                                default = "null"))
-        out <- ibex_add_private_field(out, private[[2L]], first_in_group, "Int64", by = groups)
-        order_keys <- private[[2L]]
+        # The first row of a group is that position itself.
+        order_keys <- character()
+        if (count != 1 || direction != "head") {
+            first_in_group <- ibex_call("min", list(list(kind = "column", name = position),
+                                                    default = "null"))
+            out <- ibex_add_private_field(out, private[[2L]], first_in_group, "Int64", by = groups)
+            order_keys <- private[[2L]]
+        }
         staged_schema <- out$schema
         staged_schema$rows <- NA_real_
         out <- ibex_append_step(out, step, schema = staged_schema)
@@ -3499,21 +3517,6 @@ slice_head.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
     ibex_slice_ends(.data, list(...), n, prop, rlang::enquo(by), "head")
 }
 
-# head() counts rows of the table, whatever its groups.
-ibex_table_end <- function(x, direction, n, ...) {
-    groups <- x$groups
-    x$groups <- character()
-    out <- ibex_slice_ends(x, list(...), n, , rlang::quo(NULL), direction)
-    if (!length(groups)) return(out)
-    if (inherits(out, "ibex_tbl")) {
-        out$groups <- groups
-        return(out)
-    }
-    dplyr::group_by(out, !!!rlang::syms(groups))
-}
-
-head.ibex_tbl <- function(x, n = 6L, ...) ibex_table_end(x, "head", n, ...)
-
 slice_tail.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
     ibex_slice_ends(.data, list(...), n, prop, rlang::enquo(by), "tail")
 }
@@ -3521,8 +3524,7 @@ slice_tail.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
 # slice_min() and slice_max() with `with_ties = FALSE` are a stable arrange with
 # missing values last, then the first `n` rows of each group -- the two verbs
 # that already translate. Ties keep encounter order, as dplyr's sequential
-# ranking does. With ties kept, the row count depends on the data, so that form
-# replays locally.
+# ranking does. With ties kept, the rows of a rank up to `n` are sorted instead.
 ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_rm, verb) {
     n_missing <- missing(n)
     prop_missing <- missing(prop)
@@ -3544,8 +3546,11 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
             # not in the ranked rows this composition would see.
             ibex_unsupported(paste0("Native ", verb, "() does not support `by`."))
         }
-        if (!identical(with_ties, FALSE)) {
-            ibex_unsupported(paste0("Native ", verb, "() requires `with_ties = FALSE`."))
+        if (!isTRUE(with_ties) && !identical(with_ties, FALSE)) {
+            ibex_unsupported("`with_ties` must be TRUE or FALSE.")
+        }
+        if (isTRUE(with_ties) && !n_missing && !(rlang::is_scalar_integerish(n, finite = TRUE) && n >= 0)) {
+            ibex_unsupported("`n` must be one non-negative integer.")
         }
         if (!isTRUE(na_rm) && !identical(na_rm, FALSE)) {
             ibex_unsupported("`na_rm` must be TRUE or FALSE.")
@@ -3583,13 +3588,28 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
                 "Float64")
         }
         key <- rlang::sym(sort_name)
+        args <- list()
+        if (!n_missing) args$n <- n
+        rank_name <- NULL
+        if (isTRUE(with_ties)) {
+            rank_name <- setdiff(sprintf("__ibex_rank_%04d", seq_along(ibex_plan_names(input)) + 1L),
+                                 ibex_plan_names(input))[[1]]
+            rank <- ibex_call("rank", list(list(kind = "column", name = sort_name), method = "min",
+                                           ascending = if (descending) "false" else "true", na_option = "bottom"))
+            input <- ibex_add_private_field(input, rank_name, rank, "Int64", by = input$groups)
+            first <- if (n_missing) "1" else format(as.integer(n))
+            schema <- input$schema
+            schema$rows <- NA_real_
+            input <- ibex_append_step(input, list(kind = "filter", predicates = list(ibex_fragment(
+                "(", list(kind = "column", name = rank_name), " <= ", first, ")"))), schema = schema)
+            # What is left are the rows to keep, which arrive below in the order of the groups.
+            args$n <- .Machine$integer.max
+        }
         ranked <- rlang::new_quosure(
             if (descending) rlang::call2("desc", key, .ns = "dplyr") else key, env)
         sorted <- rlang::inject(dplyr::arrange(input, !!ranked))
-        args <- list()
-        if (!n_missing) args$n <- n
         sliced <- rlang::inject(dplyr::slice_head(sorted, !!!args))
-        if (identical(sort_name, name)) return(sliced)
+        if (identical(sort_name, name) && is.null(rank_name)) return(sliced)
         rlang::inject(dplyr::select(sliced, !!!rlang::syms(original)))
     }, replay)
 }
@@ -3646,7 +3666,16 @@ distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
     ibex_with_fallback(.data, "distinct", function() {
         selected <- ibex_distinct_names(.data, dots)
         if (isTRUE(.keep_all)) {
-            if (length(selected) != length(.data$schema$names)) ibex_unsupported("`.keep_all = TRUE` with a subset has no native stable-row equivalent yet.")
+            if (length(selected) != length(.data$schema$names)) {
+                # The first row of each key, in the order of the input.
+                out <- .data
+                out$groups <- character()
+                out <- ibex_compose(out, function(x) {
+                    dplyr::slice_head(x, n = 1L, by = tidyselect::all_of(selected))
+                })
+                out$groups <- .data$groups
+                return(out)
+            }
             selected <- .data$schema$names
         }
         pos <- match(selected, .data$schema$names)
@@ -4501,41 +4530,4 @@ anti_join.ibex_tbl <- function(x, y, by = NULL, copy = FALSE, ...,
         right <- if (inherits(y, "ibex_tbl")) collect(y) else y
         dplyr::anti_join(local, right, by = by, copy = copy, ..., na_matches = na_matches)
     })
-}
-
-# dplyr's set operations are generics whose default methods are the base R
-# ones. Without methods here those treat a lazy table as the list it is built
-# from, and return a list of plan parts instead of rows. Ibex has no row-binding
-# clause to lower a union to, so the whole family runs in local dplyr.
-ibex_local_set_operation <- function(x, y, verb, operation, ...) {
-    ibex_assert_live(x)
-    ibex_with_fallback(x, verb, function() {
-        ibex_unsupported(paste0("`", verb, "()` has no native translation."))
-    }, function(local) {
-        operation(local, if (inherits(y, "ibex_tbl")) collect(y) else y, ...)
-    })
-}
-
-union.ibex_tbl <- function(x, y, ...) {
-    ibex_local_set_operation(x, y, "union", dplyr::union, ...)
-}
-
-union_all.ibex_tbl <- function(x, y, ...) {
-    ibex_local_set_operation(x, y, "union_all", dplyr::union_all, ...)
-}
-
-intersect.ibex_tbl <- function(x, y, ...) {
-    ibex_local_set_operation(x, y, "intersect", dplyr::intersect, ...)
-}
-
-setdiff.ibex_tbl <- function(x, y, ...) {
-    ibex_local_set_operation(x, y, "setdiff", dplyr::setdiff, ...)
-}
-
-symdiff.ibex_tbl <- function(x, y, ...) {
-    ibex_local_set_operation(x, y, "symdiff", dplyr::symdiff, ...)
-}
-
-setequal.ibex_tbl <- function(x, y, ...) {
-    ibex_local_set_operation(x, y, "setequal", dplyr::setequal, ...)
 }

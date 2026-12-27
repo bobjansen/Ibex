@@ -183,10 +183,9 @@ test_that("poorman cases outside native ibex support are classified separately",
     input <- tibble::tibble(g = c("a", "a", "b"), x = 1:3, y = 4:6)
 
     # Source: inst/tinytest/test_distinct.R @ c9eb1f1 — .keep_all on a subset.
-    expect_error(
-        dplyr::distinct(ibex_tbl(input, fallback = "error"), g, .keep_all = TRUE),
-        class = "ibex_translation_error"
-    )
+    expect_equal(as.data.frame(dplyr::collect(
+        dplyr::distinct(ibex_tbl(input, fallback = "error"), g, .keep_all = TRUE)
+    )), as.data.frame(dplyr::distinct(input, g, .keep_all = TRUE)))
 
     # Source: inst/tinytest/test_slice.R @ c9eb1f1 — proportional tail slicing.
     expect_error(

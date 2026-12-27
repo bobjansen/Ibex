@@ -2720,6 +2720,17 @@ class HashAggregateState final {
             [&](std::size_t tasks, const auto& body) { run_packed_prep(tasks, body); });
     }
 
+    /// The group of the empty String key, added if there is none yet.
+    auto empty_string_gid() -> std::uint32_t {
+        const auto [it, added] = str_index_.emplace(std::string_view{}, n_groups_);
+        if (added) {
+            str_order_.emplace_back();
+            ++n_groups_;
+            size_group_arrays();
+        }
+        return static_cast<std::uint32_t>(it->second);
+    }
+
     auto process_rows_str(const std::vector<const ColumnEntry*>& group_entries,
                           const std::vector<const ColumnEntry*>& agg_entries, std::size_t rows)
         -> std::optional<std::string> {
@@ -2754,6 +2765,11 @@ class HashAggregateState final {
         // repeats; skip the hash lookup when the key matches the previous row.
         std::string_view prev_key;
         std::uint32_t prev_gid = std::numeric_limits<std::uint32_t>::max();
+        if (rows != 0 && key_at(0).empty()) {
+            // An empty first key equals the initial `prev_key`, so its group has to
+            // be there. Done here, as a check in the loop costs 25% on short keys.
+            prev_gid = empty_string_gid();
+        }
         for (std::size_t row = 0; row < rows; ++row) {
             const std::string_view key{src_chars + src_off[row], src_off[row + 1] - src_off[row]};
             std::uint32_t gid{};

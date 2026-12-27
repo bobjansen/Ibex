@@ -271,6 +271,19 @@ TEST_CASE("null keys: an empty string key does not take the run-length sentinel"
     CHECK(ints(out, "total") == std::vector<std::int64_t>{3, 30});
 }
 
+TEST_CASE("null keys: a single string key may start with an empty text", "[nulls][keys]") {
+    runtime::Table t;
+    t.add_column("s", Column<std::string>{"", "a", "", ""});
+    t.add_column("v", Column<std::int64_t>{1, 10, 2, 4});
+    runtime::TableRegistry tables;
+    tables.emplace("t", std::move(t));
+
+    auto counts = run("t[select { n = count() }, by s];", tables);
+    CHECK(ints(counts, "n") == std::vector<std::int64_t>{3, 1});
+    auto totals = run("t[select { total = sum(v) }, by s];", tables);
+    CHECK(ints(totals, "total") == std::vector<std::int64_t>{7, 10});
+}
+
 namespace {
 
 /// Seven rows; rows 1 and 4 are null. `rank` is each non-null row's position

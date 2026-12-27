@@ -759,6 +759,8 @@ is not entirely a number — `Int64("4x")`, `Int64("")` — is a runtime error, 
 is a fractional value for a `String → Int` cast (`Int64("3.9")`). Null stays
 null. This is the idiom for reading a typed value out of a text column, such as
 the `value` column of `args::parse` (Section 12.1).
+A number beyond the range of `Float64` is rounded into it: `Float64("1e400")` is
+infinite, and `Float64("1e-400")` is zero.
 
 **`default =` on a cast.** `Int64`, `Int32`, `Int`, `Float64`, `Float32`,
 `Decimal` and `Date` take a named argument `default` (after the precision

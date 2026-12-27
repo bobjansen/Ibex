@@ -31,7 +31,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -163,9 +162,10 @@ auto parse_string_as_double(std::string_view s) -> std::optional<double> {
     const std::string owned(s);
     const char* begin = owned.c_str();
     char* end = nullptr;
-    errno = 0;
+    // Beyond the range of a double this gives an infinity, or the nearest value
+    // to zero, as rounding does.
     const double value = std::strtod(begin, &end);
-    if (end == begin || errno == ERANGE) {
+    if (end == begin) {
         return std::nullopt;
     }
     while (*end != '\0' && (std::isspace(static_cast<unsigned char>(*end)) != 0)) {

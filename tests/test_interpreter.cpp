@@ -9457,6 +9457,22 @@ TEST_CASE("scalar registry: Int cast of non-integer Float errors", "[scalar_regi
     CHECK(result.error().find("cannot cast non-integer Float") != std::string::npos);
 }
 
+TEST_CASE("Float64 of text beyond the range of a double", "[scalar_registry]") {
+    runtime::Table table;
+    table.add_column("s", Column<std::string>{"1e400", "-1e400", "1e-400", "1e-320", "1e4000x"});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    auto ir = require_ir("t[update { x = Float64(s, default = null) }];");
+    auto result = runtime::interpret(*ir, registry);
+    REQUIRE(result.has_value());
+    const auto& x = std::get<Column<double>>(*result->find("x"));
+    CHECK(x[0] == std::numeric_limits<double>::infinity());
+    CHECK(x[1] == -std::numeric_limits<double>::infinity());
+    CHECK(x[2] == 0.0);
+    CHECK(x[3] == 1e-320);
+    CHECK(runtime::is_null(*result->find_entry("x"), 4));
+}
+
 TEST_CASE("scalar registry: shared by filter predicates", "[scalar_registry]") {
     runtime::Table table;
     table.add_column("f", Column<double>{1.5, 2.5, 3.5});

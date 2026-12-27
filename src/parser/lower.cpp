@@ -3493,10 +3493,13 @@ class Lowerer {
         return lower_series_arg(callee, *param, arg);
     }
 
-    /// The list of `is_in(x, list)`: a list literal, or the name of a Series.
-    auto lower_value_list(const Expr& expr) -> std::expected<ir::ValueListPtr, LowerError> {
-        const auto fail = [](const std::string& why) {
-            return std::unexpected(LowerError{.message = "is_in: " + why});
+    /// The list of an `is_in(x, list)`: a list literal, or the name of a Series.
+    /// `fn` is the call and `place` that of the list, for messages.
+    auto lower_value_list(const Expr& expr, const std::string& fn = "is_in",
+                          const std::string& place = "second")
+        -> std::expected<ir::ValueListPtr, LowerError> {
+        const auto fail = [&](const std::string& why) {
+            return std::unexpected(LowerError{.message = fn + ": " + why});
         };
         const auto* array = std::get_if<ArrayLiteralExpr>(&expr.node);
         if (const auto* ident = std::get_if<IdentifierExpr>(&expr.node)) {
@@ -3516,9 +3519,9 @@ class Lowerer {
             }
         }
         if (array == nullptr) {
-            return fail(
-                "the second argument must be a list literal such as [1, 2], or the name of a "
-                "Series");
+            return fail("the " + place +
+                        " argument must be a list literal such as [1, 2], or the name of a "
+                        "Series");
         }
         ir::ValueList list;
         for (std::size_t i = 0; i < array->elements.size(); ++i) {
@@ -6343,7 +6346,38 @@ class Lowerer {
                                            .negated = call->callee == "is_not_null"}};
     }
 
-    /// Lowers `is_in(x, list)`, with `child` lowering `x`. None for any other
+    /// Lowers `index_in(x, list)` and `__ibex_list_get(list, i)`, with `child` lowering
+    /// the argument that is not the list.
+    auto lower_list_call(
+        const CallExpr& call,
+        const std::function<std::expected<ir::Expr, LowerError>(const Expr&)>& child)
+        -> std::expected<ir::Expr, LowerError> {
+        const bool finds = call.callee == "index_in";
+        if (call.args.size() != 2 || !call.named_args.empty()) {
+            return std::unexpected(LowerError{
+                .message = finds ? "index_in expects a value and a list, as in index_in(x, [1, 2])"
+                                 : "__ibex_list_get expects a list and an index, as in "
+                                   "__ibex_list_get([1, 2], i)"});
+        }
+        auto list =
+            lower_value_list(*call.args[finds ? 1 : 0], call.callee, finds ? "second" : "first");
+        if (!list.has_value()) {
+            return std::unexpected(list.error());
+        }
+        auto other = child(*call.args[finds ? 0 : 1]);
+        if (!other.has_value()) {
+            return std::unexpected(other.error());
+        }
+        ir::CallExpr lowered{.callee = call.callee, .args = {}, .named_args = {}};
+        lowered.args.push_back(ir::make_expr_ptr(std::move(other.value())));
+        lowered.args.insert(
+            finds ? lowered.args.end() : lowered.args.begin(),
+            ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = std::move(list.value())}}));
+        return ir::Expr{.node = std::move(lowered)};
+    }
+
+    /// Lowers `is_in(x, list)`, with `child` lowering `x`, and the other calls
+    /// that take a list. None for any other
     /// node, and where the program has a function of that name. A frontend whose
     /// NaNs are equal writes `__ibex_nan_high_in`.
     auto lower_is_in(const Expr& expr,
@@ -6352,6 +6386,9 @@ class Lowerer {
         const auto* call = std::get_if<CallExpr>(&expr.node);
         if (call == nullptr || functions_.contains(call->callee)) {
             return std::nullopt;
+        }
+        if (ir::takes_list(call->callee)) {
+            return lower_list_call(*call, child);
         }
         const bool nans_equal = call->callee == "__ibex_nan_high_in";
         if (!nans_equal && call->callee != "is_in") {

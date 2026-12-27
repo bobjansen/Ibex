@@ -4131,6 +4131,10 @@ the offset separately to each symbol.
 | `cummax(col)`   | Running maximum: the largest of col[0], ..., col[i]               |
 | `cummin(col)`   | Running minimum: the smallest of col[0], ..., col[i]              |
 
+`reverse(col)` gives the values of a column of any type in opposite order, by
+group under `by`, so `reverse(cumsum(reverse(x)))` is a running sum from the last
+row.
+
 The argument may be any row expression, evaluated first:
 `cumsum(price * qty)`. `cumsum` accepts `Int`, `Float`, and Decimal columns. Decimal cumulative sums
 return `Decimal(38, s)` and check every prefix for overflow. `cumprod` accepts
@@ -5226,6 +5230,7 @@ extern implementations. The recommended path for custom scalar logic is
 | `floormod(a, b)` | `(Int64, Int64) -> Int64` (remainder with the divisor's sign; see below) |
 | `is_nan(x)`     | `Float64 -> Bool`                  |
 | `is_in(x, list)` | `(T, Series<T>) -> Bool` (membership in a list, see below) |
+| `index_in(x, list)` | `(T, Series<T>) -> Int` (place in a list, see below) |
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
 | `strip_chars(s[, chars])`, `strip_chars_start`, `strip_chars_end` | `String` result. Trim Unicode White_Space or a supplied set of code points from both ends, the start, or the end. An empty set preserves the input. |
 | `to_upper(s)`, `to_lower(s)` | `String -> String`. Change the case by the rules of Unicode 16, whatever the locale. The length may change: `to_upper("straße")` is `"STRASSE"`. A `Σ` that ends a word becomes `ς` in lower case, and `σ` elsewhere. |
@@ -5309,6 +5314,17 @@ trades[update { round_lot = is_in(qty % 100, [0, 50]) }];
 - The result is null where `x` is, whatever the list holds, so a filter drops
   such a row under `is_in` and `!is_in` alike.
 - Like `is_null(x)`, it is an expression of a clause, not a statement.
+
+**Place in a list.** `index_in(x, list)` is where `x` is in `list`, from 0, which
+gives text an order of its own:
+
+```
+orders[update { place = index_in(size, ["S", "M", "L"]) }][order place];
+```
+
+- `list` is what it is for `is_in`, without Decimals. Values compare as they do
+  there, and one that is in the list twice has its first place.
+- The result is null where `x` is, and where `x` is not in the list.
 
 **Null behaviour.** Every scalar function in the table above propagates null —
 a null argument yields a null result (`abs(null)` is null, `is_nan(null)` is

@@ -2156,6 +2156,10 @@ constexpr auto kBuiltinDocs = std::to_array<BuiltinDoc>({
      .signature = "lag(col, n) -> Series<T>",
      .summary = "Value n rows before the current row.",
      .example = "trades[update { prev = lag(price, 1) }, by symbol]"},
+    {.name = "reverse",
+     .signature = "reverse(col) -> Series<T>",
+     .summary = "The values in opposite order, within each group under by.",
+     .example = "trades[update { left = reverse(cumsum(reverse(qty))) }, by symbol]"},
     {.name = "lead",
      .signature = "lead(col, n) -> Series<T>",
      .summary = "Value n rows after the current row.",
@@ -2259,7 +2263,7 @@ constexpr auto kBuiltinDocs = std::to_array<BuiltinDoc>({
     {.name = "replace_chars",
      .signature = "replace_chars(value, from, to)",
      .summary = "Replace each character of from by the one at the same place in to.",
-     .example = "replace_chars(code, \"-/\", \"__\")"},
+     .example = R"(replace_chars(code, "-/", "__"))"},
     {.name = "split_get",
      .signature = "split_get(value, separator, index)",
      .summary = "One piece of a text between separators, from 0 or from the end with -1; null if "
@@ -2290,6 +2294,11 @@ constexpr auto kBuiltinDocs = std::to_array<BuiltinDoc>({
      .signature = "is_in(value, list) -> Bool",
      .summary = "Whether the value equals one in a list literal or a Series. Null for a null.",
      .example = R"(trades[filter is_in(symbol, ["AAPL", "MSFT"])])"},
+    {.name = "index_in",
+     .signature = "index_in(value, list) -> Int",
+     .summary =
+         "Where the value is in a list literal or a Series, from 0; null if it is not there.",
+     .example = R"(index_in(size, ["S", "M", "L"]))"},
     {.name = "like",
      .signature = "like(value, pattern) -> Bool",
      .summary = "SQL-LIKE match over the whole string: % is any run of characters, _ is one, "

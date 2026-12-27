@@ -85,6 +85,10 @@ ibex_translate_number <- function(identity, expr, quo_env, x, context, state, in
     translate <- function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate)
     number <- function(arg) ibex_number_operand(translate(arg), state, expr)
 
+    if (fn %in% c("as.numeric", "as.double") && length(expr) == 2L && is.call(expr[[2L]]) &&
+        identical(ibex_call_identity(expr[[2L]][[1L]], quo_env), "base::scale")) {
+        return(ibex_translate_scale(expr[[2L]], quo_env, x, context, state, expr))
+    }
     if (fn %in% ibex_unary_math) {
         value <- number(arguments(function(x) NULL)$x)
         return(ibex_result_of(list(value), ibex_call(fn, list(value$code)), "Float64"))

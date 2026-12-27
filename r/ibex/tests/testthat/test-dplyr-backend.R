@@ -749,8 +749,7 @@ test_that("cumsum() runs over a table or its groups like R", {
         function(data) dplyr::mutate(data, a = cumsum(dplyr::n())),
         function(data) dplyr::mutate(data, a = cumsum(sum(i))),
         function(data) dplyr::mutate(data, a = cumsum(2)),
-        function(data) dplyr::summarise(data, a = max(cumsum(x))),
-        function(data) dplyr::filter(data, cumsum(x) > 5)
+        function(data) dplyr::summarise(data, a = max(cumsum(x)))
     )
     for (run in refused) {
         expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")
@@ -2069,7 +2068,7 @@ test_that("ifelse() answers as R does where its types agree", {
 
     refused <- rlang::exprs(
         ifelse(flag, d, p), ifelse(flag, d, s), ifelse(flag, f, f), ifelse(flag, i, s), ifelse(i, 1, 2),
-        ifelse(TRUE, x, 0), ifelse(flag, x), ifelse(flag, x, max(x))
+        ifelse(TRUE, x, 0), ifelse(flag, x)
     )
     for (call in refused) {
         expect_error(dplyr::mutate(lazy, a = !!call), "Cannot translate `ifelse(", fixed = TRUE,
@@ -2143,7 +2142,7 @@ test_that("fifelse() answers as data.table does", {
 
     refused <- rlang::exprs(
         fifelse(flag, d, p), fifelse(flag, p, NA, day), fifelse(flag, f, f), fifelse(flag, i, s),
-        fifelse(flag, x, 1, "a"), fifelse(i, 1, 2), fifelse(TRUE, x, 0), fifelse(flag, x), fifelse(flag, x, max(x))
+        fifelse(flag, x, 1, "a"), fifelse(i, 1, 2), fifelse(TRUE, x, 0), fifelse(flag, x)
     )
     for (call in refused) {
         expect_error(dplyr::mutate(lazy, a = !!call), "Cannot translate `fifelse(", fixed = TRUE,

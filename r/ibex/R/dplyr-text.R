@@ -632,8 +632,11 @@ ibex_translate_matrix_column <- function(expr, quo_env, x, context, state, insid
     if (!rlang::is_call(expr, "[", n = 3L) || !identical(expr[[3L]], quote(expr = )) || !is.call(expr[[2L]])) return(NULL)
     call <- expr[[2L]]
     identity <- ibex_call_identity(call[[1L]], quo_env)
-    if (!isTRUE(identity %in% c("stringr::str_match", "stringr::str_locate"))) return(NULL)
     column <- expr[[4L]]
+    if (identical(identity, "base::scale") && is.numeric(column) && column == 1) {
+        return(ibex_translate_scale(call, quo_env, x, context, state, expr))
+    }
+    if (!isTRUE(identity %in% c("stringr::str_match", "stringr::str_locate"))) return(NULL)
     if (identity == "stringr::str_match") {
         if (!is.numeric(column) || column < 1) ibex_unsupported("A native str_match() gives one column by its number.", expr)
         args <- ibex_match_arguments(call, function(string, pattern) NULL)

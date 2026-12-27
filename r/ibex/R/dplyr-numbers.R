@@ -191,6 +191,11 @@ ibex_translate_cast <- function(fn, value, state, expr) {
         ibex_number_operand(ibex_times_to_numbers(list(value), state, expr)[[1L]], state, expr)
     }
     type <- switch(fn, as.integer = "Int64", as.logical = "Bool", "Float64")
+    if (ibex_is_known_factor(value) && fn != "as.logical") {
+        # The number of a factor is that of its level, from 1.
+        value <- ibex_level_operand(value, state)
+        value$code <- ibex_fragment("(", value$code, " + 1)")
+    }
     if (isTRUE(value$plain_na)) return(ibex_adapt_na(value, type, state, expr))
     # R casts a constant, unless that comes with a warning for the user to see.
     if (!is.null(ibex_captured(value, state))) ibex_unsupported("The cast of this constant is not native.", expr)

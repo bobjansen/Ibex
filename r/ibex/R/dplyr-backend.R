@@ -96,13 +96,15 @@ session_table_schema <- function(session, name) {
     schema
 }
 
-ibex_schema_from_info <- function(info) {
+# `levels` holds those of the columns it names.
+ibex_schema_from_info <- function(info, levels = list()) {
     list(
         names = info$names,
         types = info$types,
         nullable = info$nullable,
         categorical = info$categorical,
         timezone = info$timezone,
+        levels = unname(lapply(info$names, function(name) levels[[name]])),
         rows = info$rows
     )
 }
@@ -258,7 +260,7 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
     new_ibex_tbl(
         session = session,
         source = binding,
-        schema = ibex_schema_from_info(info),
+        schema = ibex_schema_from_info(info, if (inherits(x, "data.frame")) lapply(x, ibex_factor_levels) else list()),
         generation = info$generation,
         ordering = if (length(info$ordering)) {
             data.frame(name = info$ordering, descending = info$descending)
@@ -498,8 +500,10 @@ dim.ibex_tbl <- function(x) {
 }
 
 ibex_schema_proxy <- function(x) {
-    columns <- Map(function(type, categorical, timezone) {
-        if (isTRUE(categorical) || identical(type, "Categorical")) return(factor())
+    columns <- Map(function(type, categorical, timezone, levels) {
+        if (isTRUE(categorical) || identical(type, "Categorical")) {
+            return(ibex_restore_factor(factor(), levels))
+        }
         zone <- if (length(timezone) && !is.na(timezone) && nzchar(timezone)) timezone else "UTC"
         switch(
             type,
@@ -511,7 +515,7 @@ ibex_schema_proxy <- function(x) {
             Timestamp = as.POSIXct(numeric(), origin = "1970-01-01", tz = zone),
             logical()
         )
-    }, x$schema$types, x$schema$categorical, x$schema$timezone)
+    }, x$schema$types, x$schema$categorical, x$schema$timezone, x$schema$levels)
     stats::setNames(columns, x$schema$names)
 }
 
@@ -981,6 +985,7 @@ collect.ibex_tbl <- function(x, ..., format = c("tibble", "data.frame", "nanoarr
         }
     )
     if (identical(format, "nanoarrow")) return(result)
+    result <- ibex_restore_factors(result, x$schema)
     if (identical(format, "data.frame")) return(result)
     result <- tibble::as_tibble(result, .name_repair = "minimal")
     if (length(x$groups)) {
@@ -1001,7 +1006,7 @@ compute.ibex_tbl <- function(x, name = NULL, temporary = TRUE, ...) {
     new_ibex_tbl(
         session = x$session,
         source = binding,
-        schema = ibex_schema_from_info(info),
+        schema = ibex_schema_from_info(info, stats::setNames(x$schema$levels, x$schema$names)),
         generation = info$generation,
         groups = x$groups,
         ordering = x$ordering,
@@ -1159,9 +1164,11 @@ ibex_column_expr <- function(name, x, state) {
     pos <- match(name, x$schema$names)
     if (is.na(pos)) ibex_unsupported(paste0("Unknown column `", name, "`."), as.name(name))
     if (!is.null(state$used_columns)) state$used_columns <- union(state$used_columns, name)
-    ibex_expr_result(
+    result <- ibex_expr_result(
         list(kind = "column", name = name), x$schema$types[[pos]], x$schema$nullable[[pos]], FALSE, name
     )
+    result$levels <- x$schema$levels[[pos]]
+    result
 }
 
 # The function a call to `name` runs. As in R, a variable of that name that is
@@ -1176,7 +1183,8 @@ ibex_known_calls <- function() {
     if (!is.null(ibex_dplyr_state$known_calls)) return(ibex_dplyr_state$known_calls)
     names <- list(
         base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "sum",
-                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse", ibex_text_calls$base, ibex_number_calls$base,
+                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse",
+                 "cut", "factor", "ordered", "as.factor", ibex_text_calls$base, ibex_number_calls$base,
                  ibex_date_calls$base, ibex_summary_calls$base, ibex_window_calls$base),
         stats = c("median", "cor", "sd", ibex_summary_calls$stats),
         dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "nth", "n", "n_distinct",
@@ -2143,6 +2151,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             if (any(text) && !all(text)) {
                 ibex_unsupported("Native comparisons do not turn a value into text.", expr)
             }
+            compared <- ibex_compare_factors(operator, left, right, state, expr)
+            left <- compared[[1L]]
+            right <- compared[[2L]]
             timed <- c(left$type, right$type) %in% c("Date", "Timestamp")
             if (any(timed) && any(c(left$type, right$type)[!timed] %in% c("Int64", "Float64", "Bool"))) {
                 # R compares the numbers behind them. The core has no such comparison.
@@ -2287,7 +2298,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         }
         value <- ibex_window_operand(value, x, context, state, expr)
         if (!ibex_reads_rows(matched$x, quo_env, x) ||
-            !value$type %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp")) {
+            !value$type %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp", "Categorical") ||
+            (value$type == "Categorical" && !is.null(matched$default))) {
             ibex_unsupported("Native lag() and lead() require an atomic row expression.", expr)
         }
         default <- ibex_translate_default(matched$default, value$type, quo_env, state, expr,
@@ -2311,10 +2323,14 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             candidates <- sprintf("__ibex_shift_%04d", seq_len(length(occupied) + 1L))
             helper <- setdiff(candidates, occupied)[[1]]
             state$ordered_shifts[[helper]] <- list(code = code, type = value$type, key = key)
-            return(ibex_expr_result(list(kind = "column", name = helper), value$type,
-                                    refs = c(value$refs, key$refs)))
+            result <- ibex_expr_result(list(kind = "column", name = helper), value$type,
+                                       refs = c(value$refs, key$refs))
+            result$levels <- value$levels
+            return(result)
         }
-        return(ibex_expr_result(code, value$type, refs = value$refs, ordered = TRUE))
+        result <- ibex_expr_result(code, value$type, refs = value$refs, ordered = TRUE)
+        result$levels <- value$levels
+        return(result)
     }
     if (startsWith(identity, "ibex::")) {
         fn <- sub(".*::", "", identity)
@@ -2351,6 +2367,13 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             nullable <- TRUE
         }
         return(ibex_expr_result(ibex_call(fn, codes), type, nullable, FALSE, refs, ordered = TRUE))
+    }
+    if (identity == "base::cut") {
+        return(ibex_translate_cut(expr, quo_env, x, context, state, inside_aggregate))
+    }
+    if (identity %in% c("base::factor", "base::ordered", "base::as.factor")) {
+        return(ibex_translate_factor(sub("base::", "", identity, fixed = TRUE), expr, quo_env, x, context, state,
+                                     inside_aggregate))
     }
     if (identity %in% ibex_window_identities()) {
         return(ibex_translate_window(identity, expr, quo_env, x, context, state, inside_aggregate))
@@ -2403,6 +2426,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             # R reduces the one value, and the core that value in every row.
             ibex_unsupported(paste0("Native `", fn, "()` requires a column."), expr)
         }
+        levels <- value$levels
+        if (ibex_is_known_factor(value) && !fn %in% c("first", "last")) {
+            ibex_unsupported(paste0("Native `", fn, "()` does not reduce a factor."), expr)
+        }
         na_name <- if (fn %in% c("first", "last")) "na_rm" else "na.rm"
         endpoints <- fn %in% c("first", "last")
         default_index <- which(arg_names == "default")
@@ -2451,7 +2478,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             if (length(default_index) && !length(state$groups)) {
                 ibex_unsupported(paste0("`", fn, "()` with a default requires `na_rm = TRUE` or groups."), expr)
             }
-            return(ibex_expr_result(ibex_call(paste0(fn, "_null"), list(value$code)), value$type, TRUE, TRUE, value$refs))
+            result <- ibex_expr_result(ibex_call(paste0(fn, "_null"), list(value$code)), value$type, TRUE, TRUE, value$refs)
+            result$levels <- levels
+            return(result)
         }
         type <- if (fn %in% c("mean", "sd", "var")) "Float64" else value$type
         fallback <- switch(fn, sum = list(), mean = list(default = "0.0 / 0.0"),
@@ -2525,6 +2554,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             }
         }
         result <- ibex_expr_result(code, type, TRUE, TRUE, value$refs)
+        result$levels <- levels
         if (!is.null(extremum)) result$extremum <- c(extremum, list(of = code))
         return(result)
     }
@@ -2633,11 +2663,16 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     } else translated[[1]]$type
     code <- ibex_call(fn, codes)
     if (parallel) code <- ibex_propagate_nan(code, translated)
-    ibex_expr_result(code, out_type, out_nullable, aggregate, refs, rank, ordered)
+    result <- ibex_expr_result(code, out_type, out_nullable, aggregate, refs, rank, ordered)
+    if (fn == "coalesce" && out_type == "Categorical") result$levels <- ibex_combined_levels(translated, expr)
+    result
 }
 
 ibex_translate_quosure <- function(quo, x, context, state) {
-    ibex_translate_expr(rlang::quo_get_expr(quo), rlang::quo_get_env(quo), x, context, state)
+    value <- ibex_translate_expr(rlang::quo_get_expr(quo), rlang::quo_get_env(quo), x, context, state)
+    if (value$type != "Categorical") value$levels <- NULL
+    ibex_check_levels(value, x, rlang::quo_get_expr(quo))
+    value
 }
 
 ibex_state <- function(x) {
@@ -2768,7 +2803,7 @@ ibex_select_impl <- function(.data, positions) {
         inputs <- c(missing_groups, inputs)
     }
     source_pos <- match(inputs, .data$schema$names)
-    schema <- lapply(.data$schema[c("names", "types", "categorical", "timezone")], function(v) v[source_pos])
+    schema <- lapply(.data$schema[ibex_schema_columns], function(v) v[source_pos])
     schema$names <- selected
     schema$rows <- .data$schema$rows
     fields <- Map(function(out, input) list(name = out, code = ibex_quote_identifier(input)), selected, inputs)
@@ -2863,7 +2898,7 @@ ibex_relocate_impl <- function(.data, quos, before_quo, after_quo) {
     }
     order <- append(remaining, moved, after = insert_at - 1L)
     fields <- lapply(.data$schema$names[order], function(name) list(name = name, code = ibex_quote_identifier(name)))
-    schema <- lapply(.data$schema[c("names", "types", "categorical", "timezone")], function(v) v[order])
+    schema <- lapply(.data$schema[ibex_schema_columns], function(v) v[order])
     schema$rows <- .data$schema$rows
     ibex_append_step(.data, list(kind = "project", fields = fields), schema = schema)
 }
@@ -2933,6 +2968,7 @@ ibex_filter <- function(.data, dots, by, .preserve, verb) {
         intermediate$types <- c(intermediate$types, "Bool")
         intermediate$categorical <- c(intermediate$categorical, FALSE)
         intermediate$timezone <- c(intermediate$timezone, NA_character_)
+        intermediate$levels <- c(intermediate$levels, list(NULL))
         out <- ibex_append_step(out, list(kind = "update", groups = groups,
                                            fields = list(list(name = helper, code = staged))),
                                 schema = intermediate, scalars = state$scalars)
@@ -3147,6 +3183,7 @@ ibex_append_update <- function(out, fields, state, private, changes_groups) {
     schema$types[pos] <- types
     schema$categorical[pos] <- FALSE
     schema$timezone[pos] <- ibex_unknown_zone(types)
+    schema$levels[pos] <- lapply(fields, `[[`, "levels")
     fields <- lapply(fields, `[`, c("name", "code", "type"))
     out <- ibex_append_step(out, list(kind = "update", fields = lapply(fields, `[`, c("name", "code")),
                                       groups = step_groups, window = ibex_take_window(out)),
@@ -3157,7 +3194,7 @@ ibex_append_update <- function(out, fields, state, private, changes_groups) {
         if (private) inputs[match(targets, output_names)] <- names
         schema <- out$schema
         positions <- match(inputs, schema$names)
-        columns <- c("names", "types", "categorical", "timezone")
+        columns <- ibex_schema_columns
         schema[columns] <- lapply(schema[columns], function(column) column[positions])
         schema$names <- output_names
         out <- ibex_append_step(out, list(kind = "project", fields = Map(function(name, input) {
@@ -3271,7 +3308,7 @@ ibex_aggregate_fields <- function(x, dots, keys, state, verb) {
             value <- ibex_translate_quosure(quo, x, "aggregate", state)
             if (!value$aggregate) refuse(quo, "expressions must contain an aggregate.")
             if (!all(value$refs %in% keys)) refuse(quo, "references non-group columns outside aggregate calls.")
-            list(name = name, code = value$code, type = value$type, value = value)
+            list(name = name, code = value$code, type = value$type, levels = value$levels, value = value)
         }, quos, names(quos) %||% "")
         names(fields) <- names(quos)
         translated <- c(translated, fields)
@@ -3285,6 +3322,7 @@ ibex_aggregate_fields <- function(x, dots, keys, state, verb) {
             schema$types[pos] <- vapply(fields, `[[`, character(1), "type")
             schema$categorical[pos] <- FALSE
             schema$timezone[pos] <- NA_character_
+            schema$levels[pos] <- lapply(fields, function(field) field$value$levels)
             current$schema <- schema
         }
     }
@@ -3315,7 +3353,7 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         state <- ibex_state(.data)
         state$positions <- list()
         translated <- ibex_aggregate_fields(.data, dots, keys, state, "summarise")
-        translated <- lapply(translated, function(field) field[c("name", "code", "type")])
+        translated <- lapply(translated, function(field) field[c("name", "code", "type", "levels")])
         group_pos <- match(keys, .data$schema$names)
         group_fields <- lapply(keys, function(name) list(name = name, code = ibex_quote_identifier(name)))
         fields <- c(group_fields, translated)
@@ -3325,6 +3363,7 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
             categorical = c(.data$schema$categorical[group_pos], rep(FALSE, length(translated))),
             timezone = c(.data$schema$timezone[group_pos],
                          ibex_unknown_zone(vapply(translated, `[[`, character(1), "type"))),
+            levels = c(.data$schema$levels[group_pos], unname(lapply(translated, `[[`, "levels"))),
             rows = NA_real_
         )
         groups <- switch(groups_mode, drop = character(), drop_last = head(keys, -1L), keep = keys)
@@ -3379,6 +3418,7 @@ resample.ibex_tbl <- function(.data, duration, ..., .by = NULL, aligned = FALSE)
             categorical = c(.data$schema$categorical[[index_pos]], .data$schema$categorical[output_key_pos], rep(FALSE, length(translated))),
             timezone = c(.data$schema$timezone[[index_pos]], .data$schema$timezone[output_key_pos],
                          ibex_unknown_zone(vapply(translated, `[[`, character(1), "type"))),
+            levels = c(list(NULL), .data$schema$levels[output_key_pos], unname(lapply(translated, `[[`, "levels"))),
             rows = NA_real_
         )
         out <- ibex_append_step(.data, list(kind = "resample", duration = ibex_duration(duration),
@@ -3426,26 +3466,7 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
         if (!length(parsed)) return(.data)
         names <- vapply(parsed, `[[`, character(1), "name")
         descending <- vapply(parsed, `[[`, logical(1), "descending")
-        ordering <- data.frame(name = names, descending = descending)
-        # R ranks NaN with NA, after every number, and Ibex as a number above the
-        # rest. So a decimal key is sorted through a copy with NaN turned into null.
-        decimal <- .data$schema$types[match(names, .data$schema$names)] == "Float64"
-        if (!any(decimal)) {
-            return(ibex_append_step(.data, list(kind = "order", names = names, descending = descending),
-                                    ordering = ordering))
-        }
-        out <- .data
-        keys <- names
-        for (name in unique(names[decimal])) {
-            occupied <- ibex_plan_names(out)
-            key <- setdiff(sprintf("__ibex_order_%04d", seq_len(length(occupied) + 1L)), occupied)[[1L]]
-            out <- ibex_add_private_field(
-                out, key, ibex_call("null_if_nan", list(list(kind = "column", name = name))), "Float64")
-            keys[names == name] <- key
-        }
-        out <- ibex_append_step(out, list(kind = "order", names = keys, descending = descending), ordering = ordering)
-        fields <- lapply(.data$schema$names, function(name) list(name = name, code = ibex_quote_identifier(name)))
-        ibex_append_step(out, list(kind = "project", fields = fields), schema = .data$schema, ordering = ordering)
+        ibex_sort_by(.data, names, descending)
     }, replay)
 }
 
@@ -3481,9 +3502,6 @@ ibex_slice_ends <- function(.data, dots, n, prop, by, direction) {
         if (!is.null(.data$time_index)) {
             ibex_unsupported("Native grouped slicing requires a table without a TimeFrame index.")
         }
-        if (is.null(local_groups) && any(schema$categorical[match(groups, schema$names)])) {
-            ibex_unsupported("Native grouped slicing cannot order groups by factor levels.")
-        }
 
         # Ibex slices each group in encounter order. dplyr then emits the
         # groups in key order for group_by(), or first-seen order for by.
@@ -3494,9 +3512,7 @@ ibex_slice_ends <- function(.data, dots, n, prop, by, direction) {
             # computing one cost as much as the slice itself on 1e7 rows.
             schema$rows <- NA_real_
             out <- ibex_append_step(.data, step, schema = schema)
-            return(ibex_append_step(out, list(kind = "order", names = groups,
-                                              descending = rep(FALSE, length(groups))),
-                                    ordering = data.frame(name = groups, descending = FALSE)))
+            return(ibex_sort_by(out, groups, rep(FALSE, length(groups)), nan_as_na = FALSE))
         }
         if (count == 1 && direction == "head") {
             # The first rows of the groups are in first-seen order as they come.
@@ -3591,7 +3607,11 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
         # into null (dropped by `na_rm` instead). arrange() does so itself.
         sort_name <- name
         original <- .data$schema$names
-        if (isTRUE(with_ties) && !isTRUE(na_rm) && identical(input$schema$types[match(name, input$schema$names)], "Float64")) {
+        if (isTRUE(with_ties) && !is.null(ibex_column_levels(input, name))) {
+            keyed <- ibex_sort_keys(input, name)
+            input <- keyed$table
+            sort_name <- keyed$keys
+        } else if (isTRUE(with_ties) && !isTRUE(na_rm) && identical(input$schema$types[match(name, input$schema$names)], "Float64")) {
             occupied <- ibex_plan_names(input)
             sort_name <- setdiff(sprintf("__ibex_rank_%04d", seq_len(length(occupied) + 1L)), occupied)[[1]]
             input <- ibex_add_private_field(
@@ -3690,7 +3710,7 @@ distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
             selected <- .data$schema$names
         }
         pos <- match(selected, .data$schema$names)
-        schema <- lapply(.data$schema[c("names", "types", "categorical", "timezone")], function(v) v[pos])
+        schema <- lapply(.data$schema[ibex_schema_columns], function(v) v[pos])
         schema$rows <- NA_real_
         groups <- intersect(.data$groups, selected)
         out <- ibex_append_step(.data, list(kind = "distinct", names = selected), schema, groups, NULL)
@@ -3865,10 +3885,19 @@ ibex_join_null_match <- function(x, y, left_keys, right_keys, na_matches) {
 ibex_join_schema <- function(x, y, keys, suffix) {
     right <- setdiff(y$schema$names, keys)
     names <- ibex_join_output_names(x, y, keys, suffix)
-    right_schema <- lapply(y$schema[c("names", "types", "categorical", "timezone")], function(v) v[match(right, y$schema$names)])
+    right_schema <- lapply(y$schema[ibex_schema_columns], function(v) v[match(right, y$schema$names)])
     right_schema$names <- names$right
-    schema <- lapply(x$schema[c("names", "types", "categorical", "timezone")], identity)
+    schema <- lapply(x$schema[ibex_schema_columns], identity)
     schema$names <- names$left
+    # As in dplyr, the key has the levels of both sides.
+    for (key in intersect(keys, x$schema$names)) {
+        levels <- list(ibex_column_levels(x, key), ibex_column_levels(y, key))
+        if (any(vapply(levels, is.null, logical(1))) || identical(levels[[1L]], levels[[2L]])) next
+        if (any(vapply(levels, ibex_is_ordered, logical(1)))) {
+            ibex_unsupported("Ordered factors join only where they have the same levels.")
+        }
+        schema$levels[[match(key, x$schema$names)]] <- unique(unlist(levels))
+    }
     for (field in names(right_schema)) schema[[field]] <- c(schema[[field]], right_schema[[field]])
     schema$rows <- NA_real_
     schema
@@ -3882,6 +3911,7 @@ ibex_add_private_field <- function(x, name, code, type, by = character(),
     schema$types <- c(schema$types, type)
     schema$categorical <- c(schema$categorical, FALSE)
     schema$timezone <- c(schema$timezone, zone)
+    schema$levels <- c(schema$levels, list(NULL))
     ibex_append_step(x, list(kind = "update", groups = by,
                              fields = list(list(name = name, code = code))),
                      schema = schema, scalars = scalars)
@@ -4047,6 +4077,7 @@ ibex_join_promote_time <- function(x, source, index) {
     schema$types <- c(schema$types, schema$types[[from]])
     schema$categorical <- c(schema$categorical, FALSE)
     schema$timezone <- c(schema$timezone, schema$timezone[[from]])
+    schema$levels <- c(schema$levels, list(NULL))
     x <- ibex_append_step(x, list(kind = "update", fields = list(
         list(name = index, code = ibex_quote_identifier(source))
     )), schema = schema)
@@ -4163,7 +4194,7 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
     fields <- Map(function(name, input) list(name = name, code = ibex_quote_identifier(input)),
                   names, inputs)
     pos <- match(inputs, joined$schema$names)
-    schema <- lapply(joined$schema[c("types", "categorical", "timezone")], function(v) v[pos])
+    schema <- lapply(joined$schema[setdiff(ibex_schema_columns, "names")], function(v) v[pos])
     schema$names <- names
     schema$rows <- NA_real_
     ibex_append_step(joined, list(kind = "project", fields = fields), schema = schema, groups = groups)
@@ -4399,7 +4430,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
 ibex_join_merge_mapped_keys <- function(x, left_keys, right_keys, merge, drop = character()) {
     keep <- setdiff(x$schema$names, c(right_keys, drop))
     positions <- match(keep, x$schema$names)
-    schema <- lapply(x$schema[c("names", "types", "categorical", "timezone")],
+    schema <- lapply(x$schema[ibex_schema_columns],
                      function(values) values[positions])
     schema$names <- keep
     schema$rows <- x$schema$rows

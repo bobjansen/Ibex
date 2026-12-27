@@ -1,7 +1,7 @@
 # Window functions: running reductions, ranks, shifts and group numbers.
 
 ibex_window_calls <- list(
-    base = c("cumsum", "cumprod", "cummax", "cummin", "rank", "scale", "findInterval", "as.vector"),
+    base = c("cumsum", "cumprod", "cummax", "cummin", "rank", "scale", "findInterval", "as.vector", "rev"),
     dplyr = c("cummean", "cumany", "cumall", "row_number", "min_rank", "dense_rank", "percent_rank", "cume_dist",
               "ntile", "lag", "lead", "consecutive_id", "cur_group_id")
 )
@@ -122,7 +122,7 @@ ibex_rank_of <- function(key, method, quo_env, x, context, state, expr) {
     descending <- is.call(key) && length(key) == 2L &&
         identical(ibex_call_identity(key[[1L]], quo_env), "dplyr::desc")
     if (descending) key <- key[[2L]]
-    value <- ibex_translate_expr(key, quo_env, x, context, state)
+    value <- ibex_level_operand(ibex_translate_expr(key, quo_env, x, context, state), state)
     if (!ibex_reads_rows(key, quo_env, x)) ibex_unsupported("Native rank helpers require a column.", expr)
     if (!value$type %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp") ||
         (descending && value$type == "String")) {
@@ -227,7 +227,7 @@ ibex_translate_runs <- function(args, quo_env, x, context, state, expr) {
     refs <- character()
     same <- list()
     for (arg in args) {
-        value <- ibex_translate_expr(arg, quo_env, x, context, state)
+        value <- ibex_level_operand(ibex_translate_expr(arg, quo_env, x, context, state), state)
         if (!value$type %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp") || !ibex_reads_rows(arg, quo_env, x)) {
             ibex_unsupported("Native consecutive_id() requires columns.", expr)
         }
@@ -261,7 +261,9 @@ ibex_translate_group_id <- function(x, context, state, expr) {
         ibex_unsupported("Native cur_group_id() requires unchanged grouping keys.", expr)
     }
     types <- x$schema$types[match(groups, x$schema$names)]
-    if (!all(types %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp"))) {
+    known <- types %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp") |
+        !vapply(lapply(groups, ibex_column_levels, x = x), is.null, logical(1))
+    if (!all(known)) {
         ibex_unsupported("Native cur_group_id() does not take these keys.", expr)
     }
     place <- function(columns, bottom) {
@@ -277,7 +279,9 @@ ibex_translate_group_id <- function(x, context, state, expr) {
     }
     columns <- lapply(groups, function(name) {
         # Each key's own place puts its missing value last.
-        ibex_helper_column(place(list(list(kind = "column", name = name)), TRUE), "Int64", x, context, state, expr)
+        key <- ibex_level_operand(ibex_column_expr(name, x, state), state)$code
+        key <- ibex_helper_column(key, "Int64", x, context, state, expr)
+        ibex_helper_column(place(list(key), TRUE), "Int64", x, context, state, expr)
     })
     if (length(columns) > 1L) {
         columns <- list(ibex_helper_column(place(columns, FALSE), "Int64", x, context, state, expr))
@@ -360,6 +364,14 @@ ibex_translate_window <- function(identity, expr, quo_env, x, context, state, in
         return(ibex_translate_rank(fn, expr, quo_env, x, context, state))
     }
     args <- ibex_match_arguments(expr, function(x) NULL)
+    if (fn == "rev") {
+        value <- ibex_window_operand(ibex_translate_expr(args$x, quo_env, x, context, state), x, context, state, expr)
+        if (!ibex_reads_rows(args$x, quo_env, x)) ibex_unsupported("Native `rev()` requires a column.", expr)
+        result <- ibex_expr_result(ibex_call("reverse", list(value$code)), value$type, value$nullable, FALSE,
+                                   value$refs, ordered = TRUE)
+        result$levels <- value$levels
+        return(result)
+    }
     value <- ibex_window_operand(ibex_translate_expr(args$x, quo_env, x, context, state), x, context, state, expr)
     if (!ibex_reads_rows(args$x, quo_env, x)) ibex_unsupported(paste0("Native `", fn, "()` requires a column."), expr)
     if (fn %in% c("cumany", "cumall")) return(ibex_translate_running_flag(fn, value, expr))

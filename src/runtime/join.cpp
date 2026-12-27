@@ -693,6 +693,67 @@ auto bucket_rows_by_code(const CodeAt& code_at, std::size_t n, std::size_t group
     return out;
 }
 
+/// The key column of an outer or right join over text the two sides encode
+/// apart: `left`'s value, or `right`'s where `left_idx` has no row. The rows
+/// under a null hold any code. The left's dictionary comes first, then what the
+/// rows only the right has add to it, each text looked up once. nullopt where
+/// the codes, or the texts, of the two sides can be copied as they are.
+auto fold_text_key(const ColumnEntry& left, const ColumnEntry& right,
+                   const std::vector<std::size_t>& left_idx,
+                   const std::vector<std::size_t>& right_idx) -> std::optional<ColumnValue> {
+    const auto* lcat = std::get_if<Column<Categorical>>(left.column.get());
+    const auto* rcat = std::get_if<Column<Categorical>>(right.column.get());
+    const auto* ltext = std::get_if<Column<std::string>>(left.column.get());
+    const auto* rtext = std::get_if<Column<std::string>>(right.column.get());
+    if ((lcat == nullptr && ltext == nullptr) || (rcat == nullptr && rtext == nullptr) ||
+        (ltext != nullptr && rtext != nullptr) ||
+        (lcat != nullptr && rcat != nullptr &&
+         lcat->dictionary_identity() == rcat->dictionary_identity())) {
+        return std::nullopt;
+    }
+    const std::size_t total = left_idx.size();
+    if (ltext != nullptr) {
+        Column<std::string> out;
+        out.reserve(total);
+        for (std::size_t i = 0; i < total; ++i) {
+            out.push_back(left_idx[i] != kNull ? (*ltext)[left_idx[i]] : (*rcat)[right_idx[i]]);
+        }
+        return ColumnValue{std::move(out)};
+    }
+    using Code = Column<Categorical>::code_type;
+    constexpr Code kUnknown = -1;
+    Column<Categorical> out{std::vector<std::string>(lcat->dictionary())};
+    out.reserve(total);
+    std::vector<Code> translated(rcat != nullptr ? rcat->dictionary().size() : 0, kUnknown);
+    for (std::size_t i = 0; i < total; ++i) {
+        if (left_idx[i] != kNull) {
+            out.push_code(lcat->code_at(left_idx[i]));
+            continue;
+        }
+        const std::size_t row = right_idx[i];
+        if (right.validity.has_value() && !(*right.validity)[row]) {
+            if (out.dictionary().empty()) {
+                out.push_back(std::string_view{});
+            } else {
+                out.push_code(0);
+            }
+            continue;
+        }
+        if (rcat == nullptr) {
+            out.push_back((*rtext)[row]);
+            continue;
+        }
+        Code& code = translated[static_cast<std::size_t>(rcat->code_at(row))];
+        if (code == kUnknown) {
+            out.push_back((*rcat)[row]);
+            code = out.code_at(i);
+        } else {
+            out.push_code(code);
+        }
+    }
+    return ColumnValue{std::move(out)};
+}
+
 /// Codes shared by two Categorical key columns: for each dictionary entry the
 /// right dictionary's first entry with that text, `kNoGroup` for a left entry
 /// the right lacks. Hashes each dictionary once instead of each row's text.
@@ -1357,7 +1418,13 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                             continue;
                         }
                     }
-                    std::visit([total](auto& cc) { cc.reserve(total); }, out_col);
+                    auto folded_text =
+                        fold_text_key(left.columns[c], right_key, left_idx, right_idx);
+                    if (folded_text.has_value()) {
+                        out_col = std::move(*folded_text);
+                    } else {
+                        std::visit([total](auto& cc) { cc.reserve(total); }, out_col);
+                    }
                     // A key can be null in a row this join emitted: an
                     // unmatched row keeps its own null key under `nulls never`,
                     // and under `nulls equal` a null key even matches. Copying
@@ -1375,7 +1442,9 @@ auto join_table_kernel(const Table& left, const Table& right, ir::JoinKind kind,
                         const bool from_left = left_idx[i] != kNull;
                         const ColumnEntry& source = from_left ? left.columns[c] : right_key;
                         const std::size_t row = from_left ? left_idx[i] : right_idx[i];
-                        append_value(out_col, *source.column, row);
+                        if (!folded_text.has_value()) {
+                            append_value(out_col, *source.column, row);
+                        }
                         if (source.validity.has_value() && !(*source.validity)[row]) {
                             carry_null(i);
                         }

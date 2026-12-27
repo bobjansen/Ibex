@@ -413,7 +413,12 @@ inline auto append_value(ColumnValue& out, const ColumnValue& src, std::size_t i
                 throw std::runtime_error("append_value: source/destination column type mismatch");
             }
             if constexpr (std::is_same_v<ColType, Column<Categorical>>) {
-                dst_col.push_code(src_col->code_at(index));
+                // A code means something in its own dictionary only.
+                if (dst_col.dictionary_identity() == src_col->dictionary_identity()) {
+                    dst_col.push_code(src_col->code_at(index));
+                } else {
+                    dst_col.push_back((*src_col)[index]);
+                }
             } else {
                 dst_col.push_back((*src_col)[index]);
             }

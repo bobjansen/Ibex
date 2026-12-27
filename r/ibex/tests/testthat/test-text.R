@@ -82,7 +82,7 @@ test_that("sub and gsub replace what R replaces", {
     replaceable <- c("a", "^a", "b$", ".", "a\\.b", "[a-z]+", "[^a-z]", "a{2}", "\\d", "[0-9]+", "a*b", "ab?", " +", "\\\\",
                      "a.*b")
     for (pattern in replaceable) {
-        expect_false(is.null(ibex_regex_pattern(pattern, "base", TRUE)), label = pattern)
+        expect_false(is.null(ibex_regex_pattern(pattern, "base", "replace")), label = pattern)
         same(function(t) dplyr::mutate(t, a = sub(!!pattern, "<$1>", s), c = gsub(!!pattern, "-", s), e = gsub(!!pattern, "", f)))
     }
     same(function(t) dplyr::mutate(t, a = sub(".", "$", s, fixed = TRUE), c = gsub("a", "\\1", s, fixed = TRUE)))
@@ -115,5 +115,40 @@ test_that("stringr's functions run natively", {
     refuse(a = str_replace(s, "b$", "-"))
     refuse(a = str_detect(s, "[^a]$"))
     refuse(a = str_replace_all(s, c(a = "b")))
-    refuse(a = str_to_upper(s))
+    refuse(a = str_to_title(s))
+    refuse(a = str_to_upper(s, "tr"))
+    for (pattern in c("a", "[a-z]+", "\\d+", "a|b", "(a|x)b?", "[a-z]*", "^.", "a{2}", "[0-9]{4}-[0-9]{2}")) {
+        same(function(t) dplyr::mutate(t, a = str_extract(s, !!pattern)))
+    }
+    for (pattern in c("a$", "(ab)+", "\\w+")) refuse(a = str_extract(s, !!pattern))
+    refuse(a = str_extract(s, "a(b)", group = 1))
+    same(function(t) dplyr::mutate(t, a = str_extract(s, fixed("a.b"))))
+})
+
+letters_of <- c("stra\u00dfe", "\u00c9COLE \u00e0", "\u039f\u0394\u039f\u03a3 \u03a3\u0391\u03a3.", "\u0416\u0436", "\ufb01n",
+                "\u1f80", "mixed Case 1", "", NA, "\u65e5\u672c")
+cases <- tibble::tibble(s = letters_of, f = factor(letters_of))
+
+test_that("toupper and tolower follow R, and stringr's follow stringr", {
+    native <- ibex_tbl(cases, fallback = "error")
+    expect_equal(dplyr::collect(dplyr::mutate(native, a = toupper(s), b = tolower(s), c = toupper(f))),
+                 dplyr::mutate(cases, a = toupper(s), b = tolower(s), c = toupper(f)))
+    skip_if_not_installed("stringr")
+    expect_equal(dplyr::collect(dplyr::mutate(native, a = stringr::str_to_upper(s), b = stringr::str_to_lower(s))),
+                 dplyr::mutate(cases, a = stringr::str_to_upper(s), b = stringr::str_to_lower(s)))
+    expect_equal(dplyr::collect(dplyr::filter(native, tolower(s) == "mixed case 1"))$s, "mixed Case 1")
+})
+
+test_that("sprintf formats integers and texts", {
+    width <- 3L
+    same(function(t) dplyr::mutate(t, a = sprintf("%d", i), c = sprintf("%05d", i - 10L), e = sprintf("%5d|%-5d|", num, num),
+                                   h = sprintf("%05d", num), j = sprintf("%s-%02d %s", s, i, b), k = sprintf("100%%"),
+                                   l = sprintf("%s: %d%% of %i", g, i, width), m = sprintf("%s", d),
+                                   n = sprintf("%.2f %s", 1.5, g)))
+    refuse(a = sprintf("%.2f", x))
+    refuse(a = sprintf("%5s", s))
+    refuse(a = sprintf("%+d", i))
+    refuse(a = sprintf("%d", x))
+    refuse(a = sprintf("%d %d", i))
+    refuse(a = sprintf(s, i))
 })

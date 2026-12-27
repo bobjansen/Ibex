@@ -15,10 +15,13 @@ ibex_regex_literal <- function(text) {
 
 # `pattern` as the RE2 pattern that finds the same, or NULL if it is not certain
 # to: base R, stringr and RE2 have three dialects. `flavour` is "base" or
-# "stringr". To replace what a pattern finds, it also has to find the same extent:
-# base R looks for the longest match and RE2 for the first, which agree when there
-# is one way at most to match longer, and the three treat empty matches differently.
-ibex_regex_pattern <- function(pattern, flavour, replace = FALSE) {
+# "stringr", and `use` what the match is for. To "extract" it, the pattern also has
+# to find the same extent, as it has to "replace" it. There base R looks for the
+# longest match and RE2 for the first, which agree when there is one way at most to
+# match longer, and the three treat empty matches differently.
+ibex_regex_pattern <- function(pattern, flavour, use = c("find", "extract", "replace")) {
+    use <- match.arg(use)
+    replace <- use == "replace"
     line_ends <- "\\n\\v\\f\\r\\x{85}\\x{2028}\\x{2029}"
     characters <- strsplit(enc2utf8(pattern), "", fixed = TRUE)[[1L]]
     n <- length(characters)
@@ -58,7 +61,7 @@ ibex_regex_pattern <- function(pattern, flavour, replace = FALSE) {
             i <- i + 1L
         } else if (char == "$") {
             # In stringr also before a line end that ends the text.
-            if (before == "start" || !at(i + 1L) %in% c("", "|", ")") || (replace && flavour != "base")) return(NULL)
+            if (before == "start" || !at(i + 1L) %in% c("", "|", ")") || (use != "find" && flavour != "base")) return(NULL)
             # Base R misses matches of an alternative to an empty text.
             if (before == "anchor" && n > 2L) return(NULL)
             # Nor is it between a \r and a \n, which RE2 cannot ask for.
@@ -67,7 +70,7 @@ ibex_regex_pattern <- function(pattern, flavour, replace = FALSE) {
             before <- "end"
             i <- i + 1L
         } else if (char %in% c("*", "+", "?", "{")) {
-            if (before != "atom") return(NULL)
+            if (before != "atom" && !(before == "group" && use == "find")) return(NULL)
             count <- char
             if (char == "{") {
                 rest <- paste(characters[i:n], collapse = "")
@@ -92,7 +95,7 @@ ibex_regex_pattern <- function(pattern, flavour, replace = FALSE) {
             if (replace || before %in% c("start", "anchor") || (char == ")" && depth == 0L)) return(NULL)
             out <- c(out, char)
             if (char == ")") depth <- depth - 1L
-            before <- if (char == ")") "atom" else "start"
+            before <- if (char == ")") "group" else "start"
             i <- i + 1L
         } else if (char %in% c("]", "}")) {
             return(NULL)
@@ -217,7 +220,7 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
         ibex_expr_result(code, type, value$nullable, value$aggregate, value$refs, value$rank, value$ordered)
     }
     # The pattern to search for, with text put before and after it.
-    pattern_code <- function(replace = FALSE, prefix = "", suffix = "") {
+    pattern_code <- function(use = "find", prefix = "", suffix = "") {
         pattern <- text_value("pattern")
         fixed <- if (base) isTRUE(single("fixed", FALSE)) else inherits(pattern, "stringr_fixed")
         if (is.object(pattern) && (!fixed || isTRUE(attr(pattern, "options")$case_insensitive))) {
@@ -225,7 +228,7 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
         }
         pattern <- as.character(pattern)
         if (!nzchar(pattern)) refuse("requires a pattern that is not empty.")
-        code <- if (fixed) ibex_regex_literal(enc2utf8(pattern)) else ibex_regex_pattern(pattern, package, replace)
+        code <- if (fixed) ibex_regex_literal(enc2utf8(pattern)) else ibex_regex_pattern(pattern, package, use)
         if (is.null(code)) refuse("cannot be sure that Ibex reads this pattern as R does.")
         capture(paste0(prefix, code, suffix))
     }
@@ -234,7 +237,7 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
         if (!literal && grepl("\\", replacement, fixed = TRUE)) refuse("does not take groups in the replacement.")
         # `$` names a group in the core only.
         replacement <- gsub("$", "$$", replacement, fixed = TRUE)
-        result(value, ibex_call("regex_replace", list(value$code, pattern_code(TRUE), capture(replacement),
+        result(value, ibex_call("regex_replace", list(value$code, pattern_code("replace"), capture(replacement),
                                                       if (all) "-1" else "1")))
     }
     # From the `start`th character, counted from one, to the `stop`th.
@@ -245,6 +248,64 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
         result(value, ibex_call("substring", c(list(value$code, number(start - 1)),
                                                if (is.finite(length)) list(number(length)))))
     }
+    # The texts of `values` one after the other.
+    concatenated <- function(values, sep = "") {
+        any_of <- function(field) any(vapply(values, `[[`, logical(1), field))
+        codes <- lapply(values, `[[`, "code")
+        if (nzchar(sep)) codes <- head(unlist(lapply(codes, function(code) list(code, capture(sep))), recursive = FALSE), -1L)
+        # What a template with `${}` in the source becomes. A template itself cannot
+        # hold a quoted name.
+        ibex_expr_result(ibex_call("__interp", codes), "String", any_of("nullable"), any_of("aggregate"),
+                         unlist(lapply(values, `[[`, "refs"), use.names = FALSE), any_of("rank"), any_of("ordered"))
+    }
+    constant_text <- function(text) ibex_expr_result(capture(text), "String", FALSE)
+    # sprintf() with integers, in a field of a fixed width or not, and texts.
+    formatted <- function(format, parts) {
+        if (any(nzchar(names(parts) %||% ""))) refuse("requires unnamed values.")
+        specs <- regmatches(format, gregexpr("%[^a-zA-Z%]*[a-zA-Z%]", format))[[1L]]
+        between <- regmatches(format, gregexpr("%[^a-zA-Z%]*[a-zA-Z%]", format), invert = TRUE)[[1L]]
+        if (any(grepl("%", between, fixed = TRUE)) || sum(specs != "%%") != length(parts)) {
+            refuse("requires one value for each % in the format.")
+        }
+        values <- if (nzchar(between[[1L]])) list(constant_text(between[[1L]])) else list()
+        used <- 0L
+        for (i in seq_along(specs)) {
+            spec <- specs[[i]]
+            value <- if (spec == "%%") {
+                constant_text("%")
+            } else {
+                used <- used + 1L
+                field(spec, parts[[used]])
+            }
+            values <- c(values, list(value), if (nzchar(between[[i + 1L]])) list(constant_text(between[[i + 1L]])))
+        }
+        if (!length(values)) return(constant_text(""))
+        concatenated(values)
+    }
+    field <- function(spec, arg) {
+        value <- ibex_constant_value(arg, quo_env, x, state)
+        if (!is.null(value)) {
+            text <- if (length(value) == 1L && is.atomic(value)) tryCatch(sprintf(spec, value), error = function(e) NULL)
+            if (is.null(text)) refuse("requires values that fit the format.")
+            return(constant_text(text))
+        }
+        value <- translate(arg)
+        if (spec == "%s" && value$type %in% c("String", "Int64", "Bool", "Date")) return(ibex_as_text(value, expr, "NA"))
+        if (!grepl("^%(-?[1-9][0-9]?|0[1-9][0-9]?)?[di]$", spec) || value$type != "Int64") {
+            refuse(paste0("does not format ", value$type, " values with ", spec, "."))
+        }
+        width <- gsub("[^0-9]", "", spec)
+        text <- ibex_as_text(value, expr)
+        if (nzchar(width)) {
+            pad <- if (startsWith(width, "0")) "zfill" else if (startsWith(spec, "%-")) "pad_end" else "pad_start"
+            text$code <- ibex_call(pad, list(text$code, sub("^0", "", width)))
+        }
+        if (text$nullable) {
+            text$code <- ibex_call("coalesce", list(text$code, ibex_quote_string(sprintf(spec, NA_integer_))))
+            text$nullable <- FALSE
+        }
+        text
+    }
     joined <- function(sep, na) {
         parts <- args$...
         if (!length(parts) || any(nzchar(names(parts) %||% ""))) refuse("requires unnamed values.")
@@ -253,15 +314,9 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
             if (is.null(value)) return(ibex_as_text(translate(arg), expr, na))
             if (length(value) != 1L || !is.atomic(value)) refuse("joins columns and single values.")
             if (is.na(value) && is.null(na)) refuse("of a missing value is missing.")
-            ibex_expr_result(capture(if (is.na(value)) na else value), "String", FALSE)
+            constant_text(if (is.na(value)) na else value)
         })
-        any_of <- function(field) any(vapply(values, `[[`, logical(1), field))
-        codes <- lapply(values, `[[`, "code")
-        if (nzchar(sep)) codes <- head(unlist(lapply(codes, function(code) list(code, capture(sep))), recursive = FALSE), -1L)
-        # What a `${}` template in the source becomes. A template itself cannot hold
-        # a quoted name.
-        ibex_expr_result(ibex_call("__interp", codes), "String", any_of("nullable"), any_of("aggregate"),
-                         unlist(lapply(values, `[[`, "refs"), use.names = FALSE), any_of("rank"), any_of("ordered"))
+        concatenated(values, sep)
     }
 
     switch(fn,
@@ -303,6 +358,16 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
             only("x")
             ibex_as_text(translate(args$x), expr)
         },
+        toupper = , tolower = {
+            value <- subject("x", factors = TRUE)
+            # The core's to_upper() makes "SS" of an eszett, as stringr does.
+            result(value, ibex_call(if (fn == "toupper") "__ibex_simple_upper" else "__ibex_simple_lower",
+                                    list(value$code)))
+        },
+        sprintf = {
+            only("fmt", "...")
+            formatted(text_value("fmt"), args$...)
+        },
         paste = , paste0 = {
             only("...", "sep")
             joined(if (fn == "paste0") "" else as.character(single("sep", " ")), "NA")
@@ -327,6 +392,17 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
         str_remove = , str_remove_all = {
             only("string", "pattern")
             replaced(subject("string"), fn == "str_remove_all", "")
+        },
+        str_extract = {
+            only("string", "pattern")
+            value <- subject("string")
+            value$nullable <- TRUE
+            result(value, ibex_call("regex_extract", list(value$code, pattern_code("extract"), "0")))
+        },
+        str_to_upper = , str_to_lower = {
+            only("string")
+            value <- subject("string")
+            result(value, ibex_call(sub("str_", "", fn, fixed = TRUE), list(value$code)))
         },
         str_length = {
             value <- subject("string")

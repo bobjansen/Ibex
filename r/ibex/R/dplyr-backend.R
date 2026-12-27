@@ -1185,13 +1185,25 @@ ibex_call_identity <- function(head, env) {
     }
     if (!is.symbol(head)) return(NULL)
     name <- as.character(head)
-    known <- if (name == "fifelse" && isNamespaceLoaded("data.table")) {
-        # Ibex does not need data.table, which may be loaded after the first query.
-        list(fn = getExportedValue("data.table", name), identity = "data.table::fifelse")
-    } else ibex_known_calls()[[name]]
-    if (is.null(known) || !identical(ibex_called_function(name, env), known$fn)) return(NULL)
-    known$identity
+    known <- ibex_known_calls()[[name]]
+    packages <- names(Filter(function(names) name %in% names, ibex_optional_calls))
+    if (is.null(known) && !length(packages)) return(NULL)
+    fn <- ibex_called_function(name, env)
+    if (!is.null(known) && identical(fn, known$fn)) return(known$identity)
+    # Ibex does not need these packages, which may be loaded after the first query.
+    for (package in packages) {
+        if (isNamespaceLoaded(package) && identical(fn, getExportedValue(package, name))) {
+            return(paste0(package, "::", name))
+        }
+    }
+    NULL
 }
+
+# Functions the translator knows from packages that Ibex does not depend on.
+ibex_optional_calls <- list(
+    data.table = c("fifelse", "year", "month", "mday", "hour", "minute", "second", "wday"),
+    lubridate = c("year", "month", "day", "mday", "hour", "minute", "second", "wday")
+)
 
 # Whether every where() in the selection `expr` asks only for a column's type,
 # which the empty proxy of a lazy table can answer.
@@ -1518,6 +1530,42 @@ ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_ag
     refs <- if (!inside_aggregate) unlist(lapply(c(conditions, values), `[[`, "refs"), use.names = FALSE)
     nullable <- any(vapply(values[c(reached, last)], `[[`, logical(1), "nullable"))
     ibex_expr_result(code, typed$type, nullable, refs = refs)
+}
+
+# year() and so on, of lubridate or data.table. The core reads an instant on the
+# UTC clock, and R on that of the column's zone.
+ibex_translate_date_part <- function(identity, expr, quo_env, x, context, state, inside_aggregate) {
+    package <- sub("::.*", "", identity)
+    part <- sub(".*::", "", identity)
+    if (!part %in% ibex_optional_calls[[package]] || length(expr) != 2L || !is.null(names(expr))) {
+        ibex_unsupported(paste0("Native ", part, "() takes one date or timestamp and nothing else."), expr)
+    }
+    value <- ibex_translate_expr(expr[[2L]], quo_env, x, context, state, inside_aggregate)
+    clock <- part %in% c("hour", "minute", "second")
+    if (!value$type %in% c("Timestamp", if (!clock) "Date")) {
+        ibex_unsupported(paste0("Native ", part, "() does not take ", value$type, " values."), expr)
+    }
+    if (value$type == "Timestamp" && !is.na(ibex_code_zone(value$code, x, state$scalars))) {
+        ibex_unsupported(paste0("Native ", part, "() of a timestamp needs one in UTC."), expr)
+    }
+    type <- "Int64"
+    code <- if (part == "wday") {
+        # Of the days since 1970-01-01, a Thursday. Sunday is day 1.
+        if (package == "lubridate" && !identical(as.numeric(getOption("lubridate.week.start", 7)), 7)) {
+            ibex_unsupported("Native wday() counts from Sunday.", expr)
+        }
+        days <- ibex_fragment("(", ibex_call("Date", list(value$code)), " - date\"1970-01-01\")")
+        ibex_fragment("(", ibex_call("floormod", list(ibex_fragment("(", days, " + 4)"), "7")), " + 1)")
+    } else if (part == "second" && package == "lubridate") {
+        # With its fraction, which data.table drops.
+        type <- "Float64"
+        nanos <- ibex_fragment("(", value$code, " - timestamp\"1970-01-01T00:00:00\")")
+        ibex_fragment("(", ibex_call("Float64", list(ibex_call("floormod", list(nanos, "60000000000")))),
+                      " / 1000000000.0)")
+    } else {
+        ibex_call(if (part == "mday") "day" else part, list(value$code))
+    }
+    ibex_expr_result(code, type, value$nullable, value$aggregate, value$refs, value$rank, value$ordered)
 }
 
 # n_distinct() of one row expression. The core counts the values that are not
@@ -2172,6 +2220,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     if (identity %in% c("dplyr::n")) {
         if (length(args)) ibex_unsupported("`n()` takes no arguments.", expr)
         return(ibex_expr_result(ibex_call("count", list()), "Int64", FALSE, TRUE))
+    }
+    if (sub("::.*", "", identity) %in% names(ibex_optional_calls)) {
+        return(ibex_translate_date_part(identity, expr, quo_env, x, context, state, inside_aggregate))
     }
     if (identity == "dplyr::n_distinct") {
         return(ibex_translate_n_distinct(expr, quo_env, x, context, state))

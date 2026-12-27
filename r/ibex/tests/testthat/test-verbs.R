@@ -74,6 +74,7 @@ test_that("slice takes constant row numbers", {
         function(t) dplyr::slice(t, 0),
         function(t) dplyr::slice(t, 0, 2),
         function(t) dplyr::slice(dplyr::group_by(t, g), 1),
+        function(t) dplyr::slice(dplyr::group_by(t, f), 1),
         function(t) dplyr::slice(dplyr::group_by(t, g), 2:3),
         function(t) dplyr::slice(dplyr::group_by(t, g), 1, 3),
         function(t) dplyr::slice(dplyr::group_by(t, g), -1),
@@ -86,8 +87,7 @@ test_that("slice takes constant row numbers", {
         function(t) dplyr::slice(t, 3, 1),
         function(t) dplyr::slice(t, 1, 1),
         function(t) dplyr::slice(t, i),
-        function(t) dplyr::slice(t, which.max(y)),
-        function(t) dplyr::slice(dplyr::group_by(t, f), 1)
+        function(t) dplyr::slice(t, which.max(y))
     ), native = FALSE)
     expect_error(dplyr::collect(dplyr::slice(ibex_tbl(verbs_input(), fallback = "collect"), 1, -1)))
 })

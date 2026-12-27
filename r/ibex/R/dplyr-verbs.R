@@ -342,7 +342,7 @@ pivot_longer.ibex_tbl <- function(data, cols, ..., names_to = "name", values_to 
                 list(name = name, code = if (whole) ibex_call("Float64", list(code)) else code)
             })
             order <- match(c(kept, names), x$schema$names)
-            schema <- lapply(x$schema[c("names", "types", "categorical", "timezone")], `[`, order)
+            schema <- lapply(x$schema[ibex_schema_columns], `[`, order)
             if (numbers) schema$types[-seq_along(kept)] <- "Float64"
             schema$rows <- x$schema$rows
             if (numbers || !identical(schema$names, x$schema$names)) {
@@ -354,6 +354,7 @@ pivot_longer.ibex_tbl <- function(data, cols, ..., names_to = "name", values_to 
                 names = c(kept, melted), types = c(schema$types[first], "String", schema$types[[length(kept) + 1L]]),
                 categorical = c(schema$categorical[first], FALSE, FALSE),
                 timezone = c(schema$timezone[first], NA_character_, schema$timezone[[length(kept) + 1L]]),
+                levels = c(schema$levels[first], list(NULL, NULL)),
                 rows = schema$rows * length(names)
             )
             out <- ibex_append_step(x, list(kind = "melt", names = kept), schema = long,

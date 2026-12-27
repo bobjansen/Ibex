@@ -1532,7 +1532,8 @@ using Selection = ::ibex::detail::NoInitVector<std::size_t>;
 /// `param`). Lets `max(series)` etc. work in scalar position — distinct from the
 /// element-wise `pmax`/`pmin` (which are `is_scalar_builtin`).
 [[nodiscard]] auto aggregate_series(std::string_view name, const ColumnValue& column,
-                                    double param = 0.0) -> std::expected<ScalarValue, std::string>;
+                                    double param = 0.0, std::string separator = {})
+    -> std::expected<ScalarValue, std::string>;
 
 [[nodiscard]] auto evaluate_row_count_expr(const ir::Expr& expr,
                                            const ScalarRegistry* scalars = nullptr,

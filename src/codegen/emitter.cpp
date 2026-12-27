@@ -1018,8 +1018,11 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << "ibex::ops::make_agg(" << "ibex::ir::AggFunc::" << emit_agg_func(a.func)
                       << ", \"" << escape_string(a.column.name) << "\", \""
                       << escape_string(a.alias) << "\", " << format_double(a.param);
-                if (!a.paired.name.empty()) {
+                if (!a.paired.name.empty() || !a.separator.empty()) {
                     *out_ << ", \"" << escape_string(a.paired.name) << "\"";
+                }
+                if (!a.separator.empty()) {
+                    *out_ << ", \"" << escape_string(a.separator) << "\"";
                 }
                 *out_ << ")";
             }
@@ -1201,8 +1204,11 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << "ibex::ops::make_agg(" << "ibex::ir::AggFunc::" << emit_agg_func(a.func)
                       << ", \"" << escape_string(a.column.name) << "\", \""
                       << escape_string(a.alias) << "\", " << format_double(a.param);
-                if (!a.paired.name.empty()) {
+                if (!a.paired.name.empty() || !a.separator.empty()) {
                     *out_ << ", \"" << escape_string(a.paired.name) << "\"";
+                }
+                if (!a.separator.empty()) {
+                    *out_ << ", \"" << escape_string(a.separator) << "\"";
                 }
                 *out_ << ")";
             }
@@ -2535,6 +2541,8 @@ auto Emitter::emit_agg_func(ir::AggFunc func) -> std::string {
             return "Corr";
         case ir::AggFunc::CorrOrNan:
             return "CorrOrNan";
+        case ir::AggFunc::JoinText:
+            return "JoinText";
     }
     return "Sum";
 }

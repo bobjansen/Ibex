@@ -1007,12 +1007,13 @@ auto bound_table(runtime::Table t) -> runtime::Table {
 }
 
 auto make_agg(ir::AggFunc func, std::string col_name, std::string alias, double param,
-              std::string paired) -> ir::AggSpec {
+              std::string paired, std::string separator) -> ir::AggSpec {
     return ir::AggSpec{.func = func,
                        .column = ir::ColumnRef{.name = std::move(col_name)},
                        .alias = std::move(alias),
                        .param = param,
-                       .paired = ir::ColumnRef{.name = std::move(paired)}};
+                       .paired = ir::ColumnRef{.name = std::move(paired)},
+                       .separator = std::move(separator)};
 }
 
 // ─── Stream helpers ───────────────────────────────────────────────────────────

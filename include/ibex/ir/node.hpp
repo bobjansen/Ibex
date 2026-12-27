@@ -456,11 +456,13 @@ enum class AggFunc : std::uint8_t {
     SqlMax,     ///< sql_max(col): as Max, but NaN ranks above every number, so any NaN wins.
     CorrOrNan,  ///< corr_or_nan(x, y): as Corr, but NaN where Corr is undefined over at least
                 ///< one complete pair; null only without any (Polars, NumPy).
+    JoinText,   ///< join_text(col, separator): the non-null texts in row order, with the
+                ///< separator between them; null without any (always returns String).
 };
 
 /// The DSL name of each aggregate function. `sql_min` follows `min`, which
 /// it is (NaN already ranks highest), so `aggregate_name(Min)` gives "min".
-inline constexpr std::array<std::pair<std::string_view, AggFunc>, 22> kAggregateNames{{
+inline constexpr std::array<std::pair<std::string_view, AggFunc>, 23> kAggregateNames{{
     {"sum", AggFunc::Sum},
     {"sum_or_null", AggFunc::SumOrNull},
     {"mean", AggFunc::Mean},
@@ -483,6 +485,7 @@ inline constexpr std::array<std::pair<std::string_view, AggFunc>, 22> kAggregate
     {"cov", AggFunc::Cov},
     {"corr", AggFunc::Corr},
     {"corr_or_nan", AggFunc::CorrOrNan},
+    {"join_text", AggFunc::JoinText},
 }};
 
 /// The aggregate function a DSL name calls, if it names one.
@@ -717,6 +720,9 @@ struct AggSpec {
     /// pass that reads, renames or demands an aggregate's input column must
     /// treat this one the same way.
     ColumnRef paired{};
+    /// What `join_text` puts between two texts; empty for every other function.
+    // NOLINTNEXTLINE(readability-redundant-member-init): lets an initializer leave it out.
+    std::string separator{};
     /// Set by lowering when `alias` is its own temporary (`f(..,
     /// default = d)` reads one inside a `coalesce`, and a projection drops
     /// it): the user never sees it. A column the user named so is not one.

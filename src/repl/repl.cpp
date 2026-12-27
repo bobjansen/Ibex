@@ -2130,6 +2130,10 @@ constexpr auto kBuiltinDocs = std::to_array<BuiltinDoc>({
      .signature = "quantile(col, p) -> Float64",
      .summary = "Linear interpolated aggregate quantile.",
      .example = "trades[select { p95 = quantile(price, 0.95) }, by symbol]"},
+    {.name = "join_text",
+     .signature = "join_text(col, separator) -> String",
+     .summary = "Join the texts of the rows in order, with a separator between them.",
+     .example = R"(trades[select { venues = join_text(venue, ", ") }, by symbol])"},
     {.name = "scalar",
      .signature = "scalar(table, column) -> scalar",
      .summary = "Extract a scalar value from a one-row table.",
@@ -4007,7 +4011,18 @@ auto eval_series_call(parser::CallExpr& call, runtime::TableRegistry& tables,
                 return std::unexpected(call.callee + "(): second argument must be a number");
             }
         }
-        auto result = runtime::aggregate_series(call.callee, *col, param);
+        std::string separator;
+        if (call.callee == "join_text") {
+            const auto* value = arg_values.size() == 2
+                                    ? std::get_if<runtime::ScalarValue>(&arg_values[1])
+                                    : nullptr;
+            const auto* text = value != nullptr ? std::get_if<std::string>(value) : nullptr;
+            if (text == nullptr) {
+                return std::unexpected("join_text(): expected (series, text)");
+            }
+            separator = *text;
+        }
+        auto result = runtime::aggregate_series(call.callee, *col, param, std::move(separator));
         if (!result) {
             return std::unexpected(result.error());
         }

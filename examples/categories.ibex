@@ -16,3 +16,6 @@ orders[update { place = index_in(size, sizes) }][order { place, price }];
 
 print("a running total from the last row, with reverse():");
 orders[update { remaining = reverse(cumsum(reverse(price))) }];
+
+print("all sizes that were ordered, as one text:");
+orders[select { sizes = join_text(size, ", ", default = "none"), total = sum(price) }];

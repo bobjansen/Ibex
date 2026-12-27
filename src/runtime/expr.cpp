@@ -1052,7 +1052,7 @@ auto validate_builtin(std::string_view name, const BuiltinFn& fn) -> void {
     }
     if (const auto* aggregate = std::get_if<AggregateExec>(&fn.exec);
         aggregate != nullptr && static_cast<std::uint8_t>(aggregate->func) >
-                                    static_cast<std::uint8_t>(ir::AggFunc::CorrOrNan)) {
+                                    static_cast<std::uint8_t>(ir::AggFunc::JoinText)) {
         builtin_invariant(name, "AggregateExec has an invalid aggregate function id");
     }
 }
@@ -2725,6 +2725,9 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                     return std::unexpected(std::string(name) + "(): expected column argument");
                 }
                 return a[0];
+            }
+            if (name == "join_text") {
+                return ExprType::String;
             }
             return ExprType::
                 Double;  // mean/median/std/ewma/quantile/skew/kurtosis/cov/corr/corr_or_nan

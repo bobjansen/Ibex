@@ -1122,7 +1122,7 @@ auto takes_unplaced(const Node& node) -> bool {
                 node_cast<AggregateNode>(node).aggregations(), [](const AggSpec& spec) {
                     return spec.func == AggFunc::First || spec.func == AggFunc::Last ||
                            spec.func == AggFunc::FirstNull || spec.func == AggFunc::LastNull ||
-                           spec.func == AggFunc::Ewma;
+                           spec.func == AggFunc::Ewma || spec.func == AggFunc::JoinText;
                 });
         default:
             return false;

@@ -188,6 +188,7 @@ auto agg_nullability(const AggSpec& agg, const SchemaInfo& input, bool grouped) 
         case AggFunc::SqlMax:
         case AggFunc::Mean:
         case AggFunc::Median:
+        case AggFunc::JoinText:
             // A value drawn from, or a mean over, at least one present value.
             return Nullability::Never;
         case AggFunc::Stddev:

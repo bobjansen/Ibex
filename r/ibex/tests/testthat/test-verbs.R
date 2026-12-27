@@ -221,6 +221,7 @@ test_that("tidyr verbs are native for the common forms", {
         function(t) tidyr::unite(t, z, s, g, sep = "", remove = FALSE),
         function(t) tidyr::unite(dplyr::group_by(t, g), z, s, f),
         function(t) tidyr::unite(dplyr::select(t, g, s, i), z),
+        function(t) tidyr::unite(t, "z", g, y),
         function(t) tidyr::pivot_longer(t, c(x, y)),
         function(t) tidyr::pivot_longer(t, c(y, x), names_to = "what", values_to = "id2"),
         function(t) tidyr::pivot_longer(t, c(i, y), values_drop_na = TRUE),
@@ -236,7 +237,6 @@ test_that("tidyr verbs are native for the common forms", {
     ), sorted = TRUE)
     expect_verbs(list(
         function(t) tidyr::replace_na(t, list(f = "u")),
-        function(t) tidyr::unite(t, "z", g, y),
         function(t) tidyr::unite(t, "z", g, s, na.rm = TRUE),
         function(t) tidyr::pivot_longer(t, c(x, s), values_transform = as.character),
         function(t) tidyr::pivot_longer(t, c(x, y), names_prefix = "x"),

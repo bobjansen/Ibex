@@ -163,6 +163,7 @@
           <tr><td><code>cumsum(col)</code></td><td>Prefix sum, one output per row; <code>Decimal(p, s)</code> input sums to <code>Decimal(38, s)</code>, overflow-checked.</td></tr>
           <tr><td><code>cumprod(col)</code></td><td>Prefix product, one output per row (<code>Int</code> or <code>Float</code>; not Decimal).</td></tr>
           <tr><td><code>cummax(col)</code>, <code>cummin(col)</code></td><td>Largest and smallest value so far, one output per row; numbers, <code>Decimal</code>, <code>Date</code> and <code>Timestamp</code>. A null row stays null in all four, and the rows after it go on.</td></tr>
+          <tr><td><code>reverse(col)</code></td><td>The values in opposite order, by group under <code>by</code>: <code>reverse(cumsum(reverse(x)))</code> is a running sum from the last row.</td></tr>
         </tbody>
       </table>
     </article>
@@ -252,6 +253,7 @@
           <tr><td><code>format_fixed(x, digits)</code></td><td>A number as text with a fixed number of decimals: <code>format_fixed(2.5, 2)</code> is <code>"2.50"</code>.</td></tr>
           <tr><td><code>contains_fragments(s, pattern)</code></td><td>Search anywhere for ordered literals. Each <code>.*</code> gap can span any characters except a line feed. All other characters are literal. A null argument yields null.</td></tr>
           <tr><td><code>is_in(x, list)</code></td><td><code>Bool</code>: whether <code>x</code> equals a value of a list literal or a <code>Series</code>, as in <code>is_in(symbol, ["AAPL", "MSFT"])</code>. Fast for long lists. Null where <code>x</code> is; the list holds no nulls.</td></tr>
+          <tr><td><code>index_in(x, list)</code></td><td><code>Int</code>: where <code>x</code> is in the list, from 0, as in <code>index_in(size, ["S", "M", "L"])</code> to sort sizes. Null where <code>x</code> is, and for a value the list does not have.</td></tr>
           <tr><td><code>like(s, pattern)</code></td><td><code>Bool</code>: SQL-LIKE match over the whole string. See below.</td></tr>
           <tr><td><code>length(s)</code></td><td><code>Int64</code>: Unicode code-point count.</td></tr>
           <tr><td><code>byte_length(s)</code></td><td><code>Int64</code>: UTF-8 byte count; use for wire/SQL compatibility.</td></tr>

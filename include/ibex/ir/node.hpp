@@ -133,7 +133,8 @@ using ValueListPtr = std::shared_ptr<const ValueList>;
 
 struct Literal {
     /// `NullScalar`: a NULL of the type written where it stands (`Int64(NULL)`).
-    /// `ValueListPtr`: the right side of a `CompareOp::In`, and only that.
+    /// `ValueListPtr`: the right side of a `CompareOp::In`, or the list of an
+    /// `index_in` or `__ibex_list_get` (`list_argument`), and only those.
     std::variant<std::int64_t, double, bool, std::string, Date, Timestamp, DecimalValue, NullScalar,
                  ValueListPtr>
         value;

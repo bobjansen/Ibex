@@ -69,6 +69,7 @@
 #include "interpreter_internal.hpp"
 #include "kernel_gather.hpp"
 #include "kernel_update.hpp"
+#include "list_functions.hpp"
 #include "numeric_math.hpp"
 #include "ordered_endpoints.hpp"
 #include "polars_quantile.hpp"
@@ -2254,6 +2255,44 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                   });
         m.emplace("lead", m.at("lag"));
 
+        m.emplace("reverse",
+                  BuiltinFn{
+                      .min_args = 1,
+                      .max_args = 1,
+                      .infer = [](std::string_view, const std::vector<ExprType>& a) -> IT {
+                          return a[0];
+                      },
+                      .exec = TransformExec{.column_eval = [](const ir::CallExpr& call,
+                                                              const Table& input, std::size_t,
+                                                              const ColumnEvalCtx& ctx)
+                                                -> std::expected<ComputedColumn, std::string> {
+                          return with_argument_column(
+                              call, input, ctx,
+                              [](const ir::CallExpr& direct, const Table& argument_table)
+                                  -> std::expected<ComputedColumn, std::string> {
+                                  const auto* ref = ir::as_column_ref(*direct.args.at(0));
+                                  const auto* entry = ref == nullptr
+                                                          ? nullptr
+                                                          : argument_table.find_entry(ref->name);
+                                  if (entry == nullptr) {
+                                      return std::unexpected("reverse: expected a column");
+                                  }
+                                  const std::size_t rows = argument_table.rows();
+                                  std::vector<std::size_t> from(rows);
+                                  for (std::size_t row = 0; row < rows; ++row) {
+                                      from[row] = rows - 1 - row;
+                                  }
+                                  Table source;
+                                  source.columns.push_back(*entry);
+                                  source.index[entry->name] = 0;
+                                  Table reversed = gather_rows(source, from);
+                                  auto& column = reversed.columns.front();
+                                  return ComputedColumn{.column = std::move(*column.column),
+                                                        .validity = std::move(column.validity)};
+                              });
+                      }},
+                  });
+
         m.emplace("with_timezone",
                   BuiltinFn{
                       .min_args = 2,
@@ -3093,6 +3132,30 @@ auto infer_expr_type(const ir::Expr& expr, const Table& input, const ScalarRegis
                     "case: at least one arm must provide a value (not NULL or panic)");
             }
             return categorical_result ? ExprType::Categorical : *result;
+        }
+        if (ir::takes_list(call->callee)) {
+            const auto* list = ir::list_argument(*call);
+            if (list == nullptr) {
+                return std::unexpected(call->callee + ": expected a list");
+            }
+            const bool finds = call->callee == "index_in";
+            auto type = infer_expr_type(*call->args[finds ? 0 : 1], input, scalars, externs);
+            if (!type) {
+                return type;
+            }
+            if (finds) {
+                if (auto why = index_in_type_error(*type, *list); !why.empty()) {
+                    return std::unexpected(std::move(why));
+                }
+                return ExprType::Int;
+            }
+            if (*type != ExprType::Int) {
+                return std::unexpected("__ibex_list_get: the index must be Int");
+            }
+            if (list_value_type(*list) == ExprType::Decimal) {
+                return std::unexpected("__ibex_list_get: does not take Decimal values");
+            }
+            return list_value_type(*list);
         }
         // Pure row-wise scalar builtins: single source of truth (see
         // builtins()). Both this pass and eval_call_columns dispatch here.
@@ -4689,6 +4752,15 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
                                                poison::make(std::move(missing))};
         rest->validity.poison = poison::merge(sources);
         return rest;
+    }
+    if (const auto* list = ir::list_argument(call)) {
+        const bool finds = call.callee == "index_in";
+        auto value = eval_value_vec(*call.args[finds ? 0 : 1], input, ctx.scalars, range,
+                                    ctx.window, ctx.window_aligned, ctx.externs);
+        if (!value) {
+            return std::unexpected(std::move(value.error()));
+        }
+        return finds ? index_in(*value, *list, range.count) : list_get(*list, *value, range.count);
     }
     const auto* entry = find_builtin(call.callee);
     const auto* scalar_exec = entry != nullptr ? std::get_if<ScalarExec>(&entry->exec) : nullptr;

@@ -4422,6 +4422,57 @@ TEST_CASE("E2E: is_in says what is wrong with its list", "[e2e][filter]") {
     CHECK(result.error().contains("another type"));
 }
 
+TEST_CASE("E2E: index_in and __ibex_list_get say what is wrong with their arguments",
+          "[e2e][update]") {
+    runtime::Table table;
+    table.add_column("i", Column<std::int64_t>{0, 1});
+    table.add_column("s", Column<std::string>{"a", "b"});
+    const runtime::TableRegistry tables{{"t", table}};
+    const auto error_of = [&](const std::string& call) -> std::string {
+        auto parsed = parser::parse("t[update { r = " + call + " }];");
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        if (!lowered.has_value()) {
+            return lowered.error().message;
+        }
+        const auto result = runtime::interpret(*lowered.value(), tables);
+        return result.has_value() ? "" : result.error();
+    };
+    CHECK(error_of("index_in(i, [])").empty());
+    CHECK(error_of("__ibex_list_get([], i)").empty());
+    CHECK(error_of("index_in(i, [\"a\"])").contains("another type"));
+    CHECK(error_of("index_in(s, [1])").contains("another type"));
+    CHECK(error_of("index_in(i, [decimal\"1.5\"])").contains("Decimal"));
+    CHECK(error_of("__ibex_list_get([decimal\"1.5\"], i)").contains("Decimal"));
+    CHECK(error_of("__ibex_list_get([1, 2], s)").contains("the index must be Int"));
+    CHECK(error_of("__ibex_list_get(i, [1, 2])")
+              .contains("__ibex_list_get: the first argument must be a list"));
+    CHECK(error_of("index_in(i, i)").contains("index_in: the second argument must be a list"));
+    CHECK(error_of("index_in(i)").contains("expects a value and a list"));
+}
+
+TEST_CASE("E2E: __ibex_list_get over many rows keeps the list as its dictionary", "[e2e][update]") {
+    // Enough rows to be computed in parts, some of which hold few of the values.
+    constexpr std::int64_t kRows = 300000;
+    Column<std::int64_t> i;
+    i.reserve(kRows);
+    for (std::int64_t row = 0; row < kRows; ++row) {
+        i.push_back(row * 4 / kRows);
+    }
+    runtime::Table table;
+    table.add_column("i", std::move(i));
+    const runtime::TableRegistry tables{{"t", table}};
+    const std::string list = "[\"d\", \"c\", \"b\", \"a\"]";
+    const auto labels = run("t[select { r = __ibex_list_get(" + list + ", i) }];", tables);
+    const auto* column = std::get_if<Column<Categorical>>(labels.find("r"));
+    REQUIRE(column != nullptr);
+    CHECK(column->dictionary() == std::vector<std::string>{"d", "c", "b", "a"});
+    CHECK((*column)[0] == "d");
+    CHECK((*column)[kRows - 1] == "a");
+    CHECK(run("t[filter index_in(__ibex_list_get(" + list + ", i), " + list + ") != i];", tables)
+              .rows() == 0);
+}
+
 TEST_CASE("E2E: a right or outer join keeps the text of keys encoded apart", "[e2e][join]") {
     const auto encoded = [](const std::vector<std::string>& dictionary,
                             const std::vector<std::int32_t>& codes) {

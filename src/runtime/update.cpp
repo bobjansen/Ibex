@@ -2685,6 +2685,7 @@ enum class NativeGroupedOrderedKind : std::uint8_t {
     CumProd,
     CumMax,
     CumMin,
+    Reverse,
     FillForward,
     FillBackward,
 };
@@ -2732,6 +2733,9 @@ auto classify_native_grouped_ordered(const ir::CallExpr& call)
     }
     if (call.callee == "cummin") {
         return NativeGroupedOrderedCall{.kind = NativeGroupedOrderedKind::CumMin, .offset = 0};
+    }
+    if (call.callee == "reverse") {
+        return NativeGroupedOrderedCall{.kind = NativeGroupedOrderedKind::Reverse, .offset = 0};
     }
     if (call.callee == "fill_forward") {
         return NativeGroupedOrderedCall{.kind = NativeGroupedOrderedKind::FillForward, .offset = 0};
@@ -2963,6 +2967,17 @@ auto compute_grouped_ordered_column(const NativeGroupedOrderedCall& ordered,
                         if (!row_is_valid(source_row)) {
                             invalid[row] = 1U;  // a null source row shifts as a null
                         }
+                    }
+                }
+                return;
+            }
+            if (kind == NativeGroupedOrderedKind::Reverse) {
+                for (std::size_t local = 0; local < indices.size(); ++local) {
+                    const std::size_t row = indices[local];
+                    const std::size_t source_row = indices[indices.size() - 1 - local];
+                    out[row] = in[source_row];
+                    if (!row_is_valid(source_row)) {
+                        invalid[row] = 1U;
                     }
                 }
                 return;

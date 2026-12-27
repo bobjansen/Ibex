@@ -314,8 +314,24 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             return ColumnType::String;
         }
         if (call->callee == "length" || call->callee == "byte_length" ||
-            call->callee == "regex_count" || call->callee == "regex_find") {
+            call->callee == "regex_count" || call->callee == "regex_find" ||
+            call->callee == "index_in") {
             return ColumnType::Int64;
+        }
+        if (call->callee == "__ibex_list_get") {
+            const auto* list = list_argument(*call);
+            if (list == nullptr) {
+                return std::nullopt;
+            }
+            return std::visit(
+                []<typename T>(const std::vector<T>&) -> ColumnType {
+                    if constexpr (std::is_same_v<T, std::string>) {
+                        return ColumnType::Categorical;
+                    } else {
+                        return literal_type(Literal{.value = T{}});
+                    }
+                },
+                list->values);
         }
         if (call->callee == "regex_contains" || call->callee == "like" ||
             call->callee == "contains_fragments" || call->callee == "is_nan") {

@@ -102,6 +102,25 @@ struct BuiltinFunctionInfo {
 };
 
 /// A conversion fallback applies only to failed conversions of present values.
+/// Whether `callee` takes a list: `index_in(value, list)` and
+/// `__ibex_list_get(list, index)`. The second is for frontends: what the
+/// language itself has for the values of a list is left to list columns.
+[[nodiscard]] inline auto takes_list(std::string_view callee) -> bool {
+    return callee == "index_in" || callee == "__ibex_list_get";
+}
+
+/// The list of such a call, or null for any other. Its other argument is
+/// `args[1 - at]` with `at` the place of the list, 1 for `index_in`.
+[[nodiscard]] inline auto list_argument(const CallExpr& call) -> const ValueList* {
+    if (!takes_list(call.callee) || call.args.size() != 2) {
+        return nullptr;
+    }
+    const auto& arg = call.args[call.callee == "index_in" ? 1 : 0];
+    const auto* literal = arg == nullptr ? nullptr : std::get_if<Literal>(&arg->node);
+    const auto* list = literal == nullptr ? nullptr : std::get_if<ValueListPtr>(&literal->value);
+    return list == nullptr ? nullptr : list->get();
+}
+
 [[nodiscard]] inline auto cast_default(const CallExpr& call) -> const Expr* {
     if (call.callee.starts_with("__ibex_try_") && call.named_args.size() == 1 &&
         call.named_args.front().name == "default") {

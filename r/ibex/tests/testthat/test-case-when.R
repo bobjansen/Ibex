@@ -68,9 +68,9 @@ test_that("case_when leaves the rest to dplyr", {
     unsupported(a = dplyr::case_when(yes ~ x))
     unsupported(a = dplyr::case_when(i ~ x))
     unsupported(a = dplyr::case_when(x > 1 ~ NA))
-    unsupported(a = dplyr::case_when(x > mean(x, na.rm = TRUE) ~ 1))
+    unsupported(a = dplyr::case_when(mean(x, na.rm = TRUE) > 1 ~ x))
 
     replay <- ibex_tbl(cases, fallback = "collect")
-    verbs <- function(t) dplyr::mutate(t, a = dplyr::case_when(x > mean(x, na.rm = TRUE) ~ 1))
+    verbs <- function(t) dplyr::mutate(t, a = dplyr::case_when(mean(x, na.rm = TRUE) > 1 ~ 1))
     expect_equal(verbs(replay), verbs(cases))
 })

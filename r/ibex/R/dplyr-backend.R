@@ -1175,12 +1175,12 @@ ibex_called_function <- function(name, env) {
 ibex_known_calls <- function() {
     if (!is.null(ibex_dplyr_state$known_calls)) return(ibex_dplyr_state$known_calls)
     names <- list(
-        base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
+        base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "sum",
                  "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse", ibex_text_calls$base, ibex_number_calls$base,
-                 ibex_date_calls$base, ibex_summary_calls$base),
+                 ibex_date_calls$base, ibex_summary_calls$base, ibex_window_calls$base),
         stats = c("median", "cor", "sd", ibex_summary_calls$stats),
-        dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "nth", "n", "n_distinct", "min_rank", "dense_rank", "row_number",
-                  "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all",
+        dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "nth", "n", "n_distinct",
+                  "desc", intersect(ibex_window_calls$dplyr, getNamespaceExports("dplyr")), "across", "if_any", "if_all",
                   intersect(ibex_number_calls$dplyr, getNamespaceExports("dplyr"))),
         ibex = c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max", "rolling_count", "rolling_median",
                  "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis",
@@ -1540,11 +1540,14 @@ ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_ag
     values <- lapply(c(lapply(cases, `[[`, 3L), list(if (any(is_default)) args[[which(is_default)]])),
                      ibex_translate_branch, translate, state)
     summary <- !inside_aggregate && ibex_all_summaries(c(conditions, values), context)
-    if (!length(conditions) ||
-        !all(vapply(conditions, function(value) length(value$refs) > 0L || (summary && value$aggregate), logical(1)))) {
+    windowed <- !inside_aggregate && context %in% c("update", "filter")
+    by_row <- function(value, case) {
+        if (windowed) ibex_reads_rows(case[[2L]], quo_env, x) else length(value$refs) > 0L || (summary && value$aggregate)
+    }
+    if (!length(conditions) || !all(unlist(Map(by_row, conditions, cases[!always])))) {
         ibex_unsupported("Native case_when() requires conditions on columns, besides TRUE.", expr)
     }
-    if (!summary && any(vapply(c(conditions, values), function(value) value$aggregate || value$rank || value$ordered,
+    if (!summary && !windowed && any(vapply(c(conditions, values), function(value) value$aggregate || value$rank || value$ordered,
                                logical(1)))) {
         ibex_unsupported("Native case_when() requires row-local expressions.", expr)
     }
@@ -1567,7 +1570,8 @@ ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_ag
     }
     refs <- if (!inside_aggregate) unlist(lapply(c(conditions, values), `[[`, "refs"), use.names = FALSE)
     nullable <- any(vapply(values[c(reached, last)], `[[`, logical(1), "nullable"))
-    ibex_expr_result(code, typed$type, nullable, summary, refs = refs)
+    any_of <- function(what) any(vapply(c(conditions, values), `[[`, logical(1), what))
+    ibex_expr_result(code, typed$type, nullable, summary || any_of("aggregate"), refs = refs, any_of("rank"), any_of("ordered"))
 }
 
 # n_distinct() of one row expression. The core counts the values that are not
@@ -1645,12 +1649,17 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
     branches <- list(branch(matched$true), branch(matched$false), branch(matched$missing))
     values <- c(list(condition), branches)
     summary <- !inside_aggregate && condition$aggregate && ibex_all_summaries(values, context)
-    if (!summary && any(vapply(values, function(value) value$aggregate || value$rank || value$ordered,
-                               logical(1)))) {
+    windowed <- !inside_aggregate && context %in% c("update", "filter")
+    if (!summary && !windowed && any(vapply(values, function(value) value$aggregate || value$rank || value$ordered,
+                                            logical(1)))) {
         ibex_unsupported("Native if_else() requires row-local expressions.", expr)
     }
     branch_refs <- unlist(lapply(branches, `[[`, "refs"), use.names = FALSE)
-    if (!length(condition$refs) && length(branch_refs)) {
+    by_row <- if (windowed) {
+        reads <- vapply(matched, ibex_reads_rows, logical(1), quo_env, x)
+        reads[["condition"]] || !any(reads)
+    } else length(condition$refs) || !length(branch_refs)
+    if (!by_row) {
         ibex_unsupported("Native if_else() cannot recycle a column against a scalar condition.", expr)
     }
 
@@ -1674,7 +1683,8 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
     nullable <- branches[[1L]]$nullable || branches[[2L]]$nullable ||
         (condition$nullable && branches[[3L]]$nullable)
     refs <- if (!inside_aggregate) c(condition$refs, branch_refs)
-    ibex_expr_result(code, type, nullable, summary, refs = refs)
+    any_of <- function(what) any(vapply(values, `[[`, logical(1), what))
+    ibex_expr_result(code, type, nullable, summary || any_of("aggregate"), refs = refs, any_of("rank"), any_of("ordered"))
 }
 
 # Whether `values`, the parts of a conditional in summarise(), are single values
@@ -1916,25 +1926,6 @@ ibex_translate_floor_division <- function(left, right, state, expr) {
     result(ibex_fragment("(case { ", ibex_call("is_nan", list(remainder)), " => ", left$code, " / ", right$code,
                          ", (", remainder, " != 0.0) && ((", remainder, " < 0.0) != (", right$code,
                          " < 0)) => ", quotient, " - 1.0, else => ", quotient, " })"), "Float64")
-}
-
-# The running sum of `value`, missing from its first missing row on, as in R.
-ibex_translate_cumsum <- function(value, expr) {
-    value <- ibex_arithmetic_operand(value, expr)
-    if (!value$type %in% c("Int64", "Float64")) {
-        ibex_unsupported(paste0("Native `cumsum()` does not add ", value$type, " values."), expr)
-    }
-    # R sums `cumsum(n())` or `cumsum(1)` over one value and repeats that.
-    if (!length(value$refs)) ibex_unsupported("Native `cumsum()` requires a column.", expr)
-    code <- ibex_call("cumsum", list(value$code))
-    if (value$nullable) {
-        # The core leaves the sum after a null undefined.
-        zero <- if (value$type == "Float64") "0.0" else "0"
-        missing <- ibex_fragment("case { ", ibex_call("is_null", list(value$code)), " => 1, else => 0 }")
-        code <- ibex_fragment("(case { ", ibex_call("cumsum", list(missing)), " > 0 => null, else => ",
-                              ibex_call("cumsum", list(ibex_call("coalesce", list(value$code, zero)))), " })")
-    }
-    ibex_expr_result(code, value$type, value$nullable, value$aggregate, value$refs, ordered = TRUE)
 }
 
 # The number that `operator` makes of captured `operands`, such as the -2 of
@@ -2278,8 +2269,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         return(ibex_translate_n_distinct(expr, quo_env, x, context, state))
     }
     if (identity %in% c("dplyr::lag", "dplyr::lead")) {
-        if (!identical(context, "update") || inside_aggregate) {
-            ibex_unsupported("Native lag() and lead() require a mutate field.", expr)
+        if (!context %in% c("update", "filter") || inside_aggregate) {
+            ibex_unsupported("Native lag() and lead() require a mutate field or a filter.", expr)
         }
         fn <- sub("dplyr::", "", identity, fixed = TRUE)
         matched <- tryCatch(match.call(getExportedValue("dplyr", fn), expr),
@@ -2289,12 +2280,13 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             ibex_unsupported("Native lag() and lead() accept x, n, default and order_by.", expr)
         }
         value <- ibex_translate_expr(matched$x, quo_env, x, context, state)
-        offset <- matched$n %||% 1L
+        offset <- if (is.null(matched$n)) 1L else ibex_constant_argument(matched$n, quo_env, x, state, expr)
         if (!is.numeric(offset) || length(offset) != 1L || is.na(offset) ||
             offset < 0 || offset > .Machine$integer.max || offset != trunc(offset)) {
-            ibex_unsupported("Native lag() and lead() require a non-negative literal offset.", expr)
+            ibex_unsupported("Native lag() and lead() require a constant offset that is not negative.", expr)
         }
-        if (value$aggregate || value$ordered ||
+        value <- ibex_window_operand(value, x, context, state, expr)
+        if (!ibex_reads_rows(matched$x, quo_env, x) ||
             !value$type %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp")) {
             ibex_unsupported("Native lag() and lead() require an atomic row expression.", expr)
         }
@@ -2302,6 +2294,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                           ibex_code_zone(value$code, x, state$scalars))
         code <- ibex_call(fn, list(value$code, as.character(as.integer(offset)), default = default))
         if (!is.null(matched$order_by)) {
+            if (context != "update") ibex_unsupported("Native shift order_by requires a mutate field.", expr)
             key <- ibex_translate_expr(matched$order_by, quo_env, x, context, state)
             if (!is.list(key$code) || !identical(key$code$kind, "column") ||
                 !key$code$name %in% x$schema$names ||
@@ -2312,6 +2305,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                 ibex_unsupported("Native shift order_by requires a table without a TimeFrame index.", expr)
             }
             occupied <- c(ibex_plan_names(x), state$mutate_name, names(state$ordered_shifts))
+            if (any(ibex_code_columns(code) %in% names(state$ordered_shifts))) {
+                ibex_unsupported("A shift with `order_by` cannot go inside another.", expr)
+            }
             candidates <- sprintf("__ibex_shift_%04d", seq_len(length(occupied) + 1L))
             helper <- setdiff(candidates, occupied)[[1]]
             state$ordered_shifts[[helper]] <- list(code = code, type = value$type, key = key)
@@ -2319,16 +2315,6 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                     refs = c(value$refs, key$refs)))
         }
         return(ibex_expr_result(code, value$type, refs = value$refs, ordered = TRUE))
-    }
-    if (identity == "base::cumsum") {
-        if (!identical(context, "update") || inside_aggregate) {
-            ibex_unsupported("Native cumsum() requires a mutate field.", expr)
-        }
-        if (length(args) != 1L || !arg_names %in% c("", "x")) {
-            ibex_unsupported("`cumsum()` takes one argument.", expr)
-        }
-        return(ibex_translate_cumsum(
-            ibex_translate_expr(args[[1L]], quo_env, x, context, state), expr))
     }
     if (startsWith(identity, "ibex::")) {
         fn <- sub(".*::", "", identity)
@@ -2366,62 +2352,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         }
         return(ibex_expr_result(ibex_call(fn, codes), type, nullable, FALSE, refs, ordered = TRUE))
     }
-    if (identity == "dplyr::row_number" && !length(args)) {
-        if (!context %in% c("update", "filter") || inside_aggregate) {
-            ibex_unsupported("Native `row_number()` requires a mutate field or a filter.", expr)
-        }
-        return(ibex_expr_result(ibex_call("cumsum", list("1")), "Int64", FALSE, rank = TRUE))
-    }
-    if (identity %in% c("dplyr::min_rank", "dplyr::dense_rank", "dplyr::row_number", "dplyr::cume_dist")) {
-        if (length(args) != 1L || any(nzchar(arg_names))) {
-            ibex_unsupported("Native rank helpers require exactly one column.", expr)
-        }
-        key <- args[[1]]
-        descending <- is.call(key) && length(key) == 2L &&
-            identical(ibex_call_identity(key[[1]], quo_env), "dplyr::desc")
-        if (descending) key <- key[[2]]
-        value <- ibex_translate_expr(key, quo_env, x, context, state, inside_aggregate)
-        if (!is.list(value$code) || !identical(value$code$kind, "column")) {
-            ibex_unsupported("Native rank helpers require a column name.", expr)
-        }
-        cumulative <- identity == "dplyr::cume_dist"
-        method <- switch(identity,
-                         "dplyr::min_rank" = "min", "dplyr::dense_rank" = "dense",
-                         "dplyr::row_number" = "first", "dplyr::cume_dist" = "max")
-        column <- value$code
-        floating <- value$type == "Float64"
-        if (descending) {
-            if (context != "filter" || !value$type %in% c("Int64", "Float64")) {
-                ibex_unsupported("Native descending rank in filter() requires a numeric column.", expr)
-            }
-            if (floating) {
-                # Descending Ibex rank would put NaN ahead of numeric values.
-                # Make NaN a null before the rank so it consumes no position.
-                key_name <- column$name
-                helper <- state$rank_keys[[key_name]]
-                if (is.null(helper)) {
-                    occupied <- c(ibex_plan_names(x), unlist(state$rank_keys, use.names = FALSE))
-                    candidates <- sprintf("__ibex_rank_key_%04d", seq_len(length(occupied) + 1L))
-                    helper <- setdiff(candidates, occupied)[[1]]
-                    state$rank_keys[[key_name]] <- helper
-                }
-                column <- list(kind = "column", name = helper)
-            }
-        }
-        options <- list(column, method = method)
-        if (descending) options$ascending <- "false"
-        code <- ibex_call("rank", options)
-        if (cumulative) {
-            present <- if (floating && !descending) ibex_call("null_if_nan", list(column)) else column
-            code <- ibex_fragment("(", code, " / ", ibex_call("count", list(present)), ")")
-        }
-        if (floating && !descending) {
-            code <- ibex_fragment("(case { ", ibex_call("is_nan", list(column)),
-                                  " => null, else => ", code, " })")
-        }
-        return(ibex_expr_result(code, if (cumulative) "Float64" else "Int64",
-                                value$nullable || floating, aggregate = cumulative,
-                                refs = value$refs, rank = TRUE))
+    if (identity %in% ibex_window_identities()) {
+        return(ibex_translate_window(identity, expr, quo_env, x, context, state, inside_aggregate))
     }
     if (identity %in% ibex_summary_identities()) {
         return(ibex_translate_summary(identity, expr, quo_env, x, context, state, inside_aggregate))
@@ -2712,7 +2644,7 @@ ibex_state <- function(x) {
     state <- new.env(parent = emptyenv())
     state$scalars <- x$captured_scalars
     state$groups <- x$groups
-    state$rank_keys <- list()
+    state$helpers <- list()
     state$ordered_shifts <- list()
     state
 }
@@ -2951,9 +2883,11 @@ ibex_filter <- function(.data, dots, by, .preserve, verb) {
     }
     exclude <- identical(verb, "filter_out")
     ibex_with_fallback(.data, verb, function() {
-        groups <- ibex_resolve_by(.data, by) %||% .data$groups
+        by_columns <- ibex_resolve_by(.data, by)
+        groups <- by_columns %||% .data$groups
         if (isTRUE(.preserve)) ibex_unsupported("`.preserve = TRUE` is not a native filter option.")
         state <- ibex_state(.data)
+        state$by <- !is.null(by_columns)
         state$groups <- groups
         translated <- lapply(dots, function(quo) {
             if (exclude && identical(rlang::quo_get_expr(quo), NA)) {
@@ -2966,10 +2900,8 @@ ibex_filter <- function(.data, dots, by, .preserve, verb) {
         if (!length(translated) && !exclude) return(.data)
         has_aggregate <- any(vapply(translated, `[[`, logical(1), "aggregate"))
         has_ordered <- any(vapply(translated, `[[`, logical(1), "ordered"))
-        if (has_ordered &&
-            !all(vapply(translated, function(x) !x$ordered || x$rank, logical(1)))) {
-            ibex_unsupported("Native filter() supports rank as an ordered predicate.")
-        }
+        # A shift or a running value reads the rows that another predicate drops.
+        reads_others <- any(vapply(translated, function(value) value$ordered && !value$rank, logical(1)))
         predicates <- lapply(translated, `[[`, "code")
         if (exclude) {
             if (!all(vapply(translated, function(x) identical(x$type, "Bool"), logical(1)))) {
@@ -2985,25 +2917,13 @@ ibex_filter <- function(.data, dots, by, .preserve, verb) {
         }
         schema <- .data$schema
         schema$rows <- if (exclude && !length(translated)) 0 else NA_real_
-        if (!has_aggregate && !length(state$rank_keys) && !(has_ordered && length(groups))) {
+        if (!has_aggregate && !length(state$helpers) && !reads_others && !(has_ordered && length(groups))) {
             return(ibex_append_step(.data, list(kind = "filter", predicates = predicates),
                                     schema = schema, scalars = state$scalars))
         }
         # A filter's predicates all observe the same input. Stage their
         # conjunction together before applying any row selection.
-        out <- .data
-        if (length(state$rank_keys)) {
-            fields <- lapply(names(state$rank_keys), function(name) {
-                list(name = state$rank_keys[[name]],
-                     code = ibex_call("null_if_nan", list(list(kind = "column", name = name))))
-            })
-            key_schema <- .data$schema
-            key_schema$names <- c(key_schema$names, unlist(state$rank_keys, use.names = FALSE))
-            key_schema$types <- c(key_schema$types, rep("Float64", length(fields)))
-            key_schema$categorical <- c(key_schema$categorical, rep(FALSE, length(fields)))
-            key_schema$timezone <- c(key_schema$timezone, rep(NA_character_, length(fields)))
-            out <- ibex_append_step(out, list(kind = "update", fields = fields), schema = key_schema)
-        }
+        out <- ibex_add_helpers(.data, state)
         occupied <- ibex_plan_names(out)
         candidates <- sprintf("__ibex_filter_%04d", seq_len(length(occupied) + 1L))
         helper <- setdiff(candidates, occupied)[[1]]
@@ -3153,13 +3073,15 @@ ibex_label_zones <- function(out, fields, x, scalars) {
 
 # Add the fields of `dots`. The result is the table, the names written, and with
 # `track_usage` the names read.
-ibex_mutate_fields <- function(out, dots, track_usage = FALSE) {
+ibex_mutate_fields <- function(out, dots, track_usage = FALSE, by = FALSE) {
     used_columns <- character()
     written <- character()
     for (i in seq_along(dots)) {
         quos <- rlang::exprs_auto_name(ibex_expand_dot(dots[i], out))
         targets <- names(quos)
         state <- ibex_state(out)
+        state$written <- written
+        state$by <- by
         # As in R, a comparison with NaN is NA.
         state$null_float_comparison <- TRUE
         # The fields of an across() all read the columns as they were. Those of
@@ -3197,7 +3119,7 @@ ibex_append_update <- function(out, fields, state, private, changes_groups) {
     targets <- vapply(fields, `[[`, character(1), "name")
     output_names <- unique(c(out$schema$names, targets))
     if (private) {
-        occupied <- c(ibex_plan_names(out), names(state$ordered_shifts), targets)
+        occupied <- c(ibex_plan_names(out), names(state$ordered_shifts), names(state$helpers), targets)
         candidates <- sprintf("__ibex_across_%04d", seq_len(length(occupied) + length(fields)))
         names <- setdiff(candidates, occupied)[seq_along(fields)]
         for (k in seq_along(fields)) fields[[k]]$name <- names[[k]]
@@ -3208,6 +3130,8 @@ ibex_append_update <- function(out, fields, state, private, changes_groups) {
     step_groups <- if (grouped) out$groups else character()
     ordering <- out$ordering
     if (!is.null(ordering) && any(targets %in% ordering$name)) ordering <- NULL
+    has_helpers <- length(state$helpers) > 0L
+    out <- ibex_add_helpers(out, state)
     has_ordered_shifts <- length(state$ordered_shifts) > 0L
     if (has_ordered_shifts) {
         # dplyr keeps the groups from the start of the verb even if an
@@ -3228,7 +3152,7 @@ ibex_append_update <- function(out, fields, state, private, changes_groups) {
                                       groups = step_groups, window = ibex_take_window(out)),
                             schema, ordering = ordering, scalars = state$scalars)
     out <- ibex_label_zones(out, fields, source, state$scalars)
-    if (has_ordered_shifts || private) {
+    if (has_ordered_shifts || has_helpers || private) {
         inputs <- output_names
         if (private) inputs[match(targets, output_names)] <- names
         schema <- out$schema
@@ -3247,7 +3171,7 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
                              after = rlang::quo(NULL), by = NULL) {
     out <- .data
     if (!is.null(by)) out$groups <- by
-    result <- ibex_mutate_fields(out, dots, keep %in% c("used", "unused"))
+    result <- ibex_mutate_fields(out, dots, keep %in% c("used", "unused"), !is.null(by))
     out <- result$table
     columns <- ibex_mutate_columns(out, .data$schema$names, result$written, result$used,
                                    keep, before, after)

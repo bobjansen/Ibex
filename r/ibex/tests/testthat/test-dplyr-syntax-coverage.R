@@ -264,7 +264,7 @@ test_that("grouped head and tail use dplyr's group order and retain row order wi
             }, "by.*order")
             compare_native_syntax(input, function(x) {
                 slice(x, n = n, by = c(g, h))
-            }, "min.*by.*order.*select")
+            }, "by.*order.*select")
         }
         compare_native_syntax(input[0, ], function(x) slice(x, by = g), "by.*order")
         compare_native_syntax(input, function(x) slice(x, n = 0, by = g), "(head|tail) 0")
@@ -808,8 +808,9 @@ test_that("indexed closest uses private timestamps for integer ordering keys", {
 })
 
 test_that("set operations compare rows under each fallback policy", {
-    left <- tibble::tibble(g = c("b", "a", "b", NA), x = c(1, 2, 1, 3))
-    right <- tibble::tibble(x = c(2, 9), g = c("a", "c"))
+    # Factors keep them out of Ibex.
+    left <- tibble::tibble(g = factor(c("b", "a", "b", NA)), x = c(1, 2, 1, 3))
+    right <- tibble::tibble(x = c(2, 9), g = factor(c("a", "c")))
     for (verb in c("union", "union_all", "intersect", "setdiff", "symdiff", "setequal")) {
         run <- getExportedValue("dplyr", verb)
         source <- function(data, policy) dplyr::filter(ibex_tbl(data, fallback = policy), x > 0)

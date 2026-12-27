@@ -1683,18 +1683,14 @@ test_that("slice_min and slice_max without ties match dplyr and run natively", {
                          slice(input, !!order_by, n = 3L, with_ties = FALSE))
         }
     }
-    # `by` and kept ties are not native; the local replay still matches dplyr.
+    # `by` is not native; the local replay still matches dplyr.
     expect_error(slice_min(query, v, n = 1L, by = g, with_ties = FALSE),
                  class = "ibex_translation_error")
     collecting <- ibex_tbl(input, fallback = "collect")
     expect_equal(dplyr::collect(suppressWarnings(
         slice_min(collecting, w, n = 1L, by = g, with_ties = FALSE))),
         dplyr::slice_min(input, w, n = 1L, by = g, with_ties = FALSE))
-    # Ties kept: the row count depends on the data, so it is not native.
-    expect_error(slice_max(query, v, n = 2L), class = "ibex_translation_error")
-    local <- ibex_tbl(input, fallback = "collect")
-    expect_equal(dplyr::collect(suppressWarnings(slice_max(local, v, n = 2L))),
-                 dplyr::slice_max(input, v, n = 2L))
+    expect_equal(dplyr::collect(slice_max(query, v, n = 2L)), dplyr::slice_max(input, v, n = 2L))
 })
 
 test_that("head counts rows of the table, not of each group", {

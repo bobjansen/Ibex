@@ -31,8 +31,11 @@ collection and `fallback = "collect"` makes it silent.
 | `group_by`, `ungroup` | Existing columns, `.add`, and `.drop = TRUE`. Supported computed keys are evaluated sequentially on the ungrouped input and added as columns in the lazy plan. | Grouping expressions outside native `mutate()` support and `.drop = FALSE` |
 | `summarise` | `sum`, `mean`, `min`, `max`, `first`, `last`, `n`, and `n_distinct` of one column, where a missing value counts as one unless `na.rm = TRUE`; `.groups = "drop"`, `"drop_last"`, or `"keep"`; `.by` | Non-scalar summaries, unsupported aggregates, and fields that read an earlier field |
 | `arrange` | Column names and registered `dplyr::desc(column)`; `.by_group` | Computed sort expressions and masked `desc()` |
-| `slice_head`, `slice_tail`, `head` | Constant non-negative `n`. The two slice verbs support existing groups in key order and per-call `by` groups in first-seen order | `prop`, negative counts, grouped TimeFrames, and persistent factor grouping that needs factor-level order |
-| `distinct` | Existing columns, by name, `.data` pronoun or `across()`, after any grouping columns; all columns by default | Computed/renamed keys and subset `.keep_all = TRUE` |
+| `slice` | Constant row numbers in increasing order, negative ones, and `n()`, for each group or with `.by` | Row numbers computed from columns, repeated or in another order, `.preserve = TRUE`, and the limits of `slice_head` for groups |
+| `slice_min`, `slice_max` | Constant `n`, a column or `desc(column)`, with or without ties, and `na_rm` | `prop`, `by`, and computed `order_by` |
+| `slice_head`, `slice_tail`, `head`, `tail` | Constant non-negative `n`. `head()` and `tail()` count rows of the whole table, as in dplyr, whatever its groups. The two slice verbs support existing groups in key order and per-call `by` groups in first-seen order | `prop`, negative counts, grouped TimeFrames, and persistent factor grouping that needs factor-level order |
+| `distinct` | Existing columns, by name, `.data` pronoun or `across()`, after any grouping columns; all columns by default; `.keep_all = TRUE` | Computed/renamed keys |
+| `reframe` | Expressions that give one row for each group, as in `summarise()` | Every other expression, such as `range(x)` |
 | `count`, `tally` | Lower to native grouping, aggregate, and optional ordering | Same restrictions as `group_by`, `summarise`, and `arrange` |
 | `add_count`, `add_tally` | Add row counts or sums of supported numeric weights to each row. `add_count()` supports existing and computed columns for temporary grouping. `sort = TRUE` orders counts descending. Native `add_tally()` requires dplyr 1.2 or newer. | Expressions outside native `group_by()` or `mutate()` support |
 | joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys, same-named or mapped (`by = c(a = "b")`), otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; scalar captures on either input survive the join | `join_by()` and non-equality conditions, `na_matches = "na"` on a floating-point key, `keep`, multiplicity options, a mapped key whose name also occurs in the other input, and `nest_join`, which needs a list column Ibex has no representation for |
@@ -43,7 +46,14 @@ collection and `fallback = "collect"` makes it silent.
 | inequality and rolling joins | `inner_join()` and `left_join()` with `join_by()` comparisons on matching Int64, Float64, Date, or Timestamp inequality keys, optional equality terms, and at most one directional `closest()` alongside equality terms | Other join kinds, key coercion, explicit `keep`, single-match options, and suffixes that require repeated name repair |
 | `cross_join` | The Cartesian product, with `suffix`; it takes no `by` or `na_matches`, and every name both inputs hold is a collision, since no key folds two columns into one | `copy = TRUE`, and a collision under an empty suffix |
 | filtering joins | `semi_join` and `anti_join` with character keys or equality-only `join_by()` and the same `na_matches` rules; they return the left columns unchanged and keep the input's grouping, since no column can be renamed or gain nulls | `copy = TRUE` and the key restrictions above, with mapped keys allowed even when the name occurs in the other input |
-| set operations | None | `union`, `union_all`, `intersect`, `setdiff`, `symdiff` and `setequal` compare rows in local dplyr |
+| set operations | `union`, `union_all`, `intersect`, `setdiff` and `symdiff` of tables with the same columns, in any order | `setequal`, factors, columns of different types or time zones, a TimeFrame, and, but for the unions, decimal numbers |
+| tidyr | `drop_na()`; `replace_na()` with a list; `fill()` in every direction, by group; `unite()` of columns that `paste()` joins; `pivot_longer()` of columns of one type, or integers with decimals, with `names_to`, `values_to` and `values_drop_na` | Factors in `replace_na()` and `pivot_longer()`, the other arguments of `pivot_longer()`, `unite(na.rm = TRUE)`, and `pivot_wider`, `separate`, `separate_rows`, `extract`, `complete`, `expand`, `uncount`, `gather` and `spread` |
+| other verbs | None | `slice_sample`, `sample_n`, `sample_frac`, `rowwise`, `do`, `group_split`, `group_map`, `group_modify`, `group_keys`, `group_data`, `group_indices`, `group_size`, `n_groups` and the `rows_*()` verbs |
+
+Some functions of dplyr and tidyr take data frames only, and stop with an error
+for an `ibex_tbl`: `bind_rows()`, for which `union_all()` is the native form,
+`bind_cols()`, `separate_wider_*()` and `separate_longer_*()`. So do the verbs that
+make a list column, such as `nest()` and `nest_by()`. Call `collect()` first.
 
 ## Types and missing values
 

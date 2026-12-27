@@ -35,9 +35,11 @@ accept constant offsets and a supported column as `order_by` in `mutate()`.
 of one argument and `list()`s of them.
 `slice_head()` and `slice_tail()` select rows in encounter order within each
 group, with dplyr's group ordering for both existing and per-call groups.
-`slice_min()` and `slice_max()` run natively with `with_ties = FALSE`, a constant `n`
-and a column (or `desc(column)`) to rank by, for ungrouped and `group_by()` data; kept
-ties and `by =` replay locally.
+`slice_min()` and `slice_max()` run natively with a constant `n` and a column (or
+`desc(column)`) to rank by, for ungrouped and `group_by()` data; `by =` replays locally.
+`slice()` takes constant row numbers, and the set operations tables of the same
+columns. Of tidyr, `drop_na()`, `replace_na()`, `fill()`, `unite()` and the plain form
+of `pivot_longer()` are native.
 Filtering joins and default `left_join()` accept equality `join_by()` conditions. If right-key uniqueness is unknown, the left join
 checks its matched pairs for dplyr's multiplicity warning during
 `collect()` or `compute()`. `relationship` and `unmatched = "error"` are validated

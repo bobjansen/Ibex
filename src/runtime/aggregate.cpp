@@ -459,6 +459,12 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
             return std::unexpected("string aggregation not supported");
         }
 
+        if (agg.func == ir::AggFunc::JoinText && item.kind != ExprType::String) {
+            return std::unexpected(
+                "join_text(" + agg.column.name +
+                ", ...): the column must be text (convert with String(x) first)");
+        }
+
         if (ir::agg_is_paired(agg.func)) {
             const auto numeric = [](const ColumnValue& column) {
                 return std::holds_alternative<Column<std::int64_t>>(column) ||
@@ -480,7 +486,7 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
             agg.func == ir::AggFunc::Stddev || agg.func == ir::AggFunc::Ewma ||
             agg.func == ir::AggFunc::Quantile || agg.func == ir::AggFunc::Skew ||
             agg.func == ir::AggFunc::Kurtosis || agg.func == ir::AggFunc::CountDistinct ||
-            ir::agg_is_paired(agg.func)) {
+            agg.func == ir::AggFunc::JoinText || ir::agg_is_paired(agg.func)) {
             // CountDistinct keeps a per-group set of seen values -- like the
             // moment aggregates it cannot be folded into a scalar accumulator,
             // so it takes the row-wise grouping path below.
@@ -714,6 +720,7 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                     case ir::AggFunc::Cov:
                     case ir::AggFunc::Corr:
                     case ir::AggFunc::CorrOrNan:
+                    case ir::AggFunc::JoinText:
                         break;
                 }
                 slot.has_value = true;
@@ -758,6 +765,7 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                     case ir::AggFunc::Cov:
                     case ir::AggFunc::Corr:
                     case ir::AggFunc::CorrOrNan:
+                    case ir::AggFunc::JoinText:
                         break;
                 }
                 slot.has_value = true;
@@ -839,6 +847,7 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                     case ir::AggFunc::Cov:
                     case ir::AggFunc::Corr:
                     case ir::AggFunc::CorrOrNan:
+                    case ir::AggFunc::JoinText:
                         break;
                 }
                 slot.has_value = true;
@@ -882,6 +891,7 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                     case ir::AggFunc::Cov:
                     case ir::AggFunc::Corr:
                     case ir::AggFunc::CorrOrNan:
+                    case ir::AggFunc::JoinText:
                         break;
                 }
                 slot.has_value = true;
@@ -922,6 +932,9 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 case ir::AggFunc::CorrOrNan:
                 case ir::AggFunc::SqlMax:  // Float64 only, see the top
                     column = Column<double>{};
+                    break;
+                case ir::AggFunc::JoinText:
+                    column = Column<std::string>{};
                     break;
                 case ir::AggFunc::Sum:
                 case ir::AggFunc::SumOrNull:
@@ -1053,6 +1066,9 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 case ir::AggFunc::CorrOrNan:
                     append_scalar(*column, slot.double_value);
                     break;
+                case ir::AggFunc::JoinText:  // joined in its pass after grouping
+                    append_text_cell(*column, slot.text_value);
+                    break;
             }
         }
         return std::nullopt;
@@ -1091,6 +1107,7 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
             case ir::AggFunc::Cov:
             case ir::AggFunc::Corr:
             case ir::AggFunc::CorrOrNan:
+            case ir::AggFunc::JoinText:
                 return slot.has_value;
             case ir::AggFunc::Count:
             case ir::AggFunc::CountDistinct:
@@ -1406,6 +1423,7 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
         std::vector<std::size_t> collect_aggs;
         std::vector<std::size_t> count_distinct_aggs;
         std::vector<std::size_t> paired_aggs;
+        std::vector<std::size_t> text_aggs;
         std::vector<std::size_t> moment_aggs;
         std::vector<std::size_t> plain_aggs;
         for (std::size_t i = 0; i < plan.size(); ++i) {
@@ -1417,6 +1435,8 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 count_distinct_aggs.push_back(i);
             } else if (ir::agg_is_paired(plan[i].func)) {
                 paired_aggs.push_back(i);
+            } else if (plan[i].func == ir::AggFunc::JoinText) {
+                text_aggs.push_back(i);
             } else if (plan[i].func == ir::AggFunc::Stddev && numeric) {
                 moment_aggs.push_back(i);
             } else if (plan[i].func == ir::AggFunc::Count ||
@@ -1433,12 +1453,12 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
         // state loop -- the only serial pass left there, and one such aggregate
         // was enough to bring it back. With row_gid already needed, they fold
         // per row range after grouping instead, like cov/corr.
-        const bool needs_row_gid =
-            !collect_aggs.empty() || !count_distinct_aggs.empty() || !paired_aggs.empty();
+        const bool needs_row_gid = !collect_aggs.empty() || !count_distinct_aggs.empty() ||
+                                   !paired_aggs.empty() || !text_aggs.empty();
         if (needs_row_gid) {
             after_grouping.assign(plan.size(), 0);
-            for (const auto* aggs :
-                 {&collect_aggs, &count_distinct_aggs, &paired_aggs, &moment_aggs, &plain_aggs}) {
+            for (const auto* aggs : {&collect_aggs, &count_distinct_aggs, &paired_aggs, &text_aggs,
+                                     &moment_aggs, &plain_aggs}) {
                 for (const std::size_t i : *aggs) {
                     after_grouping[i] = 1;
                 }
@@ -1783,6 +1803,46 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                     states[g].slots[ai].count = counts[g];
                 }
             }
+        }
+
+        // join_text(col, separator): append each group's texts in row order, to a
+        // string that has its full length from the start.
+        for (const std::size_t ai : text_aggs) {
+            const ColumnValue& column = *agg_columns[ai];
+            const ValidityBitmap* validity = agg_validity[ai];
+            const std::string& separator = aggregations[ai].separator;
+            std::visit(
+                [&](const auto& texts) {
+                    if constexpr (requires { std::string_view{texts[0]}; }) {
+                        std::vector<std::size_t> length(states.size(), 0);
+                        const auto for_each_text = [&](const auto& body) {
+                            for (std::size_t row = 0; row < rows; ++row) {
+                                if (validity == nullptr || (*validity)[row]) {
+                                    body(row_gid[row], std::string_view{texts[row]});
+                                }
+                            }
+                        };
+                        for_each_text([&](std::uint32_t g, std::string_view text) {
+                            length[g] += text.size() + separator.size();
+                        });
+                        std::vector<std::string> joined(states.size());
+                        for (std::size_t g = 0; g < joined.size(); ++g) {
+                            joined[g].reserve(length[g]);
+                        }
+                        for_each_text([&](std::uint32_t g, std::string_view text) {
+                            AggSlot& slot = states[g].slots[ai];
+                            if (slot.has_value) {
+                                joined[g] += separator;
+                            }
+                            joined[g] += text;
+                            slot.has_value = true;
+                        });
+                        for (std::size_t g = 0; g < joined.size(); ++g) {
+                            states[g].slots[ai].text_value = std::move(joined[g]);
+                        }
+                    }
+                },
+                column);
         }
 
         // cov(x, y) / corr(x, y): fold each row where both sides are present
@@ -2214,7 +2274,8 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                 func == ir::AggFunc::LastNull || func == ir::AggFunc::Median ||
                 func == ir::AggFunc::Stddev || func == ir::AggFunc::Ewma ||
                 func == ir::AggFunc::Quantile || func == ir::AggFunc::Skew ||
-                func == ir::AggFunc::Kurtosis || ir::agg_is_paired(func)) {
+                func == ir::AggFunc::Kurtosis || func == ir::AggFunc::JoinText ||
+                ir::agg_is_paired(func)) {
                 track_agg_validity[i] = 1U;
                 agg_validity_out[i].reserve(group_order.size());
             }
@@ -3042,6 +3103,21 @@ auto parse_aggregate_func(std::string_view name) -> std::optional<ir::AggFunc> {
     return agg->func;
 }
 
+namespace {
+
+/// The separator of a `join_text(column, separator)` call.
+auto join_text_separator(const ir::CallExpr& call) -> std::expected<std::string, std::string> {
+    const auto* literal =
+        call.args.size() == 2 ? std::get_if<ir::Literal>(&call.args[1]->node) : nullptr;
+    const auto* text = literal != nullptr ? std::get_if<std::string>(&literal->value) : nullptr;
+    if (text == nullptr) {
+        return std::unexpected("join_text(): expected a column and a text literal (separator)");
+    }
+    return *text;
+}
+
+}  // namespace
+
 auto aggregate_call_to_spec(const ir::CallExpr& call, std::string alias)
     -> std::expected<std::optional<ir::AggSpec>, std::string> {
     auto func = parse_aggregate_func(call.callee);
@@ -3083,7 +3159,14 @@ auto aggregate_call_to_spec(const ir::CallExpr& call, std::string alias)
                                                       .alias = std::move(alias),
                                                       .paired = ir::ColumnRef{.name = y->name}}};
     }
-    if (call.callee == "ewma" || call.callee == "quantile") {
+    std::string separator;
+    if (*func == ir::AggFunc::JoinText) {
+        auto text = join_text_separator(call);
+        if (!text.has_value()) {
+            return std::unexpected(text.error());
+        }
+        separator = std::move(*text);
+    } else if (call.callee == "ewma" || call.callee == "quantile") {
         if (call.args.size() != 2) {
             return std::unexpected(call.callee + "(): expected two arguments");
         }
@@ -3117,6 +3200,7 @@ auto aggregate_call_to_spec(const ir::CallExpr& call, std::string alias)
         .column = ir::ColumnRef{.name = col_ref->name},
         .alias = std::move(alias),
         .param = param,
+        .separator = std::move(separator),
     }};
 }
 
@@ -3206,6 +3290,7 @@ auto eval_aggregate_call_scalar(const ir::CallExpr& node, const Table& input,
     }
     // ewma(col, alpha) / quantile(col, p) carry a literal numeric param.
     double param = 0.0;
+    std::string separator;
     const bool has_param = node.callee == "ewma" || node.callee == "quantile";
     if (has_param) {
         if (node.args.size() != 2) {
@@ -3222,6 +3307,12 @@ auto eval_aggregate_call_scalar(const ir::CallExpr& node, const Table& input,
         } else {
             return std::unexpected(node.callee + "(): second argument must be a numeric literal");
         }
+    } else if (*func == ir::AggFunc::JoinText) {
+        auto text = join_text_separator(node);
+        if (!text.has_value()) {
+            return std::unexpected(text.error());
+        }
+        separator = std::move(*text);
     } else if (ir::agg_is_paired(*func)) {
         if (node.args.size() != 2) {
             return std::unexpected(node.callee + "() takes two arguments: " + node.callee +
@@ -3290,6 +3381,7 @@ auto eval_aggregate_call_scalar(const ir::CallExpr& node, const Table& input,
         .alias = "__agg_broadcast",
         .param = param,
         .paired = ir::ColumnRef{.name = std::move(paired_name)},
+        .separator = std::move(separator),
     };
     auto agg = aggregate_whole_table(*effective_input, std::move(spec));
     if (!agg) {

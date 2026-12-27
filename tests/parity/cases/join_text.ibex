@@ -1,0 +1,25 @@
+// join_text(): row order within a group, nulls, categorical and computed text, a
+// separator that needs escapes, beside other aggregates, and in update.
+let t = Table {
+    g = ["a", "b", "a", "c", "b", "a", "b"],
+    s = ["x", "", null, null, "y", "z", "é"],
+    i = [3, 1, 2, 6, 5, 4, 7]
+};
+let c = t[update { k = __ibex_list_get(["x", "y", "z"], i - 2) }];
+let joined = c[select {
+    plain = join_text(s, ", ", default = null),
+    coded = join_text(k, "\"|\\", default = null),
+    numbers = join_text(String(i * 2), ""),
+    upper = to_upper(join_text(s, "-", default = null)),
+    filled = join_text(s, "-", default = "none"),
+    rows = count(),
+    middle = median(i),
+    total = sum(i)
+}, by g][order g];
+let sorted = c[order { i desc }][select { numbers = join_text(String(i), ">") }, by g][order g];
+let all_rows = c[select { one = join_text(s, "", default = "") }];
+let none = c[filter i > 9][select { a = join_text(s, "", default = null), b = join_text(s, "", default = "none") }];
+let broadcast = c[update { j = join_text(s, "+", default = null), n = join_text(String(i + 1), "/") }, by g];
+broadcast left join joined on g
+    left join (sorted[rename { by_i = numbers }]) on g
+    cross join (all_rows cross join none);

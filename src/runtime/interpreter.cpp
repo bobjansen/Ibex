@@ -1237,8 +1237,8 @@ auto eval_scalar_builtin(std::string_view name, const std::vector<ScalarValue>& 
     return *result;
 }
 
-auto aggregate_series(std::string_view name, const ColumnValue& column, double param)
-    -> std::expected<ScalarValue, std::string> {
+auto aggregate_series(std::string_view name, const ColumnValue& column, double param,
+                      std::string separator) -> std::expected<ScalarValue, std::string> {
     auto func = parse_aggregate_func(name);
     if (!func.has_value()) {
         return std::unexpected("not an aggregate function: " + std::string(name));
@@ -1251,6 +1251,7 @@ auto aggregate_series(std::string_view name, const ColumnValue& column, double p
         .column = ir::ColumnRef{.name = "__series"},
         .alias = "__agg",
         .param = param,
+        .separator = std::move(separator),
     };
     auto agg = aggregate_whole_table(t, std::move(spec));
     if (!agg.has_value()) {

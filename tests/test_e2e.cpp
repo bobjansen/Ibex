@@ -4490,6 +4490,73 @@ TEST_CASE("E2E: update reduces a computed value of no rows", "[e2e][update]") {
     }
 }
 
+TEST_CASE("E2E: join_text joins the texts of a group in the order of the rows",
+          "[e2e][aggregate]") {
+    runtime::Table t;
+    t.add_column("g", Column<std::string>{"a", "b", "a", "c", "b", "a"});
+    runtime::ValidityBitmap present(6, true);
+    present.set(2, false);
+    present.set(3, false);
+    t.add_column("s", Column<std::string>{"x", "", "-", "-", "y", "z"}, present);
+    t.add_column("i", Column<std::int64_t>{3, 1, 2, 6, 5, 4});
+    const runtime::TableRegistry tables{{"t", t}};
+    const auto text = [](const runtime::Table& table, const std::string& name, std::size_t row) {
+        const auto* entry = table.find_entry(name);
+        return runtime::is_null(*entry, row)
+                   ? std::string{"null"}
+                   : std::string{std::get<Column<std::string>>(*entry->column)[row]};
+    };
+
+    SECTION("in select, beside other aggregates") {
+        const auto out =
+            run("t[select { j = join_text(s, \", \"), k = join_text(String(i * 2), \"\"), m = "
+                "median(i),"
+                " u = to_upper(join_text(s, \"|\")) }, by g];",
+                tables);
+        REQUIRE(out.rows() == 3);
+        CHECK(text(out, "j", 0) == "x, z");
+        CHECK(text(out, "j", 1) == ", y");
+        CHECK(text(out, "j", 2) == "null");
+        CHECK(text(out, "k", 0) == "648");
+        CHECK(text(out, "u", 0) == "X|Z");
+        CHECK(std::get<Column<double>>(*out.find("m"))[0] == 3.0);
+    }
+    SECTION("after a sort") {
+        const auto out =
+            run("t[order i][select { k = join_text(String(i), \"\") }, by g];", tables);
+        CHECK(text(out, "k", 0) == "15");
+        CHECK(text(out, "k", 1) == "234");
+    }
+    SECTION("in update") {
+        const auto out =
+            run("t[update { j = join_text(s, \"+\"), k = join_text(String(i + 1), \"\") }, by g];",
+                tables);
+        CHECK(text(out, "j", 5) == "x+z");
+        CHECK(text(out, "j", 3) == "null");
+        CHECK(text(out, "k", 4) == "26");
+    }
+    SECTION("over no rows") {
+        const auto out =
+            run("t[filter i > 9][select { j = join_text(s, \"\", default = null),"
+                " d = join_text(s, \"\", default = \"none\") }];",
+                tables);
+        REQUIRE(out.rows() == 1);
+        CHECK(text(out, "j", 0) == "null");
+        CHECK(text(out, "d", 0) == "none");
+    }
+    SECTION("what it does not take") {
+        CHECK(run_error("t[select { j = join_text(i, \"\") }, by g];", tables)
+                  .contains("the column must be text"));
+        for (const auto& [query, problem] : std::vector<std::pair<std::string, std::string>>{
+                 {"t[select { j = join_text(s, g) }, by g];", "must be a text literal"},
+                 {"t[select { j = join_text(s) }, by g];", "takes two arguments"}}) {
+            const auto lowered = parser::lower(parser::parse(query).value());
+            REQUIRE_FALSE(lowered.has_value());
+            CHECK(lowered.error().message.contains(problem));
+        }
+    }
+}
+
 TEST_CASE("E2E: a right or outer join keeps the text of keys encoded apart", "[e2e][join]") {
     const auto encoded = [](const std::vector<std::string>& dictionary,
                             const std::vector<std::int32_t>& codes) {

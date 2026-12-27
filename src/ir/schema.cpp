@@ -376,6 +376,8 @@ auto agg_result_type(const AggSpec& agg, const SchemaInfo& input) -> std::option
         case AggFunc::CorrOrNan:
             // Always produce a Float64 result.
             return ColumnType::Float64;
+        case AggFunc::JoinText:
+            return ColumnType::String;
         case AggFunc::Sum:
         case AggFunc::SumOrNull:
         case AggFunc::Min:

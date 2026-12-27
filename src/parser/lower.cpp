@@ -7060,8 +7060,10 @@ class Lowerer {
                     temp_columns[alias] = true;
                     return ir::Expr{.node = ir::ColumnRef{.name = alias}};
                 }
-                if (ir::agg_is_paired(func.value())) {
-                    auto spec = lower_paired_agg(*call, func.value(), alias, lower_agg_arg);
+                if (ir::agg_is_paired(func.value()) || func.value() == ir::AggFunc::JoinText) {
+                    auto spec = func.value() == ir::AggFunc::JoinText
+                                    ? lower_join_text(*call, alias, lower_agg_arg)
+                                    : lower_paired_agg(*call, func.value(), alias, lower_agg_arg);
                     if (!spec.has_value()) {
                         return std::unexpected(spec.error());
                     }
@@ -7221,9 +7223,11 @@ class Lowerer {
                         final_columns.push_back(field.name);
                         continue;
                     }
-                    if (ir::agg_is_paired(func.value())) {
+                    if (ir::agg_is_paired(func.value()) || func.value() == ir::AggFunc::JoinText) {
                         auto spec =
-                            lower_paired_agg(*call, func.value(), field.name, lower_agg_arg);
+                            func.value() == ir::AggFunc::JoinText
+                                ? lower_join_text(*call, field.name, lower_agg_arg)
+                                : lower_paired_agg(*call, func.value(), field.name, lower_agg_arg);
                         if (!spec.has_value()) {
                             return std::unexpected(spec.error());
                         }
@@ -7525,8 +7529,10 @@ class Lowerer {
             if (call->callee == "count" && call->args.empty()) {
                 lowered.aggs.push_back(
                     ir::AggSpec{.func = func, .column = {.name = ""}, .alias = alias});
-            } else if (ir::agg_is_paired(func)) {
-                auto spec = lower_paired_agg(*call, func, alias, lower_agg_arg);
+            } else if (ir::agg_is_paired(func) || func == ir::AggFunc::JoinText) {
+                auto spec = func == ir::AggFunc::JoinText
+                                ? lower_join_text(*call, alias, lower_agg_arg)
+                                : lower_paired_agg(*call, func, alias, lower_agg_arg);
                 if (!spec)
                     return std::unexpected(spec.error());
                 lowered.aggs.push_back(std::move(*spec));
@@ -7651,8 +7657,10 @@ class Lowerer {
                                 .param = p});
                 continue;
             }
-            if (ir::agg_is_paired(func.value())) {
-                auto spec = lower_paired_agg(*call, func.value(), field.name, lower_agg_arg);
+            if (ir::agg_is_paired(func.value()) || func.value() == ir::AggFunc::JoinText) {
+                auto spec = func.value() == ir::AggFunc::JoinText
+                                ? lower_join_text(*call, field.name, lower_agg_arg)
+                                : lower_paired_agg(*call, func.value(), field.name, lower_agg_arg);
                 if (!spec.has_value())
                     return std::unexpected(spec.error());
                 lowered.aggs.push_back(std::move(*spec));
@@ -7868,6 +7876,32 @@ class Lowerer {
                            .column = ir::ColumnRef{.name = std::move(*x)},
                            .alias = std::move(alias),
                            .paired = ir::ColumnRef{.name = std::move(*y)}};
+    }
+
+    /// `join_text(col, separator)`, its text lowered as for any aggregate.
+    template <typename LowerArg>
+    static auto lower_join_text(const CallExpr& call, std::string alias,
+                                const LowerArg& lower_agg_arg)
+        -> std::expected<ir::AggSpec, LowerError> {
+        if (call.args.size() != 2 || !call.named_args.empty()) {
+            return std::unexpected(LowerError{
+                .message = "join_text() takes two arguments: join_text(column, separator)"});
+        }
+        const auto* literal = std::get_if<LiteralExpr>(&call.args[1]->node);
+        const auto* separator =
+            literal != nullptr ? std::get_if<std::string>(&literal->value) : nullptr;
+        if (separator == nullptr) {
+            return std::unexpected(LowerError{
+                .message = "second argument of join_text() must be a text literal (separator)"});
+        }
+        auto column = lower_agg_arg(*call.args[0]);
+        if (!column.has_value()) {
+            return std::unexpected(column.error());
+        }
+        return ir::AggSpec{.func = ir::AggFunc::JoinText,
+                           .column = ir::ColumnRef{.name = std::move(*column)},
+                           .alias = std::move(alias),
+                           .separator = *separator};
     }
 
     /// Recursively walk an IR tree and return true if any node has the given kind.

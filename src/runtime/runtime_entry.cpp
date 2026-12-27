@@ -213,7 +213,7 @@ auto aggregate_is_streamable(const ir::AggregateNode& agg) -> bool {
                 // Null-preserving edges currently use the materialized row-wise state.
                 return false;
             default:
-                // Median/Quantile need all values; Ewma is row-order coupled --
+                // Median/Quantile need all values; Ewma and JoinText are row-order coupled --
                 // these stay on the materializing path.
                 return false;
         }
@@ -1490,12 +1490,12 @@ class PoisonRecordingOperator final : public Operator {
 /// Whether each aggregation reads every row of its group, so that a poisoned
 /// row poisons its group's result wherever it is in the stream: not the
 /// endpoints, which `poison_aggregate_groups` decides by the rows around a
-/// poisoned one, nor `ewma`, which depends on the rows' order.
+/// poisoned one, nor `ewma` and `join_text`, which depend on the rows' order.
 auto reads_every_row(const std::vector<ir::AggSpec>& aggregations) -> bool {
     return std::ranges::none_of(aggregations, [](const ir::AggSpec& spec) {
         return spec.func == ir::AggFunc::First || spec.func == ir::AggFunc::Last ||
                spec.func == ir::AggFunc::FirstNull || spec.func == ir::AggFunc::LastNull ||
-               spec.func == ir::AggFunc::Ewma;
+               spec.func == ir::AggFunc::Ewma || spec.func == ir::AggFunc::JoinText;
     });
 }
 

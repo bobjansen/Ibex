@@ -1114,6 +1114,7 @@ ewma(col, alpha)  // ignores null rows; returns null for an empty group
 cov(x, y)   // only rows where both x and y are non-null; null if fewer than 2 such rows
 corr(x, y)  // as cov, and null when either column is constant over those rows
 corr_or_nan(x, y)  // as corr, but NaN where corr is undefined; null only without a complete pair
+join_text(col, separator)  // joins the non-null texts; null for an all-null group
 ```
 
 Over a `Decimal(p, s)` column, `sum` is `Decimal(38, s)` (exact, and an error
@@ -3456,6 +3457,7 @@ The following built-in functions are **aggregate functions**. They consume a
 | `cov(x, y)`           | `Series<Numeric>` × 2 | `Float64` | Sample covariance (denominator n − 1) over the rows where **both** `x` and `y` are non-null. Returns null for groups with fewer than 2 such rows. Either argument may be an expression. |
 | `corr(x, y)`          | `Series<Numeric>` × 2 | `Float64` | Pearson correlation over the same rows as `cov`. Returns null for groups with fewer than 2 such rows, or where `x` or `y` is constant (SQL's `CORR` rule). |
 | `corr_or_nan(x, y)`   | `Series<Numeric>` × 2 | `Float64` | As `corr`, but `NaN` wherever `corr` is undefined over at least one complete pair (a single pair, a constant `x` or `y`, a `NaN` input), as Polars and NumPy return; null only for a group without any complete pair. |
+| `join_text(col, separator)` | `Series<String>` | `String` | The **non-null** texts in the order of the rows, with `separator`, a text literal, between them. Null for a group with none. Other types convert first: `join_text(String(x), ", ")`. |
 
 `Numeric` denotes `Int32 | Int64 | Float32 | Float64`.
 

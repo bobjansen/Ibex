@@ -2152,6 +2152,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             if (any(text) && !all(text)) {
                 ibex_unsupported("Native comparisons do not turn a value into text.", expr)
             }
+            timed <- c(left$type, right$type) %in% c("Date", "Timestamp")
+            if (any(timed) && any(c(left$type, right$type)[!timed] %in% c("Int64", "Float64", "Bool"))) {
+                # R compares the numbers behind them. The core has no such comparison.
+                ibex_unsupported("Native comparisons do not take a date or time with a number.", expr)
+            }
             compared <- ibex_count_logicals(list(left, right), expr)
             left <- compared[[1L]]
             right <- compared[[2L]]

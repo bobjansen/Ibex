@@ -521,3 +521,13 @@ test_that("%in% takes dates and timestamps", {
     same(function(t) dplyr::filter(dplyr::mutate(t, .by = d, q = dplyr::first(p, na_rm = TRUE)), q %in% tokyo))
     expect_error(dplyr::mutate(lazy, a = p %in% 1710046800), "compatible")
 })
+
+test_that("a date or time compared with a number goes to dplyr", {
+    input <- tibble::tibble(d = as.Date("1970-01-01") + 0:3, p = as.POSIXct("1970-01-01", tz = "UTC") + 0:3, i = c(2L, 0L, 5L, 1L))
+    queries <- list(function(t) dplyr::filter(t, d > i), function(t) dplyr::mutate(t, a = p == i, b = d <= 1),
+                    function(t) dplyr::filter(t, p > 1))
+    for (query in queries) {
+        expect_error(query(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")
+        expect_equal(dplyr::collect(query(ibex_tbl(input, fallback = "collect"))), query(input))
+    }
+})

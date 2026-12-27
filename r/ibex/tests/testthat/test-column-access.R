@@ -73,3 +73,46 @@ test_that("as.list, sapply and str see columns, not fields", {
     expect_match(shown, "ibex_tbl", all = FALSE)
     expect_false(any(grepl("externalptr", shown)))
 })
+
+test_that("[ selects columns and stays lazy", {
+    input <- tibble::tibble(g = c("a", "b", "a"), x = c(1, 2, 3), y = 4:6 + 0.5)
+    t <- ibex_tbl(input, fallback = "error")
+
+    one <- as_user(t["x"], t = t)
+    expect_s3_class(one, "ibex_tbl")
+    expect_equal(dplyr::collect(one), input["x"])
+    expect_equal(dplyr::collect(as_user(t[c("y", "g")], t = t)), input[c("y", "g")])
+    expect_equal(dplyr::collect(as_user(t[c(3, 1)], t = t)), input[c(3, 1)])
+    expect_equal(dplyr::collect(as_user(t[-1], t = t)), input[-1])
+    expect_equal(dplyr::collect(as_user(t[c(TRUE, FALSE, TRUE)], t = t)), input[c(1, 3)])
+    expect_equal(dplyr::collect(as_user(t[, "x"], t = t)), input[, "x"])
+    expect_equal(dplyr::collect(as_user(t[, c("x", "y"), drop = FALSE], t = t)), input[c("x", "y")])
+    expect_equal(dplyr::collect(as_user(t["x", drop = FALSE], t = t)), input["x"])
+    expect_equal(dplyr::collect(as_user(t[], t = t)), input)
+    expect_equal(dplyr::collect(as_user(t[, ], t = t)), input)
+})
+
+test_that("[ groups by the grouping columns it keeps", {
+    input <- dplyr::group_by(tibble::tibble(g = c("a", "b"), h = 1:2, x = 3:4), g, h)
+    t <- dplyr::group_by(ibex_tbl(dplyr::ungroup(input), fallback = "error"), g, h)
+
+    for (columns in list("x", c("g", "x"), c("h", "x", "g"))) {
+        expect_identical(dplyr::group_vars(as_user(t[columns], t = t, columns = columns)),
+                         dplyr::group_vars(input[columns]))
+        expect_identical(names(as_user(t[columns], t = t, columns = columns)), columns)
+    }
+})
+
+test_that("[ explains what it cannot do", {
+    t <- ibex_tbl(tibble::tibble(g = "a", x = 1), fallback = "error")
+
+    expect_error(as_user(t[1, ], t = t), "no rows to index")
+    expect_error(as_user(t[1, "x"], t = t), "no rows to index")
+    expect_error(as_user(t[t$x > 0, ], t = t), "no rows to index")
+    expect_error(as_user(t[, "x", drop = TRUE], t = t), "always gives a table")
+    expect_error(as_user(t["z"], t = t), "z")
+    expect_error(as_user(t[3], t = t), "3")
+    expect_error(as_user(t[c("x", "x")], t = t), "twice")
+    expect_error(as_user({t["x"] <- 1; t}, t = t), "mutate")
+    expect_error(as_user({t[1, "x"] <- 1; t}, t = t), "mutate")
+})

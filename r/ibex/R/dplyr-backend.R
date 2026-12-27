@@ -3499,7 +3499,20 @@ slice_head.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
     ibex_slice_ends(.data, list(...), n, prop, rlang::enquo(by), "head")
 }
 
-head.ibex_tbl <- function(x, n = 6L, ...) slice_head(x, n = n)
+# head() counts rows of the table, whatever its groups.
+ibex_table_end <- function(x, direction, n, ...) {
+    groups <- x$groups
+    x$groups <- character()
+    out <- ibex_slice_ends(x, list(...), n, , rlang::quo(NULL), direction)
+    if (!length(groups)) return(out)
+    if (inherits(out, "ibex_tbl")) {
+        out$groups <- groups
+        return(out)
+    }
+    dplyr::group_by(out, !!!rlang::syms(groups))
+}
+
+head.ibex_tbl <- function(x, n = 6L, ...) ibex_table_end(x, "head", n, ...)
 
 slice_tail.ibex_tbl <- function(.data, ..., n, prop, by = NULL) {
     ibex_slice_ends(.data, list(...), n, prop, rlang::enquo(by), "tail")

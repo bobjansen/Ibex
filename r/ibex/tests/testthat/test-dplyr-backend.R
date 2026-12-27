@@ -1697,6 +1697,13 @@ test_that("slice_min and slice_max without ties match dplyr and run natively", {
                  dplyr::slice_max(input, v, n = 2L))
 })
 
+test_that("head counts rows of the table, not of each group", {
+    input <- tibble::tibble(g = c("b", "a", "b", "a"), x = 1:4)
+    grouped <- dplyr::group_by(ibex_tbl(input, fallback = "error"), g)
+    expect_equal(dplyr::collect(head(grouped, 3)), head(dplyr::group_by(input, g), 3))
+    expect_identical(dplyr::group_vars(head(grouped, 3)), "g")
+})
+
 test_that("rename_with uses the schema and preserves grouping and ordering", {
     input <- tibble::tibble(group = c("b", "a"), value = c(2, 1), keep = c(TRUE, FALSE))
     rx <- dplyr::arrange(dplyr::group_by(ibex_tbl(input, fallback = "error"), group), value)

@@ -264,9 +264,9 @@ test_that("grouped head and tail use dplyr's group order and retain row order wi
             }, "by.*order")
             compare_native_syntax(input, function(x) {
                 slice(x, n = n, by = c(g, h))
-            }, "by.*order.*select")
+            }, if (n == 1L && identical(slice, dplyr::slice_head)) "head 1, by" else "by.*order.*select")
         }
-        compare_native_syntax(input[0, ], function(x) slice(x, by = g), "by.*order")
+        compare_native_syntax(input[0, ], function(x) slice(x, by = g), "(head|tail) 1.*by")
         compare_native_syntax(input, function(x) slice(x, n = 0, by = g), "(head|tail) 0")
     }
 })

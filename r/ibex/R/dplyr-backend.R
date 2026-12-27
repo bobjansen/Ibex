@@ -3487,25 +3487,25 @@ ibex_slice_ends <- function(.data, dots, n, prop, by, direction) {
                                               descending = rep(FALSE, length(groups))),
                                     ordering = data.frame(name = groups, descending = FALSE)))
         }
+        if (count == 1 && direction == "head") {
+            # The first rows of the groups are in first-seen order as they come.
+            schema$rows <- NA_real_
+            return(ibex_append_step(.data, step, schema = schema))
+        }
         # First-seen order needs each group's first position, so rows carry one.
         occupied <- ibex_plan_names(.data)
         candidates <- sprintf("__ibex_slice_%04d", seq_len(length(occupied) + 2L))
         private <- head(setdiff(candidates, occupied), 2L)
         position <- private[[1L]]
         out <- ibex_add_private_field(.data, position, ibex_call("cumsum", list("1")), "Int64")
-        # The first row of a group is that position itself.
-        order_keys <- character()
-        if (count != 1 || direction != "head") {
-            first_in_group <- ibex_call("min", list(list(kind = "column", name = position),
-                                                    default = "null"))
-            out <- ibex_add_private_field(out, private[[2L]], first_in_group, "Int64", by = groups)
-            order_keys <- private[[2L]]
-        }
+        first_in_group <- ibex_call("min", list(list(kind = "column", name = position),
+                                                default = "null"))
+        out <- ibex_add_private_field(out, private[[2L]], first_in_group, "Int64", by = groups)
         staged_schema <- out$schema
         staged_schema$rows <- NA_real_
         out <- ibex_append_step(out, step, schema = staged_schema)
-        out <- ibex_append_step(out, list(kind = "order", names = c(order_keys, position),
-                                         descending = rep(FALSE, length(order_keys) + 1L)),
+        out <- ibex_append_step(out, list(kind = "order", names = c(private[[2L]], position),
+                                         descending = c(FALSE, FALSE)),
                                 ordering = NULL)
         fields <- lapply(schema$names, function(name) list(name = name, code = ibex_quote_identifier(name)))
         schema$rows <- NA_real_

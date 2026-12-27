@@ -3434,7 +3434,25 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
         names <- vapply(parsed, `[[`, character(1), "name")
         descending <- vapply(parsed, `[[`, logical(1), "descending")
         ordering <- data.frame(name = names, descending = descending)
-        ibex_append_step(.data, list(kind = "order", names = names, descending = descending), ordering = ordering)
+        # R ranks NaN with NA, after every number, and Ibex as a number above the
+        # rest. So a decimal key is sorted through a copy with NaN turned into null.
+        decimal <- .data$schema$types[match(names, .data$schema$names)] == "Float64"
+        if (!any(decimal)) {
+            return(ibex_append_step(.data, list(kind = "order", names = names, descending = descending),
+                                    ordering = ordering))
+        }
+        out <- .data
+        keys <- names
+        for (name in unique(names[decimal])) {
+            occupied <- ibex_plan_names(out)
+            key <- setdiff(sprintf("__ibex_order_%04d", seq_len(length(occupied) + 1L)), occupied)[[1L]]
+            out <- ibex_add_private_field(
+                out, key, ibex_call("null_if_nan", list(list(kind = "column", name = name))), "Float64")
+            keys[names == name] <- key
+        }
+        out <- ibex_append_step(out, list(kind = "order", names = keys, descending = descending), ordering = ordering)
+        fields <- lapply(.data$schema$names, function(name) list(name = name, code = ibex_quote_identifier(name)))
+        ibex_append_step(out, list(kind = "project", fields = fields), schema = .data$schema, ordering = ordering)
     }, replay)
 }
 
@@ -3575,19 +3593,19 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
             input <- rlang::inject(dplyr::filter(
                 input, !!rlang::new_quosure(rlang::expr(!is.na(!!column)), baseenv())))
         }
-        # R ranks NaN with NA, after every number and in encounter order; Ibex
-        # ranks a NaN as a number above the rest. A float key therefore sorts
-        # through a copy with NaN turned into null (dropped by `na_rm` instead).
+        # R ranks NaN with NA, after every number, and Ibex as a number above the
+        # rest. The ranks for ties therefore come from a copy with NaN turned
+        # into null (dropped by `na_rm` instead). arrange() does so itself.
         sort_name <- name
         original <- .data$schema$names
-        if (!isTRUE(na_rm) && identical(input$schema$types[match(name, input$schema$names)], "Float64")) {
+        if (isTRUE(with_ties) && !isTRUE(na_rm) && identical(input$schema$types[match(name, input$schema$names)], "Float64")) {
             occupied <- ibex_plan_names(input)
             sort_name <- setdiff(sprintf("__ibex_rank_%04d", seq_len(length(occupied) + 1L)), occupied)[[1]]
             input <- ibex_add_private_field(
                 input, sort_name, ibex_call("null_if_nan", list(list(kind = "column", name = name))),
                 "Float64")
         }
-        key <- rlang::sym(sort_name)
+        key <- rlang::sym(name)
         args <- list()
         if (!n_missing) args$n <- n
         rank_name <- NULL
@@ -3609,7 +3627,7 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
             if (descending) rlang::call2("desc", key, .ns = "dplyr") else key, env)
         sorted <- rlang::inject(dplyr::arrange(input, !!ranked))
         sliced <- rlang::inject(dplyr::slice_head(sorted, !!!args))
-        if (identical(sort_name, name) && is.null(rank_name)) return(sliced)
+        if (is.null(rank_name)) return(sliced)
         rlang::inject(dplyr::select(sliced, !!!rlang::syms(original)))
     }, replay)
 }

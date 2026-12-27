@@ -17,7 +17,7 @@ ibex_reads_rows <- function(expr, quo_env, x) {
     if (rlang::is_call(expr, c("$", "[["))) return(identical(expr[[2L]], quote(.data)))
     identity <- ibex_call_identity(expr[[1L]], quo_env)
     if (!is.null(identity)) {
-        if (identity == "dplyr::cur_group_id") return(FALSE)
+        if (identity == "dplyr::cur_group_id" || ibex_joins_rows(expr, identity)) return(FALSE)
         if (identity %in% c(ibex_window_identities(), "dplyr::if_any", "dplyr::if_all")) return(TRUE)
         if (identity %in% c(ibex_summary_identities(), "stats::median", "stats::sd", "stats::var", "stats::cor",
                             paste0("base::", c("sum", "mean", "min", "max")),
@@ -33,8 +33,12 @@ ibex_reads_rows <- function(expr, quo_env, x) {
 # function of the core that takes a column. `groups` are those `code` reduces over.
 ibex_helper_column <- function(code, type, x, context, state, expr, groups = character()) {
     if (is.list(code) && identical(code$kind, "column") && code$name %in% ibex_plan_names(x)) return(code)
+    if (identical(context, "aggregate") && !is.null(state$positions) && is.null(x$time_index)) {
+        return(ibex_position_column(code, type, x, state, groups))
+    }
     if (!context %in% c("update", "filter")) {
-        ibex_unsupported("This expression is native only in mutate() and filter().", expr)
+        ibex_unsupported("This expression is native only in mutate(), filter() and summarise(), without a time index.",
+                         expr)
     }
     if (any(ibex_code_columns(code) %in% names(state$ordered_shifts))) {
         ibex_unsupported("A shift with `order_by` cannot go inside another window function.", expr)
@@ -340,6 +344,15 @@ ibex_translate_window <- function(identity, expr, quo_env, x, context, state, in
         return(ibex_translate_scale(inner, quo_env, x, context, state, expr))
     }
     if (fn == "scale") ibex_unsupported("scale() gives a matrix. Take its column with `scale(x)[, 1]`.", expr)
+    if (fn == "cur_group_id" && context == "aggregate" && !inside_aggregate && length(expr) == 1L) {
+        value <- ibex_translate_group_id(x, context, state, expr)
+        # Without groups there is one, even of no rows.
+        value$code <- if (length(state$groups)) ibex_call("first_null", list(value$code)) else {
+            ibex_fragment("(", ibex_call("count", list()), " * 0 + 1)")
+        }
+        value$aggregate <- TRUE
+        return(value)
+    }
     if (!context %in% c("update", "filter") || inside_aggregate) {
         ibex_unsupported(paste0("Native `", fn, "()` requires a mutate field or a filter."), expr)
     }

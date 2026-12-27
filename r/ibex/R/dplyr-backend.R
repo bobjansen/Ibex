@@ -1236,14 +1236,14 @@ ibex_optional_calls <- list(
     stringr = c("str_detect", "str_starts", "str_ends", "str_replace", "str_replace_all", "str_remove",
                 "str_remove_all", "str_length", "str_sub", "str_trim", "str_c", "str_extract",
                 "str_to_upper", "str_to_lower", "str_to_title", "str_count", "str_locate", "str_match", "str_dup",
-                "str_pad", "str_trunc", "str_squish", "str_split_i", "word", "str_glue"),
+                "str_pad", "str_trunc", "str_squish", "str_split_i", "word", "str_glue", "str_flatten"),
     tidyr = "replace_na"
 )
 
 ibex_text_calls <- list(
     base = c("grepl", "sub", "gsub", "startsWith", "endsWith", "nchar", "substr", "substring", "trimws",
              "as.character", "paste", "paste0", "sprintf", "toupper", "tolower", "regexpr", "strrep", "chartr",
-             "formatC", "sapply", "strsplit"),
+             "formatC", "sapply", "strsplit", "toString"),
     stringr = ibex_optional_calls$stringr
 )
 
@@ -3352,6 +3352,7 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         if (!groups_mode %in% c("drop", "drop_last", "keep")) ibex_unsupported("Unsupported `.groups` value.")
         state <- ibex_state(.data)
         state$positions <- list()
+        state$by <- !is.null(by_cols)
         translated <- ibex_aggregate_fields(.data, dots, keys, state, "summarise")
         translated <- lapply(translated, function(field) field[c("name", "code", "type", "levels")])
         group_pos <- match(keys, .data$schema$names)
@@ -3370,7 +3371,7 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         input <- .data
         for (name in names(state$positions)) {
             field <- state$positions[[name]]
-            input <- ibex_add_private_field(input, name, field$code, field$type, keys, state$scalars)
+            input <- ibex_add_private_field(input, name, field$code, field$type, field$groups, state$scalars)
         }
         out <- ibex_append_step(input, list(kind = "aggregate", fields = fields, groups = keys),
                                 schema, groups, NULL, state$scalars)

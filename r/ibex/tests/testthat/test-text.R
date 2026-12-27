@@ -22,7 +22,7 @@ test_that("paste and paste0 join columns and values", {
     same(function(t) dplyr::arrange(dplyr::count(t, k = paste(g, b)), k))
     same(function(t) dplyr::arrange(dplyr::summarise(t, k = paste0(dplyr::n(), " rows"), .by = g), g))
     same(function(t) dplyr::mutate(t, a = paste0(x, "a"), c = paste(x * 1e6, x / 1e6, -x)))
-    refuse(a = paste(s, collapse = ","))
+    refuse(a = paste(s, sep = s))
     refuse(a = paste0(s, words))
 })
 

@@ -62,8 +62,8 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
         if (length(value) != 1L || is.na(value)) refuse(paste0("requires one known value for ", name, "."))
         value
     }
-    text_value <- function(name) {
-        value <- single(name)
+    text_value <- function(name, default = NULL) {
+        value <- single(name, default)
         if (!is.character(value)) refuse(paste0("requires a text for ", name, "."))
         value
     }
@@ -73,6 +73,42 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
             refuse(paste0("requires a number for ", name, "."))
         }
         trunc(value)
+    }
+    if (ibex_joins_rows(expr, identity)) {
+        if (inside_aggregate) refuse("cannot be inside another summary.")
+        separator <- if (fn == "toString") ", " else text_value("collapse", if (fn == "str_flatten") "")
+        na <- if (base) "NA"
+        text <- function(arg) {
+            value <- if (is.list(arg)) arg else ibex_translate_expr(arg, quo_env, x, context, state, TRUE)
+            ibex_as_text(value, expr, na, x, state)
+        }
+        drop <- FALSE
+        empty <- ""
+        if (fn == "toString") {
+            only("x", "...")
+            if (length(args$...)) refuse("takes one column.")
+            arg <- args$x
+        } else if (fn == "str_flatten") {
+            only("string", "collapse", "na.rm")
+            drop <- ibex_flag_argument(args$na.rm, quo_env, expr)
+            arg <- args$string
+        } else if (length(args$...) == 1L) {
+            arg <- args$...[[1L]]
+        } else {
+            # The texts of each row first. Of no rows, paste() still has the constants.
+            row <- expr
+            row$collapse <- NULL
+            arg <- NULL
+            text <- function(arg) ibex_translate_text(identity, row, quo_env, x, context, state, TRUE)
+            if (base) {
+                pieces <- vapply(args$..., function(arg) {
+                    value <- ibex_constant_value(arg, quo_env, x, state)
+                    if (length(value) == 1L) as.character(value) else NA_character_
+                }, character(1))
+                if (!all(is.na(pieces))) empty <- paste(ifelse(is.na(pieces), "", pieces), collapse = if (fn == "paste0") "" else as.character(single("sep", " ")))
+            }
+        }
+        return(ibex_join_rows(arg, text, separator, empty, drop, quo_env, x, context, state, expr))
     }
     capture <- function(text) ibex_capture_scalar(state, enc2utf8(as.character(text)), expr)$code
     translate <- function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate)

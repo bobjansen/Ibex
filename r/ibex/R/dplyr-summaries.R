@@ -1,13 +1,13 @@
 # Summaries of a group beyond the core's own reductions.
 
 ibex_summary_calls <- list(
-    base = c("any", "all", "length", "diff", "range", "unique", "which.max", "which.min"),
-    stats = c("var", "cov", "quantile", "IQR", "weighted.mean")
+    base = c("any", "all", "length", "diff", "range", "unique", "which.max", "which.min", "prod"),
+    stats = c("var", "cov", "quantile", "IQR", "weighted.mean", "mad")
 )
 
 ibex_summary_identities <- function() {
     # var() of one column goes with sd().
-    c(paste0("base::", c("any", "all", "length", "diff")), paste0("stats::", setdiff(ibex_summary_calls$stats, "var")),
+    c(paste0("base::", c("any", "all", "length", "diff", "prod")), paste0("stats::", setdiff(ibex_summary_calls$stats, "var")),
       "dplyr::nth")
 }
 
@@ -132,6 +132,53 @@ ibex_translate_summary <- function(identity, expr, quo_env, x, context, state, i
                                    quo_env, x, context, state))
     }
 
+    if (fn == "prod") {
+        args <- arguments(function(x, na.rm = FALSE) NULL)
+        na_rm <- ibex_flag_argument(args$na.rm, quo_env, expr)
+        subset <- ibex_translate_subset(args$x, quo_env, x, context, state)
+        value <- ibex_as_double(numbers(list(subset$value %||% reduced(args$x)), logicals = TRUE)[[1L]])
+        missing <- if (is.null(subset)) {
+            if (value$nullable) ibex_call("is_null", list(value$code))
+        } else if (!identical(subset$missing, "false")) subset$missing
+        # The last of the running products, over which a missing value is a one.
+        skipped <- if (na_rm) ibex_missing_test(value) else if (value$nullable) ibex_call("is_null", list(value$code))
+        factor <- if (is.null(skipped)) value$code else {
+            ibex_fragment("(case { ", skipped, " => 1.0, else => ", value$code, " })")
+        }
+        running <- ibex_helper_column(ibex_call("cumprod", list(factor)), "Float64", x, context, state, expr,
+                                      state$groups %||% character())
+        code <- ibex_call("coalesce", list(ibex_call("last_null", list(running)), "1.0"))
+        lost <- !na_rm && !is.null(missing)
+        if (lost) code <- ibex_fragment("(case { ", ibex_count_where(missing), " > 0 => null, else => ", code, " })")
+        return(result(code, "Float64", lost))
+    }
+
+    if (fn == "mad") {
+        args <- arguments(function(x, center = NULL, constant = 1.4826, na.rm = FALSE, low = FALSE, high = FALSE) NULL)
+        na_rm <- ibex_flag_argument(args$na.rm, quo_env, expr)
+        if (!is.null(args$center) || !is.null(args$low) || !is.null(args$high)) {
+            ibex_unsupported("Native mad() takes the distance to the median.", expr)
+        }
+        scale <- ibex_constant_argument(args$constant %||% 1.4826, quo_env, x, state, expr)
+        if (!is.numeric(scale) || length(scale) != 1L || !is.finite(scale)) {
+            ibex_unsupported("Native mad() requires a number as `constant`.", expr)
+        }
+        subset <- ibex_translate_subset(args$x, quo_env, x, context, state)
+        if (!is.null(subset) && !na_rm) ibex_unsupported("mad() of a subset requires `na.rm = TRUE`.", expr)
+        value <- ibex_as_double(numbers(list(subset$value %||% reduced(args$x)))[[1L]])
+        missing <- if (!na_rm) ibex_missing_test(value)
+        if (na_rm) value$code <- ibex_call("null_if_nan", list(value$code))
+        center <- ibex_helper_column(ibex_call("median", list(value$code, default = "null")), "Float64", x, context,
+                                     state, expr, state$groups %||% character())
+        distance <- ibex_call("abs", list(ibex_fragment("(", value$code, " - ", center, ")")))
+        # There is no distance between two equal infinities.
+        tests <- c(if (!is.null(missing)) list(missing), list(ibex_call("is_nan", list(distance))))
+        code <- ibex_fragment("(case { ", ibex_count_where(list(kind = "fragment", parts = tests, sep = " || ")),
+                              " > 0 => null, else => ", ibex_call("median", list(distance, default = "null")), " * ",
+                              ibex_capture_scalar(state, as.double(scale), expr)$code, " })")
+        return(result(code, "Float64", TRUE))
+    }
+
     if (fn == "cov") {
         args <- arguments(function(x, y) NULL)
         values <- numbers(lapply(unname(args[c("x", "y")]), reduced))
@@ -209,14 +256,17 @@ ibex_translate_summary <- function(identity, expr, quo_env, x, context, state, i
     result(code, "Float64", length(lost) > 0L)
 }
 
-# A column with a value for every row, computed for each group before the summary.
-ibex_position_column <- function(code, type, x, state) {
+# A column with a value for every row, computed before the summary: for each group
+# of it, or for each of `groups`.
+ibex_position_column <- function(code, type, x, state, groups = state$groups) {
     for (name in names(state$positions)) {
-        if (identical(state$positions[[name]]$code, code)) return(list(kind = "column", name = name))
+        if (identical(state$positions[[name]][c("code", "groups")], list(code = code, groups = groups))) {
+            return(list(kind = "column", name = name))
+        }
     }
     occupied <- c(ibex_plan_names(x), names(state$positions))
     name <- setdiff(sprintf("__ibex_position_%04d", seq_len(length(occupied) + 1L)), occupied)[[1L]]
-    state$positions[[name]] <- list(code = code, type = type)
+    state$positions[[name]] <- list(code = code, type = type, groups = groups)
     list(kind = "column", name = name)
 }
 
@@ -321,4 +371,48 @@ ibex_translate_element <- function(expr, quo_env, x, context, state, inside_aggr
     }
     if (n == 1) return(element("first_null"))
     ibex_value_at(value, ibex_row_positions(NULL, quo_env, x, context, state, expr), n, x, state)
+}
+
+# Whether the call `expr` makes one text of those of all rows.
+ibex_joins_rows <- function(expr, identity) {
+    identity %in% c("base::toString", "stringr::str_flatten") ||
+        (identity %in% c("base::paste", "base::paste0", "stringr::str_c") && !is.null(expr[["collapse"]]))
+}
+
+# The texts of a group's rows with `separator` between them. `text` gives those of a
+# row expression, null where R has none. `empty` is what R makes of no rows, and
+# `drop` says to leave out the missing ones, which make the result missing otherwise.
+ibex_join_rows <- function(arg, text, separator, empty, drop, quo_env, x, context, state, expr) {
+    while (rlang::is_call(arg, "(", n = 1L)) arg <- arg[[2L]]
+    once <- is.call(arg) && identical(ibex_call_identity(arg[[1L]], quo_env), "base::unique")
+    if (once) arg <- ibex_match_arguments(arg, function(x) NULL)$x
+    subset <- if (is.call(arg) && !once) ibex_translate_subset(arg, quo_env, x, context, state)
+    kept <- NULL
+    if (!is.null(subset)) {
+        # A missing condition selects a missing value.
+        condition <- subset$condition
+        kept <- if (condition$nullable) {
+            ibex_fragment("(", ibex_call("is_null", list(condition$code)), " || ", condition$code, ")")
+        } else condition$code
+    }
+    value <- text(if (is.null(subset)) arg else subset$value)
+    if (value$aggregate || value$rank || value$ordered || !ibex_uses_column(expr, x, state)) {
+        ibex_unsupported("Joining the text of rows natively requires a row expression on a column.", expr)
+    }
+    if (once) {
+        column <- ibex_helper_column(value$code, "String", x, context, state, expr)
+        seen <- ibex_helper_column(ibex_call("cumsum", list("1")), "Int64", x, context, state, expr,
+                                   c(state$groups, column$name))
+        kept <- ibex_fragment(seen, " == 1")
+    }
+    code <- value$code
+    if (!is.null(kept)) code <- ibex_fragment("case { ", kept, " => ", code, ", else => null }")
+    code <- ibex_call("join_text", list(code, ibex_quote_string(separator), default = ibex_quote_string(empty)))
+    lost <- value$nullable && !drop
+    if (lost) {
+        missing <- ibex_call("is_null", list(value$code))
+        if (!is.null(kept)) missing <- ibex_fragment("(", kept, " && ", missing, ")")
+        code <- ibex_fragment("(case { ", ibex_count_where(missing), " > 0 => null, else => ", code, " })")
+    }
+    ibex_expr_result(code, "String", lost, TRUE)
 }

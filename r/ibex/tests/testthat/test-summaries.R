@@ -65,3 +65,30 @@ test_that("a field reads those before it", {
     expect_error(dplyr::summarise(ibex_tbl(groups, fallback = "error"), a = sum(y), b = sum(a)),
                  class = "ibex_translation_error")
 })
+
+test_that("the texts of the rows are joined", {
+    k <- 7
+    expect_summary(a = paste(s, collapse = ", "), b2 = paste(s, i, sep = "-", collapse = " "), c = paste0("<", s, ">", collapse = ""),
+                   d = paste(x, collapse = "\"\\"), e = paste("n", k, s, collapse = ";"), f = toString(i))
+    expect_summary(a = paste(unique(s), collapse = ","), b2 = toString(unique(y)), c = paste(s[b], collapse = ","),
+                   d = nchar(paste(toupper(s), collapse = "")), e = paste(dplyr::n(), toString(b)))
+    skip_if_not_installed("stringr")
+    expect_summary(a = stringr::str_flatten(s, "-"), b2 = stringr::str_flatten(s, "-", na.rm = TRUE),
+                   c = stringr::str_c(s, collapse = ""), d = stringr::str_flatten(y))
+    none <- function(t) dplyr::collect(dplyr::summarise(dplyr::filter(t, y > 99), a = toString(s), b = paste("k", s, collapse = ""),
+                                                        c = paste(s, i, collapse = ""), d = prod(y), e = mad(y)))
+    expect_equal(none(ibex_tbl(groups, fallback = "error")), none(groups))
+    expect_error(dplyr::summarise(ibex_tbl(groups, fallback = "error"), a = stringr::str_flatten(s, ", ", last = " and ")),
+                 class = "ibex_translation_error")
+})
+
+test_that("prod(), mad() and cur_group_id() are native", {
+    expect_summary(a = prod(x), b2 = prod(x, na.rm = TRUE), c = prod(y), d = prod(b), e = prod(y[w > 0]), f = prod(i, na.rm = TRUE))
+    expect_summary(a = mad(y), b2 = mad(x), c = mad(x, na.rm = TRUE), d = mad(y, constant = 1), e = mad(y[w > 0], na.rm = TRUE))
+    expect_summary(id = dplyr::cur_group_id(), total = sum(y))
+    by <- function(t) dplyr::arrange(dplyr::collect(dplyr::summarise(t, id = dplyr::cur_group_id(), .by = s)), id)
+    expect_equal(by(ibex_tbl(groups, fallback = "error")), by(groups))
+    each <- function(t) dplyr::collect(dplyr::mutate(t, a = prod(y), b = mad(y), c = toString(s), .by = g))
+    expect_equal(each(ibex_tbl(groups, fallback = "error")), each(groups))
+    expect_error(dplyr::summarise(ibex_tbl(groups, fallback = "error"), a = mad(y, center = 0)), class = "ibex_translation_error")
+})

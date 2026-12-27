@@ -97,3 +97,9 @@ test_that("a logical compares with a number as zero or one", {
     expect_native(function(t) dplyr::filter(t, b >= 1))
     expect_error(dplyr::filter(ibex_tbl(numbers, fallback = "error"), s == 1), class = "ibex_translation_error")
 })
+
+test_that("the median of no values is NA", {
+    expect_native(function(t) dplyr::summarise(dplyr::filter(t, is.na(x)), a = median(x, na.rm = TRUE)))
+    lazy <- dplyr::filter(ibex_tbl(numbers), is.na(i))
+    expect_false(is.nan(dplyr::collect(dplyr::summarise(lazy, a = median(i, na.rm = TRUE)))$a))
+})

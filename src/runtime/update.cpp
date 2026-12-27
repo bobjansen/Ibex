@@ -4681,9 +4681,9 @@ namespace {
 ///   - parallelism is off, the table is small, or the pool has one thread;
 ///   - the expression is not `is_range_native_expr` — evaluating it per range
 ///     would re-read the whole table per range (see that function);
-///   - the result cannot be written into a fixed-width window or the supported
-///     string interpolation slab. Categorical results still need their
-///     per-piece dictionaries merged, and a wrong merge is silent.
+///   - the result is neither fixed-width nor a String. Categorical results
+///     still need their per-piece dictionaries merged, and a wrong merge is
+///     silent.
 /// Whether `expr` calls `lag` or `lead` anywhere inside arithmetic.
 auto has_shift_call(const ir::Expr& expr) -> bool {
     if (const auto* binary = std::get_if<ir::BinaryExpr>(&expr.node)) {
@@ -4804,7 +4804,7 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         (inferred.value() != ExprType::Int && inferred.value() != ExprType::Double &&
          inferred.value() != ExprType::Bool &&
          (inferred.value() != ExprType::Categorical || !route.categorical.has_value()) &&
-         !route.string.has_value()) ||
+         inferred.value() != ExprType::String) ||
         (inferred.value() == ExprType::Bool && !route.predicate.has_value())) {
         return whole();
     }
@@ -4848,6 +4848,13 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         return std::move(piece->validity);
     };
 
+    // Text has no window to write before its size is known, so a range is
+    // evaluated on its own and copied into place.
+    const kernel::TextRangeEvaluator text_fallback = [&](RowRange range) {
+        return evaluate_field(expr, table, range, ctx);
+    };
+    const bool computed_text = inferred.value() == ExprType::String && !route.has_plan();
+
     // A column function pays a fixed cost per call (for a Python UDF, work under
     // the GIL that no other call can overlap), so it gets two ranges per worker,
     // the fewest that still balance load, not cache-sized morsels. An explicit
@@ -4859,9 +4866,9 @@ auto evaluate_field_maybe_parallel(const ir::Expr& expr, const Table& table,
         call_exec.parallel_grain =
             std::max<std::size_t>((rows + (2 * threads) - 1) / (2 * threads), 1);
     }
-    auto windows =
-        kernel::evaluate_field_windows(expr, route, direct_input, inferred.value(), ctx.scalars,
-                                       call_exec, &fallback, &direct_numeric_writer);
+    auto windows = kernel::evaluate_field_windows(
+        expr, route, direct_input, inferred.value(), ctx.scalars, call_exec, &fallback,
+        &direct_numeric_writer, computed_text ? &text_fallback : nullptr);
     if (!windows.has_value()) {
         return std::unexpected(std::move(windows.error()));
     }

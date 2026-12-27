@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -1071,8 +1072,13 @@ auto direct_string_value(const DirectStringOperand& operand, std::size_t row) ->
     return operand.literal;
 }
 
+auto is_constant_text(const DirectStringOperand& operand) -> bool {
+    return !operand.column.has_value() && operand.categorical.dictionary == nullptr &&
+           operand.dates == nullptr && operand.timestamps == nullptr && !operand.integers;
+}
+
 auto is_constant(const DirectStringPlan::CaseArm& arm) -> bool {
-    return !arm.text.column.has_value() && arm.text.categorical.dictionary == nullptr;
+    return is_constant_text(arm.text);
 }
 
 /// The nulls and the bytes of a `case` whose arms are chosen. False when its
@@ -1298,10 +1304,11 @@ auto try_native_bool_update(const Chunk& input, const std::vector<ir::FieldSpec>
 auto resolve_string_interpolation_operand(const ir::Expr& expr, const PredicateInput& input,
                                           const ScalarRegistry* scalars)
     -> std::optional<DirectStringOperand> {
+    DirectStringOperand operand;
     if (const auto* literal = std::get_if<ir::Literal>(&expr.node)) {
         if (const auto* value = std::get_if<std::string>(&literal->value)) {
-            return DirectStringOperand{
-                .column = std::nullopt, .categorical = {}, .literal = *value};
+            operand.literal = *value;
+            return operand;
         }
         return std::nullopt;
     }
@@ -1309,52 +1316,106 @@ auto resolve_string_interpolation_operand(const ir::Expr& expr, const PredicateI
     if (ref == nullptr) {
         return std::nullopt;
     }
-    if (!ref->lexical) {
-        if (const auto* entry = input.find(ref->name); entry != nullptr) {
-            if (const auto* values = std::get_if<Column<std::string>>(entry->column.get())) {
-                return DirectStringOperand{.column = StringView{.offsets = values->offsets_data(),
-                                                                .chars = values->chars_data(),
-                                                                .rows = values->size()},
-                                           .categorical = {},
-                                           .dates = nullptr,
-                                           .timestamps = nullptr,
-                                           .literal = {}};
-            }
-            if (const auto* values = std::get_if<Column<Categorical>>(entry->column.get())) {
-                return DirectStringOperand{.column = std::nullopt,
-                                           .categorical = {.codes = values->codes_data(),
-                                                           .dictionary = &values->dictionary(),
-                                                           .rows = values->size()},
-                                           .dates = nullptr,
-                                           .timestamps = nullptr,
-                                           .literal = {}};
-            }
-            if (const auto* values = std::get_if<Column<Date>>(entry->column.get())) {
-                return DirectStringOperand{.column = std::nullopt,
-                                           .categorical = {},
-                                           .dates = values->data(),
-                                           .timestamps = nullptr,
-                                           .literal = {}};
-            }
-            if (const auto* values = std::get_if<Column<Timestamp>>(entry->column.get())) {
-                return DirectStringOperand{.column = std::nullopt,
-                                           .categorical = {},
-                                           .dates = nullptr,
-                                           .timestamps = values->data(),
-                                           .literal = {}};
-            }
+    if (const auto* entry = ref->lexical ? nullptr : input.find(ref->name); entry != nullptr) {
+        if (entry->validity.poison != nullptr) {
+            return std::nullopt;  // stays on its rows, which the evaluator sees to
+        }
+        operand.validity = entry->validity.has_value() ? &*entry->validity : nullptr;
+        if (const auto* strings = std::get_if<Column<std::string>>(entry->column.get())) {
+            operand.column = StringView{.offsets = strings->offsets_data(),
+                                        .chars = strings->chars_data(),
+                                        .rows = strings->size()};
+        } else if (const auto* labels = std::get_if<Column<Categorical>>(entry->column.get())) {
+            operand.categorical = {.codes = labels->codes_data(),
+                                   .dictionary = &labels->dictionary(),
+                                   .rows = labels->size()};
+        } else if (const auto* dates = std::get_if<Column<Date>>(entry->column.get())) {
+            operand.dates = dates->data();
+        } else if (const auto* stamps = std::get_if<Column<Timestamp>>(entry->column.get())) {
+            operand.timestamps = stamps->data();
+        } else {
             return std::nullopt;
         }
+        return operand;
     }
     if (scalars != nullptr) {
         if (const auto it = scalars->find(ref->name); it != scalars->end()) {
             if (const auto* value = std::get_if<std::string>(&it->second)) {
-                return DirectStringOperand{
-                    .column = std::nullopt, .categorical = {}, .literal = *value};
+                operand.literal = *value;
+                return operand;
             }
         }
     }
     return std::nullopt;
+}
+
+/// Add the pieces of `__interp(...)` to `operands`. An argument may be another
+/// one, which is what `String(x)` is, or `coalesce(<one value>, "text")`.
+// NOLINTNEXTLINE(misc-no-recursion)
+auto resolve_interpolation(const ir::CallExpr& call, const PredicateInput& input,
+                           const ScalarRegistry* scalars,
+                           std::vector<DirectStringOperand>& operands) -> bool {
+    // NOLINTNEXTLINE(misc-no-recursion)
+    return std::ranges::all_of(call.args, [&](const ir::ExprPtr& arg) {
+        if (const auto* inner = std::get_if<ir::CallExpr>(&arg->node)) {
+            if (!inner->named_args.empty()) {
+                return false;
+            }
+            if (inner->callee == "__interp") {
+                return resolve_interpolation(*inner, input, scalars, operands);
+            }
+            if (inner->callee != "coalesce" || inner->args.size() != 2) {
+                return false;
+            }
+            const auto fill = resolve_string_interpolation_operand(*inner->args[1], input, scalars);
+            if (!fill.has_value() || !is_constant_text(*fill)) {
+                return false;
+            }
+            std::vector<DirectStringOperand> value;
+            const auto* text = std::get_if<ir::CallExpr>(&inner->args[0]->node);
+            if (text != nullptr) {
+                if (text->callee != "__interp" ||
+                    !resolve_interpolation(*text, input, scalars, value)) {
+                    return false;
+                }
+            } else if (auto leaf =
+                           resolve_string_interpolation_operand(*inner->args[0], input, scalars)) {
+                value.push_back(*leaf);
+            }
+            if (value.size() != 1 || value.front().null_text.has_value()) {
+                return false;
+            }
+            value.front().null_text = fill->literal;
+            operands.push_back(value.front());
+            return true;
+        }
+        if (const auto* ref = std::get_if<ir::ColumnRef>(&arg->node);
+            ref != nullptr && !ref->lexical) {
+            const auto* entry = input.find(ref->name);
+            const auto* values =
+                entry == nullptr ? nullptr : std::get_if<Column<std::int64_t>>(entry->column.get());
+            if (values != nullptr) {
+                if (entry->validity.poison != nullptr) {
+                    return false;
+                }
+                DirectStringOperand operand;
+                operand.integers = values->is_compact_int32()
+                                       ? IntegerView{values->compact_int32_data()}
+                                       : IntegerView{values->data()};
+                operand.validity = entry->validity.has_value() ? &*entry->validity : nullptr;
+                operands.push_back(operand);
+                return true;
+            }
+        }
+        auto operand = resolve_string_interpolation_operand(*arg, input, scalars);
+        if (!operand.has_value()) {
+            return false;
+        }
+        if (!is_constant_text(*operand) || !operand->literal.empty()) {
+            operands.push_back(*operand);
+        }
+        return true;
+    });
 }
 
 /// An Int literal or a bound Int scalar (`^name`), e.g. substring bounds the
@@ -1705,12 +1766,8 @@ auto make_direct_string_plan(const ir::Expr& expr, const PredicateInput& input,
         return std::nullopt;
     }
     plan.operands.reserve(call->args.size());
-    for (const auto& arg : call->args) {
-        auto operand = resolve_string_interpolation_operand(*arg, input, scalars);
-        if (!operand.has_value()) {
-            return std::nullopt;
-        }
-        plan.operands.push_back(*operand);
+    if (!resolve_interpolation(*call, input, scalars, plan.operands)) {
+        return std::nullopt;
     }
     return plan;
 }
@@ -1772,6 +1829,120 @@ auto substring_byte_bounds(std::string_view text, std::int64_t start,
     return {begin, end};
 }
 
+constexpr std::size_t kDateText = 10;       // 2026-01-05
+constexpr std::size_t kTimestampText = 29;  // 2026-01-05 09:30:00.000000000
+
+/// Whether the year of `date` has four digits, and its text so the usual length.
+auto is_usual_date(Date date) -> bool {
+    constexpr std::int32_t kYear0 = -719528;
+    constexpr std::int32_t kYear10000 = 2932897;
+    return date.days >= kYear0 && date.days < kYear10000;
+}
+
+auto decimal_length(std::int64_t value) -> std::size_t {
+    auto rest = value < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(value)
+                          : static_cast<std::uint64_t>(value);
+    std::size_t length = value < 0 ? 2 : 1;
+    for (; rest >= 10000; rest /= 10000) {
+        length += 4;
+    }
+    return length + static_cast<std::size_t>(rest >= 10) + static_cast<std::size_t>(rest >= 100) +
+           static_cast<std::size_t>(rest >= 1000);
+}
+
+/// Whether `operand` is a String column or a constant whose text is copied as it
+/// is. Asked first, for these are most operands and take the least work.
+auto is_copied(const DirectStringOperand& operand) -> bool {
+    return (operand.column.has_value() || !operand.literal.empty()) &&
+           !operand.null_text.has_value();
+}
+
+auto copied_text(const DirectStringOperand& operand, std::size_t row) -> std::string_view {
+    if (!operand.column.has_value()) {
+        return operand.literal;
+    }
+    return {operand.column->chars + operand.column->offsets[row], operand.column->row_len(row)};
+}
+
+/// Whether `operand` is null at `row` and has a text to write for that.
+auto writes_null_text(const DirectStringOperand& operand, std::size_t row) -> bool {
+    return operand.null_text.has_value() && operand.validity != nullptr &&
+           !(*operand.validity)[row];
+}
+
+auto operand_length(const DirectStringOperand& operand, std::size_t row) -> std::size_t {
+    if (operand.null_text.has_value() && writes_null_text(operand, row)) {
+        return operand.null_text->size();
+    }
+    if (operand.column.has_value()) {
+        return operand.column->row_len(row);
+    }
+    if (operand.integers) {
+        return decimal_length(operand.integers[row]);
+    }
+    if (operand.dates != nullptr) {
+        const Date date = operand.dates[row];
+        return is_usual_date(date) ? kDateText : format_date(date).size();
+    }
+    // The years an Int64 of nanoseconds can hold all have four digits.
+    return operand.timestamps != nullptr ? kTimestampText
+                                         : direct_string_value(operand, row).size();
+}
+
+/// Write the text of `operand` at `row`, and return its length.
+auto write_operand(const DirectStringOperand& operand, std::size_t row, char* out) -> std::size_t {
+    const auto copy = [out](std::string_view text) {
+        if (!text.empty()) {
+            std::memcpy(out, text.data(), text.size());
+        }
+        return text.size();
+    };
+    if (operand.null_text.has_value() && writes_null_text(operand, row)) {
+        return copy(*operand.null_text);
+    }
+    if (operand.integers) {
+        const std::int64_t value = operand.integers[row];
+        const std::size_t length = decimal_length(value);
+        std::to_chars(out, out + length, value);
+        return length;
+    }
+    if (operand.dates != nullptr) {
+        const Date date = operand.dates[row];
+        if (!is_usual_date(date)) {
+            return copy(format_date(date));
+        }
+        const std::chrono::year_month_day day{std::chrono::sys_days{std::chrono::days{date.days}}};
+        const auto digits = [out](std::size_t at, std::size_t count, unsigned value) {
+            for (std::size_t digit = at + count; digit-- > at; value /= 10) {
+                out[digit] = static_cast<char>('0' + (value % 10));
+            }
+        };
+        digits(0, 4, static_cast<unsigned>(static_cast<int>(day.year())));
+        out[4] = '-';
+        digits(5, 2, static_cast<unsigned>(day.month()));
+        out[7] = '-';
+        digits(8, 2, static_cast<unsigned>(day.day()));
+        return kDateText;
+    }
+    if (operand.timestamps != nullptr) {
+        return copy(format_timestamp(operand.timestamps[row]));
+    }
+    return copy(direct_string_value(operand, row));
+}
+
+/// The rows where an operand is null that has no text for it.
+auto interpolation_validity(const DirectStringPlan& plan, ::ibex::runtime::RowRange range)
+    -> std::optional<ValidityBitmap> {
+    std::optional<ValidityBitmap> result;
+    for (const auto& operand : plan.operands) {
+        if (operand.validity != nullptr && !operand.null_text.has_value()) {
+            result = merge_validity(result.has_value() ? &*result : nullptr, 0, operand.validity,
+                                    range.begin, range.count);
+        }
+    }
+    return result;
+}
+
 auto direct_string_bytes(const DirectStringPlan& plan, ::ibex::runtime::RowRange range,
                          const ValidityBitmap* validity) -> std::optional<std::uint32_t> {
     std::size_t total = 0;
@@ -1788,17 +1959,8 @@ auto direct_string_bytes(const DirectStringPlan& plan, ::ibex::runtime::RowRange
             row_bytes = end - begin;
         } else {
             for (const auto& operand : plan.operands) {
-                if (operand.column.has_value()) {
-                    row_bytes += operand.column->row_len(row);
-                } else if (operand.categorical.dictionary != nullptr) {
-                    row_bytes += operand.categorical.value(row).size();
-                } else if (operand.dates != nullptr) {
-                    row_bytes += format_date(operand.dates[row]).size();
-                } else if (operand.timestamps != nullptr) {
-                    row_bytes += format_timestamp(operand.timestamps[row]).size();
-                } else {
-                    row_bytes += operand.literal.size();
-                }
+                row_bytes += is_copied(operand) ? copied_text(operand, row).size()
+                                                : operand_length(operand, row);
             }
         }
         if (row_bytes > std::numeric_limits<std::uint32_t>::max() - total) {
@@ -1828,7 +1990,9 @@ auto measure_direct_string(const DirectStringPlan& plan, const ir::Expr& expr,
         return measure_case_window(plan, range, window) ? std::optional{std::move(window)}
                                                         : std::nullopt;
     }
-    window.validity = collect_expr_validity(expr, input, range, scalars);
+    window.validity = plan.kind == DirectStringPlan::Kind::Interpolation
+                          ? interpolation_validity(plan, range)
+                          : collect_expr_validity(expr, input, range, scalars);
     const auto bytes =
         direct_string_bytes(plan, range, window.validity.has_value() ? &*window.validity : nullptr);
     if (!bytes.has_value()) {
@@ -1890,39 +2054,16 @@ auto write_direct_string(const DirectStringPlan& plan, ::ibex::runtime::RowRange
             continue;
         }
         for (const auto& operand : plan.operands) {
-            const char* source_chars = operand.literal.data();
-            std::size_t length = operand.literal.size();
-            if (operand.column.has_value()) {
-                const auto start = operand.column->offsets[row];
-                source_chars = operand.column->chars + start;
-                length = operand.column->row_len(row);
-            } else if (operand.categorical.dictionary != nullptr) {
-                const auto value = operand.categorical.value(row);
-                source_chars = value.data();
-                length = value.size();
-            } else if (operand.dates != nullptr) {
-                const auto value = format_date(operand.dates[row]);
-                source_chars = value.data();
-                length = value.size();
-                if (length != 0) {
-                    std::memcpy(output.chars + cursor, source_chars, length);
+            if (is_copied(operand)) {
+                const auto text = copied_text(operand, row);
+                if (!text.empty()) {
+                    std::memcpy(output.chars + cursor, text.data(), text.size());
                 }
-                cursor += static_cast<std::uint32_t>(length);
-                continue;
-            } else if (operand.timestamps != nullptr) {
-                const auto value = format_timestamp(operand.timestamps[row]);
-                source_chars = value.data();
-                length = value.size();
-                if (length != 0) {
-                    std::memcpy(output.chars + cursor, source_chars, length);
-                }
-                cursor += static_cast<std::uint32_t>(length);
+                cursor += static_cast<std::uint32_t>(text.size());
                 continue;
             }
-            if (length != 0) {
-                std::memcpy(output.chars + cursor, source_chars, length);
-            }
-            cursor += static_cast<std::uint32_t>(length);
+            cursor +=
+                static_cast<std::uint32_t>(write_operand(operand, row, output.chars + cursor));
         }
         output.offsets[output.begin + offset + 1] = cursor;
     }
@@ -3158,13 +3299,30 @@ auto merge_range_validity(
 
 }  // namespace
 
+namespace {
+
+/// Copy an evaluated range into its window of the output.
+void copy_text_window(const Column<std::string>& text, StringOutputSpan output) {
+    const auto* offsets = text.offsets_data();
+    const std::uint32_t first = offsets[0];
+    for (std::size_t row = 1; row <= output.count; ++row) {
+        output.offsets[output.begin + row] = output.char_base + (offsets[row] - first);
+    }
+    if (const std::size_t bytes = offsets[output.count] - first; bytes != 0) {
+        std::memcpy(output.chars + output.char_base, text.chars_data() + first, bytes);
+    }
+}
+
+}  // namespace
+
 auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                             const PredicateInput& input, std::optional<ExprType> inferred,
                             const ScalarRegistry* scalars, const ExecutionContext& exec,
                             const DirectFieldRangeWriter* fallback,
-                            std::atomic<bool>* direct_numeric_writer)
+                            std::atomic<bool>* direct_numeric_writer,
+                            const TextRangeEvaluator* text_fallback)
     -> std::expected<std::optional<ComputedColumn>, std::string> {
-    if (!route.has_plan() && fallback == nullptr) {
+    if (!route.has_plan() && fallback == nullptr && text_fallback == nullptr) {
         return std::optional<ComputedColumn>{};
     }
     // Nesting: a fused pipeline operator calls its update from a worker
@@ -3201,12 +3359,13 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
         exec.parallel_stats->parallel_fields.fetch_add(1, std::memory_order_relaxed);
     }
 
-    if (route.string.has_value()) {
+    if (route.string.has_value() || text_fallback != nullptr) {
         // The first pass supplies the byte prefix for each window and the dense
         // validity each writer must honour. Null rows deliberately contribute no
         // bytes, matching the reference evaluator's empty payload and avoiding
         // reads of their undefined source payloads.
         std::vector<std::optional<DirectStringWindow>> measured(morsels);
+        std::vector<std::string> errors(route.string.has_value() ? 0 : morsels);
         std::atomic<std::size_t> cursor{0};
         auto count_batch = pool.submit(threads, [&](std::size_t) {
             while (true) {
@@ -3214,11 +3373,33 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                 if (index >= morsels) {
                     return;
                 }
-                measured[index] =
-                    measure_direct_string(*route.string, expr, input, range_of(index), scalars);
+                if (route.string.has_value()) {
+                    measured[index] =
+                        measure_direct_string(*route.string, expr, input, range_of(index), scalars);
+                    continue;
+                }
+                auto piece = (*text_fallback)(range_of(index));
+                auto* text =
+                    piece.has_value() ? std::get_if<Column<std::string>>(&piece->column) : nullptr;
+                if (text == nullptr) {
+                    errors[index] = piece.has_value() ? "evaluate_field_windows: expected a String"
+                                                      : std::move(piece.error());
+                    continue;
+                }
+                DirectStringWindow window;
+                const auto* offsets = text->offsets_data();
+                window.bytes = offsets[text->size()] - offsets[0];
+                window.validity = std::move(piece->validity);
+                window.text = std::move(*text);
+                measured[index] = std::move(window);
             }
         });
         count_batch.wait();
+        for (std::size_t index = 0; index < errors.size(); ++index) {
+            if (!measured[index].has_value()) {
+                return std::unexpected(std::move(errors[index]));  // of the first rows
+            }
+        }
         std::vector<DirectStringWindow> windows;
         windows.reserve(morsels);
         for (auto& window : measured) {
@@ -3256,12 +3437,15 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                     return;
                 }
                 const auto range = range_of(index);
-                if (!write_direct_string(*route.string, range, windows[index],
-                                         StringOutputSpan{.offsets = offsets,
-                                                          .chars = strings.chars_data(),
-                                                          .begin = range.begin,
-                                                          .count = range.count,
-                                                          .char_base = char_prefix[index]})) {
+                const StringOutputSpan output{.offsets = offsets,
+                                              .chars = strings.chars_data(),
+                                              .begin = range.begin,
+                                              .count = range.count,
+                                              .char_base = char_prefix[index]};
+                if (windows[index].text.has_value()) {
+                    copy_text_window(*windows[index].text, output);
+                    windows[index].text.reset();
+                } else if (!write_direct_string(*route.string, range, windows[index], output)) {
                     write_failed.store(true, std::memory_order_relaxed);
                 }
             }

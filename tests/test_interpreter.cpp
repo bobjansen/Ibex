@@ -19,6 +19,7 @@
 #include <ibex/runtime/rng.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 #include <ibex/runtime/table_compare.hpp>
+#include <ibex/runtime/table_format.hpp>
 #include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
@@ -11048,6 +11049,156 @@ TEST_CASE("a case of text writes the same rows on one thread and on several",
                 CHECK(wrong == 0);
             }
         }
+    }
+}
+
+TEST_CASE("computed text is the same on one thread and on several", "[update][text][parallel]") {
+    constexpr std::size_t kRows = 4099;
+    using Text = std::optional<std::string>;
+    const auto s_of = [](std::size_t row) -> Text {
+        switch (row % 6) {
+            case 0:
+                return std::nullopt;
+            case 1:
+                return "";
+            case 2:
+                return " \u00a0a.b a.b\u3000";
+            default:
+                return "x" + std::to_string(row) + ".y";
+        }
+    };
+    const auto k_of = [](std::size_t row) -> std::optional<std::int64_t> {
+        constexpr std::array<std::int64_t, 10> edges{0,
+                                                     -1,
+                                                     9,
+                                                     10,
+                                                     -10,
+                                                     9999,
+                                                     10000,
+                                                     -99999,
+                                                     std::numeric_limits<std::int64_t>::min(),
+                                                     std::numeric_limits<std::int64_t>::max()};
+        return row % 11 == 10 ? std::nullopt : std::optional{edges[row % 11]};
+    };
+    // The first and last days whose year has four digits, and their neighbours.
+    constexpr std::array<std::int32_t, 6> days{0, -719528, -719529, 2932896, 2932897, 20814};
+    Column<std::string> s;
+    Column<std::int64_t> k;
+    Column<Date> d;
+    std::vector<bool> s_valid;
+    std::vector<bool> k_valid;
+    s.reserve(kRows);
+    k.reserve(kRows);
+    d.reserve(kRows);
+    s_valid.reserve(kRows);
+    k_valid.reserve(kRows);
+    for (std::size_t row = 0; row < kRows; ++row) {
+        s.push_back(s_of(row).value_or("under a null"));
+        s_valid.push_back(s_of(row).has_value());
+        k.push_back(k_of(row).value_or(7));
+        k_valid.push_back(k_of(row).has_value());
+        d.push_back(Date{days[row % days.size()]});
+    }
+    runtime::Table t;
+    t.add_column("s", std::move(s), s_valid);
+    t.add_column("k", std::move(k), k_valid);
+    t.add_column("d", std::move(d));
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    runtime::ScalarRegistry scalars;
+    scalars.emplace("dot", std::string{"\\."});
+
+    const auto k_text = [&](std::size_t row) -> Text {
+        const auto value = k_of(row);
+        return value.has_value() ? Text{std::to_string(*value)} : std::nullopt;
+    };
+    const auto replaced = [](std::string text, std::string_view find, std::string_view put,
+                             int limit) {
+        for (std::size_t at = 0; limit-- != 0 && (at = text.find(find, at)) != std::string::npos;
+             at += put.size()) {
+            text.replace(at, find.size(), put);
+        }
+        return text;
+    };
+    // What `make` returns for a value of `s`, and null for a null.
+    const auto of_s = [&](std::function<Text(std::string)> make) {
+        return [&s_of, make = std::move(make)](std::size_t row) -> Text {
+            const auto value = s_of(row);
+            return value.has_value() ? make(*value) : std::nullopt;
+        };
+    };
+    const std::vector<std::pair<std::string, std::function<Text(std::size_t)>>> cases{
+        {"String(k)", k_text},
+        {"`${s}-${k}|`",
+         [&](std::size_t row) -> Text {
+             return s_of(row) && k_text(row) ? Text{*s_of(row) + "-" + *k_text(row) + "|"}
+                                             : std::nullopt;
+         }},
+        {R"(`${coalesce(s, "none")}/${coalesce(String(k), "NA")}`)",
+         [&](std::size_t row) -> Text {
+             return s_of(row).value_or("none") + "/" + k_text(row).value_or("NA");
+         }},
+        {"`on ${d}`",
+         [&](std::size_t row) -> Text {
+             return "on " + runtime::format_date(Date{days[row % days.size()]});
+         }},
+        {"strip_chars(s)",
+         of_s([](std::string text) -> Text { return text.starts_with(' ') ? "a.b a.b" : text; })},
+        {R"(strip_chars_end(s, "y."))", of_s([](std::string text) -> Text {
+             return text.ends_with(".y") ? text.substr(0, text.size() - 2) : text;
+         })},
+        {R"(regex_replace(s, ^dot, "$$", -1))",
+         of_s([&](std::string text) -> Text { return replaced(std::move(text), ".", "$", -1); })},
+        {R"(regex_replace(s, "\\.", ".."))",
+         of_s([&](std::string text) -> Text { return replaced(std::move(text), ".", "..", 1); })},
+        {R"(regex_replace(s, "\\.", "_", 0))", of_s([](std::string text) -> Text { return text; })},
+        {R"(regex_replace(s, "(a)[.]b", "$1", 1))",
+         of_s([&](std::string text) -> Text { return replaced(std::move(text), "a.b", "a", 1); })},
+        {R"(regex_extract(s, "a|y", 0))", of_s([](std::string text) -> Text {
+             return text.empty() ? Text{} : text.starts_with(' ') ? "a" : "y";
+         })},
+        {R"(to_upper(regex_replace(s, "[0-9]+", "")))", of_s([](std::string text) -> Text {
+             return text.starts_with(' ') ? " \u00a0A.B A.B\u3000" : text.empty() ? "" : "X.Y";
+         })},
+    };
+    for (const auto& [text, expected] : cases) {
+        for (const std::string& source :
+             {"t[update { a = " + text + " }];", "t[update { a = " + text + ", b = k }];"}) {
+            auto ir = require_ir(source.c_str());
+            for (const std::size_t threads : {1U, 4U}) {
+                CAPTURE(source, threads);
+                runtime::ExecutionContext exec;
+                exec.parallel_threads = threads;
+                exec.parallel_grain = 256;
+                exec.parallel_min_rows = 0;
+                runtime::ParallelPipelineStats stats;
+                exec.parallel_stats = &stats;
+                auto out = runtime::interpret(*ir, registry, &scalars, nullptr, nullptr, exec);
+                REQUIRE(out.has_value());
+                CHECK((threads == 1 || stats.parallel_fields.load() > 0));
+                const auto* values = std::get_if<Column<std::string>>(out->find("a"));
+                REQUIRE(values != nullptr);
+                REQUIRE(values->size() == kRows);
+                const auto& validity = out->find_entry("a")->validity;
+                std::size_t wrong = 0;
+                for (std::size_t row = 0; row < kRows; ++row) {
+                    const bool known = !validity.has_value() || (*validity)[row];
+                    const Text got = known ? Text{std::string{(*values)[row]}} : std::nullopt;
+                    wrong += got == expected(row) ? 0 : 1;
+                }
+                CHECK(wrong == 0);
+            }
+        }
+    }
+    // An invalid pattern is an error on several threads as on one.
+    for (const std::size_t threads : {1U, 4U}) {
+        runtime::ExecutionContext exec;
+        exec.parallel_threads = threads;
+        exec.parallel_grain = 256;
+        exec.parallel_min_rows = 0;
+        auto ir = require_ir(R"(t[update { a = regex_replace(s, "(", "") }];)");
+        CHECK_FALSE(
+            runtime::interpret(*ir, registry, &scalars, nullptr, nullptr, exec).has_value());
     }
 }
 

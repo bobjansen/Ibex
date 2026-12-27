@@ -2306,8 +2306,7 @@ enum class FloatCleanMode : std::uint8_t {
     NullIfNotFinite,
 };
 
-[[nodiscard]] auto eval_cumsum_cumprod_column(const ir::CallExpr& call, const Table& input,
-                                              bool is_prod)
+[[nodiscard]] auto eval_running_column(const ir::CallExpr& call, const Table& input)
     -> std::expected<ComputedColumn, std::string>;
 [[nodiscard]] auto eval_fill_null(const ir::CallExpr& call, const Table& input)
     -> std::expected<FillResult, std::string>;

@@ -74,6 +74,8 @@ constexpr auto kCompletionBuiltins = std::to_array<std::string_view>({
     "columns",
     "corr_or_nan",
     "count",
+    "cummax",
+    "cummin",
     "cumprod",
     "cumsum",
     "ewma",

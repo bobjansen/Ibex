@@ -324,7 +324,8 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
         // `abs` and type-preserving columnar functions return their first
         // argument's type.
         if (call->callee == "abs" || call->callee == "cumsum" || call->callee == "cumprod" ||
-            call->callee == "lag" || call->callee == "lead" || call->callee == "rolling_sum" ||
+            call->callee == "cummax" || call->callee == "cummin" || call->callee == "lag" ||
+            call->callee == "lead" || call->callee == "rolling_sum" ||
             call->callee == "__ibex_rolling_sum_by" || call->callee == "__ibex_rolling_sum" ||
             call->callee == "rolling_min" || call->callee == "rolling_max" ||
             call->callee == "rolling_first" || call->callee == "rolling_last") {

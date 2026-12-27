@@ -74,6 +74,7 @@
 #include "polars_quantile.hpp"
 #include "polars_rolling.hpp"
 #include "row_reads.hpp"
+#include "running.hpp"
 #include "runtime_internal.hpp"
 #include "text_functions.hpp"
 
@@ -2305,15 +2306,12 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                                               const Table& input, std::size_t,
                                                               const ColumnEvalCtx& ctx)
                                                 -> std::expected<ComputedColumn, std::string> {
-                          return with_argument_column(
-                              call, input, ctx,
-                              [](const ir::CallExpr& direct, const Table& argument_table) {
-                                  return eval_cumsum_cumprod_column(direct, argument_table,
-                                                                    direct.callee == "cumprod");
-                              });
+                          return with_argument_column(call, input, ctx, eval_running_column);
                       }},
                   });
         m.emplace("cumprod", m.at("cumsum"));
+        m.emplace("cummax", m.at("cumsum"));
+        m.emplace("cummin", m.at("cumsum"));
 
         // fill_forward / fill_backward: genuinely ordered (LOCF / NOCB read
         // neighbouring rows), so they stay Transform-kind, column-only.
@@ -3280,7 +3278,8 @@ auto infer_decimal_type(const ir::Expr& expr, const Table& input, const ScalarRe
     if (const auto* call = std::get_if<ir::CallExpr>(&expr.node)) {
         if ((call->callee == "abs" || call->callee == "rolling_min" ||
              call->callee == "rolling_max" || call->callee == "rolling_first" ||
-             call->callee == "rolling_last") &&
+             call->callee == "rolling_last" || call->callee == "cummax" ||
+             call->callee == "cummin") &&
             !call->args.empty()) {
             return infer_decimal_type(*call->args[0], input, scalars);
         }
@@ -5061,7 +5060,7 @@ auto ordered_poison_rows(const ir::Expr& expr, const Table& input, RowRange rang
 }
 
 /// Rule P5 for an order-dependent call at the top of a field (`lag`, `lead`,
-/// `cumsum`, `cumprod`, `fill_forward`, `fill_backward`) over a transparent
+/// `cumsum` and its kin, `fill_forward`, `fill_backward`) over a transparent
 /// argument: its output rows that read a poisoned row become poisoned nulls.
 /// The argument is evaluated again with its poison, only when it reads some.
 auto apply_ordered_poison(const ir::Expr& expr, const Table& input, RowRange range,
@@ -5962,13 +5961,12 @@ auto eval_lag_lead_column(const ir::CallExpr& call, const Table& input, bool is_
     return result;
 }
 
-// Compute a cumulative sum or product column.
-// cumsum(col)[i] = col[0] + col[1] + ... + col[i]  (identity: 0 for sum, 1 for product)
-// cumprod(col)[i] = col[0] * col[1] * ... * col[i]
-// Only valid for numeric (Int / Float) columns.
-auto eval_cumsum_cumprod_column(const ir::CallExpr& call, const Table& input, bool is_prod)
+/// `cumsum`, `cumprod`, `cummax` and `cummin` of a column: each row's value
+/// reduces the rows up to it. A null row takes no part and stays null.
+auto eval_running_column(const ir::CallExpr& call, const Table& input)
     -> std::expected<ComputedColumn, std::string> {
-    const std::string fname = is_prod ? "cumprod" : "cumsum";
+    const std::string& fname = call.callee;
+    const Running kind = running_reduction(fname).value_or(Running::Sum);
     if (call.args.size() != 1) {
         return std::unexpected(fname + ": expected 1 argument");
     }
@@ -5976,35 +5974,31 @@ auto eval_cumsum_cumprod_column(const ir::CallExpr& call, const Table& input, bo
     if (!col_ref) {
         return std::unexpected(fname + ": argument must be a column name");
     }
-    const auto* src = input.find(col_ref->name);
-    if (!src) {
+    const auto* entry = input.find_entry(col_ref->name);
+    if (entry == nullptr) {
         return std::unexpected(fname + ": unknown column '" + col_ref->name + "'");
     }
-    std::size_t rows = input.rows();
-    if (const auto* decimal_col = std::get_if<Column<Decimal>>(src)) {
-        if (is_prod) {
+    const std::size_t rows = input.rows();
+    const ValidityBitmap* validity = entry->validity.has_value() ? &*entry->validity : nullptr;
+    const auto result_validity = [&] {
+        return validity != nullptr ? Nullness::fresh(ValidityBitmap(*validity))
+                                   : Nullness(std::nullopt);
+    };
+    const bool extreme = kind == Running::Max || kind == Running::Min;
+    if (const auto* decimal_col = std::get_if<Column<Decimal>>(entry->column.get());
+        decimal_col != nullptr && !extreme) {
+        if (kind == Running::Product) {
             return std::unexpected("cumprod: Decimal result precision and scale are not fixed");
         }
-        const DecimalType input_type = decimal_type_of(*decimal_col);
-        const DecimalType result_type = decimal::sum_result_type(input_type);
+        const DecimalType result_type = decimal::sum_result_type(decimal_type_of(*decimal_col));
         Column<Decimal> result = make_decimal_column(result_type);
         result.resize(rows);
-        const auto* entry = input.find_entry(col_ref->name);
-        const ValidityBitmap* source_validity =
-            entry != nullptr && entry->validity.has_value() ? &*entry->validity : nullptr;
-        std::optional<ValidityBitmap> result_validity;
-        if (source_validity != nullptr) {
-            result_validity.emplace(rows, true);
-        }
         Int128 sum = 0;
         const Decimal* values = decimal_col->data();
         Decimal* output = result.data();
         for (std::size_t i = 0; i < rows; ++i) {
-            if (source_validity != nullptr && !(*source_validity)[i]) {
+            if (validity != nullptr && !(*validity)[i]) {
                 output[i] = Decimal{};
-                if (result_validity.has_value()) {
-                    result_validity->set(i, false);
-                }
                 continue;
             }
             Int128 next = 0;
@@ -6019,41 +6013,54 @@ auto eval_cumsum_cumprod_column(const ir::CallExpr& call, const Table& input, bo
             output[i] = Decimal{sum};
         }
         return ComputedColumn{.column = ColumnValue{std::move(result)},
-                              .validity = Nullness::fresh(std::move(result_validity))};
+                              .validity = result_validity()};
     }
     return std::visit(
         [&](const auto& col) -> std::expected<ComputedColumn, std::string> {
             using ColT = std::decay_t<decltype(col)>;
             using T = ColT::value_type;
-            if constexpr (std::is_same_v<T, std::int64_t> || std::is_same_v<T, double>) {
+            constexpr bool kNumber = std::is_same_v<T, std::int64_t> || std::is_same_v<T, double>;
+            constexpr bool kOrdered = kNumber || std::is_same_v<T, Decimal> ||
+                                      std::is_same_v<T, Date> || std::is_same_v<T, Timestamp>;
+            if constexpr (kOrdered) {
                 // Both ends are hoisted out of the loop on purpose. A Column
                 // may hold adopted (Arrow) storage, so every `col[i]` and every
                 // `push_back` would otherwise re-test which storage is in use —
                 // two branches per row, against ~1 cycle of real work. Resolving
                 // the pointers once costs the same branch twice in total.
-                ColT result;
-                // Every slot is written below, so skip the value-initialising
-                // fill `resize` would do — that fill is a second full pass over
-                // the output, as expensive as the computation itself.
-                result.resize_for_overwrite(rows);
-                const auto in = value_reader(col);
-                T* out = result.data();
-                T acc = is_prod ? T{1} : T{0};
-                for (std::size_t i = 0; i < rows; ++i) {
-                    if (is_prod) {
-                        acc *= in[i];
+                const auto run = [&]<Running Kind> -> ComputedColumn {
+                    ColT result;
+                    result.set_meta(col.meta());
+                    // Every slot is written below, so skip the value-initialising
+                    // fill `resize` would do — that fill is a second full pass
+                    // over the output, as expensive as the computation itself.
+                    result.resize_for_overwrite(rows);
+                    const auto in = value_reader(col);
+                    const auto row_at = [](std::size_t i) { return i; };
+                    if (validity == nullptr) {
+                        run_reduction<Kind>(in, result.data(), rows, row_at,
+                                            [](std::size_t) { return true; });
                     } else {
-                        acc += in[i];
+                        run_reduction<Kind>(in, result.data(), rows, row_at,
+                                            [&](std::size_t i) { return (*validity)[i]; });
                     }
-                    out[i] = acc;
+                    return ComputedColumn{.column = ColumnValue{std::move(result)},
+                                          .validity = result_validity()};
+                };
+                if (extreme) {
+                    return kind == Running::Max ? run.template operator()<Running::Max>()
+                                                : run.template operator()<Running::Min>();
                 }
-                return ComputedColumn{.column = ColumnValue{std::move(result)},
-                                      .validity = std::nullopt};
-            } else {
-                return std::unexpected(fname + ": column must be numeric (Int or Float)");
+                if constexpr (kNumber) {
+                    return kind == Running::Sum ? run.template operator()<Running::Sum>()
+                                                : run.template operator()<Running::Product>();
+                }
             }
+            return std::unexpected(
+                fname + (extreme ? ": column must be a number, a Decimal, a Date or a Timestamp"
+                                 : ": column must be numeric (Int or Float)"));
         },
-        *src);
+        *entry->column);
 }
 
 // ─── Null-fill functions ──────────────────────────────────────────────────────

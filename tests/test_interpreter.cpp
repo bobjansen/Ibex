@@ -3824,6 +3824,95 @@ TEST_CASE("cumsum on TimeFrame works without window clause") {
     REQUIRE((*cs)[2] == 60);
 }
 
+TEST_CASE("running reductions skip nulls and keep them", "[update][ordered]") {
+    using Doubles = std::vector<std::optional<double>>;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<bool> valid{true, true, false, true, true, true, false, true};
+    runtime::Table table;
+    table.add_column("g", Column<std::int64_t>{1, 2, 1, 2, 1, 2, 2, 1});
+    table.add_column("i", Column<std::int64_t>{3, -5, 100, -7, 4, 2, 100, 1}, valid);
+    table.add_column("x", Column<double>{nan, 2, 100, 1.5, 3, nan, 100, 2}, valid);
+    table.add_column(
+        "d",
+        Column<Date>{Date{3}, Date{5}, Date{100}, Date{4}, Date{1}, Date{9}, Date{100}, Date{2}},
+        valid);
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    const auto check = [&](const std::string& code, const Doubles& expected) {
+        CAPTURE(code);
+        for (const std::size_t threads : {std::size_t{1}, std::size_t{3}}) {
+            runtime::ExecutionContext exec;
+            exec.parallel_threads = threads;
+            exec.parallel_min_rows = 0;
+            auto ir = require_ir(code.c_str());
+            const auto out = runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, exec);
+            REQUIRE(out.has_value());
+            const auto* entry = out->find_entry("r");
+            for (std::size_t row = 0; row < expected.size(); ++row) {
+                CAPTURE(row);
+                REQUIRE(runtime::is_null(*entry, row) == !expected[row].has_value());
+                if (!expected[row].has_value()) {
+                    continue;
+                }
+                const double value = std::visit(
+                    [&](const auto& column) -> double {
+                        using T = std::decay_t<decltype(column)>::value_type;
+                        if constexpr (std::is_same_v<T, Date>) {
+                            return column[row].days;
+                        } else if constexpr (std::is_arithmetic_v<T>) {
+                            return static_cast<double>(column[row]);
+                        } else {
+                            return -1;
+                        }
+                    },
+                    *entry->column);
+                CHECK((std::isnan(*expected[row]) ? std::isnan(value) : value == *expected[row]));
+            }
+        }
+    };
+    const auto no = std::nullopt;
+    check("t[update { r = cumsum(i) }];", Doubles{3, -2, no, -9, -5, -3, no, -2});
+    check("t[update { r = cumprod(i) }];", Doubles{3, -15, no, 105, 420, 840, no, 840});
+    check("t[update { r = cummax(i) }];", Doubles{3, 3, no, 3, 4, 4, no, 4});
+    check("t[update { r = cummin(i) }];", Doubles{3, -5, no, -7, -7, -7, no, -7});
+    // As in max() and min(), NaN counts only while there is nothing else.
+    check("t[update { r = cummax(x) }];", Doubles{nan, 2, no, 2, 3, 3, no, 3});
+    check("t[update { r = cummin(x) }];", Doubles{nan, 2, no, 1.5, 1.5, 1.5, no, 1.5});
+    check("t[update { r = cummax(d) }];", Doubles{3, 5, no, 5, 5, 9, no, 9});
+
+    check("t[update { r = cumsum(i) }, by g];", Doubles{3, -5, no, -12, 7, -10, no, 8});
+    check("t[update { r = cumprod(i) }, by g];", Doubles{3, -5, no, 35, 12, 70, no, 12});
+    check("t[update { r = cummax(i) }, by g];", Doubles{3, -5, no, -5, 4, 2, no, 4});
+    check("t[update { r = cummin(i) }, by g];", Doubles{3, -5, no, -7, 3, -7, no, 1});
+    check("t[update { r = cummax(x) }, by g];", Doubles{nan, 2, no, 2, 3, 2, no, 3});
+    check("t[update { r = cummin(d) }, by g];", Doubles{3, 5, no, 4, 1, 4, no, 1});
+    check("t[update { r = i - cummin(i) }, by g];", Doubles{0, 0, no, 0, 1, 9, no, 0});
+}
+
+TEST_CASE("cummax and cummin keep a column's type and refuse text", "[update][ordered]") {
+    runtime::Table table;
+    Column<Decimal> price{Decimal{250}, Decimal{100}, Decimal{300}};
+    price.set_meta(
+        ColumnMeta{.zone = std::nullopt, .decimal = DecimalType{.precision = 9, .scale = 2}});
+    table.add_column("p", std::move(price));
+    table.add_column("s", Column<std::string>{"a", "b", "c"});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    auto ir = require_ir("t[update { hi = cummax(p), lo = cummin(p) }];");
+    const auto out = runtime::interpret(*ir, registry);
+    REQUIRE(out.has_value());
+    const auto& high = std::get<Column<Decimal>>(*out->find("hi"));
+    const auto& low = std::get<Column<Decimal>>(*out->find("lo"));
+    CHECK(high.meta() == std::get<Column<Decimal>>(*table.find("p")).meta());
+    CHECK(high[1].units == Int128{250});
+    CHECK(low[2].units == Int128{100});
+
+    auto bad = require_ir("t[update { r = cummax(s) }];");
+    const auto refused = runtime::interpret(*bad, registry);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().contains("a Date or a Timestamp"));
+}
+
 TEST_CASE("cumsum on non-numeric column returns error") {
     runtime::Table table;
     table.add_column("val", Column<std::string>{"a", "b", "c"});
@@ -13638,9 +13727,12 @@ TEST_CASE("grouped ordered kernels match a naive per-group reference over adopte
         for (std::size_t k = 0; k < rows.size(); ++k) {
             const auto row = rows[k];
             INFO("group " << group << " row " << row);
-            // cumsum adds the stored value whether or not the cell is null.
-            sum += value(row);
-            CHECK(col("cs")[row] == sum);
+            // A null takes no part in the running sum, and stays null.
+            if (valid_at(row)) {
+                sum += value(row);
+                CHECK(col("cs")[row] == sum);
+            }
+            CHECK(runtime::is_null(*out->find_entry("cs"), row) == !valid_at(row));
             if (valid_at(row)) {
                 carry = value(row);
                 have = true;
@@ -13773,8 +13865,10 @@ TEST_CASE("grouped ordered fixed-width kernels own state per CSR group",
     };
     CHECK(values("l") == std::vector<std::int64_t>{0, 1, 0, 0, 0});
     CHECK(values("n") == std::vector<std::int64_t>{0, 3, 0, 5, 0});
-    CHECK(values("cs") == std::vector<std::int64_t>{1, 1, 4, 0, 5});
-    CHECK(values("cp") == std::vector<std::int64_t>{1, 0, 0, 0, 0});
+    CHECK(values("cs") == std::vector<std::int64_t>{1, 0, 4, 0, 5});
+    CHECK(values("cp") == std::vector<std::int64_t>{1, 0, 3, 0, 5});
+    CHECK(runtime::is_null(*out->find_entry("cs"), 1));
+    CHECK(runtime::is_null(*out->find_entry("cp"), 3));
     CHECK(values("ff") == std::vector<std::int64_t>{1, 1, 3, 0, 5});
     CHECK(values("fb") == std::vector<std::int64_t>{1, 3, 3, 5, 5});
     const auto* lag = out->find_entry("l");

@@ -405,6 +405,56 @@ ibex_file_tbl <- function(session, plugin, declaration, call, display_name, fall
     )
 }
 
+# An `ibex_tbl` is a list of fields, and a table may have a column called
+# `schema` or `source`. So the operators have two sets of methods. R looks for a
+# method where the call is before it looks at the registered ones: code in this
+# package finds the four below and reads fields, and everyone else gets the
+# `ibex_column` functions that NAMESPACE registers.
+`$.ibex_tbl` <- function(x, name) .subset2(x, name)
+
+`[[.ibex_tbl` <- function(x, i, ...) .subset2(x, i, ...)
+
+`$<-.ibex_tbl` <- function(x, name, value) {
+    class <- oldClass(x)
+    x <- unclass(x)
+    x[[name]] <- value
+    structure(x, class = class)
+}
+
+`[[<-.ibex_tbl` <- `$<-.ibex_tbl`
+
+ibex_column <- function(x, name) {
+    if (name %in% names(x)) return(collect(x)[[name]])
+    # As a tibble does.
+    rlang::warn(paste0("Unknown column: `", name, "`."))
+    NULL
+}
+
+ibex_column2 <- function(x, i, ...) {
+    if (...length()) {
+        rlang::abort("An ibex_tbl has no rows to index until you collect() it.")
+    }
+    if (length(i) != 1L || is.na(i) || !(is.character(i) || is.numeric(i))) {
+        rlang::abort("`[[` on an ibex_tbl takes one column name or position.")
+    }
+    if (is.character(i)) return(ibex_column(x, i))
+    if (!i %in% seq_along(names(x))) {
+        rlang::abort(paste0("There is no column ", i, ": `[[` takes one column of the ", length(names(x)), "."))
+    }
+    collect(x)[[i]]
+}
+
+ibex_column_assign <- function(x, name, value) {
+    rlang::abort("A column of an ibex_tbl cannot be assigned to. Use mutate(), or collect() first.")
+}
+
+as.list.ibex_tbl <- function(x, ...) as.list(collect(x))
+
+str.ibex_tbl <- function(object, ...) {
+    print(object)
+    invisible(NULL)
+}
+
 names.ibex_tbl <- function(x) x$schema$names
 
 tbl_vars.ibex_tbl <- function(x) names(x)

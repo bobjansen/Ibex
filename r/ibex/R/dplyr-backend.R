@@ -1401,6 +1401,32 @@ ibex_times_to_numbers <- function(values, state, expr) {
     })
 }
 
+# The value of a call that uses no column, such as `as.Date("2026-01-10")`, which
+# is the same for every row, so that R can evaluate it here. NULL if it might not
+# be: where in doubt, dplyr evaluates it.
+ibex_evaluate_constant <- function(expr, env, x, state) {
+    columns <- c(x$schema$names, state$created)
+    looks_up <- c(".data", ".env", "get", "get0", "mget", "dynGet", "exists", "eval", "evalq", "eval_tidy",
+                  "with", "parent.frame", "environment", "sys.function", "sys.call")
+    texts <- function(e) {
+        if (is.character(e)) return(e)
+        if (is.call(e)) unlist(lapply(as.list(e), texts))
+    }
+    if (any(all.names(expr) %in% looks_up) || any(c(all.vars(expr), texts(expr)) %in% columns)) return(NULL)
+
+    # dplyr draws a random number for every group, and a fallback would draw again.
+    global <- globalenv()
+    seed <- global[[".Random.seed"]]
+    # A warning is for the user to see, which it is when dplyr evaluates the call.
+    value <- tryCatch(rlang::eval_bare(expr, env), error = function(e) NULL, warning = function(w) NULL)
+    if (!identical(seed, global[[".Random.seed"]])) {
+        if (is.null(seed)) rm(".Random.seed", envir = global) else assign(".Random.seed", seed, envir = global)
+        return(NULL)
+    }
+    if (length(value) != 1L || !is.atomic(value)) return(NULL)
+    tryCatch(ibex_capture_scalar(state, unname(value), expr), ibex_unsupported = function(e) NULL)
+}
+
 # A branch of a conditional, with a missing literal as a null. Only a typed one,
 # such as NA_character_, says something about the type of the result.
 ibex_translate_branch <- function(arg, translate, state) {
@@ -2119,6 +2145,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
 
     identity <- ibex_call_identity(head, quo_env)
+    if (is.null(identity) || identity == "base::as.Date") {
+        constant <- ibex_evaluate_constant(expr, quo_env, x, state)
+        if (!is.null(constant)) return(constant)
+    }
     if (is.null(identity)) ibex_unsupported("Call is not in the Ibex translation registry or its R binding is masked.", expr)
     args <- as.list(expr)[-1]
     arg_names <- names(args) %||% rep("", length(args))

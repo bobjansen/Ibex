@@ -10943,6 +10943,137 @@ TEST_CASE("temporal parts write parallel fixed-width windows", "[update][paralle
     CHECK(stats.parallel_fields.load() > 0);
 }
 
+TEST_CASE("a case of text writes the same rows on one thread and on several",
+          "[update][case][parallel]") {
+    constexpr std::size_t kRows = 4099;
+    const std::string long_text = "a label that is longer than sixteen bytes";
+    const auto x_of = [](std::size_t row) {
+        return row % 11 == 0 ? std::nan("") : static_cast<double>(row % 10);
+    };
+    const auto x_known = [](std::size_t row) { return row % 7 != 0; };
+    const auto s_of = [&](std::size_t row) -> std::string {
+        return row % 5 == 0 ? "" : row % 5 == 1 ? long_text : "s" + std::to_string(row);
+    };
+    const auto s_known = [](std::size_t row) { return row % 13 != 0; };
+    Column<double> x;
+    Column<std::string> s;
+    Column<std::string> n;
+    std::vector<bool> x_valid;
+    std::vector<bool> s_valid;
+    x.reserve(kRows);
+    s.reserve(kRows);
+    x_valid.reserve(kRows);
+    s_valid.reserve(kRows);
+    for (std::size_t row = 0; row < kRows; ++row) {
+        x.push_back(x_of(row));
+        x_valid.push_back(x_known(row));
+        s.push_back(s_of(row));
+        s_valid.push_back(s_known(row));
+        n.push_back(s_known(row) && s_of(row).empty() ? "3" : "not a number");
+    }
+    runtime::Table t;
+    t.add_column("x", std::move(x), x_valid);
+    t.add_column("s", std::move(s), s_valid);
+    t.add_column("n", std::move(n));
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    runtime::ScalarRegistry scalars;
+    scalars.emplace("cut", 4.0);
+    scalars.emplace("label", std::string{"bound"});
+
+    using Text = std::optional<std::string>;
+    // `x` with its NaNs as nulls, and whether it is above `cut`.
+    const auto clean = [&](std::size_t row) -> std::optional<double> {
+        return x_known(row) && !std::isnan(x_of(row)) ? std::optional{x_of(row)} : std::nullopt;
+    };
+    const auto above = [&](std::size_t row, double cut) {
+        const auto value = clean(row);
+        return value.has_value() && *value > cut;
+    };
+    const auto s_text = [&](std::size_t row) -> Text {
+        return s_known(row) ? Text{s_of(row)} : std::nullopt;
+    };
+    const std::vector<std::pair<std::string, std::function<Text(std::size_t)>>> cases{
+        {R"(case { null_if_nan(x) > ^cut => ^label, null_if_nan(x) > 1.0 => "mid", else => "" })",
+         [&](std::size_t row) -> Text {
+             return above(row, 4.0) ? "bound" : above(row, 1.0) ? "mid" : "";
+         }},
+        {R"(case { (null_if_nan(x) > 4.0) is null => null, null_if_nan(x) > 4.0 => "a", else => "b" })",
+         [&](std::size_t row) -> Text {
+             return !clean(row).has_value() ? Text{} : above(row, 4.0) ? "a" : "b";
+         }},
+        {R"(case { null_if_nan(x) > 4.0 => s, else => "none" })",
+         [&](std::size_t row) -> Text { return above(row, 4.0) ? s_text(row) : "none"; }},
+        {R"(case { is_nan(x) => "a label that is longer than sixteen bytes", else => case { s == "" => "empty", else => s } })",
+         [&](std::size_t row) -> Text {
+             return x_known(row) && std::isnan(x_of(row)) ? long_text
+                    : s_known(row) && s_of(row).empty()   ? "empty"
+                                                          : s_text(row);
+         }},
+        {R"(case { !(null_if_nan(x) > 4.0) => "low", else => "other" })",
+         [&](std::size_t row) -> Text {
+             return clean(row).has_value() && !above(row, 4.0) ? "low" : "other";
+         }},
+        // The conversion fails on every row but those the first arm takes, so the
+        // general evaluator has to run it, on the others only.
+        {R"(case { s is null || s != "" => "text", Int64(n) > 2 => "3", else => "" })",
+         [&](std::size_t row) -> Text {
+             return !s_known(row) || !s_of(row).empty() ? "text" : "3";
+         }},
+    };
+    for (const auto& [text, expected] : cases) {
+        CAPTURE(text);
+        // Alone, and beside another field, which takes another route at one thread.
+        for (const std::string& source :
+             {"t[update { a = " + text + " }];", "t[update { a = " + text + ", b = x + 1.0 }];"}) {
+            auto ir = require_ir(source.c_str());
+            for (const std::size_t threads : {1U, 4U}) {
+                CAPTURE(source, threads);
+                runtime::ExecutionContext exec;
+                exec.parallel_threads = threads;
+                exec.parallel_grain = 256;
+                exec.parallel_min_rows = 0;
+                auto out = runtime::interpret(*ir, registry, &scalars, nullptr, nullptr, exec);
+                REQUIRE(out.has_value());
+                const auto* values = std::get_if<Column<std::string>>(out->find("a"));
+                REQUIRE(values != nullptr);
+                REQUIRE(values->size() == kRows);
+                const auto& validity = out->find_entry("a")->validity;
+                std::size_t wrong = 0;
+                for (std::size_t row = 0; row < kRows; ++row) {
+                    const bool known = !validity.has_value() || (*validity)[row];
+                    const Text got = known ? Text{std::string{(*values)[row]}} : std::nullopt;
+                    wrong += got == expected(row) ? 0 : 1;
+                }
+                CHECK(wrong == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("a case of text splits across threads", "[update][case][parallel]") {
+    runtime::Table t;
+    Column<double> x;
+    x.resize(4096);
+    t.add_column("x", std::move(x));
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    for (const char* source :
+         {R"(t[update { a = case { null_if_nan(x) > 1.0 => "hi", else => "lo" } }];)",
+          R"(t[update { a = case { (null_if_nan(x) > 1.0) is null => null, else => "lo" } }];)"}) {
+        auto ir = require_ir(source);
+        runtime::ParallelPipelineStats stats;
+        runtime::ExecutionContext exec;
+        exec.parallel_threads = 4;
+        exec.parallel_grain = 256;
+        exec.parallel_min_rows = 0;
+        exec.parallel_stats = &stats;
+        REQUIRE(runtime::interpret(*ir, registry, nullptr, nullptr, nullptr, exec).has_value());
+        CHECK(stats.parallel_fields.load() == 1);
+        CHECK(stats.chunk_direct_updates.load() == 1);
+    }
+}
+
 TEST_CASE("categorical byte lengths write parallel fixed-width windows", "[update][parallel]") {
     constexpr std::size_t kRows = 4096;
     const std::vector<std::string> dictionary{"é", "日本", "plain"};

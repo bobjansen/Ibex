@@ -221,13 +221,29 @@ struct DirectStringOperand {
 };
 
 struct DirectStringPlan {
-    enum class Kind : std::uint8_t { Interpolation, Substring };
+    enum class Kind : std::uint8_t { Interpolation, Substring, Case };
+
+    /// The text a `case` gives the rows that take one arm.
+    struct CaseArm {
+        DirectStringOperand text{};
+        const ValidityBitmap* validity = nullptr;  // of a column with nulls
+        bool null = false;
+    };
 
     Kind kind = Kind::Interpolation;
     std::vector<DirectStringOperand> operands;
     DirectStringOperand substring_source;
     std::int64_t substring_start = 0;
     std::optional<std::int64_t> substring_length;
+    std::vector<const ir::Expr*> conditions;
+    std::vector<CaseArm> arms;  // one per condition, then the else arm
+};
+
+/// What the first pass over a range of a string plan finds out for the second.
+struct DirectStringWindow {
+    std::optional<ValidityBitmap> validity;  // dense in the range
+    std::uint32_t bytes = 0;
+    ibex::detail::NoInitVector<std::uint8_t> arm_of;  // Case: the arm each row takes
 };
 
 /// Classify and write the simple binary numeric family shared by the ChunkView
@@ -318,17 +334,25 @@ struct DirectStringPlan {
 [[nodiscard]] auto make_direct_string_plan(const ir::Expr& expr, const PredicateInput& input,
                                            const ScalarRegistry* scalars)
     -> std::optional<DirectStringPlan>;
-/// Count the byte window and write it after the caller has assigned its
-/// prefix-summed `StringOutputSpan`. `validity`, when present, is dense in
-/// `range`; invalid rows remain empty and are never read.
-[[nodiscard]] auto direct_string_bytes(const DirectStringPlan& plan,
-                                       ::ibex::runtime::RowRange range,
-                                       const ValidityBitmap* validity)
-    -> std::optional<std::uint32_t>;
+/// Measure the byte window of a range, and write it after the caller has assigned
+/// its prefix-summed `StringOutputSpan`. Null rows remain empty and are never
+/// read. Nullopt when the output is too long for its offsets, or when a condition
+/// of a `case` cannot be evaluated here.
+[[nodiscard]] auto measure_direct_string(const DirectStringPlan& plan, const ir::Expr& expr,
+                                         const PredicateInput& input,
+                                         ::ibex::runtime::RowRange range,
+                                         const ScalarRegistry* scalars)
+    -> std::optional<DirectStringWindow>;
 [[nodiscard]] auto write_direct_string(const DirectStringPlan& plan,
                                        ::ibex::runtime::RowRange range,
-                                       const ValidityBitmap* validity, StringOutputSpan output)
+                                       const DirectStringWindow& window, StringOutputSpan output)
     -> bool;
+/// Both passes over one range, on this thread.
+[[nodiscard]] auto evaluate_direct_string(const DirectStringPlan& plan, const ir::Expr& expr,
+                                          const PredicateInput& input,
+                                          ::ibex::runtime::RowRange range,
+                                          const ScalarRegistry* scalars)
+    -> std::optional<ComputedColumn>;
 
 /// The direct-plan vocabulary for one field, resolved once. At most one member
 /// is engaged; `plan_direct_field` picks in the order the writers below

@@ -18,6 +18,7 @@
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -846,6 +847,10 @@ auto try_coalesce_update(const Chunk& input, const std::vector<ir::FieldSpec>& f
         *type_source->column);
 }
 
+/// The arms of a text case are bytes per row, and its short labels fixed copies.
+constexpr std::size_t kMaxCaseArms = 256;
+constexpr std::size_t kShortText = 16;
+
 struct DirectCaseValue {
     const ColumnEntry* column = nullptr;
     const ir::Literal* literal = nullptr;
@@ -880,6 +885,22 @@ struct DirectCasePlan {
     }
 };
 
+/// Whether `null_if_nan` is an operand somewhere in a condition.
+auto compares_nan_as_null(const ir::Expr& expr) -> bool {
+    if (const auto* compare = std::get_if<ir::CompareExpr>(&expr.node)) {
+        return compares_nan_as_null(*compare->left) || compares_nan_as_null(*compare->right);
+    }
+    if (const auto* logical = std::get_if<ir::LogicalExpr>(&expr.node)) {
+        return compares_nan_as_null(*logical->left) ||
+               (logical->right != nullptr && compares_nan_as_null(*logical->right));
+    }
+    if (const auto* missing = std::get_if<ir::IsNullExpr>(&expr.node)) {
+        return compares_nan_as_null(*missing->operand);
+    }
+    const auto* call = std::get_if<ir::CallExpr>(&expr.node);
+    return call != nullptr && call->callee == "null_if_nan";
+}
+
 /// Validate and prepare raw CASE arms once. Representation-specific writers
 /// share this 3VL selection plan but keep their own output ownership contract.
 auto make_direct_case_plan(const ChunkView& view, const ir::CallExpr& call,
@@ -888,21 +909,8 @@ auto make_direct_case_plan(const ChunkView& view, const ir::CallExpr& call,
         !call.named_args.empty()) {
         return std::nullopt;
     }
-    const auto source = predicate_input(view);
     DirectCasePlan plan;
-    plan.conditions.reserve((call.args.size() - 1) / 2);
-    for (std::size_t index = 0; index + 1 < call.args.size(); index += 2) {
-        // Direct kernels run without externs: a condition that calls one fails
-        // here and the case takes the general path, which has them.
-        auto mask = compute_mask(*call.args[index], source, scalars,
-                                 ::ibex::runtime::RowRange::whole(view.rows()), nullptr);
-        if (!mask.has_value()) {
-            return std::nullopt;
-        }
-        plan.conditions.push_back(std::move(*mask));
-    }
-
-    plan.values.reserve(plan.conditions.size() + 1);
+    plan.values.reserve((call.args.size() + 1) / 2);
     const auto add_value = [&](const ir::Expr& expr) -> bool {
         if (const auto* ref = std::get_if<ir::ColumnRef>(&expr.node)) {
             if (ref->lexical) {
@@ -946,6 +954,30 @@ auto make_direct_case_plan(const ChunkView& view, const ir::CallExpr& call,
     if (!add_value(*call.args.back()) ||
         (plan.type_column == nullptr && !plan.literal_type.has_value())) {
         return std::nullopt;
+    }
+
+    // `try_numeric_case` blends the arms of these many times faster than
+    // `write_fixed_width_case` picks them row by row.
+    const bool numeric = std::holds_alternative<Column<double>>(plan.type_source()) ||
+                         std::holds_alternative<Column<std::int64_t>>(plan.type_source());
+    for (std::size_t index = 0; numeric && index + 1 < call.args.size(); index += 2) {
+        if (compares_nan_as_null(*call.args[index])) {
+            return std::nullopt;
+        }
+    }
+
+    // Last, for they cost a pass over the rows each.
+    const auto source = predicate_input(view);
+    plan.conditions.reserve((call.args.size() - 1) / 2);
+    for (std::size_t index = 0; index + 1 < call.args.size(); index += 2) {
+        // Direct kernels run without externs: a condition that calls one fails
+        // here and the case takes the general path, which has them.
+        auto mask = compute_mask(*call.args[index], source, scalars,
+                                 ::ibex::runtime::RowRange::whole(view.rows()), nullptr);
+        if (!mask.has_value()) {
+            return std::nullopt;
+        }
+        plan.conditions.push_back(std::move(*mask));
     }
     return plan;
 }
@@ -1009,153 +1041,184 @@ auto write_fixed_width_case(const Chunk& input, const ir::FieldSpec& field,
         plan.type_source());
 }
 
-auto write_string_case(const Chunk& input, const ir::FieldSpec& field, const DirectCasePlan& plan)
-    -> std::optional<Chunk> {
-    const ChunkView view(input);
-    if (!std::holds_alternative<Column<std::string>>(plan.type_source())) {
-        return std::nullopt;
-    }
-
-    std::vector<std::optional<std::string_view>> literals;
-    literals.reserve(plan.values.size());
-    for (const auto& value : plan.values) {
-        if (value.literal != nullptr) {
-            const auto literal = direct_literal_value<std::string_view>(*value.literal);
-            if (!literal.has_value()) {
-                return std::nullopt;
-            }
-            literals.push_back(literal);
-        } else {
-            literals.emplace_back(std::nullopt);
+/// Give the rows of `mask` that hold to `arm`. Called from the last arm to the
+/// first, so that the first condition to hold decides.
+void take_case_arm(const Mask& mask, std::size_t arm, std::span<std::uint8_t> arm_of) {
+    const auto code = static_cast<std::uint8_t>(arm);
+    const std::uint8_t* holds = mask.value.data();
+    std::uint8_t* out = arm_of.data();
+    const std::size_t rows = arm_of.size();
+    if (mask.valid.has_value()) {
+        const std::uint8_t* known = mask.valid->data();
+        for (std::size_t row = 0; row < rows; ++row) {
+            out[row] = (holds[row] != 0) && (known[row] != 0) ? code : out[row];
+        }
+    } else {
+        for (std::size_t row = 0; row < rows; ++row) {
+            out[row] = holds[row] != 0 ? code : out[row];
         }
     }
-    const auto selected_value = [&](std::size_t row) -> std::optional<std::string_view> {
-        const std::size_t selected = plan.selected_arm(row);
-        const auto& value = plan.values[selected];
-        if (value.null) {
-            return std::nullopt;
-        }
-        if (value.literal != nullptr) {
-            return literals[selected];
-        }
-        const auto* column = std::get_if<Column<std::string>>(value.column->column.get());
-        if (column == nullptr ||
-            (value.column->validity.has_value() && !(*value.column->validity)[row])) {
-            return std::nullopt;
-        }
-        return (*column)[row];
-    };
-
-    std::size_t total_chars = 0;
-    for (std::size_t row = 0; row < view.rows(); ++row) {
-        const auto value = selected_value(row);
-        if (value.has_value()) {
-            if (value->size() > std::numeric_limits<std::uint32_t>::max() - total_chars) {
-                return std::nullopt;
-            }
-            total_chars += value->size();
-        }
-    }
-    Column<std::string> output;
-    output.resize_for_gather(view.rows(), static_cast<std::uint32_t>(total_chars));
-    auto* offsets = output.offsets_data();
-    auto* chars = output.chars_data();
-    offsets[0] = 0;
-    std::uint32_t cursor = 0;
-    ValidityBitmap validity(view.rows(), true);
-    bool any_invalid = false;
-    for (std::size_t row = 0; row < view.rows(); ++row) {
-        const auto value = selected_value(row);
-        if (value.has_value()) {
-            if (!value->empty()) {
-                std::memcpy(chars + cursor, value->data(), value->size());
-            }
-            cursor += static_cast<std::uint32_t>(value->size());
-        } else {
-            validity.set(row, false);
-            any_invalid = true;
-        }
-        offsets[row + 1] = cursor;
-    }
-    return write_direct_update(
-        input, field.alias, std::make_shared<ColumnValue>(std::move(output)),
-        any_invalid ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt);
 }
 
-auto write_categorical_case(const Chunk& input, const ir::FieldSpec& field,
-                            const DirectCasePlan& plan) -> std::optional<Chunk> {
-    const ChunkView view(input);
-    if (!std::holds_alternative<Column<Categorical>>(plan.type_source())) {
+auto direct_string_value(const DirectStringOperand& operand, std::size_t row) -> std::string_view {
+    if (operand.column.has_value()) {
+        const auto begin = operand.column->offsets[row];
+        return {operand.column->chars + begin, operand.column->row_len(row)};
+    }
+    if (operand.categorical.dictionary != nullptr) {
+        return operand.categorical.value(row);
+    }
+    return operand.literal;
+}
+
+auto is_constant(const DirectStringPlan::CaseArm& arm) -> bool {
+    return !arm.text.column.has_value() && arm.text.categorical.dictionary == nullptr;
+}
+
+/// The nulls and the bytes of a `case` whose arms are chosen. False when its
+/// text is too long for the offsets.
+auto measure_case_window(const DirectStringPlan& plan, ::ibex::runtime::RowRange range,
+                         DirectStringWindow& window) -> bool {
+    std::array<std::size_t, kMaxCaseArms> rows_of{};
+    for (const std::uint8_t arm : window.arm_of) {
+        ++rows_of[arm];
+    }
+    std::size_t total = 0;
+    bool nulls = false;
+    bool columns = false;
+    for (std::size_t arm = 0; arm < plan.arms.size(); ++arm) {
+        const auto& taken = plan.arms[arm];
+        if (rows_of[arm] == 0) {
+            continue;
+        }
+        nulls = nulls || taken.null || taken.validity != nullptr;
+        if (is_constant(taken)) {
+            total += taken.null ? 0 : rows_of[arm] * taken.text.literal.size();
+        } else {
+            columns = true;
+        }
+    }
+    if (nulls || columns) {
+        ValidityBitmap validity(nulls ? range.count : 0, true);
+        bool any_null = false;
+        for (std::size_t offset = 0; offset < range.count; ++offset) {
+            const auto& taken = plan.arms[window.arm_of[offset]];
+            const std::size_t row = range.begin + offset;
+            if (taken.null || (taken.validity != nullptr && !(*taken.validity)[row])) {
+                validity.set(offset, false);
+                any_null = true;
+            } else if (!is_constant(taken)) {
+                total += direct_string_value(taken.text, row).size();
+            }
+        }
+        if (any_null) {
+            window.validity = std::move(validity);
+        }
+    }
+    if (total > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    window.bytes = static_cast<std::uint32_t>(total);
+    return true;
+}
+
+void write_case_window(const DirectStringPlan& plan, ::ibex::runtime::RowRange range,
+                       const DirectStringWindow& window, StringOutputSpan output) {
+    std::uint32_t cursor = output.char_base;
+    std::size_t offset = 0;
+    const bool short_constants = std::ranges::all_of(plan.arms, [](const auto& arm) {
+        return is_constant(arm) && arm.text.literal.size() <= kShortText;
+    });
+    if (short_constants) {
+        // Labels, as most are: a copy of a fixed length is one load and store. It
+        // writes past the label, so the window's last rows are left to the loop
+        // below, whose copies end where the text does.
+        std::array<std::array<char, kShortText>, kMaxCaseArms> labels{};
+        std::array<std::uint32_t, kMaxCaseArms> lengths{};
+        for (std::size_t arm = 0; arm < plan.arms.size(); ++arm) {
+            const auto label = plan.arms[arm].text.literal;
+            std::ranges::copy(label, labels[arm].begin());
+            lengths[arm] = plan.arms[arm].null ? 0 : static_cast<std::uint32_t>(label.size());
+        }
+        const std::size_t end = std::size_t{output.char_base} + window.bytes;
+        for (; offset < range.count && cursor + kShortText <= end; ++offset) {
+            const std::uint8_t arm = window.arm_of[offset];
+            std::memcpy(output.chars + cursor, labels[arm].data(), kShortText);
+            cursor += lengths[arm];
+            output.offsets[output.begin + offset + 1] = cursor;
+        }
+    }
+    const ValidityBitmap* validity = window.validity.has_value() ? &*window.validity : nullptr;
+    for (; offset < range.count; ++offset) {
+        if (validity == nullptr || (*validity)[offset]) {
+            const auto value =
+                direct_string_value(plan.arms[window.arm_of[offset]].text, range.begin + offset);
+            if (!value.empty()) {
+                std::memcpy(output.chars + cursor, value.data(), value.size());
+            }
+            cursor += static_cast<std::uint32_t>(value.size());
+        }
+        output.offsets[output.begin + offset + 1] = cursor;
+    }
+}
+
+/// A case of text whose conditions are evaluated already: over a whole chunk, any
+/// expression can be one.
+auto write_text_case(const Chunk& input, const ir::FieldSpec& field, const DirectCasePlan& plan)
+    -> std::optional<Chunk> {
+    const auto range = ::ibex::runtime::RowRange::whole(ChunkView(input).rows());
+    if (plan.values.size() > kMaxCaseArms) {
         return std::nullopt;
     }
-    std::vector<std::optional<std::string_view>> literals;
-    literals.reserve(plan.values.size());
+    DirectStringPlan text;
+    text.kind = DirectStringPlan::Kind::Case;
+    text.arms.reserve(plan.values.size());
     for (const auto& value : plan.values) {
+        DirectStringPlan::CaseArm arm{.null = value.null};
         if (value.literal != nullptr) {
             const auto literal = direct_literal_value<std::string_view>(*value.literal);
             if (!literal.has_value()) {
                 return std::nullopt;
             }
-            literals.push_back(literal);
-        } else {
-            literals.emplace_back(std::nullopt);
-        }
-        if (value.column != nullptr) {
-            const auto* column = std::get_if<Column<Categorical>>(value.column->column.get());
-            if (column == nullptr) {
-                return std::nullopt;
+            arm.text.literal = *literal;
+        } else if (value.column != nullptr) {
+            if (const auto* strings =
+                    std::get_if<Column<std::string>>(value.column->column.get())) {
+                arm.text.column = StringView{.offsets = strings->offsets_data(),
+                                             .chars = strings->chars_data(),
+                                             .rows = strings->size()};
+            } else {
+                const auto& labels = std::get<Column<Categorical>>(*value.column->column);
+                arm.text.categorical = {.codes = labels.codes_data(),
+                                        .dictionary = &labels.dictionary(),
+                                        .rows = labels.size()};
             }
+            const auto& validity = value.column->validity;
+            arm.validity = validity.has_value() ? &*validity : nullptr;
         }
+        text.arms.push_back(arm);
     }
 
-    const auto selected_value = [&](std::size_t row) -> std::optional<std::string_view> {
-        const std::size_t selected = plan.selected_arm(row);
-        const auto& value = plan.values[selected];
-        if (value.null) {
-            return std::nullopt;
-        }
-        if (value.literal != nullptr) {
-            return literals[selected];
-        }
-        const auto& source = std::get<Column<Categorical>>(*value.column->column);
-        if (value.column->validity.has_value() && !(*value.column->validity)[row]) {
-            return std::nullopt;
-        }
-        return source[row];
-    };
-
-    std::size_t total_chars = 0;
-    for (std::size_t row = 0; row < view.rows(); ++row) {
-        if (const auto value = selected_value(row); value.has_value()) {
-            if (value->size() > std::numeric_limits<std::uint32_t>::max() - total_chars) {
-                return std::nullopt;
-            }
-            total_chars += value->size();
-        }
+    DirectStringWindow window;
+    window.arm_of.resize(range.count);
+    std::ranges::fill(window.arm_of, static_cast<std::uint8_t>(plan.conditions.size()));
+    for (std::size_t arm = plan.conditions.size(); arm-- > 0;) {
+        take_case_arm(plan.conditions[arm], arm, window.arm_of);
+    }
+    if (!measure_case_window(text, range, window)) {
+        return std::nullopt;
     }
     Column<std::string> output;
-    output.resize_for_gather(view.rows(), static_cast<std::uint32_t>(total_chars));
-    auto* offsets = output.offsets_data();
-    auto* chars = output.chars_data();
-    offsets[0] = 0;
-    std::uint32_t cursor = 0;
-    ValidityBitmap validity(view.rows(), true);
-    bool any_invalid = false;
-    for (std::size_t row = 0; row < view.rows(); ++row) {
-        if (const auto value = selected_value(row); value.has_value()) {
-            if (!value->empty()) {
-                std::memcpy(chars + cursor, value->data(), value->size());
-            }
-            cursor += static_cast<std::uint32_t>(value->size());
-        } else {
-            validity.set(row, false);
-            any_invalid = true;
-        }
-        offsets[row + 1] = cursor;
-    }
-    return write_direct_update(
-        input, field.alias, std::make_shared<ColumnValue>(std::move(output)),
-        any_invalid ? std::optional<ValidityBitmap>{std::move(validity)} : std::nullopt);
+    output.resize_for_gather(range.count, window.bytes);
+    output.offsets_data()[0] = 0;
+    write_case_window(text, range, window,
+                      {.offsets = output.offsets_data(),
+                       .chars = output.chars_data(),
+                       .begin = 0,
+                       .count = range.count,
+                       .char_base = 0});
+    return write_direct_update(input, field.alias, std::make_shared<ColumnValue>(std::move(output)),
+                               std::move(window.validity));
 }
 
 auto try_case_update(const Chunk& input, const std::vector<ir::FieldSpec>& fields,
@@ -1172,11 +1235,9 @@ auto try_case_update(const Chunk& input, const std::vector<ir::FieldSpec>& field
     if (!plan.has_value()) {
         return std::nullopt;
     }
-    if (std::holds_alternative<Column<std::string>>(plan->type_source())) {
-        return write_string_case(input, fields.front(), *plan);
-    }
-    if (std::holds_alternative<Column<Categorical>>(plan->type_source())) {
-        return write_categorical_case(input, fields.front(), *plan);
+    if (std::holds_alternative<Column<std::string>>(plan->type_source()) ||
+        std::holds_alternative<Column<Categorical>>(plan->type_source())) {
+        return write_text_case(input, fields.front(), *plan);
     }
     return write_fixed_width_case(input, fields.front(), *plan);
 }
@@ -1331,34 +1392,14 @@ auto try_shared_string_update(const Chunk& input, const std::vector<ir::FieldSpe
     if (!plan.has_value()) {
         return std::nullopt;
     }
-    auto validity = collect_expr_validity(fields.front().expr, source,
-                                          ::ibex::runtime::RowRange::whole(view.rows()), scalars);
-
-    // Pass one is precisely the string gather presize contract: establish the
-    // single character slab before handing its raw window to the writer.
-    const auto total_chars =
-        direct_string_bytes(*plan, ::ibex::runtime::RowRange::whole(view.rows()),
-                            validity.has_value() ? &*validity : nullptr);
-    if (!total_chars.has_value()) {
+    auto values = evaluate_direct_string(*plan, fields.front().expr, source,
+                                         ::ibex::runtime::RowRange::whole(view.rows()), scalars);
+    if (!values.has_value()) {
         return std::nullopt;
     }
-
-    Column<std::string> values;
-    values.resize_for_gather(view.rows(), *total_chars);
-    const StringOutputSpan output{.offsets = values.offsets_data(),
-                                  .chars = values.chars_data(),
-                                  .begin = 0,
-                                  .count = view.rows(),
-                                  .char_base = 0};
-    output.offsets[0] = 0;
-    if (!write_direct_string(*plan, ::ibex::runtime::RowRange::whole(view.rows()),
-                             validity.has_value() ? &*validity : nullptr, output)) {
-        return std::nullopt;
-    }
-
     return write_direct_update(input, fields.front().alias,
-                               std::make_shared<ColumnValue>(std::move(values)),
-                               std::move(validity));
+                               std::make_shared<ColumnValue>(std::move(values->column)),
+                               std::move(values->validity));
 }
 
 /// Serial ChunkView execution uses the same caller-owned output window as the
@@ -1514,11 +1555,127 @@ auto try_direct_update_field(const Chunk& input, const std::vector<ir::FieldSpec
 
 }  // namespace
 
+namespace {
+
+/// The Float64 column `call` is over, when it is `name(column)`.
+auto float_column_of_call(const ir::CallExpr& call, std::string_view name,
+                          const PredicateInput& input) -> const ColumnEntry* {
+    if (call.callee != name || call.args.size() != 1 || !call.named_args.empty()) {
+        return nullptr;
+    }
+    const auto* ref = ir::as_column_ref(*call.args.front());
+    const auto* entry = ref == nullptr ? nullptr : input.find(ref->name);
+    return entry != nullptr && std::holds_alternative<Column<double>>(*entry->column) ? entry
+                                                                                      : nullptr;
+}
+
+/// Whether `compute_mask` can evaluate `expr`, a condition of a `case` or part of
+/// one, for a range of rows and without a Table. Poison has to stay on the rows
+/// that read it, which the general evaluator sees to.
+auto is_case_condition(const ir::Expr& expr, const PredicateInput& input) -> bool {
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, ir::Literal>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, ir::ColumnRef>) {
+                const auto* entry = node.lexical ? nullptr : input.find(node.name);
+                return entry == nullptr || entry->validity.poison == nullptr;
+            } else if constexpr (std::is_same_v<T, ir::BinaryExpr> ||
+                                 std::is_same_v<T, ir::CompareExpr>) {
+                return is_case_condition(*node.left, input) &&
+                       is_case_condition(*node.right, input);
+            } else if constexpr (std::is_same_v<T, ir::LogicalExpr>) {
+                return is_case_condition(*node.left, input) &&
+                       (node.right == nullptr || is_case_condition(*node.right, input));
+            } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                return is_case_condition(*node.operand, input);
+            } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                const auto* entry = float_column_of_call(node, "null_if_nan", input);
+                if (entry == nullptr) {
+                    entry = float_column_of_call(node, "is_nan", input);
+                }
+                return entry != nullptr && entry->validity.poison == nullptr;
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+/// The text of one arm, or nullopt when it is not a String that can be copied.
+auto plan_case_arm(const ir::Expr& value, const PredicateInput& input,
+                   const ScalarRegistry* scalars) -> std::optional<DirectStringPlan::CaseArm> {
+    if (const auto* call = std::get_if<ir::CallExpr>(&value.node)) {
+        const bool null =
+            call->callee == "__null" && call->args.empty() && call->named_args.empty();
+        return null ? std::optional{DirectStringPlan::CaseArm{.null = true}} : std::nullopt;
+    }
+    const auto text = resolve_string_interpolation_operand(value, input, scalars);
+    // A case with a Categorical arm is one itself.
+    if (!text.has_value() || text->categorical.dictionary != nullptr || text->dates != nullptr ||
+        text->timestamps != nullptr) {
+        return std::nullopt;
+    }
+    DirectStringPlan::CaseArm arm{.text = *text};
+    if (text->column.has_value()) {
+        const auto& validity = input.find(std::get<ir::ColumnRef>(value.node).name)->validity;
+        if (validity.poison != nullptr) {
+            return std::nullopt;
+        }
+        arm.validity = validity.has_value() ? &*validity : nullptr;
+    }
+    return arm;
+}
+
+auto make_direct_case_string_plan(const ir::CallExpr& call, const PredicateInput& input,
+                                  const ScalarRegistry* scalars)
+    -> std::optional<DirectStringPlan> {
+    DirectStringPlan plan;
+    plan.kind = DirectStringPlan::Kind::Case;
+    const auto add_arm = [&](const ir::Expr& value) {
+        auto arm = plan_case_arm(value, input, scalars);
+        if (arm.has_value()) {
+            plan.arms.push_back(*arm);
+        }
+        return arm.has_value();
+    };
+    // `else => case { ... }` continues the arms of the case around it.
+    const ir::CallExpr* current = &call;
+    while (true) {
+        const auto& args = current->args;
+        if (args.size() % 2 == 0 || !current->named_args.empty()) {
+            return std::nullopt;
+        }
+        for (std::size_t index = 0; index + 1 < args.size(); index += 2) {
+            if (!is_case_condition(*args[index], input) || !add_arm(*args[index + 1])) {
+                return std::nullopt;
+            }
+            plan.conditions.push_back(args[index].get());
+        }
+        const auto* nested = std::get_if<ir::CallExpr>(&args.back()->node);
+        if (nested == nullptr || nested->callee != "__case") {
+            break;
+        }
+        current = nested;
+    }
+    if (!add_arm(*current->args.back()) || plan.arms.size() > kMaxCaseArms ||
+        std::ranges::all_of(plan.arms, [](const auto& arm) { return arm.null; })) {
+        return std::nullopt;
+    }
+    return plan;
+}
+
+}  // namespace
+
 auto make_direct_string_plan(const ir::Expr& expr, const PredicateInput& input,
                              const ScalarRegistry* scalars) -> std::optional<DirectStringPlan> {
     const auto* call = std::get_if<ir::CallExpr>(&expr.node);
     if (call == nullptr || !call->named_args.empty()) {
         return std::nullopt;
+    }
+    if (call->callee == "__case") {
+        return make_direct_case_string_plan(*call, input, scalars);
     }
     DirectStringPlan plan;
     if (call->callee == "substring") {
@@ -1559,17 +1716,6 @@ auto make_direct_string_plan(const ir::Expr& expr, const PredicateInput& input,
 }
 
 namespace {
-
-auto direct_string_value(const DirectStringOperand& operand, std::size_t row) -> std::string_view {
-    if (operand.column.has_value()) {
-        const auto begin = operand.column->offsets[row];
-        return {operand.column->chars + begin, operand.column->row_len(row)};
-    }
-    if (operand.categorical.dictionary != nullptr) {
-        return operand.categorical.value(row);
-    }
-    return operand.literal;
-}
 
 auto utf8_advance(std::string_view text, std::size_t offset) noexcept -> std::size_t {
     const auto lead = static_cast<unsigned char>(text[offset]);
@@ -1626,8 +1772,6 @@ auto substring_byte_bounds(std::string_view text, std::int64_t start,
     return {begin, end};
 }
 
-}  // namespace
-
 auto direct_string_bytes(const DirectStringPlan& plan, ::ibex::runtime::RowRange range,
                          const ValidityBitmap* validity) -> std::optional<std::uint32_t> {
     std::size_t total = 0;
@@ -1665,11 +1809,67 @@ auto direct_string_bytes(const DirectStringPlan& plan, ::ibex::runtime::RowRange
     return static_cast<std::uint32_t>(total);
 }
 
+}  // namespace
+
+auto measure_direct_string(const DirectStringPlan& plan, const ir::Expr& expr,
+                           const PredicateInput& input, ::ibex::runtime::RowRange range,
+                           const ScalarRegistry* scalars) -> std::optional<DirectStringWindow> {
+    DirectStringWindow window;
+    if (plan.kind == DirectStringPlan::Kind::Case) {
+        window.arm_of.resize(range.count);
+        std::ranges::fill(window.arm_of, static_cast<std::uint8_t>(plan.conditions.size()));
+        for (std::size_t arm = plan.conditions.size(); arm-- > 0;) {
+            const auto mask = compute_mask(*plan.conditions[arm], input, scalars, range, nullptr);
+            if (!mask.has_value()) {
+                return std::nullopt;
+            }
+            take_case_arm(*mask, arm, window.arm_of);
+        }
+        return measure_case_window(plan, range, window) ? std::optional{std::move(window)}
+                                                        : std::nullopt;
+    }
+    window.validity = collect_expr_validity(expr, input, range, scalars);
+    const auto bytes =
+        direct_string_bytes(plan, range, window.validity.has_value() ? &*window.validity : nullptr);
+    if (!bytes.has_value()) {
+        return std::nullopt;
+    }
+    window.bytes = *bytes;
+    return window;
+}
+
+auto evaluate_direct_string(const DirectStringPlan& plan, const ir::Expr& expr,
+                            const PredicateInput& input, ::ibex::runtime::RowRange range,
+                            const ScalarRegistry* scalars) -> std::optional<ComputedColumn> {
+    auto window = measure_direct_string(plan, expr, input, range, scalars);
+    if (!window.has_value()) {
+        return std::nullopt;
+    }
+    Column<std::string> values;
+    values.resize_for_gather(range.count, window->bytes);
+    values.offsets_data()[0] = 0;
+    if (!write_direct_string(plan, range, *window,
+                             {.offsets = values.offsets_data(),
+                              .chars = values.chars_data(),
+                              .begin = 0,
+                              .count = range.count,
+                              .char_base = 0})) {
+        return std::nullopt;
+    }
+    return ComputedColumn{.column = ColumnValue{std::move(values)},
+                          .validity = Nullness::fresh(std::move(window->validity))};
+}
+
 auto write_direct_string(const DirectStringPlan& plan, ::ibex::runtime::RowRange range,
-                         const ValidityBitmap* validity, StringOutputSpan output) -> bool {
+                         const DirectStringWindow& window, StringOutputSpan output) -> bool {
     if (range.count != output.count) {
         return false;
     }
+    if (plan.kind == DirectStringPlan::Kind::Case) {
+        write_case_window(plan, range, window, output);
+        return true;
+    }
+    const ValidityBitmap* validity = window.validity.has_value() ? &*window.validity : nullptr;
     std::uint32_t cursor = output.char_base;
     for (std::size_t offset = 0; offset < range.count; ++offset) {
         if (validity != nullptr && !(*validity)[offset]) {
@@ -3002,12 +3202,11 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
     }
 
     if (route.string.has_value()) {
-        // The count pass supplies both the byte prefix for each window and the
-        // dense validity each writer must honour.  Invalid rows deliberately
-        // contribute no bytes, matching the reference evaluator's empty
-        // payload and avoiding reads of their undefined source payloads.
-        std::vector<std::expected<std::optional<ValidityBitmap>, std::string>> pieces(morsels);
-        std::vector<std::expected<std::uint32_t, std::string>> bytes(morsels);
+        // The first pass supplies the byte prefix for each window and the dense
+        // validity each writer must honour. Null rows deliberately contribute no
+        // bytes, matching the reference evaluator's empty payload and avoiding
+        // reads of their undefined source payloads.
+        std::vector<std::optional<DirectStringWindow>> measured(morsels);
         std::atomic<std::size_t> cursor{0};
         auto count_batch = pool.submit(threads, [&](std::size_t) {
             while (true) {
@@ -3015,38 +3214,30 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                 if (index >= morsels) {
                     return;
                 }
-                const auto range = range_of(index);
-                auto validity = collect_expr_validity(expr, input, range, scalars);
-                const auto count = direct_string_bytes(*route.string, range,
-                                                       validity.has_value() ? &*validity : nullptr);
-                if (!count.has_value()) {
-                    pieces[index] = std::unexpected(
-                        "evaluate_field_windows: string output exceeds uint32 offsets");
-                    bytes[index] = std::unexpected(
-                        "evaluate_field_windows: string output exceeds uint32 offsets");
-                    continue;
-                }
-                pieces[index] = std::move(validity);
-                bytes[index] = *count;
+                measured[index] =
+                    measure_direct_string(*route.string, expr, input, range_of(index), scalars);
             }
         });
         count_batch.wait();
-        for (std::size_t index = 0; index < morsels; ++index) {
-            if (!pieces[index].has_value()) {
-                return std::unexpected(pieces[index].error());
+        std::vector<DirectStringWindow> windows;
+        windows.reserve(morsels);
+        for (auto& window : measured) {
+            if (!window.has_value()) {
+                // The whole-range evaluation has the diagnostic, if it is one: a
+                // condition may fail here on rows an earlier arm takes.
+                return std::optional<ComputedColumn>{};
             }
-            if (!bytes[index].has_value()) {
-                return std::unexpected(bytes[index].error());
-            }
+            windows.push_back(std::move(*window));
         }
 
         std::vector<std::uint32_t> char_prefix(morsels + 1, 0);
         for (std::size_t index = 0; index < morsels; ++index) {
-            if (*bytes[index] > std::numeric_limits<std::uint32_t>::max() - char_prefix[index]) {
+            if (windows[index].bytes >
+                std::numeric_limits<std::uint32_t>::max() - char_prefix[index]) {
                 return std::unexpected(
                     "evaluate_field_windows: string output exceeds uint32 offsets");
             }
-            char_prefix[index + 1] = char_prefix[index] + *bytes[index];
+            char_prefix[index + 1] = char_prefix[index] + windows[index].bytes;
         }
         Column<std::string> strings;
         strings.resize_for_gather(rows, char_prefix.back());
@@ -3065,8 +3256,7 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
                     return;
                 }
                 const auto range = range_of(index);
-                if (!write_direct_string(*route.string, range,
-                                         pieces[index]->has_value() ? &**pieces[index] : nullptr,
+                if (!write_direct_string(*route.string, range, windows[index],
                                          StringOutputSpan{.offsets = offsets,
                                                           .chars = strings.chars_data(),
                                                           .begin = range.begin,
@@ -3079,6 +3269,11 @@ auto evaluate_field_windows(const ir::Expr& expr, const DirectFieldRoute& route,
         write_batch.wait();
         if (write_failed.load(std::memory_order_relaxed)) {
             return std::unexpected("evaluate_field_windows: string window shape mismatch");
+        }
+        std::vector<std::expected<std::optional<ValidityBitmap>, std::string>> pieces;
+        pieces.reserve(morsels);
+        for (auto& window : windows) {
+            pieces.emplace_back(std::move(window.validity));
         }
         return std::optional<ComputedColumn>{
             ComputedColumn{.column = ColumnValue{std::move(strings)},

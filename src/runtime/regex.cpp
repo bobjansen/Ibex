@@ -146,8 +146,9 @@ auto extract_regex(const CompiledRegex& regex, std::string_view text, std::int64
 auto replace_regex(const CompiledRegex& regex, std::string_view text, std::string_view replacement,
                    std::int64_t limit) -> std::string {
     const auto input = piece(text);
-    std::vector<re2::StringPiece> groups(
-        static_cast<std::size_t>(regex->NumberOfCapturingGroups()) + 1);
+    // Finding the groups costs a second search, so only when one is asked for.
+    const auto captures = replacement.contains('$') ? regex->NumberOfCapturingGroups() : 0;
+    std::vector<re2::StringPiece> groups(static_cast<std::size_t>(captures) + 1);
     std::string out;
     std::size_t emitted = 0;
     std::size_t pos = 0;

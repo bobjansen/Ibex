@@ -108,6 +108,8 @@ constexpr auto kCompletionBuiltins = std::to_array<std::string_view>({
     "strip_chars",
     "strip_chars_start",
     "strip_chars_end",
+    "to_upper",
+    "to_lower",
     "log",
     "matmul",
     "max",

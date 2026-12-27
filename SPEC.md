@@ -5203,6 +5203,7 @@ extern implementations. The recommended path for custom scalar logic is
 | `is_in(x, list)` | `(T, Series<T>) -> Bool` (membership in a list, see below) |
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
 | `strip_chars(s[, chars])`, `strip_chars_start`, `strip_chars_end` | `String` result. Trim Unicode White_Space or a supplied set of code points from both ends, the start, or the end. An empty set preserves the input. |
+| `to_upper(s)`, `to_lower(s)` | `String -> String`. Change the case by the rules of Unicode 16, whatever the locale. The length may change: `to_upper("straße")` is `"STRASSE"`. A `Σ` that ends a word becomes `ς` in lower case, and `σ` elsewhere. |
 | `from_code_point(n)` | `Int -> String`. Encode one Unicode scalar value as UTF-8. Surrogates and out-of-range integers raise an error. |
 | `pad_start(s, width[, fill])`, `pad_end(s, width[, fill])` | Pad to a minimum width in Unicode code points with one fill character (default space). |
 | `zfill(s, width)` | Pad to width with zeros after an optional leading sign. |
@@ -5351,7 +5352,7 @@ out of scope.
 
 `regex_contains`, `regex_extract` and `regex_replace` use the UTF-8 syntax of RE2 (pinned to
 2022-06-01). Patterns can be fixed or supplied by another String column.
-Both functions propagate nulls. Invalid patterns produce an execution error.
+All three propagate nulls. Invalid patterns produce an execution error.
 Ibex disallows the byte-matching escape `\C` to preserve UTF-8 strings.
 RE2 defines `\d`, `\w` and word boundaries using ASCII. Use a Unicode
 property such as `\p{Nd}` to match a Unicode decimal digit. Double a

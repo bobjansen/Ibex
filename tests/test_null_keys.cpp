@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -425,6 +426,117 @@ TEST_CASE("NaN keys: by groups every NaN together", "[nulls][keys][nan]") {
     // The first row of each group.
     CHECK(sorted(ints(run("t[head 1, by { k }];", tables), "v")) ==
           std::vector<std::int64_t>{1, 2, 8, 64});
+}
+
+TEST_CASE("first rows of keys of every type, on one thread and on several",
+          "[nulls][keys][distinct]") {
+    // Enough rows for several workers, few enough values for repeats, and a
+    // null, a NaN and both zeros among them. The reference spells each key.
+    constexpr std::size_t kRows = 70'000;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::uint64_t state = 42;
+    const auto draw = [&state](std::uint64_t n) {
+        state = (state * 6364136223846793005ULL) + 1442695040888963407ULL;
+        return (state >> 33U) % n;
+    };
+    Column<double> d;
+    Column<std::string> s;
+    Column<std::int64_t> i;
+    Column<bool> b;
+    Column<Date> date;
+    Column<Timestamp> ts;
+    Column<std::int64_t> row;
+    runtime::ValidityBitmap valid_d(kRows, true);
+    runtime::ValidityBitmap valid_s(kRows, true);
+    std::vector<std::array<std::string, 6>> spelled(kRows);
+    for (std::size_t r = 0; r < kRows; ++r) {
+        const auto di = draw(400);
+        const bool negative = draw(2) == 0;
+        d.push_back(di == 0   ? nan
+                    : di == 1 ? (negative ? -0.0 : 0.0)
+                              : static_cast<double>(di) / 7);
+        s.push_back(draw(9) == 0 ? "" : "text number " + std::to_string(draw(60)));
+        i.push_back(static_cast<std::int64_t>(draw(50)) - 25);
+        b.push_back(negative);
+        date.push_back(Date{static_cast<std::int32_t>(draw(30))});
+        ts.push_back(Timestamp{static_cast<std::int64_t>(draw(30)) * 1'000'000'007});
+        row.push_back(static_cast<std::int64_t>(r));
+        if (draw(20) == 0) {
+            valid_d.set(r, false);
+        }
+        if (draw(20) == 0) {
+            valid_s.set(r, false);
+        }
+        spelled[r] = {valid_d[r] ? std::to_string(di) : "null",
+                      valid_s[r] ? "'" + std::string(s[r]) : "null",
+                      std::to_string(i[r]),
+                      std::to_string(static_cast<int>(b[r])),
+                      std::to_string(date[r].days),
+                      std::to_string(ts[r].nanos)};
+    }
+    const std::array<std::string, 6> names{"d", "s", "i", "b", "date", "ts"};
+    runtime::Table t;
+    t.add_column("d", std::move(d), valid_d);
+    t.add_column("s", std::move(s), valid_s);
+    t.add_column("i", std::move(i));
+    t.add_column("b", std::move(b));
+    t.add_column("date", std::move(date));
+    t.add_column("ts", std::move(ts));
+    t.add_column("row", std::move(row));
+    runtime::TableRegistry tables;
+    tables.emplace("t", std::move(t));
+
+    for (const std::vector<std::size_t>& keys : std::vector<std::vector<std::size_t>>{
+             {0}, {1}, {2}, {0, 1}, {1, 2}, {0, 3}, {4, 1}, {5, 0, 2}, {0, 1, 2, 3, 4, 5}}) {
+        std::string by;
+        for (const std::size_t k : keys) {
+            by += (by.empty() ? "" : ", ") + names[k];
+        }
+        CAPTURE(by);
+        std::set<std::string> seen;
+        std::vector<std::int64_t> expected;
+        std::vector<std::string> expected_keys;
+        const auto spell = [&](std::size_t r) {
+            std::string key;
+            for (const std::size_t k : keys) {
+                key += spelled[r][k] + "|";
+            }
+            return key;
+        };
+        for (std::size_t r = 0; r < kRows; ++r) {
+            if (seen.insert(spell(r)).second) {
+                expected.push_back(static_cast<std::int64_t>(r));
+            }
+        }
+        for (const std::size_t threads : {1U, 3U, 8U}) {
+            CAPTURE(threads);
+            runtime::ExecutionContext exec;
+            exec.parallel_threads = threads;
+            exec.parallel_min_rows = 1000;
+            const auto eval = [&](const std::string& src) {
+                auto lowered = parser::lower(*parser::parse(src));
+                REQUIRE(lowered.has_value());
+                auto out =
+                    runtime::interpret(*lowered.value(), tables, nullptr, nullptr, nullptr, exec);
+                REQUIRE(out.has_value());
+                return std::move(*out);
+            };
+            CHECK(ints(eval("t[head 1, by { " + by + " }];"), "row") == expected);
+            // distinct keeps the same rows, seen through their key columns.
+            const auto kept = eval("t[distinct { " + by + " }];");
+            const auto first = eval("t[head 1, by { " + by + " }][select { " + by + " }];");
+            REQUIRE(kept.rows() == expected.size());
+            bool same = true;
+            for (std::size_t c = 0; c < keys.size(); ++c) {
+                const auto a = runtime::make_key_col(kept.columns[c]);
+                const auto e = runtime::make_key_col(first.columns[c]);
+                for (std::size_t r = 0; r < kept.rows() && same; ++r) {
+                    same = runtime::hash_key_row({*a}, r) == runtime::hash_key_row({*e}, r);
+                }
+            }
+            CHECK(same);
+        }
+    }
 }
 
 TEST_CASE("rbind joins texts and missing values of operands of odd lengths", "[nulls][rbind]") {

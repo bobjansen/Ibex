@@ -10,6 +10,7 @@ add_library(ibex_runtime STATIC
     chunk_conversion.cpp
     decimal_aggregate.cpp
     distinct_chunked.cpp
+    first_rows.cpp
     join_chunked.cpp
     map_chunked.cpp
     ordered_chunked.cpp

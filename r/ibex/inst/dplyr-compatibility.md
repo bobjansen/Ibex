@@ -18,6 +18,8 @@ collection and `fallback = "collect"` makes it silent.
 | `filter` | Arithmetic, comparison, `%in%` with an atomic, `Date` or `POSIXct` candidate vector, `&`, `|`, `!`, registered scalar functions, `between()`, `is.na()`, and `is.nan()`; aggregate and rank predicates with `.by` or existing groups; descending rank on numeric columns with `desc()` | `.preserve = TRUE`, unknown/masked calls, R recycling, unsupported rank helpers, and unsupported captures |
 | `filter_out` | With dplyr 1.2 or newer, lazily drops rows where all supplied conditions are true. False and missing predicates keep rows. Supports existing groups and `.by` | Same translation limits as `filter()` |
 | `mutate`, `transmute` | Sequential fields, row-local registered expressions, captured length-one scalars; grouped aggregates broadcast with Ibex `by`; `min_rank(x)`, `dense_rank(x)`, `row_number(x)`, and `cume_dist(x)`; `row_number()`, here and in `filter()`; `cumsum()` of a numeric or logical row expression; `lag()` and `lead()` with a literal non-negative offset and a scalar default of the column's type or a number that converts to it exactly, on numeric, logical, character, Date and `POSIXct` values; `order_by` on a numeric, logical, character, Date, or Timestamp column in a regular table. `mutate()` supports `.by`, all four `.keep` modes, and tidyselect placement of new columns with `.before` or `.after`. | Zero-column results, unknown/masked calls, arbitrary R closures, unsupported rank helpers, and ordered shifts with computed keys, TimeFrames, or grouping keys overwritten earlier in the verb |
+| Text, base R | `paste()`, `paste0()`, `as.character()`, `nchar()`, `substr()`, `substring()`, `trimws()`, `startsWith()`, `endsWith()`, `grepl()`, `sub()` and `gsub()` of text, and where R reads a factor as text, of that. `paste()` also joins integers, logicals and dates | `toupper()` and `tolower()`, `collapse`, decimal numbers and timestamps, positions that differ by row, and patterns as below |
+| Text, stringr | `str_detect()`, `str_starts()`, `str_ends()` with `fixed()`, `str_replace()`, `str_replace_all()`, `str_remove()`, `str_remove_all()`, `str_length()`, `str_sub()` from the start, `str_trim()` and `str_c()` | Every other function, `negate`, `regex()`, positions from the end, and patterns as below |
 | `year()`, `month()`, `day()`, `mday()`, `hour()`, `minute()`, `second()`, `wday()` | From lubridate or data.table, of a date or of a timestamp in UTC | Timestamps in any other zone, including a `POSIXct` without one where the session's is not UTC, labels, another first day of the week, and the clock of a date |
 | Calls that use no column | Any call whose answer is one value, such as `as.Date("2026-01-10")`, `ymd_hms("2026-01-05 09:30:00")` or your own `limit(3)`: R evaluates it once | Calls that draw random numbers, give a warning, or look a name up, as `get("x")` does |
 | `if_else()` | A row-local logical condition with compatible numeric, logical, character, Date or `POSIXct` branches. Branches may be scalars or row expressions, and an optional `missing` branch handles a missing condition. | Explicit `ptype` or `size`, incompatible or other classed branches, mixed Date and `POSIXct` branches, and column branches with a scalar condition |
@@ -189,6 +191,13 @@ joins answer the same question from opposite ends: under `na_matches =
 that matched — proves its key, while `anti_join` keeps exactly the rows that
 did not and cannot. A plan the core cannot describe falls back to assuming
 every column nullable, which only ever costs native execution.
+
+Base R, stringr and Ibex each have their own regular expressions. Ribex
+translates a pattern only if it means the same in all: characters, `.`, `\\d`,
+simple classes such as `[a-z_]`, `^`, `$`, `|`, groups and greedy repeats. To
+replace, a pattern may hold no group or alternative and has to match something,
+and in base R it may repeat one thing only. Any other pattern uses local dplyr, and
+so does a replacement that refers to a group. With `fixed` any text will do.
 
 Arithmetic reads a logical as zero and one. A date plus or minus a whole number
 of days is a date; the count may be an integer column or a captured number such

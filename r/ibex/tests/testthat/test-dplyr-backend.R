@@ -1752,7 +1752,7 @@ test_that("filter_out drops only true predicates and preserves group semantics",
         expect_equal(dplyr::collect(got), variant(input))
     }
     replay <- ibex_tbl(input, fallback = "collect")
-    expect_equal(dplyr::filter_out(replay, grepl("^b", g)), dplyr::filter_out(input, grepl("^b", g)))
+    expect_equal(dplyr::filter_out(replay, rev(g) == "b"), dplyr::filter_out(input, rev(g) == "b"))
 })
 
 test_that("mutate() comparisons with NaN are NA, as in R", {

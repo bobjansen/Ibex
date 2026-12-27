@@ -196,8 +196,8 @@ struct DirectNumericTreePlan {
     ExprType type = ExprType::Int;
 };
 
-/// A resolved `__interp` expression whose leaves can be copied without
-/// formatting or allocation. It is deliberately internal to the update
+/// A resolved `__interp` expression whose leaves can be copied, or formatted
+/// without allocation. It is deliberately internal to the update
 /// kernels, but shared by chunk and table writers so their two-pass string
 /// contracts cannot drift. Interpolation and substring use the same operand
 /// representation and count/prefix/write protocol.
@@ -218,6 +218,11 @@ struct DirectStringOperand {
     const Date* dates = nullptr;
     const Timestamp* timestamps = nullptr;
     std::string_view literal;
+    IntegerView integers{};  // Int64 values, in decimal
+    /// The nulls of the column above, and what to write for one when it does not
+    /// make the whole text null: `coalesce(String(x), "NA")`.
+    const ValidityBitmap* validity = nullptr;
+    std::optional<std::string_view> null_text{};
 };
 
 struct DirectStringPlan {
@@ -244,6 +249,7 @@ struct DirectStringWindow {
     std::optional<ValidityBitmap> validity;  // dense in the range
     std::uint32_t bytes = 0;
     ibex::detail::NoInitVector<std::uint8_t> arm_of;  // Case: the arm each row takes
+    std::optional<Column<std::string>> text;          // the range, evaluated already
 };
 
 /// Classify and write the simple binary numeric family shared by the ChunkView
@@ -388,6 +394,11 @@ using DirectFieldRangeWriter =
     std::function<std::expected<std::optional<ValidityBitmap>, std::string>(
         ::ibex::runtime::RowRange, NumericOutputSpan)>;
 
+/// The same for an expression of type String, whose size is only known once it
+/// is evaluated: it returns the column of the range.
+using TextRangeEvaluator =
+    std::function<std::expected<ComputedColumn, std::string>(::ibex::runtime::RowRange)>;
+
 /// Evaluate one update field by splitting its rows across worker ranges, each
 /// writing its own disjoint window of one pre-sized output column, then merging
 /// the per-range validity.
@@ -409,7 +420,8 @@ using DirectFieldRangeWriter =
 [[nodiscard]] auto evaluate_field_windows(
     const ir::Expr& expr, const DirectFieldRoute& route, const PredicateInput& input,
     std::optional<ExprType> inferred, const ScalarRegistry* scalars, const ExecutionContext& exec,
-    const DirectFieldRangeWriter* fallback, std::atomic<bool>* direct_numeric_writer = nullptr)
+    const DirectFieldRangeWriter* fallback, std::atomic<bool>* direct_numeric_writer = nullptr,
+    const TextRangeEvaluator* text_fallback = nullptr)
     -> std::expected<std::optional<ComputedColumn>, std::string>;
 
 /// Execute one row-local update over a chunk while retaining its transport

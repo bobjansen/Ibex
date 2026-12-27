@@ -63,6 +63,7 @@
 #include <immintrin.h>
 #endif
 
+#include "calendar.hpp"
 #include "decimal_ops.hpp"
 #include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
@@ -1502,6 +1503,60 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
         m.emplace("hour", date_part);
         m.emplace("minute", date_part);
         m.emplace("second", date_part);
+
+        // The other calendar functions (calendar.hpp), all on the UTC clock.
+        const BuiltinFn calendar{
+            .infer = [](std::string_view name, const std::vector<ExprType>& a) -> IT {
+                const auto fn = lookup_calendar_function(name);
+                const auto wrong = [&](const char* expected) {
+                    return std::unexpected(std::string(name) + ": expected " + expected);
+                };
+                if (fn == CalendarFunction::MakeDate) {
+                    return std::ranges::all_of(a, [](auto type) { return type == ExprType::Int; })
+                               ? IT{ExprType::Date}
+                               : wrong("(Int, Int, Int)");
+                }
+                if (fn == CalendarFunction::LocalTime) {
+                    return a[0] == ExprType::Timestamp && a[1] == ExprType::String
+                               ? IT{ExprType::Timestamp}
+                               : wrong("(Timestamp, String)");
+                }
+                if (a[0] != ExprType::Date && a[0] != ExprType::Timestamp) {
+                    return wrong("a Date or Timestamp");
+                }
+                if (fn == CalendarFunction::AddMonths) {
+                    return a[1] == ExprType::Int ? IT{a[0]} : wrong("a whole number of months");
+                }
+                if (fn == CalendarFunction::DateTrunc || fn == CalendarFunction::Strftime) {
+                    if (a[1] != ExprType::String) {
+                        return wrong(fn == CalendarFunction::Strftime ? "a String as format"
+                                                                      : "a String as unit");
+                    }
+                    return fn == CalendarFunction::Strftime ? ExprType::String : a[0];
+                }
+                return ExprType::Int;
+            },
+            .exec = ScalarExec{.eval = [](std::string_view name,
+                                          const std::vector<ScalarValue>& a) -> IV {
+                auto value = eval_calendar_function(*lookup_calendar_function(name), a);
+                if (!value) {
+                    return std::unexpected(std::string(name) + ": " + value.error());
+                }
+                return value;
+            }},
+        };
+        for (const auto* name : {"quarter", "iso_week", "iso_year", "weekday", "day_of_year"}) {
+            m.emplace(name, calendar);
+        }
+        BuiltinFn calendar_two = calendar;
+        calendar_two.min_args = calendar_two.max_args = 2;
+        for (const auto* name : {"local_time", "date_trunc", "strftime", "add_months"}) {
+            m.emplace(name, calendar_two);
+        }
+        BuiltinFn calendar_three = calendar;
+        calendar_three.min_args = calendar_three.max_args = 3;
+        calendar_three.null_policy = NullPolicy::Handles;
+        m.emplace("make_date", calendar_three);
 
         // Date: Timestamp|Date|Int -> Date. Truncating an instant to its
         // calendar day cuts on UTC, like every other calendar-boundary
@@ -4332,6 +4387,129 @@ auto text_call_kernel(const ir::CallExpr& call, const Table& input, RowRange ran
                                           : std::nullopt)};
 }
 
+/// The calendar functions over a Date or Timestamp column, with a literal for the
+/// unit, format or zone, which is read once. nullopt leaves the call to the
+/// per-row path.
+auto calendar_call_kernel(CalendarFunction fn, const ir::CallExpr& call, const Table& input,
+                          RowRange range, const ColumnEvalCtx& ctx)
+    -> std::optional<std::expected<ComputedColumn, std::string>> {
+    if (fn == CalendarFunction::MakeDate || call.args.empty() || !call.named_args.empty()) {
+        return std::nullopt;
+    }
+    const std::string prefix = call.callee + ": ";
+    const auto* literal =
+        call.args.size() == 2 ? std::get_if<ir::Literal>(&call.args[1]->node) : nullptr;
+    const auto* text = literal != nullptr ? std::get_if<std::string>(&literal->value) : nullptr;
+    const auto* months = literal != nullptr ? std::get_if<std::int64_t>(&literal->value) : nullptr;
+    if (call.args.size() == 2 &&
+        (fn == CalendarFunction::AddMonths ? months == nullptr : text == nullptr)) {
+        return std::nullopt;
+    }
+    // What the constant says, wrong or not, does not depend on the rows.
+    CalendarUnit unit = CalendarUnit::Day;
+    TimeFormat format;
+    std::optional<LocalClock> clock;
+    if (fn == CalendarFunction::DateTrunc) {
+        const auto parsed = parse_calendar_unit(*text);
+        if (!parsed) {
+            return std::unexpected(prefix + parsed.error());
+        }
+        unit = *parsed;
+    } else if (fn == CalendarFunction::Strftime) {
+        auto parsed = TimeFormat::parse(*text);
+        if (!parsed) {
+            return std::unexpected(prefix + parsed.error());
+        }
+        format = std::move(*parsed);
+    } else if (fn == CalendarFunction::LocalTime) {
+        if (!is_known_zone(*text)) {
+            return std::unexpected(prefix + "unknown time zone '" + *text + "'");
+        }
+        clock.emplace(intern_zone(*text));
+    }
+    auto source = eval_value_vec(*call.args[0], input, ctx.scalars, range, ctx.window,
+                                 ctx.window_aligned, ctx.externs);
+    if (!source) {
+        return std::unexpected(std::move(source.error()));
+    }
+    const std::size_t n = range.count;
+    const ValidityBitmap* valid = source->get_validity();
+    std::optional<ValidityBitmap> validity;
+    if (valid != nullptr) {
+        validity = merge_validity(nullptr, 0, valid, source->offset, n);
+    }
+    const auto done = [&](auto column) -> std::expected<ComputedColumn, std::string> {
+        return ComputedColumn{.column = ColumnValue{std::move(column)},
+                              .validity = Nullness::fresh(std::move(validity))};
+    };
+    // `f` on every row that has a value; the others hold a zero.
+    const auto map = [&]<typename T, typename Out>(
+                         const Column<T>& values, Column<Out> out,
+                         auto f) -> std::expected<ComputedColumn, std::string> {
+        out.resize(n);
+        for (std::size_t row = 0; row < n; ++row) {
+            const std::size_t at = source->offset + row;
+            if (valid != nullptr && !(*valid)[at]) {
+                continue;
+            }
+            const auto value = f(values[at]);
+            if constexpr (requires { value.error(); }) {
+                if (!value) {
+                    return std::unexpected(prefix + value.error());
+                }
+                out[row] = *value;
+            } else {
+                out[row] = value;
+            }
+        }
+        return done(std::move(out));
+    };
+    const auto over =
+        [&]<typename T>(const Column<T>& values) -> std::expected<ComputedColumn, std::string> {
+        switch (fn) {
+            case CalendarFunction::DateTrunc:
+                return map(values, Column<T>{}, [&](T value) { return date_trunc(value, unit); });
+            case CalendarFunction::AddMonths:
+                return map(values, Column<T>{},
+                           [&](T value) { return add_months(value, *months); });
+            case CalendarFunction::Strftime: {
+                Column<std::string> out;
+                out.reserve(n);
+                std::string scratch;
+                for (std::size_t row = 0; row < n; ++row) {
+                    const std::size_t at = source->offset + row;
+                    scratch.clear();
+                    if (valid == nullptr || (*valid)[at]) {
+                        format.append(values[at], scratch);
+                    }
+                    out.push_back(scratch);
+                }
+                return done(std::move(out));
+            }
+            default:
+                return map(values, Column<std::int64_t>{}, [&](T value) {
+                    if constexpr (std::is_same_v<T, Date>) {
+                        return calendar_part(fn, value);
+                    } else {
+                        return calendar_part(fn, day_of(value));
+                    }
+                });
+        }
+    };
+    const auto& column = deref_col(*source);
+    if (const auto* stamps = std::get_if<Column<Timestamp>>(&column)) {
+        if (clock.has_value()) {
+            return map(*stamps, Column<Timestamp>{},
+                       [&](Timestamp value) { return Timestamp{clock->wall(value.nanos)}; });
+        }
+        return over(*stamps);
+    }
+    if (const auto* dates = std::get_if<Column<Date>>(&column); dates != nullptr && !clock) {
+        return over(*dates);
+    }
+    return std::nullopt;
+}
+
 // Any other call over columns: a scalar builtin, `round`, or an extern.
 auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Table& input,
                        RowRange range, const ColumnEvalCtx& ctx, ExprType type)
@@ -4425,6 +4603,11 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         extern_values = std::move(*values);
     }
 
+    if (const auto calendar = lookup_calendar_function(call.callee)) {
+        if (auto column = calendar_call_kernel(*calendar, call, input, range, ctx)) {
+            return std::move(*column);
+        }
+    }
     if (is_text_function(call.callee)) {
         if (auto text = text_call_kernel(call, input, range, ctx)) {
             return std::move(*text);

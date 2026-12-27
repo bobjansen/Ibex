@@ -3804,6 +3804,35 @@ TEST_CASE("E2E: with_timezone does not depend on the order of the rows", "[e2e][
     CHECK(utc[4].nanos == wall(5.5).nanos);
 }
 
+TEST_CASE("E2E: local_time reads the clock on both sides of a change", "[e2e][timezone]") {
+    // Out of order, so that offsets found before are used again. The clocks in New
+    // York went forward at 07:00 UTC on 8 March and back at 06:00 on 1 November.
+    runtime::Table table;
+    const auto at = [](std::int64_t minutes) { return Timestamp{minutes * 60'000'000'000}; };
+    constexpr std::int64_t kMarch = 29'549'220;     // 2026-03-08T07:00Z
+    constexpr std::int64_t kNovember = 29'891'880;  // 2026-11-01T06:00Z
+    table.add_column("ts", Column<Timestamp>{at(kMarch - 1), at(kNovember), at(kMarch),
+                                             at(kNovember - 1), at(kMarch - 1)});
+    runtime::TableRegistry tables;
+    tables.emplace("t", table);
+    const auto out =
+        run("t[update { l = local_time(ts, \"America/New_York\") }][update { b = "
+            "with_timezone(l, \"America/New_York\") }];",
+            tables);
+    const auto& local = std::get<Column<Timestamp>>(*out.find("l"));
+    CHECK(local[0] == at(kMarch - 1 - 300));
+    CHECK(local[1] == at(kNovember - 300));
+    CHECK(local[2] == at(kMarch - 240));
+    CHECK(local[3] == at(kNovember - 1 - 240));
+    CHECK(local[4] == at(kMarch - 1 - 300));
+    // The repeated hour comes back as the first of the two.
+    const auto& back = std::get<Column<Timestamp>>(*out.find("b"));
+    CHECK(back[0] == at(kMarch - 1));
+    CHECK(back[1] == at(kNovember - 60));
+    CHECK(back[2] == at(kMarch));
+    CHECK(back[3] == at(kNovember - 1));
+}
+
 TEST_CASE("E2E: with_timezone starts a date at its first instant", "[e2e][timezone]") {
     runtime::Table t;
     t.add_column("d", Column<Date>{Date{17839}, Date{19792}, Date{0}, Date{19905}},

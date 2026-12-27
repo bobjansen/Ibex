@@ -291,7 +291,9 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             call->callee == "regex_escape" || call->callee == "from_code_point" ||
             call->callee == "regex_extract" || call->callee == "regex_replace" ||
             call->callee == "strip_chars" || call->callee == "strip_chars_start" ||
-            call->callee == "strip_chars_end") {
+            call->callee == "strip_chars_end" || call->callee == "to_upper" ||
+            call->callee == "to_lower" || call->callee == "__ibex_simple_upper" ||
+            call->callee == "__ibex_simple_lower") {
             return ColumnType::String;
         }
         if (call->callee == "length" || call->callee == "byte_length") {

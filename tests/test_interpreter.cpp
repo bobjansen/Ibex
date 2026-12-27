@@ -11051,6 +11051,60 @@ TEST_CASE("a case of text writes the same rows on one thread and on several",
     }
 }
 
+TEST_CASE("to_upper and to_lower follow Unicode", "[expr][text]") {
+    struct Case {
+        std::string text;
+        std::string upper;
+        std::string lower;
+        std::string simple_upper;
+        std::string simple_lower;
+    };
+    const std::vector<Case> cases{
+        {"", "", "", "", ""},
+        {"aZ@[`{ 09", "AZ@[`{ 09", "az@[`{ 09", "AZ@[`{ 09", "az@[`{ 09"},
+        {"stra\u00dfe", "STRASSE", "stra\u00dfe", "STRA\u00dfE", "stra\u00dfe"},
+        // A sigma at the end of a word, before an apostrophe, inside one, and alone.
+        {"\u0391\u03a3 \u0391\u03a3' \u0391\u03a3\u0391 \u03a3",
+         "\u0391\u03a3 \u0391\u03a3' \u0391\u03a3\u0391 \u03a3",
+         "\u03b1\u03c2 \u03b1\u03c2' \u03b1\u03c3\u03b1 \u03c3",
+         "\u0391\u03a3 \u0391\u03a3' \u0391\u03a3\u0391 \u03a3",
+         "\u03b1\u03c3 \u03b1\u03c3' \u03b1\u03c3\u03b1 \u03c3"},
+        {"\u0130", "\u0130", "i\u0307", "\u0130", "i"},
+        {"\ufb01 \u1f80", "FI \u1f08\u0399", "\ufb01 \u1f80", "\ufb01 \u1f88", "\ufb01 \u1f80"},
+        // Four bytes, and a text without case.
+        {"\U00010428 \u65e5\u672c", "\U00010400 \u65e5\u672c", "\U00010428 \u65e5\u672c",
+         "\U00010400 \u65e5\u672c", "\U00010428 \u65e5\u672c"},
+        // Bytes that are not UTF-8 stay as they are.
+        {"a\xff\xc3", "A\xff\xc3", "a\xff\xc3", "A\xff\xc3", "a\xff\xc3"},
+    };
+    Column<std::string> s;
+    s.reserve(cases.size());
+    for (const auto& c : cases) {
+        s.push_back(c.text);
+    }
+    runtime::Table t;
+    t.add_column("s", std::move(s));
+    runtime::TableRegistry registry;
+    registry.emplace("t", std::move(t));
+    auto ir = require_ir(
+        "t[update { u = to_upper(s), l = to_lower(s), su = __ibex_simple_upper(s), "
+        "sl = __ibex_simple_lower(s) }];");
+    auto out = runtime::interpret(*ir, registry);
+    REQUIRE(out.has_value());
+    const auto text = [&](const char* name, std::size_t row) {
+        return std::string{std::get<Column<std::string>>(*out->find(name))[row]};
+    };
+    for (std::size_t row = 0; row < cases.size(); ++row) {
+        CAPTURE(row);
+        CHECK(text("u", row) == cases[row].upper);
+        CHECK(text("l", row) == cases[row].lower);
+        CHECK(text("su", row) == cases[row].simple_upper);
+        CHECK(text("sl", row) == cases[row].simple_lower);
+    }
+    auto number = require_ir("t[update { n = to_upper(1) }];");
+    CHECK_FALSE(runtime::interpret(*number, registry).has_value());
+}
+
 TEST_CASE("a case of text splits across threads", "[update][case][parallel]") {
     runtime::Table t;
     Column<double> x;

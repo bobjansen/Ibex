@@ -17,6 +17,7 @@ add_library(ibex_runtime STATIC
     execution_profile.cpp
     expr.cpp
     regex.cpp
+    text_functions.cpp
     $<TARGET_OBJECTS:re2>
     extern_call.cpp
     extern_registry.cpp

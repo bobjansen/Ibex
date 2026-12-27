@@ -62,4 +62,6 @@ parts[filter regex_contains(p_name, "(green|blue)$"),
       select { label = regex_replace(p_name, "(green|blue)", "<$1>") }];
 
 parts[select { colour = regex_extract(p_name, "(green|blue)", 1), symbol = from_code_point(9733) }];
+// Compare without regard to case.
+parts[filter to_lower(p_name) == "green", select { loud = to_upper(p_name) }];
 parts[select { padded = pad_end(p_name, 16, "."), quoted = regex_escape(p_name) }];

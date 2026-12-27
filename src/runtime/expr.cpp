@@ -50,6 +50,7 @@
 #include <optional>
 #include <random>
 #include <robin_hood.h>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -74,6 +75,7 @@
 #include "polars_rolling.hpp"
 #include "row_reads.hpp"
 #include "runtime_internal.hpp"
+#include "text_functions.hpp"
 
 namespace ibex::runtime {
 
@@ -221,6 +223,19 @@ auto expr_value_to_string(const ScalarValue& v) -> std::string {
 }
 
 namespace {
+
+/// The functions of `text_function` on one row; no argument is null.
+auto eval_text_function(std::string_view name, const std::vector<ScalarValue>& args)
+    -> std::expected<ScalarValue, std::string> {
+    const auto function = text_function(name, std::span{args}.subspan(1));
+    if (!function) {
+        return std::unexpected(function.error());
+    }
+    std::string scratch;
+    const auto value = (*function)(std::get<std::string>(args[0]), scratch);
+    return value.has_value() ? ScalarValue{std::string{*value}}
+                             : ScalarValue{NullScalar{ScalarKind::String}};
+}
 
 // Extract a calendar/clock field from a Date or Timestamp value.
 auto eval_date_part(std::string_view name, const ScalarValue& v)
@@ -1686,18 +1701,11 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                         return std::unexpected("regex_extract: expected (String, String, Int)");
                     return ExprType::String;
                 },
-                .exec = ScalarExec{.eval = [](std::string_view,
+                .exec = ScalarExec{.eval = [](std::string_view fn,
                                               const std::vector<ScalarValue>& args) -> IV {
                     if (std::ranges::any_of(args, [](const auto& a) { return is_null_scalar(a); }))
                         return ScalarValue{NullScalar{ScalarKind::String}};
-                    auto regex = compile_regex(std::get<std::string>(args[1]));
-                    if (!regex)
-                        return std::unexpected(regex.error());
-                    auto match = extract_regex(*regex, std::get<std::string>(args[0]),
-                                               std::get<std::int64_t>(args[2]));
-                    if (!match)
-                        return ScalarValue{NullScalar{ScalarKind::String}};
-                    return ScalarValue{std::move(*match)};
+                    return eval_text_function(fn, args);
                 }}});
 
         m.emplace(
@@ -1712,63 +1720,39 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                   "regex_replace: expected (String, String, String[, Int])");
                           return ExprType::String;
                       },
-                      .exec = ScalarExec{
-                          .eval = [](std::string_view, const std::vector<ScalarValue>& args) -> IV {
-                              auto regex = compile_regex(std::get<std::string>(args[1]));
-                              if (!regex)
-                                  return std::unexpected(regex.error());
-                              return ScalarValue{replace_regex(
-                                  *regex, std::get<std::string>(args[0]),
-                                  std::get<std::string>(args[2]),
-                                  args.size() == 4 ? std::get<std::int64_t>(args[3]) : 1)};
-                          }}});
+                      .exec = ScalarExec{.eval = eval_text_function}});
 
         for (const auto* name : {"strip_chars", "strip_chars_start", "strip_chars_end"}) {
-            m.emplace(
-                name,
-                BuiltinFn{
-                    .min_args = 1,
-                    .max_args = 2,
-                    .infer = [](std::string_view fn, const std::vector<ExprType>& types) -> IT {
-                        for (const auto type : types) {
-                            if (type != ExprType::String) {
-                                return std::unexpected(std::string(fn) +
-                                                       ": arguments must be String");
-                            }
-                        }
-                        return ExprType::String;
-                    },
-                    .exec = ScalarExec{.eval = [](std::string_view fn,
-                                                  const std::vector<ScalarValue>& args) -> IV {
-                        // Unicode White_Space, including NEL and excluding zero-width space.
-                        constexpr std::string_view whitespace =
-                            "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
-                            "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
-                        std::string_view text = std::get<std::string>(args[0]);
-                        const std::string_view chars =
-                            args.size() == 1 ? whitespace
-                                             : std::string_view(std::get<std::string>(args[1]));
-                        if (fn != "strip_chars_end") {
-                            while (!text.empty()) {
-                                const auto width = utf8_codepoint_advance(text, 0);
-                                if (!chars.contains(text.substr(0, width)))
-                                    break;
-                                text.remove_prefix(width);
-                            }
-                        }
-                        if (fn != "strip_chars_start") {
-                            while (!text.empty()) {
-                                auto pos = text.size() - 1;
-                                while (pos &&
-                                       (static_cast<unsigned char>(text[pos]) & 0xc0U) == 0x80U)
-                                    --pos;
-                                if (!chars.contains(text.substr(pos)))
-                                    break;
-                                text.remove_suffix(text.size() - pos);
-                            }
-                        }
-                        return ScalarValue{std::string(text)};
-                    }}});
+            m.emplace(name,
+                      BuiltinFn{.min_args = 1,
+                                .max_args = 2,
+                                .infer = [](std::string_view fn,
+                                            const std::vector<ExprType>& types) -> IT {
+                                    for (const auto type : types) {
+                                        if (type != ExprType::String) {
+                                            return std::unexpected(std::string(fn) +
+                                                                   ": arguments must be String");
+                                        }
+                                    }
+                                    return ExprType::String;
+                                },
+                                .exec = ScalarExec{.eval = eval_text_function}});
+        }
+
+        // The internal two map one code point to one, as R's toupper() does.
+        for (const auto* name :
+             {"to_upper", "to_lower", "__ibex_simple_upper", "__ibex_simple_lower"}) {
+            m.emplace(name, BuiltinFn{.min_args = 1,
+                                      .max_args = 1,
+                                      .infer = [](std::string_view fn,
+                                                  const std::vector<ExprType>& a) -> IT {
+                                          if (a[0] != ExprType::String) {
+                                              return std::unexpected(std::string(fn) +
+                                                                     ": argument must be String");
+                                          }
+                                          return ExprType::String;
+                                      },
+                                      .exec = ScalarExec{.eval = eval_text_function}});
         }
 
         // substring(s, start[, length]): a Unicode-codepoint slice with Polars
@@ -4215,6 +4199,73 @@ auto fill_cast_failures(const ir::Expr& fallback, const Table& input, RowRange r
     return poison::make(std::move(failed));
 }
 
+/// A text function whose arguments after the first are constants, over the column
+/// of the first. Nullopt for another shape, which is evaluated row by row.
+auto text_call_kernel(const ir::CallExpr& call, const Table& input, RowRange range,
+                      const ColumnEvalCtx& ctx)
+    -> std::optional<std::expected<ComputedColumn, std::string>> {
+    if (call.args.empty() || !call.named_args.empty()) {
+        return std::nullopt;
+    }
+    std::vector<ScalarValue> constants;
+    constants.reserve(call.args.size());
+    for (std::size_t a = 1; a < call.args.size(); ++a) {
+        const auto& arg = call.args[a]->node;
+        if (const auto* literal = std::get_if<ir::Literal>(&arg)) {
+            constants.push_back(scalar_from_literal(*literal));
+        } else {
+            const auto* ref = std::get_if<ir::ColumnRef>(&arg);
+            if (ref == nullptr || ctx.scalars == nullptr ||
+                (!ref->lexical && input.find_entry(ref->name) != nullptr)) {
+                return std::nullopt;
+            }
+            const auto found = ctx.scalars->find(ref->name);
+            if (found == ctx.scalars->end()) {
+                return std::nullopt;
+            }
+            constants.push_back(found->second);
+        }
+        if (is_null_scalar(constants.back())) {
+            return std::nullopt;
+        }
+    }
+    auto source = eval_value_vec(*call.args[0], input, ctx.scalars, range, ctx.window,
+                                 ctx.window_aligned, ctx.externs);
+    if (!source) {
+        return std::unexpected(std::move(source.error()));
+    }
+    const auto* texts = std::get_if<Column<std::string>>(&deref_col(*source));
+    if (texts == nullptr) {
+        return std::nullopt;
+    }
+    // Made on this thread, for its regex is.
+    const auto function = text_function(call.callee, constants);
+    if (!function) {
+        // An error only if a row meets it.
+        return std::nullopt;
+    }
+    const ValidityBitmap* valid = source->get_validity();
+    Column<std::string> out;
+    out.reserve(range.count);
+    ValidityBitmap validity(range.count, true);
+    bool nulls = false;
+    std::string scratch;
+    for (std::size_t row = 0; row < range.count; ++row) {
+        const std::size_t at = source->offset + row;
+        const auto value =
+            valid == nullptr || (*valid)[at] ? (*function)((*texts)[at], scratch) : std::nullopt;
+        out.push_back(value.value_or(std::string_view{}));
+        if (!value.has_value()) {
+            validity.set(row, false);
+            nulls = true;
+        }
+    }
+    return ComputedColumn{
+        .column = ColumnValue{std::move(out)},
+        .validity = Nullness::fresh(nulls ? std::optional<ValidityBitmap>{std::move(validity)}
+                                          : std::nullopt)};
+}
+
 // Any other call over columns: a scalar builtin, `round`, or an extern.
 auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Table& input,
                        RowRange range, const ColumnEvalCtx& ctx, ExprType type)
@@ -4296,6 +4347,12 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
             return std::unexpected(values.error());
         }
         extern_values = std::move(*values);
+    }
+
+    if (is_text_function(call.callee)) {
+        if (auto text = text_call_kernel(call, input, range, ctx)) {
+            return std::move(*text);
+        }
     }
 
     const std::size_t n = range.count;

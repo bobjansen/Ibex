@@ -1174,10 +1174,11 @@ ibex_known_calls <- function() {
     if (!is.null(ibex_dplyr_state$known_calls)) return(ibex_dplyr_state$known_calls)
     names <- list(
         base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
-                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse", ibex_text_calls$base),
+                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse", ibex_text_calls$base, ibex_number_calls$base),
         stats = c("median", "cor", "sd"),
         dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "n", "n_distinct", "min_rank", "dense_rank", "row_number",
-                  "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all"),
+                  "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all",
+                  intersect(ibex_number_calls$dplyr, getNamespaceExports("dplyr"))),
         ibex = c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max", "rolling_count", "rolling_median",
                  "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis",
                  "rolling_first", "rolling_last", "window_start", "window_end")
@@ -1219,7 +1220,8 @@ ibex_optional_calls <- list(
     lubridate = c("year", "month", "day", "mday", "hour", "minute", "second", "wday"),
     stringr = c("str_detect", "str_starts", "str_ends", "str_replace", "str_replace_all", "str_remove",
                 "str_remove_all", "str_length", "str_sub", "str_trim", "str_c", "str_extract",
-                "str_to_upper", "str_to_lower")
+                "str_to_upper", "str_to_lower"),
+    tidyr = "replace_na"
 )
 
 ibex_text_calls <- list(
@@ -2104,14 +2106,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                 value$rank, value$ordered))
     }
 
-    if (identical(operator, "^") && length(expr) == 3L &&
-        identical(expr[[3]], 2)) {
-        value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
-        constant <- ibex_fold_captures("*", list(value, value), state, expr)
-        if (!is.null(constant)) return(constant)
-        return(ibex_expr_result(ibex_fragment("(", value$code, " * ", value$code, ")"),
-                                value$type, value$nullable, value$aggregate, value$refs,
-                                value$rank, value$ordered))
+    if (identical(operator, "^") && length(expr) == 3L) {
+        operands <- lapply(as.list(expr)[-1L], function(arg) {
+            ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate)
+        })
+        return(ibex_translate_power(operands[[1L]], operands[[2L]], state, expr))
     }
 
     if (!is.null(operator) && operator %in% c("+", "-", "*", "/", "%%", "%/%", "==", "!=", "<", "<=", ">", ">=", "&", "|")) {
@@ -2235,11 +2234,15 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
 
     identity <- ibex_call_identity(head, quo_env)
-    if (is.null(identity) || identity == "base::as.Date") {
+    number <- !is.null(identity) && identity %in% ibex_number_identities()
+    if (is.null(identity) || identity == "base::as.Date" || number) {
         constant <- ibex_evaluate_constant(expr, quo_env, x, state)
         if (!is.null(constant)) return(constant)
     }
     if (is.null(identity)) ibex_unsupported("Call is not in the Ibex translation registry or its R binding is masked.", expr)
+    if (number || (identity == "base::log" && length(expr) == 3L)) {
+        return(ibex_translate_number(identity, expr, quo_env, x, context, state, inside_aggregate, drops_missing))
+    }
     args <- as.list(expr)[-1]
     arg_names <- names(args) %||% rep("", length(args))
 
@@ -2571,6 +2574,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
 
     translated <- lapply(args, function(arg) ibex_translate_expr(arg, quo_env, x, context, state, inside_aggregate))
     ibex_refuse_infinite_time(translated, expr)
+    if (identity %in% paste0("base::", c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc"))) {
+        translated <- lapply(translated, ibex_number_operand, state, expr)
+    } else if (identity %in% c("base::pmin", "base::pmax", "dplyr::between")) {
+        translated <- ibex_count_logicals(translated, expr)
+    }
     if (identity == "dplyr::between" && isTRUE(state$null_float_comparison) && !drops_missing) {
         translated <- lapply(translated, ibex_null_nan_operand)
     }

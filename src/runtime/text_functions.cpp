@@ -6,15 +6,23 @@
 #include <ibex/runtime/regex.hpp>
 
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <iterator>
+#include <limits>
+#include <memory>
 #include <optional>
+#include <robin_hood.h>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ibex::runtime {
 
@@ -281,6 +289,192 @@ auto replace_function(std::span<const ScalarValue> constants)
     };
 }
 
+auto code_points(std::string_view text) -> std::vector<std::string_view> {
+    std::vector<std::string_view> points;
+    points.reserve(text.size());
+    for (std::size_t at = 0; at < text.size();) {
+        const std::size_t bytes = decode(text, at).bytes;
+        points.push_back(text.substr(at, bytes));
+        at += bytes;
+    }
+    return points;
+}
+
+/// Characters of one text that become those of another.
+struct CharacterMap {
+    /// What replaces each ASCII character; itself for most.
+    std::array<std::string, 128> ascii;
+    robin_hood::unordered_map<std::uint32_t, std::string> others;
+};
+
+auto replace_chars_function(const std::string& from, const std::string& to)
+    -> std::expected<TextFunction, std::string> {
+    const auto olds = code_points(from);
+    const auto news = code_points(to);
+    if (olds.size() != news.size()) {
+        return std::unexpected("the characters and their replacements differ in number");
+    }
+    auto map = std::make_shared<CharacterMap>();
+    for (std::size_t c = 0; c < map->ascii.size(); ++c) {
+        map->ascii.at(c) = static_cast<char>(c);
+    }
+    for (std::size_t i = 0; i < olds.size(); ++i) {
+        const std::uint32_t code = decode(olds[i], 0).code;
+        if (code < 0x80) {
+            map->ascii.at(code) = news[i];
+        } else if (code != kInvalid) {
+            map->others[code] = news[i];
+        }
+    }
+    return [map = std::shared_ptr<const CharacterMap>{std::move(map)}](
+               std::string_view text, std::string& scratch) -> std::optional<std::string_view> {
+        scratch.clear();
+        for (std::size_t at = 0; at < text.size();) {
+            const auto [code, bytes] = decode(text, at);
+            if (code < 0x80) {
+                scratch.append(map->ascii.at(code));
+            } else if (const auto found = map->others.find(code); found != map->others.end()) {
+                scratch.append(found->second);
+            } else {
+                scratch.append(text.substr(at, bytes));
+            }
+            at += bytes;
+        }
+        return scratch;
+    };
+}
+
+/// The `index`th piece of the text between separators, from the end if negative.
+auto split_get(std::string_view text, std::string_view separator, std::int64_t index)
+    -> std::optional<std::string_view> {
+    if (index >= 0) {
+        for (; index > 0; --index) {
+            const std::size_t at = text.find(separator);
+            if (at == std::string_view::npos) {
+                return std::nullopt;
+            }
+            text.remove_prefix(at + separator.size());
+        }
+        return text.substr(0, text.find(separator));
+    }
+    // From the left as well, for separators such as "aa" in "aaa".
+    std::int64_t pieces = 1;
+    for (std::size_t at = text.find(separator); at != std::string_view::npos;
+         at = text.find(separator, at + separator.size())) {
+        ++pieces;
+    }
+    return -index > pieces ? std::nullopt : split_get(text, separator, pieces + index);
+}
+
+/// Upper case for the first letter of each word, and lower case for the others. A
+/// word is letters, digits and underscores, with an apostrophe, a point or a colon
+/// between two letters. One that starts with a digit has no capital.
+void append_title(std::string_view text, std::string& out) {
+    enum class Kind : std::uint8_t { Letter, Digit, Underscore, Joint, Other };
+    const auto kind_of = [](std::uint32_t code) {
+        if (code < 0x80) {
+            const auto c = static_cast<char>(code);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                return Kind::Letter;
+            }
+            if (c >= '0' && c <= '9') {
+                return Kind::Digit;
+            }
+            if (c == '_') {
+                return Kind::Underscore;
+            }
+            return c == '\'' || c == '.' || c == ':' ? Kind::Joint : Kind::Other;
+        }
+        if (code == 0x2019 || code == 0x2018 || code == 0xb7) {
+            return Kind::Joint;
+        }
+        return code != kInvalid && find_range<CodeRange>(kCased, code) != nullptr ? Kind::Letter
+                                                                                  : Kind::Other;
+    };
+    const auto combining = [](std::uint32_t code) {
+        return code >= 0x80 && code != kInvalid &&
+               find_range<CodeRange>(kCaseIgnorable, code) != nullptr;
+    };
+    Kind before = Kind::Other;
+    Kind letter_before_joint = Kind::Other;
+    bool underscore_inside = false;
+    for (std::size_t at = 0; at < text.size();) {
+        const auto [code, bytes] = decode(text, at);
+        const std::string_view point = text.substr(at, bytes);
+        at += bytes;
+        const Kind kind = kind_of(code);
+        if (kind == Kind::Other && combining(code)) {
+            out.append(point);
+            continue;
+        }
+        const bool inside =
+            before == Kind::Letter || before == Kind::Digit ||
+            (before == Kind::Underscore && underscore_inside) ||
+            (kind == Kind::Letter && before == Kind::Joint && letter_before_joint == Kind::Letter);
+        if (kind == Kind::Letter && !inside) {
+            const std::size_t from = out.size();
+            append_upper(point, CaseMapping::Full, out);
+            // What becomes several letters, such as a sharp s, has one capital.
+            const std::string capital = out.substr(from);
+            const std::size_t first = capital.empty() ? 0 : decode(capital, 0).bytes;
+            if (first < capital.size()) {
+                out.resize(from + first);
+                append_lower(std::string_view{capital}.substr(first), CaseMapping::Full, out);
+            }
+        } else if (kind == Kind::Letter && code == kCapitalSigma) {
+            encode(ends_word(text, at - bytes, at) ? 0x3c2 : 0x3c3, out);
+        } else {
+            append_lower(point, CaseMapping::Full, out);
+        }
+        letter_before_joint = kind == Kind::Joint ? before : Kind::Other;
+        // One that comes first leaves the capital to the letter after it.
+        underscore_inside = kind == Kind::Underscore && inside;
+        before = kind;
+    }
+}
+
+/// R's as.character(): 15 significant digits, fixed or scientific, whichever is
+/// shorter.
+void append_r_number(double value, std::string& out) {
+    if (value == 0.0) {
+        out.push_back('0');
+        return;
+    }
+    std::array<char, 32> buffer{};
+    const char* const end = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value,
+                                          std::chars_format::scientific, 14)
+                                .ptr;
+    const std::string_view text{buffer.data(), static_cast<std::size_t>(end - buffer.data())};
+    const std::size_t e = text.find('e');
+    std::string_view mantissa = text.substr(0, e);
+    mantissa = mantissa.substr(0, mantissa.find_last_not_of('0') + 1);
+    if (mantissa.ends_with('.')) {
+        mantissa.remove_suffix(1);
+    }
+    const bool negative = value < 0;
+    const int digits =
+        static_cast<int>(mantissa.size()) - (negative ? 1 : 0) - (mantissa.contains('.') ? 1 : 0);
+    int exponent = 0;
+    std::string_view power = text.substr(e + 1);
+    const bool small = power.starts_with('-');
+    power.remove_prefix(1);
+    std::from_chars(power.data(), power.data() + power.size(), exponent);
+    exponent = small ? -exponent : exponent;
+    const int decimals = std::max(digits - 1 - exponent, 0);
+    const int fixed_width = std::max(exponent, 0) + 1 + (decimals > 0 ? decimals + 1 : 0);
+    const int scientific_width =
+        digits + (digits > 1 ? 1 : 0) + (std::abs(exponent) >= 100 ? 5 : 4);
+    if (fixed_width > scientific_width) {
+        out.append(mantissa).append(text.substr(e));
+        return;
+    }
+    std::array<char, 64> fixed{};
+    char* const last = std::to_chars(fixed.data(), fixed.data() + fixed.size(), value,
+                                     std::chars_format::fixed, decimals)
+                           .ptr;
+    out.append(fixed.data(), last);
+}
+
 }  // namespace
 
 void append_upper(std::string_view text, CaseMapping mapping, std::string& out) {
@@ -313,7 +507,63 @@ void append_lower(std::string_view text, CaseMapping mapping, std::string& out) 
 auto is_text_function(std::string_view name) -> bool {
     return name == "strip_chars" || name == "strip_chars_start" || name == "strip_chars_end" ||
            name == "regex_replace" || name == "regex_extract" || name == "to_upper" ||
-           name == "to_lower" || name == "__ibex_simple_upper" || name == "__ibex_simple_lower";
+           name == "to_lower" || name == "__ibex_simple_upper" || name == "__ibex_simple_lower" ||
+           name == "to_title" || name == "replace_chars" || name == "split_get" || name == "repeat";
+}
+
+auto is_text_counter(std::string_view name) -> bool {
+    return name == "regex_count" || name == "regex_find";
+}
+
+auto text_counter(std::string_view name, std::string_view pattern)
+    -> std::expected<TextCounter, std::string> {
+    auto regex = compile_regex(pattern);
+    if (!regex.has_value()) {
+        return std::unexpected(std::move(regex.error()));
+    }
+    if (name == "regex_count") {
+        return [regex = std::move(*regex)](std::string_view text) -> std::optional<std::int64_t> {
+            return count_regex(regex, text);
+        };
+    }
+    return [regex = std::move(*regex)](std::string_view text) -> std::optional<std::int64_t> {
+        const auto at = find_regex(regex, text);
+        if (!at.has_value()) {
+            return std::nullopt;
+        }
+        return std::ranges::count_if(text.substr(0, *at),
+                                     [](char byte) { return !is_continuation(byte); });
+    };
+}
+
+auto is_number_format(std::string_view name) -> bool {
+    return name == "format_fixed" || name == "__ibex_r_fixed" || name == "__ibex_r_number";
+}
+
+auto number_format(std::string_view name, std::int64_t digits)
+    -> std::expected<NumberFormat, std::string> {
+    constexpr std::int64_t kMaxDigits = 100;
+    if (digits < 0 || digits > kMaxDigits) {
+        return std::unexpected("the number of digits must be from 0 to 100");
+    }
+    const bool r_names = name != "format_fixed";
+    const bool shortest = name == "__ibex_r_number";
+    return [r_names, shortest, digits = static_cast<int>(digits)](double value, std::string& out) {
+        if (std::isnan(value)) {
+            out.append(r_names ? "NaN" : "nan");
+        } else if (std::isinf(value)) {
+            out.append(value < 0 ? "-" : "").append(r_names ? "Inf" : "inf");
+        } else if (shortest) {
+            append_r_number(value, out);
+        } else {
+            // The largest double has 309 digits before the point.
+            std::array<char, 512> buffer{};
+            char* const end = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value,
+                                            std::chars_format::fixed, digits)
+                                  .ptr;
+            out.append(buffer.data(), end);
+        }
+    };
 }
 
 auto text_function(std::string_view name, std::span<const ScalarValue> constants)
@@ -343,6 +593,45 @@ auto text_function(std::string_view name, std::span<const ScalarValue> constants
                 start = name != "strip_chars_end",
                 end = name != "strip_chars_start"](std::string_view text, std::string&) -> Result {
             return strip(text, chars, start, end);
+        };
+    }
+    if (name == "to_title") {
+        return [](std::string_view text, std::string& scratch) -> Result {
+            scratch.clear();
+            append_title(text, scratch);
+            return scratch;
+        };
+    }
+    if (name == "replace_chars") {
+        return replace_chars_function(std::get<std::string>(constants[0]),
+                                      std::get<std::string>(constants[1]));
+    }
+    if (name == "split_get") {
+        const auto& separator = std::get<std::string>(constants[0]);
+        const std::int64_t index = std::get<std::int64_t>(constants[1]);
+        if (separator.empty()) {
+            return std::unexpected("the separator is empty");
+        }
+        if (index == std::numeric_limits<std::int64_t>::min()) {
+            return std::unexpected("the index is out of range");
+        }
+        return [separator, index](std::string_view text, std::string&) -> Result {
+            return split_get(text, separator, index);
+        };
+    }
+    if (name == "repeat") {
+        constexpr std::int64_t kMaxTimes = std::int64_t{1} << 30;
+        const std::int64_t times = std::get<std::int64_t>(constants[0]);
+        if (times < 0 || times > kMaxTimes) {
+            return std::unexpected("the number of times must be from 0 to 1073741824");
+        }
+        return [times](std::string_view text, std::string& scratch) -> Result {
+            scratch.clear();
+            scratch.reserve(text.size() * static_cast<std::size_t>(times));
+            for (std::int64_t i = text.empty() ? times : 0; i < times; ++i) {
+                scratch.append(text);
+            }
+            return scratch;
         };
     }
     const bool upper = name.ends_with("upper");

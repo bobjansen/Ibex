@@ -65,3 +65,16 @@ parts[select { colour = regex_extract(p_name, "(green|blue)", 1), symbol = from_
 // Compare without regard to case.
 parts[filter to_lower(p_name) == "green", select { loud = to_upper(p_name) }];
 parts[select { padded = pad_end(p_name, 16, "."), quoted = regex_escape(p_name) }];
+
+// Count matches, take a text apart, and write numbers.
+parts[select {
+    letters_e = regex_count(p_name, "e"),
+    first_e   = regex_find(p_name, "e"),       // null where there is none
+    brand     = split_get(p_type, " ", -1),    // the last word
+    title     = to_title(p_name),
+    code      = replace_chars(p_type, " ", "_"),
+}];
+Table { price = [2.5, 1999.995], stars = [2, 5] }[select {
+    label = format_fixed(price, 2),
+    stars = repeat("*", stars),
+}];

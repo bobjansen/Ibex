@@ -243,6 +243,12 @@
           <tr><td><code>regex_contains(s, pattern)</code>, <code>regex_replace(s, pattern, replacement[, limit])</code></td><td>Search or replace with RE2. Replacement defaults to the first match. A negative limit replaces all. Use <code>$1</code> for a capture.</td></tr>
           <tr><td><code>strip_chars(s[, chars])</code>, <code>strip_chars_start</code>, <code>strip_chars_end</code></td><td>Trim surrounding, leading, or trailing Unicode whitespace or a set of literal characters.</td></tr>
           <tr><td><code>to_upper(s)</code>, <code>to_lower(s)</code></td><td>Change the case by the rules of Unicode, whatever the locale. The length may change: <code>to_upper("straße")</code> is <code>"STRASSE"</code>.</td></tr>
+          <tr><td><code>to_title(s)</code></td><td>Upper case for the first letter of each word and lower case for the rest.</td></tr>
+          <tr><td><code>replace_chars(s, from, to)</code></td><td>Replace each character of <code>from</code> by the one at the same place in <code>to</code>.</td></tr>
+          <tr><td><code>split_get(s, separator, i)</code></td><td>One piece of a text between separators, from <code>0</code>, or from the end with <code>-1</code>. Null if there is none.</td></tr>
+          <tr><td><code>repeat(s, n)</code></td><td>The text <code>n</code> times in a row.</td></tr>
+          <tr><td><code>regex_count(s, pattern)</code>, <code>regex_find(s, pattern)</code></td><td>The number of matches, and the characters before the first one (null without a match).</td></tr>
+          <tr><td><code>format_fixed(x, digits)</code></td><td>A number as text with a fixed number of decimals: <code>format_fixed(2.5, 2)</code> is <code>"2.50"</code>.</td></tr>
           <tr><td><code>contains_fragments(s, pattern)</code></td><td>Search anywhere for ordered literals. Each <code>.*</code> gap can span any characters except a line feed. All other characters are literal. A null argument yields null.</td></tr>
           <tr><td><code>is_in(x, list)</code></td><td><code>Bool</code>: whether <code>x</code> equals a value of a list literal or a <code>Series</code>, as in <code>is_in(symbol, ["AAPL", "MSFT"])</code>. Fast for long lists. Null where <code>x</code> is; the list holds no nulls.</td></tr>
           <tr><td><code>like(s, pattern)</code></td><td><code>Bool</code>: SQL-LIKE match over the whole string. See below.</td></tr>

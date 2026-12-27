@@ -11437,6 +11437,72 @@ TEST_CASE("computed text is the same on one thread and on several", "[update][te
     }
 }
 
+TEST_CASE("text is counted, split, repeated and written from numbers", "[expr][text]") {
+    runtime::Table table;
+    table.add_column("s",
+                     Column<std::string>{"it's a_b-c", "\u00e9a__b", "", "3rd _x \u00dfa", "null"},
+                     {true, true, true, true, false});
+    table.add_column("n", Column<std::int64_t>{0, 1, 2, 3, 1});
+    table.add_column("x", Column<double>{1.005, -100000.0, 1.0 / 3.0,
+                                         std::numeric_limits<double>::infinity(), 123456.0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    const auto run = [&](const std::string& code) {
+        auto ir = require_ir(("t[select { r = " + code + " }];").c_str());
+        return runtime::interpret(*ir, registry);
+    };
+    // Rows of `code`; nullopt is a null. The second spelling takes the per-row path.
+    const auto check = [&]<typename T>(const std::string& code,
+                                       const std::vector<std::optional<T>>& expected) {
+        for (const std::string& text : {code, "case { n > 100 => null, else => " + code + " }"}) {
+            CAPTURE(text);
+            const auto result = run(text);
+            REQUIRE(result.has_value());
+            const auto* entry = result->find_entry("r");
+            const auto& column = std::get<Column<T>>(*entry->column);
+            for (std::size_t row = 0; row < expected.size(); ++row) {
+                CAPTURE(row);
+                CHECK(runtime::is_null(*entry, row) == !expected[row].has_value());
+                if (expected[row].has_value()) {
+                    CHECK(column[row] == *expected[row]);
+                }
+            }
+        }
+    };
+    using Texts = std::vector<std::optional<std::string>>;
+    using Ints = std::vector<std::optional<std::int64_t>>;
+    check("regex_count(s, \"[a-c]\")", Ints{3, 2, 0, 1, std::nullopt});
+    check("regex_count(s, \"x*\")", Ints{11, 6, 1, 9, std::nullopt});
+    check("regex_find(s, \"a\")", Ints{5, 1, std::nullopt, 8, std::nullopt});
+    check("split_get(s, \"_\", 1)", Texts{"b-c", "", std::nullopt, "x \u00dfa", std::nullopt});
+    check("split_get(s, \"_\", -1)", Texts{"b-c", "b", "", "x \u00dfa", std::nullopt});
+    check("split_get(s, \"_\", -3)",
+          Texts{std::nullopt, "\u00e9a", std::nullopt, std::nullopt, std::nullopt});
+    check("repeat(s, 2)", Texts{"it's a_b-cit's a_b-c", "\u00e9a__b\u00e9a__b", "",
+                                "3rd _x \u00dfa3rd _x \u00dfa", std::nullopt});
+    check("repeat(\"ab\", n)", Texts{"", "ab", "abab", "ababab", "ab"});
+    check("replace_chars(s, \"_a\u00e9\", \"-\u00e9a\")",
+          Texts{"it's \u00e9-b-c", "a\u00e9--b", "", "3rd -x \u00df\u00e9", std::nullopt});
+    check("to_title(s)", Texts{"It's A_b-C", "\u00c9a__b", "", "3rd _X Ssa", std::nullopt});
+    check("format_fixed(x, 2)", Texts{"1.00", "-100000.00", "0.33", "inf", "123456.00"});
+    check("format_fixed(n, 1)", Texts{"0.0", "1.0", "2.0", "3.0", "1.0"});
+    check("__ibex_r_number(x)", Texts{"1.005", "-1e+05", "0.333333333333333", "Inf", "123456"});
+
+    for (const auto& [code, message] : std::vector<std::pair<std::string, std::string>>{
+             {"regex_count(s, \"(\")", "invalid RE2 pattern"},
+             {"split_get(s, \"\", 0)", "the separator is empty"},
+             {"repeat(s, 0 - 1)", "number of times"},
+             {"replace_chars(s, \"ab\", \"x\")", "differ in number"},
+             {"format_fixed(x, 101)", "number of digits"},
+             {"format_fixed(s, 1)", "expected (Float64, Int)"},
+         }) {
+        CAPTURE(code);
+        const auto result = run(code);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().contains(message));
+    }
+}
+
 TEST_CASE("to_upper and to_lower follow Unicode", "[expr][text]") {
     struct Case {
         std::string text;

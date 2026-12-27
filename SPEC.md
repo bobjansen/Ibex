@@ -5220,12 +5220,19 @@ extern implementations. The recommended path for custom scalar logic is
 | `like(s, pattern)` | `(String, String) -> Bool` (SQL-LIKE matching, see below) |
 | `strip_chars(s[, chars])`, `strip_chars_start`, `strip_chars_end` | `String` result. Trim Unicode White_Space or a supplied set of code points from both ends, the start, or the end. An empty set preserves the input. |
 | `to_upper(s)`, `to_lower(s)` | `String -> String`. Change the case by the rules of Unicode 16, whatever the locale. The length may change: `to_upper("straße")` is `"STRASSE"`. A `Σ` that ends a word becomes `ς` in lower case, and `σ` elsewhere. |
+| `to_title(s)` | `String -> String`. Upper case for the first letter of each word and lower case for the rest. A word is letters, digits and underscores, with an apostrophe, point or colon between two letters; one that starts with a digit has no capital. |
+| `replace_chars(s, from, to)` | `(String, String, String) -> String`. Replace each character of `from` by the one at the same place in `to`, which has as many. |
+| `split_get(s, separator, i)` | `(String, String, Int) -> String`. The piece `i` of the text between separators, counted from 0, or from the end with `-1` as the last. Null if there is none. The separator is plain text and not empty. |
+| `repeat(s, n)` | `(String, Int) -> String`. The text `n` times in a row; `n` is not negative. |
+| `format_fixed(x, digits)` | `(Numeric, Int) -> String`. The number with 0 to 100 decimals, rounded from its exact value: `format_fixed(1.005, 2)` is `"1.00"`, for the nearest Float64 is below 1.005. |
 | `from_code_point(n)` | `Int -> String`. Encode one Unicode scalar value as UTF-8. Surrogates and out-of-range integers raise an error. |
 | `pad_start(s, width[, fill])`, `pad_end(s, width[, fill])` | Pad to a minimum width in Unicode code points with one fill character (default space). |
 | `zfill(s, width)` | Pad to width with zeros after an optional leading sign. |
 | `regex_escape(s)` | Quote regex metacharacters so the string matches literally. |
 | `regex_extract(s, pattern, group)` | `(String, String, Int) -> String`. Group zero selects the whole match. Missing matches and absent groups yield null. |
 | `regex_contains(s, pattern)` | `(String, String) -> Bool`. Search anywhere using RE2. |
+| `regex_count(s, pattern)` | `(String, String) -> Int`. The number of matches that do not overlap. |
+| `regex_find(s, pattern)` | `(String, String) -> Int`. The characters before the first match, so that `substring(s, regex_find(s, pattern))` starts with it. Null without a match. |
 | `regex_replace(s, pattern, replacement[, limit])` | `String`. Replace the first match by default, up to a nonnegative limit, or all matches for a negative limit. |
 | `contains_fragments(s, pattern)` | `(String, String) -> Bool` (ordered literal search, see below) |
 | `length(s)` | `String -> Int64` (Unicode code-point count, see below) |

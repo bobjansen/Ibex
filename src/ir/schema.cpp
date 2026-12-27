@@ -307,10 +307,14 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             call->callee == "strip_chars" || call->callee == "strip_chars_start" ||
             call->callee == "strip_chars_end" || call->callee == "to_upper" ||
             call->callee == "to_lower" || call->callee == "__ibex_simple_upper" ||
-            call->callee == "__ibex_simple_lower") {
+            call->callee == "__ibex_simple_lower" || call->callee == "to_title" ||
+            call->callee == "replace_chars" || call->callee == "split_get" ||
+            call->callee == "repeat" || call->callee == "format_fixed" ||
+            call->callee == "__ibex_r_fixed" || call->callee == "__ibex_r_number") {
             return ColumnType::String;
         }
-        if (call->callee == "length" || call->callee == "byte_length") {
+        if (call->callee == "length" || call->callee == "byte_length" ||
+            call->callee == "regex_count" || call->callee == "regex_find") {
             return ColumnType::Int64;
         }
         if (call->callee == "regex_contains" || call->callee == "like" ||

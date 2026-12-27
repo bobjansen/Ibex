@@ -228,14 +228,101 @@ namespace {
 /// The functions of `text_function` on one row; no argument is null.
 auto eval_text_function(std::string_view name, const std::vector<ScalarValue>& args)
     -> std::expected<ScalarValue, std::string> {
+    const auto failed = [&](const std::string& error) {
+        return std::unexpected(error.starts_with("invalid RE2") ? error
+                                                                : std::string(name) + ": " + error);
+    };
+    if (std::ranges::any_of(args, [](const auto& arg) { return is_null_scalar(arg); })) {
+        // Only those that may give a null meet one.
+        return ScalarValue{
+            NullScalar{is_text_counter(name) ? ScalarKind::Int : ScalarKind::String}};
+    }
+    if (is_text_counter(name)) {
+        const auto counter = text_counter(name, std::get<std::string>(args[1]));
+        if (!counter) {
+            return failed(counter.error());
+        }
+        const auto count = (*counter)(std::get<std::string>(args[0]));
+        return count.has_value() ? ScalarValue{*count} : ScalarValue{NullScalar{ScalarKind::Int}};
+    }
+    if (is_number_format(name)) {
+        const auto format =
+            number_format(name, args.size() == 2 ? std::get<std::int64_t>(args[1]) : 0);
+        if (!format) {
+            return failed(format.error());
+        }
+        const auto* whole = std::get_if<std::int64_t>(args.data());
+        std::string text;
+        (*format)(whole != nullptr ? static_cast<double>(*whole) : std::get<double>(args[0]), text);
+        return ScalarValue{std::move(text)};
+    }
     const auto function = text_function(name, std::span{args}.subspan(1));
     if (!function) {
-        return std::unexpected(function.error());
+        return failed(function.error());
     }
     std::string scratch;
     const auto value = (*function)(std::get<std::string>(args[0]), scratch);
     return value.has_value() ? ScalarValue{std::string{*value}}
                              : ScalarValue{NullScalar{ScalarKind::String}};
+}
+
+/// What a function of `eval_text_function` takes and gives.
+struct TextSignature {
+    std::string_view name;
+    std::vector<ExprType> takes;
+    ExprType gives;
+    /// Whether it gives a null for some texts.
+    bool may_be_null = false;
+};
+
+auto text_signatures() -> const std::vector<TextSignature>& {
+    static const std::vector<TextSignature> signatures{
+        {.name = "to_title", .takes = {ExprType::String}, .gives = ExprType::String},
+        {.name = "replace_chars",
+         .takes = {ExprType::String, ExprType::String, ExprType::String},
+         .gives = ExprType::String},
+        {.name = "split_get",
+         .takes = {ExprType::String, ExprType::String, ExprType::Int},
+         .gives = ExprType::String,
+         .may_be_null = true},
+        {.name = "repeat", .takes = {ExprType::String, ExprType::Int}, .gives = ExprType::String},
+        {.name = "regex_count",
+         .takes = {ExprType::String, ExprType::String},
+         .gives = ExprType::Int},
+        {.name = "regex_find",
+         .takes = {ExprType::String, ExprType::String},
+         .gives = ExprType::Int,
+         .may_be_null = true},
+        {.name = "format_fixed",
+         .takes = {ExprType::Double, ExprType::Int},
+         .gives = ExprType::String},
+        {.name = "__ibex_r_fixed",
+         .takes = {ExprType::Double, ExprType::Int},
+         .gives = ExprType::String},
+        {.name = "__ibex_r_number", .takes = {ExprType::Double}, .gives = ExprType::String},
+    };
+    return signatures;
+}
+
+auto infer_text_signature(std::string_view fn, const std::vector<ExprType>& types)
+    -> std::expected<ExprType, std::string> {
+    const auto signature = std::ranges::find(text_signatures(), fn, &TextSignature::name);
+    std::string expected;
+    bool fits = true;
+    for (std::size_t i = 0; i < types.size(); ++i) {
+        const ExprType wanted = signature->takes[i];
+        // An Int will do for a Double.
+        fits = fits &&
+               (types[i] == wanted || (wanted == ExprType::Double && types[i] == ExprType::Int));
+        expected += expected.empty() ? "" : ", ";
+        expected += wanted == ExprType::String ? "String"
+                    : wanted == ExprType::Int  ? "Int"
+                                               : "Float64";
+    }
+    if (!fits) {
+        return std::unexpected(std::string(fn) + ": expected (" + expected + ")");
+    }
+    return signature->gives;
 }
 
 // Extract a calendar/clock field from a Date or Timestamp value.
@@ -1779,22 +1866,27 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
 
         m.emplace(
             "regex_extract",
-            BuiltinFn{
-                .min_args = 3,
-                .max_args = 3,
-                .null_policy = NullPolicy::Handles,
-                .infer = [](std::string_view, const std::vector<ExprType>& types) -> IT {
-                    if (types[0] != ExprType::String || types[1] != ExprType::String ||
-                        types[2] != ExprType::Int)
-                        return std::unexpected("regex_extract: expected (String, String, Int)");
-                    return ExprType::String;
-                },
-                .exec = ScalarExec{.eval = [](std::string_view fn,
-                                              const std::vector<ScalarValue>& args) -> IV {
-                    if (std::ranges::any_of(args, [](const auto& a) { return is_null_scalar(a); }))
-                        return ScalarValue{NullScalar{ScalarKind::String}};
-                    return eval_text_function(fn, args);
-                }}});
+            BuiltinFn{.min_args = 3,
+                      .max_args = 3,
+                      .null_policy = NullPolicy::Handles,
+                      .infer = [](std::string_view, const std::vector<ExprType>& types) -> IT {
+                          if (types[0] != ExprType::String || types[1] != ExprType::String ||
+                              types[2] != ExprType::Int)
+                              return std::unexpected(
+                                  "regex_extract: expected (String, String, Int)");
+                          return ExprType::String;
+                      },
+                      .exec = ScalarExec{.eval = eval_text_function}});
+
+        for (const auto& [name, takes, gives, may_be_null] : text_signatures()) {
+            const auto arity = static_cast<std::int16_t>(takes.size());
+            m.emplace(name, BuiltinFn{.min_args = arity,
+                                      .max_args = arity,
+                                      .null_policy =
+                                          may_be_null ? NullPolicy::Handles : NullPolicy::Propagate,
+                                      .infer = infer_text_signature,
+                                      .exec = ScalarExec{.eval = eval_text_function}});
+        }
 
         m.emplace(
             "regex_replace",
@@ -4355,9 +4447,62 @@ auto text_call_kernel(const ir::CallExpr& call, const Table& input, RowRange ran
     if (!source) {
         return std::unexpected(std::move(source.error()));
     }
+    const ValidityBitmap* valid = source->get_validity();
+    ValidityBitmap validity(range.count, true);
+    bool nulls = false;
+    // The value of each row, from `f(row in the source)`; nullopt is a null.
+    const auto build = [&]<typename T>(Column<T> out, const auto& f) {
+        out.reserve(range.count);
+        for (std::size_t row = 0; row < range.count; ++row) {
+            const std::size_t at = source->offset + row;
+            const auto value = valid == nullptr || (*valid)[at] ? f(at) : std::nullopt;
+            if (value.has_value()) {
+                out.push_back(*value);
+            } else {
+                out.push_back({});
+                validity.set(row, false);
+                nulls = true;
+            }
+        }
+        return ComputedColumn{
+            .column = ColumnValue{std::move(out)},
+            .validity = Nullness::fresh(nulls ? std::optional<ValidityBitmap>{std::move(validity)}
+                                              : std::nullopt)};
+    };
+    std::string scratch;
+    if (is_number_format(call.callee)) {
+        const auto format = number_format(
+            call.callee, constants.empty() ? 0 : std::get<std::int64_t>(constants[0]));
+        if (!format) {
+            return std::nullopt;
+        }
+        const auto write = [&](const auto& numbers) {
+            return build(Column<std::string>{}, [&](std::size_t at) {
+                scratch.clear();
+                (*format)(static_cast<double>(numbers[at]), scratch);
+                return std::optional<std::string_view>{scratch};
+            });
+        };
+        const auto& numbers = deref_col(*source);
+        if (const auto* doubles = std::get_if<Column<double>>(&numbers)) {
+            return write(*doubles);
+        }
+        if (const auto* ints = std::get_if<Column<std::int64_t>>(&numbers)) {
+            return write(*ints);
+        }
+        return std::nullopt;
+    }
     const auto* texts = std::get_if<Column<std::string>>(&deref_col(*source));
     if (texts == nullptr) {
         return std::nullopt;
+    }
+    if (is_text_counter(call.callee)) {
+        const auto counter = text_counter(call.callee, std::get<std::string>(constants.at(0)));
+        if (!counter) {
+            return std::nullopt;
+        }
+        return build(Column<std::int64_t>{},
+                     [&](std::size_t at) { return (*counter)((*texts)[at]); });
     }
     // Made on this thread, for its regex is.
     const auto function = text_function(call.callee, constants);
@@ -4365,26 +4510,8 @@ auto text_call_kernel(const ir::CallExpr& call, const Table& input, RowRange ran
         // An error only if a row meets it.
         return std::nullopt;
     }
-    const ValidityBitmap* valid = source->get_validity();
-    Column<std::string> out;
-    out.reserve(range.count);
-    ValidityBitmap validity(range.count, true);
-    bool nulls = false;
-    std::string scratch;
-    for (std::size_t row = 0; row < range.count; ++row) {
-        const std::size_t at = source->offset + row;
-        const auto value =
-            valid == nullptr || (*valid)[at] ? (*function)((*texts)[at], scratch) : std::nullopt;
-        out.push_back(value.value_or(std::string_view{}));
-        if (!value.has_value()) {
-            validity.set(row, false);
-            nulls = true;
-        }
-    }
-    return ComputedColumn{
-        .column = ColumnValue{std::move(out)},
-        .validity = Nullness::fresh(nulls ? std::optional<ValidityBitmap>{std::move(validity)}
-                                          : std::nullopt)};
+    return build(Column<std::string>{},
+                 [&](std::size_t at) { return (*function)((*texts)[at], scratch); });
 }
 
 /// The calendar functions over a Date or Timestamp column, with a literal for the
@@ -4608,7 +4735,8 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
             return std::move(*column);
         }
     }
-    if (is_text_function(call.callee)) {
+    if (is_text_function(call.callee) || is_text_counter(call.callee) ||
+        is_number_format(call.callee)) {
         if (auto text = text_call_kernel(call, input, range, ctx)) {
             return std::move(*text);
         }

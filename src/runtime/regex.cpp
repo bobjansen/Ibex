@@ -143,6 +143,37 @@ auto extract_regex(const CompiledRegex& regex, std::string_view text, std::int64
     return std::string(groups.back().data(), groups.back().size());
 }
 
+auto find_regex(const CompiledRegex& regex, std::string_view text) -> std::optional<std::size_t> {
+    const auto input = piece(text);
+    re2::StringPiece match;
+    if (!regex->Match(input, 0, input.size(), re2::RE2::UNANCHORED, &match, 1)) {
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(match.data() - input.data());
+}
+
+auto count_regex(const CompiledRegex& regex, std::string_view text) -> std::int64_t {
+    const auto input = piece(text);
+    re2::StringPiece match;
+    std::int64_t count = 0;
+    std::size_t counted = 0;
+    std::size_t pos = 0;
+    while (regex->Match(input, pos, input.size(), re2::RE2::UNANCHORED, &match, 1)) {
+        const auto begin = static_cast<std::size_t>(match.data() - input.data());
+        const auto end = begin + match.size();
+        // An empty match right after another one is not one more.
+        if (count == 0 || end != counted || begin != end) {
+            ++count;
+            counted = end;
+        }
+        if (begin == end && end == text.size()) {
+            break;
+        }
+        pos = begin == end ? like_next_code_point(text, end) : end;
+    }
+    return count;
+}
+
 auto replace_regex(const CompiledRegex& regex, std::string_view text, std::string_view replacement,
                    std::int64_t limit) -> std::string {
     const auto input = piece(text);

@@ -3093,8 +3093,8 @@ auto aggregate_call_to_spec(const ir::CallExpr& call, std::string alias)
 
     const auto* col_ref = ir::as_column_ref(*call.args[0]);
     if (col_ref == nullptr) {
-        return std::unexpected(call.callee +
-                               "(): grouped update aggregate argument must be a column name");
+        // A computed argument: the fold path materialises it.
+        return std::optional<ir::AggSpec>{};
     }
 
     double param = 0.0;

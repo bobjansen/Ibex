@@ -4473,6 +4473,23 @@ TEST_CASE("E2E: __ibex_list_get over many rows keeps the list as its dictionary"
               .rows() == 0);
 }
 
+TEST_CASE("E2E: update reduces a computed value of no rows", "[e2e][update]") {
+    runtime::Table t;
+    t.add_column("g", Column<std::string>{"a", "b"});
+    t.add_column("i", Column<std::int64_t>{3, 1});
+    const runtime::TableRegistry tables{{"t", t}};
+    for (const std::string by : {"", ", by g"}) {
+        const auto out =
+            run("t[filter i > 9][update { m = median(i * 2, default = null), s = "
+                "sum(i * 2), c = count(i) }" +
+                    by + "];",
+                tables);
+        CHECK(out.rows() == 0);
+        CHECK(out.columns.size() == 5);
+        CHECK(std::holds_alternative<Column<double>>(*out.find("m")));
+    }
+}
+
 TEST_CASE("E2E: a right or outer join keeps the text of keys encoded apart", "[e2e][join]") {
     const auto encoded = [](const std::vector<std::string>& dictionary,
                             const std::vector<std::int32_t>& codes) {

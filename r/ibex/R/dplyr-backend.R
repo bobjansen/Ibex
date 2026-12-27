@@ -408,7 +408,7 @@ ibex_file_tbl <- function(session, plugin, declaration, call, display_name, fall
 # An `ibex_tbl` is a list of fields, and a table may have a column called
 # `schema` or `source`. So the operators have two sets of methods. R looks for a
 # method where the call is before it looks at the registered ones: code in this
-# package finds the four below and reads fields, and everyone else gets the
+# package finds the ones below and reads fields, and everyone else gets the
 # `ibex_column` functions that NAMESPACE registers.
 `$.ibex_tbl` <- function(x, name) .subset2(x, name)
 
@@ -422,6 +422,13 @@ ibex_file_tbl <- function(session, plugin, declaration, call, display_name, fall
 }
 
 `[[<-.ibex_tbl` <- `$<-.ibex_tbl`
+
+`[<-.ibex_tbl` <- function(x, i, value) {
+    class <- oldClass(x)
+    x <- unclass(x)
+    x[i] <- value
+    structure(x, class = class)
+}
 
 ibex_column <- function(x, name) {
     if (name %in% names(x)) return(collect(x)[[name]])
@@ -444,7 +451,33 @@ ibex_column2 <- function(x, i, ...) {
     collect(x)[[i]]
 }
 
-ibex_column_assign <- function(x, name, value) {
+# `t["x"]` and `t[, "x"]` select columns and stay lazy.
+ibex_columns <- function(x, i, j, ..., drop = FALSE) {
+    # `t[i]` has two arguments besides `drop`, and `t[i, ]` has three.
+    columns_only <- nargs() - (!missing(drop)) == 2L
+    if (...length() || (!columns_only && !missing(i))) {
+        rlang::abort("An ibex_tbl has no rows to index until you collect() it. Use filter() or slice_head().")
+    }
+    if (!isFALSE(drop)) {
+        rlang::abort("`[` on an ibex_tbl always gives a table. Use `[[` or pull() for a vector.")
+    }
+    if (if (columns_only) missing(i) else missing(j)) return(x)
+    columns <- names(x)
+    wanted <- if (columns_only) i else j
+    names <- unname(stats::setNames(columns, columns)[wanted])
+    if (anyNA(names)) {
+        unknown <- if (is.logical(wanted)) length(wanted) else wanted[is.na(names)]
+        rlang::abort(paste0("There is no column ", paste0("`", unknown, "`", collapse = ", "), "."))
+    }
+    if (anyDuplicated(names)) {
+        rlang::abort("`[` on an ibex_tbl cannot select a column twice.")
+    }
+    # As in dplyr, a grouping column that goes leaves the others.
+    x$groups <- intersect(x$groups, names)
+    ibex_select_impl(x, stats::setNames(match(names, columns), names))
+}
+
+ibex_column_assign <- function(x, ..., value) {
     rlang::abort("A column of an ibex_tbl cannot be assigned to. Use mutate(), or collect() first.")
 }
 

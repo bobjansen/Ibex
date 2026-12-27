@@ -731,6 +731,56 @@ auto unify_string_storage(const std::vector<const Table*>& inputs, std::vector<T
     return tables;
 }
 
+/// The texts of `sources` one after the other in `dst`, which is empty: their
+/// characters in one copy each, and their offsets moved up.
+void append_texts(Column<std::string>& dst, const std::vector<const Column<std::string>*>& sources,
+                  std::size_t rows) {
+    std::size_t chars = 0;
+    for (const auto* src : sources) {
+        if (!src->empty()) {
+            chars += src->offsets_data()[src->size()] - src->offsets_data()[0];
+        }
+    }
+    dst.resize_for_gather(rows, chars);
+    std::uint32_t* offsets = dst.offsets_data();
+    char* text = dst.chars_data();
+    offsets[0] = 0;
+    std::uint32_t written = 0;
+    for (const auto* src : sources) {
+        const std::size_t n = src->size();
+        if (n == 0) {
+            continue;
+        }
+        const std::uint32_t* from = src->offsets_data();
+        const std::uint32_t first = from[0];
+        const std::uint32_t length = from[n] - first;
+        if (length > 0) {
+            std::memcpy(text + written, src->chars_data() + first, length);
+        }
+        ++offsets;
+        for (std::size_t r = 0; r < n; ++r) {
+            offsets[r] = from[r + 1] - first + written;
+        }
+        offsets += n - 1;
+        written += length;
+    }
+}
+
+/// The integers of `sources` one after the other when all are stored in 32
+/// bits, and then so is the result.
+auto append_int32(const std::vector<const Column<std::int64_t>*>& sources, std::size_t rows)
+    -> std::optional<Column<std::int64_t>> {
+    if (!std::ranges::all_of(sources, [](const auto* src) { return src->is_compact_int32(); })) {
+        return std::nullopt;
+    }
+    ::ibex::detail::NoInitVector<std::int32_t> values(rows);
+    std::int32_t* out = values.data();
+    for (const auto* src : sources) {
+        out = std::copy_n(src->compact_int32_data(), src->size(), out);
+    }
+    return Column<std::int64_t>::from_compact_int32(std::move(values));
+}
+
 }  // namespace
 
 auto rbind_table(const std::vector<const Table*>& tables,
@@ -788,14 +838,14 @@ auto rbind_table(const std::vector<const Table*>& tables,
         total_rows += t->rows();
     }
 
-    // Output row sequence as (operand, source-row) pairs. Without a merge key
-    // this is just every operand's rows in order; with one we k-way merge the
-    // already-sorted operands so the result lands sorted in a single pass —
-    // no concatenate-then-sort. Every column (and validity bitmap) is then
-    // gathered through this one order.
+    // The operand and source row of each output row, with a merge key: we k-way
+    // merge the already-sorted operands so the result lands sorted in a single
+    // pass — no concatenate-then-sort. Every column (and validity bitmap) is
+    // then gathered through this one order. Without a merge key the output is
+    // every operand's rows in turn, and needs no list.
     std::vector<std::pair<std::size_t, std::size_t>> order;
-    order.reserve(total_rows);
     if (merge_key.has_value()) {
+        order.reserve(total_rows);
         const std::size_t mci = ref.index.at(*merge_key);
         std::vector<std::vector<std::int64_t>> keys(unified_tables.size());
         for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
@@ -825,14 +875,36 @@ auto rbind_table(const std::vector<const Table*>& tables,
             order.emplace_back(best, cursor[best]);
             ++cursor[best];
         }
-    } else {
+    }
+    // Calls `visit(operand, source row)` for each output row in turn, until it
+    // returns false.
+    const auto for_each_row = [&](const auto& visit) {
+        if (merge_key.has_value()) {
+            for (const auto& [ti, r] : order) {
+                if (!visit(ti, r)) {
+                    return;
+                }
+            }
+            return;
+        }
         for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
-            const std::size_t n = unified_tables[ti]->rows();
-            for (std::size_t r = 0; r < n; ++r) {
-                order.emplace_back(ti, r);
+            for (std::size_t r = 0, n = unified_tables[ti]->rows(); r < n; ++r) {
+                if (!visit(ti, r)) {
+                    return;
+                }
             }
         }
-    }
+    };
+
+    // Column `ci` of every operand.
+    const auto sources_of = [&]<typename Col>(std::size_t ci) {
+        std::vector<const Col*> sources;
+        sources.reserve(unified_tables.size());
+        for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
+            sources.push_back(&std::get<Col>(*unified_tables[ti]->columns[col_pos[ti][ci]].column));
+        }
+        return sources;
+    };
 
     Table out;
     out.columns.reserve(ncols);
@@ -863,21 +935,27 @@ auto rbind_table(const std::vector<const Table*>& tables,
             }
             Column<Decimal> dst = make_decimal_column(unified);
             dst.reserve(total_rows);
-            for (const auto& [ti, r] : order) {
+            bool fits = true;
+            for_each_row([&](std::size_t ti, std::size_t r) {
                 const ColumnEntry& src_entry = unified_tables[ti]->columns[col_pos[ti][ci]];
                 if (is_null(src_entry, r)) {
                     dst.push_back(Decimal{});
-                    continue;
+                    return true;
                 }
                 const auto& src = std::get<Column<Decimal>>(*src_entry.column);
                 Int128 units = 0;
                 if (!decimal::rescale(src[r].units, decimal_type_of(src).scale, unified.scale,
                                       units) ||
                     !decimal::fits(units, unified.precision)) {
-                    return std::unexpected("rbind: column '" + ref_entry.name + "' does not fit " +
-                                           decimal::type_name(unified));
+                    fits = false;
+                    return false;
                 }
                 dst.push_back(Decimal{units});
+                return true;
+            });
+            if (!fits) {
+                return std::unexpected("rbind: column '" + ref_entry.name + "' does not fit " +
+                                       decimal::type_name(unified));
             }
             decimal_built = ColumnValue{std::move(dst)};
         }
@@ -892,6 +970,14 @@ auto rbind_table(const std::vector<const Table*>& tables,
                     }
                 }
                 Col dst;
+                if constexpr (std::is_same_v<Col, Column<std::int64_t>>) {
+                    if (!merge_key.has_value()) {
+                        if (auto narrow =
+                                append_int32(sources_of.template operator()<Col>(ci), total_rows)) {
+                            return ColumnValue{std::move(*narrow)};
+                        }
+                    }
+                }
                 dst.reserve(total_rows);
                 if (merge_key.has_value()) {
                     for (const auto& [ti, r] : order) {
@@ -935,6 +1021,8 @@ auto rbind_table(const std::vector<const Table*>& tables,
                             }
                         }
                     }
+                } else if constexpr (std::is_same_v<Col, Column<std::string>>) {
+                    append_texts(dst, sources_of.template operator()<Col>(ci), total_rows);
                 } else {
                     // Plain append: every operand's rows land contiguously in
                     // the output, so each operand can be copied in one shot
@@ -968,21 +1056,43 @@ auto rbind_table(const std::vector<const Table*>& tables,
         if (any_null) {
             ValidityBitmap validity;
             validity.reserve(total_rows);
-            for (const auto& [ti, r] : order) {
-                validity.push_back(!is_null(unified_tables[ti]->columns[col_pos[ti][ci]], r));
+            if (merge_key.has_value()) {
+                for (const auto& [ti, r] : order) {
+                    validity.push_back(!is_null(unified_tables[ti]->columns[col_pos[ti][ci]], r));
+                }
+            } else {
+                for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
+                    const ColumnEntry& src = unified_tables[ti]->columns[col_pos[ti][ci]];
+                    const std::size_t n = unified_tables[ti]->rows();
+                    if (src.validity.has_value()) {
+                        validity.append(*src.validity, n);
+                    } else {
+                        validity.resize(validity.size() + n, true);
+                    }
+                }
             }
             // Each output row keeps its source row's poison.
             PoisonSet poisoned;
-            for (std::size_t k = 0; k < order.size(); ++k) {
-                const auto& [ti, r] = order[k];
-                const auto& poison = unified_tables[ti]->columns[col_pos[ti][ci]].validity.poison;
-                if (poison == nullptr) {
-                    continue;
-                }
-                if (const auto site = poison->site_of(r)) {
-                    poisoned.rows.push_back(static_cast<runtime::PoisonRow>(k));
-                    poisoned.sites.push_back(*site);
-                }
+            const auto poison_of = [&](std::size_t ti) -> const auto& {
+                return unified_tables[ti]->columns[col_pos[ti][ci]].validity.poison;
+            };
+            bool any_poison = false;
+            for (std::size_t ti = 0; ti < unified_tables.size(); ++ti) {
+                any_poison = any_poison || poison_of(ti) != nullptr;
+            }
+            if (any_poison) {
+                std::size_t k = 0;
+                for_each_row([&](std::size_t ti, std::size_t r) {
+                    const auto& poison = poison_of(ti);
+                    if (poison != nullptr) {
+                        if (const auto site = poison->site_of(r)) {
+                            poisoned.rows.push_back(static_cast<runtime::PoisonRow>(k));
+                            poisoned.sites.push_back(*site);
+                        }
+                    }
+                    ++k;
+                    return true;
+                });
             }
             out.add_column(ref_entry.name, std::move(built), std::move(validity));
             if (!poisoned.rows.empty()) {
@@ -996,8 +1106,8 @@ auto rbind_table(const std::vector<const Table*>& tables,
     if (std::ranges::any_of(tables, [](const Table* t) { return !t->row_state.empty(); })) {
         PoisonSet poisoned;
         PoisonSet unplaced;
-        for (std::size_t k = 0; k < order.size(); ++k) {
-            const auto& [ti, r] = order[k];
+        std::size_t k = 0;
+        for_each_row([&](std::size_t ti, std::size_t r) {
             const RowState& state = tables[ti]->row_state;
             for (auto [set, into] : {std::pair{state.poisoned.get(), &poisoned},
                                      std::pair{state.unplaced.get(), &unplaced}}) {
@@ -1009,7 +1119,9 @@ auto rbind_table(const std::vector<const Table*>& tables,
                     into->sites.push_back(*site);
                 }
             }
-        }
+            ++k;
+            return true;
+        });
         out.row_state = {.poisoned = poison::make(std::move(poisoned)),
                          .unplaced = poison::make(std::move(unplaced))};
     }

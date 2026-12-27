@@ -427,6 +427,40 @@ TEST_CASE("NaN keys: by groups every NaN together", "[nulls][keys][nan]") {
           std::vector<std::int64_t>{1, 2, 8, 64});
 }
 
+TEST_CASE("rbind joins texts and missing values of operands of odd lengths", "[nulls][rbind]") {
+    runtime::TableRegistry tables;
+    std::vector<std::optional<std::string>> expected;
+    for (const auto& [name, rows] :
+         std::vector<std::pair<std::string, std::size_t>>{{"a", 70}, {"b", 1}, {"c", 131}}) {
+        runtime::Table t;
+        Column<std::string> s;
+        runtime::ValidityBitmap valid(rows, true);
+        for (std::size_t r = 0; r < rows; ++r) {
+            const bool null = name != "b" && r % 7 == 3;
+            s.push_back(null ? "" : r % 5 == 0 ? "" : name + std::to_string(r));
+            expected.push_back(null ? std::nullopt : std::optional{std::string(s[r])});
+            valid.set(r, !null);
+        }
+        if (name == "b") {
+            t.add_column("s", std::move(s));
+        } else {
+            t.add_column("s", std::move(s), std::move(valid));
+        }
+        tables.emplace(name, std::move(t));
+    }
+    const auto out = run("rbind(a, b, c);", tables);
+    REQUIRE(out.rows() == expected.size());
+    const auto& s = std::get<Column<std::string>>(*out.find("s"));
+    const auto null = nulls(out, "s");
+    for (std::size_t r = 0; r < expected.size(); ++r) {
+        CAPTURE(r);
+        CHECK(null[r] == !expected[r].has_value());
+        if (expected[r].has_value()) {
+            CHECK(s[r] == *expected[r]);
+        }
+    }
+}
+
 TEST_CASE("NaN keys: distinct and count_distinct see one NaN", "[nulls][keys][nan]") {
     const auto tables = nan_keys();
     CHECK(run("t[distinct { k }];", tables).rows() == 4);

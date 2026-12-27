@@ -1,0 +1,21 @@
+// Row-wise math: powers, logarithms and rounding to a number of digits. All of
+// these give a Float64 (SPEC.md 12.6). `round(x, mode)`, which gives an Int64,
+// is in round_modes.ibex.
+
+let loans = Table {
+    amount = [1000.0, 2500.0, 990.0],
+    rate   = [0.05, 0.0425, 0.031],
+    years  = [2, 10, 5],
+};
+
+loans[update {
+    due       = round_digits(amount * pow(1.0 + rate, years), 2),
+    thousands = round_digits(amount, -3),       // tens and up: 1000, 2000, 1000
+    short     = round_significant(amount, 2),
+    growth    = log1p(rate),                    // log(1 + rate)
+    size      = log10(amount),
+}];
+
+// `x` and `y` to an angle, in radians.
+let points = Table { x = [1.0, 0.0, -1.0], y = [1.0, 2.0, 0.0] };
+points[update { angle = atan2(y, x), distance = sqrt(pow(x, 2) + pow(y, 2)) }];

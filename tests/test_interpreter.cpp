@@ -9457,6 +9457,99 @@ TEST_CASE("scalar registry: Int cast of non-integer Float errors", "[scalar_regi
     CHECK(result.error().find("cannot cast non-integer Float") != std::string::npos);
 }
 
+TEST_CASE("scalar registry: powers and rounding to digits", "[scalar_registry]") {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    struct Case {
+        double x;
+        double y;
+        double pow;
+        double digits;
+        double significant;
+    };
+    // The last two are what R 4.5 gives for round(x, y) and signif(x, y).
+    const std::vector<Case> cases{
+        {.x = 0.15, .y = 1.0, .pow = 0.15, .digits = 0.1, .significant = 0.2},
+        {.x = 2.5, .y = 0.0, .pow = 1.0, .digits = 2.0, .significant = 2.0},
+        {.x = -2.5, .y = 0.0, .pow = 1.0, .digits = -2.0, .significant = -2.0},
+        {.x = 5.015, .y = 2.0, .pow = 5.015 * 5.015, .digits = 5.02, .significant = 5.0},
+        {.x = 1250.0,
+         .y = -2.0,
+         .pow = 1.0 / 1250.0 / 1250.0,
+         .digits = 1200.0,
+         .significant = 1000.0},
+        {.x = 0.1 + 0.2,
+         .y = 16.0,
+         .pow = std::pow(0.1 + 0.2, 16.0),
+         .digits = 0.1 + 0.2,
+         .significant = 0.3},
+        {.x = 1e300, .y = 2.0, .pow = inf, .digits = 1e300, .significant = 1e300},
+        {.x = -0.0, .y = -1.0, .pow = inf, .digits = 0.0, .significant = 0.0},
+        {.x = -inf, .y = 0.5, .pow = nan, .digits = -inf, .significant = -inf},
+        {.x = -8.0, .y = 1.5, .pow = nan, .digits = -8.0, .significant = -8.0},
+        {.x = -0.5, .y = inf, .pow = nan, .digits = -0.5, .significant = -0.5},
+        {.x = nan, .y = 0.0, .pow = 1.0, .digits = nan, .significant = nan},
+    };
+    std::vector<double> x;
+    std::vector<double> y;
+    for (const auto& c : cases) {
+        x.push_back(c.x);
+        y.push_back(c.y);
+    }
+    runtime::Table table;
+    table.add_column("x", Column<double>{x});
+    table.add_column("y", Column<double>{y});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+
+    const auto same = [](double a, double b) {
+        return std::isnan(b) ? std::isnan(a) : (a == b || std::fabs(a - b) <= 1e-15 * std::fabs(b));
+    };
+    // The bare calls take the column kernel, and the nested ones the other paths.
+    auto ir = require_ir(
+        "t[update { p = pow(x, y), d = round_digits(x, y), s = round_significant(x, y), "
+        "p1 = pow(x + 0.0, y) * 1.0, big = round_digits(x, y) > 1000.0 }];");
+    auto result = runtime::interpret(*ir, registry);
+    REQUIRE(result.has_value());
+    const auto& p = std::get<Column<double>>(*result->find("p"));
+    const auto& d = std::get<Column<double>>(*result->find("d"));
+    const auto& s = std::get<Column<double>>(*result->find("s"));
+    const auto& p1 = std::get<Column<double>>(*result->find("p1"));
+    const auto& big = std::get<Column<bool>>(*result->find("big"));
+    for (std::size_t row = 0; row < cases.size(); ++row) {
+        CAPTURE(row, cases[row].x, cases[row].y);
+        CHECK(same(p[row], cases[row].pow));
+        CHECK(same(p1[row], cases[row].pow));
+        CHECK(same(d[row], cases[row].digits));
+        CHECK(same(s[row], cases[row].significant));
+        CHECK(big[row] == (cases[row].digits > 1000.0));
+    }
+}
+
+TEST_CASE("scalar registry: binary math widens Int and keeps nulls", "[scalar_registry]") {
+    runtime::Table table;
+    table.add_column("i", Column<std::int64_t>{2, 3, 4});
+    table.add_column("j", Column<std::int64_t>{3, 2, -1}, {true, false, true});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+
+    auto ir = require_ir(
+        "t[update { p = pow(i, j), q = pow(2, i), a = atan2(j, i), l = log1p(i), e = expm1(i) }];");
+    auto result = runtime::interpret(*ir, registry);
+    REQUIRE(result.has_value());
+    const auto& p = std::get<Column<double>>(*result->find("p"));
+    CHECK(p[0] == 8.0);
+    CHECK(runtime::is_null(*result->find_entry("p"), 1));
+    CHECK(p[2] == 0.25);
+    CHECK(std::get<Column<double>>(*result->find("q"))[2] == 16.0);
+    CHECK(std::get<Column<double>>(*result->find("a"))[0] == std::atan2(3.0, 2.0));
+    CHECK(std::get<Column<double>>(*result->find("l"))[1] == std::log1p(3.0));
+    CHECK(std::get<Column<double>>(*result->find("e"))[1] == std::expm1(3.0));
+
+    auto text = require_ir("t[update { p = pow(\"a\", i) }];");
+    CHECK_FALSE(runtime::interpret(*text, registry).has_value());
+}
+
 TEST_CASE("Float64 of text beyond the range of a double", "[scalar_registry]") {
     runtime::Table table;
     table.add_column("s", Column<std::string>{"1e400", "-1e400", "1e-400", "1e-320", "1e4000x"});

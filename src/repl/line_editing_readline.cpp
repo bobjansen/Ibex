@@ -172,6 +172,9 @@ constexpr auto kMoreCompletionBuiltins = std::to_array<std::string_view>({
     "atan",         "sinh",
     "cosh",         "tanh",
     "log2",         "log10",
+    "log1p",        "expm1",
+    "pow",          "atan2",
+    "round_digits", "round_significant",
 });
 
 CompletionContext g_completion_context;

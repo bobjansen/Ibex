@@ -217,6 +217,10 @@
           <tr><td><code>abs(x)</code></td><td>Absolute value (a Decimal keeps its type).</td></tr>
           <tr><td><code>log(x)</code></td><td>Natural logarithm.</td></tr>
           <tr><td><code>sqrt(x)</code></td><td>Square root.</td></tr>
+          <tr><td><code>exp(x)</code>, <code>log2(x)</code>, <code>log10(x)</code>, <code>log1p(x)</code>, <code>expm1(x)</code></td><td>Exponential and other logarithms.</td></tr>
+          <tr><td><code>pow(x, y)</code></td><td><code>x</code> to the power <code>y</code>, as Float64.</td></tr>
+          <tr><td><code>sin(x)</code>, <code>cos(x)</code>, <code>tan(x)</code>, their inverses <code>asin</code>, <code>acos</code>, <code>atan</code> and <code>atan2(y, x)</code>, and <code>sinh</code>, <code>cosh</code>, <code>tanh</code></td><td>Trigonometric and hyperbolic functions, in radians.</td></tr>
+          <tr><td><code>round_digits(x, n)</code>, <code>round_significant(x, n)</code></td><td>Round to <code>n</code> decimals (tens and up for a negative <code>n</code>) or to <code>n</code> significant digits, as Float64: <code>round_digits(2.345, 1)</code> is <code>2.3</code>. A tie goes to the even digit.</td></tr>
           <tr><td><code>floordiv(a, b)</code></td><td>Integer division rounding toward minus infinity, as Python's <code>//</code>: <code>floordiv(-7, 3)</code> is <code>-3</code>. Exact over all of <code>Int64</code>; <code>/</code> always returns <code>Float64</code>.</td></tr>
           <tr><td><code>floormod(a, b)</code></td><td>The matching remainder, with the divisor's sign: <code>floormod(-7, 3)</code> is <code>2</code> (<code>%</code> truncates, giving <code>-1</code>). A zero divisor gives <code>0</code> for both.</td></tr>
           <tr><td><code>year(t)</code></td><td>Year component from Date/Timestamp.</td></tr>

@@ -4393,6 +4393,67 @@ TEST_CASE("E2E: is_in says what is wrong with its list", "[e2e][filter]") {
     CHECK(result.error().contains("another type"));
 }
 
+TEST_CASE("E2E: a right or outer join keeps the text of keys encoded apart", "[e2e][join]") {
+    const auto encoded = [](const std::vector<std::string>& dictionary,
+                            const std::vector<std::int32_t>& codes) {
+        Column<Categorical> out{dictionary};
+        for (const auto code : codes) {
+            out.push_code(code);
+        }
+        return runtime::ColumnValue{std::move(out)};
+    };
+    const auto plain = [](const runtime::ColumnValue& column) {
+        Column<std::string> out;
+        const auto& codes = std::get<Column<Categorical>>(column);
+        for (std::size_t row = 0; row < codes.size(); ++row) {
+            out.push_back(codes[row]);
+        }
+        return runtime::ColumnValue{std::move(out)};
+    };
+    const auto left = encoded({"low", "mid", "high"}, {0, 2});
+    const auto right = encoded({"zz", "high", "yy", "low"}, {1, 0, 2, 0, 0});
+    // The last right key is null, over the code of "zz".
+    runtime::ValidityBitmap present(5, true);
+    present.set(4, false);
+    for (const bool left_plain : {false, true}) {
+        for (const bool right_plain : {false, true}) {
+            runtime::Table l;
+            l.add_column("k", left_plain ? plain(left) : left);
+            l.add_column("a", Column<std::int64_t>{1, 2});
+            runtime::Table r;
+            r.add_column("k", right_plain ? plain(right) : right, present);
+            r.add_column("b", Column<std::int64_t>{1, 2, 3, 4, 5});
+            const runtime::TableRegistry tables{{"l", l}, {"r", r}};
+            for (const std::string kind : {"right", "outer"}) {
+                CAPTURE(left_plain, right_plain, kind);
+                const auto joined =
+                    run("(l " + kind + " join r on k)[order { b }][filter !is_null(b)];", tables);
+                REQUIRE(joined.rows() == 5);
+                const auto* keys = joined.find_entry("k");
+                const std::vector<std::string> expected{"high", "zz", "yy", "zz"};
+                for (std::size_t row = 0; row < expected.size(); ++row) {
+                    CHECK(std::visit(
+                              [&](const auto& column) -> std::string {
+                                  if constexpr (requires { std::string{column[row]}; }) {
+                                      return std::string{column[row]};
+                                  } else {
+                                      return "not text";
+                                  }
+                              },
+                              *keys->column) == expected[row]);
+                }
+                CHECK(runtime::is_null(*keys, 4));
+            }
+            // The inputs keep their own dictionaries.
+            if (!left_plain) {
+                CHECK(
+                    std::get<Column<Categorical>>(*tables.at("l").find("k")).dictionary().size() ==
+                    3);
+            }
+        }
+    }
+}
+
 TEST_CASE("E2E: a long condition over a join is pushed down whole", "[e2e][filter][join]") {
     runtime::Table a;
     a.add_column("k", Column<std::int64_t>{1, 2, 3});

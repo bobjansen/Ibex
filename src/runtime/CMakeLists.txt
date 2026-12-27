@@ -7,6 +7,7 @@ add_library(ibex_runtime STATIC
     aggregate_prefilter.cpp
     bound_plan.cpp
     paired_aggregate.cpp
+    calendar.cpp
     chunk_conversion.cpp
     decimal_aggregate.cpp
     distinct_chunked.cpp

@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ibex {
 
@@ -64,6 +65,9 @@ void bind_zone_table(ZoneTable* host) noexcept;
 [[nodiscard]] auto local_time_to_sys(std::string_view zone, std::int64_t nanos)
     -> std::optional<std::int64_t>;
 
+/// What the clock in `zone` reads at the instant `nanos`.
+[[nodiscard]] auto sys_time_to_local(std::string_view zone, std::int64_t nanos) -> std::int64_t;
+
 /// First instant of the day in `zone` whose midnight is the wall clock `nanos`:
 /// the transition where the zone skipped midnight, nullopt where it skipped the
 /// whole day.
@@ -75,12 +79,35 @@ void bind_zone_table(ZoneTable* host) noexcept;
                                       std::int64_t duration_nanos) -> std::int64_t;
 #endif
 
+/// The offsets of a zone that were looked up before, each with the times it holds
+/// for. An offset only changes at a transition, twice a year for most zones, so a
+/// column needs few of them. In a sorted one nearly every row has the offset of
+/// the row before.
+class ZoneOffsets {
+   public:
+    /// Whether the offset at `nanos` is known; `current` gives it.
+    [[nodiscard]] auto find(std::int64_t nanos) -> bool {
+        return (nanos >= current_.begin && nanos < current_.end) || recall(nanos);
+    }
+    [[nodiscard]] auto current() const -> std::int64_t { return current_.offset; }
+
+    /// Remember that `offset` holds from `begin` until `end`.
+    void add(std::int64_t begin, std::int64_t end, std::int64_t offset);
+
+   private:
+    struct Interval {
+        std::int64_t begin = 0;
+        std::int64_t end = 0;
+        std::int64_t offset = 0;
+    };
+    [[nodiscard]] auto recall(std::int64_t nanos) -> bool;
+
+    Interval current_;
+    /// In order of time.
+    std::vector<Interval> known_;
+};
+
 /// Reads wall clocks in one zone as the instants they denote.
-///
-/// The offset only changes at a transition -- twice a year for most zones -- so
-/// the last answer is cached and reused while the value still falls inside the
-/// local interval it covers. Timestamp columns are usually sorted, which makes
-/// that nearly every row.
 ///
 /// Nothing here depends on whether the standard library has a tzdb, so a plugin
 /// built without that setting still agrees with the library on this layout.
@@ -92,20 +119,17 @@ class WallClock {
     /// The instant of the wall clock `nanos`: the earlier one where the clock read
     /// it twice, nullopt where it skipped it.
     [[nodiscard]] auto instant(std::int64_t nanos) -> std::optional<std::int64_t> {
-        return cached(nanos) ? nanos - offset_ : resolve(nanos);
+        return offsets_.find(nanos) ? nanos - offsets_.current() : resolve(nanos);
     }
 
     /// The first instant of the day whose midnight is the wall clock `nanos`:
     /// midnight, or the transition that skipped it. Nullopt where the zone
     /// skipped the whole day.
     [[nodiscard]] auto day_start(std::int64_t nanos) -> std::optional<std::int64_t> {
-        return cached(nanos) ? nanos - offset_ : resolve_day_start(nanos);
+        return offsets_.find(nanos) ? nanos - offsets_.current() : resolve_day_start(nanos);
     }
 
    private:
-    [[nodiscard]] auto cached(std::int64_t nanos) const -> bool {
-        return nanos >= cache_begin_ && nanos < cache_end_;
-    }
     [[nodiscard]] auto resolve(std::int64_t nanos) -> std::optional<std::int64_t>;
     [[nodiscard]] auto resolve_day_start(std::int64_t nanos) -> std::optional<std::int64_t>;
 
@@ -113,10 +137,28 @@ class WallClock {
     const std::string* name_;
     /// Its `std::chrono::time_zone`, where the standard library has them.
     [[maybe_unused]] const void* zone_ = nullptr;
-    /// The wall clocks `offset_` holds for; none at first.
-    std::int64_t cache_begin_ = 0;
-    std::int64_t cache_end_ = 0;
-    std::int64_t offset_ = 0;
+    /// By wall clock.
+    ZoneOffsets offsets_;
+};
+
+/// Reads instants on the wall clock of one zone: the reverse of `WallClock`.
+class LocalClock {
+   public:
+    /// Throws std::runtime_error if the zone is not known.
+    explicit LocalClock(ZoneId zone);
+
+    /// What the clock reads at the instant `nanos`.
+    [[nodiscard]] auto wall(std::int64_t nanos) -> std::int64_t {
+        return offsets_.find(nanos) ? nanos + offsets_.current() : resolve(nanos);
+    }
+
+   private:
+    [[nodiscard]] auto resolve(std::int64_t nanos) -> std::int64_t;
+
+    const std::string* name_;
+    [[maybe_unused]] const void* zone_ = nullptr;
+    /// By instant.
+    ZoneOffsets offsets_;
 };
 
 /// What a column's VALUES mean, as opposed to where its rows sit.

@@ -269,6 +269,17 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
         if ((call->callee == "__ibex_rolling_edge" || call->callee == "__ibex_grouped_endpoint") &&
             !call->args.empty())
             return expr_type(*call->args.front(), input);
+        if ((call->callee == "date_trunc" || call->callee == "add_months" ||
+             call->callee == "local_time") &&
+            !call->args.empty()) {
+            return expr_type(*call->args.front(), input);
+        }
+        if (call->callee == "make_date") {
+            return ColumnType::Date;
+        }
+        if (call->callee == "strftime") {
+            return ColumnType::String;
+        }
         // Functions that always return Float64.
         if (call->callee == "sqrt" || call->callee == "log" || call->callee == "exp" ||
             call->callee == "log2" || call->callee == "log10" || call->callee == "log1p" ||

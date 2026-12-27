@@ -175,6 +175,11 @@ constexpr auto kMoreCompletionBuiltins = std::to_array<std::string_view>({
     "log1p",        "expm1",
     "pow",          "atan2",
     "round_digits", "round_significant",
+    "date_trunc",   "add_months",
+    "make_date",    "local_time",
+    "strftime",     "quarter",
+    "iso_week",     "iso_year",
+    "weekday",      "day_of_year",
 });
 
 CompletionContext g_completion_context;

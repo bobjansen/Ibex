@@ -14,6 +14,7 @@
 #include <ctime>
 #include <deque>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <robin_hood.h>
@@ -303,8 +304,7 @@ auto local_day_start(std::string_view zone, std::int64_t nanos) -> std::optional
     });
 }
 
-auto local_bucket_start(std::string_view zone, std::int64_t nanos, std::int64_t duration_nanos)
-    -> std::int64_t {
+auto sys_time_to_local(std::string_view zone, std::int64_t nanos) -> std::int64_t {
     constexpr std::int64_t nanos_per_second = 1'000'000'000;
     const std::int64_t seconds = floor_div(nanos, nanos_per_second);
     const std::int64_t remainder = nanos - seconds * nanos_per_second;
@@ -312,7 +312,7 @@ auto local_bucket_start(std::string_view zone, std::int64_t nanos, std::int64_t 
     if (static_cast<std::int64_t>(instant) != seconds) {
         return nanos;
     }
-    const auto local_nanos = with_zone(zone, [&] {
+    return with_zone(zone, [&] {
         std::tm local{};
         if (!localtime_safe(instant, local)) {
             return nanos;
@@ -320,12 +320,31 @@ auto local_bucket_start(std::string_view zone, std::int64_t nanos, std::int64_t 
         const std::time_t civil_seconds = civil_time_to_utc(&local);
         return static_cast<std::int64_t>(civil_seconds) * nanos_per_second + remainder;
     });
+}
+
+auto local_bucket_start(std::string_view zone, std::int64_t nanos, std::int64_t duration_nanos)
+    -> std::int64_t {
+    const std::int64_t local_nanos = sys_time_to_local(zone, nanos);
     const std::int64_t boundary = floor_div(local_nanos, duration_nanos) * duration_nanos;
     // A bucket boundary is normally a valid local time. If a transition skips
     // it, mktime-based conversion below follows chrono::choose::earliest.
     return local_time_to_sys(zone, boundary).value_or(nanos);
 }
 #endif
+
+void ZoneOffsets::add(std::int64_t begin, std::int64_t end, std::int64_t offset) {
+    current_ = {.begin = begin, .end = end, .offset = offset};
+    known_.insert(std::ranges::upper_bound(known_, begin, {}, &Interval::begin), current_);
+}
+
+auto ZoneOffsets::recall(std::int64_t nanos) -> bool {
+    const auto after = std::ranges::upper_bound(known_, nanos, {}, &Interval::begin);
+    if (after == known_.begin() || nanos >= std::prev(after)->end) {
+        return false;
+    }
+    current_ = *std::prev(after);
+    return true;
+}
 
 #ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
 WallClock::WallClock(ZoneId zone)
@@ -347,9 +366,8 @@ auto WallClock::resolve(std::int64_t nanos) -> std::optional<std::int64_t> {
     // instants -- the conventional reading of a bare wall clock.
     const std::int64_t offset = nanoseconds{info.first.offset}.count();
     if (info.result == std::chrono::local_info::unique) {
-        offset_ = offset;
-        cache_begin_ = zone_change_nanos(info.first.begin) + offset;
-        cache_end_ = zone_change_nanos(info.first.end) + offset;
+        std::int64_t begin = zone_change_nanos(info.first.begin) + offset;
+        const std::int64_t end = zone_change_nanos(info.first.end) + offset;
         // Where the clocks went back into this interval, its first wall clocks were
         // read before as well, and that earlier reading is the one that counts.
         // A whole second back, not a nanosecond: MSVC looks the time up in
@@ -357,10 +375,11 @@ auto WallClock::resolve(std::int64_t nanos) -> std::optional<std::int64_t> {
         constexpr std::int64_t kSecond = 1'000'000'000;
         const std::int64_t before =
             nanoseconds{zone->get_info(std::chrono::sys_time<nanoseconds>{
-                                           nanoseconds{cache_begin_ - offset - kSecond}})
+                                           nanoseconds{begin - offset - kSecond}})
                             .offset}
                 .count();
-        cache_begin_ += std::max<std::int64_t>(before - offset, 0);
+        begin += std::max<std::int64_t>(before - offset, 0);
+        offsets_.add(begin, end, offset);
     }
     return nanos - offset;
 }
@@ -381,6 +400,18 @@ auto WallClock::resolve_day_start(std::int64_t nanos) -> std::optional<std::int6
     }
     return nanoseconds{transition}.count();
 }
+
+LocalClock::LocalClock(ZoneId zone)
+    : name_(&zone_name(zone)), zone_(std::chrono::locate_zone(*name_)) {}
+
+auto LocalClock::resolve(std::int64_t nanos) -> std::int64_t {
+    using std::chrono::nanoseconds;
+    const std::chrono::sys_info info = static_cast<const std::chrono::time_zone*>(zone_)->get_info(
+        std::chrono::sys_time<nanoseconds>{nanoseconds{nanos}});
+    const std::int64_t offset = nanoseconds{info.offset}.count();
+    offsets_.add(zone_change_nanos(info.begin), zone_change_nanos(info.end), offset);
+    return nanos + offset;
+}
 #else
 WallClock::WallClock(ZoneId zone) : name_(&zone_name(zone)) {
     if (!is_known_zone(*name_)) {
@@ -394,6 +425,16 @@ auto WallClock::resolve(std::int64_t nanos) -> std::optional<std::int64_t> {
 
 auto WallClock::resolve_day_start(std::int64_t nanos) -> std::optional<std::int64_t> {
     return local_day_start(*name_, nanos);
+}
+
+LocalClock::LocalClock(ZoneId zone) : name_(&zone_name(zone)) {
+    if (!is_known_zone(*name_)) {
+        throw std::runtime_error("unknown time zone '" + *name_ + "'");
+    }
+}
+
+auto LocalClock::resolve(std::int64_t nanos) -> std::int64_t {
+    return sys_time_to_local(*name_, nanos);
 }
 #endif
 

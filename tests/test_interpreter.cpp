@@ -9546,6 +9546,111 @@ TEST_CASE("scalar registry: powers and rounding to digits", "[scalar_registry]")
     }
 }
 
+TEST_CASE("calendar functions of dates and timestamps", "[scalar_registry][calendar]") {
+    const auto day = [](int y, unsigned m, unsigned d) {
+        return Date{static_cast<std::int32_t>(std::chrono::sys_days{
+            std::chrono::year{y} / std::chrono::month{m} / std::chrono::day{d}}
+                                                  .time_since_epoch()
+                                                  .count())};
+    };
+    constexpr std::int64_t kSecond = 1'000'000'000;
+    const auto at = [&](Date date, std::int64_t second, std::int64_t nanos = 0) {
+        return Timestamp{(((std::int64_t{date.days} * 86'400) + second) * kSecond) + nanos};
+    };
+    runtime::Table table;
+    // A year that starts in the last ISO week of the one before, a day before 1970,
+    // a leap day, and a null.
+    table.add_column("d",
+                     Column<Date>{day(2027, 1, 1), day(1969, 12, 30), day(2024, 2, 29), Date{}},
+                     {true, true, true, false});
+    table.add_column(
+        "p",
+        Column<Timestamp>{at(day(2027, 1, 1), 50'000, 7), at(day(1969, 12, 30), 86'399, 1),
+                          at(day(2024, 2, 29), 0), Timestamp{}},
+        {true, true, true, false});
+    table.add_column("n", Column<std::int64_t>{1, -10, 12, 2});
+    runtime::TableRegistry registry;
+    registry.emplace("t", table);
+    const auto run = [&](const std::string& fields) {
+        auto ir = require_ir(("t[select { " + fields + " }];").c_str());
+        auto result = runtime::interpret(*ir, registry);
+        INFO(fields << (result.has_value() ? "" : result.error()));
+        REQUIRE(result.has_value());
+        return *result;
+    };
+    // What `f` gives per row, with the null row checked. The second spelling keeps
+    // the column kernel away, so the per-row path answers too.
+    const auto check = [&]<typename T>(const std::string& f, const std::vector<T>& expected) {
+        for (const std::string& code : {f, "case { n > 100 => null, else => " + f + " }"}) {
+            const auto out = run("r = " + code);
+            const auto* entry = out.find_entry("r");
+            REQUIRE(entry != nullptr);
+            const auto& column = std::get<Column<T>>(*entry->column);
+            CAPTURE(code);
+            for (std::size_t row = 0; row < expected.size(); ++row) {
+                CAPTURE(row);
+                CHECK(column[row] == expected[row]);
+            }
+            CHECK(runtime::is_null(*entry, 3));
+        }
+    };
+    using Ints = std::vector<std::int64_t>;
+    check("quarter(d)", Ints{1, 4, 1});
+    check("weekday(d)", Ints{5, 2, 4});
+    check("day_of_year(d)", Ints{1, 364, 60});
+    check("iso_week(d)", Ints{53, 1, 9});
+    check("iso_year(p)", Ints{2026, 1970, 2024});
+    using Dates = std::vector<Date>;
+    check("date_trunc(d, \"week\")", Dates{day(2026, 12, 28), day(1969, 12, 29), day(2024, 2, 26)});
+    check("date_trunc(d, \"quarter\")", Dates{day(2027, 1, 1), day(1969, 10, 1), day(2024, 1, 1)});
+    check("add_months(d, 1)", Dates{day(2027, 2, 1), day(1970, 1, 30), day(2024, 3, 29)});
+    check("add_months(d, n)", Dates{day(2027, 2, 1), day(1969, 2, 28), day(2025, 2, 28)});
+    using Stamps = std::vector<Timestamp>;
+    check("date_trunc(p, \"hour\")",
+          Stamps{at(day(2027, 1, 1), 46'800), at(day(1969, 12, 30), 82'800),
+                 at(day(2024, 2, 29), 0)});
+    check("date_trunc(p, \"month\")",
+          Stamps{at(day(2027, 1, 1), 0), at(day(1969, 12, 1), 0), at(day(2024, 2, 1), 0)});
+    check("add_months(p, 1)", Stamps{at(day(2027, 2, 1), 50'000, 7),
+                                     at(day(1970, 1, 30), 86'399, 1), at(day(2024, 3, 29), 0)});
+    check("local_time(p, \"America/New_York\")",
+          Stamps{at(day(2027, 1, 1), 32'000, 7), at(day(1969, 12, 30), 68'399, 1),
+                 at(day(2024, 2, 28), 68'400)});
+
+    // 31 February is not a date.
+    const auto made = run("a = make_date(year(d), 2, 29)");
+    const auto* a = made.find_entry("a");
+    CHECK(runtime::is_null(*a, 0));
+    CHECK(std::get<Column<Date>>(*a->column)[2] == day(2024, 2, 29));
+    CHECK(runtime::is_null(*a, 3));
+
+    const auto text =
+        run("a = strftime(p, \"%a %e %b %Y %I:%M:%S %p%%\"), b = strftime(d, \"%G-W%V-%u %j %D\")");
+    const auto& written = std::get<Column<std::string>>(*text.find("a"));
+    CHECK(written[0] == "Fri  1 Jan 2027 01:53:20 PM%");
+    CHECK(written[1] == "Tue 30 Dec 1969 11:59:59 PM%");
+    CHECK(written[2] == "Thu 29 Feb 2024 12:00:00 AM%");
+    CHECK(runtime::is_null(*text.find_entry("a"), 3));
+    CHECK(std::get<Column<std::string>>(*text.find("b"))[0] == "2026-W53-5 001 01/01/27");
+
+    for (const auto& [code, message] : std::vector<std::pair<std::string, std::string>>{
+             {"date_trunc(p, \"fortnight\")", "unknown unit 'fortnight'"},
+             {"date_trunc(d, \"hour\")", "no unit below the day"},
+             {"strftime(p, \"%Q\")", "'%Q'"},
+             {"strftime(p, \"100%\")", "'%'"},
+             {"local_time(p, \"Mars/Olympus\")", "unknown time zone"},
+             {"add_months(p, 100000)", "outside the range"},
+             {"add_months(d, 9000000000)", "outside the range"},
+             {"weekday(n)", "expected a Date or Timestamp"},
+         }) {
+        CAPTURE(code);
+        auto ir = require_ir(("t[select { r = " + code + " }];").c_str());
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().contains(message));
+    }
+}
+
 TEST_CASE("scalar registry: binary math widens Int and keeps nulls", "[scalar_registry]") {
     runtime::Table table;
     table.add_column("i", Column<std::int64_t>{2, 3, 4});

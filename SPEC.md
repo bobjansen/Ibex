@@ -320,7 +320,7 @@ The zone travels with the column, not with the table: any operator that copies,
 gathers, or projects a column preserves it, because none of those change what a
 value means.
 
-Three operations read it.
+These operations set or read it.
 
 **`in_timezone(ts, "Zone")`** tags a Timestamp column with `Zone` and leaves
 every value untouched. It is the cast for data that is already correct and merely
@@ -345,7 +345,15 @@ Timestamp is an error.
 
 The first argument of both may be any expression of its type, not only a column.
 
-The two are opposites and easy to confuse, so: `in_timezone` changes the label,
+**`local_time(ts, "Zone")`** goes the other way: the result is what the clock in
+`Zone` reads at each instant, as a Timestamp without a zone. The functions that
+take a time apart read UTC, so this is how to ask them about another zone:
+`hour(local_time(ts, "America/New_York"))`. `with_timezone` with the same zone
+leads back, as in
+`with_timezone(date_trunc(local_time(ts, "Zone"), "day"), "Zone")`, the start of
+the local day. An instant in the repeated hour comes back as the earlier one.
+
+`in_timezone` and `with_timezone` are easy to confuse, so: `in_timezone` changes the label,
 `with_timezone` changes the values. If the column already holds the right
 instants, it is always `in_timezone`. Only `with_timezone` can produce nulls,
 because only it has to name an instant for a wall clock that may not have one.
@@ -5231,11 +5239,29 @@ extern implementations. The recommended path for custom scalar logic is
 | `hour(t)`       | `Timestamp -> Int32`               |
 | `minute(t)`     | `Timestamp -> Int32`               |
 | `second(t)`     | `Timestamp -> Int32`               |
+| `quarter(t)`, `day_of_year(t)` | `Date|Timestamp -> Int64` |
+| `weekday(t)`    | `Date|Timestamp -> Int64`. Monday is 1 and Sunday 7. |
+| `iso_week(t)`, `iso_year(t)` | `Date|Timestamp -> Int64`. The ISO 8601 week and the year it belongs to: 2027-01-01 is in week 53 of 2026. |
+| `date_trunc(t, unit)` | `(T, String) -> T` for a Date or Timestamp `T`. The start of the `"second"`, `"minute"`, `"hour"`, `"day"`, `"week"` (from Monday), `"month"`, `"quarter"` or `"year"`. A Date has no unit below the day. |
+| `add_months(t, n)` | `(T, Int) -> T` for a Date or Timestamp `T`. The same day and time `n` months later, or the last day of a month that is too short. |
+| `make_date(y, m, d)` | `(Int, Int, Int) -> Date`. Null where there is no such day. |
+| `local_time(ts, zone)` | `(Timestamp, String) -> Timestamp`. What the clock in `zone` reads at each instant, see Section 2.4. |
+| `strftime(t, format)` | `(Date|Timestamp, String) -> String`, see below |
 | `round(x, mode)`| `Float64/Int64 -> Int64`; `Decimal(p,s) -> Decimal(p',0)` |
 
 These scalar functions, the cast constructors of Section 3.1.1
 (`Int64`/`Float64`/…), and `round` are row-wise: they may be used uniformly in
-`select`, `update` (plain and windowed), and `filter` predicates. `ceil`/
+`select`, `update` (plain and windowed), and `filter` predicates.
+
+The calendar functions, from `year` to `strftime`, read a Timestamp in UTC,
+whatever its zone. For another clock they take a `local_time`, as in
+`hour(local_time(ts, "America/New_York"))`. `strftime` writes the directives
+`%Y %y %m %d %e %H %I %M %S %p %j %b %h %B %a %A %u %w %V %G`, the shorthands
+`%F` (`%Y-%m-%d`), `%T` (`%H:%M:%S`), `%R` (`%H:%M`) and `%D` (`%m/%d/%y`), and
+`%%`; any other one is an error. Names are in English, and `%S` leaves out the
+fraction of a second.
+
+`ceil`/
 `floor`/`trunc` keep the numeric type (an integral `Float64` stays `Float64`);
 use `round(x, Ceil|Floor|Trunc)` for a `Float -> Int64` conversion.
 

@@ -128,6 +128,7 @@ def page(*, title: str, description: str, path: str, root: str, kind: str, main:
       <a class="nav-link" href="{root}examples.html">Examples</a>
       <a class="nav-link" href="{root}playground.html">Playground</a>
       <a class="nav-link" href="{root}reference.html">Reference</a>
+      <a class="nav-link active" href="{root}blog/index.html">Blog</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
   </nav>
@@ -169,7 +170,8 @@ def post_page(post: Post, markdown: MarkdownIt) -> str:
 
 
 def list_page(posts: list[Post]) -> str:
-    entries = "".join(
+    # The menu of every page links here, so the page is there without posts too.
+    entries = "    <p>No posts yet.</p>\n" if not posts else "".join(
         f"""    <section>
       {dateline(post)}
       <h2><a href="./{post.slug}/index.html">{escape(post.title)}</a></h2>
@@ -218,10 +220,7 @@ def main() -> int:
             continue
         target.write_text(post_page(post, markdown), encoding="utf-8")
         shown.append(post)
-    if shown:
-        (BLOG / "index.html").write_text(list_page(shown), encoding="utf-8")
-    else:
-        (BLOG / "index.html").unlink(missing_ok=True)
+    (BLOG / "index.html").write_text(list_page(shown), encoding="utf-8")
     print(f"{len(shown)} posts built, {len(posts) - len(shown)} drafts left out")
     return 0
 

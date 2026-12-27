@@ -1,8 +1,7 @@
 # The blog
 
-Posts are published at `https://ibexlang.org/blog/<slug>/`. No page outside the
-blog links to it: readers arrive from <https://bobjansen.net>. The list of all
-posts is at `https://ibexlang.org/blog/`.
+Posts are published at `https://ibexlang.org/blog/<slug>/`. The menu of the site
+links to the list of all posts, `https://ibexlang.org/blog/`.
 
 To write a post, create `docs/blog/<slug>/index.md`:
 
@@ -36,4 +35,5 @@ uv run docs/blog/build.py --drafts
 python3 -m http.server -d docs   # http://localhost:8000/blog/
 ```
 
-The generated HTML is not committed: the Pages workflow runs `build.py`.
+The generated HTML is not committed: the Pages workflow runs `build.py`. Without
+it, the menu's Blog link leads nowhere in a local copy of the site.

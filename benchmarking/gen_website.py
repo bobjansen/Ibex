@@ -51,6 +51,7 @@ BENCHMARK_NAV = """  <nav class="nav">
       <a class="nav-link" href="./examples.html">Examples</a>
       <a class="nav-link" href="./playground.html">Playground</a>
       <a class="nav-link" href="./reference.html">Reference</a>
+      <a class="nav-link" href="./blog/index.html">Blog</a>
       <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
     </div>
   </nav>"""

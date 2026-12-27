@@ -530,7 +530,7 @@ test_that("fallback is visible, one-way, and policy controlled", {
     warn_source <- ibex_tbl(input, fallback = "warn") |>
         dplyr::filter(id > .env$cutoff)
     expect_warning(
-        local <- dplyr::mutate(warn_source, upper = chartr("bc", "BC", x)),
+        local <- dplyr::mutate(warn_source, upper = casefold(x, upper = TRUE)),
         class = "ibex_fallback_warning"
     )
     expect_s3_class(local, "tbl_df")
@@ -539,7 +539,7 @@ test_that("fallback is visible, one-way, and policy controlled", {
 
     error_source <- ibex_tbl(input, fallback = "error")
     expect_error(
-        dplyr::mutate(error_source, upper = chartr("bc", "BC", x)),
+        dplyr::mutate(error_source, upper = casefold(x, upper = TRUE)),
         class = "ibex_translation_error"
     )
 })

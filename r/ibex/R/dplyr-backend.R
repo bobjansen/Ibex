@@ -1227,13 +1227,15 @@ ibex_optional_calls <- list(
                   "dweeks", "ddays", "dhours", "dminutes", "dseconds"),
     stringr = c("str_detect", "str_starts", "str_ends", "str_replace", "str_replace_all", "str_remove",
                 "str_remove_all", "str_length", "str_sub", "str_trim", "str_c", "str_extract",
-                "str_to_upper", "str_to_lower"),
+                "str_to_upper", "str_to_lower", "str_to_title", "str_count", "str_locate", "str_match", "str_dup",
+                "str_pad", "str_trunc", "str_squish", "str_split_i", "word", "str_glue"),
     tidyr = "replace_na"
 )
 
 ibex_text_calls <- list(
     base = c("grepl", "sub", "gsub", "startsWith", "endsWith", "nchar", "substr", "substring", "trimws",
-             "as.character", "paste", "paste0", "sprintf", "toupper", "tolower"),
+             "as.character", "paste", "paste0", "sprintf", "toupper", "tolower", "regexpr", "strrep", "chartr",
+             "formatC", "sapply", "strsplit"),
     stringr = ibex_optional_calls$stringr
 )
 
@@ -2220,6 +2222,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
 
     if (identical(operator, "[")) {
+        column <- ibex_translate_matrix_column(expr, quo_env, x, context, state, inside_aggregate)
+        if (!is.null(column)) return(column)
         return(ibex_translate_element(expr, quo_env, x, context, state, inside_aggregate))
     }
     identity <- ibex_call_identity(head, quo_env)
@@ -2257,6 +2261,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         return(ibex_expr_result(ibex_call("count", list()), "Int64", FALSE, TRUE))
     }
     if (identity %in% c(paste0("base::", ibex_text_calls$base), paste0("stringr::", ibex_text_calls$stringr))) {
+        if (identity == "base::sapply") {
+            return(ibex_translate_split_piece(expr, quo_env, x, context, state, inside_aggregate))
+        }
         return(ibex_translate_text(identity, expr, quo_env, x, context, state, inside_aggregate))
     }
     if (date) {

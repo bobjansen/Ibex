@@ -18,8 +18,8 @@ collection and `fallback = "collect"` makes it silent.
 | `filter` | Arithmetic, comparison, `%in%` with an atomic, `Date` or `POSIXct` candidate vector, `&`, `|`, `!`, registered scalar functions, `between()`, `is.na()`, and `is.nan()`; aggregate and rank predicates with `.by` or existing groups; descending rank on numeric columns with `desc()` | `.preserve = TRUE`, unknown/masked calls, R recycling, unsupported rank helpers, and unsupported captures |
 | `filter_out` | With dplyr 1.2 or newer, lazily drops rows where all supplied conditions are true. False and missing predicates keep rows. Supports existing groups and `.by` | Same translation limits as `filter()` |
 | `mutate`, `transmute` | Sequential fields, row-local registered expressions, captured length-one scalars; grouped aggregates broadcast with Ibex `by`; `min_rank(x)`, `dense_rank(x)`, `row_number(x)`, and `cume_dist(x)`; `row_number()`, here and in `filter()`; `cumsum()` of a numeric or logical row expression; `lag()` and `lead()` with a literal non-negative offset and a scalar default of the column's type or a number that converts to it exactly, on numeric, logical, character, Date and `POSIXct` values; `order_by` on a numeric, logical, character, Date, or Timestamp column in a regular table. `mutate()` supports `.by`, all four `.keep` modes, and tidyselect placement of new columns with `.before` or `.after`. | Zero-column results, unknown/masked calls, arbitrary R closures, unsupported rank helpers, and ordered shifts with computed keys, TimeFrames, or grouping keys overwritten earlier in the verb |
-| Text, base R | `paste()`, `paste0()`, `as.character()`, `nchar()`, `substr()`, `substring()`, `trimws()`, `startsWith()`, `endsWith()`, `grepl()`, `sub()`, `gsub()`, `toupper()` and `tolower()` of text, and where R reads a factor as text, of that. `paste()` also joins integers, logicals and dates. `sprintf()` with one format of `%s`, `%d` and a width such as `%05d` | `collapse`, decimal numbers and timestamps, positions that differ by row, and patterns as below |
-| Text, stringr | `str_detect()`, `str_starts()`, `str_ends()` with `fixed()`, `str_replace()`, `str_replace_all()`, `str_remove()`, `str_remove_all()`, `str_length()`, `str_sub()` from the start, `str_trim()`, `str_c()`, `str_extract()`, `str_to_upper()` and `str_to_lower()` | Every other function, `negate`, `regex()`, a `group` or another locale, positions from the end, and patterns as below |
+| Text, base R | `paste()`, `paste0()`, `as.character()`, `nchar()`, `substr()`, `substring()`, `strrep()`, `chartr()`, `trimws()`, `startsWith()`, `endsWith()`, `grepl()`, `sub()`, `gsub()` and `regexpr()` with `fixed`, `perl` and `ignore.case`, `toupper()`, `tolower()`, and `sapply(strsplit(x, "-"), `[`, 1)`. Numbers, dates, timestamps and factors are read as text where R does so. `sprintf()` with one format of `%s`, `%d` and `%.2f`, and widths such as `%05d`; `formatC()` of integers, and of numbers with `format = "f"` and `digits` | `collapse`, `format()` of numbers, `big.mark`, and patterns as below |
+| Text, stringr | `str_detect()`, `str_starts()`, `str_ends()`, `str_count()`, `str_locate(x, p)[, 1]`, `str_extract()`, `str_match(x, p)[, 2]`, `str_replace()`, `str_replace_all()`, `str_remove()`, `str_remove_all()` with `fixed()` or `regex(ignore_case = TRUE)`; `str_length()`, `str_sub()`, `str_pad()`, `str_trunc()`, `str_trim()`, `str_squish()`, `str_dup()`, `str_c()`, `str_glue()`, `str_split_i()` and `word()` at a plain separator, `str_to_upper()`, `str_to_lower()` and `str_to_title()` | Every other function, `coll()`, `boundary()`, another locale, functions as replacement, and patterns as below |
 | Parts of dates | `year()`, `month()`, `day()`, `mday()`, `wday()`, `yday()`, `hour()`, `minute()`, `second()`, `isoweek()` and `quarter()` of lubridate or data.table; lubridate's `week()`, `isoyear()`, `semester()`, `days_in_month()`, `leap_year()`, `am()`, `pm()`, `date()` and `as_date()`; `weekdays()`, `months()` and `quarters()`. All in the time zone of the column | Labels such as `month(label = TRUE)`, fiscal quarters, data.table's `week()`, and the clock of a date |
 | `floor_date()`, `ceiling_date()` | Seconds up to years, and several of them, such as `"15 minutes"` or `"2 months"`; `week_start` and `change_on_boundary` | A date rounded to less than a day, seasons, several hours outside UTC, `round_date()`, and a ceiling of several units that do not divide the next larger one, such as `"5 months"` |
 | Periods | A date or time plus or minus `years()`, `months()`, `weeks()`, `days()`, `hours()`, `minutes()`, `seconds()`, or a duration such as `dhours()`; `%m+%` and `%m-%` with months or years | A period that is a column of its own, a date moved by less than a day, sums of periods, and `%m+%` on a time outside UTC |
@@ -215,12 +215,19 @@ that matched — proves its key, while `anti_join` keeps exactly the rows that
 did not and cannot. A plan the core cannot describe falls back to assuming
 every column nullable, which only ever costs native execution.
 
-Base R, stringr and Ibex each have their own regular expressions. Ribex
-translates a pattern only if it means the same in all: characters, `.`, `\\d`,
-simple classes such as `[a-z_]`, `^`, `$`, `|`, groups and greedy repeats. To
-replace, a pattern may hold no group or alternative and has to match something,
-and in base R it may repeat one thing only. Any other pattern uses local dplyr, and
-so does a replacement that refers to a group. With `fixed` any text will do.
+Base R, `perl = TRUE`, stringr and Ibex each have their own regular expressions.
+Ribex rewrites a pattern so that Ibex finds what the dialect at hand finds:
+characters, `.`, classes such as `[a-z_]`, `\\w`, `\\s`, `\\d` and
+`[[:alpha:]]`, `^`, `$`, `|`, groups and repeats, lazy ones too in stringr and
+with `perl = TRUE`. A replacement may refer to a group, as in `"\\2 \\1"`.
+Where Ribex cannot be sure of the same matches it uses local dplyr: for look-around
+and references inside a pattern, for `\\b` in most places, for a replacement
+where the pattern can match nothing, and in base R for a replacement where the
+pattern leaves more than one way to match. With `fixed` any text will do.
+
+A number becomes the text R gives it, with up to 15 digits. For fewer than one in a
+hundred numbers with 15 digits or more, mostly between 1e-12 and 1e-9, R's own last
+digit is one off, and Ibex gives the nearest one.
 
 A comparison of text with a number, for which R turns the number into text, uses
 local dplyr. So does a reduction of a constant, as in `sum(1)`.

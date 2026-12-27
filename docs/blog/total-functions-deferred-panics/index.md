@@ -1,6 +1,6 @@
 ---
 title: Total functions and deferred panics
-date: 2026-12-26
+date: 2026-12-27
 description: In Ibex, every call must have an answer, or you must explicitly say what happens when it does not.
 draft: false
 ---

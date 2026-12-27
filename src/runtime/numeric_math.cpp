@@ -3,9 +3,12 @@
 
 #include "numeric_math.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -18,25 +21,14 @@ namespace ibex::runtime {
 
 namespace {
 
-constexpr std::array<std::pair<std::string_view, UnaryMath>, 18> kUnaryMathNames = {{
-    {"sqrt", UnaryMath::Sqrt},
-    {"log", UnaryMath::Log},
-    {"exp", UnaryMath::Exp},
-    {"log2", UnaryMath::Log2},
-    {"log10", UnaryMath::Log10},
-    {"sin", UnaryMath::Sin},
-    {"cos", UnaryMath::Cos},
-    {"tan", UnaryMath::Tan},
-    {"asin", UnaryMath::Asin},
-    {"acos", UnaryMath::Acos},
-    {"atan", UnaryMath::Atan},
-    {"sinh", UnaryMath::Sinh},
-    {"cosh", UnaryMath::Cosh},
-    {"tanh", UnaryMath::Tanh},
-    {"abs", UnaryMath::Abs},
-    {"floor", UnaryMath::Floor},
-    {"ceil", UnaryMath::Ceil},
-    {"trunc", UnaryMath::Trunc},
+constexpr std::array<std::pair<std::string_view, UnaryMath>, 20> kUnaryMathNames = {{
+    {"sqrt", UnaryMath::Sqrt},   {"log", UnaryMath::Log},     {"exp", UnaryMath::Exp},
+    {"log2", UnaryMath::Log2},   {"log10", UnaryMath::Log10}, {"log1p", UnaryMath::Log1p},
+    {"expm1", UnaryMath::Expm1}, {"sin", UnaryMath::Sin},     {"cos", UnaryMath::Cos},
+    {"tan", UnaryMath::Tan},     {"asin", UnaryMath::Asin},   {"acos", UnaryMath::Acos},
+    {"atan", UnaryMath::Atan},   {"sinh", UnaryMath::Sinh},   {"cosh", UnaryMath::Cosh},
+    {"tanh", UnaryMath::Tanh},   {"abs", UnaryMath::Abs},     {"floor", UnaryMath::Floor},
+    {"ceil", UnaryMath::Ceil},   {"trunc", UnaryMath::Trunc},
 }};
 
 // The scalar libm function: the whole kernel on a build without libmvec, and
@@ -54,6 +46,10 @@ auto scalar_unary_math(UnaryMath fn, double x) -> double {
             return std::log2(x);
         case UnaryMath::Log10:
             return std::log10(x);
+        case UnaryMath::Log1p:
+            return std::log1p(x);
+        case UnaryMath::Expm1:
+            return std::expm1(x);
         case UnaryMath::Sin:
             return std::sin(x);
         case UnaryMath::Cos:
@@ -262,6 +258,129 @@ void apply_unary_math(UnaryMath fn, const double* src, double* dst, std::size_t 
     }
     for (std::size_t i = 0; i < n; ++i) {
         dst[i] = scalar_unary_math(fn, src[i]);
+    }
+}
+
+namespace {
+
+/// 10^exponent for a whole exponent >= 0. The first 23 are exact.
+auto power_of_ten(int exponent) -> double {
+    constexpr std::array<double, 23> kExact{1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                            1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                            1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    return static_cast<std::size_t>(exponent) < kExact.size()
+               ? kExact[static_cast<std::size_t>(exponent)]
+               : std::pow(10.0, exponent);
+}
+
+/// `x` with `digits` decimals, or for a negative count rounded to tens and up.
+/// Of the two such numbers around `x`, as doubles, it is the nearer one, so
+/// 0.15 gives 0.1: it lies below the middle. A tie goes to the even digit.
+auto round_digits(double x, double digits) -> double {
+    if (std::isnan(digits)) {
+        return digits;
+    }
+    if (!std::isfinite(x) || x == 0.0 || digits > 323.0) {
+        return x;
+    }
+    if (digits < -308.0) {
+        return std::copysign(0.0, x);
+    }
+    const int places = static_cast<int>(std::floor(digits + 0.5));
+    if (places == 0) {
+        return std::nearbyint(x);
+    }
+    const double size = std::fabs(x);
+    // A double holds 15 digits, so with that many asked for `x` is rounded.
+    constexpr double kLog10Of2 = 0.301029995663981195;
+    if (places > 0 && places + ((std::logb(size) + 0.5) * kLog10Of2) > 15.0) {
+        return x;
+    }
+    const double power = power_of_ten(std::abs(places));
+    const double scaled = places > 0 ? size * power : size / power;
+    const double below = std::floor(scaled);
+    const double above = std::ceil(scaled);
+    const double low = places > 0 ? below / power : below * power;
+    const double high = places > 0 ? above / power : above * power;
+    const double to_low = size - low;
+    const double to_high = high - size;
+    const bool down = to_low < to_high || (to_low == to_high && std::fmod(below, 2.0) == 0.0);
+    return std::copysign(down ? low : high, x);
+}
+
+/// `x` with `digits` significant digits, at least one. More than 22 change
+/// nothing.
+auto round_significant(double x, double digits) -> double {
+    if (std::isnan(digits)) {
+        return digits;
+    }
+    if (!std::isfinite(x) || x == 0.0 || digits > 22.0) {
+        return x;
+    }
+    const int kept = digits < 1.0 ? 1 : static_cast<int>(std::nearbyint(digits));
+    const double size = std::fabs(x);
+    const int places = kept - 1 - static_cast<int>(std::floor(std::log10(size)));
+    double out = 0.0;
+    if (places > 0) {
+        // In two steps where the power itself would not fit.
+        constexpr int kMaxPower = 308;
+        const double power = power_of_ten(std::min(places, kMaxPower));
+        const double rest = power_of_ten(std::max(places - kMaxPower, 0));
+        out = std::nearbyint(size * power * rest) / power / rest;
+    } else {
+        const double power = power_of_ten(-places);
+        out = std::nearbyint(size / power) * power;
+    }
+    return std::copysign(out, x);
+}
+
+}  // namespace
+
+auto lookup_binary_math(std::string_view name) -> std::optional<BinaryMath> {
+    if (name == "pow") {
+        return BinaryMath::Pow;
+    }
+    if (name == "atan2") {
+        return BinaryMath::Atan2;
+    }
+    if (name == "round_digits") {
+        return BinaryMath::RoundDigits;
+    }
+    if (name == "round_significant") {
+        return BinaryMath::RoundSignificant;
+    }
+    return std::nullopt;
+}
+
+auto apply_binary_math(BinaryMath fn, double x, double y) -> double {
+    switch (fn) {
+        case BinaryMath::Pow:
+            if (y == 2.0) {
+                return x * x;
+            }
+            // The sign of a zero does not count, and an infinite base is no
+            // exception to the rule for negative ones.
+            if (x == 0.0) {
+                return std::pow(0.0, y);
+            }
+            if (x < 0.0 && (!std::isfinite(y) || y != std::floor(y))) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            return std::pow(x, y);
+        case BinaryMath::Atan2:
+            return std::atan2(x, y);
+        case BinaryMath::RoundDigits:
+            return round_digits(x, y);
+        case BinaryMath::RoundSignificant:
+            return round_significant(x, y);
+    }
+    return x;  // exhaustive switch; keeps strict compilers aware.
+}
+
+void apply_binary_math(BinaryMath fn, const double* x, const double* y, double* dst,
+                       std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = apply_binary_math(fn, x[i], y[i]);
     }
 }
 

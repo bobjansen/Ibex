@@ -19,6 +19,8 @@ enum class UnaryMath : std::uint8_t {
     Exp,
     Log2,
     Log10,
+    Log1p,
+    Expm1,
     Sin,
     Cos,
     Tan,
@@ -48,5 +50,20 @@ enum class UnaryMath : std::uint8_t {
 /// the same vector kernel, so a row's result never depends on where a range
 /// boundary fell (and so never on the worker count).
 void apply_unary_math(UnaryMath fn, const double* src, double* dst, std::size_t n);
+
+/// The row-wise (double, double) -> double math builtins.
+enum class BinaryMath : std::uint8_t {
+    Pow,
+    Atan2,
+    RoundDigits,
+    RoundSignificant,
+};
+
+[[nodiscard]] auto lookup_binary_math(std::string_view name) -> std::optional<BinaryMath>;
+
+[[nodiscard]] auto apply_binary_math(BinaryMath fn, double x, double y) -> double;
+
+/// dst[i] = fn(x[i], y[i]) for i < n.
+void apply_binary_math(BinaryMath fn, const double* x, const double* y, double* dst, std::size_t n);
 
 }  // namespace ibex::runtime

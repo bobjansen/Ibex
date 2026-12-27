@@ -1180,6 +1180,10 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                     return ScalarValue{std::log2(v)};
                 if (name == "log10")
                     return ScalarValue{std::log10(v)};
+                if (name == "log1p")
+                    return ScalarValue{std::log1p(v)};
+                if (name == "expm1")
+                    return ScalarValue{std::expm1(v)};
                 if (name == "exp")
                     return ScalarValue{std::exp(v)};
                 if (name == "sin")
@@ -1206,6 +1210,8 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                  "log",
                  "log2",
                  "log10",
+                 "log1p",
+                 "expm1",
                  "exp",
                  "sin",
                  "cos",
@@ -1218,6 +1224,33 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                  "tanh",
              }) {
             m.emplace(fn, transcendental);
+        }
+
+        // pow / atan2 / round_digits / round_significant: two numbers -> Float64.
+        const BuiltinFn binary_math{
+            .min_args = 2,
+            .max_args = 2,
+            .infer = [](std::string_view name, const std::vector<ExprType>& a) -> IT {
+                for (const ExprType type : a) {
+                    if (type != ExprType::Int && type != ExprType::Double) {
+                        return std::unexpected(std::string(name) + ": arguments must be numeric");
+                    }
+                }
+                return ExprType::Double;
+            },
+            .exec = ScalarExec{.eval = [](std::string_view name,
+                                          const std::vector<ScalarValue>& a) -> IV {
+                const auto fn = lookup_binary_math(name);
+                const auto x = expr_value_to_double(a[0]);
+                const auto y = expr_value_to_double(a[1]);
+                if (!fn || !x || !y) {
+                    return std::unexpected(std::string(name) + ": arguments must be numeric");
+                }
+                return ScalarValue{apply_binary_math(*fn, *x, *y)};
+            }},
+        };
+        for (const auto* fn : {"pow", "atan2", "round_digits", "round_significant"}) {
+            m.emplace(fn, binary_math);
         }
 
         // ceil / floor / trunc: round to an integral value, preserving the
@@ -4052,6 +4085,39 @@ auto unary_math_over_column(UnaryMath fn, const ColResult& arg, std::size_t n, E
     return std::nullopt;
 }
 
+/// `pow` and its like over evaluated numeric argument columns. nullopt for
+/// another type, which the per-row path refuses.
+auto binary_math_over_columns(BinaryMath fn, const ColResult& x, const ColResult& y, std::size_t n)
+    -> std::optional<ComputedColumn> {
+    std::array<std::vector<double>, 2> widened;
+    std::array<const double*, 2> values{};
+    std::optional<ValidityBitmap> validity;
+    for (std::size_t a = 0; a < 2; ++a) {
+        const ColResult& arg = a == 0 ? x : y;
+        const auto& source = deref_col(arg);
+        if (const auto* doubles = std::get_if<Column<double>>(&source)) {
+            values[a] = doubles->data() + arg.offset;
+        } else if (const auto* ints = std::get_if<Column<std::int64_t>>(&source)) {
+            const auto view = ints->integer_view() + arg.offset;
+            widened[a].resize(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                widened[a][i] = static_cast<double>(view[i]);
+            }
+            values[a] = widened[a].data();
+        } else {
+            return std::nullopt;
+        }
+        if (const auto* valid = arg.get_validity()) {
+            validity = merge_validity(validity ? &*validity : nullptr, 0, valid, arg.offset, n);
+        }
+    }
+    Column<double> out;
+    out.resize_for_overwrite(n);
+    apply_binary_math(fn, values[0], values[1], out.data(), n);
+    return ComputedColumn{.column = std::move(out),
+                          .validity = Nullness::fresh(std::move(validity))};
+}
+
 /// `coalesce` over evaluated Int64 or Float64 argument columns, a bare NULL
 /// among them being an empty argument: the first one's column, its null rows
 /// taken from the next that has a value. A column without nulls is the answer
@@ -4401,6 +4467,16 @@ auto eval_call_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
     if (const auto unary = call.args.size() == 1 ? lookup_unary_math(call.callee) : std::nullopt) {
         if (const auto& first = args.front(); first.has_value()) {
             if (auto applied = unary_math_over_column(*unary, *first, n, type)) {
+                return std::move(*applied);
+            }
+        }
+    }
+
+    if (const auto binary = args.size() == 2 ? lookup_binary_math(call.callee) : std::nullopt) {
+        const auto& x = args[0];
+        const auto& y = args[1];
+        if (x.has_value() && y.has_value()) {
+            if (auto applied = binary_math_over_columns(*binary, *x, *y, n)) {
                 return std::move(*applied);
             }
         }

@@ -5194,6 +5194,12 @@ extern implementations. The recommended path for custom scalar logic is
 | `log(x)`        | `Numeric -> Float64`               |
 | `sqrt(x)`       | `Numeric -> Float64`               |
 | `exp(x)`        | `Numeric -> Float64`               |
+| `log2(x)`, `log10(x)`, `log1p(x)`, `expm1(x)` | `Numeric -> Float64` (`log1p(x)` is `log(1 + x)` and `expm1(x)` is `exp(x) - 1`, exact also for a small `x`) |
+| `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)`, `sinh(x)`, `cosh(x)`, `tanh(x)` | `Numeric -> Float64` (angles in radians) |
+| `atan2(y, x)`   | `(Numeric, Numeric) -> Float64` (the angle of the point `(x, y)`) |
+| `pow(x, y)`     | `(Numeric, Numeric) -> Float64` (`x` to the power `y`; `NaN` for a negative `x`, infinite ones included, and a `y` that is not a whole number) |
+| `round_digits(x, n)` | `(Numeric, Numeric) -> Float64` (round to `n` decimals; see below) |
+| `round_significant(x, n)` | `(Numeric, Numeric) -> Float64` (round to `n` significant digits, at least 1) |
 | `ceil(x)`       | `Numeric -> Numeric` (round up to an integral value, type preserved)   |
 | `floor(x)`      | `Numeric -> Numeric` (round down to an integral value, type preserved) |
 | `trunc(x)`      | `Numeric -> Numeric` (round toward zero, type preserved)               |
@@ -5286,6 +5292,14 @@ mode is a `RoundMode` (Section 3.7), written bare (`Nearest`) or qualified
 `Bankers` uses IEEE 754 default rounding (`FE_TONEAREST`): 0.5 rounds to the
 nearest even integer, so 2.5 → 2 and 3.5 → 4. This is the statistically
 unbiased choice for repeated rounding.
+
+`round_digits(x, n)` keeps the `Float64` type: `round_digits(2.345, 1)` is `2.3`.
+A negative `n` rounds to tens, hundreds and so on, and `n` may differ by row. The
+result is whichever of the two candidates lies nearest to the value `x` holds, so
+`round_digits(0.15, 1)` is `0.1`: the double nearest to 0.15 is slightly less than
+that. A tie goes to the even digit, as in `round_digits(2.5, 0)`, which is `2`.
+Where `n` decimals would take more than the 15 digits a `Float64` holds, `x` stays
+as it is.
 
 `pmin(x, y, ...)` and `pmax(x, y, ...)` with 2 or more arguments are row-wise
 scalar functions. Aggregate `min(col)` / `max(col)` remain aggregate-only,

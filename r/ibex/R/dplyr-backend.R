@@ -1160,7 +1160,7 @@ ibex_known_calls <- function() {
     if (!is.null(ibex_dplyr_state$known_calls)) return(ibex_dplyr_state$known_calls)
     names <- list(
         base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
-                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse"),
+                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse", ibex_text_calls$base),
         stats = c("median", "cor", "sd"),
         dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "n", "n_distinct", "min_rank", "dense_rank", "row_number",
                   "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all"),
@@ -1202,7 +1202,15 @@ ibex_call_identity <- function(head, env) {
 # Functions the translator knows from packages that Ibex does not depend on.
 ibex_optional_calls <- list(
     data.table = c("fifelse", "year", "month", "mday", "hour", "minute", "second", "wday"),
-    lubridate = c("year", "month", "day", "mday", "hour", "minute", "second", "wday")
+    lubridate = c("year", "month", "day", "mday", "hour", "minute", "second", "wday"),
+    stringr = c("str_detect", "str_starts", "str_ends", "str_replace", "str_replace_all", "str_remove",
+                "str_remove_all", "str_length", "str_sub", "str_trim", "str_c")
+)
+
+ibex_text_calls <- list(
+    base = c("grepl", "sub", "gsub", "startsWith", "endsWith", "nchar", "substr", "substring", "trimws",
+             "as.character", "paste", "paste0"),
+    stringr = ibex_optional_calls$stringr
 )
 
 # Whether every where() in the selection `expr` asks only for a column's type,
@@ -1413,18 +1421,15 @@ ibex_times_to_numbers <- function(values, state, expr) {
     })
 }
 
-# The value of a call that uses no column, such as `as.Date("2026-01-10")`, which
-# is the same for every row, so that R can evaluate it here. NULL if it might not
-# be: where in doubt, dplyr evaluates it.
-ibex_evaluate_constant <- function(expr, env, x, state) {
+# The value of an expression that uses no column, such as `as.Date("2026-01-10")`,
+# which is the same for every row, so that R can evaluate it here. NULL if it might
+# not be: where in doubt, dplyr evaluates it.
+ibex_constant_value <- function(expr, env, x, state) {
+    if (is.atomic(expr)) return(expr)
     columns <- c(x$schema$names, state$created)
-    looks_up <- c(".data", ".env", "get", "get0", "mget", "dynGet", "exists", "eval", "evalq", "eval_tidy",
+    looks_up <- c(".data", ".env", "do.call", "get", "get0", "mget", "dynGet", "exists", "eval", "evalq", "eval_tidy",
                   "with", "parent.frame", "environment", "sys.function", "sys.call")
-    texts <- function(e) {
-        if (is.character(e)) return(e)
-        if (is.call(e)) unlist(lapply(as.list(e), texts))
-    }
-    if (any(all.names(expr) %in% looks_up) || any(c(all.vars(expr), texts(expr)) %in% columns)) return(NULL)
+    if (any(all.names(expr) %in% looks_up) || any(all.vars(expr) %in% columns)) return(NULL)
 
     # dplyr draws a random number for every group, and a fallback would draw again.
     global <- globalenv()
@@ -1435,6 +1440,11 @@ ibex_evaluate_constant <- function(expr, env, x, state) {
         if (is.null(seed)) rm(".Random.seed", envir = global) else assign(".Random.seed", seed, envir = global)
         return(NULL)
     }
+    value
+}
+
+ibex_evaluate_constant <- function(expr, env, x, state) {
+    value <- ibex_constant_value(expr, env, x, state)
     if (length(value) != 1L || !is.atomic(value)) return(NULL)
     tryCatch(ibex_capture_scalar(state, unname(value), expr), ibex_unsupported = function(e) NULL)
 }
@@ -2221,7 +2231,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (length(args)) ibex_unsupported("`n()` takes no arguments.", expr)
         return(ibex_expr_result(ibex_call("count", list()), "Int64", FALSE, TRUE))
     }
-    if (sub("::.*", "", identity) %in% names(ibex_optional_calls)) {
+    if (identity %in% c(paste0("base::", ibex_text_calls$base), paste0("stringr::", ibex_text_calls$stringr))) {
+        return(ibex_translate_text(identity, expr, quo_env, x, context, state, inside_aggregate))
+    }
+    if (sub("::.*", "", identity) %in% c("lubridate", "data.table")) {
         return(ibex_translate_date_part(identity, expr, quo_env, x, context, state, inside_aggregate))
     }
     if (identity == "dplyr::n_distinct") {

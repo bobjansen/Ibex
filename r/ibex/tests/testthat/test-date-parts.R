@@ -45,24 +45,19 @@ test_that("lubridate's day() and qualified calls run natively", {
     expect_equal(dplyr::collect(verbs(t)), verbs(input))
 })
 
-test_that("date parts leave other zones and options to dplyr", {
+test_that("date parts leave other options to dplyr", {
     skip_if_not_installed("lubridate")
-    local <- dplyr::mutate(input, p = as.POSIXct(p, tz = "America/New_York"))
-    attr(local$p, "tzone") <- "America/New_York"
-    t <- ibex_tbl(local, fallback = "error")
+    t <- ibex_tbl(input, fallback = "error")
     refuse <- function(...) expect_error(dplyr::mutate(t, ...), class = "ibex_translation_error")
-    refuse(a = lubridate::hour(p))
-    refuse(a = lubridate::year(p))
     refuse(a = lubridate::hour(d))
     refuse(a = lubridate::month(d, label = TRUE))
-    refuse(a = lubridate::wday(d, week_start = 1))
-    refuse(a = lubridate::quarter(d))
+    refuse(a = lubridate::floor_date(d, "hour"))
+    refuse(a = lubridate::floor_date(d, "season"))
+    refuse(a = lubridate::ceiling_date(d, "5 months"))
+    refuse(a = format(p, "%U"))
+    refuse(a = format(p))
 
-    replay <- ibex_tbl(local, fallback = "collect")
-    verbs <- function(t) dplyr::mutate(t, a = lubridate::hour(p), b = lubridate::hour(d))
-    expect_equal(verbs(replay), verbs(local))
-
-    old <- options(lubridate.week.start = 1)
-    on.exit(options(old))
-    refuse(a = lubridate::wday(d))
+    replay <- ibex_tbl(input, fallback = "collect")
+    verbs <- function(t) dplyr::mutate(t, a = lubridate::month(d, label = TRUE))
+    expect_equal(dplyr::collect(verbs(replay)), verbs(input))
 })

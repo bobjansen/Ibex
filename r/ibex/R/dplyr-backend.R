@@ -1162,7 +1162,7 @@ ibex_known_calls <- function() {
         base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
                  "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse"),
         stats = c("median", "cor", "sd"),
-        dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "n", "min_rank", "dense_rank", "row_number",
+        dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "n", "n_distinct", "min_rank", "dense_rank", "row_number",
                   "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all"),
         ibex = c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max", "rolling_count", "rolling_median",
                  "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis",
@@ -1492,6 +1492,33 @@ ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_ag
     refs <- if (!inside_aggregate) unlist(lapply(c(conditions, values), `[[`, "refs"), use.names = FALSE)
     nullable <- any(vapply(values[c(reached, last)], `[[`, logical(1), "nullable"))
     ibex_expr_result(code, typed$type, nullable, refs = refs)
+}
+
+# n_distinct() of one row expression. The core counts the values that are not
+# null, and to dplyr an NA is one more; NaN is a value to both.
+ibex_translate_n_distinct <- function(expr, quo_env, x, context, state) {
+    args <- as.list(expr)[-1L]
+    is_na_rm <- (names(args) %||% rep("", length(args))) == "na.rm"
+    na_rm <- if (any(is_na_rm)) {
+        tryCatch(rlang::eval_bare(args[[which(is_na_rm)[[1L]]]], quo_env), error = function(e) NULL)
+    } else FALSE
+    if (sum(!is_na_rm) != 1L || sum(is_na_rm) > 1L || !(isTRUE(na_rm) || isFALSE(na_rm))) {
+        ibex_unsupported("Native n_distinct() takes one column, with optional na.rm.", expr)
+    }
+    of <- args[[which(!is_na_rm)]]
+    value <- ibex_translate_expr(of, quo_env, x, context, state, TRUE)
+    # A constant is one value to dplyr even where there are no rows.
+    if (value$aggregate || value$rank || value$ordered || !any(all.vars(of) %in% x$schema$names)) {
+        ibex_unsupported("Native n_distinct() requires a row expression on a column.", expr)
+    }
+    if (na_rm && value$type == "Float64") value$code <- ibex_call("null_if_nan", list(value$code))
+    code <- ibex_call("count_distinct", list(value$code))
+    if (value$nullable && !na_rm) {
+        missing <- ibex_fragment("case { ", ibex_call("is_null", list(value$code)), " => 1, else => 0 }")
+        code <- ibex_fragment("(", code, " + (case { ", ibex_call("sum", list(missing)),
+                              " > 0 => 1, else => 0 }))")
+    }
+    ibex_expr_result(code, "Int64", FALSE, TRUE, value$refs)
 }
 
 # ifelse() as the if_else() it equals. It differs in keeping no class, so that a
@@ -2115,6 +2142,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     if (identity %in% c("dplyr::n")) {
         if (length(args)) ibex_unsupported("`n()` takes no arguments.", expr)
         return(ibex_expr_result(ibex_call("count", list()), "Int64", FALSE, TRUE))
+    }
+    if (identity == "dplyr::n_distinct") {
+        return(ibex_translate_n_distinct(expr, quo_env, x, context, state))
     }
     if (identity %in% c("dplyr::lag", "dplyr::lead")) {
         if (!identical(context, "update") || inside_aggregate) {

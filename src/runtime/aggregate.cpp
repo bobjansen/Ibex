@@ -2126,7 +2126,8 @@ auto aggregate_table_kernels(const Table& input, const std::vector<ir::ColumnRef
                                                   lo + static_cast<std::ptrdiff_t>(qlo + 1),
                                                   numbers_end)
                                             : kNaN;
-                                    result = vlo + (frac * (vhi - vlo));
+                                    // Between two equal infinities too.
+                                    result = vlo == vhi ? vlo : vlo + (frac * (vhi - vlo));
                                 }
                             }
                         }

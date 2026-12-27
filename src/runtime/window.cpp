@@ -271,6 +271,9 @@ class SlidingQuantile {
             const double frac = interp_frac(lo_.size() + hi_.size());
             if (frac == 0.0 || hi_.empty())
                 return lo_.top();
+            // Equal neighbours may be infinite, with no difference between them.
+            if (lo_.top() == hi_.top())
+                return lo_.top();
             return lo_.top() + (frac * (hi_.top() - lo_.top()));
         }
     }

@@ -2235,6 +2235,12 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         }
         return(ibex_expr_result(ibex_call(fn, codes), type, nullable, FALSE, refs, ordered = TRUE))
     }
+    if (identity == "dplyr::row_number" && !length(args)) {
+        if (!context %in% c("update", "filter") || inside_aggregate) {
+            ibex_unsupported("Native `row_number()` requires a mutate field or a filter.", expr)
+        }
+        return(ibex_expr_result(ibex_call("cumsum", list("1")), "Int64", FALSE, rank = TRUE))
+    }
     if (identity %in% c("dplyr::min_rank", "dplyr::dense_rank", "dplyr::row_number", "dplyr::cume_dist")) {
         if (length(args) != 1L || any(nzchar(arg_names))) {
             ibex_unsupported("Native rank helpers require exactly one column.", expr)

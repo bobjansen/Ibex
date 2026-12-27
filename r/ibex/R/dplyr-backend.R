@@ -1162,7 +1162,7 @@ ibex_known_calls <- function() {
         base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
                  "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse"),
         stats = c("median", "cor", "sd"),
-        dplyr = c("coalesce", "between", "if_else", "first", "last", "n", "min_rank", "dense_rank", "row_number",
+        dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "n", "min_rank", "dense_rank", "row_number",
                   "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all"),
         ibex = c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max", "rolling_count", "rolling_median",
                  "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis",
@@ -1401,6 +1401,99 @@ ibex_times_to_numbers <- function(values, state, expr) {
     })
 }
 
+# A branch of a conditional, with a missing literal as a null. Only a typed one,
+# such as NA_character_, says something about the type of the result.
+ibex_translate_branch <- function(arg, translate, state) {
+    if (is.null(arg)) return(ibex_expr_result("null"))
+    if (is.atomic(arg) && length(arg) == 1L && is.na(arg) && !is.nan(arg)) {
+        type <- switch(typeof(arg), integer = "Int64", double = "Float64",
+                       character = "String", logical = "Unknown", "Unsupported")
+        return(ibex_expr_result("null", type))
+    }
+    value <- translate(arg)
+    if (!isTRUE(value$plain_na)) return(value)
+    state$scalars[[value$code$id]] <- NULL
+    ibex_expr_result("null")
+}
+
+# The type that the branches of the conditional `fn` share, and their code in it.
+ibex_type_branches <- function(branches, fn, expr) {
+    types <- setdiff(unique(vapply(branches, `[[`, character(1), "type")), "Unknown")
+    type <- if (length(types) && all(types %in% c("Int64", "Float64"))) {
+        if ("Float64" %in% types) "Float64" else "Int64"
+    } else if (length(types) == 1L && types %in% c("Bool", "String", "Date", "Timestamp")) {
+        types
+    } else {
+        ibex_unsupported(paste0("Native ", fn, "() requires compatible numeric, logical, character, Date or POSIXct branches."), expr)
+    }
+    codes <- lapply(branches, function(value) {
+        if (identical(value$code, "null")) return("null")
+        if (type == "Float64" && value$type == "Int64") {
+            return(ibex_call("Float64", list(value$code)))
+        }
+        value$code
+    })
+    if (all(vapply(codes, identical, logical(1), "null"))) {
+        ibex_unsupported(paste0("Native ", fn, "() needs a non-null arm to establish its type."), expr)
+    }
+    list(type = type, codes = codes)
+}
+
+# A case_when() is a case. In both a null condition does not match, and the
+# first one that does decides.
+ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_aggregate) {
+    args <- as.list(expr)[-1L]
+    arg_names <- names(args) %||% rep("", length(args))
+    is_default <- arg_names == ".default"
+    cases <- args[!is_default]
+    if (any(nzchar(arg_names) & !is_default) || sum(is_default) > 1L || !length(cases) ||
+        !all(vapply(cases, rlang::is_formula, logical(1), lhs = TRUE))) {
+        ibex_unsupported("Native case_when() requires `condition ~ value` cases, with optional .default.", expr)
+    }
+
+    # As in if_else(), a comparison with NaN is missing, so that its negation
+    # does not match either.
+    previous <- state$null_float_comparison
+    state$null_float_comparison <- TRUE
+    on.exit(state$null_float_comparison <- previous)
+    translate <- function(arg) ibex_translate_expr(arg, quo_env, x, context, state)
+    always <- vapply(cases, function(case) isTRUE(case[[2L]]), logical(1))
+    conditions <- lapply(cases[!always], function(case) translate(case[[2L]]))
+    if (!all(vapply(conditions, function(value) value$type == "Bool", logical(1)))) {
+        ibex_unsupported("Native case_when() requires logical conditions.", expr)
+    }
+    # A scalar condition is a size dplyr recycles, or refuses to.
+    if (!length(conditions) || !all(vapply(conditions, function(value) length(value$refs) > 0L, logical(1)))) {
+        ibex_unsupported("Native case_when() requires conditions on columns, besides TRUE.", expr)
+    }
+    values <- lapply(c(lapply(cases, `[[`, 3L), list(if (any(is_default)) args[[which(is_default)]])),
+                     ibex_translate_branch, translate, state)
+    if (any(vapply(c(conditions, values), function(value) value$aggregate || value$rank || value$ordered,
+                   logical(1)))) {
+        ibex_unsupported("Native case_when() requires row-local expressions.", expr)
+    }
+
+    values <- ibex_dates_to_times(values, x, state, expr)
+    # Every value has a say in the type, also one that no row can reach.
+    typed <- ibex_type_branches(values, "case_when", expr)
+    last <- if (any(always)) which(always)[[1L]] else length(values)
+    reached <- seq_len(last - 1L)
+    arms <- unlist(Map(function(condition, code) list(condition$code, " => ", code, ", "),
+                       conditions[reached], typed$codes[reached]), recursive = FALSE, use.names = FALSE)
+    if (!length(reached) || all(vapply(typed$codes[c(reached, last)], identical, logical(1), "null"))) {
+        ibex_unsupported("Native case_when() needs a value that a row can reach.", expr)
+    }
+    code <- do.call(ibex_fragment, c(list("case { "), arms, list("else => ", typed$codes[[last]], " }")))
+    if (typed$type == "Timestamp") {
+        # dplyr takes the zone from the values in the order they are written.
+        code$zone_arms <- typed$codes
+        code$first_zone <- FALSE
+    }
+    refs <- if (!inside_aggregate) unlist(lapply(c(conditions, values), `[[`, "refs"), use.names = FALSE)
+    nullable <- any(vapply(values[c(reached, last)], `[[`, logical(1), "nullable"))
+    ibex_expr_result(code, typed$type, nullable, refs = refs)
+}
+
 # ifelse() as the if_else() it equals. It differs in keeping no class, so that a
 # date comes out as a number, and in mixing any types.
 ibex_translate_ifelse <- function(expr, quo_env, x, context, state, inside_aggregate) {
@@ -1445,18 +1538,7 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
     if (!identical(condition$type, "Bool")) {
         ibex_unsupported("Native if_else() requires a logical condition.", expr)
     }
-    branch <- function(arg) {
-        if (is.null(arg)) return(ibex_expr_result("null"))
-        if (is.atomic(arg) && length(arg) == 1L && is.na(arg) && !is.nan(arg)) {
-            type <- switch(typeof(arg), integer = "Int64", double = "Float64",
-                           character = "String", logical = "Unknown", "Unsupported")
-            return(ibex_expr_result("null", type))
-        }
-        value <- translate(arg)
-        if (!isTRUE(value$plain_na)) return(value)
-        state$scalars[[value$code$id]] <- NULL
-        ibex_expr_result("null")
-    }
+    branch <- function(arg) ibex_translate_branch(arg, translate, state)
     branches <- list(branch(matched$true), branch(matched$false), branch(matched$missing))
     values <- c(list(condition), branches)
     if (any(vapply(values, function(value) value$aggregate || value$rank || value$ordered,
@@ -1470,24 +1552,9 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
 
     branches <- switch(rules, if_else = ibex_dates_to_times(branches, x, state, expr),
                        ifelse = ibex_times_to_numbers(branches, state, expr), fifelse = branches)
-    types <- setdiff(unique(vapply(branches, `[[`, character(1), "type")), "Unknown")
-    type <- if (length(types) && all(types %in% c("Int64", "Float64"))) {
-        if ("Float64" %in% types) "Float64" else "Int64"
-    } else if (length(types) == 1L && types %in% c("Bool", "String", "Date", "Timestamp")) {
-        types
-    } else {
-        ibex_unsupported("Native if_else() requires compatible numeric, logical, character, Date or POSIXct branches.", expr)
-    }
-    codes <- lapply(branches, function(value) {
-        if (identical(value$code, "null")) return("null")
-        if (type == "Float64" && value$type == "Int64") {
-            return(ibex_call("Float64", list(value$code)))
-        }
-        value$code
-    })
-    if (all(vapply(codes, identical, logical(1), "null"))) {
-        ibex_unsupported("Native if_else() needs a non-null arm to establish its type.", expr)
-    }
+    typed <- ibex_type_branches(branches, "if_else", expr)
+    type <- typed$type
+    codes <- typed$codes
     code <- ibex_fragment("case { ", ibex_call("is_null", list(condition$code)),
                           " => ", codes[[3L]], ", ", condition$code, " => ", codes[[1L]],
                           ", else => ", codes[[2L]], " }")
@@ -2035,6 +2102,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     if (identity == "dplyr::if_else") {
         return(ibex_translate_if_else(expr, quo_env, x, context, state, inside_aggregate))
+    }
+    if (identity == "dplyr::case_when") {
+        return(ibex_translate_case_when(expr, quo_env, x, context, state, inside_aggregate))
     }
     if (identity == "base::ifelse") {
         return(ibex_translate_ifelse(expr, quo_env, x, context, state, inside_aggregate))

@@ -1152,6 +1152,8 @@ ibex_expr_result <- function(code, type = "Unknown", nullable = TRUE, aggregate 
 
 ibex_column_expr <- function(name, x, state) {
     if (name %in% state$created) {
+        # The value an earlier field of this summarise() gave the group.
+        if (!is.null(state$fields[[name]])) return(state$fields[[name]])
         ibex_unsupported(paste0("`", name, "` is an earlier field of the same summarise()."), as.name(name))
     }
     pos <- match(name, x$schema$names)
@@ -1174,9 +1176,10 @@ ibex_known_calls <- function() {
     if (!is.null(ibex_dplyr_state$known_calls)) return(ibex_dplyr_state$known_calls)
     names <- list(
         base = c("abs", "log", "sqrt", "exp", "ceiling", "floor", "trunc", "pmin", "pmax", "cumsum", "sum",
-                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse", ibex_text_calls$base, ibex_number_calls$base),
-        stats = c("median", "cor", "sd"),
-        dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "n", "n_distinct", "min_rank", "dense_rank", "row_number",
+                 "mean", "min", "max", "is.na", "is.nan", "as.Date", "ifelse", ibex_text_calls$base, ibex_number_calls$base,
+                 ibex_summary_calls$base),
+        stats = c("median", "cor", "sd", ibex_summary_calls$stats),
+        dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "nth", "n", "n_distinct", "min_rank", "dense_rank", "row_number",
                   "cume_dist", "desc", "lag", "lead", "across", "if_any", "if_all",
                   intersect(ibex_number_calls$dplyr, getNamespaceExports("dplyr"))),
         ibex = c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max", "rolling_count", "rolling_median",
@@ -1528,13 +1531,15 @@ ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_ag
         ibex_unsupported("Native case_when() requires logical conditions.", expr)
     }
     # A scalar condition is a size dplyr recycles, or refuses to.
-    if (!length(conditions) || !all(vapply(conditions, function(value) length(value$refs) > 0L, logical(1)))) {
-        ibex_unsupported("Native case_when() requires conditions on columns, besides TRUE.", expr)
-    }
     values <- lapply(c(lapply(cases, `[[`, 3L), list(if (any(is_default)) args[[which(is_default)]])),
                      ibex_translate_branch, translate, state)
-    if (any(vapply(c(conditions, values), function(value) value$aggregate || value$rank || value$ordered,
-                   logical(1)))) {
+    summary <- !inside_aggregate && ibex_all_summaries(c(conditions, values), context)
+    if (!length(conditions) ||
+        !all(vapply(conditions, function(value) length(value$refs) > 0L || (summary && value$aggregate), logical(1)))) {
+        ibex_unsupported("Native case_when() requires conditions on columns, besides TRUE.", expr)
+    }
+    if (!summary && any(vapply(c(conditions, values), function(value) value$aggregate || value$rank || value$ordered,
+                               logical(1)))) {
         ibex_unsupported("Native case_when() requires row-local expressions.", expr)
     }
 
@@ -1556,7 +1561,7 @@ ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_ag
     }
     refs <- if (!inside_aggregate) unlist(lapply(c(conditions, values), `[[`, "refs"), use.names = FALSE)
     nullable <- any(vapply(values[c(reached, last)], `[[`, logical(1), "nullable"))
-    ibex_expr_result(code, typed$type, nullable, refs = refs)
+    ibex_expr_result(code, typed$type, nullable, summary, refs = refs)
 }
 
 # year() and so on, of lubridate or data.table. The core reads an instant on the
@@ -1669,8 +1674,9 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
     branch <- function(arg) ibex_translate_branch(arg, translate, state)
     branches <- list(branch(matched$true), branch(matched$false), branch(matched$missing))
     values <- c(list(condition), branches)
-    if (any(vapply(values, function(value) value$aggregate || value$rank || value$ordered,
-                   logical(1)))) {
+    summary <- !inside_aggregate && condition$aggregate && ibex_all_summaries(values, context)
+    if (!summary && any(vapply(values, function(value) value$aggregate || value$rank || value$ordered,
+                               logical(1)))) {
         ibex_unsupported("Native if_else() requires row-local expressions.", expr)
     }
     branch_refs <- unlist(lapply(branches, `[[`, "refs"), use.names = FALSE)
@@ -1698,7 +1704,15 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
     nullable <- branches[[1L]]$nullable || branches[[2L]]$nullable ||
         (condition$nullable && branches[[3L]]$nullable)
     refs <- if (!inside_aggregate) c(condition$refs, branch_refs)
-    ibex_expr_result(code, type, nullable, refs = refs)
+    ibex_expr_result(code, type, nullable, summary, refs = refs)
+}
+
+# Whether `values`, the parts of a conditional in summarise(), are single values
+# for each group, at least one of them a reduction.
+ibex_all_summaries <- function(values, context) {
+    is_one <- function(value) !length(value$refs) && !value$rank && !value$ordered
+    context == "aggregate" && all(vapply(values, is_one, logical(1))) &&
+        any(vapply(values, `[[`, logical(1), "aggregate"))
 }
 
 # `code`, a pmin() or pmax() of `values`, with R's answer where some are NA and
@@ -2233,6 +2247,9 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         return(ibex_capture_scalar(state, value, expr))
     }
 
+    if (identical(operator, "[")) {
+        return(ibex_translate_element(expr, quo_env, x, context, state, inside_aggregate))
+    }
     identity <- ibex_call_identity(head, quo_env)
     number <- !is.null(identity) && identity %in% ibex_number_identities()
     if (is.null(identity) || identity == "base::as.Date" || number) {
@@ -2421,6 +2438,13 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                 value$nullable || floating, aggregate = cumulative,
                                 refs = value$refs, rank = TRUE))
     }
+    if (identity %in% ibex_summary_identities()) {
+        return(ibex_translate_summary(identity, expr, quo_env, x, context, state, inside_aggregate))
+    }
+    if (identity %in% c("dplyr::first", "dplyr::last") && "order_by" %in% arg_names) {
+        return(ibex_translate_nth(sub("dplyr::", "", identity, fixed = TRUE), expr, quo_env, x, context, state,
+                                  inside_aggregate))
+    }
     if (identity == "stats::cor") {
         if (context != "aggregate" || length(args) != 2L || any(nzchar(arg_names))) {
             ibex_unsupported("Native cor() requires two columns in summarise().", expr)
@@ -2447,11 +2471,14 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         return(ibex_expr_result(code, "Float64", TRUE, TRUE, c(left$refs, right$refs)))
     }
     if (identity %in% c("base::sum", "base::mean", "base::min", "base::max",
-                        "stats::median", "stats::sd", "dplyr::first", "dplyr::last")) {
+                        "stats::median", "stats::sd", "stats::var", "dplyr::first", "dplyr::last")) {
         fn <- sub(".*::", "", identity)
         value_args <- args[arg_names == "" | is.na(arg_names)]
         if (length(value_args) != 1L) ibex_unsupported(paste0("`", fn, "()` requires one data argument."), expr)
-        value <- ibex_translate_expr(value_args[[1]], quo_env, x, context, state, TRUE)
+        subset <- if (!fn %in% c("first", "last")) {
+            ibex_translate_subset(value_args[[1L]], quo_env, x, context, state)
+        }
+        value <- subset$value %||% ibex_translate_expr(value_args[[1]], quo_env, x, context, state, TRUE)
         if (identical(value$code$kind, "capture") && value$nullable) {
             ibex_unsupported(paste0("Native `", fn, "()` does not reduce a captured NA."), expr)
         }
@@ -2477,34 +2504,46 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         missing_test <- NULL
         extremum <- NULL
         if (value$nullable && !na_rm &&
-            (fn %in% c("sum", "mean", "min", "max") || (fn == "sd" && value$type == "Bool"))) {
-            missing_test <- ibex_call("is_null", list(value$code))
+            (fn %in% c("sum", "mean", "min", "max") || !is.null(subset) ||
+             (fn %in% c("sd", "var") && value$type == "Bool"))) {
+            if (fn == "median") ibex_unsupported("median() of a subset requires `na.rm = TRUE`.", expr)
+            missing_test <- subset$missing %||% ibex_call("is_null", list(value$code))
+            if (!is.null(subset) && fn %in% c("sd", "var") && value$type == "Float64") {
+                missing_test <- ibex_fragment(missing_test, " || ", ibex_call("is_nan", list(value$code)))
+            }
             value$nullable <- FALSE
         }
-        if (value$nullable && !na_rm && !fn %in% c("median", "sd")) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `", na_name, " = TRUE` for native execution."), expr)
+        if (value$nullable && !na_rm && !fn %in% c("median", "sd", "var", "first", "last")) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `", na_name, " = TRUE` for native execution."), expr)
         # The core reduces numbers only, and finds out at execution, where no
         # fallback is left. R counts TRUE as one, so a logical casts. Its median
         # stays logical or becomes a double depending on the row count, which a
         # lazy schema cannot express.
-        if (value$type == "Bool" && fn %in% c("sum", "mean", "min", "max", "sd")) {
+        if (value$type == "Bool" && fn %in% c("sum", "mean", "min", "max", "sd", "var")) {
             value$code <- ibex_call("Int64", list(value$code))
             value$type <- "Int64"
         }
-        if (fn %in% c("sum", "mean", "median", "sd") &&
+        if (fn %in% c("sum", "mean", "median", "sd", "var") &&
             value$type %in% c("Bool", "String", "Categorical", "Date", "Timestamp")) {
             ibex_unsupported(paste0("Native `", fn, "()` does not reduce ", value$type, " values."), expr)
         }
         if (na_rm && value$type == "Float64") {
             value$code <- ibex_call("null_if_nan", list(value$code))
         }
-        type <- if (fn == "mean") "Float64" else value$type
+        # The first value is NA when the first row has none.
+        if (endpoints && value$nullable && !na_rm) {
+            if (length(default_index) && !length(state$groups)) {
+                ibex_unsupported(paste0("`", fn, "()` with a default requires `na_rm = TRUE` or groups."), expr)
+            }
+            return(ibex_expr_result(ibex_call(paste0(fn, "_null"), list(value$code)), value$type, TRUE, TRUE, value$refs))
+        }
+        type <- if (fn %in% c("mean", "sd", "var")) "Float64" else value$type
         fallback <- switch(fn, sum = list(), mean = list(default = "0.0 / 0.0"),
-                           median = list(default = "null"), sd = list(default = "null"),
+                           median = list(default = "null"), sd = , var = list(default = "null"),
                            min = list(default = if (type == "Float64") "1.0 / 0.0" else "null"),
                            max = list(default = if (type == "Float64") "-1.0 / 0.0" else "null"),
                            list(default = "null"))
         # A group has a row; a whole table may not.
-        may_be_empty <- value$nullable || (context == "aggregate" && !length(state$groups) &&
+        may_be_empty <- value$nullable || !is.null(subset) || (context == "aggregate" && !length(state$groups) &&
                                                !isTRUE(x$schema$rows > 0))
         # Of text, R gives a missing one there, as the default does.
         if (fn %in% c("min", "max") && !type %in% c("Float64", "String") && may_be_empty) {
@@ -2523,7 +2562,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             fallback$default <- ibex_translate_default(args[[default_index]], type, quo_env, state, expr,
                                                        ibex_code_zone(value$code, x, state$scalars))
         }
-        code <- ibex_call(if (fn == "sd") "std" else fn, c(list(value$code), fallback))
+        code <- ibex_call(switch(fn, sd = "std", var = "cov", fn),
+                          c(rep(list(value$code), if (fn == "var") 2L else 1L), fallback))
         if (fn %in% c("min", "max") && value$type == "Float64" && !na_rm) {
             nan <- ibex_fragment("case { ", ibex_call("is_nan", list(value$code)),
                                  " => 1, else => 0 }")
@@ -2551,7 +2591,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
                                   " == 0 => null, ", nan_count, " > 0 => 0.0 / 0.0, else => ",
                                   code, " })")
         }
-        if (fn == "sd" && !na_rm && is.null(missing_test) && (value$nullable || value$type == "Float64")) {
+        if (fn %in% c("sd", "var") && !na_rm && is.null(missing_test) && (value$nullable || value$type == "Float64")) {
             # The core skips a null, and gives NaN for a NaN where R gives NA.
             tests <- c(if (value$nullable) list(ibex_call("is_null", list(value$code))),
                        if (value$type == "Float64") list(ibex_call("is_nan", list(value$code))))
@@ -3315,13 +3355,14 @@ ibex_aggregate_fields <- function(x, dots, keys, state, verb) {
             value <- ibex_translate_quosure(quo, x, "aggregate", state)
             if (!value$aggregate) refuse(quo, "expressions must contain an aggregate.")
             if (!all(value$refs %in% keys)) refuse(quo, "references non-group columns outside aggregate calls.")
-            list(name = name, code = value$code, type = value$type)
+            list(name = name, code = value$code, type = value$type, value = value)
         }, quos, names(quos) %||% "")
         names(fields) <- names(quos)
         translated <- c(translated, fields)
         if (verb == "summarise") {
             # To dplyr, the name now means this one value per group.
             state$created <- c(state$created, names(fields))
+            for (field in fields) state$fields[[field$name]] <- field$value
             schema <- current$schema
             schema$names <- c(schema$names, setdiff(names(fields), schema$names))
             pos <- match(names(fields), schema$names)
@@ -3356,7 +3397,9 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         groups_mode <- if (!is.null(by_cols)) "drop" else .groups %||% if (length(.data$groups)) "drop_last" else "drop"
         if (!groups_mode %in% c("drop", "drop_last", "keep")) ibex_unsupported("Unsupported `.groups` value.")
         state <- ibex_state(.data)
+        state$positions <- list()
         translated <- ibex_aggregate_fields(.data, dots, keys, state, "summarise")
+        translated <- lapply(translated, function(field) field[c("name", "code", "type")])
         group_pos <- match(keys, .data$schema$names)
         group_fields <- lapply(keys, function(name) list(name = name, code = ibex_quote_identifier(name)))
         fields <- c(group_fields, translated)
@@ -3369,7 +3412,12 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
             rows = NA_real_
         )
         groups <- switch(groups_mode, drop = character(), drop_last = head(keys, -1L), keep = keys)
-        out <- ibex_append_step(.data, list(kind = "aggregate", fields = fields, groups = keys),
+        input <- .data
+        for (name in names(state$positions)) {
+            field <- state$positions[[name]]
+            input <- ibex_add_private_field(input, name, field$code, field$type, keys, state$scalars)
+        }
+        out <- ibex_append_step(input, list(kind = "aggregate", fields = fields, groups = keys),
                                 schema, groups, NULL, state$scalars)
         # An aggregate returns a DataFrame, even when the index is a group key.
         out$time_index <- NULL

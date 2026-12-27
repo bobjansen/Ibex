@@ -33,7 +33,7 @@ collection and `fallback = "collect"` makes it silent.
 | `across()` | In `mutate()`, `transmute()`, `summarise()`, `resample()`, `group_by()`, `count()`, `arrange()` and `distinct()`: any selection by name, position or type, `.names`, and as `.fns` nothing, a function name, a lambda of one argument, or a `list()` of them written in the call. Each column's expression has the limits of the verb. | `where()` with a predicate that reads values (`where(anyNA)`), functions or lists held in a variable, a named `across()`, `.unpack`, `cur_column()`, and use inside another call |
 | `if_any()`, `if_all()` | Wherever a logical expression is native, with the same selections and functions | A selection of no columns, whose result depends on the dplyr version, and predicates that are not logical |
 | `group_by`, `ungroup` | Existing columns, `.add`, and `.drop = TRUE`. Supported computed keys are evaluated sequentially on the ungrouped input and added as columns in the lazy plan. | Grouping expressions outside native `mutate()` support and `.drop = FALSE` |
-| `summarise` | `sum`, `mean`, `min`, `max`, `first`, `last`, `n`, and `n_distinct` of one column, where a missing value counts as one unless `na.rm = TRUE`; `.groups = "drop"`, `"drop_last"`, or `"keep"`; `.by` | Non-scalar summaries, unsupported aggregates, and fields that read an earlier field |
+| `summarise` | `sum`, `mean`, `min`, `max`, `median`, `sd`, `var`, `cor`, `cov`, `quantile` with one probability, `IQR`, `weighted.mean`, `any`, `all`, `n`, `n_distinct`, `length(x)`, `length(unique(x))` and `diff(range(x))`, where a missing value counts as one unless `na.rm = TRUE`; `first`, `last` and `nth`, also with `order_by`; `x[1]`, `x[n()]` and `x[which.max(y)]`; the reductions of `x[condition]`; expressions of these, `if_else()` and `case_when()` included, which may read an earlier field; `.groups = "drop"`, `"drop_last"`, or `"keep"`; `.by` | Summaries of more or fewer than one row, `prod`, `mad`, text joined over rows, a reduction of an earlier field, and with a time index `nth` and `order_by` |
 | `arrange` | Column names and registered `dplyr::desc(column)`; `.by_group`. `NaN` goes last with `NA` | Computed sort expressions and masked `desc()` |
 | `slice` | Constant row numbers in increasing order, negative ones, and `n()`, for each group or with `.by` | Row numbers computed from columns, repeated or in another order, `.preserve = TRUE`, and the limits of `slice_head` for groups |
 | `slice_min`, `slice_max` | Constant `n`, a column or `desc(column)`, with or without ties, and `na_rm` | `prop`, `by`, and computed `order_by` |
@@ -227,6 +227,8 @@ whose unit R picks from the data.
 
 With `na.rm = TRUE`, floating-point reductions translate NaN to null before
 aggregating. An empty or all-missing `sum()` is zero, and `mean()` uses NaN.
+`quantile()` drops the names R gives its result, such as `50%`. Between minus
+infinity and a number it gives `NaN`, where R gives minus infinity.
 `sum()`, `mean()`, `min()`, `max()` and `sd()` read a logical as zero and one,
 so `sum(x > 1)` stays native. Without `na.rm = TRUE`, a missing value or a `NaN` makes `sd()` `NA`. `median()` of a logical, and `sum()`, `mean()`,
 `median()` and `sd()` of text, dates or timestamps, use local dplyr. `cor()` of
@@ -246,8 +248,8 @@ An extremum of text with no value left is `NA`, as in R; one of a factor that mi
 have none uses local dplyr. Ibex orders text by its bytes, in `min()`, `max()` and
 comparisons, as `arrange()` does and as R does in the C locale: `"B"` comes before
 `"a"`, where R in most other locales puts it after. `first()` and `last()` accept a supported scalar `default` and
-`na_rm = TRUE`; potentially nullable input with `na_rm = FALSE` uses local
-dplyr so leading or trailing missing values keep their positions. Ibex's
+`na_rm = TRUE`. Without it a missing value at the start or end is the result, and a
+`default` beside a column that may have one is native only in groups. Ibex's
 rolling helpers use a null default for partial rolling statistics.
 
 Ibex does not implement R vector recycling. Only columns and supported

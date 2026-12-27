@@ -190,9 +190,7 @@ test_that("summarise() does not read a column that an earlier field replaced", {
     total <- 100
     replaced <- list(
         function(data) dplyr::summarise(data, x = mean(x), s = sd(x)),
-        function(data) dplyr::summarise(data, x = mean(x), s = sum(.data$x)),
-        # Nor a variable of the name of an earlier field.
-        function(data) dplyr::summarise(data, total = sum(x), share = max(x) / total)
+        function(data) dplyr::summarise(data, x = mean(x), s = sum(.data$x))
     )
     for (run in replaced) {
         expect_error(run(ibex_tbl(input, fallback = "error")), "Cannot translate",
@@ -201,6 +199,9 @@ test_that("summarise() does not read a column that an earlier field replaced", {
     }
     kept <- function(data) dplyr::summarise(data, s = sd(x), x = mean(x), y = max(y))
     expect_equal(dplyr::collect(kept(ibex_tbl(input, fallback = "error"))), kept(input))
+    # The field and not the variable of its name.
+    share <- function(data) dplyr::summarise(data, total = sum(x), share = max(x) / total)
+    expect_equal(dplyr::collect(share(ibex_tbl(input, fallback = "error"))), share(input))
 })
 
 test_that("a windowed mutate() takes several min() and max() fields", {
@@ -929,8 +930,9 @@ test_that("a missing value makes an aggregate missing without na.rm", {
         lazy <- dplyr::filter(ibex_tbl(input, fallback = "error"), g == "none")
         expect_equal(dplyr::collect(run(lazy)), suppressWarnings(run(empty)))
     }
-    # An endpoint keeps its position, which the core's does not.
-    expect_error(dplyr::summarise(ibex_tbl(input, fallback = "error"), a = dplyr::first(x)), "na_rm")
+    # An endpoint keeps its position.
+    ends <- function(t) dplyr::summarise(t, a = dplyr::first(x), b = dplyr::last(x))
+    expect_equal(dplyr::collect(ends(ibex_tbl(input, fallback = "error"))), ends(input))
 })
 
 test_that("as.Date translates to the native Date cast and buckets on UTC", {
@@ -1050,29 +1052,15 @@ test_that("column nullability is inferred by Ibex for the whole plan", {
     expect_identical(dplyr::filter(query, x > 0 | g == "a")$schema$nullable, c(FALSE, TRUE))
 })
 
-test_that("a proved column lifts the na_rm requirement on endpoints", {
-    # The payoff, and the reason the accuracy matters rather than only the
-    # bookkeeping: the gate of first() and last() reads nullability, so a better proof is
-    # the difference between running natively and falling back to dplyr.
-    input <- tibble::tibble(g = c("a", "a", "b"), x = c(1, NA_real_, 3))
-
-    expect_error(
-        ibex_tbl(input, fallback = "error") |>
-            dplyr::group_by(g) |>
-            dplyr::summarise(m = dplyr::first(x)),
-        class = "ibex_translation_error"
-    )
-
-    native <- ibex_tbl(input, fallback = "error") |>
-        dplyr::filter(!is.na(x)) |>
-        dplyr::group_by(g) |>
-        dplyr::summarise(m = dplyr::first(x), .groups = "drop")
-    expect_s3_class(native, "ibex_tbl")
-    expect_equal(
-        dplyr::collect(native),
-        input |> dplyr::filter(!is.na(x)) |> dplyr::group_by(g) |>
-            dplyr::summarise(m = dplyr::first(x), .groups = "drop")
-    )
+test_that("a proved column lifts the na_rm requirement on a default", {
+    # The gate of first() and last() with a default reads nullability, so a better
+    # proof is the difference between running natively and falling back to dplyr.
+    input <- tibble::tibble(x = c(NA_real_, 1, 3))
+    first <- function(t) dplyr::summarise(t, m = dplyr::first(x, default = 0))
+    lazy <- ibex_tbl(input, fallback = "error")
+    expect_error(first(lazy), class = "ibex_translation_error")
+    present <- function(t) first(dplyr::filter(t, !is.na(x)))
+    expect_equal(dplyr::collect(present(lazy)), present(input))
 })
 
 test_that("join nullability follows Ibex's rules, not the adapter's", {

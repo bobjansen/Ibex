@@ -3,6 +3,7 @@
 
 #include <ibex/core/column.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/parser/ast.hpp>
@@ -17621,6 +17622,29 @@ TEST_CASE("rbind: concatenates matching tables", "[rbind]") {
     CHECK(x[3] == 4);
     CHECK(s[0] == "a");
     CHECK(s[3] == "d");
+}
+
+TEST_CASE("rbind: keeps the time zone of the first operand", "[rbind]") {
+    const auto zoned = [](const char* zone) {
+        Column<Timestamp> at{Timestamp{1}, Timestamp{2}};
+        at.set_meta({.zone = intern_zone(zone), .decimal = std::nullopt});
+        runtime::Table table;
+        table.add_column("at", std::move(at));
+        return table;
+    };
+    runtime::TableRegistry registry;
+    registry.emplace("a", zoned("America/New_York"));
+    registry.emplace("b", zoned("Europe/Amsterdam"));
+    for (const char* source :
+         {"rbind(a, b);", "rbind(as_timeframe(a, \"at\"), as_timeframe(b, \"at\"));"}) {
+        CAPTURE(source);
+        auto ir = require_ir(source);
+        auto out = runtime::interpret(*ir, registry);
+        REQUIRE(out.has_value());
+        const auto& at = std::get<Column<Timestamp>>(*out->find("at"));
+        CHECK(at.size() == 4);
+        CHECK(at.meta().zone == intern_zone("America/New_York"));
+    }
 }
 
 TEST_CASE("rbind: accepts three or more operands", "[rbind]") {

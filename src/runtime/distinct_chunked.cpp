@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "chunk_conversion_internal.hpp"
+#include "first_rows.hpp"
 #include "hyperloglog.hpp"
 #include "interpreter_internal.hpp"
 #include "packed_key_encoder_internal.hpp"
@@ -118,8 +119,23 @@ class ChunkedDistinctOperator final : public Operator {
             // "null", so a null would dedupe against a genuine 0 / "". A
             // null-bearing column falls through to the Key path below, which
             // carries the null bits.
+            // Many texts or decimal numbers in one chunk gain more from
+            // `first_row_of_each_key`, which works in parallel.
             if (!generic_dedup_seen_ && t.columns.size() == 1 &&
                 !t.columns.front().validity.has_value()) {
+                const ColumnValue& column = *t.columns.front().column;
+                if (!fast_dedup_seen_ && dedup_partition_count(t.rows()) != 0 &&
+                    (std::holds_alternative<Column<std::string>>(column) ||
+                     std::holds_alternative<Column<double>>(column))) {
+                    auto out = try_first_rows_of_whole_input(t);
+                    if (!out.has_value()) {
+                        return std::unexpected(std::move(out.error()));
+                    }
+                    if (out->has_value()) {
+                        fast_dedup_seen_ = true;
+                        return std::optional<Chunk>{table_to_chunk(std::move(**out))};
+                    }
+                }
                 fast_dedup_seen_ = true;
                 auto out = process_single_column(std::move(t));
                 if (!out.has_value()) {
@@ -215,6 +231,19 @@ class ChunkedDistinctOperator final : public Operator {
                     "ChunkedDistinctOperator: key column gained nulls across chunks");
             }
 
+            // The whole input in one chunk: no later chunk has to find these
+            // keys, so their row numbers stand for them.
+            if (!generic_dedup_seen_ && !fast_dedup_seen_) {
+                auto out = try_first_rows_of_whole_input(t);
+                if (!out.has_value()) {
+                    return std::unexpected(std::move(out.error()));
+                }
+                if (out->has_value()) {
+                    generic_dedup_seen_ = true;
+                    return std::optional<Chunk>{table_to_chunk(std::move(**out))};
+                }
+            }
+
             generic_dedup_seen_ = true;
 
             const std::size_t rows = t.rows();
@@ -287,6 +316,38 @@ class ChunkedDistinctOperator final : public Operator {
     }
 
    private:
+    /// The rows of `t` that are the first of their kind, in their order, when
+    /// `t` is the whole input and its columns can be compared in place.
+    [[nodiscard]] auto try_first_rows_of_whole_input(const Table& t)
+        -> std::expected<std::optional<Table>, std::string> {
+        auto whole = input_ends_after_this_chunk();
+        if (!whole.has_value()) {
+            return std::unexpected(std::move(whole.error()));
+        }
+        if (!*whole) {
+            return std::optional<Table>{};
+        }
+        std::vector<const ColumnEntry*> keys;
+        keys.reserve(t.columns.size());
+        for (const auto& entry : t.columns) {
+            keys.push_back(&entry);
+        }
+        const std::size_t rows = t.rows();
+        const auto selection = first_row_of_each_key(
+            keys, rows, std::max<std::size_t>(dedup_partition_count(rows), 1));
+        if (!selection.has_value()) {
+            return std::optional<Table>{};
+        }
+        if (selection->kept == rows) {
+            return std::optional<Table>{t};
+        }
+        auto out = filter_table_selection(t, *selection, nullptr, RowRange::whole(rows));
+        if (!out.has_value()) {
+            return std::unexpected(std::move(out.error()));
+        }
+        return std::optional<Table>{std::move(*out)};
+    }
+
     /// The child's next chunk: one held back (pulled ahead by
     /// `input_ends_after_this_chunk`, or by `hold_dense_input` and handed
     /// back), if any, else a fresh one.

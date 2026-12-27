@@ -16,6 +16,7 @@
 #include <ibex/runtime/pipeline.hpp>
 #include <ibex/runtime/poison.hpp>
 #include <ibex/runtime/table_properties.hpp>
+#include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
 #include <array>
@@ -34,6 +35,7 @@
 
 #include "chunk_conversion_internal.hpp"
 #include "execution_profile_internal.hpp"
+#include "first_rows.hpp"
 #include "interpreter_internal.hpp"
 #include "kernel_filter.hpp"
 #include "kernel_types.hpp"
@@ -600,15 +602,19 @@ class ChunkedCollectPoisonOperator final : public Operator {
 class ChunkedHeadOperator final : public Operator {
    public:
     ChunkedHeadOperator(OperatorPtr child, std::size_t count,
-                        const std::vector<ir::ColumnRef>* group_by)
-        : child_(std::move(child)), count_(count), group_by_(group_by), remaining_(count) {}
+                        const std::vector<ir::ColumnRef>* group_by, const ExecutionContext* exec)
+        : child_(std::move(child)),
+          count_(count),
+          group_by_(group_by),
+          exec_(exec),
+          remaining_(count) {}
 
     [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
         if (done_) {
             return std::optional<Chunk>{};
         }
         while (true) {
-            auto chunk_res = child_->next();
+            auto chunk_res = pull();
             if (!chunk_res.has_value()) {
                 return std::unexpected(std::move(chunk_res.error()));
             }
@@ -642,6 +648,36 @@ class ChunkedHeadOperator final : public Operator {
     }
 
    private:
+    /// The child's next chunk, or the one `input_ends_after_this_chunk` holds.
+    auto pull() -> std::expected<std::optional<Chunk>, std::string> {
+        if (held_.has_value()) {
+            return std::exchange(held_, std::nullopt);
+        }
+        return child_done_ ? std::optional<Chunk>{} : child_->next();
+    }
+
+    /// Whether the chunk being processed is the last, by pulling the next one
+    /// ahead (kept for `pull`).
+    auto input_ends_after_this_chunk() -> std::expected<bool, std::string> {
+        auto ahead = pull();
+        if (!ahead.has_value()) {
+            return std::unexpected(std::move(ahead.error()));
+        }
+        child_done_ = !ahead->has_value();
+        held_ = std::move(*ahead);
+        return child_done_;
+    }
+
+    /// How many workers may look for the first rows of the groups.
+    [[nodiscard]] auto workers(std::size_t rows) const -> std::size_t {
+        if (exec_ == nullptr || !exec_->can_fan_out() || on_worker_pool_thread() ||
+            rows < exec_->parallel_min_rows) {
+            return 1;
+        }
+        return std::clamp<std::size_t>(
+            std::min(exec_->compute_budget(), process_worker_pool().size()), 1, 64);
+    }
+
     auto take_global_rows(Chunk chunk) -> std::expected<std::optional<Chunk>, std::string> {
         const std::size_t rows = chunk.rows();
         if (rows <= remaining_) {
@@ -680,6 +716,24 @@ class ChunkedHeadOperator final : public Operator {
                                        " (available: " + format_columns(t) + ")");
             }
             entries.push_back(entry);
+        }
+        // One row of each group, from an input of one chunk: no later chunk has
+        // to find these groups.
+        if (count_ == 1 && !boxed_ && group_keys_.empty()) {
+            auto whole = input_ends_after_this_chunk();
+            if (!whole.has_value()) {
+                return std::unexpected(std::move(whole.error()));
+            }
+            if (*whole) {
+                if (const auto selection = first_row_of_each_key(entries, rows, workers(rows))) {
+                    auto out =
+                        filter_table_selection(t, *selection, nullptr, RowRange::whole(rows));
+                    if (!out.has_value()) {
+                        return std::unexpected(std::move(out.error()));
+                    }
+                    return std::optional<Chunk>{table_to_chunk(std::move(*out))};
+                }
+            }
         }
         std::vector<KeyCol> cols;
         cols.reserve(entries.size());
@@ -753,8 +807,11 @@ class ChunkedHeadOperator final : public Operator {
     OperatorPtr child_;
     std::size_t count_;
     const std::vector<ir::ColumnRef>* group_by_;
+    const ExecutionContext* exec_;
     std::size_t remaining_;
     bool done_ = false;
+    std::optional<Chunk> held_;
+    bool child_done_ = false;
     /// Groups seen so far, probed in place (`KeyRowIndex`), with each group's
     /// rows kept; `seen_counts_` instead once a chunk needed boxed keys.
     KeyRowIndex key_index_;
@@ -1017,7 +1074,7 @@ auto build_physical_head(const ir::Node& node, const TableRegistry& registry,
         return std::unexpected(std::move(child_op.error()));
     }
     return std::make_unique<ChunkedHeadOperator>(std::move(child_op.value()), *count,
-                                                 &head.group_by());
+                                                 &head.group_by(), &exec);
 }
 
 auto make_collect_poison_operator(OperatorPtr child, const std::vector<std::string>* columns,

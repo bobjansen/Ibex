@@ -406,6 +406,12 @@ shows the strategy, the typed chain and all four node policies._
 builder resolves it and the operator reads it. Nesting, the first concrete
 chunk's row count, and the derived partition count remain runtime decisions.
 
+An input of one chunk whose keys do not pack into an integer (text, decimal
+numbers, nulls) goes through `first_row_of_each_key` (`first_rows.cpp`): workers
+hash the rows, each takes the keys of one hash partition, and a key is held as
+the number of its first row. A grouped `head 1` finds its rows the same way,
+under the shared `parallel_min_rows` floor.
+
 **Order** — _described, not authoritative; shown._ The plan describes one
 `sort` phase, but the actual radix-sort/gather fan-out (`radix_sort`,
 `gather_rows_parallel` in `sort.cpp`) reads the shared `parallel_min_rows`

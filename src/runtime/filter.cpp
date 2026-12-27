@@ -3072,6 +3072,51 @@ auto is_in_mask(const ColResult& value, const ir::Expr& list, std::size_t rows,
 
 }  // namespace
 
+namespace {
+
+/// `null_if_nan(column) op literal` over a Float64 column, read off the column:
+/// without a Table, and without a copy of the column to compare.
+auto compare_nan_as_null(const ir::CompareExpr& node, const PredicateInput& input, RowRange rows)
+    -> std::optional<std::expected<Mask, std::string>> {
+    const auto* literal = std::get_if<ir::Literal>(&node.right->node);
+    const auto* call = std::get_if<ir::CallExpr>(&node.left->node);
+    if (literal == nullptr || call == nullptr || call->callee != "null_if_nan" ||
+        call->args.size() != 1 || !call->named_args.empty()) {
+        return std::nullopt;
+    }
+    const auto* ref = ir::as_column_ref(*call->args.front());
+    const auto* entry = ref == nullptr ? nullptr : input.find(ref->name);
+    const auto* values =
+        entry == nullptr ? nullptr : std::get_if<Column<double>>(entry->column.get());
+    if (values == nullptr || entry->validity.poison != nullptr) {
+        return std::nullopt;
+    }
+    const std::size_t n = rows.count;
+    auto mask = compare_col_scalar(node.op, *entry->column, rows.begin, literal->value, n,
+                                   entry->validity.has_value() ? &*entry->validity : nullptr,
+                                   node.float_comparison);
+    if (!mask.has_value()) {
+        return mask;
+    }
+    const double* data = values->data() + rows.begin;
+    std::size_t missing = 0;
+    for (std::size_t row = 0; row < n; ++row) {
+        missing += static_cast<std::size_t>(std::isnan(data[row]));
+    }
+    if (missing != 0) {
+        if (!mask->valid.has_value()) {
+            mask->valid.emplace(n, std::uint8_t{1});
+        }
+        std::uint8_t* valid = mask->valid->data();
+        for (std::size_t row = 0; row < n; ++row) {
+            valid[row] &= static_cast<std::uint8_t>(!std::isnan(data[row]));
+        }
+    }
+    return mask;
+}
+
+}  // namespace
+
 // Compute a boolean Mask for all n rows, with 3-valued logic (3VL) for nulls.
 // valid==nullopt means all rows are valid (common non-null path, zero overhead).
 auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const ScalarRegistry* scalars,
@@ -3108,6 +3153,10 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                         dispatch_numeric_arith_cmp_kernel(*spec, fused.value.data(), n);
                     null_zero_divisor_rows(*spec, zero_divisor, fused, n);
                     return fused;
+                }
+                // Fast path: a column whose NaNs count as null, op literal.
+                if (auto cleaned = compare_nan_as_null(node, input, rows)) {
+                    return std::move(*cleaned);
                 }
                 // Fast path: column/expr op literal (no broadcast needed).
                 if (const auto* lit = std::get_if<ir::Literal>(&node.right->node)) {
@@ -3277,6 +3326,25 @@ auto compute_mask(const ir::Expr& expr, const PredicateInput& input, const Scala
                         flip_mask_bytes(m.value.data(), n);
                     }
                     return m;
+                }
+                if (std::holds_alternative<ir::CompareExpr>(node.operand->node) ||
+                    std::holds_alternative<ir::LogicalExpr>(node.operand->node)) {
+                    // A predicate is null where its mask is.
+                    auto tested = compute_mask(*node.operand, input, scalars, rows, externs, window,
+                                               window_aligned);
+                    if (!tested) {
+                        return std::unexpected(std::move(tested.error()));
+                    }
+                    if (!tested->valid.has_value()) {
+                        std::fill_n(tested->value.data(), n, want_null ? 0 : 1);
+                        return std::move(*tested);
+                    }
+                    std::copy_n(tested->valid->data(), n, tested->value.data());
+                    tested->valid.reset();
+                    if (want_null) {
+                        flip_mask_bytes(tested->value.data(), n);
+                    }
+                    return std::move(*tested);
                 }
                 // Any other operand -- a scalar binding, arithmetic, a call --
                 // is evaluated as a value, with its validity, and tested on

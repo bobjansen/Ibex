@@ -67,6 +67,7 @@
 #include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
 #include "kernel_gather.hpp"
+#include "kernel_update.hpp"
 #include "numeric_math.hpp"
 #include "ordered_endpoints.hpp"
 #include "polars_quantile.hpp"
@@ -3751,6 +3752,16 @@ auto eval_case_columns(const ir::CallExpr& call, const ir::Expr& expr, const Tab
         // Arms that cannot fail need not be kept from the rows that skip them.
         if (auto blended = try_numeric_case(call, input, range, ctx.scalars, type)) {
             return std::move(*blended);
+        }
+        if (type == ExprType::String) {
+            const PredicateInput source(input);
+            const auto plan = kernel::make_direct_string_plan(expr, source, ctx.scalars);
+            if (plan.has_value()) {
+                if (auto text =
+                        kernel::evaluate_direct_string(*plan, expr, source, range, ctx.scalars)) {
+                    return std::move(*text);
+                }
+            }
         }
     }
     const std::size_t n = range.count;

@@ -1,0 +1,15 @@
+// Running totals and extremes: how far a strategy is below its best day so far.
+let days = Table {
+    strategy = ["carry", "trend", "carry", "trend", "carry", "trend", "carry", "trend"],
+    day      = [date"2026-01-05", date"2026-01-05", date"2026-01-06", date"2026-01-06",
+                date"2026-01-07", date"2026-01-07", date"2026-01-08", date"2026-01-08"],
+    pnl      = [120.0, -40.0, -30.0, 90.0, -50.0, 10.0, 200.0, -25.0],
+};
+
+// `by` starts every strategy again from its first row.
+let running = days[update { total = cumsum(pnl) }, by strategy];
+let drawdown = running[update { best = cummax(total), below = total - cummax(total) }, by strategy];
+drawdown[order { strategy, day }];
+
+// The deepest fall of each strategy.
+drawdown[select { worst = min(below) }, by strategy];

@@ -1183,10 +1183,11 @@ df[<span class="kw">update</span> { i = <span class="fn-name">seq</span>(), t = 
             prefix for overflow; <code>cumprod</code> is not defined for
             Decimal, whose scale would grow at every step. Both are valid in <code>select</code> and <code>update</code> blocks
             &mdash; DataFrame or TimeFrame &mdash; with or without a
-            <code>window</code> clause.
+            <code>window</code> clause. <code>cummax(col)</code> and
+            <code>cummin(col)</code> give the largest and smallest value so far.
           </p>
           <p>
-            Typical use: cumulative P&amp;L, compounded returns, or an
+            Typical use: cumulative P&amp;L, drawdown, compounded returns, or an
             index-rebased price series.
           </p>
         </div>

@@ -56,6 +56,7 @@
 #include "ordered_endpoints.hpp"
 #include "polars_quantile.hpp"
 #include "polars_rolling.hpp"
+#include "running.hpp"
 #include "runtime_internal.hpp"
 #include "welford.hpp"
 
@@ -2682,6 +2683,8 @@ enum class NativeGroupedOrderedKind : std::uint8_t {
     Lead,
     CumSum,
     CumProd,
+    CumMax,
+    CumMin,
     FillForward,
     FillBackward,
 };
@@ -2723,6 +2726,12 @@ auto classify_native_grouped_ordered(const ir::CallExpr& call)
     }
     if (call.callee == "cumprod") {
         return NativeGroupedOrderedCall{.kind = NativeGroupedOrderedKind::CumProd, .offset = 0};
+    }
+    if (call.callee == "cummax") {
+        return NativeGroupedOrderedCall{.kind = NativeGroupedOrderedKind::CumMax, .offset = 0};
+    }
+    if (call.callee == "cummin") {
+        return NativeGroupedOrderedCall{.kind = NativeGroupedOrderedKind::CumMin, .offset = 0};
     }
     if (call.callee == "fill_forward") {
         return NativeGroupedOrderedCall{.kind = NativeGroupedOrderedKind::FillForward, .offset = 0};
@@ -2908,7 +2917,10 @@ auto compute_grouped_ordered_column(const NativeGroupedOrderedCall& ordered,
     }
     const auto kind = ordered.kind;
     const auto offset = ordered.offset;
-    std::vector<std::uint8_t> invalid(rows, 0U);
+    const bool running =
+        kind == NativeGroupedOrderedKind::CumSum || kind == NativeGroupedOrderedKind::CumProd ||
+        kind == NativeGroupedOrderedKind::CumMax || kind == NativeGroupedOrderedKind::CumMin;
+    std::vector<std::uint8_t> invalid(running ? 0 : rows, 0U);
     const auto write = [&]<typename T>(const Column<T>& values) -> ColumnValue {
         Column<T> result;
         result.set_meta(values.meta());  // a Decimal's scale, a Timestamp's zone
@@ -2955,18 +2967,22 @@ auto compute_grouped_ordered_column(const NativeGroupedOrderedCall& ordered,
                 }
                 return;
             }
-            if (kind == NativeGroupedOrderedKind::CumSum ||
-                kind == NativeGroupedOrderedKind::CumProd) {
-                T accumulator = kind == NativeGroupedOrderedKind::CumProd ? T{1} : T{};
-                for (const auto row : indices) {
-                    if (kind == NativeGroupedOrderedKind::CumProd) {
-                        accumulator *= in[row];
-                    } else {
-                        accumulator += in[row];
-                    }
-                    out[row] = accumulator;
-                }
-                return;
+            const auto reduce = [&]<Running Kind> {
+                run_reduction<Kind>(
+                    in, out, indices.size(),
+                    [&](std::size_t local) -> std::size_t { return indices[local]; }, row_is_valid);
+            };
+            switch (kind) {
+                case NativeGroupedOrderedKind::CumSum:
+                    return reduce.template operator()<Running::Sum>();
+                case NativeGroupedOrderedKind::CumProd:
+                    return reduce.template operator()<Running::Product>();
+                case NativeGroupedOrderedKind::CumMax:
+                    return reduce.template operator()<Running::Max>();
+                case NativeGroupedOrderedKind::CumMin:
+                    return reduce.template operator()<Running::Min>();
+                default:
+                    break;
             }
             const bool forward = kind == NativeGroupedOrderedKind::FillForward;
             T carry{};
@@ -3012,7 +3028,10 @@ auto compute_grouped_ordered_column(const NativeGroupedOrderedCall& ordered,
                   std::get<Column<std::int64_t>>(*source.column))
             : write.template operator()<double>(std::get<Column<double>>(*source.column));
     std::optional<ValidityBitmap> validity;
-    if (std::ranges::any_of(invalid, [](auto value) { return value != 0U; })) {
+    if (running && source.validity.has_value()) {
+        // A running reduction is null where its input is.
+        validity = ValidityBitmap(*source.validity);
+    } else if (std::ranges::any_of(invalid, [](auto value) { return value != 0U; })) {
         validity = ValidityBitmap(rows, true);
         for (std::size_t row = 0; row < rows; ++row) {
             if (invalid[row] != 0U) {
@@ -3530,7 +3549,7 @@ auto try_native_grouped_ordered_field(const Table& input, const std::vector<ir::
     if (call->callee == "__ibex_ordered_diff" || call->callee == "__ibex_grouped_endpoint" ||
         call->callee == "__ibex_temporal_quantile" || call->callee == "__ibex_numeric_quantile" ||
         is_polars_rolling(call->callee) || call->callee == "lag" || call->callee == "lead" ||
-        call->callee == "cumsum" || call->callee == "cumprod" || call->callee == "fill_forward" ||
+        running_reduction(call->callee).has_value() || call->callee == "fill_forward" ||
         call->callee == "fill_backward") {
         return true;
     }

@@ -528,7 +528,8 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     arithmetic, comparisons, `&&` / `||` / `!`, `is null`, `coalesce`,
     `case`, `fill_null` and every built-in scalar function, nested in one
     another and holding `panic` at any depth; and, at the top of the field,
-    `lag`, `lead`, `cumsum`, `cumprod`, `fill_forward` and `fill_backward`.
+    `lag`, `lead`, `cumsum`, `cumprod`, `cummax`, `cummin`, `fill_forward` and
+    `fill_backward`.
     A guarded update's field is `case { guard => value, else => old }`: a
     poisoned guard poisons the cell, and a row the guard rejects keeps its
     old cell, poison and all. What its guard and fields read of other rows
@@ -569,7 +570,7 @@ quotes[update { mid = coalesce(mid, panic("quote without a mid")) }]
     order-dependent call (`lag`, `lead`, `cumsum`, `cumprod`,
     `fill_forward`, `fill_backward`), grouped or not, reads its argument
     the same way, and poisons the rows of its result that read a poisoned
-    value of it: every row from it on for `cumsum` and `cumprod`, the row
+    value of it: every row from it on for `cumsum` and its kin, the row
     it shifts to for `lag` and `lead`, and for the fills the poisoned row
     and the nulls it would fill. Under `by`, only rows of its group. Under
     `where` or a `window` clause the call still runs over every row (§5.3),
@@ -4127,12 +4128,20 @@ the offset separately to each symbol.
 |-----------------|--------------------------------------------------------------------|
 | `cumsum(col)`   | Running sum: result[i] = col[0] + col[1] + ... + col[i]           |
 | `cumprod(col)`  | Running product: result[i] = col[0] * col[1] * ... * col[i]       |
+| `cummax(col)`   | Running maximum: the largest of col[0], ..., col[i]               |
+| `cummin(col)`   | Running minimum: the smallest of col[0], ..., col[i]              |
 
 The argument may be any row expression, evaluated first:
 `cumsum(price * qty)`. `cumsum` accepts `Int`, `Float`, and Decimal columns. Decimal cumulative sums
 return `Decimal(38, s)` and check every prefix for overflow. `cumprod` accepts
 `Int` and `Float`; Decimal multiplication changes scale at every step, so
-Decimal `cumprod` is not defined. The functions are valid in both `select` and
+Decimal `cumprod` is not defined. `cummax` and `cummin` accept those, Decimal,
+`Date` and `Timestamp` columns and keep the type.
+
+A null takes no part and gives null in its own row; the rows after it go on from
+the value before it. `NaN` makes every later sum and product `NaN`, while
+`cummax` and `cummin` skip it as `max` and `min` do: they are `NaN` only until the
+first number. The functions are valid in both `select` and
 `update` blocks (DataFrame or TimeFrame), with or without a `window` clause.
 
 ```

@@ -162,6 +162,7 @@
           <tr><td><code>Timestamp + 5m</code>, <code>Timestamp - 1h</code></td><td>The timestamp moved by a duration from <code>ns</code> to <code>w</code>, or by an <code>Int64</code> number of nanoseconds.</td></tr>
           <tr><td><code>cumsum(col)</code></td><td>Prefix sum, one output per row; <code>Decimal(p, s)</code> input sums to <code>Decimal(38, s)</code>, overflow-checked.</td></tr>
           <tr><td><code>cumprod(col)</code></td><td>Prefix product, one output per row (<code>Int</code> or <code>Float</code>; not Decimal).</td></tr>
+          <tr><td><code>cummax(col)</code>, <code>cummin(col)</code></td><td>Largest and smallest value so far, one output per row; numbers, <code>Decimal</code>, <code>Date</code> and <code>Timestamp</code>. A null row stays null in all four, and the rows after it go on.</td></tr>
         </tbody>
       </table>
     </article>

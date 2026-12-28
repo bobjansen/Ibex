@@ -1155,24 +1155,42 @@ test_that("dplyr's default NA matching runs natively across every kind", {
     )
 })
 
-test_that("a floating-point key falls back rather than mismatching NaN", {
-    # `na_matches = "na"` matches NaN to NaN as well as NA to NA. Ibex's
-    # `nulls equal` is about the validity bitmap, and a NaN is a present
-    # value, so the two disagree on a float key -- and R keeps NaN and NA
-    # apart, so no rewrite recovers dplyr's answer.
-    input <- tibble::tibble(id = c(1, NA, 2), lv = 1:3)
-    right <- tibble::tibble(id = c(2, NA, 3), rv = 4:6)
-
-    expect_error(
-        dplyr::inner_join(ibex_tbl(input, fallback = "error"), right, by = "id"),
-        class = "ibex_translation_error"
-    )
-    # `never` matches no NaN on either side, so a float key is fine there.
-    expect_s3_class(
-        dplyr::inner_join(ibex_tbl(input, fallback = "error"), right,
-                          by = "id", na_matches = "never"),
-        "ibex_tbl"
-    )
+test_that("a decimal key joins as in dplyr, NaN with NaN and NA with NA", {
+    left <- tibble::tibble(id = c(1, NA, 2, NaN, 2, 0), lv = 1:6)
+    right <- tibble::tibble(id = c(2, NaN, NA, 3, 0), rv = 4:8)
+    sorted <- function(data) {
+        data <- as.data.frame(dplyr::collect(data))
+        data[order(data$id, is.nan(data$id), data[[2L]], data[[ncol(data)]]), , drop = FALSE] |> `rownames<-`(NULL)
+    }
+    whole <- tibble::tibble(id = c(2L, NA, 7L), rv = 1:3)
+    for (verb in c("inner_join", "left_join", "right_join", "full_join", "semi_join", "anti_join")) {
+        join <- getExportedValue("dplyr", verb)
+        for (match in c("na", "never")) {
+            for (y in list(right, right[c(1, 4), ], whole)) {
+                for (x in list(left, left[c(1, 3), ], dplyr::mutate(left, id = as.integer(replace(id, is.nan(id), 9))))) {
+                    want <- join(x, y, by = "id", na_matches = match)
+                    # A table in the session, and one that R holds.
+                    for (other in list(y, ibex_tbl(y, fallback = "error"))) {
+                        got <- join(ibex_tbl(x, fallback = "error"), other, by = "id", na_matches = match)
+                        expect_identical(names(got), names(want))
+                        expect_equal(sorted(got), sorted(want), info = paste(verb, match))
+                    }
+                }
+            }
+        }
+        renamed <- join(ibex_tbl(left, fallback = "error"), dplyr::rename(right, key = id), by = c(id = "key"))
+        expect_equal(sorted(renamed), sorted(join(left, dplyr::rename(right, key = id), by = c(id = "key"))))
+        by <- join(ibex_tbl(left, fallback = "error"), right, by = dplyr::join_by(id))
+        expect_equal(sorted(by), sorted(join(left, right, by = dplyr::join_by(id))))
+    }
+    # Keys that a verb computes may hold NaN as well.
+    query <- function(t) dplyr::arrange(dplyr::inner_join(dplyr::mutate(t, id = id / id), right, by = "id"), lv)
+    expect_equal(dplyr::collect(query(ibex_tbl(left, fallback = "error"))), query(left))
+    # Whole numbers compare with decimal bounds.
+    skip_if(utils::packageVersion("dplyr") < "1.1.4")
+    bounds <- tibble::tibble(low = c(0.5, 2), high = c(2, 5.5))
+    query <- function(t) dplyr::inner_join(t, bounds, by = dplyr::join_by(lv >= low, lv <= high))
+    expect_equal(dplyr::collect(query(ibex_tbl(left, fallback = "error"))), query(left))
 })
 
 test_that("right and full joins run natively and agree with dplyr", {

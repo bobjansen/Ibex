@@ -269,10 +269,10 @@ test_that("tidyr verbs are native for the common forms", {
         function(t) tidyr::pivot_longer(t, c(x, y), names_prefix = "x"),
         function(t) tidyr::pivot_wider(dplyr::select(t, id, b, y), names_from = b, values_from = y),
         function(t) tidyr::separate(t, d, c("year", "month", "day")),
-        function(t) tidyr::complete(t, id = tidyr::full_seq(id, 1)),
         function(t) tidyr::complete(dplyr::group_by(t, g), id),
         function(t) tidyr::complete(t, b, fill = list(x = 0), explicit = FALSE),
-        function(t) tidyr::expand(t, g, half = id / 2),
+        function(t) tidyr::expand(t, id / 2),
+        function(t) tidyr::expand(t, n = 1:2, m = n + 1),
         function(t) tidyr::uncount(t, id)
     ), native = FALSE)
     expect_verbs(list(
@@ -284,7 +284,12 @@ test_that("tidyr verbs are native for the common forms", {
         function(t) tidyr::complete(t, id, b),
         function(t) tidyr::complete(t, f, x, fill = list(i = 0L, s = "none")),
         function(t) tidyr::complete(t, id = 5:12, fill = list(y = 0)),
-        function(t) tidyr::complete(t, tidyr::nesting(id, g), f)
+        function(t) tidyr::complete(t, tidyr::nesting(id, g), f),
+        function(t) tidyr::expand(t, g, half = id / 2),
+        function(t) tidyr::expand(t, n = seq(id), m = .data$i),
+        function(t) tidyr::complete(dplyr::filter(t, id %in% c(2, 5)), id = tidyr::full_seq(id, 1)),
+        function(t) tidyr::complete(dplyr::rename(t, day = d), day = seq(min(day, na.rm = TRUE), max(day, na.rm = TRUE), by = "day"), b),
+        function(t) tidyr::complete(t, p = seq(min(p, na.rm = TRUE), max(p, na.rm = TRUE), by = "hour"), fill = list(x = 0))
     ))
     grouped_fill <- tryCatch(tidyr::fill(verbs_input(), x, .by = g), error = function(e) NULL)
     if (!is.null(grouped_fill)) expect_verbs(list(function(t) tidyr::fill(t, x, i, .by = g)))

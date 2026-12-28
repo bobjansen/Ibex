@@ -816,14 +816,7 @@ test_that("distinct reads its arguments as expressions, not selections", {
         function(data) dplyr::distinct(data, y, g, h, .keep_all = TRUE),
         function(data) dplyr::distinct(dplyr::group_by(data, g), y),
         function(data) dplyr::distinct(dplyr::group_by(data, h, g), y, g),
-        function(data) dplyr::distinct(dplyr::group_by(data, g))
-    )
-    for (run in native) {
-        lazy <- run(ibex_tbl(input, fallback = "error"))
-        expect_s3_class(lazy, "ibex_tbl")
-        expect_equal(dplyr::collect(lazy), run(input))
-    }
-    computed <- list(
+        function(data) dplyr::distinct(dplyr::group_by(data, g)),
         function(data) dplyr::distinct(data, big = y > 2),
         function(data) dplyr::distinct(data, g, y > 2),
         function(data) dplyr::distinct(data, -g),
@@ -831,9 +824,10 @@ test_that("distinct reads its arguments as expressions, not selections", {
         function(data) dplyr::distinct(data, w = g),
         function(data) dplyr::distinct(dplyr::group_by(data, g), big = y > 2)
     )
-    for (run in computed) {
-        expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")
-        expect_equal(dplyr::collect(run(ibex_tbl(input, fallback = "collect"))), run(input))
+    for (run in native) {
+        lazy <- run(ibex_tbl(input, fallback = "error"))
+        expect_s3_class(lazy, "ibex_tbl")
+        expect_equal(dplyr::collect(lazy), run(input))
     }
     # A mistake in the call raises dplyr's own error, with nothing collected.
     expect_error(dplyr::distinct(ibex_tbl(input, fallback = "warn"), missing_column),
@@ -1020,12 +1014,11 @@ test_that("join fallback applies the current verb once and stays local", {
     right <- tibble::tibble(id = 2L, y = "hit")
     source <- ibex_tbl(left, fallback = "collect")
 
-    # `keep = TRUE` asks for both key columns, which the native join has no
-    # spelling for. Any unsupported option would do -- what is under test is
-    # the fallback, not the gate.
-    result <- dplyr::left_join(source, right, by = "id", keep = TRUE)
+    # Any unsupported option would do -- what is under test is the fallback,
+    # not the gate.
+    result <- dplyr::left_join(source, right, by = "id", multiple = "any")
     expect_false(inherits(result, "ibex_tbl"))
-    expect_equal(result, dplyr::left_join(left, right, by = "id", keep = TRUE))
+    expect_equal(result, dplyr::left_join(left, right, by = "id", multiple = "any"))
 })
 
 # Nullability comes from Ibex's own schema inference rather than a rule written

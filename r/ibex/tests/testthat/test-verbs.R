@@ -210,8 +210,8 @@ test_that("other verbs run in local dplyr under each fallback policy", {
         function(t) dplyr::group_modify(dplyr::group_by(t, g), ~ head(.x, 1)),
         function(t) dplyr::do(dplyr::group_by(t, g), head(., 1)),
         function(t) dplyr::ungroup(dplyr::mutate(dplyr::rowwise(t), z = max(c(id, i)))),
-        function(t) dplyr::group_keys(dplyr::group_by(t, g)),
-        function(t) dplyr::rows_insert(t, tibble::tibble(id = 20L), by = "id")
+        function(t) dplyr::group_data(dplyr::group_by(t, g))["g"],
+        function(t) dplyr::rows_insert(t, tibble::tibble(id = c(20L, 20L)), by = "id", conflict = "ignore", copy = TRUE)
     ), native = FALSE)
     lazy <- ibex_tbl(verbs_input(), fallback = "collect")
     set.seed(4)
@@ -267,7 +267,7 @@ test_that("tidyr verbs are native for the common forms", {
         function(t) tidyr::unite(t, "z", g, s, na.rm = TRUE),
         function(t) tidyr::pivot_longer(t, c(x, s), values_transform = as.character),
         function(t) tidyr::pivot_longer(t, c(x, y), names_prefix = "x"),
-        function(t) tidyr::pivot_wider(dplyr::select(t, id, b, y), names_from = b, values_from = y),
+        function(t) tidyr::pivot_wider(t, id_cols = g, names_from = b, values_from = y, values_fn = length),
         function(t) tidyr::separate(t, d, c("year", "month", "day")),
         function(t) tidyr::complete(dplyr::group_by(t, g), id),
         function(t) tidyr::complete(t, b, fill = list(x = 0), explicit = FALSE),
@@ -293,4 +293,81 @@ test_that("tidyr verbs are native for the common forms", {
     ))
     grouped_fill <- tryCatch(tidyr::fill(verbs_input(), x, .by = g), error = function(e) NULL)
     if (!is.null(grouped_fill)) expect_verbs(list(function(t) tidyr::fill(t, x, i, .by = g)))
+})
+
+test_that("arrange() and distinct() take computed values, and pick() names columns", {
+    expect_verbs(list(
+        function(t) dplyr::arrange(t, is.na(x), dplyr::desc(abs(x)), id),
+        function(t) dplyr::arrange(dplyr::group_by(t, g), x - mean(x, na.rm = TRUE), id),
+        function(t) dplyr::arrange(dplyr::group_by(t, g), -id, .by_group = TRUE),
+        function(t) dplyr::arrange(t, dplyr::pick(g, i)),
+        function(t) dplyr::arrange(t, .data$g, -id),
+        function(t) dplyr::distinct(t, z = i %% 2L, g),
+        function(t) dplyr::distinct(t, i > 1),
+        function(t) dplyr::distinct(t, z = i + 1L, .keep_all = TRUE),
+        function(t) dplyr::distinct(dplyr::group_by(t, g), z = i * 2L),
+        function(t) dplyr::distinct(t, dplyr::pick(g, f)),
+        function(t) dplyr::distinct(dplyr::rename(t, one = g, two = x), one)
+    ))
+    expect_verbs(list(
+        function(t) dplyr::count(t, dplyr::pick(tidyselect::any_of(c("g", "none")))),
+        function(t) dplyr::summarise(dplyr::group_by(t, dplyr::pick(g, b)), n = dplyr::n(), .groups = "drop")
+    ), sorted = TRUE)
+})
+
+test_that("a join with keep = TRUE has the keys of both sides", {
+    left <- tibble::tibble(id = c(1L, 2L, NA, 4L), v = 1:4, k = c("a", "b", "c", "d"))
+    right <- tibble::tibble(id = c(2L, 4L, 9L, NA), v = 5:8, w = c(1L, 2L, 3L, 4L))
+    sorted <- function(data) dplyr::arrange(data, dplyr::across(tidyselect::everything()))
+    for (join in list(dplyr::left_join, dplyr::inner_join, dplyr::right_join, dplyr::full_join)) {
+        for (by in list("id", c(v = "w"), c(id = "v"), c("id", v = "w"))) {
+            for (na in c("na", "never")) {
+                native <- join(ibex_tbl(left, fallback = "error"), right, by = by, keep = TRUE, na_matches = na,
+                               suffix = c("_l", "_r"))
+                expect_equal(sorted(dplyr::collect(native)),
+                             sorted(join(left, right, by = by, keep = TRUE, na_matches = na, suffix = c("_l", "_r"))))
+            }
+        }
+    }
+})
+
+test_that("rows_insert() stops at a key that is there already", {
+    data <- tibble::tibble(id = 1:3, v = c("a", "b", NA))
+    source <- ibex_tbl(data, fallback = "error")
+    new <- tibble::tibble(id = 4:5, v = c("d", "e"))
+    expect_equal(dplyr::collect(dplyr::rows_insert(source, new, by = "id")), dplyr::rows_insert(data, new, by = "id"))
+    expect_error(dplyr::collect(dplyr::rows_insert(source, tibble::tibble(id = 3:4), by = "id")), "already exist")
+})
+
+test_that("pivot_wider() is native where a cell has one value", {
+    long <- tibble::tibble(
+        id = c(2L, 1L, 2L, NA, 1L), g = c("b", "a", "a", "b", NA), k = c(1L, 2L, 1L, 2L, 1L),
+        x = c(1.5, NaN, 3, NA, 5), d = as.Date("2026-01-01") + 0:4, f = factor(c("u", "v", "u", NA, "v"))
+    )
+    source <- ibex_tbl(long, fallback = "error")
+    same <- function(pivot) expect_equal(dplyr::collect(pivot(source)), pivot(long))
+    same(function(t) tidyr::pivot_wider(t, id_cols = id, names_from = g, values_from = x))
+    same(function(t) tidyr::pivot_wider(t, id_cols = id, names_from = g, values_from = c(x, d, f)))
+    same(function(t) tidyr::pivot_wider(t, id_cols = id, names_from = c(g, k), values_from = f, names_sep = "."))
+    same(function(t) tidyr::pivot_wider(t, id_cols = id, names_from = d, values_from = k, names_sort = TRUE,
+                                        values_fill = 0L))
+    same(function(t) tidyr::pivot_wider(t, id_cols = c(id, k), names_from = g, values_from = d, names_prefix = "g_"))
+    same(function(t) tidyr::pivot_wider(dplyr::group_by(t, id), id_cols = id, names_from = g, values_from = k))
+    same(function(t) tidyr::pivot_wider(dplyr::select(t, id, name = g, value = k)))
+    refuse <- function(...) expect_error(tidyr::pivot_wider(source, ...), class = "ibex_translation_error")
+    # Lists of values, and a missing value that is not an empty cell.
+    refuse(id_cols = k, names_from = f, values_from = x)
+    refuse(id_cols = id, names_from = g, values_from = x, values_fill = 0)
+    refuse(id_cols = id, names_from = g, values_from = k, values_fn = sum)
+})
+
+test_that("the keys and sizes of groups are asked of Ibex", {
+    data <- tibble::tibble(g = c("b", NA, "a", "b"), f = factor(c("v", "u", NA, "v"), levels = c("v", "u")))
+    for (keys in list("g", "f", c("f", "g"))) {
+        grouped <- dplyr::group_by(data, dplyr::pick(tidyselect::all_of(keys)))
+        native <- dplyr::group_by(ibex_tbl(data, fallback = "error"), dplyr::pick(tidyselect::all_of(!!keys)))
+        expect_equal(dplyr::group_keys(native), dplyr::group_keys(grouped), ignore_attr = TRUE)
+        expect_identical(dplyr::group_size(native), dplyr::group_size(grouped))
+        expect_identical(dplyr::n_groups(native), dplyr::n_groups(grouped))
+    }
 })

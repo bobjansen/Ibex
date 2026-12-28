@@ -194,9 +194,7 @@ test_that("poorman cases outside native ibex support are classified separately",
     )
 
     # Source: inst/tinytest/test_joins_filter.R @ c9eb1f1 — `keep = TRUE` asks
-    # for both key columns, which Ibex's folded key has no spelling for.
-    expect_error(
-        dplyr::inner_join(ibex_tbl(input, fallback = "error"), input, by = "g", keep = TRUE),
-        class = "ibex_translation_error"
-    )
+    # for both key columns.
+    keep <- function(data) dplyr::arrange(dplyr::inner_join(data, input[c(1, 3), ], by = "g", keep = TRUE), x.x)
+    expect_equal(as.data.frame(dplyr::collect(keep(ibex_tbl(input, fallback = "error")))), as.data.frame(keep(input)))
 })

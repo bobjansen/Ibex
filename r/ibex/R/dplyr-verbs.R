@@ -393,10 +393,20 @@ rows_insert.ibex_tbl <- function(x, y, by = NULL, ..., conflict = c("error", "ig
     conflict <- rlang::arg_match(conflict)
     ibex_rows_verb(x, y, by, "rows_insert", list(..., conflict = conflict, copy = copy, in_place = in_place),
                    ...length() || !isFALSE(copy) || !isFALSE(in_place), function(x, by, host) {
-        # Whether a key is in `x` already is known only when the plan runs.
-        if (conflict == "error") ibex_refuse_verb("rows_insert", "requires `conflict = \"ignore\"`.")
-        added <- dplyr::anti_join(ibex_rows_table(x, y, "rows_insert"), x, by = by, na_matches = "na")
-        ibex_rows_added(x, added, "rows_insert")
+        y <- ibex_rows_table(x, y, "rows_insert")
+        if (conflict == "ignore") {
+            return(ibex_rows_added(x, dplyr::anti_join(y, x, by = by, na_matches = "na"), "rows_insert"))
+        }
+        # The keys that `x` has already, of which there should be none: a row that
+        # gets as far as the filter stops the query.
+        present <- dplyr::semi_join(y, x, by = by, na_matches = "na")
+        stop <- "(case { false => true, else => panic(\"`y` can't contain keys that already exist in `x`.\") })"
+        present <- ibex_append_step(present, list(kind = "filter", predicates = list(stop)))
+        out <- ibex_rows_added(x, y, "rows_insert")
+        rows <- out$schema$rows
+        out <- ibex_rows_added(out, present, "rows_insert")
+        out$schema$rows <- rows
+        out
     })
 }
 
@@ -699,6 +709,138 @@ pivot_longer.ibex_tbl <- function(data, cols, ..., names_to = "name", values_to 
     }, replay)
 }
 
+# `x` without its groups, and with the number that `keys` gives the names in its
+# columns `from`, as text.
+ibex_pivot_key <- function(x, keys, from, key) {
+    keys[[key]] <- as.character(seq_len(nrow(keys)))
+    ibex_join_within(x, keys, "left", from)
+}
+
+pivot_wider.ibex_tbl <- function(data, ..., id_cols = NULL, names_from = name, names_prefix = "", names_sep = "_",
+                                 names_glue = NULL, names_sort = FALSE, values_from = value, values_fill = NULL) {
+    name <- value <- NULL
+    id_cols <- rlang::enquo(id_cols)
+    names_from <- rlang::enquo(names_from)
+    values_from <- rlang::enquo(values_from)
+    if (rlang::quo_is_symbol(names_from, "name")) names_from <- rlang::quo(tidyselect::all_of("name"))
+    if (rlang::quo_is_symbol(values_from, "value")) values_from <- rlang::quo(tidyselect::all_of("value"))
+    naming <- list(names_prefix = names_prefix, names_sep = names_sep, names_glue = names_glue, names_sort = names_sort)
+    replay <- function(local) {
+        ids <- if (!rlang::quo_is_null(id_cols)) list(id_cols = id_cols)
+        rlang::inject(tidyr::pivot_wider(local, ..., !!!ids, names_from = !!names_from, values_from = !!values_from,
+                                         values_fill = values_fill, !!!naming))
+    }
+    ibex_with_fallback(data, "pivot_wider", function() {
+        refuse <- function(problem) ibex_refuse_verb("pivot_wider", problem)
+        if (...length()) refuse("supports neither `values_fn` nor the arguments that expand or report columns.")
+        if (!is.null(data$time_index)) refuse("does not take a TimeFrame.")
+        from <- ibex_selected_names(data, list(names_from))
+        values <- ibex_selected_names(data, list(values_from))
+        rest <- setdiff(data$schema$names, c(from, values))
+        ids <- if (rlang::quo_is_null(id_cols)) rest else ibex_selected_names(data, list(id_cols))
+        if (!length(from) || !length(values) || !length(ids) || any(ids %in% c(from, values)) || any(from %in% values)) {
+            refuse("requires columns for the names, the values and the rows.")
+        }
+        groups <- data$groups
+        data$groups <- character()
+        ibex_compose(data, function(x) {
+            x <- dplyr::select(x, tidyselect::all_of(c(ids, from, values)))
+            # The names are in the data, so this asks for them at once. With them
+            # comes whether a cell has several values: tidyr makes a list of those.
+            cells <- dplyr::summarise(dplyr::group_by(x, dplyr::pick(tidyselect::all_of(c(ids, from)))), n = dplyr::n(),
+                                      .groups = "drop")
+            if (isTRUE(collect(dplyr::summarise(cells, several = any(n > 1L)))$several)) {
+                refuse("requires one value for each row and name.")
+            }
+            keys <- collect(dplyr::distinct(x, dplyr::pick(tidyselect::all_of(from))))
+            if (!nrow(keys)) refuse("requires rows.")
+            cast <- keys
+            cast[values] <- NA
+            spec <- rlang::inject(tidyr::build_wider_spec(
+                cast, names_from = tidyselect::all_of(!!from), values_from = tidyselect::all_of(!!values), !!!naming
+            ))
+            if (anyDuplicated(c(ids, spec$.name))) refuse("requires names that differ.")
+            key <- ibex_private_name(x)
+            x <- ibex_pivot_key(x, keys, from, key)
+            # The key of each new column. A join by the names has NA and NaN right.
+            number <- keys
+            number[[key]] <- as.character(seq_len(nrow(keys)))
+            spec[[key]] <- dplyr::left_join(spec[from], number, by = from)[[key]]
+            if (any(ids %in% spec[[key]])) refuse("cannot tell the new columns from the others.")
+            wide <- NULL
+            for (value in values) {
+                at <- which(spec$.value == value)
+                of <- match(value, x$schema$names)
+                schema <- lapply(x$schema[ibex_schema_columns], `[`, c(match(ids, x$schema$names), rep(of, length(at))))
+                schema$names <- c(ids, spec[[key]][at])
+                schema$rows <- NA_real_
+                one <- ibex_append_step(x, list(kind = "dcast", names = ids, key = key, value = value), schema = schema,
+                                        ordering = NULL)
+                state <- ibex_state(one)
+                fill <- if (is.list(values_fill)) values_fill[[value]] else values_fill
+                if (!is.null(fill)) {
+                    whole <- schema$types[[length(ids) + 1L]] == "Int64" && is.numeric(fill) && isTRUE(fill == trunc(fill))
+                    if (whole) fill <- as.integer(fill)
+                    decimal <- schema$types[[length(ids) + 1L]] == "Float64" && is.numeric(fill)
+                    if (decimal) fill <- as.double(fill)
+                    known <- whole || decimal || (rlang::is_string(fill) && schema$types[[length(ids) + 1L]] == "String") ||
+                        (rlang::is_bool(fill) && schema$types[[length(ids) + 1L]] == "Bool")
+                    if (!known || length(fill) != 1L || is.na(fill)) refuse("fills with one value of the type of the column.")
+                    # A cell that holds NA is no empty one.
+                    if (isTRUE(collect(dplyr::summarise(x, gap = any(is.na(.data[[!!value]]))))$gap)) {
+                        refuse("fills only where no value is NA.")
+                    }
+                    fill <- ibex_capture_scalar(state, fill, NULL)$code
+                }
+                name <- c(ids, spec$.name[at])
+                fields <- lapply(seq_along(name), function(i) {
+                    code <- ibex_quote_identifier(schema$names[[i]])
+                    if (i > length(ids) && !is.null(fill)) code <- ibex_call("coalesce", list(code, fill))
+                    list(name = name[[i]], code = code)
+                })
+                schema$names <- name
+                one <- ibex_append_step(one, list(kind = "project", fields = fields), schema = schema,
+                                        scalars = state$scalars)
+                wide <- if (is.null(wide)) one else ibex_join_within(wide, one, "left", ids)
+            }
+            out <- dplyr::select(wide, tidyselect::all_of(c(ids, spec$.name)))
+            out$groups <- intersect(groups, ids)
+            out
+        })
+    }, replay)
+}
+
+# ---- Groups ------------------------------------------------------------------
+
+# The keys of the groups, and how many rows each has.
+ibex_count_groups <- function(x, size) {
+    if (!length(x$groups)) ibex_refuse_verb("group_keys", "requires groups.")
+    counted <- rlang::inject(summarise.ibex_tbl(x, !!size := dplyr::n(), .groups = "drop"))
+    counted <- dplyr::group_by(tibble::as_tibble(collect(counted)), dplyr::pick(tidyselect::all_of(x$groups)))
+    # In the order of the groups, which dplyr has right for every type.
+    dplyr::ungroup(counted)[unlist(dplyr::group_rows(counted)), ]
+}
+
+group_keys.ibex_tbl <- function(.tbl, ...) {
+    ibex_with_fallback(.tbl, "group_keys", function() {
+        if (...length()) ibex_refuse_verb("group_keys", "takes no arguments.")
+        size <- ibex_private_name(.tbl)
+        counts <- ibex_count_groups(.tbl, size)
+        counts[setdiff(names(counts), size)]
+    }, function(local) dplyr::group_keys(local, ...))
+}
+
+group_size.ibex_tbl <- function(x) {
+    ibex_with_fallback(x, "group_size", function() {
+        size <- ibex_private_name(x)
+        as.integer(ibex_count_groups(x, size)[[size]])
+    }, dplyr::group_size)
+}
+
+n_groups.ibex_tbl <- function(x) {
+    ibex_with_fallback(x, "n_groups", function() nrow(ibex_count_groups(x, ibex_private_name(x))), dplyr::n_groups)
+}
+
 # ---- Verbs that only local dplyr and tidyr have ------------------------------
 
 ibex_run_locally <- function(x, verb, run) {
@@ -728,14 +870,8 @@ do.ibex_tbl <- ibex_local_verb("dplyr", "do", ".data")
 group_split.ibex_tbl <- ibex_local_verb("dplyr", "group_split", ".tbl")
 group_map.ibex_tbl <- ibex_local_verb("dplyr", "group_map", ".data")
 group_modify.ibex_tbl <- ibex_local_verb("dplyr", "group_modify", ".data")
-group_keys.ibex_tbl <- ibex_local_verb("dplyr", "group_keys", ".tbl")
 group_data.ibex_tbl <- ibex_local_verb("dplyr", "group_data", ".data")
 group_indices.ibex_tbl <- ibex_local_verb("dplyr", "group_indices", ".data")
-group_size.ibex_tbl <- ibex_local_verb("dplyr", "group_size", "x")
-n_groups.ibex_tbl <- ibex_local_verb("dplyr", "n_groups", "x")
-
-
-pivot_wider.ibex_tbl <- ibex_local_verb("tidyr", "pivot_wider", "data")
 gather.ibex_tbl <- ibex_local_verb("tidyr", "gather", "data")
 spread.ibex_tbl <- ibex_local_verb("tidyr", "spread", "data")
 separate.ibex_tbl <- ibex_local_verb("tidyr", "separate", "data")

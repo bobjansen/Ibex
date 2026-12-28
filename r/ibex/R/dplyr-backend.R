@@ -696,6 +696,10 @@ ibex_render_steps <- function(x, captures, redact, observe = NULL, scalars = NUL
                 "]"
             ),
             melt = paste0(code, "[melt { ", paste(vapply(step$names, ibex_quote_identifier, character(1)), collapse = ", "), " }]"),
+            dcast = paste0(
+                code, "[dcast ", ibex_quote_identifier(step$key), ", select ", ibex_quote_identifier(step$value),
+                ", by { ", paste(vapply(step$names, ibex_quote_identifier, character(1)), collapse = ", "), " }]"
+            ),
             rbind = paste0("rbind(", code, ", ",
                            sub(";$", "", ibex_render_steps(step$right, captures, redact, observe, scalars)), ")"),
             distinct = paste0(code, "[distinct { ", paste(vapply(step$names, ibex_quote_identifier, character(1)), collapse = ", "), " }]"),
@@ -1191,7 +1195,7 @@ ibex_known_calls <- function() {
                  ibex_date_calls$base, ibex_summary_calls$base, ibex_window_calls$base),
         stats = c("median", "cor", "sd", ibex_summary_calls$stats),
         dplyr = c("coalesce", "between", "if_else", "case_when", "first", "last", "nth", "n", "n_distinct",
-                  "desc", intersect(ibex_window_calls$dplyr, getNamespaceExports("dplyr")), "across", "if_any", "if_all",
+                  "desc", intersect(ibex_window_calls$dplyr, getNamespaceExports("dplyr")), "across", "pick", "if_any", "if_all",
                   intersect(ibex_number_calls$dplyr, getNamespaceExports("dplyr"))),
         ibex = c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max", "rolling_count", "rolling_median",
                  "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis",
@@ -1363,8 +1367,15 @@ ibex_across_quosures <- function(expr, env, x, groups) {
 ibex_expand_dot <- function(dot, x, groups = x$groups) {
     expr <- rlang::quo_get_expr(dot[[1L]])
     env <- rlang::quo_get_env(dot[[1L]])
-    if (!is.call(expr) || !identical(ibex_call_identity(expr[[1L]], env), "dplyr::across")) return(as.list(dot))
-    if (any(nzchar(names(dot)))) ibex_unsupported("A named across() makes a data frame column.", expr)
+    identity <- if (is.call(expr)) ibex_call_identity(expr[[1L]], env)
+    if (is.null(identity) || !identity %in% c("dplyr::across", "dplyr::pick")) return(as.list(dot))
+    if (any(nzchar(names(dot)))) {
+        ibex_unsupported("across() and pick() with a name make a data frame column.", expr)
+    }
+    if (identity == "dplyr::pick") {
+        # pick(a, b) is across(c(a, b)), without a function.
+        expr <- rlang::call2("across", rlang::call2("c", !!!as.list(expr)[-1L]))
+    }
     ibex_across_quosures(expr, env, x, groups)
 }
 
@@ -3457,8 +3468,12 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
         fields <- do.call(c, lapply(seq_along(dots), function(i) {
             ibex_expand_dot(dots[i], .data, groups = character())
         }))
+        computed <- list()
+        occupied <- ibex_plan_names(.data)
+        private <- setdiff(sprintf("__ibex_sort_%04d", seq_len(length(occupied) + length(fields))), occupied)
         parsed <- lapply(unname(fields), function(quo) {
             expr <- rlang::quo_get_expr(quo)
+            env <- rlang::quo_get_env(quo)
             descending <- FALSE
             is_desc <- is.call(expr) && length(expr) == 2L && (
                 identical(expr[[1]], as.name("desc")) ||
@@ -3472,9 +3487,12 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
                 expr <- expr[[2]]
                 descending <- TRUE
             }
-            if (!is.symbol(expr)) ibex_unsupported("Native arrange() accepts column names and desc(column).", expr)
-            name <- as.character(expr)
-            if (!name %in% .data$schema$names) ibex_unsupported("arrange() references an unknown column.", expr)
+            if (is.symbol(expr) && as.character(expr) %in% .data$schema$names) {
+                name <- as.character(expr)
+            } else {
+                name <- private[[length(computed) + 1L]]
+                computed[[name]] <<- rlang::new_quosure(expr, env)
+            }
             list(name = name, descending = descending)
         })
         if (isTRUE(.by_group)) {
@@ -3483,7 +3501,19 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
         if (!length(parsed)) return(.data)
         names <- vapply(parsed, `[[`, character(1), "name")
         descending <- vapply(parsed, `[[`, logical(1), "descending")
-        ibex_sort_by(.data, names, descending)
+        if (!length(computed)) return(ibex_sort_by(.data, names, descending))
+        # dplyr computes what it sorts by from all rows, whatever the groups.
+        x <- .data
+        x$groups <- character()
+        x$pending_window <- NULL
+        x <- ibex_mutate_fields(x, computed)$table
+        x$groups <- .data$groups
+        out <- ibex_sort_by(x, names, descending)
+        out <- ibex_append_step(out, list(kind = "project", fields = lapply(.data$schema$names, function(name) {
+            list(name = name, code = ibex_quote_identifier(name))
+        })), schema = .data$schema, ordering = NULL)
+        out$pending_window <- .data$pending_window
+        out
     }, replay)
 }
 
@@ -3674,11 +3704,11 @@ slice_max.ibex_tbl <- function(.data, order_by, ..., n, prop, by = NULL,
                       with_ties, na_rm, "slice_max")
 }
 
-# The columns `distinct()` compares, in output order. Its arguments are
-# expressions, not selections: only a bare name or a `.data` pronoun names an
-# existing column, and `-g` or `starts_with("g")` would be computed.
+# The columns `distinct()` compares, in output order, and the table that has
+# them. Its arguments are expressions, not selections: only a bare name or a
+# `.data` pronoun names an existing column, and `-g` is computed.
 ibex_distinct_names <- function(x, dots) {
-    if (!length(dots)) return(x$schema$names)
+    if (!length(dots)) return(list(table = x, names = x$schema$names))
     dots <- rlang::as_quosures(do.call(c, lapply(seq_along(dots), function(i) {
         ibex_expand_dot(dots[i], x)
     })), env = baseenv())
@@ -3696,23 +3726,30 @@ ibex_distinct_names <- function(x, dots) {
         } else {
             key <- NULL
         }
-        if (!identical(key, name)) {
-            ibex_unsupported("Computed or renamed distinct columns are not supported natively.")
-        }
-        key
+        if (identical(key, name)) key else NA_character_
     }, character(1))
+    if (anyNA(keys)) {
+        # dplyr computes them from all rows, whatever the groups.
+        groups <- x$groups
+        x$groups <- character()
+        x <- ibex_mutate_fields(x, dots)$table
+        x$groups <- groups
+        keys <- names(named)
+    }
     if (!all(keys %in% x$schema$names)) {
         # A mistake in the call: raise dplyr's error without collecting.
         dplyr::distinct(tibble::as_tibble(ibex_schema_proxy(x)), !!!dots)
     }
-    c(setdiff(x$groups, keys), unique(keys))
+    list(table = x, names = c(setdiff(x$groups, keys), unique(keys)))
 }
 
 distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
     dots <- rlang::enquos(...)
     replay <- function(local) dplyr::distinct(local, !!!dots, .keep_all = .keep_all)
     ibex_with_fallback(.data, "distinct", function() {
-        selected <- ibex_distinct_names(.data, dots)
+        prepared <- ibex_distinct_names(.data, dots)
+        selected <- prepared$names
+        .data <- prepared$table
         if (isTRUE(.keep_all)) {
             if (length(selected) != length(.data$schema$names)) {
                 # The first row of each key, in the order of the input.
@@ -4322,6 +4359,91 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
     ibex_append_step(joined, list(kind = "project", fields = fields), schema = schema, groups = groups)
 }
 
+# The key columns of each side that `by` names, for tables of these columns.
+ibex_join_key_pairs <- function(x_names, y_names, by) {
+    if (is.null(by)) by <- intersect(x_names, y_names)
+    if (inherits(by, "dplyr_join_by")) {
+        if (!length(by$condition) || !all(by$condition == "==" & by$filter == "none")) {
+            ibex_unsupported("Native join_by() requires equality conditions and a supported join shape.")
+        }
+        by <- stats::setNames(by$y, by$x)
+    }
+    if (!is.character(by) || !length(by)) {
+        ibex_unsupported("Native joins currently require character `by` keys.")
+    }
+    # dplyr writes a mapped pair as `c(left = "right")` and an unmapped one
+    # as a bare string, so an entry's name is its left column when it has
+    # one. `names()` is NULL when nothing is mapped and "" per unmapped
+    # entry otherwise, which is why both forms need handling.
+    right_keys <- unname(by)
+    left_keys <- if (is.null(names(by))) {
+        right_keys
+    } else {
+        ifelse(nzchar(names(by)), names(by), right_keys)
+    }
+    if (any(!nzchar(left_keys)) || any(!nzchar(right_keys)) ||
+        any(!left_keys %in% x_names) || any(!right_keys %in% y_names)) {
+        ibex_unsupported("Native joins require every key column to be present in its own input.")
+    }
+    if (anyDuplicated(left_keys) || anyDuplicated(right_keys)) {
+        ibex_unsupported("Native joins require each key column to be named once per side.")
+    }
+    list(left = left_keys, right = right_keys)
+}
+
+# A join with `keep = TRUE`, which has the keys of both sides. Each side takes a
+# copy of its keys along, for the join itself merges them.
+ibex_join_keeping <- function(x, y, kind, by, copy, suffix, ...) {
+    if (!inherits(y, "ibex_tbl") && !is.data.frame(y)) ibex_unsupported("Native joins require a table on the right.")
+    y_names <- if (is.data.frame(y)) names(y) else y$schema$names
+    keys <- ibex_join_key_pairs(x$schema$names, y_names, by)
+    overlap <- intersect(x$schema$names, y_names)
+    if (length(overlap) && (!is.character(suffix) || length(suffix) != 2L || anyNA(suffix) || any(!nzchar(suffix)))) {
+        ibex_unsupported("Native joins require two non-empty suffixes.")
+    }
+    final <- list(x = x$schema$names, y = y_names)
+    for (side in 1:2) {
+        at <- final[[side]] %in% overlap
+        final[[side]][at] <- paste0(final[[side]][at], suffix[[side]])
+    }
+    if (anyDuplicated(unlist(final))) {
+        ibex_unsupported("Native joins cannot resolve collisions between suffixed columns.")
+    }
+    # Under names of their own, no column of one side is in the way of the other's.
+    occupied <- c(ibex_plan_names(x), if (is.data.frame(y)) y_names else ibex_plan_names(y))
+    count <- length(unlist(final)) + 2L * length(keys$left)
+    private <- setdiff(sprintf("__ibex_keep_%04d", seq_len(length(occupied) + count)), occupied)
+    left <- private[seq_along(x$schema$names)]
+    right <- private[length(left) + seq_along(y_names)]
+    copies <- matrix(private[length(left) + length(right) + seq_len(2L * length(keys$left))], ncol = 2L)
+    left_at <- match(keys$left, x$schema$names)
+    right_at <- match(keys$right, y_names)
+    take_copies <- function(table, names, copies) {
+        table$groups <- character()
+        fields <- lapply(names, function(name) rlang::new_quosure(rlang::expr(.data[[!!name]]), baseenv()))
+        ibex_mutate_fields(table, stats::setNames(fields, copies))$table
+    }
+    groups <- x$groups
+    x <- dplyr::rename(take_copies(x, keys$left, copies[, 1L]), !!!rlang::set_names(x$schema$names, left))
+    if (is.data.frame(y)) {
+        y <- rlang::set_names(dplyr::ungroup(y), right)
+        y[copies[, 2L]] <- unclass(y)[right_at]
+    } else {
+        y <- dplyr::rename(take_copies(y, keys$right, copies[, 2L]), !!!rlang::set_names(y_names, right))
+    }
+    joined <- ibex_native_join(x, y, kind, stats::setNames(right[right_at], left[left_at]), copy, suffix, ..., keep = NULL)
+    left[left_at] <- copies[, 1L]
+    right[right_at] <- copies[, 2L]
+    inputs <- c(left, right)
+    pos <- match(inputs, joined$schema$names)
+    schema <- lapply(joined$schema[ibex_schema_columns], `[`, pos)
+    schema$names <- unlist(final, use.names = FALSE)
+    schema$rows <- joined$schema$rows
+    ibex_append_step(joined, list(kind = "project", fields = Map(function(name, input) {
+        list(name = name, code = ibex_quote_identifier(input))
+    }, schema$names, inputs)), schema = schema, groups = intersect(groups, schema$names), ordering = NULL)
+}
+
 ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                              na_matches, multiple, unmatched, relationship, multiple_default = TRUE,
                              user_env = NULL, ordered = FALSE) {
@@ -4344,6 +4466,11 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         if (!"relationship" %in% names(formals(local_join))) {
             ibex_unsupported("The installed dplyr version does not support relationship.")
         }
+    }
+    if (isTRUE(keep) && kind != "cross" && !(inherits(by, "dplyr_join_by") && any(by$condition != "=="))) {
+        return(ibex_join_keeping(x, y, kind, by, copy, suffix, ..., na_matches = na_matches, multiple = multiple,
+                                 unmatched = unmatched, relationship = relationship,
+                                 multiple_default = multiple_default, user_env = user_env, ordered = ordered))
     }
     dots <- rlang::list2(...)
     if (length(dots) || isTRUE(copy) || !(is.null(keep) || identical(keep, FALSE)) ||
@@ -4374,33 +4501,9 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     left_keys <- character()
     right_keys <- character()
     if (!cross) {
-        if (is.null(by)) by <- intersect(x$schema$names, y$schema$names)
-        if (inherits(by, "dplyr_join_by")) {
-            if (!length(by$condition) || !all(by$condition == "==" & by$filter == "none")) {
-                ibex_unsupported("Native join_by() requires equality conditions and a supported join shape.")
-            }
-            by <- stats::setNames(by$y, by$x)
-        }
-        if (!is.character(by) || !length(by)) {
-            ibex_unsupported("Native joins currently require character `by` keys.")
-        }
-        # dplyr writes a mapped pair as `c(left = "right")` and an unmapped one
-        # as a bare string, so an entry's name is its left column when it has
-        # one. `names()` is NULL when nothing is mapped and "" per unmapped
-        # entry otherwise, which is why both forms need handling.
-        right_keys <- unname(by)
-        left_keys <- if (is.null(names(by))) {
-            right_keys
-        } else {
-            ifelse(nzchar(names(by)), names(by), right_keys)
-        }
-        if (any(!nzchar(left_keys)) || any(!nzchar(right_keys)) ||
-            any(!left_keys %in% x$schema$names) || any(!right_keys %in% y$schema$names)) {
-            ibex_unsupported("Native joins require every key column to be present in its own input.")
-        }
-        if (anyDuplicated(left_keys) || anyDuplicated(right_keys)) {
-            ibex_unsupported("Native joins require each key column to be named once per side.")
-        }
+        pairs <- ibex_join_key_pairs(x$schema$names, y$schema$names, by)
+        left_keys <- pairs$left
+        right_keys <- pairs$right
     }
     # Whether the keys repeat is a question about the tables as they came.
     x_given <- x

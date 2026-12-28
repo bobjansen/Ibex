@@ -260,10 +260,11 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $out -notmatch '\| 100 \|') { throw 'smoke script failed' }
 
   wheels:
-    # What the jobs of the called workflow ask for.
+    # GitHub refuses this workflow unless every job of the called one may have
+    # what it asks for, also `publish-latest`, which does not run here.
     permissions:
       actions: read
-      contents: read
+      contents: write
     uses: ./.github/workflows/wheels.yml
     with:
       ref: ${{ inputs.tag || github.ref_name }}

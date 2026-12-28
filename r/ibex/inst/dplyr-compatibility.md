@@ -48,12 +48,12 @@ collection and `fallback = "collect"` makes it silent.
 | `reframe` | Expressions that give one row for each group, as in `summarise()` | Every other expression, such as `range(x)` |
 | `count`, `tally` | Lower to native grouping, aggregate, and optional ordering | Same restrictions as `group_by`, `summarise`, and `arrange` |
 | `add_count`, `add_tally` | Add row counts or sums of supported numeric weights to each row. `add_count()` supports existing and computed columns for temporary grouping. `sort = TRUE` orders counts descending. Native `add_tally()` requires dplyr 1.2 or newer. | Expressions outside native `group_by()` or `mutate()` support |
-| joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys, same-named or mapped (`by = c(a = "b")`), otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; scalar captures on either input survive the join | `join_by()` and non-equality conditions, `na_matches = "na"` on a floating-point key, `keep`, multiplicity options, a mapped key whose name also occurs in the other input, and `nest_join`, which needs a list column Ibex has no representation for |
-| default `left_join()` with `join_by()` | Equality keys of matching Int64, Float64, Bool, String, Categorical, Date, or Timestamp types. Duplicate matches are checked at execution. | Key coercion, unsupported join options, and suffixes that require repeated name repair |
-| ordered mutating joins | `inner_join`, `left_join`, `right_join` and `full_join` with an explicit `relationship`, `multiple = "all"`, and equality-only `join_by()` or character keys of matching Int64, Float64, Bool, String, Categorical, Date, or Timestamp types | Pair selection, key coercion, and suffixes that require repeated name repair |
+| joins | `inner_join`, `left_join`, `right_join` and `full_join` with character `by` keys or equality-only `join_by()`, same-named or mapped (`by = c(a = "b")`), an integer key against a decimal one included, otherwise-default join options, and either `na_matches`; a local right data frame is bound into the left session; scalar captures on either input survive the join | `keep`, multiplicity options, a mapped key whose name also occurs in the other input, and `nest_join`, which needs a list column Ibex has no representation for |
+| default `left_join()` with `join_by()` | Equality keys of matching Int64, Float64, Bool, String, Categorical, Date, or Timestamp types. Duplicate matches are checked at execution. | Other key coercion, unsupported join options, and suffixes that require repeated name repair |
+| ordered mutating joins | `inner_join`, `left_join`, `right_join` and `full_join` with an explicit `relationship`, `multiple = "all"`, and equality-only `join_by()` or character keys of matching Int64, Float64, Bool, String, Categorical, Date, or Timestamp types | Pair selection, other key coercion, and suffixes that require repeated name repair |
 | validated joins | `relationship = "one-to-one"`, `"one-to-many"` or `"many-to-one"` on every mutating join above and below, and `unmatched = "error"` on equality joins, for either input of an `inner_join()`. A broken promise raises dplyr's error from `collect()` or `compute()`, whatever verbs follow the join | `unmatched` on inequality and rolling joins, and for the right input together with `multiple = "first"` or `"last"` |
 | single-match inner and left joins | Explicit equality keys with `multiple = "first"` or `"last"` and any relationship | Match selection in right and full joins, and the same key and suffix restrictions as ordered mutating joins |
-| inequality and rolling joins | `inner_join()` and `left_join()` with `join_by()` comparisons on matching Int64, Float64, Date, or Timestamp inequality keys, optional equality terms, and at most one directional `closest()` alongside equality terms | Other join kinds, key coercion, explicit `keep`, single-match options, and suffixes that require repeated name repair |
+| inequality and rolling joins | `inner_join()` and `left_join()` with `join_by()` comparisons on numeric, Date, or Timestamp inequality keys, optional equality terms, and at most one directional `closest()` alongside equality terms | Other join kinds, key coercion, explicit `keep`, single-match options, and suffixes that require repeated name repair |
 | `cross_join` | The Cartesian product, with `suffix`; it takes no `by` or `na_matches`, and every name both inputs hold is a collision, since no key folds two columns into one | `copy = TRUE`, and a collision under an empty suffix |
 | filtering joins | `semi_join` and `anti_join` with character keys or equality-only `join_by()` and the same `na_matches` rules; they return the left columns unchanged and keep the input's grouping, since no column can be renamed or gain nulls | `copy = TRUE` and the key restrictions above, with mapped keys allowed even when the name occurs in the other input |
 | set operations | `union`, `union_all`, `intersect`, `setdiff` and `symdiff` of tables with the same columns, in any order | `setequal`, factors, columns of different types or time zones, a TimeFrame, and, but for the unions, decimal numbers |
@@ -155,13 +155,13 @@ cell, and a candidate `NaN` matches a floating-point NaN. Numeric and logical
 values can be compared together. Membership requiring coercion between
 numeric and text values uses dplyr fallback.
 
-The same distinction bounds `na_matches = "na"`, dplyr's default. It maps to
-Ibex's `nulls equal`, which matches null keys to each other — but dplyr also
-matches `NaN` to `NaN`, and to Ibex a `NaN` is a present value like any other.
-R keeps the two apart as well (a `NaN` key never matches an `NA` one), so no
-rewrite recovers dplyr's answer. A join with a floating-point key therefore
-falls back under `"na"`; `na_matches = "never"` matches no `NaN` on either
-side, so it stays native for every key type.
+`na_matches = "na"`, dplyr's default, maps to Ibex's `nulls equal`, which
+matches null keys to each other. dplyr also matches `NaN` to `NaN`, though not
+to `NA`, and to Ibex a `NaN` equals nothing. That matters only where both sides
+hold one. Ribex checks this once for each column of a table in the session, not
+for a file or a computed key. Where it cannot rule it out, the join is on the
+key with null for `NaN` and on whether it was `NaN`, and the key gets its `NaN`
+back afterwards.
 
 A mapped key (`by = c(a = "b")`) is where the two column models differ rather
 than agree. Ibex keeps both halves of the pair, because for an unmatched row

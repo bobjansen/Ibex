@@ -391,7 +391,7 @@ ibex_file_tbl <- function(session, plugin, declaration, call, display_name, fall
     binding <- ibex_new_binding_name(session, plugin)
     session_eval(session, paste0("let ", binding, " = ", call, ";"))
     info <- ibex_table_info(session, binding)
-    new_ibex_tbl(
+    out <- new_ibex_tbl(
         session = session,
         source = binding,
         schema = ibex_schema_from_info(info),
@@ -405,6 +405,8 @@ ibex_file_tbl <- function(session, plugin, declaration, call, display_name, fall
         display_name = display_name,
         time_index = if (length(info$time_index)) info$time_index[[1]] else NULL
     )
+    out$unique_cache$file <- TRUE
+    out
 }
 
 # An `ibex_tbl` is a list of fields, and a table may have a column called
@@ -3848,31 +3850,86 @@ ibex_join_operator <- function(kind) {
 # dplyr's order and grouping using private row positions.
 ibex_join_is_filtering <- function(kind) kind %in% c("semi", "anti")
 
-# dplyr's `na_matches` and Ibex's `nulls` clause ask the same question of
-# nulls, so the translation is a word swap -- with one exception, which is why
-# this is a function rather than a lookup.
+# Keys that compare as dplyr has them.
 #
-# `na_matches = "na"` also makes NaN match NaN, and Ibex's `nulls equal` does
-# not: its subject is the validity bitmap, and a NaN is a value that is
-# present. R keeps the two apart as well (NaN does not match NA under either
-# option), so there is no rewrite that recovers dplyr's answer -- mapping NaN
-# to null would wrongly pair it with NA. A float key therefore falls back
-# rather than returning a differently-shaped result, which is a divergence a
-# caller would have no way to notice.
+# An integer key and a decimal one compare as decimals, and so does the key that
+# the join gives back.
 #
-# `"never"` needs no such care: neither side matches a NaN under it.
-ibex_join_null_match <- function(x, y, left_keys, right_keys, na_matches) {
-    if (identical(na_matches, "never")) {
-        return("never")
+# With `na_matches = "na"`, which is `nulls equal` in Ibex, dplyr also matches
+# NaN with NaN, though not with NA. To Ibex a NaN is a value that equals nothing.
+# So where both sides may hold one, the join is on the key with null for NaN and,
+# as another key, on whether it was NaN. `restore` names that flag by key.
+#
+# A mutating join returns its keys, so they change in place. A filtering join
+# returns the rows of `x` as they are, so there `x` gets keys of its own.
+ibex_join_comparable_keys <- function(x, y, left_keys, right_keys, na_matches, filtering, host) {
+    out <- list(x = x, y = y, left = left_keys, right = right_keys, restore = character(), drop = character())
+    type <- function(tbl, key) tbl$schema$types[[match(key, tbl$schema$names)]]
+    decimal <- "Float64"
+    fields <- list(x = list(), y = list())
+    occupied <- c(ibex_plan_names(x), ibex_plan_names(y))
+    new_name <- function() {
+        name <- setdiff(sprintf("__ibex_join_key_%04d", seq_len(length(occupied) + 1L)), occupied)[[1L]]
+        occupied <<- c(occupied, name)
+        name
     }
-    key_type <- function(tbl, keys) tbl$schema$types[match(keys, tbl$schema$names)]
-    if (any(c(key_type(x, left_keys), key_type(y, right_keys)) == "Float64")) {
-        ibex_unsupported(paste(
-            "Native joins cannot match NaN keys the way `na_matches = \"na\"` does;",
-            "a floating-point key needs `na_matches = \"never\"` or local dplyr."
-        ))
+    for (k in seq_along(left_keys)) {
+        types <- c(type(x, left_keys[[k]]), type(y, right_keys[[k]]))
+        if (!decimal %in% types || !all(types %in% c(decimal, "Int64"))) next
+        flagged <- na_matches == "na" && all(types == decimal) &&
+            !ibex_join_without_nan(y, right_keys[[k]], host) && !ibex_join_without_nan(x, left_keys[[k]])
+        if (!flagged && all(types == decimal)) next
+        flag <- if (flagged) new_name()
+        for (side in c("x", "y")) {
+            key <- if (side == "x") left_keys[[k]] else right_keys[[k]]
+            column <- list(kind = "column", name = key)
+            code <- if (flagged) ibex_call("null_if_nan", list(column)) else ibex_call("Float64", list(column))
+            changes <- flagged || types[[if (side == "x") 1L else 2L]] != decimal
+            if (changes) {
+                target <- if (side == "x" && filtering) new_name() else key
+                # The flag first: the key it reads may change after it.
+                if (flagged) {
+                    fields[[side]] <- c(fields[[side]], list(list(
+                        name = flag, code = ibex_call("is_nan", list(column)), type = "Bool")))
+                }
+                fields[[side]] <- c(fields[[side]], list(list(name = target, code = code, type = decimal)))
+                if (target != key) {
+                    out$left[[k]] <- target
+                    out$drop <- c(out$drop, target)
+                }
+            }
+        }
+        if (flagged) {
+            out$left <- c(out$left, flag)
+            out$right <- c(out$right, flag)
+            out$drop <- c(out$drop, flag)
+            if (!filtering) out$restore[[left_keys[[k]]]] <- flag
+        }
     }
-    "equal"
+    for (side in c("x", "y")) {
+        for (field in fields[[side]]) out[[side]] <- ibex_set_private_field(out[[side]], field$name, field$code, field$type)
+    }
+    out
+}
+
+# `x` with the column `name` replaced or, if it is new, added.
+ibex_set_private_field <- function(x, name, code, type) {
+    at <- match(name, x$schema$names)
+    if (is.na(at)) return(ibex_add_private_field(x, name, code, type))
+    schema <- x$schema
+    schema$types[[at]] <- type
+    ibex_append_step(x, list(kind = "update", fields = list(list(name = name, code = code))), schema = schema,
+                     ordering = if (!name %in% x$ordering$name) x$ordering)
+}
+
+# The result of a join on the keys above, as dplyr returns it.
+ibex_join_restore_keys <- function(x, keys) {
+    for (key in names(keys$restore)) {
+        code <- ibex_fragment("(case { ", ibex_quote_identifier(keys$restore[[key]]), " => (0.0 / 0.0), else => ",
+                              ibex_quote_identifier(key), " })")
+        x <- ibex_set_private_field(x, key, code, "Float64")
+    }
+    if (length(keys$drop)) ibex_without_column(x, keys$drop) else x
 }
 
 # Every kind emits the left input's columns first and folds a same-named key
@@ -3964,6 +4021,39 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
     dplyr::n_distinct(data) == nrow(data)
 }
 
+# Whether the column `key` holds no NaN, as far as that is cheap to tell. Walks
+# back like the function above, through steps that at most drop rows.
+ibex_join_without_nan <- function(x, key, host = NULL) {
+    for (step in rev(x$steps)) {
+        fields <- vapply(step$fields, `[[`, character(1), "name")
+        if (step$kind == "rename") {
+            at <- match(key, vapply(step$mappings, `[[`, character(1), "new"))
+            if (!is.na(at)) key <- step$mappings[[at]]$old
+        } else if (step$kind == "project") {
+            if (!identical(step$fields[[match(key, fields)]]$code, ibex_quote_identifier(key))) return(FALSE)
+        } else if (step$kind == "update") {
+            if (key %in% fields) return(FALSE)
+        } else if (step$kind == "aggregate") {
+            if (!key %in% step$groups) return(FALSE)
+        } else if (!step$kind %in% c("order", "filter", "slice", "timeframe", "distinct")) {
+            return(FALSE)
+        }
+    }
+    if (!is.null(host)) return(!any(is.nan(host[[key]])))
+    cache <- x$unique_cache
+    # To look into a file would read it before the plan runs.
+    if (is.null(cache) || isTRUE(cache[["file"]]) || !key %in% x$source_names) return(FALSE)
+    id <- paste("NaN", key, sep = "\r")
+    if (is.null(cache[[id]])) {
+        cache[[id]] <- tryCatch({
+            count <- session_eval(x$session, paste0(x$source, "[filter is_nan(", ibex_quote_identifier(key),
+                                                    ")][select { n = count() }];"))
+            as.numeric(count$n[[1L]]) == 0
+        }, error = function(e) FALSE)
+    }
+    cache[[id]]
+}
+
 # Whether the keys, named as the bound source names them, hold no repeated
 # tuple in the source binding itself. Asked of Ibex once per binding and key
 # set: a table bound from R is a snapshot, so the answer cannot go stale, and
@@ -4023,12 +4113,17 @@ ibex_join_validation <- function(kind, relationship, unmatched) {
       if (length(must_match)) paste0(must_match, "_matched"))
 }
 
-ibex_predicate_join_term <- function(left, right, op, type, match_nulls) {
+ibex_predicate_join_term <- function(left, right, op, type, match_nulls, mixed = FALSE) {
     l <- ibex_call("left", list(ibex_quote_identifier(left)))
     r <- ibex_call("right", list(ibex_quote_identifier(right)))
     compare <- ibex_fragment("(", l, " ", op, " ", r, ")")
     equal_missing <- match_nulls && op %in% c("==", "<=", ">=")
     if (type == "Float64") {
+        if (mixed) {
+            l <- ibex_call("Float64", list(l))
+            r <- ibex_call("Float64", list(r))
+            compare <- ibex_fragment("(", l, " ", op, " ", r, ")")
+        }
         l_nan <- ibex_call("is_nan", list(l))
         r_nan <- ibex_call("is_nan", list(r))
         compare <- ibex_fragment("((!", l_nan, " && !", r_nan, ") && ", compare, ")")
@@ -4115,7 +4210,12 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
         ibex_unsupported("Native predicate joins require comparisons between existing columns and at most one closest() comparison alongside equality keys.")
     }
     types <- unname(x$schema$types[left_pos])
-    if (!identical(types, unname(y$schema$types[right_pos])) ||
+    right_types <- unname(y$schema$types[right_pos])
+    # An integer compares with a decimal as one.
+    mixed <- !equi & types != right_types & types %in% c("Int64", "Float64") & right_types %in% c("Int64", "Float64")
+    types[mixed] <- "Float64"
+    right_types[mixed] <- "Float64"
+    if (!identical(types, right_types) ||
         !all(types[!equi] %in% c("Int64", "Float64", "Date", "Timestamp")) ||
         !all(types[equi] %in% c("Int64", "Float64", "Bool", "String", "Categorical", "Date", "Timestamp"))) {
         ibex_unsupported("Native predicate joins require matching key types and numeric or temporal inequality keys.")
@@ -4152,9 +4252,9 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
                      null_match = if (na_matches == "na") "equal" else "never",
                      strict_asof = by$condition[rolling] %in% c("<", ">"), all_ties = TRUE)
     } else {
-        terms <- Map(function(l, r, op, type) {
-            ibex_predicate_join_term(l, r, op, type, identical(na_matches, "na"))
-        }, by$x, aliases[right_pos], by$condition, types)
+        terms <- Map(function(l, r, op, type, mixed) {
+            ibex_predicate_join_term(l, r, op, type, identical(na_matches, "na"), mixed)
+        }, by$x, aliases[right_pos], by$condition, types, mixed)
         step <- list(kind = "join", join_kind = kind, right = y, keys = character(),
                      predicate = list(kind = "fragment", parts = terms, sep = " && "))
     }
@@ -4203,7 +4303,7 @@ ibex_native_predicate_join <- function(x, y, kind, by, suffix, na_matches, scala
 
 ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                              na_matches, multiple, unmatched, relationship, multiple_default = TRUE,
-                             user_env = NULL) {
+                             user_env = NULL, ordered = FALSE) {
     promises <- ibex_join_validation(kind, relationship, unmatched)
     explicit <- !is.null(relationship) || length(promises) > 0L
     all_matches <- identical(multiple, "all")
@@ -4211,7 +4311,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         (identical(multiple, "first") || identical(multiple, "last"))
     default_left <- all_matches && identical(kind, "left") &&
         is.null(relationship) && inherits(by, "dplyr_join_by")
-    ordered_join <- explicit || default_left || select_match
+    ordered_join <- explicit || default_left || select_match || ordered
     # Every default equality join reports repeated matches. Before 1.1.1 dplyr
     # reported them on the left side alone, and only for an omitted `multiple`.
     modern_warning <- utils::packageVersion("dplyr") >= "1.1.1"
@@ -4235,8 +4335,9 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     # `relationship` included); right and full joins also emit
     # unmatched right rows and still need the right encounter order.
     # Selecting a match reads the right encounter order whatever the keys.
-    unique_right_applies <- kind %in% c("inner", "left") && !select_match && (default_left || explicit)
+    unique_right_applies <- kind %in% c("inner", "left") && !select_match && (default_left || explicit || ordered)
     host_right <- if ((unique_right_applies || reports_repeats || length(promises)) && inherits(y, "data.frame")) y else NULL
+    host_y <- y
     if (!inherits(y, "ibex_tbl")) y <- ibex_tbl(y, session = x$session, fallback = x$fallback_policy)
     if (!identical(x$session, y$session)) ibex_unsupported("Native joins require both inputs to use the same Ibex session.")
     join_scalars <- c(x$captured_scalars, y$captured_scalars)
@@ -4254,8 +4355,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     if (!cross) {
         if (is.null(by)) by <- intersect(x$schema$names, y$schema$names)
         if (inherits(by, "dplyr_join_by")) {
-            if (!(ibex_join_is_filtering(kind) || ordered_join) || !length(by$condition) ||
-                !all(by$condition == "==" & by$filter == "none")) {
+            if (!length(by$condition) || !all(by$condition == "==" & by$filter == "none")) {
                 ibex_unsupported("Native join_by() requires equality conditions and a supported join shape.")
             }
             by <- stats::setNames(by$y, by$x)
@@ -4281,12 +4381,27 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
             ibex_unsupported("Native joins require each key column to be named once per side.")
         }
     }
+    # Whether the keys repeat is a question about the tables as they came.
+    x_given <- x
+    y_given <- y
+    x_given_keys <- left_keys
+    y_given_keys <- right_keys
+    filtering <- ibex_join_is_filtering(kind)
+    keys <- if (cross) list() else {
+        ibex_join_comparable_keys(x, y, left_keys, right_keys, na_matches, filtering,
+                                  if (inherits(host_y, "data.frame")) host_y)
+    }
+    if (!cross) {
+        x <- keys$x
+        y <- keys$y
+        left_keys <- keys$left
+        right_keys <- keys$right
+    }
     # A same-name pair folds into one output column; a mapped pair does not,
     # and Ibex keeps both of its columns. dplyr keeps only the left one, so a
     # mapped join needs a projection afterwards -- see below.
     mapped <- left_keys != right_keys
     folded <- left_keys[!mapped]
-    filtering <- ibex_join_is_filtering(kind)
     if (any(mapped) && !filtering) {
         # Two shapes where Ibex's suffixing and dplyr's differ, rather than
         # just its column count. Ibex sees a mapped key as an ordinary column
@@ -4311,9 +4426,7 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
     # Ibex rejects a `nulls` clause on a join with no equality keys, rather
     # than accepting one that could not do anything. Nothing is lost: with no
     # key to compare, there is no null-matching question to answer.
-    null_match <- if (cross) NULL else {
-        ibex_join_null_match(x, y, left_keys, right_keys, na_matches)
-    }
+    null_match <- if (cross) NULL else if (na_matches == "na") "equal" else "never"
     # Only emit the clause when something actually collides: Ibex accepts it
     # either way, but a clause with nothing to rename is noise in the plan.
     step_suffix <- if (length(overlap)) suffix else NULL
@@ -4341,13 +4454,13 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
         }
         occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y), output$left, output$right))
         candidates <- sprintf("__ibex_join_row_%04d", seq_len(length(occupied) + 2L))
-        unique_right <- unique_right_applies && ibex_join_unique_right(y, right_keys, host_right, null_match)
+        unique_right <- unique_right_applies && ibex_join_unique_right(y_given, y_given_keys, host_right, null_match)
         # Keys that cannot repeat keep their promise without a look at the pairs.
         if ("x_once" %in% promises &&
-            (select_match || unique_right || ibex_join_unique_right(y, right_keys, host_right, null_match))) {
+            (select_match || unique_right || ibex_join_unique_right(y_given, y_given_keys, host_right, null_match))) {
             promises <- setdiff(promises, "x_once")
         }
-        if ("y_once" %in% promises && ibex_join_unique_right(x, left_keys, NULL, null_match)) {
+        if ("y_once" %in% promises && ibex_join_unique_right(x_given, x_given_keys, NULL, null_match)) {
             promises <- setdiff(promises, "y_once")
         }
         warns <- !unique_right && reports_repeats
@@ -4372,10 +4485,10 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                 present = if (!is.null(observed_kind)) positions[c(!keeps[[2L]], !keeps[[1L]])] else character()
             )
         }
-    } else if (reports_repeats && !ibex_join_unique_right(y, right_keys, host_right, null_match) &&
+    } else if (reports_repeats && !ibex_join_unique_right(y_given, y_given_keys, host_right, null_match) &&
                # Unique keys on either side rule out a many-to-many match. The
                # older one-to-many warning asks about the right side alone.
-               !(modern_warning && ibex_join_unique_right(x, left_keys, NULL, null_match))) {
+               !(modern_warning && ibex_join_unique_right(x_given, x_given_keys, NULL, null_match))) {
         # No row order is promised here, so the row numbers serve the check
         # alone and the join keeps its own output order.
         occupied <- unique(c(ibex_plan_names(x), ibex_plan_names(y),
@@ -4414,9 +4527,18 @@ ibex_native_join <- function(x, y, kind, by, copy, suffix, ..., keep,
                                                descending = rep(FALSE, length(result_order)),
                                                join_diagnostic = diagnostic))
     }
-    if (!length(positions) && (!any(mapped) || filtering)) return(joined)
-    ibex_join_merge_mapped_keys(joined, left_keys[mapped], right_keys[mapped],
-                               merge = kind %in% c("right", "full"), drop = positions)
+    if (length(positions) || (any(mapped) && !filtering)) {
+        joined <- ibex_join_merge_mapped_keys(joined, left_keys[mapped], right_keys[mapped],
+                                              merge = kind %in% c("right", "full"), drop = positions)
+    }
+    ibex_join_restore_keys(joined, keys)
+}
+
+# A join on equal keys inside another verb: in dplyr's order, and quiet about
+# keys that repeat.
+ibex_join_within <- function(x, y, kind, by, unmatched = "drop") {
+    ibex_native_join(x, y, kind, by, copy = FALSE, suffix = c(".x", ".y"), keep = NULL, na_matches = "na",
+                     multiple = "all", unmatched = unmatched, relationship = NULL, user_env = baseenv(), ordered = TRUE)
 }
 
 # The projection that turns Ibex's two key columns back into dplyr's one.

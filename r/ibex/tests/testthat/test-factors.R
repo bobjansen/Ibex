@@ -62,7 +62,7 @@ test_that("levels and their order survive a query", {
     # compute() keeps them too.
     kept <- dplyr::arrange(dplyr::compute(dplyr::filter(lazy, i > 1)), o, f)
     expect_equal(dplyr::collect(kept), dplyr::arrange(dplyr::filter(rows(), i > 1), o, f))
-    refuse(function(t) dplyr::summarise(t, a = max(o)), function(t) dplyr::mutate(t, a = dplyr::if_else(i > 2, f, h)))
+    refuse(function(t) dplyr::summarise(t, a = max(o)), function(t) dplyr::mutate(t, a = dplyr::if_else(i > 2, f, o)))
 })
 
 test_that("factors compare as in R", {
@@ -135,4 +135,13 @@ test_that("rev() turns the rows of a group around", {
         function(t) dplyr::filter(t, rev(i) > 3)
     )
     refuse(function(t) dplyr::mutate(t, a = rev(3)))
+})
+
+test_that("if_else() and case_when() give factors with the levels of all values", {
+    expect_native(
+        function(t) dplyr::mutate(t, a = dplyr::if_else(i > 2, f, h), b = dplyr::if_else(x > 2, h, f, h)),
+        function(t) dplyr::mutate(t, a = dplyr::if_else(i > 2, o, NA), b = dplyr::if_else(i > 2, f, factor("new"))),
+        function(t) dplyr::mutate(t, a = dplyr::case_when(x > 4 ~ f, i > 3 ~ h), b = dplyr::case_when(i > 3 ~ factor("q"), .default = f)),
+        function(t) dplyr::arrange(dplyr::mutate(t, a = dplyr::if_else(i > 2, f, h)), a)
+    )
 })

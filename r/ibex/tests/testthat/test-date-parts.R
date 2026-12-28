@@ -41,7 +41,10 @@ for (package in c("lubridate", "data.table")) {
 test_that("lubridate's day() and qualified calls run natively", {
     skip_if_not_installed("lubridate")
     t <- ibex_tbl(input, fallback = "error")
-    verbs <- function(t) dplyr::mutate(t, a = lubridate::day(d), b = lubridate::year(p))
+    verbs <- function(t) dplyr::mutate(t, a = lubridate::day(d), b = lubridate::year(p),
+                                       m = lubridate::month(d, label = TRUE), w = lubridate::wday(p, label = TRUE),
+                                       long = lubridate::month(p, label = TRUE, abbr = FALSE),
+                                       monday = lubridate::wday(d, label = TRUE, abbr = FALSE, week_start = 1))
     expect_equal(dplyr::collect(verbs(t)), verbs(input))
 })
 
@@ -50,7 +53,7 @@ test_that("date parts leave other options to dplyr", {
     t <- ibex_tbl(input, fallback = "error")
     refuse <- function(...) expect_error(dplyr::mutate(t, ...), class = "ibex_translation_error")
     refuse(a = lubridate::hour(d))
-    refuse(a = lubridate::month(d, label = TRUE))
+    refuse(a = lubridate::month(d, label = x > 1))
     refuse(a = lubridate::floor_date(d, "hour"))
     refuse(a = lubridate::floor_date(d, "season"))
     refuse(a = lubridate::ceiling_date(d, "5 months"))

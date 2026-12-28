@@ -2,8 +2,8 @@ name: Already tested
 
 # Tells the workflow that calls it whether this push needs no run, because the
 # workflow passed on the same code before:
-# - on main, a fast-forward merge puts the very commit there that its pull
-#   request tested;
+# - on main, the files are those that a pull request tested, apart from
+#   documentation. The commits may differ: a rebase merge makes new ones;
 # - on a pull request, only documentation changed since a commit that passed.
 #   `paths-ignore` cannot tell: it looks at all files of the pull request.
 # Any other push gives `false`, and so does a lookup that fails.
@@ -30,8 +30,26 @@ jobs:
           file="${WORKFLOW%%@*}"
           runs="repos/$GITHUB_REPOSITORY/actions/workflows/${file##*/}/runs"
           if [ "$GITHUB_EVENT_NAME $GITHUB_REF" = "push refs/heads/main" ]; then
-            passed=$(gh api "$runs?head_sha=$GITHUB_SHA&event=pull_request&status=success" --jq .total_count) || passed=0
-            if [ "$passed" -gt 0 ]; then skip=true; fi
+            # Every file of a commit but documentation, with its mode and hash.
+            # Fails on a list that GitHub cut short.
+            code() {
+              gh api "repos/$GITHUB_REPOSITORY/git/trees/$1?recursive=1" --jq '
+                if .truncated then error("truncated") else .tree[] end
+                | select(.type != "tree")
+                | select(.path | (startswith("docs/") or endswith(".md")) | not)
+                | "\(.mode) \(.sha) \(.path)"'
+            }
+            pushed=$(code "$GITHUB_SHA") || pushed=""
+            tested=$(gh api "$runs?event=pull_request&status=success&per_page=10" --jq '.workflow_runs[].head_sha') || tested=""
+            if [ -n "$pushed" ]; then
+              for sha in $tested; do
+                if files=$(code "$sha") && [ "$files" = "$pushed" ]; then
+                  echo "Tested as $sha"
+                  skip=true
+                  break
+                fi
+              done
+            fi
           elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             tested=$(gh api -X GET "$runs" -f branch="$GITHUB_HEAD_REF" -f event=pull_request -f status=success -F per_page=1 --jq '.workflow_runs[0].head_sha // empty') || tested=""
             if [ -n "$tested" ]; then

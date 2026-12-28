@@ -1605,6 +1605,14 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                                ? IT{ExprType::Date}
                                : wrong("(Int, Int, Int)");
                 }
+                if (fn && reads_time_text(*fn)) {
+                    if (a[0] != ExprType::String || a[1] != ExprType::String) {
+                        return wrong("(String, String)");
+                    }
+                    return fn == CalendarFunction::ParseDate || fn == CalendarFunction::RParseDate
+                               ? ExprType::Date
+                               : ExprType::Timestamp;
+                }
                 if (fn == CalendarFunction::LocalTime) {
                     return a[0] == ExprType::Timestamp && a[1] == ExprType::String
                                ? IT{ExprType::Timestamp}
@@ -1641,6 +1649,12 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
         calendar_two.min_args = calendar_two.max_args = 2;
         for (const auto* name : {"local_time", "date_trunc", "strftime", "add_months"}) {
             m.emplace(name, calendar_two);
+        }
+        BuiltinFn calendar_reader = calendar_two;
+        calendar_reader.null_policy = NullPolicy::Handles;
+        for (const auto* name :
+             {"parse_date", "parse_timestamp", "__ibex_r_parse_date", "__ibex_r_parse_timestamp"}) {
+            m.emplace(name, calendar_reader);
         }
         BuiltinFn calendar_three = calendar;
         calendar_three.min_args = calendar_three.max_args = 3;
@@ -4601,7 +4615,14 @@ auto calendar_call_kernel(CalendarFunction fn, const ir::CallExpr& call, const T
     CalendarUnit unit = CalendarUnit::Day;
     TimeFormat format;
     std::optional<LocalClock> clock;
-    if (fn == CalendarFunction::DateTrunc) {
+    std::optional<TimeReader> reader;
+    if (reads_time_text(fn)) {
+        auto parsed = TimeReader::parse(fn, *text);
+        if (!parsed) {
+            return std::unexpected(prefix + parsed.error());
+        }
+        reader = std::move(*parsed);
+    } else if (fn == CalendarFunction::DateTrunc) {
         const auto parsed = parse_calendar_unit(*text);
         if (!parsed) {
             return std::unexpected(prefix + parsed.error());
@@ -4689,6 +4710,42 @@ auto calendar_call_kernel(CalendarFunction fn, const ir::CallExpr& call, const T
         }
     };
     const auto& column = deref_col(*source);
+    if (reader.has_value()) {
+        // A text that does not match is null.
+        const auto read = [&]<typename T>(const auto& texts, Column<T> out, const auto& value_of) {
+            out.resize(n);
+            for (std::size_t row = 0; row < n; ++row) {
+                const std::size_t at = source->offset + row;
+                if (valid != nullptr && !(*valid)[at]) {
+                    continue;
+                }
+                if (const auto value = value_of(std::string_view{texts[at]})) {
+                    out[row] = *value;
+                } else {
+                    if (!validity.has_value()) {
+                        validity.emplace(n, true);
+                    }
+                    validity->set(row, false);
+                }
+            }
+            return done(std::move(out));
+        };
+        const auto read_column = [&](const auto& texts) {
+            if (fn == CalendarFunction::ParseDate || fn == CalendarFunction::RParseDate) {
+                return read(texts, Column<Date>{},
+                            [&](std::string_view s) { return reader->date(s); });
+            }
+            return read(texts, Column<Timestamp>{},
+                        [&](std::string_view s) { return reader->timestamp(s); });
+        };
+        if (const auto* texts = std::get_if<Column<std::string>>(&column)) {
+            return read_column(*texts);
+        }
+        if (const auto* labels = std::get_if<Column<Categorical>>(&column)) {
+            return read_column(*labels);
+        }
+        return std::nullopt;
+    }
     if (const auto* stamps = std::get_if<Column<Timestamp>>(&column)) {
         if (clock.has_value()) {
             return map(*stamps, Column<Timestamp>{},

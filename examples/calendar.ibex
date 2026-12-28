@@ -32,3 +32,9 @@ trades[select {
 
 // A date from its parts; null where there is no such day.
 Table { y = [2026, 2028], m = [2, 2] }[update { leap_day = make_date(y, m, 29) }];
+
+// Dates and times from text; null where the text does not match the format.
+Table { due = ["31.1.2026", "soon"], seen = ["6 Mar 2026 2:31 PM", "9 March 2026 9:30 am"] }[update {
+    due  = parse_date(due, "%d.%m.%Y"),
+    seen = parse_timestamp(seen, "%d %b %Y %I:%M %p"),
+}];

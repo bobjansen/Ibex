@@ -274,8 +274,12 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             !call->args.empty()) {
             return expr_type(*call->args.front(), input);
         }
-        if (call->callee == "make_date") {
+        if (call->callee == "make_date" || call->callee == "parse_date" ||
+            call->callee == "__ibex_r_parse_date") {
             return ColumnType::Date;
+        }
+        if (call->callee == "parse_timestamp" || call->callee == "__ibex_r_parse_timestamp") {
+            return ColumnType::Timestamp;
         }
         if (call->callee == "strftime") {
             return ColumnType::String;

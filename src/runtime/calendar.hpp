@@ -22,6 +22,12 @@ enum class CalendarFunction : std::uint8_t {
     Strftime,   // strftime(t, "format")
     AddMonths,  // add_months(t, n)
     MakeDate,   // make_date(year, month, day)
+    ParseDate,  // parse_date(s, "format")
+    ParseTimestamp,
+    /// The same by the rules of R's strptime(), which ignores text after the
+    /// format and has no fraction of a second.
+    RParseDate,
+    RParseTimestamp,
     Quarter,
     IsoWeek,
     IsoYear,
@@ -61,6 +67,12 @@ enum class CalendarUnit : std::uint8_t { Second, Minute, Hour, Day, Week, Month,
 /// The day a Timestamp falls on.
 [[nodiscard]] auto day_of(Timestamp value) -> Date;
 
+/// A piece of a format: a directive, or with 0 the literal text.
+struct FormatPiece {
+    char directive;
+    std::string text;
+};
+
 /// A format for strftime(), read once.
 class TimeFormat {
    public:
@@ -72,17 +84,40 @@ class TimeFormat {
     void append(Timestamp value, std::string& out) const;
 
    private:
-    /// A directive, or with 0 the literal text.
-    struct Piece {
-        char directive;
-        std::string text;
-    };
     void append(Date day, std::int64_t second_of_day, std::string& out) const;
 
-    std::vector<Piece> pieces_;
+    std::vector<FormatPiece> pieces_;
 };
 
-/// The function on one row. Only make_date() takes a null, and gives one back.
+/// Whether the function reads a text by a format.
+[[nodiscard]] auto reads_time_text(CalendarFunction fn) -> bool;
+
+/// A format for parse_date() and parse_timestamp(), read once.
+class TimeReader {
+   public:
+    /// An error if the format holds a directive that cannot be read, or none for
+    /// the day.
+    [[nodiscard]] static auto parse(CalendarFunction fn, std::string_view format)
+        -> std::expected<TimeReader, std::string>;
+
+    /// nullopt if the text does not match, or names a day or time there is not.
+    [[nodiscard]] auto date(std::string_view text) const -> std::optional<Date>;
+    [[nodiscard]] auto timestamp(std::string_view text) const -> std::optional<Timestamp>;
+
+   private:
+    struct Moment {
+        Date day;
+        std::int64_t nanos;
+    };
+    [[nodiscard]] auto read(std::string_view text) const -> std::optional<Moment>;
+
+    std::vector<FormatPiece> pieces_;
+    /// Whether text may follow, as in R.
+    bool open_ended_ = false;
+};
+
+/// The function on one row. make_date() and those that read text take a null, and
+/// give one back; the others get none.
 [[nodiscard]] auto eval_calendar_function(CalendarFunction fn, const std::vector<ScalarValue>& args)
     -> std::expected<ScalarValue, std::string>;
 

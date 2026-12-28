@@ -405,7 +405,8 @@ ibex_file_tbl <- function(session, plugin, declaration, call, display_name, fall
         display_name = display_name,
         time_index = if (length(info$time_index)) info$time_index[[1]] else NULL
     )
-    out$unique_cache$file <- TRUE
+    # The rows of a CSV file are in the session already.
+    out$unique_cache$file <- plugin != "csv"
     out
 }
 
@@ -1230,7 +1231,7 @@ ibex_call_identity <- function(head, env) {
 # Functions the translator knows from packages that Ibex does not depend on.
 ibex_optional_calls <- list(
     data.table = c("fifelse", "year", "month", "mday", "hour", "minute", "second", "wday", "yday", "isoweek", "quarter"),
-    lubridate = c("year", "month", "day", "mday", "hour", "minute", "second", "wday", "yday", "week", "isoweek",
+    lubridate = c("ymd", "mdy", "dmy", "ymd_hms", "ymd_hm", "year", "month", "day", "mday", "hour", "minute", "second", "wday", "yday", "week", "isoweek",
                   "isoyear", "quarter", "semester", "days_in_month", "leap_year", "am", "pm", "date", "as_date",
                   "make_date", "floor_date", "ceiling_date", "%m+%", "%m-%",
                   "years", "weeks", "days", "hours", "minutes", "seconds",
@@ -2629,6 +2630,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             result$negated_code <- ibex_fragment("(!", null, " && !", nan, ")")
         }
         return(result)
+    }
+    if (identity == "base::as.Date" && translated[[1L]]$type %in% c("String", "Categorical")) {
+        # Its other arguments are constants, which the call captured above.
+        for (value in translated[-1L]) if (identical(value$code$kind, "capture")) state$scalars[[value$code$id]] <- NULL
+        return(ibex_translate_time_text("as.Date", translated[[1L]], expr, quo_env, x, state))
     }
     if (identity == "base::as.Date") {
         # The day in UTC whatever the zone of the time, as as.Date() has it, or in
@@ -4029,28 +4035,35 @@ ibex_join_unique_right <- function(x, keys, host, null_match) {
     dplyr::n_distinct(data) == nrow(data)
 }
 
-# Whether the column `key` holds no NaN, as far as that is cheap to tell. Walks
-# back like the function above, through steps that at most drop rows.
-ibex_join_without_nan <- function(x, key, host = NULL) {
+# The column of the source that `key` still is, through steps that at most drop
+# rows, or NULL. Walks back like the function above.
+ibex_source_column <- function(x, key) {
     for (step in rev(x$steps)) {
         fields <- vapply(step$fields, `[[`, character(1), "name")
         if (step$kind == "rename") {
             at <- match(key, vapply(step$mappings, `[[`, character(1), "new"))
             if (!is.na(at)) key <- step$mappings[[at]]$old
         } else if (step$kind == "project") {
-            if (!identical(step$fields[[match(key, fields)]]$code, ibex_quote_identifier(key))) return(FALSE)
+            if (!identical(step$fields[[match(key, fields)]]$code, ibex_quote_identifier(key))) return(NULL)
         } else if (step$kind == "update") {
-            if (key %in% fields) return(FALSE)
+            if (key %in% fields) return(NULL)
         } else if (step$kind == "aggregate") {
-            if (!key %in% step$groups) return(FALSE)
+            if (!key %in% step$groups) return(NULL)
         } else if (!step$kind %in% c("order", "filter", "slice", "timeframe", "distinct")) {
-            return(FALSE)
+            return(NULL)
         }
     }
+    if (key %in% x$source_names) key
+}
+
+# Whether the column `key` holds no NaN, as far as that is cheap to tell.
+ibex_join_without_nan <- function(x, key, host = NULL) {
+    key <- ibex_source_column(x, key)
+    if (is.null(key)) return(FALSE)
     if (!is.null(host)) return(!any(is.nan(host[[key]])))
     cache <- x$unique_cache
     # To look into a file would read it before the plan runs.
-    if (is.null(cache) || isTRUE(cache[["file"]]) || !key %in% x$source_names) return(FALSE)
+    if (is.null(cache) || isTRUE(cache[["file"]])) return(FALSE)
     id <- paste("NaN", key, sep = "\r")
     if (is.null(cache[[id]])) {
         cache[[id]] <- tryCatch({

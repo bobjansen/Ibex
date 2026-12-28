@@ -1,7 +1,7 @@
 # Dates and times: their parts, rounding, periods and text.
 
 ibex_date_calls <- list(
-    base = c("weekdays", "months", "quarters", "format", "strftime", "difftime"),
+    base = c("weekdays", "months", "quarters", "format", "strftime", "difftime", "as.POSIXct"),
     lubridate = ibex_optional_calls$lubridate,
     data.table = setdiff(ibex_optional_calls$data.table, "fifelse")
 )
@@ -66,6 +66,10 @@ ibex_translate_date <- function(identity, expr, quo_env, x, context, state, insi
             ibex_unsupported("Native %m+% and %m-% add months or years.", expr)
         }
         return(ibex_add_period(translate(expr[[2L]]), period, fn == "%m-%", TRUE, x, state, expr))
+    }
+    if (fn %in% c("ymd", "mdy", "dmy", "ymd_hms", "ymd_hm", "as.POSIXct")) {
+        args <- arguments(function(x, ...) NULL)
+        return(ibex_translate_time_text(fn, translate(args$x %||% expr[[2L]]), expr, quo_env, x, state))
     }
     if (fn %in% c("floor_date", "ceiling_date")) {
         args <- arguments(if (fn == "floor_date") function(x, unit = "seconds", week_start = NULL) NULL else
@@ -352,6 +356,126 @@ ibex_translate_period_arithmetic <- function(operator, expr, quo_env, x, state, 
     if (!is.null(period)) ibex_add_period(translate(expr[[3L]]), period, FALSE, FALSE, x, state, expr)
 }
 
+# Whether the session names months as the core does, in English.
+ibex_english_months <- function() {
+    first <- as.Date(sprintf("2026-%02d-01", 1:12))
+    identical(base::format(first, "%B"), month.name) && identical(base::format(first, "%b"), month.abb)
+}
+
+ibex_english_noon <- function() identical(base::format(.POSIXct(c(0, 43200), tz = "UTC"), "%p"), c("AM", "PM"))
+
+# The formats for which as.Date(), as.POSIXct() and the functions of lubridate
+# look at the texts themselves: what a text looks like, and how to read it. Only
+# texts that leave no doubt are here.
+ibex_time_shapes <- function(fn) {
+    number <- c(Y = "[0-9]{4}", m = "[0-9]{1,2}", d = "[0-9]{1,2}")
+    shape <- function(order, mark, clock = "", after = "") {
+        list(pattern = paste0("^", paste(number[order], collapse = if (mark == ".") "[.]" else mark), after),
+             format = paste0(paste0("%", order, collapse = mark), clock))
+    }
+    whole <- function(shapes) lapply(shapes, function(shape) {
+        shape$pattern <- paste0(shape$pattern, "$")
+        shape
+    })
+    order <- c("Y", "m", "d")
+    if (fn == "as.Date") return(whole(lapply(c("-", "/"), shape, order = order)))
+    if (fn %in% c("ymd", "mdy", "dmy")) {
+        order <- list(ymd = order, mdy = c("m", "d", "Y"), dmy = c("d", "m", "Y"))[[fn]]
+        shapes <- lapply(c("-", "/", "."), shape, order = order)
+        return(whole(c(shapes, list(list(pattern = "^[0-9]{8}", format = paste0("%", order, collapse = ""))))))
+    }
+    minute <- "[0-2][0-9]:[0-5][0-9]"
+    second <- paste0(minute, ":[0-5][0-9](?:[.][0-9]+)?")
+    with_clock <- function(between, clock, after, end = "") {
+        lapply(c("-", "/"), shape, order = order, clock = paste0(between, clock, end), after = paste0(between, after, end))
+    }
+    whole(switch(fn,
+        as.POSIXct = c(with_clock(" ", "%H:%M:%S", second), with_clock(" ", "%H:%M", minute), with_clock("", "", "")),
+        ymd_hm = with_clock(" ", "%H:%M", minute),
+        ymd_hms = c(with_clock(" ", "%H:%M:%S", second), with_clock("T", "%H:%M:%S", second),
+                    with_clock("T", "%H:%M:%S", second, "Z"))
+    ))
+}
+
+# Which of `shapes` the values of the column `name` have, asked of its source
+# once; NULL if one of them has another or is no date. Nulls and empty texts have
+# none. The rows that a verb leaves are among those of the source.
+ibex_column_shapes <- function(x, name, fn, reader, shapes) {
+    source <- ibex_source_column(x, name)
+    cache <- x$unique_cache
+    if (is.null(source) || is.null(cache) || isTRUE(cache[["file"]])) return(NULL)
+    id <- paste(fn, source, sep = "\r")
+    if (is.null(cache[[id]])) {
+        text <- paste0("String(", ibex_quote_identifier(source), ")")
+        arms <- vapply(seq_along(shapes), function(k) {
+            paste0("(regex_contains(", text, ", ", ibex_quote_text(shapes[[k]]$pattern), ") && !is_null(", reader, "(", text,
+                   ", ", ibex_quote_text(shapes[[k]]$format), "))) => ", k, ", ")
+        }, character(1))
+        # as.POSIXct() alone stops at an empty text.
+        query <- paste0(x$source, "[filter !is_null(", ibex_quote_identifier(source), ")",
+                        if (fn != "as.POSIXct") paste0(" && ", text, " != \"\""), "][select { n = count() }, by { shape = (case { ", paste(arms, collapse = ""), "else => 0 }) }];")
+        cache[[id]] <- tryCatch(as.integer(session_eval(x$session, query)$shape), error = function(e) 0L)
+    }
+    if (!0L %in% cache[[id]]) sort(cache[[id]])
+}
+
+# The date or time that a text names. With a `format` the text is read by it, as
+# R does. Without one, R and lubridate find the format in the texts, so all of
+# them have to be of a form that is known beforehand.
+ibex_translate_time_text <- function(fn, value, expr, quo_env, x, state) {
+    constant <- function(arg) ibex_constant_argument(arg, quo_env, x, state, expr)
+    if (!value$type %in% c("String", "Categorical")) {
+        ibex_unsupported(paste0("Native ", fn, "() reads text, not ", value$type, "."), expr)
+    }
+    date <- fn %in% c("as.Date", "ymd", "mdy", "dmy")
+    args <- ibex_match_arguments(expr, switch(fn,
+        as.Date = function(x, format = NULL, tryFormats = NULL, optional = FALSE) NULL,
+        as.POSIXct = function(x, tz = "", format = NULL, tryFormats = NULL, optional = FALSE) NULL,
+        function(..., quiet = FALSE, tz = NULL, locale = NULL, truncated = 0) NULL
+    ))
+    if (fn != "as.Date" && fn != "as.POSIXct" && length(args$...) != 1L ||
+        any(c("tryFormats", "locale", "truncated") %in% names(args)) || (date && !is.null(args$tz))) {
+        ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
+    }
+    if (!date && !identical(constant(args$tz) %||% if (fn == "as.POSIXct") "" else "UTC", "UTC")) {
+        ibex_unsupported("Text is read as a time in UTC only. Name it with `tz = \"UTC\"`.", expr)
+    }
+    type <- if (date) "Date" else "Timestamp"
+    read <- function(reader, formats) {
+        text <- if (value$type == "Categorical") ibex_call("String", list(value$code)) else value$code
+        codes <- lapply(formats, function(format) ibex_call(reader, list(text, ibex_quote_text(format))))
+        code <- if (length(codes) == 1L) codes[[1L]] else ibex_call("coalesce", codes)
+        if (!date) code$known_zone <- "UTC"
+        ibex_result_of(list(value), code, type, TRUE)
+    }
+    if (!is.null(args$format)) {
+        format <- constant(args$format)
+        directives <- if (rlang::is_string(format)) regmatches(format, gregexpr("%.?", format))[[1L]]
+        directives <- substr(directives, 2L, 2L)
+        # The core reads names in English. Where a part is missing, R takes today's.
+        known <- c("Y", "y", "m", "d", "e", "H", "M", "S", "F", "T", "R", "%",
+                   if (ibex_english_months()) c("b", "B", "h"), if (ibex_english_noon()) c("I", "p"))
+        times <- function(...) sum(directives %in% c(...))
+        if (!length(directives) || !all(directives %in% known) || grepl("[^\x20-\x7e]", format) ||
+            times("Y", "y", "F") != 1L || times("m", "b", "B", "h", "F") != 1L || times("d", "e", "F") != 1L ||
+            times("H", "I", "T", "R") > 1L || times("I") != times("p")) {
+            ibex_unsupported("A native format names the year, month and day once, and holds nothing special.", expr)
+        }
+        return(read(if (date) "__ibex_r_parse_date" else "__ibex_r_parse_timestamp", format))
+    }
+    shapes <- ibex_time_shapes(fn)
+    reader <- if (date) "parse_date" else "parse_timestamp"
+    column <- if (identical(value$code$kind, "column")) value$code$name
+    found <- if (!is.null(column)) ibex_column_shapes(x, column, fn, reader, shapes)
+    # as.Date() and as.POSIXct() have one format for all.
+    if (is.null(found) || (!startsWith(fn, "ymd") && !fn %in% c("mdy", "dmy") && length(found) > 1L)) {
+        ibex_unsupported(paste0("Native ", fn, "() needs a `format`, or a column in which all texts have the same usual one."),
+                         expr)
+    }
+    if (!length(found)) found <- 1L
+    read(reader, vapply(shapes[found], `[[`, character(1), "format"))
+}
+
 ibex_translate_date_format <- function(fn, value, format, zone, x, state, expr) {
     if (!value$type %in% c("Date", "Timestamp") || !rlang::is_string(format) || !rlang::is_string(zone)) {
         ibex_unsupported(paste0("Native ", fn, "() writes a date or time in one format."), expr)
@@ -359,16 +483,13 @@ ibex_translate_date_format <- function(fn, value, format, zone, x, state, expr) 
     directives <- gsub("%", "", regmatches(format, gregexpr("%.?", format))[[1L]], fixed = TRUE)
     supported <- strsplit("YymdeHIMSjuwVGFTRD", "")[[1L]]
     # The core writes names in English.
-    first <- as.Date(sprintf("2026-%02d-01", 1:12))
-    if (identical(base::format(first, "%B"), month.name) && identical(base::format(first, "%b"), month.abb)) {
-        supported <- c(supported, "b", "B", "h")
-    }
+    if (ibex_english_months()) supported <- c(supported, "b", "B", "h")
     week <- c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
     if (identical(base::format(as.Date("2026-01-05") + 0:6, "%A"), week) &&
         identical(base::format(as.Date("2026-01-05") + 0:6, "%a"), substr(week, 1L, 3L))) {
         supported <- c(supported, "a", "A")
     }
-    if (identical(base::format(.POSIXct(c(0, 43200), tz = "UTC"), "%p"), c("AM", "PM"))) supported <- c(supported, "p")
+    if (ibex_english_noon()) supported <- c(supported, "p")
     # An empty one is a percent sign.
     if (!nzchar(format) || !all(directives %in% c(supported, "")) || grepl("%$", gsub("%%", "", format, fixed = TRUE)) ||
         grepl("[^\x20-\x7e]", format)) {

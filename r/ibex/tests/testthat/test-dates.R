@@ -125,3 +125,48 @@ test_that("dates and times are written, built and subtracted", {
     }
     expect_equal(dplyr::collect(run(lazy)), run(input))
 })
+
+test_that("text is read as dates and times natively", {
+    texts <- tibble::tibble(
+        id = 1:5, day = c("2026-01-05", NA, "2025-1-31", "", "2024-02-29"),
+        us = c("1/5/2026", "12/31/2025", NA, "02/29/2024", "3/1/2024"),
+        mixed = c("2026-01-05", "2026/1/6", "20260107", "2026.01.08", NA),
+        long = c("5 Jan 2026", "31 december 2025", "x", "30 Feb 2024", NA),
+        time = c("2026-01-05 10:11:12", "2026-01-05 00:00:00", NA, "2025-06-30 23:59:59", "2026-1-5 01:02:03"),
+        iso = c("2026-01-05T10:11:12Z", "2026-01-05T10:11:12.5Z", NA, NA, NA),
+        bad = c("2026-01-05", "2026-01-06", "soon", NA, "")
+    )
+    same <- function(...) {
+        dots <- rlang::enquos(...)
+        for (data in list(texts, texts[0, ], dplyr::mutate(texts, day = factor(day)))) {
+            query <- function(t) dplyr::filter(dplyr::mutate(t, !!!dots), id != 2)
+            expect_equal(dplyr::collect(query(ibex_tbl(data, fallback = "error"))), query(data))
+        }
+    }
+    refuse <- function(...) {
+        expect_error(dplyr::mutate(ibex_tbl(texts, fallback = "error"), ...), class = "ibex_translation_error")
+    }
+    form <- "%m/%d/%Y"
+    same(a = as.Date(day), b = as.Date(us, form), c = as.Date(us, format = form), d = as.Date(bad, "%Y-%m-%d"),
+         e = as.Date(time, "%Y-%m-%d"), f = as.Date(day) + 1L)
+    same(a = as.POSIXct(time, tz = "UTC"), b = as.POSIXct(us, format = form, tz = "UTC"),
+         c = as.POSIXct(time, "UTC", "%Y-%m-%d %H:%M"))
+    expect_equal(dplyr::collect(dplyr::filter(ibex_tbl(texts, fallback = "error"), as.Date(us, form) > as.Date("2025-01-01"))),
+                 dplyr::filter(texts, as.Date(us, form) > as.Date("2025-01-01")))
+    if (identical(format(as.Date("2026-01-05"), "%b %B"), "Jan January")) same(a = as.Date(long, "%d %b %Y"))
+    # The one format of as.Date() is that of the first text, and it stops at one it cannot read.
+    refuse(a = as.Date(mixed))
+    refuse(a = as.Date(us))
+    refuse(a = as.Date(paste0(day, "")))
+    refuse(a = as.Date(day, "%d"))
+    refuse(a = as.Date(day, "%D"))
+    refuse(a = as.POSIXct(day, tz = "UTC"))
+    refuse(a = as.POSIXct(time))
+    refuse(a = as.POSIXct(time, tz = "Europe/Amsterdam"))
+    skip_if_not_installed("lubridate")
+    same(a = lubridate::ymd(day), b = lubridate::mdy(us), c = lubridate::ymd(mixed), d = lubridate::ymd_hms(time, quiet = TRUE),
+         e = lubridate::ymd_hms(iso), f = lubridate::year(lubridate::ymd(day)))
+    # lubridate warns of texts it cannot read.
+    refuse(a = lubridate::ymd(bad))
+    refuse(a = lubridate::ymd(day, tz = "UTC"))
+})

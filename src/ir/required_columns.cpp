@@ -340,6 +340,11 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
                 for (const auto& name : need.names) {
                     below.add(std::string(names.input_name(name)));
                 }
+                // A rename fails without a column that it names, also where
+                // nothing reads the new one.
+                for (const auto& spec : rename.renames()) {
+                    below.add(spec.old_name);
+                }
             }
             visit_children(node, below, out);
             return;

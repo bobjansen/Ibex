@@ -216,6 +216,22 @@ TEST_CASE("required_columns: rename maps a demanded name back to its source name
     CHECK(demand.at("t").names == std::set<std::string>{"a"});
 }
 
+TEST_CASE("required_columns: a rename keeps the source of a name nobody reads",
+          "[ir][required_columns]") {
+    // The rename itself fails without it.
+    std::vector<ir::RenameSpec> renames;
+    renames.push_back(ir::RenameSpec{.new_name = "b", .old_name = "a"});
+    renames.push_back(ir::RenameSpec{.new_name = "y", .old_name = "x"});
+    auto plan =
+        with_child(std::make_unique<ir::ProjectNode>(ir::NodeId{3}, refs({"b"})),
+                   with_child(std::make_unique<ir::RenameNode>(ir::NodeId{2}, std::move(renames)),
+                              make_scan("t")));
+    auto demand = ir::required_columns(*plan);
+
+    CHECK_FALSE(demand.at("t").all);
+    CHECK(demand.at("t").names == std::set<std::string>{"a", "x"});
+}
+
 TEST_CASE("required_columns: join demands its keys from both sides", "[ir][required_columns]") {
     auto join = std::make_unique<ir::JoinNode>(ir::NodeId{2}, ir::JoinKind::Inner,
                                                std::vector<ir::JoinKey>{"id"});

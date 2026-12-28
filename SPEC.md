@@ -5270,6 +5270,8 @@ extern implementations. The recommended path for custom scalar logic is
 | `make_date(y, m, d)` | `(Int, Int, Int) -> Date`. Null where there is no such day. |
 | `local_time(ts, zone)` | `(Timestamp, String) -> Timestamp`. What the clock in `zone` reads at each instant, see Section 2.4. |
 | `strftime(t, format)` | `(Date|Timestamp, String) -> String`, see below |
+| `parse_date(s, format)` | `(String, String) -> Date`, see below. Null where the text does not match. |
+| `parse_timestamp(s, format)` | `(String, String) -> Timestamp`, see below. Null where the text does not match. |
 | `round(x, mode)`| `Float64/Int64 -> Int64`; `Decimal(p,s) -> Decimal(p',0)` |
 
 These scalar functions, the cast constructors of Section 3.1.1
@@ -5283,6 +5285,24 @@ whatever its zone. For another clock they take a `local_time`, as in
 `%F` (`%Y-%m-%d`), `%T` (`%H:%M:%S`), `%R` (`%H:%M`) and `%D` (`%m/%d/%y`), and
 `%%`; any other one is an error. Names are in English, and `%S` leaves out the
 fraction of a second.
+
+`parse_date` and `parse_timestamp` read a text by such a format, for instance
+`parse_date(s, "%d.%m.%Y")`. The result is null unless the whole text matches and
+names a day, and for `parse_timestamp` a time, that exists and that the type can
+hold. The format must name the year, month and day.
+
+- They read `%Y %y %m %d %e %H %I %M %S %p %j %b %h %B`, the shorthands above and
+  `%%`. `%I` and `%p` go together, and `%j` stands for month and day.
+- A number may have fewer digits than `strftime` writes, and spaces before it:
+  `"%Y-%m-%d"` reads `2026-1-5`. Without a mark between them, numbers need all
+  their digits.
+- `%y` reads 69 to 99 as 1969 to 1999, and 0 to 68 as 2000 to 2068.
+- `%b` and `%B` both read a month's full name or its first three letters, in any
+  case.
+- `%S` reads a fraction too, and drops what is finer than a nanosecond. 24:00:00
+  is the midnight that ends the day.
+- A space in the format matches any number of spaces, also none.
+- The clock is read as UTC. For another zone, wrap the result in `with_timezone`.
 
 `ceil`/
 `floor`/`trunc` keep the numeric type (an integral `Float64` stays `Float64`);

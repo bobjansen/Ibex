@@ -189,6 +189,7 @@ constexpr auto kMoreCompletionBuiltins = std::to_array<std::string_view>({
     "round_digits", "round_significant",
     "date_trunc",   "add_months",
     "make_date",    "local_time",
+    "parse_date",   "parse_timestamp",
     "strftime",     "quarter",
     "iso_week",     "iso_year",
     "weekday",      "day_of_year",

@@ -56,6 +56,7 @@
 #include <variant>
 #include <vector>
 
+#include "../src/runtime/calendar.hpp"
 #include "execution_scope.hpp"
 #include "interpreter_internal.hpp"
 #include "physical_plan.hpp"
@@ -9722,7 +9723,76 @@ TEST_CASE("calendar functions of dates and timestamps", "[scalar_registry][calen
     CHECK(runtime::is_null(*text.find_entry("a"), 3));
     CHECK(std::get<Column<std::string>>(*text.find("b"))[0] == "2026-W53-5 001 01/01/27");
 
+    // The date and time that a text names in a format.
+    using ibex::runtime::CalendarFunction;
+    const auto read = [&](std::string_view s, std::string_view format, bool like_r = false) {
+        const auto reader = runtime::TimeReader::parse(
+            like_r ? CalendarFunction::RParseTimestamp : CalendarFunction::ParseTimestamp, format);
+        REQUIRE(reader.has_value());
+        const auto time = reader->timestamp(s);
+        return time ? std::optional{time->nanos} : std::nullopt;
+    };
+    const auto jan5 = at(day(2026, 1, 5), 0).nanos;
+    for (const auto& [s, format] : std::vector<std::pair<std::string, std::string>>{
+             {"2026-01-05", "%Y-%m-%d"},
+             {"2026-1-5", "%F"},
+             {"20260105", "%Y%m%d"},
+             {"5 JAN 26", "%d %B %y"},
+             {"5january2026", "%d %b %Y"},
+             {"  5 1 2026", "%d%m%Y"},
+             {"2026-005", "%Y-%j"},
+             {"01/05/26", "%D"},
+             {"2026-01-04 24:00:00", "%F %T"},
+             {"5% 1 2026 12:00 am", "%d%% %m %Y %I:%M %p"},
+         }) {
+        CAPTURE(s, format);
+        CHECK(read(s, format) == jan5);
+        CHECK(read(s, format, true) == jan5);
+    }
+    for (const auto& [s, format] : std::vector<std::pair<std::string, std::string>>{
+             {"", "%F"},
+             {"2026-02-30", "%F"},
+             {"2026-13-01", "%F"},
+             {"2026-00-01", "%F"},
+             {"2026-01-42", "%F"},
+             {"2026-01", "%F"},
+             {"2025-366", "%Y-%j"},
+             {"ja 5 2026", "%b %d %Y"},
+             {"2026-01-05 24:00:01", "%F %T"},
+             {"2026-01-05 13:00 PM", "%F %I:%M %p"},
+             {"2026-01-05 10:60:00", "%F %T"},
+             {"3000-01-01", "%F"},
+         }) {
+        CAPTURE(s, format);
+        CHECK_FALSE(read(s, format).has_value());
+        CHECK_FALSE(read(s, format, true).has_value());
+    }
+    // R ignores what follows, a fraction as well.
+    CHECK_FALSE(read("2026-01-05 noon", "%F").has_value());
+    CHECK(read("2026-01-05 noon", "%F", true) == jan5);
+    CHECK(read("2026-01-05 00:00:01.25", "%F %T") == jan5 + 1'250'000'000);
+    CHECK(read("2026-01-05 00:00:00.25", "%F %T", true) == jan5);
+    CHECK(read("1969-1-1", "%F") == read("69-1-1", "%y-%m-%d"));
+    CHECK(read("2068-1-1", "%F") == read("68-1-1", "%y-%m-%d"));
+
+    // Over rows, with the format a literal or a column.
+    const auto parsed =
+        run("a = parse_date(strftime(d, \"%d.%m.%Y\"), \"%d.%m.%Y\"), "
+            "b = parse_timestamp(strftime(p, \"%F %T\"), strftime(p, \"%%F %%T\")), "
+            "c = parse_date(strftime(d, \"%F\"), \"%m/%d/%Y\"), s = date_trunc(p, \"second\")");
+    CHECK(std::get<Column<Date>>(*parsed.find("a"))[2] == day(2024, 2, 29));
+    CHECK(runtime::is_null(*parsed.find_entry("a"), 3));
+    CHECK(runtime::is_null(*parsed.find_entry("c"), 0));
+    for (const std::size_t row : {0U, 1U, 2U}) {
+        CHECK(std::get<Column<Timestamp>>(*parsed.find("b"))[row] ==
+              std::get<Column<Timestamp>>(*parsed.find("s"))[row]);
+    }
+
     for (const auto& [code, message] : std::vector<std::pair<std::string, std::string>>{
+             {"parse_date(\"1\", \"%m-%d\")", "year, month and day"},
+             {"parse_date(\"1\", \"%A %F\")", "'%A'"},
+             {"parse_timestamp(\"1\", \"%F %I\")", "%I and %p"},
+             {"parse_date(d, \"%F\")", "expected (String, String)"},
              {"date_trunc(p, \"fortnight\")", "unknown unit 'fortnight'"},
              {"date_trunc(d, \"hour\")", "no unit below the day"},
              {"strftime(p, \"%Q\")", "'%Q'"},

@@ -97,16 +97,157 @@ auto expansion(char directive) -> std::string_view {
 }
 
 constexpr std::string_view kDirectives = "YymdeHIMSpjbhBaAuwVG";
+/// Those that a text can be read by.
+constexpr std::string_view kReadDirectives = "YymdeHIMSpjbhB";
+
+/// The pieces of a format, of which `known` are the directives. The shorthands
+/// are written out.
+auto format_pieces(std::string_view format, std::string_view known)
+    -> std::expected<std::vector<FormatPiece>, std::string> {
+    std::vector<FormatPiece> out;
+    const auto literal = [&out](std::string_view text) {
+        if (out.empty() || out.back().directive != 0) {
+            out.push_back({.directive = 0, .text = {}});
+        }
+        out.back().text.append(text);
+    };
+    for (std::size_t at = 0; at < format.size(); ++at) {
+        if (format[at] != '%') {
+            literal(format.substr(at, 1));
+            continue;
+        }
+        const char directive = ++at < format.size() ? format[at] : '\0';
+        if (directive == '%') {
+            literal("%");
+        } else if (const auto parts = expansion(directive); !parts.empty()) {
+            auto expanded = format_pieces(parts, known);
+            for (auto& piece : *expanded) {
+                if (piece.directive == 0) {
+                    literal(piece.text);
+                } else {
+                    out.push_back(std::move(piece));
+                }
+            }
+        } else if (directive != '\0' && known.contains(directive)) {
+            out.push_back({.directive = directive, .text = {}});
+        } else {
+            return std::unexpected("unsupported directive '%" +
+                                   std::string(directive == '\0' ? 0 : 1, directive) +
+                                   "' in the format");
+        }
+    }
+    return out;
+}
+
+auto is_space(char c) -> bool {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+auto is_digit(char c) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+auto lower(char c) -> char {
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+/// The text that is left to read.
+class TextCursor {
+   public:
+    explicit TextCursor(std::string_view text) : rest_(text) {}
+
+    [[nodiscard]] auto rest() const -> std::string_view { return rest_; }
+
+    void skip_spaces() {
+        while (!rest_.empty() && is_space(rest_.front())) {
+            rest_.remove_prefix(1);
+        }
+    }
+
+    /// A number up to `most`, after any spaces. It takes as many digits as there
+    /// are, up to `width`.
+    auto number(int width, int most) -> std::optional<int> {
+        skip_spaces();
+        if (rest_.empty() || !is_digit(rest_.front())) {
+            return std::nullopt;
+        }
+        int value = 0;
+        do {
+            value = (value * 10) + (rest_.front() - '0');
+            rest_.remove_prefix(1);
+        } while (--width > 0 && !rest_.empty() && is_digit(rest_.front()));
+        return value <= most ? std::optional{value} : std::nullopt;
+    }
+
+    /// `word`, in any case.
+    auto accept(std::string_view word) -> bool {
+        if (rest_.size() < word.size() ||
+            !std::ranges::equal(rest_.substr(0, word.size()), word,
+                                [](char a, char b) { return lower(a) == lower(b); })) {
+            return false;
+        }
+        rest_.remove_prefix(word.size());
+        return true;
+    }
+
+    /// The month whose name comes next, in full or its first three letters.
+    auto month() -> std::optional<int> {
+        for (std::size_t at = 0; at < kMonths.size(); ++at) {
+            if (accept(kMonths[at]) || accept(kMonths[at].substr(0, 3))) {
+                return static_cast<int>(at) + 1;
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// The nanoseconds of a fraction such as `.25`, or 0 if there is none.
+    /// Digits past the ninth are dropped.
+    auto fraction() -> std::int64_t {
+        if (rest_.size() < 2 || rest_.front() != '.' || !is_digit(rest_[1])) {
+            return 0;
+        }
+        rest_.remove_prefix(1);
+        std::int64_t nanos = 0;
+        for (std::int64_t unit = kNanosPerSecond / 10; !rest_.empty() && is_digit(rest_.front());
+             unit /= 10) {
+            nanos += unit * (rest_.front() - '0');
+            rest_.remove_prefix(1);
+        }
+        return nanos;
+    }
+
+    /// Literal text of a format. A space there is any number of them here.
+    auto literal(std::string_view text) -> bool {
+        return std::ranges::all_of(text, [this](char c) {
+            if (is_space(c)) {
+                skip_spaces();
+                return true;
+            }
+            if (rest_.empty() || rest_.front() != c) {
+                return false;
+            }
+            rest_.remove_prefix(1);
+            return true;
+        });
+    }
+
+   private:
+    std::string_view rest_;
+};
 
 }  // namespace
 
 auto lookup_calendar_function(std::string_view name) -> std::optional<CalendarFunction> {
-    constexpr std::array<std::pair<std::string_view, CalendarFunction>, 10> kNames{{
+    constexpr std::array<std::pair<std::string_view, CalendarFunction>, 14> kNames{{
         {"local_time", CalendarFunction::LocalTime},
         {"date_trunc", CalendarFunction::DateTrunc},
         {"strftime", CalendarFunction::Strftime},
         {"add_months", CalendarFunction::AddMonths},
         {"make_date", CalendarFunction::MakeDate},
+        {"parse_date", CalendarFunction::ParseDate},
+        {"parse_timestamp", CalendarFunction::ParseTimestamp},
+        {"__ibex_r_parse_date", CalendarFunction::RParseDate},
+        {"__ibex_r_parse_timestamp", CalendarFunction::RParseTimestamp},
         {"quarter", CalendarFunction::Quarter},
         {"iso_week", CalendarFunction::IsoWeek},
         {"iso_year", CalendarFunction::IsoYear},
@@ -250,38 +391,12 @@ auto calendar_part(CalendarFunction part, Date value) -> std::int64_t {
 }
 
 auto TimeFormat::parse(std::string_view format) -> std::expected<TimeFormat, std::string> {
-    TimeFormat out;
-    const auto literal = [&out](std::string_view text) {
-        if (out.pieces_.empty() || out.pieces_.back().directive != 0) {
-            out.pieces_.push_back({.directive = 0, .text = {}});
-        }
-        out.pieces_.back().text.append(text);
-    };
-    for (std::size_t at = 0; at < format.size(); ++at) {
-        if (format[at] != '%') {
-            literal(format.substr(at, 1));
-            continue;
-        }
-        const char directive = ++at < format.size() ? format[at] : '\0';
-        if (directive == '%') {
-            literal("%");
-        } else if (const auto parts = expansion(directive); !parts.empty()) {
-            auto expanded = parse(parts);
-            for (auto& piece : expanded->pieces_) {
-                if (piece.directive == 0) {
-                    literal(piece.text);
-                } else {
-                    out.pieces_.push_back(std::move(piece));
-                }
-            }
-        } else if (directive != '\0' && kDirectives.contains(directive)) {
-            out.pieces_.push_back({.directive = directive, .text = {}});
-        } else {
-            return std::unexpected("unsupported directive '%" +
-                                   std::string(directive == '\0' ? 0 : 1, directive) +
-                                   "' in the format");
-        }
+    auto pieces = format_pieces(format, kDirectives);
+    if (!pieces) {
+        return std::unexpected(std::move(pieces.error()));
     }
+    TimeFormat out;
+    out.pieces_ = std::move(*pieces);
     return out;
 }
 
@@ -366,17 +481,178 @@ void TimeFormat::append(Date day, std::int64_t second_of_day, std::string& out) 
     }
 }
 
+auto reads_time_text(CalendarFunction fn) -> bool {
+    return fn == CalendarFunction::ParseDate || fn == CalendarFunction::ParseTimestamp ||
+           fn == CalendarFunction::RParseDate || fn == CalendarFunction::RParseTimestamp;
+}
+
+auto TimeReader::parse(CalendarFunction fn, std::string_view format)
+    -> std::expected<TimeReader, std::string> {
+    auto pieces = format_pieces(format, kReadDirectives);
+    if (!pieces) {
+        return std::unexpected(std::move(pieces.error()));
+    }
+    const auto has = [&](std::string_view any_of) {
+        return std::ranges::any_of(*pieces, [&](const FormatPiece& piece) {
+            return piece.directive != 0 && any_of.contains(piece.directive);
+        });
+    };
+    if (!has("Yy") || !(has("j") || (has("mbhB") && has("de")))) {
+        return std::unexpected("the format must name the year, month and day");
+    }
+    if (has("I") != has("p")) {
+        return std::unexpected("%I and %p go together in the format");
+    }
+    TimeReader out;
+    out.pieces_ = std::move(*pieces);
+    out.open_ended_ = fn == CalendarFunction::RParseDate || fn == CalendarFunction::RParseTimestamp;
+    return out;
+}
+
+auto TimeReader::read(std::string_view text) const -> std::optional<Moment> {
+    TextCursor cursor(text);
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int day_of_year = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    std::int64_t fraction = 0;
+    bool afternoon = false;
+    bool twelve_hours = false;
+    const auto number = [&cursor](int& field, int width, int least, int most) {
+        const auto value = cursor.number(width, most);
+        field = value.value_or(0);
+        return value.has_value() && field >= least;
+    };
+    for (const auto& piece : pieces_) {
+        bool matched = true;
+        switch (piece.directive) {
+            case 'Y':
+                matched = number(year, 4, 0, 9999);
+                break;
+            case 'y':
+                // As in C: 69 to 99 are in the last century.
+                matched = number(year, 2, 0, 99);
+                year += year < 69 ? 2000 : 1900;
+                break;
+            case 'm':
+                matched = number(month, 2, 1, 12);
+                break;
+            case 'b':
+            case 'h':
+            case 'B':
+                month = cursor.month().value_or(0);
+                matched = month > 0;
+                break;
+            case 'd':
+            case 'e':
+                matched = number(day, 2, 1, 31);
+                break;
+            case 'j':
+                matched = number(day_of_year, 3, 1, 366);
+                break;
+            case 'H':
+                matched = number(hour, 2, 0, 24);
+                break;
+            case 'I':
+                matched = number(hour, 2, 1, 12);
+                twelve_hours = true;
+                break;
+            case 'M':
+                matched = number(minute, 2, 0, 59);
+                break;
+            case 'S':
+                // 60 is a leap second.
+                matched = number(second, 2, 0, 60);
+                if (!open_ended_) {
+                    fraction = cursor.fraction();
+                }
+                break;
+            case 'p':
+                afternoon = cursor.accept("PM");
+                matched = afternoon || cursor.accept("AM");
+                break;
+            default:
+                matched = cursor.literal(piece.text);
+                break;
+        }
+        if (!matched) {
+            return std::nullopt;
+        }
+    }
+    if (!open_ended_ && !cursor.rest().empty()) {
+        return std::nullopt;
+    }
+    if (twelve_hours) {
+        hour = (hour % 12) + (afternoon ? 12 : 0);
+    }
+    // 24:00 is the midnight that ends the day.
+    if (hour == 24 && (minute != 0 || second != 0 || fraction != 0)) {
+        return std::nullopt;
+    }
+    auto date = month > 0 && day > 0 ? make_date(year, month, day) : make_date(year, 1, 1);
+    if (date && (month == 0 || day == 0)) {
+        date->days += day_of_year - 1;
+        if (static_cast<int>(civil(*date).year()) != year) {
+            return std::nullopt;
+        }
+    }
+    if (!date) {
+        return std::nullopt;
+    }
+    if (hour == 24) {
+        ++date->days;
+        hour = 0;
+    }
+    // A leap second at the end of a day still belongs to that day.
+    return Moment{.day = *date,
+                  .nanos = (hour * kNanosPerHour) + (minute * kNanosPerMinute) +
+                           (second * kNanosPerSecond) + fraction};
+}
+
+auto TimeReader::date(std::string_view text) const -> std::optional<Date> {
+    const auto moment = read(text);
+    return moment ? std::optional{moment->day} : std::nullopt;
+}
+
+auto TimeReader::timestamp(std::string_view text) const -> std::optional<Timestamp> {
+    const auto moment = read(text);
+    if (!moment) {
+        return std::nullopt;
+    }
+    const auto midnight = at_midnight(moment->day);
+    return midnight ? std::optional{Timestamp{midnight->nanos + moment->nanos}} : std::nullopt;
+}
+
 auto eval_calendar_function(CalendarFunction fn, const std::vector<ScalarValue>& args)
     -> std::expected<ScalarValue, std::string> {
+    const bool gives_time =
+        fn == CalendarFunction::ParseTimestamp || fn == CalendarFunction::RParseTimestamp;
+    if ((fn == CalendarFunction::MakeDate || reads_time_text(fn)) &&
+        std::ranges::any_of(
+            args, [](const auto& arg) { return std::holds_alternative<NullScalar>(arg); })) {
+        return ScalarValue{NullScalar{gives_time ? ScalarKind::Timestamp : ScalarKind::Date}};
+    }
     if (fn == CalendarFunction::MakeDate) {
-        if (std::ranges::any_of(
-                args, [](const auto& arg) { return std::holds_alternative<NullScalar>(arg); })) {
-            return ScalarValue{NullScalar{ScalarKind::Date}};
-        }
         const auto date =
             make_date(std::get<std::int64_t>(args[0]), std::get<std::int64_t>(args[1]),
                       std::get<std::int64_t>(args[2]));
         return date ? ScalarValue{*date} : ScalarValue{NullScalar{ScalarKind::Date}};
+    }
+    if (reads_time_text(fn)) {
+        const auto reader = TimeReader::parse(fn, std::get<std::string>(args[1]));
+        if (!reader) {
+            return std::unexpected(reader.error());
+        }
+        const auto& text = std::get<std::string>(args[0]);
+        if (!gives_time) {
+            const auto date = reader->date(text);
+            return date ? ScalarValue{*date} : ScalarValue{NullScalar{ScalarKind::Date}};
+        }
+        const auto time = reader->timestamp(text);
+        return time ? ScalarValue{*time} : ScalarValue{NullScalar{ScalarKind::Timestamp}};
     }
     const auto on_value = [&](auto value) -> std::expected<ScalarValue, std::string> {
         const auto boxed = [](auto result) -> std::expected<ScalarValue, std::string> {

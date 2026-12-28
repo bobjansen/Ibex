@@ -237,6 +237,7 @@
           <tr><td><code>add_months(t, n)</code></td><td>The same day <code>n</code> months later, or the last day of a month that is too short.</td></tr>
           <tr><td><code>make_date(y, m, d)</code></td><td>A Date from its parts; null where there is no such day.</td></tr>
           <tr><td><code>local_time(ts, zone)</code></td><td>What the clock in a time zone reads. The functions above read UTC, so <code>hour(local_time(ts, "America/New_York"))</code> is the hour in New York.</td></tr>
+          <tr><td><code>parse_date(s, format)</code>, <code>parse_timestamp(s, format)</code></td><td>A Date or Timestamp from text: <code>parse_date(s, "%d.%m.%Y")</code>; null where the text does not match.</td></tr>
           <tr><td><code>strftime(t, format)</code></td><td>A Date or Timestamp as text: <code>strftime(ts, "%Y-%m-%d %H:%M")</code>.</td></tr>
           <tr><td><code>round(x, mode)</code></td><td>Round Float to Int with a <code>RoundMode</code>: <code>Nearest</code>, <code>Bankers</code>, <code>Floor</code>, <code>Ceil</code>, or <code>Trunc</code> (or qualified, <code>RoundMode::Nearest</code>). An Int is returned unchanged; a <code>Decimal(p, s)</code> rounds exactly to a scale-zero Decimal.</td></tr>
           <tr><td><code>pad_start(s, width[, fill])</code>, <code>pad_end(s, width[, fill])</code>, <code>zfill(s, width)</code></td><td>Pad to a minimum character width. Zero filling preserves a leading sign.</td></tr>

@@ -146,10 +146,10 @@ ibex_check_levels <- function(value, x, expr) {
 }
 
 # The factor with the value of `labels` at each `place`, which counts from 0.
-ibex_new_factor <- function(value, place, labels, ordered, state) {
+ibex_new_factor <- function(value, place, labels, ordered, state, levels = unique(labels)) {
     code <- ibex_call("__ibex_list_get", list(ibex_capture_series(state, enc2utf8(labels)), place))
     result <- ibex_expr_result(code, "Categorical", TRUE, value$aggregate, value$refs, value$rank, value$ordered)
-    result$levels <- ibex_as_levels(unique(labels), ordered)
+    result$levels <- ibex_as_levels(levels, ordered)
     result
 }
 
@@ -244,6 +244,15 @@ ibex_translate_factor <- function(fn, expr, quo_env, x, context, state, inside_a
             ibex_unsupported("The levels of this factor depend on the data. Use factor() with `levels`.", expr)
         }
         return(value)
+    }
+    if (!ibex_uses_column(expr, x, state)) {
+        # One value, for every row.
+        value <- ibex_constant_argument(expr, quo_env, x, state, expr)
+        if (!is.factor(value) || length(value) != 1L || is.na(value)) {
+            ibex_unsupported("A constant factor() must be one value.", expr)
+        }
+        one <- ibex_expr_result(NULL, "Int64", FALSE)
+        return(ibex_new_factor(one, "0", levels(value)[value], is.ordered(value), state, levels(value)))
     }
     args <- ibex_match_arguments(expr, if (fn == "ordered") function(x, levels, labels = levels) NULL else
         function(x, levels, labels = levels, ordered = NULL) NULL)

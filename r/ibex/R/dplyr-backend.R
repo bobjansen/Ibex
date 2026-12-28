@@ -1501,14 +1501,14 @@ ibex_translate_branch <- function(arg, translate, state) {
 }
 
 # The type that the branches of the conditional `fn` share, and their code in it.
-ibex_type_branches <- function(branches, fn, expr) {
+ibex_type_branches <- function(branches, fn, expr, factors = TRUE) {
     types <- setdiff(unique(vapply(branches, `[[`, character(1), "type")), "Unknown")
     type <- if (length(types) && all(types %in% c("Int64", "Float64"))) {
         if ("Float64" %in% types) "Float64" else "Int64"
-    } else if (length(types) == 1L && types %in% c("Bool", "String", "Date", "Timestamp")) {
+    } else if (length(types) == 1L && types %in% c("Bool", "String", "Date", "Timestamp", if (factors) "Categorical")) {
         types
     } else {
-        ibex_unsupported(paste0("Native ", fn, "() requires compatible numeric, logical, character, Date or POSIXct branches."), expr)
+        ibex_unsupported(paste0("Native ", fn, "() requires branches of one type, or numeric ones."), expr)
     }
     codes <- lapply(branches, function(value) {
         if (identical(value$code, "null")) return("null")
@@ -1520,7 +1520,9 @@ ibex_type_branches <- function(branches, fn, expr) {
     if (all(vapply(codes, identical, logical(1), "null"))) {
         ibex_unsupported(paste0("Native ", fn, "() needs a non-null arm to establish its type."), expr)
     }
-    list(type = type, codes = codes)
+    # As in dplyr, the result has the levels of all the values.
+    factors <- if (type == "Categorical") Filter(function(value) value$type == "Categorical", branches)
+    list(type = type, codes = codes, levels = if (length(factors)) ibex_combined_levels(factors, expr))
 }
 
 # A case_when() is a case. In both a null condition does not match, and the
@@ -1581,7 +1583,10 @@ ibex_translate_case_when <- function(expr, quo_env, x, context, state, inside_ag
     refs <- if (!inside_aggregate) unlist(lapply(c(conditions, values), `[[`, "refs"), use.names = FALSE)
     nullable <- any(vapply(values[c(reached, last)], `[[`, logical(1), "nullable"))
     any_of <- function(what) any(vapply(c(conditions, values), `[[`, logical(1), what))
-    ibex_expr_result(code, typed$type, nullable, summary || any_of("aggregate"), refs = refs, any_of("rank"), any_of("ordered"))
+    result <- ibex_expr_result(code, typed$type, nullable, summary || any_of("aggregate"), refs = refs, any_of("rank"),
+                               any_of("ordered"))
+    result$levels <- typed$levels
+    result
 }
 
 # n_distinct() of one row expression. The core counts the values that are not
@@ -1675,7 +1680,7 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
 
     branches <- switch(rules, if_else = ibex_dates_to_times(branches, x, state, expr),
                        ifelse = ibex_times_to_numbers(branches, state, expr), fifelse = branches)
-    typed <- ibex_type_branches(branches, "if_else", expr)
+    typed <- ibex_type_branches(branches, "if_else", expr, factors = rules == "if_else")
     type <- typed$type
     codes <- typed$codes
     code <- ibex_fragment("case { ", ibex_call("is_null", list(condition$code)),
@@ -1694,7 +1699,10 @@ ibex_translate_if_else <- function(expr, quo_env, x, context, state, inside_aggr
         (condition$nullable && branches[[3L]]$nullable)
     refs <- if (!inside_aggregate) c(condition$refs, branch_refs)
     any_of <- function(what) any(vapply(values, `[[`, logical(1), what))
-    ibex_expr_result(code, type, nullable, summary || any_of("aggregate"), refs = refs, any_of("rank"), any_of("ordered"))
+    result <- ibex_expr_result(code, type, nullable, summary || any_of("aggregate"), refs = refs, any_of("rank"),
+                               any_of("ordered"))
+    result$levels <- typed$levels
+    result
 }
 
 # Whether `values`, the parts of a conditional in summarise(), are single values

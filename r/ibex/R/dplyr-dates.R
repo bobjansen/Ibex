@@ -89,7 +89,9 @@ ibex_translate_date <- function(identity, expr, quo_env, x, context, state, insi
 
     # The rest take one value, and wday() the first day of the week.
     args <- if (fn == "wday" && package == "lubridate") {
-        arguments(function(x, week_start = NULL) NULL)
+        arguments(function(x, label = FALSE, abbr = TRUE, week_start = NULL, locale = NULL) NULL)
+    } else if (fn == "month" && package == "lubridate") {
+        arguments(function(x, label = FALSE, abbr = TRUE, locale = NULL) NULL)
     } else if (fn == "weekdays" || (fn == "months" && package == "base")) {
         arguments(function(x, abbreviate = FALSE) NULL)
     } else {
@@ -107,6 +109,25 @@ ibex_translate_date <- function(identity, expr, quo_env, x, context, state, insi
                            seq_along(labels), labels), use.names = FALSE)
         arms <- unlist(lapply(arms, function(arm) list(part, " == ", arm)), recursive = FALSE)
         do.call(ibex_fragment, c(list("(case { "), arms, list("else => ", otherwise, " })")))
+    }
+    if (fn %in% c("month", "wday") && package == "lubridate") {
+        flag <- function(arg, default) ibex_constant_flag(arg, default, quo_env, x, state, expr)
+        if (flag(args$label, FALSE)) {
+            # lubridate itself says how it names them, and in which order.
+            named <- list(label = TRUE, abbr = flag(args$abbr, TRUE))
+            if (!is.null(args$locale)) named$locale <- constant(args$locale)
+            place <- if (fn == "month") {
+                ibex_fragment("(", of("month"), " - 1)")
+            } else {
+                named$week_start <- ibex_week_start(constant(args$week_start), expr)
+                ibex_floormod(ibex_fragment("(", of("weekday"), " - ", format(named$week_start), ")"), 7)
+            }
+            days <- if (fn == "month") as.Date(sprintf("2026-%02d-01", 1:12)) else as.Date("2026-01-05") + 0:6
+            labels <- tryCatch(levels(do.call(getExportedValue("lubridate", fn), c(list(days), named))),
+                               error = function(e) NULL)
+            if (length(labels) != length(days)) ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
+            return(ibex_new_factor(result(NULL), place, labels, TRUE, state))
+        }
     }
     switch(fn,
         year = , month = , day = , hour = , minute = , quarter = result(of(fn)),

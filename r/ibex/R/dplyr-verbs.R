@@ -470,9 +470,14 @@ ibex_expand_values <- function(data, dots, verb) {
             if (name %in% taken) ibex_refuse_verb(verb, "does not support a column that replaces another.")
             ibex_sorted_values(data, name, if (nzchar(given)) given else name)
         } else {
-            value <- ibex_constant_value(expr, env, data, ibex_state(data))
+            used <- intersect(all.vars(expr), c(data$schema$names, ".data"))
+            value <- if (any(all.vars(expr) %in% taken)) NULL else if (length(used)) {
+                ibex_evaluate_columns(data, dots[[k]], used)
+            } else {
+                ibex_constant_value(expr, env, data, ibex_state(data))
+            }
             if (!nzchar(given) || !is.atomic(value) || !length(value) || !is.null(dim(value))) {
-                ibex_refuse_verb(verb, "requires columns, or constant values with a name.")
+                ibex_refuse_verb(verb, "requires columns, or other values with a name.")
             }
             ibex_tbl(tidyr::crossing(!!given := value), session = data$session, fallback = "error")
         }
@@ -482,6 +487,27 @@ ibex_expand_values <- function(data, dots, verb) {
         out
     })
     Reduce(function(x, y) dplyr::cross_join(x, y), tables)
+}
+
+# The value of `quo` in R, of the columns `used`. How many values there are, only
+# the data tells, so this runs the plan for those columns.
+ibex_evaluate_columns <- function(data, quo, used) {
+    if (".data" %in% used) used <- data$schema$names
+    columns <- dplyr::select(data, tidyselect::all_of(used))
+    # A range or a sequence is the same without the rows that repeat.
+    ranges <- list(`(` = base::`(`, min = base::min, max = base::max, range = base::range, full_seq = tidyr::full_seq)
+    plain <- function(expr) {
+        if (!is.call(expr)) return(TRUE)
+        head <- tryCatch(eval(expr[[1L]], rlang::quo_get_env(quo)), error = function(e) NULL)
+        same <- any(vapply(ranges, identical, logical(1), head))
+        if (!same && (identical(head, base::seq) || identical(head, base::`:`))) {
+            # seq(x) of a column counts its rows.
+            same <- !any(vapply(as.list(expr)[-1L], function(arg) is.symbol(arg) && as.character(arg) %in% used, logical(1)))
+        }
+        same && all(vapply(as.list(expr)[-1L], plain, logical(1)))
+    }
+    if (plain(rlang::quo_get_expr(quo))) columns <- dplyr::distinct(columns)
+    tryCatch(rlang::eval_tidy(quo, collect(columns)), error = function(e) NULL)
 }
 
 # The values of a column in order. A factor has all of its levels, used or not.

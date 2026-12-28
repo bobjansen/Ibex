@@ -169,10 +169,10 @@ ibex_same_columns <- function(x, y, verb) {
         ibex_refuse_verb(verb, "requires the same columns in both tables.")
     }
     position <- match(x$schema$names, y$schema$names)
-    if (!identical(unname(x$schema$types), unname(y$schema$types[position])) ||
-        any(x$schema$categorical, y$schema$categorical)) {
-        ibex_refuse_verb(verb, "requires columns of the same types, and no factors.")
+    if (!identical(unname(x$schema$types), unname(y$schema$types[position]))) {
+        ibex_refuse_verb(verb, "requires columns of the same types.")
     }
+    ibex_shared_levels(x, y)
     zones <- function(table, at) ifelse(table$schema$types[at] == "Timestamp", table$schema$timezone[at], "")
     if (!identical(unname(zones(x, seq_along(position))), unname(zones(y, position)))) {
         ibex_refuse_verb(verb, "requires timestamps of the same time zones.")
@@ -180,10 +180,28 @@ ibex_same_columns <- function(x, y, verb) {
     y
 }
 
+# The levels that the columns of `x` have in one table with the rows of `y`: as
+# in dplyr those of `x`, then the others of `y`.
+ibex_shared_levels <- function(x, y) {
+    Map(function(own, name) {
+        categorical <- x$schema$categorical[[match(name, x$schema$names)]]
+        other <- ibex_column_levels(y, name)
+        if (categorical && (is.null(own) || is.null(other))) {
+            ibex_unsupported("The levels of a factor are not known.")
+        }
+        if (identical(own, other)) return(own)
+        if (ibex_is_ordered(own) || ibex_is_ordered(other)) {
+            ibex_unsupported("Ordered factors combine only where they have the same levels.")
+        }
+        union(own, other)
+    }, unname(x$schema$levels), x$schema$names)
+}
+
 ibex_append_rows <- function(x, y) {
     scalars <- c(x$captured_scalars, y$captured_scalars)
     schema <- x$schema
     schema$rows <- x$schema$rows + y$schema$rows
+    schema$levels <- unname(ibex_shared_levels(x, y))
     ibex_append_step(x, list(kind = "rbind", right = y), schema = schema, ordering = NULL,
                      scalars = scalars[!duplicated(names(scalars))])
 }
@@ -191,7 +209,10 @@ ibex_append_rows <- function(x, y) {
 ibex_distinct_rows <- function(x) dplyr::distinct(x)
 
 ibex_matching_rows <- function(x, y, join) {
-    ibex_distinct_rows(join(x, y, by = x$schema$names, na_matches = "na"))
+    levels <- unname(ibex_shared_levels(x, y))
+    out <- join(x, y, by = x$schema$names, na_matches = "na")
+    out$schema$levels <- levels
+    ibex_distinct_rows(out)
 }
 
 union_all.ibex_tbl <- function(x, y, ...) ibex_set_operation(x, y, "union_all", ibex_append_rows, ...)
@@ -216,7 +237,286 @@ symdiff.ibex_tbl <- function(x, y, ...) {
 
 setequal.ibex_tbl <- function(x, y, ...) ibex_set_operation(x, y, "setequal", NULL, ...)
 
+# ---- Rows by key -------------------------------------------------------------
+
+# `y` as rows for `x`: a table of its session, without groups, whose columns have
+# the types of those of `x`. dplyr casts them; here only integers change.
+ibex_rows_table <- function(x, y, verb, columns = y$schema$names) {
+    if (!inherits(y, "ibex_tbl")) {
+        if (!is.data.frame(y)) ibex_refuse_verb(verb, "requires two tables.")
+        y <- ibex_tbl(y, session = x$session)
+        columns <- columns %||% y$schema$names
+    }
+    ibex_assert_live(y)
+    y$fallback_policy <- "error"
+    y$groups <- character()
+    if (!identical(x$session, y$session)) ibex_refuse_verb(verb, "requires both tables in one Ibex session.")
+    if (!is.null(x$time_index) || !is.null(y$time_index)) ibex_refuse_verb(verb, "does not take a TimeFrame.")
+    if (!all(columns %in% y$schema$names) || !all(columns %in% x$schema$names)) {
+        ibex_refuse_verb(verb, "requires that `x` has the columns of `y`.")
+    }
+    for (name in columns) {
+        at <- match(name, x$schema$names)
+        from <- match(name, y$schema$names)
+        type <- x$schema$types[[at]]
+        if (type == "Float64" && y$schema$types[[from]] == "Int64") {
+            y <- ibex_set_private_field(y, name, ibex_call("Float64", list(list(kind = "column", name = name))), type)
+        } else if (type != y$schema$types[[from]] ||
+                   (type == "Timestamp" && !identical(x$schema$timezone[[at]], y$schema$timezone[[from]]))) {
+            ibex_refuse_verb(verb, "requires columns of the same types.")
+        }
+        if (x$schema$categorical[[at]]) {
+            own <- ibex_column_levels(x, name)
+            other <- ibex_column_levels(y, name)
+            if (is.null(own) || is.null(other) ||
+                !(identical(own, other) || (!ibex_is_ordered(own) && !ibex_is_ordered(other) && all(other %in% own)))) {
+                ibex_refuse_verb(verb, "requires factors in `y` that have no other levels than those in `x`.")
+            }
+            y$schema$levels[from] <- list(own)
+        }
+    }
+    y
+}
+
+# The keys of a rows_*() verb. dplyr takes the first column of `y`, and says so.
+ibex_rows_by <- function(by, y) {
+    if (!is.null(by) || !length(names(y))) return(by)
+    by <- names(y)[[1L]]
+    rlang::inform(paste0("Matching, by = \"", by, "\""), class = c("dplyr_message_matching_by", "dplyr_message"))
+    by
+}
+
+ibex_rows_verb <- function(x, y, by, verb, options, more, build) {
+    ibex_assert_live(x)
+    by <- ibex_rows_by(by, y)
+    ibex_with_fallback(x, verb, function() {
+        if (more) ibex_refuse_verb(verb, "supports neither `copy` nor `in_place`.")
+        if (!is.character(by) || !length(by) || !is.null(names(by)) || anyDuplicated(by) || !all(by %in% names(x))) {
+            ibex_refuse_verb(verb, "requires keys that both tables have.")
+        }
+        host <- if (is.data.frame(y)) y
+        # A group is no more than a column here, and may change.
+        groups <- x$groups
+        x$groups <- character()
+        out <- ibex_compose(x, function(x) build(x, by, host))
+        out$groups <- groups
+        out
+    }, function(local) {
+        right <- if (inherits(y, "ibex_tbl")) collect(y) else y
+        rlang::inject(getExportedValue("dplyr", verb)(local, right, by = by, !!!options))
+    })
+}
+
+# `x` with `change(old, new, found)` for each column that `y` holds beside the
+# keys. `unmatched = "error"` makes a promise of it, checked by the join.
+ibex_rows_changed <- function(x, y, by, host, unmatched, verb, change) {
+    y <- ibex_rows_table(x, y, verb)
+    if (!all(by %in% y$schema$names)) ibex_refuse_verb(verb, "requires keys that both tables have.")
+    if (!ibex_join_unique_right(y, by, if (all(by %in% names(host))) host, "equal")) {
+        ibex_refuse_verb(verb, "requires that no key in `y` repeats.")
+    }
+    columns <- x$schema$names
+    values <- setdiff(y$schema$names, by)
+    occupied <- c(ibex_plan_names(x), ibex_plan_names(y))
+    private <- setdiff(sprintf("__ibex_rows_%04d", seq_len(length(occupied) + length(values) + 1L)), occupied)
+    found <- private[[1L]]
+    new <- private[seq_along(values) + 1L]
+    if (length(values)) y <- dplyr::rename(y, !!!rlang::set_names(values, new))
+    y <- ibex_add_private_field(y, found, "true", "Bool")
+    x <- ibex_join_within(x, y, "left", by, unmatched)
+    fields <- Map(function(name, new) {
+        rlang::new_quosure(change(rlang::expr(.data[[!!name]]), rlang::expr(.data[[!!new]]),
+                                  rlang::expr(!is.na(.data[[!!found]]))), baseenv())
+    }, values, new)
+    if (length(fields)) x <- dplyr::mutate(x, !!!fields)
+    dplyr::select(x, tidyselect::all_of(columns))
+}
+
+ibex_rows_replace <- function(old, new, found) rlang::expr(dplyr::if_else(!!found, !!new, !!old))
+
+# The rows of `y` below those of `x`, with NA in the columns that `y` lacks.
+ibex_rows_added <- function(x, y, verb) {
+    y <- ibex_rows_table(x, y, verb)
+    absent <- setdiff(x$schema$names, y$schema$names)
+    for (name in absent) {
+        at <- match(name, x$schema$names)
+        type <- x$schema$types[[at]]
+        state <- ibex_state(y)
+        code <- if (type == "Categorical") {
+            ibex_call("__ibex_list_get", list(ibex_capture_series(state, as.vector(x$schema$levels[[at]])),
+                                              ibex_typed_null("Int64")))
+        } else {
+            ibex_typed_null(type)
+        }
+        y <- ibex_add_private_field(y, name, code, type, scalars = state$scalars, zone = x$schema$timezone[[at]])
+        if (type == "Categorical") y$schema$levels[[length(y$schema$names)]] <- x$schema$levels[[at]]
+    }
+    levels <- x$schema$levels
+    out <- ibex_append_rows(x, y)
+    out$schema$levels <- levels
+    out
+}
+
+ibex_typed_null <- function(type) {
+    value <- switch(type, Int64 = "0", Float64 = "0.0", Bool = "true", String = "\"\"", Date = "date\"1970-01-01\"",
+                    Timestamp = "timestamp\"1970-01-01T00:00:00\"",
+                    ibex_unsupported(paste("No missing value of type", type)))
+    ibex_fragment("(case { (cumsum(1) < 0) => ", value, ", else => null })")
+}
+
+rows_update.ibex_tbl <- function(x, y, by = NULL, ..., unmatched = c("error", "ignore"), copy = FALSE, in_place = FALSE) {
+    unmatched <- rlang::arg_match(unmatched)
+    ibex_rows_verb(x, y, by, "rows_update", list(..., unmatched = unmatched, copy = copy, in_place = in_place),
+                   ...length() || !isFALSE(copy) || !isFALSE(in_place), function(x, by, host) {
+        ibex_rows_changed(x, y, by, host, if (unmatched == "error") "error" else "drop", "rows_update", ibex_rows_replace)
+    })
+}
+
+rows_patch.ibex_tbl <- function(x, y, by = NULL, ..., unmatched = c("error", "ignore"), copy = FALSE, in_place = FALSE) {
+    unmatched <- rlang::arg_match(unmatched)
+    ibex_rows_verb(x, y, by, "rows_patch", list(..., unmatched = unmatched, copy = copy, in_place = in_place),
+                   ...length() || !isFALSE(copy) || !isFALSE(in_place), function(x, by, host) {
+        ibex_rows_changed(x, y, by, host, if (unmatched == "error") "error" else "drop", "rows_patch",
+                          function(old, new, found) rlang::expr(dplyr::if_else(!!found, dplyr::coalesce(!!old, !!new), !!old)))
+    })
+}
+
+rows_upsert.ibex_tbl <- function(x, y, by = NULL, ..., copy = FALSE, in_place = FALSE) {
+    ibex_rows_verb(x, y, by, "rows_upsert", list(..., copy = copy, in_place = in_place),
+                   ...length() || !isFALSE(copy) || !isFALSE(in_place), function(x, by, host) {
+        added <- dplyr::anti_join(ibex_rows_table(x, y, "rows_upsert"), x, by = by, na_matches = "na")
+        ibex_rows_added(ibex_rows_changed(x, y, by, host, "drop", "rows_upsert", ibex_rows_replace), added, "rows_upsert")
+    })
+}
+
+rows_insert.ibex_tbl <- function(x, y, by = NULL, ..., conflict = c("error", "ignore"), copy = FALSE, in_place = FALSE) {
+    conflict <- rlang::arg_match(conflict)
+    ibex_rows_verb(x, y, by, "rows_insert", list(..., conflict = conflict, copy = copy, in_place = in_place),
+                   ...length() || !isFALSE(copy) || !isFALSE(in_place), function(x, by, host) {
+        # Whether a key is in `x` already is known only when the plan runs.
+        if (conflict == "error") ibex_refuse_verb("rows_insert", "requires `conflict = \"ignore\"`.")
+        added <- dplyr::anti_join(ibex_rows_table(x, y, "rows_insert"), x, by = by, na_matches = "na")
+        ibex_rows_added(x, added, "rows_insert")
+    })
+}
+
+rows_append.ibex_tbl <- function(x, y, ..., copy = FALSE, in_place = FALSE) {
+    replay <- function(local) {
+        dplyr::rows_append(local, if (inherits(y, "ibex_tbl")) collect(y) else y, ..., copy = copy, in_place = in_place)
+    }
+    ibex_with_fallback(x, "rows_append", function() {
+        if (...length() || !isFALSE(copy) || !isFALSE(in_place)) {
+            ibex_refuse_verb("rows_append", "supports neither `copy` nor `in_place`.")
+        }
+        ibex_compose(x, function(x) ibex_rows_added(x, y, "rows_append"))
+    }, replay)
+}
+
+rows_delete.ibex_tbl <- function(x, y, by = NULL, ..., unmatched = c("error", "ignore"), copy = FALSE, in_place = FALSE) {
+    unmatched <- rlang::arg_match(unmatched)
+    ibex_rows_verb(x, y, by, "rows_delete", list(..., unmatched = unmatched, copy = copy, in_place = in_place),
+                   ...length() || !isFALSE(copy) || !isFALSE(in_place), function(x, by, host) {
+        if (!all(by %in% names(y))) ibex_refuse_verb("rows_delete", "requires keys that both tables have.")
+        extra <- setdiff(names(y), by)
+        keys <- ibex_rows_table(x, y, "rows_delete", by)
+        keys <- dplyr::distinct(dplyr::select(keys, tidyselect::all_of(by)))
+        if (length(extra)) {
+            rlang::inform(paste0("Ignoring extra `y` columns: ", paste(extra, collapse = ", ")),
+                          class = c("dplyr_message_delete_extra_cols", "dplyr_message"))
+        }
+        if (unmatched == "ignore") return(dplyr::anti_join(x, keys, by = by, na_matches = "na"))
+        found <- setdiff(sprintf("__ibex_rows_%04d", 1:1000), c(ibex_plan_names(x), ibex_plan_names(keys)))[[1L]]
+        keys <- ibex_add_private_field(keys, found, "true", "Bool")
+        out <- ibex_join_within(x, keys, "left", by, "error")
+        out <- dplyr::filter(out, is.na(.data[[!!found]]))
+        ibex_without_column(out, found)
+    })
+}
+
 # ---- tidyr -------------------------------------------------------------------
+
+# The combinations of the values in `dots`, as tidyr's expand() has them, with
+# the first changing slowest. Text is in the order of arrange(), where tidyr
+# follows the language of the session.
+ibex_expand_values <- function(data, dots, verb) {
+    if (length(data$groups)) ibex_refuse_verb(verb, "does not take a grouped table.")
+    if (!is.null(data$time_index)) ibex_refuse_verb(verb, "does not take a TimeFrame.")
+    if (!length(dots)) ibex_refuse_verb(verb, "requires columns.")
+    column <- function(expr) {
+        name <- if (is.symbol(expr)) as.character(expr) else {
+            if (is.call(expr) && length(expr) == 3L && identical(expr[[2L]], quote(.data)) &&
+                (identical(expr[[1L]], quote(`$`)) || identical(expr[[1L]], quote(`[[`)))) as.character(expr[[3L]])
+        }
+        if (!is.null(name) && name %in% data$schema$names) name
+    }
+    taken <- character()
+    tables <- lapply(seq_along(dots), function(k) {
+        expr <- rlang::quo_get_expr(dots[[k]])
+        env <- rlang::quo_get_env(dots[[k]])
+        given <- names(dots)[[k]]
+        name <- column(expr)
+        nested <- is.call(expr) && identical(tryCatch(eval(expr[[1L]], env), error = function(e) NULL), tidyr::nesting)
+        out <- if (nested) {
+            inner <- as.list(expr)[-1L]
+            names <- lapply(inner, column)
+            if (nzchar(given) || !length(inner) || any(nzchar(names(inner) %||% "")) ||
+                any(vapply(names, is.null, logical(1))) || anyDuplicated(names)) {
+                ibex_refuse_verb(verb, "supports nesting() of columns only.")
+            }
+            names <- unlist(names)
+            unique <- dplyr::distinct(dplyr::select(data, tidyselect::all_of(names)))
+            dplyr::arrange(unique, !!!rlang::syms(names))
+        } else if (!is.null(name)) {
+            if (name %in% taken) ibex_refuse_verb(verb, "does not support a column that replaces another.")
+            ibex_sorted_values(data, name, if (nzchar(given)) given else name)
+        } else {
+            value <- ibex_constant_value(expr, env, data, ibex_state(data))
+            if (!nzchar(given) || !is.atomic(value) || !length(value) || !is.null(dim(value))) {
+                ibex_refuse_verb(verb, "requires columns, or constant values with a name.")
+            }
+            ibex_tbl(tidyr::crossing(!!given := value), session = data$session, fallback = "error")
+        }
+        new <- out$schema$names
+        if (any(new %in% taken)) ibex_refuse_verb(verb, "requires each name once.")
+        taken <<- c(taken, new)
+        out
+    })
+    Reduce(function(x, y) dplyr::cross_join(x, y), tables)
+}
+
+# The values of a column in order. A factor has all of its levels, used or not.
+ibex_sorted_values <- function(data, name, as) {
+    x <- dplyr::select(data, !!as := tidyselect::all_of(name))
+    levels <- ibex_column_levels(x, as)
+    if (x$schema$categorical[[1L]] && is.null(levels)) ibex_unsupported("The levels of a factor are not known.")
+    if (is.null(levels)) return(dplyr::arrange(dplyr::distinct(x), !!rlang::sym(as)))
+    all <- factor(as.vector(levels), as.vector(levels), ordered = ibex_is_ordered(levels))
+    all <- ibex_tbl(tibble::tibble(!!as := all), session = data$session, fallback = "error")
+    ibex_append_rows(all, dplyr::distinct(dplyr::filter(x, is.na(.data[[!!as]]))))
+}
+
+expand.ibex_tbl <- function(data, ..., .name_repair = "check_unique") {
+    dots <- rlang::enquos(...)
+    ibex_with_fallback(data, "expand", function() {
+        if (!identical(.name_repair, "check_unique")) ibex_refuse_verb("expand", "does not support `.name_repair`.")
+        ibex_compose(data, function(x) ibex_expand_values(x, dots, "expand"))
+    }, function(local) tidyr::expand(local, !!!dots, .name_repair = .name_repair))
+}
+
+complete.ibex_tbl <- function(data, ..., fill = list(), explicit = TRUE) {
+    dots <- rlang::enquos(...)
+    ibex_with_fallback(data, "complete", function() {
+        if (!isTRUE(explicit)) ibex_refuse_verb("complete", "requires `explicit = TRUE`.")
+        ibex_compose(data, function(x) {
+            all <- ibex_expand_values(x, dots, "complete")
+            by <- all$schema$names
+            if (!all(by %in% x$schema$names)) ibex_refuse_verb("complete", "requires names of columns.")
+            # The combinations are distinct, so this is their order.
+            out <- ibex_join_within(all, x, "full", by)
+            if (length(fill)) tidyr::replace_na(out, fill) else out
+        })
+    }, function(local) tidyr::complete(local, !!!dots, fill = fill, explicit = explicit))
+}
 
 drop_na.ibex_tbl <- function(data, ...) {
     dots <- rlang::enquos(...)
@@ -394,16 +694,6 @@ ibex_local_verb <- function(package, verb, data, ...) {
     )
 }
 
-ibex_local_rows_verb <- function(verb, ...) {
-    rlang::new_function(
-        rlang::pairlist2(x = , y = , ... = ),
-        rlang::expr(ibex_run_locally(x, !!verb, function(local) {
-            getExportedValue("dplyr", !!verb)(local, if (inherits(y, "ibex_tbl")) collect(y) else y, ...)
-        })),
-        env = topenv()
-    )
-}
-
 slice_sample.ibex_tbl <- ibex_local_verb("dplyr", "slice_sample", ".data")
 sample_n.ibex_tbl <- ibex_local_verb("dplyr", "sample_n", "tbl")
 sample_frac.ibex_tbl <- ibex_local_verb("dplyr", "sample_frac", "tbl")
@@ -418,12 +708,6 @@ group_indices.ibex_tbl <- ibex_local_verb("dplyr", "group_indices", ".data")
 group_size.ibex_tbl <- ibex_local_verb("dplyr", "group_size", "x")
 n_groups.ibex_tbl <- ibex_local_verb("dplyr", "n_groups", "x")
 
-rows_insert.ibex_tbl <- ibex_local_rows_verb("rows_insert")
-rows_append.ibex_tbl <- ibex_local_rows_verb("rows_append")
-rows_update.ibex_tbl <- ibex_local_rows_verb("rows_update")
-rows_patch.ibex_tbl <- ibex_local_rows_verb("rows_patch")
-rows_upsert.ibex_tbl <- ibex_local_rows_verb("rows_upsert")
-rows_delete.ibex_tbl <- ibex_local_rows_verb("rows_delete")
 
 pivot_wider.ibex_tbl <- ibex_local_verb("tidyr", "pivot_wider", "data")
 gather.ibex_tbl <- ibex_local_verb("tidyr", "gather", "data")
@@ -431,6 +715,4 @@ spread.ibex_tbl <- ibex_local_verb("tidyr", "spread", "data")
 separate.ibex_tbl <- ibex_local_verb("tidyr", "separate", "data")
 separate_rows.ibex_tbl <- ibex_local_verb("tidyr", "separate_rows", "data")
 extract.ibex_tbl <- ibex_local_verb("tidyr", "extract", "data")
-complete.ibex_tbl <- ibex_local_verb("tidyr", "complete", "data")
-expand.ibex_tbl <- ibex_local_verb("tidyr", "expand", "data")
 uncount.ibex_tbl <- ibex_local_verb("tidyr", "uncount", "data")

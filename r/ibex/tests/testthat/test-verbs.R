@@ -150,13 +150,15 @@ test_that("set operations are native for columns of the same types", {
         function(t) dplyr::filter(dplyr::union_all(twice(t), dplyr::filter(twice(t), i > !!1L)), i < !!4L)
     ))
     expect_verbs(list(
-        function(t) dplyr::union_all(no_factor(t), no_factor(t)),
-        function(t) dplyr::union(no_factor(t), no_factor(t))
+        function(t) dplyr::union_all(t, t),
+        function(t) dplyr::union(t, t),
+        function(t) dplyr::intersect(t, dplyr::filter(t, id > 2)),
+        function(t) dplyr::setdiff(dplyr::select(t, x, f), dplyr::select(dplyr::filter(t, x > 1), f, x)),
+        function(t) dplyr::union(dplyr::select(t, f), dplyr::mutate(dplyr::select(t, f), f = factor(f, c("v", "q"))))
     ))
     expect_verbs(list(
-        function(t) dplyr::union_all(t, t),
         function(t) dplyr::union_all(dplyr::select(t, a = i), dplyr::select(t, a = y)),
-        function(t) dplyr::intersect(dplyr::select(t, x), dplyr::select(t, x))
+        function(t) dplyr::union_all(dplyr::select(t, a = f), dplyr::select(t, a = s))
     ), native = FALSE)
     # A local table on the right joins the session.
     input <- verbs_input()[c("g", "i")]
@@ -171,6 +173,36 @@ test_that("set operations are native for columns of the same types", {
     expect_error(dplyr::collect(dplyr::union_all(ibex_tbl(input, fallback = "error"), broken)), "one-to-one|at most")
 })
 
+test_that("rows are changed by key natively", {
+    patch <- tibble::tibble(id = 2:3, y = c(20, NA), f = factor(c(NA, "v")))
+    more <- tibble::tibble(id = c(20L, 3L), y = 1:2)
+    expect_verbs(list(
+        function(t) dplyr::rows_update(t, patch, by = "id"),
+        function(t) dplyr::rows_update(t, more, by = "id", unmatched = "ignore"),
+        function(t) dplyr::rows_update(t, tibble::tibble(g = c("a", NA), x = 0, p = as.POSIXct(NA, tz = "America/New_York")), by = "g"),
+        function(t) dplyr::rows_update(dplyr::group_by(t, g), tibble::tibble(id = 1L, g = "new"), by = "id"),
+        function(t) dplyr::rows_patch(t, tibble::tibble(id = 1:3, x = 9, s = "z"), by = "id"),
+        function(t) dplyr::rows_upsert(t, more, by = "id"),
+        function(t) dplyr::rows_insert(t, more, by = "id", conflict = "ignore"),
+        function(t) dplyr::rows_append(t, patch),
+        function(t) dplyr::rows_append(t, t),
+        function(t) dplyr::rows_delete(t, patch["id"], by = "id"),
+        function(t) dplyr::rows_delete(t, more["id"], by = "id", unmatched = "ignore"),
+        # A decimal key, which finds NaN and NA.
+        function(t) dplyr::rows_update(t, tibble::tibble(x = c(NaN, NA, 2), s = c("nan", "na", "two")), by = "x")
+    ))
+    lazy <- ibex_tbl(verbs_input(), fallback = "error")
+    expect_message(updated <- dplyr::rows_update(lazy, patch), 'Matching, by = "id"')
+    expect_equal(comparable(dplyr::collect(updated)), comparable(dplyr::rows_update(verbs_input(), patch, by = "id")))
+    expect_message(dplyr::rows_delete(lazy, patch, by = "id"), "Ignoring extra `y` columns: y, f")
+    expect_error(dplyr::collect(dplyr::rows_update(lazy, more, by = "id")), "must be matched|must have a match")
+    expect_error(dplyr::collect(dplyr::rows_delete(lazy, more["id"], by = "id")), "must be matched|must have a match")
+    # A key that repeats is for dplyr to refuse.
+    twice <- tibble::tibble(id = c(1L, 1L), y = 1)
+    expect_error(dplyr::rows_update(lazy, twice, by = "id"), class = "ibex_translation_error")
+    expect_error(suppressWarnings(dplyr::rows_update(ibex_tbl(verbs_input()), twice, by = "id")), "unique")
+})
+
 test_that("other verbs run in local dplyr under each fallback policy", {
     patch <- tibble::tibble(id = 2:3, y = c(20, 30))
     expect_verbs(list(
@@ -179,11 +211,6 @@ test_that("other verbs run in local dplyr under each fallback policy", {
         function(t) dplyr::do(dplyr::group_by(t, g), head(., 1)),
         function(t) dplyr::ungroup(dplyr::mutate(dplyr::rowwise(t), z = max(c(id, i)))),
         function(t) dplyr::group_keys(dplyr::group_by(t, g)),
-        function(t) dplyr::rows_update(t, patch, by = "id"),
-        function(t) dplyr::rows_patch(t, patch, by = "id"),
-        function(t) dplyr::rows_upsert(t, patch, by = "id"),
-        function(t) dplyr::rows_delete(t, patch["id"], by = "id"),
-        function(t) dplyr::rows_append(t, patch),
         function(t) dplyr::rows_insert(t, tibble::tibble(id = 20L), by = "id")
     ), native = FALSE)
     lazy <- ibex_tbl(verbs_input(), fallback = "collect")
@@ -242,10 +269,23 @@ test_that("tidyr verbs are native for the common forms", {
         function(t) tidyr::pivot_longer(t, c(x, y), names_prefix = "x"),
         function(t) tidyr::pivot_wider(dplyr::select(t, id, b, y), names_from = b, values_from = y),
         function(t) tidyr::separate(t, d, c("year", "month", "day")),
-        function(t) tidyr::complete(t, id, b),
-        function(t) tidyr::expand(t, g, b),
+        function(t) tidyr::complete(t, id = tidyr::full_seq(id, 1)),
+        function(t) tidyr::complete(dplyr::group_by(t, g), id),
+        function(t) tidyr::complete(t, b, fill = list(x = 0), explicit = FALSE),
+        function(t) tidyr::expand(t, g, half = id / 2),
         function(t) tidyr::uncount(t, id)
     ), native = FALSE)
+    expect_verbs(list(
+        function(t) tidyr::expand(t, f),
+        function(t) tidyr::expand(t, g, b),
+        function(t) tidyr::expand(t, x, f),
+        function(t) tidyr::expand(t, tidyr::nesting(g, f), n = c(3L, 1L, 1L)),
+        function(t) tidyr::expand(t, day = d, s),
+        function(t) tidyr::complete(t, id, b),
+        function(t) tidyr::complete(t, f, x, fill = list(i = 0L, s = "none")),
+        function(t) tidyr::complete(t, id = 5:12, fill = list(y = 0)),
+        function(t) tidyr::complete(t, tidyr::nesting(id, g), f)
+    ))
     grouped_fill <- tryCatch(tidyr::fill(verbs_input(), x, .by = g), error = function(e) NULL)
     if (!is.null(grouped_fill)) expect_verbs(list(function(t) tidyr::fill(t, x, i, .by = g)))
 })

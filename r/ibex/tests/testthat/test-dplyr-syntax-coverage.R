@@ -385,12 +385,11 @@ test_that("new mutating join shapes keep unsupported coercion and suffixes at th
     expect_no_warning(observed <- run(ibex_tbl(left, fallback = "collect")))
     expect_identical(observed, run(left))
 
-    expect_error(
-        dplyr::inner_join(ibex_tbl(tibble::tibble(k = 1L), fallback = "error"),
-                          tibble::tibble(k = 1), by = dplyr::join_by(k),
-                          na_matches = "never", relationship = "many-to-many"),
-        class = "ibex_translation_error"
-    )
+    # An integer key and a decimal one give a decimal key.
+    run <- function(x) dplyr::inner_join(x, tibble::tibble(k = c(1, 2.5)), by = dplyr::join_by(k),
+                                         na_matches = "never", relationship = "many-to-many")
+    expect_identical(dplyr::collect(run(ibex_tbl(tibble::tibble(k = 1:2), fallback = "error"))),
+                     run(tibble::tibble(k = 1:2)))
 })
 
 test_that("an ordered full join drops the TimeFrame index when right-only rows pad it", {
@@ -808,9 +807,10 @@ test_that("indexed closest uses private timestamps for integer ordering keys", {
 })
 
 test_that("set operations compare rows under each fallback policy", {
-    # Factors keep them out of Ibex.
+    # Ordered factors of different levels keep them out of Ibex, and dplyr
+    # combines a factor with text.
     left <- tibble::tibble(g = factor(c("b", "a", "b", NA)), x = c(1, 2, 1, 3))
-    right <- tibble::tibble(x = c(2, 9), g = factor(c("a", "c")))
+    right <- tibble::tibble(x = c(2, 9), g = c("a", "c"))
     for (verb in c("union", "union_all", "intersect", "setdiff", "symdiff", "setequal")) {
         run <- getExportedValue("dplyr", verb)
         source <- function(data, policy) dplyr::filter(ibex_tbl(data, fallback = policy), x > 0)

@@ -2385,7 +2385,8 @@ auto build_operator_impl(const ir::Node& node, const TableRegistry& registry,
 
     // No TopK / Head / Tail branch: each is a migrated plan built at the seam
     // above (`build_physical_topk` / `build_physical_head` / `build_physical_tail`).
-    // TopK stays a serial bounded-heap select (O(n log k)); Tail materializes
+    // TopK is a bounded-heap select, or a sort of row numbers for many
+    // rows; Tail materializes
     // and calls `tail_table`; the plan just records that they are breakers.
 
     // Every other node kind is a materialized-call fallback: not migrated by

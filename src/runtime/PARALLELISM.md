@@ -419,7 +419,8 @@ knob. `ChunkedOrderOperator` just buffers and calls `order_table`.
 
 **TopK / Head / Tail / FilterHead / FilterTail** — plan-built breaker
 operators with no plan-level fan-out point; `explain` shows them serial. TopK
-(`ChunkedOrderedLimitOperator`) is a one-pass bounded heap, O(n·log k), not a
+(`ChunkedOrderedLimitOperator`) is a one-pass bounded heap, O(n·log k), or from
+4096 rows on a sort of row numbers (`kBulkMinCount`), not a
 sort. Inside it, an ungrouped top-k still fans out behind
 `group_barrier_worker_count`: a chunk of at least `parallel_min_rows` rows is
 split into per-worker row ranges, and smaller chunks (a morsel pipeline's) are

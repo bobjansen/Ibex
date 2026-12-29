@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 numbers <- tibble::tibble(
     x = c(1.25, -2.5, 0.15, NaN, NA, Inf, -Inf, 0, 1e10),
     y = c(2, 0, NA, 1, 0, 3, 0.5, -1, 2.5),

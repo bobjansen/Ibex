@@ -2244,7 +2244,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         if (!is.symbol(root) || !as.character(root) %in% c(".data", ".env")) ibex_unsupported("Only `.data` and `.env` pronouns are translated.", expr)
         key <- if (operator == "$") as.character(expr[[3]]) else tryCatch(rlang::eval_bare(expr[[3]], quo_env), error = function(e) NULL)
         if (!is.character(key) || length(key) != 1L) ibex_unsupported("Pronoun subscripts must resolve to one string.", expr)
-        if (as.character(root) == ".data") return(ibex_column_expr(key, x, state))
+        if (as.character(root) == ".data") {
+            result <- ibex_column_expr(key, x, state)
+            if (inside_aggregate) result$refs <- character()
+            return(result)
+        }
         value <- tryCatch(rlang::env_get(quo_env, key, inherit = TRUE), error = function(e) e)
         if (inherits(value, "error")) ibex_unsupported(paste0("Unknown `.env` value `", key, "`."), expr)
         return(ibex_capture_scalar(state, value, expr))

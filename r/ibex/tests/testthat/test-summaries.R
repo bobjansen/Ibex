@@ -95,3 +95,17 @@ test_that("prod(), mad() and cur_group_id() are native", {
     expect_equal(each(ibex_tbl(groups, fallback = "error")), each(groups))
     expect_error(dplyr::summarise(ibex_tbl(groups, fallback = "error"), a = mad(y, center = 0)), class = "ibex_translation_error")
 })
+
+test_that("a summary reads a column by the .data pronoun", {
+    input <- tibble::tibble(g = c("a", "a", "b"), q = c(1, 2, -1), b = c(TRUE, NA, FALSE))
+    name <- "q"
+    run <- function(t) {
+        dplyr::summarise(t, total = sum(.data$q), more = max(.data[[name]] * 2), high = sum(.data$q > 0),
+                         share = mean(.data$q > 0), known = sum(.data$b, na.rm = TRUE), .by = g)
+    }
+    actual <- dplyr::arrange(dplyr::collect(run(ibex_tbl(input, fallback = "error"))), g)
+    expect_equal(actual, run(input))
+    # Outside an aggregate it is still no summary.
+    expect_error(dplyr::summarise(ibex_tbl(input, fallback = "error"), a = sum(q) + .data$q),
+                 class = "ibex_translation_error")
+})

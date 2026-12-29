@@ -747,9 +747,10 @@ pivot_wider.ibex_tbl <- function(data, ..., id_cols = NULL, names_from = name, n
             x <- dplyr::select(x, tidyselect::all_of(c(ids, from, values)))
             # The names are in the data, so this asks for them at once. With them
             # comes whether a cell has several values: tidyr makes a list of those.
-            cells <- dplyr::summarise(dplyr::group_by(x, dplyr::pick(tidyselect::all_of(c(ids, from)))), n = dplyr::n(),
-                                      .groups = "drop")
-            if (isTRUE(collect(dplyr::summarise(cells, several = any(n > 1L)))$several)) {
+            size <- ibex_private_name(x)
+            cells <- dplyr::summarise(dplyr::group_by(x, dplyr::pick(tidyselect::all_of(c(ids, from)))),
+                                      !!size := dplyr::n(), .groups = "drop")
+            if (isTRUE(collect(dplyr::summarise(cells, several = any(.data[[!!size]] > 1L)))$several)) {
                 refuse("requires one value for each row and name.")
             }
             keys <- collect(dplyr::distinct(x, dplyr::pick(tidyselect::all_of(from))))

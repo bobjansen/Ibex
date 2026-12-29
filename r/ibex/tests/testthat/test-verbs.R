@@ -445,6 +445,46 @@ test_that("separate and extract split text as tidyr does", {
     refused(tidyr::separate(marked, s, c("x", "y"), sep = "[-]"))
 })
 
+test_that("uncount and separate_rows repeat rows in order", {
+    input <- tibble::tibble(
+        id = 1:6, a = c("x,y", "z", NA, "", "p;q,r", "\u00e9,\u00fc"), b = c("1,2", "3", "4", "5", "7,8,9", "6"),
+        n = c(2, 0, 1, 3, 1, 2), f = factor(c("k,l", "m", NA, "k,l", "m", "m")), g = rep(c("u", "v"), 3)
+    )
+    expect_verbs(input = input, list(
+        function(t) tidyr::uncount(t, n),
+        function(t) tidyr::uncount(t, n, .id = "n"),
+        function(t) tidyr::uncount(t, n, .remove = FALSE, .id = "copy"),
+        function(t) tidyr::uncount(t, 2L),
+        function(t) tidyr::uncount(t, 0),
+        function(t) tidyr::uncount(t, n + 1),
+        function(t) tidyr::uncount(dplyr::group_by(t, g), dplyr::n()),
+        function(t) tidyr::uncount(tidyr::uncount(t, n, .id = "one"), one, .id = "two"),
+        function(t) tidyr::separate_rows(t, a),
+        function(t) tidyr::separate_rows(t, b, sep = ","),
+        function(t) tidyr::separate_rows(t, f),
+        # A text of one piece stands beside each piece of the other.
+        function(t) tidyr::separate_rows(t, a, b),
+        function(t) tidyr::separate_rows(t, b, a, sep = "[,;]"),
+        function(t) tidyr::separate_rows(dplyr::group_by(t, g, a), a),
+        function(t) tidyr::separate_rows(t)
+    ))
+    lazy <- ibex_tbl(input, fallback = "error")
+    refused <- function(query) expect_error(query, class = "ibex_translation_error")
+    refused(tidyr::uncount(lazy, -1))
+    refused(tidyr::uncount(lazy, n / 2))
+    refused(tidyr::uncount(lazy, nchar(a)))
+    refused(tidyr::uncount(lazy, n, .id = "a"))
+    refused(tidyr::uncount(dplyr::group_by(lazy, n), n))
+    refused(tidyr::separate_rows(lazy, n))
+    uneven <- tibble::tibble(a = "x,y", b = "1,2,3")
+    refused(tidyr::separate_rows(ibex_tbl(uneven, fallback = "error"), a, b))
+    expect_error(tidyr::separate_rows(ibex_tbl(uneven, fallback = "collect"), a, b), "recycle")
+    refused(tidyr::separate_rows(ibex_tbl(tibble::tibble(a = "x\u001fy"), fallback = "error"), a))
+    # Of no rows, tidyr forgets the types.
+    none <- dplyr::collect(tidyr::separate_rows(dplyr::filter(lazy, id > 9), a, b))
+    expect_identical(dim(none), c(0L, 6L))
+})
+
 test_that("other verbs run in local dplyr under each fallback policy", {
     patch <- tibble::tibble(id = 2:3, y = c(20, 30))
     expect_verbs(list(
@@ -510,7 +550,7 @@ test_that("tidyr verbs are native for the common forms", {
         function(t) tidyr::complete(t, b, fill = list(x = 0), explicit = FALSE),
         function(t) tidyr::expand(t, id / 2),
         function(t) tidyr::expand(t, n = 1:2, m = n + 1),
-        function(t) tidyr::uncount(t, id)
+        function(t) tidyr::separate_rows(t, s, convert = TRUE)
     ), native = FALSE)
     expect_verbs(list(
         function(t) tidyr::expand(t, f),

@@ -3783,9 +3783,21 @@ ibex_tally_quosure <- function(wt) {
 
 tally.ibex_tbl <- function(x, wt = NULL, sort = FALSE, name = NULL) {
     wt <- rlang::enquo(wt)
-    output <- name %||% "n"
-    if (output %in% x$schema$names) {
-        while (output %in% x$schema$names) output <- paste0(output, "n")
+    output <- name
+    if (is.null(output)) {
+        # Of the columns only the groups stay, so only those can be in the way.
+        output <- "n"
+        while (output %in% x$groups) output <- paste0(output, "n")
+        if (output != "n") {
+            rlang::inform(c(sprintf("Storing counts in `%s`, as `n` already present in input", output),
+                            i = 'Use `name = "new_name"` to pick a new name.'))
+        }
+    } else if (!rlang::is_string(output) || !nzchar(output)) {
+        rlang::abort("`name` must be a non-empty string.")
+    } else if (output %in% x$groups) {
+        return(ibex_with_fallback(x, "tally", function() {
+            ibex_unsupported("Native tally() cannot overwrite a grouping column.")
+        }, function(local) dplyr::tally(local, wt = !!wt, sort = sort, name = output)))
     }
     dots <- stats::setNames(list(ibex_tally_quosure(wt)), output)
     # tally() follows summarise()'s default grouping contract: each tally
@@ -3805,8 +3817,11 @@ count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL, .drop =
     original_groups <- x$groups
     grouped <- rlang::inject(group_by(x, !!!dots, .add = TRUE, .drop = .drop))
     result <- tally(grouped, wt = {{ wt }}, sort = sort, name = name)
-    if (inherits(result, "ibex_tbl")) result$groups <- original_groups
-    result
+    if (inherits(result, "ibex_tbl")) {
+        result$groups <- original_groups
+        return(result)
+    }
+    dplyr::group_by(result, !!!rlang::syms(original_groups))
 }
 
 add_count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL,

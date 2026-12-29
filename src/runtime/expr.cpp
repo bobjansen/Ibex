@@ -4593,6 +4593,31 @@ auto text_call_kernel(const ir::CallExpr& call, const Table& input, RowRange ran
                  [&](std::size_t at) { return (*function)((*texts)[at], scratch); });
 }
 
+// `f` on each of the `n` rows from `offset` that has a value; the others hold a
+// zero. A function, for clang 18 crashes on the same loop in a generic lambda.
+template <typename T, typename Out, typename F>
+auto map_present(const Column<T>& values, std::size_t offset, std::size_t n,
+                 const ValidityBitmap* valid, Column<Out>& out, const F& f)
+    -> std::expected<void, std::string> {
+    out.resize(n);
+    for (std::size_t row = 0; row < n; ++row) {
+        const std::size_t at = offset + row;
+        if (valid != nullptr && !(*valid)[at]) {
+            continue;
+        }
+        const auto value = f(values[at]);
+        if constexpr (requires { value.error(); }) {
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            out[row] = *value;
+        } else {
+            out[row] = value;
+        }
+    }
+    return {};
+}
+
 /// The calendar functions over a Date or Timestamp column, with a literal for the
 /// unit, format or zone, which is read once. nullopt leaves the call to the
 /// per-row path.
@@ -4655,25 +4680,10 @@ auto calendar_call_kernel(CalendarFunction fn, const ir::CallExpr& call, const T
         return ComputedColumn{.column = ColumnValue{std::move(column)},
                               .validity = Nullness::fresh(std::move(validity))};
     };
-    // `f` on every row that has a value; the others hold a zero.
-    const auto map = [&]<typename T, typename Out>(
-                         const Column<T>& values, Column<Out> out,
-                         auto f) -> std::expected<ComputedColumn, std::string> {
-        out.resize(n);
-        for (std::size_t row = 0; row < n; ++row) {
-            const std::size_t at = source->offset + row;
-            if (valid != nullptr && !(*valid)[at]) {
-                continue;
-            }
-            const auto value = f(values[at]);
-            if constexpr (requires { value.error(); }) {
-                if (!value) {
-                    return std::unexpected(prefix + value.error());
-                }
-                out[row] = *value;
-            } else {
-                out[row] = value;
-            }
+    const auto map = [&](const auto& values, auto out,
+                         const auto& f) -> std::expected<ComputedColumn, std::string> {
+        if (auto mapped = map_present(values, source->offset, n, valid, out, f); !mapped) {
+            return std::unexpected(prefix + mapped.error());
         }
         return done(std::move(out));
     };

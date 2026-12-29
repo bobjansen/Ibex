@@ -47,7 +47,7 @@
         <a href="./polars.html">For Polars</a>
         <a href="./polars-engine.html">Polars engine</a>
         <a href="./notebook-details.html">Python notebooks</a>
-        <a href="./integrations.html#r">R</a>
+        <a href="./r.html">R</a>
         <a href="./notebooks.html">C++ / native compilation</a>
         <a href="./advanced.html">Streams and advanced workflows</a>
         <a href="./benchmarks.html">Benchmarks</a>
@@ -75,6 +75,7 @@
           <a class="card example-card" href="./io.html"><h3>I/O guide</h3><p>CSV, JSON, Parquet, SQLite/ADBC, Kafka, and schema hints.</p></a>
           <a class="card example-card" href="./connections.html"><h3>Connections guide</h3><p>Reusable database connections: open once, query many times, pass them to functions, close.</p></a>
           <a class="card example-card" href="./polars-engine.html"><h3>Polars engine</h3><p>Run unchanged Polars lazy queries on Ibex with <code>collect(engine=IbexEngine())</code>.</p></a>
+          <a class="card example-card" href="./r.html"><h3>Ibex for R</h3><p>Install the R package, run dplyr pipelines on Ibex, and read Parquet and CSV files.</p></a>
           <a class="card example-card" href="./notebooks.html"><h3>Notebook integration</h3><p>Use Ibex from Python, R, and native application workflows.</p></a>
           <a class="card example-card" href="./notebook-details.html"><h3>Notebook examples</h3><p>Detailed Python and R notebook sessions, bindings, and persistent state.</p></a>
           <a class="card example-card" href="./advanced.html"><h3>Advanced workflows</h3><p>Compilation, streams, producer queues, and model specifications.</p></a>
@@ -83,7 +84,7 @@
         </div>
       </section>
 
-      <section id="installation"><h2>Installation</h2><p>Download a release or build Ibex from source. The <a href="./getting-started.html#install">installation guide</a> includes both paths.</p></section>
+      <section id="installation"><h2>Installation</h2><p>Download a release or build Ibex from source. The <a href="./getting-started.html#install">installation guide</a> includes both paths. The <a href="./r.html#install">R package</a> and the <a href="./polars.html#install">Polars engine</a> install separately.</p></section>
       <section id="quickstart"><h2>Quickstart</h2><p>Read a table, transform it, and print a result in the <a href="./getting-started.html">first pipeline guide</a>.</p></section>
       <section id="repl"><h2>REPL</h2><p>Use the REPL to inspect tables, run expressions, and load scripts. See the <a href="./getting-started.html#inspect">REPL walkthrough</a>.</p></section>
 
@@ -96,7 +97,7 @@
       <section id="joins"><h3>Joins, reshaping, aggregation, and windows</h3><p>The <a href="./language.html">language guide</a> covers joins, binding, reshaping, grouped operations, and TimeFrames.</p></section>
 
       <section id="python"><h2>Integration</h2><h3>Python</h3><p>Use Ibex from notebook workflows while keeping tables and scalar bindings typed. See the <a href="./notebooks.html#python">notebook integration guide</a> and <a href="./notebook-details.html">detailed notebook examples</a>.</p></section>
-      <section id="r"><h3>R</h3><p>The R package offers a lazy dplyr backend with an explicit fallback boundary. See the <a href="./integrations.html#r">R integration guide</a>.</p></section>
+      <section id="r"><h3>R</h3><p>The <code>ibex</code> R package runs dplyr pipelines and Ibex source. The <a href="./r.html">R guide</a> starts with its installation.</p></section>
       <section id="native"><h3>C++ / native compilation</h3><p>Compile an Ibex program to C++23 for native deployment, or connect a custom source through an extern function. See the <a href="./notebooks.html">integration guide</a>.</p></section>
       <section id="advanced"><h3>Streams and advanced workflows</h3><p>Continuous pipelines, producer queues, native compilation, and model specifications are covered in the <a href="./advanced.html">advanced workflows guide</a>.</p></section>
       <section id="cli"><h2>Tooling</h2><h3>CLI</h3><p>Run scripts or start the interactive REPL with the <code>ibex</code> executable.</p></section>

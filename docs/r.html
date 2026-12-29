@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ibex | Ibex for R</title>
+  <meta name="description" content="Install the ibex R package and run dplyr pipelines, Parquet and CSV files, time series, and Ibex source from R." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./code-copy.js" defer></script>
+</head>
+<body>
+<main class="page">
+  <nav class="nav">
+    <a class="nav-logo" href="./index.html">Ibex</a>
+    <div class="nav-links">
+      <a class="nav-link active" href="./docs.html">Docs</a>
+      <a class="nav-link" href="./examples.html">Examples</a>
+      <a class="nav-link" href="./playground.html">Playground</a>
+      <a class="nav-link" href="./reference.html">Reference</a>
+      <a class="nav-link" href="./blog/index.html">Blog</a>
+      <a class="nav-link" href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">GitHub &#8599;</a>
+    </div>
+  </nav>
+
+  <section class="hero">
+    <img class="hero-logo" src="./Ibex.png" alt="Ibex logo" />
+    <p class="eyebrow">Ibex for R</p>
+    <h1>Run dplyr pipelines on Ibex</h1>
+    <p class="lead">
+      The <code>ibex</code> package gives dplyr a lazy table that Ibex executes.
+      Write the verbs you know, call <code>collect()</code>, and get a tibble. The
+      package also runs Ibex source from R scripts and R Markdown.
+    </p>
+    <div class="cta-row">
+      <a class="button primary" href="#install">Install</a>
+      <a class="button" href="#dplyr">Use dplyr verbs</a>
+      <a class="button" href="./r-benchmarks.html">Benchmarks</a>
+    </div>
+  </section>
+
+  <section class="section" id="install">
+    <p class="section-label">Install</p>
+    <h2>Install from GitHub</h2>
+    <p class="section-sub">
+      The package is experimental and not on CRAN. The installation compiles Ibex,
+      and Apache Arrow for Parquet, so the first one takes a while.
+    </p>
+    <div class="steps">
+      <div>
+        <p class="step-label">1. Get the build tools</p>
+        <p>You need R 4.4 or newer, CMake 3.26 or newer, <code>curl</code>,
+          <code>tar</code>, and a C++23 compiler with <code>&lt;format&gt;</code>.</p>
+        <ul>
+          <li><strong>Linux:</strong> GCC 13 or newer. On Debian and Ubuntu:
+            <code>sudo apt install build-essential cmake curl</code></li>
+          <li><strong>macOS:</strong> Xcode 15.3 or newer
+            (<code>xcode-select --install</code>) and <code>brew install cmake</code></li>
+          <li><strong>Windows:</strong> the
+            <a href="https://cran.r-project.org/bin/windows/Rtools/" target="_blank" rel="noopener">Rtools &#8599;</a>
+            that belongs to your version of R</li>
+        </ul>
+      </div>
+      <div>
+        <p class="step-label">2. Install the package, in R</p>
+<pre><code><span class="fn-name">install.packages</span>(<span class="str">"remotes"</span>)
+remotes::<span class="fn-name">install_github</span>(<span class="str">"bobjansen/Ibex"</span>, subdir = <span class="str">"r/ibex"</span>)</code></pre>
+        <p>If you do not read Parquet files, skip the Arrow build, which is most of
+          the work, by running this first:</p>
+<pre><code><span class="fn-name">Sys.setenv</span>(IBEX_R_BUILD_PARQUET = <span class="str">"OFF"</span>)</code></pre>
+      </div>
+      <div>
+        <p class="step-label">3. Check it</p>
+<pre><code>ibex::<span class="fn-name">eval_ibex</span>(<span class="str">"Table { x = [1, 2, 3] };"</span>)</code></pre>
+      </div>
+    </div>
+    <p>The <a href="https://github.com/bobjansen/Ibex/blob/main/r/ibex/README.md#install" target="_blank" rel="noopener">package README &#8599;</a>
+      has the other build settings and how to install from a checkout.</p>
+  </section>
+
+  <section class="section" id="dplyr">
+    <p class="section-label">dplyr</p>
+    <h2>Keep the verbs, change the table</h2>
+    <div class="tour">
+      <div class="tour-item">
+        <div class="tour-text">
+          <span class="tour-tag">Lazy tables</span>
+          <h3>Wrap a data frame and collect the result</h3>
+          <p><code>ibex_tbl()</code> takes a data frame, tibble or nanoarrow table. The verbs only extend a plan; <code>collect()</code> runs it and returns a tibble.</p>
+          <p><code>show_query()</code> prints the Ibex that will run. <code>compute()</code> runs the plan but keeps the rows in Ibex, for a table several pipelines share.</p>
+        </div>
+        <div class="tour-code">
+<pre><code><span class="kw">library</span>(dplyr)
+<span class="kw">library</span>(ibex)
+
+trades &lt;- <span class="fn-name">tibble</span>(
+  symbol = <span class="fn-name">c</span>(<span class="str">"AAPL"</span>, <span class="str">"MSFT"</span>, <span class="str">"AAPL"</span>),
+  price = <span class="fn-name">c</span>(<span class="num">101.5</span>, <span class="num">299.0</span>, <span class="num">102.0</span>),
+  size = <span class="fn-name">c</span>(<span class="num">10L</span>, <span class="num">5L</span>, <span class="num">20L</span>)
+)
+
+query &lt;- <span class="fn-name">ibex_tbl</span>(trades) |&gt;
+  <span class="fn-name">filter</span>(price &gt; <span class="num">10</span>) |&gt;
+  <span class="fn-name">mutate</span>(notional = price * size) |&gt;
+  <span class="fn-name">group_by</span>(symbol) |&gt;
+  <span class="fn-name">summarise</span>(total = <span class="fn-name">sum</span>(notional), .groups = <span class="str">"drop"</span>) |&gt;
+  <span class="fn-name">arrange</span>(<span class="fn-name">desc</span>(total))
+
+<span class="fn-name">show_query</span>(query)
+result &lt;- <span class="fn-name">collect</span>(query)</code></pre>
+        </div>
+      </div>
+      <div class="tour-item">
+        <div class="tour-text">
+          <span class="tour-tag">Coverage</span>
+          <h3>Know when a call leaves Ibex</h3>
+          <p>Most dplyr verbs run in Ibex, and so do many of tidyr and many functions of base R, stringr and lubridate. The <a href="https://github.com/bobjansen/Ibex/blob/main/r/ibex/inst/dplyr-compatibility.md" target="_blank" rel="noopener">compatibility matrix &#8599;</a> lists them with their limits.</p>
+          <p>For any other call Ibex runs the plan so far, warns, and hands the result to dplyr, where the rest of the pipeline runs. With <code>fallback = "error"</code> it stops instead, and <code>"collect"</code> drops the warning.</p>
+        </div>
+        <div class="tour-code">
+<pre><code><span class="cm"># Stop if anything cannot run in Ibex</span>
+<span class="fn-name">ibex_tbl</span>(trades, fallback = <span class="str">"error"</span>) |&gt;
+  <span class="fn-name">summarise</span>(high = max(price), .by = symbol) |&gt;
+  <span class="fn-name">collect</span>()</code></pre>
+        </div>
+      </div>
+      <div class="tour-item">
+        <div class="tour-text">
+          <span class="tour-tag">Files</span>
+          <h3>Start from Parquet or CSV</h3>
+          <p><code>ibex_read_parquet()</code> and <code>ibex_read_csv()</code> read a file straight into Ibex, so its rows never become R objects. This is the fastest way to use the package: from a Parquet file, Ibex reads only the columns the pipeline uses.</p>
+          <p>A CSV file does not say which columns are dates or times. Name them in <code>col_types</code>, and the time zone in <code>tz</code> if it is not UTC.</p>
+        </div>
+        <div class="tour-code">
+<pre><code><span class="fn-name">ibex_read_parquet</span>(<span class="str">"trades.parquet"</span>) |&gt;
+  <span class="fn-name">filter</span>(price &gt; <span class="num">10</span>) |&gt;
+  <span class="fn-name">summarise</span>(
+    vwap = <span class="fn-name">sum</span>(price * size) / <span class="fn-name">sum</span>(size),
+    .by = symbol
+  ) |&gt;
+  <span class="fn-name">collect</span>()
+
+<span class="fn-name">ibex_read_csv</span>(
+  <span class="str">"trades.csv"</span>,
+  col_types = <span class="fn-name">c</span>(symbol = <span class="str">"cat"</span>, time = <span class="str">"timestamp"</span>),
+  tz = <span class="str">"America/New_York"</span>
+)</code></pre>
+        </div>
+      </div>
+      <div class="tour-item">
+        <div class="tour-text">
+          <span class="tour-tag">Time series</span>
+          <h3>Bars and rolling windows</h3>
+          <p><code>as_timeframe()</code> names the time column. <code>resample()</code> then makes bars of a fixed length, and <code>window()</code> gives the next <code>mutate()</code> rolling functions over that duration.</p>
+        </div>
+        <div class="tour-code">
+<pre><code>ticks &lt;- <span class="fn-name">tibble</span>(
+  time = as.POSIXct(<span class="str">"2026-01-05 09:30:00"</span>, tz = <span class="str">"UTC"</span>) + <span class="num">0</span>:<span class="num">299</span>,
+  price = <span class="num">100</span> + sin(<span class="num">0</span>:<span class="num">299</span> / <span class="num">20</span>)
+)
+
+<span class="fn-name">ibex_tbl</span>(ticks) |&gt;
+  <span class="fn-name">as_timeframe</span>(time) |&gt;
+  <span class="fn-name">resample</span>(<span class="str">"1m"</span>, open = <span class="fn-name">first</span>(price), close = <span class="fn-name">last</span>(price)) |&gt;
+  <span class="fn-name">collect</span>()
+
+<span class="fn-name">ibex_tbl</span>(ticks) |&gt;
+  <span class="fn-name">as_timeframe</span>(time) |&gt;
+  <span class="fn-name">window</span>(<span class="str">"30s"</span>) |&gt;
+  <span class="fn-name">mutate</span>(smooth = <span class="fn-name">rolling_mean</span>(price)) |&gt;
+  <span class="fn-name">collect</span>()</code></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="source">
+    <p class="section-label">Ibex source</p>
+    <h2>Run Ibex code from R</h2>
+    <div class="tour">
+      <div class="tour-item">
+        <div class="tour-text">
+          <span class="tour-tag">Evaluate</span>
+          <h3>Pass R tables and values in, get a data frame back</h3>
+          <p><code>eval_ibex()</code> runs a string and <code>eval_file()</code> an <code>.ibex</code> file. A table comes back as a <code>data.frame</code>, a scalar as a vector of length one.</p>
+        </div>
+        <div class="tour-code">
+<pre><code><span class="fn-name">eval_ibex</span>(
+  <span class="str">"base[update { off = offset, when = day }];"</span>,
+  tables = <span class="fn-name">list</span>(base = <span class="fn-name">data.frame</span>(x = <span class="fn-name">c</span>(<span class="num">10L</span>, <span class="num">20L</span>))),
+  scalars = <span class="fn-name">list</span>(offset = <span class="num">7L</span>, day = <span class="fn-name">as.Date</span>(<span class="str">"2024-02-03"</span>))
+)</code></pre>
+        </div>
+      </div>
+      <div class="tour-item">
+        <div class="tour-text">
+          <span class="tour-tag">Sessions</span>
+          <h3>Load once, query many times</h3>
+          <p>A session keeps tables, functions and imports between calls. The CSV and Parquet plugins come with the package.</p>
+        </div>
+        <div class="tour-code">
+<pre><code>sess &lt;- <span class="fn-name">create_session</span>()
+
+<span class="fn-name">session_eval</span>(sess, <span class="str">'
+  import "csv";
+  let trades = csv::read("trades.csv");
+'</span>)
+
+<span class="fn-name">session_eval</span>(sess, <span class="str">'
+  trades[select { total = sum(size) }, by symbol];
+'</span>)</code></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="rmarkdown">
+    <p class="section-label">R Markdown</p>
+    <h2>Mix Ibex and R chunks</h2>
+    <p class="section-sub"><code>register_knitr_engines()</code> adds an
+      <code>ibex</code> engine. Chunks with the same <code>session</code> share their
+      tables, and <code>assign</code> stores a result in an R variable.</p>
+<pre><code>```{r}
+library(ggplot2)
+ibex::register_knitr_engines()
+```
+
+```{ibex, session="demo", quiet=TRUE}
+import "csv";
+let trades = csv::read("trades.csv");
+```
+
+```{ibex, session="demo", assign="totals"}
+trades[select { total = sum(size) }, by symbol, order symbol];
+```
+
+```{r}
+ggplot(totals, aes(symbol, total)) + geom_col()
+```</code></pre>
+  </section>
+
+  <section class="section">
+    <h2>Read on</h2>
+    <div class="grid-3">
+      <a class="card example-card" href="https://github.com/bobjansen/Ibex/blob/main/r/ibex/inst/dplyr-compatibility.md"><h3>dplyr compatibility</h3><p>Every verb and function that runs in Ibex, its limits, and where answers differ.</p></a>
+      <a class="card example-card" href="./r-benchmarks.html"><h3>Benchmarks</h3><p>Group-by and join timings against data.table.</p></a>
+      <a class="card example-card" href="https://github.com/bobjansen/Ibex/tree/main/examples/nycflights13"><h3>Flights example</h3><p>One analysis in Ibex, dplyr and data.table, plotted with ggplot2.</p></a>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>Ibex &mdash; typed DataFrame pipelines</span>
+    <a href="https://github.com/bobjansen/Ibex" target="_blank" rel="noopener">github.com/bobjansen/Ibex &#8599;</a>
+  </footer>
+</main>
+</body>
+</html>

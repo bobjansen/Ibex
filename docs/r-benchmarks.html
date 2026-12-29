@@ -27,7 +27,7 @@
       <a class="nav-link" href="./docs.html">Docs</a>
       <a class="nav-link" href="./benchmarks.html">Benchmarks</a>
       <a class="nav-link active" href="./r-benchmarks.html" aria-current="page">R benchmarks</a>
-      <a class="nav-link" href="https://github.com/bobjansen/Ibex/tree/main/r/ibex">R package ↗</a>
+      <a class="nav-link" href="./r.html">Ibex for R</a>
     </div>
   </nav>
 
@@ -38,7 +38,7 @@
       This comparison covers ten group-by queries and five joins on 1M and 10M rows,
       with one or eight physical cores.</p>
     <div class="cta-row">
-      <a class="button primary" href="#install">Install Ribex</a>
+      <a class="button primary" href="./r.html#install">Install Ribex</a>
       <a class="button" href="#queries">Explore query timings</a>
       <a class="button" href="#method">Measurement method</a>
     </div>
@@ -75,17 +75,9 @@
   </section>
 
   <section class="section" aria-labelledby="install">
-    <h2 id="install">Install the latest Ribex</h2>
-    <p class="section-sub">Run this in R or RStudio to install the R package from Ibex’s main branch on GitHub.</p>
-    <pre><code>if (!requireNamespace("remotes", quietly = TRUE)) {
-  install.packages("remotes", repos = "https://cloud.r-project.org")
-}
-remotes::install_github("bobjansen/Ibex", ref = "main", subdir = "r/ibex")</code></pre>
-    <p>The installation builds Ibex from source. You’ll need R 4.4 or newer, CMake 3.26 or newer,
-      a C++23 toolchain with <code>&lt;format&gt;</code> support, <code>curl</code>, and <code>tar</code>.</p>
-    <p>To check the installation, run:</p>
-    <pre><code>ibex::eval_ibex('Table { x = [1, 2, 3] };')</code></pre>
-    <p><a href="https://github.com/bobjansen/Ibex/blob/main/r/ibex/README.md">R package installation details and examples</a></p>
+    <h2 id="install">Install Ribex</h2>
+    <p class="section-sub">Ribex is the <code>ibex</code> R package. The
+      <a href="./r.html#install">R guide</a> has the installation steps.</p>
   </section>
 
   <section class="section" aria-labelledby="queries">

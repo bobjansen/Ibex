@@ -80,7 +80,7 @@ offset = <span class="num">10</span>
 
 %%ibex --bind trades=trades --bind offset=offset --as pandas --out grouped
 trades[
-    <span class="kw">select</span> { total_qty = <span class="fn-name">sum</span>(qty + offset), avg_px = <span class="fn-name">mean</span>(px) },
+    <span class="kw">select</span> { total_qty = <span class="fn-name">sum</span>(qty + offset), avg_px = <span class="fn-name">mean</span>(px, default = null) },
     <span class="kw">by</span> symbol,
     <span class="kw">order</span> symbol
 ];
@@ -112,80 +112,42 @@ train[<span class="kw">select</span> { rows = <span class="fn-name">count</span>
       <div class="tour-item">
         <div class="tour-text">
           <span class="tour-tag">R Package</span>
-          <h3>Use Ibex through native source or a lazy dplyr plan</h3>
+          <h3>Share an Ibex session between R chunks</h3>
           <p>
-            The in-repo <code>ibex</code> package evaluates inline Ibex queries
-            or <code>.ibex</code> files from R. Results come back as a
-            <code>data.frame</code> by default, so the common
-            <code>ggplot2</code> path is immediate. For lower-level interop,
-            <code>format = "nanoarrow"</code> returns the Arrow-backed result.
+            The <code>ibex</code> package runs Ibex source from R and returns a
+            <code>data.frame</code>, ready for <code>ggplot2</code>. A session
+            keeps its tables between calls, so a large file is read once.
           </p>
           <p>
-            <code>ibex_tbl()</code> also records a supported subset of dplyr as
-            an immutable native plan. <code>show_query()</code> reveals the
-            generated Ibex, while <code>collect()</code> returns a tibble.
-            Unsupported R calls cross one explicit fallback boundary and then
-            remain in local dplyr; R closures never execute on Ibex workers.
+            In R Markdown, <code>register_knitr_engines()</code> adds an
+            <code>ibex</code> engine, so Ibex and R chunks can share a session.
           </p>
           <p>
-            Like the Python notebook path, <code>ibex</code> supports a
-            persistent Ibex session, so large CSV or parquet loads can happen
-            once and then be reused across later calls.
-          </p>
-          <p>
-            For literate reports, <code>ibex</code> can also register a real
-            <code>{ibex}</code> knitr engine inside R Markdown, so Ibex chunks
-            and ordinary R / <code>ggplot2</code> chunks can share one named
-            session.
-          </p>
-          <p>
-            R input bindings are available by copy for named
-            <code>data.frame</code> tables and named scalar lists. Scalars
-            currently support R <code>integer</code>, <code>double</code>,
-            <code>logical</code>, <code>character</code>, <code>Date</code>,
-            and <code>POSIXct</code>.
+            The package also runs dplyr verbs in Ibex. The
+            <a href="./r.html">R guide</a> covers that and the installation.
           </p>
         </div>
         <div class="tour-code">
-<pre><code><span class="cm"># R</span>
-library(ibex)
-library(ggplot2)
+<pre><code><span class="kw">library</span>(ibex)
+<span class="kw">library</span>(ggplot2)
 
-ibex::register_knitr_engines()
+sess &lt;- <span class="fn-name">create_session</span>()
 
-sess &lt;- create_session(
-  plugin_paths = c(<span class="str">"build-release/tools"</span>)
-)
-
-session_eval(
-  sess,
-  <span class="str">'
+<span class="fn-name">session_eval</span>(sess, <span class="str">'
   import "csv";
   let iris = csv::read("data/iris.csv");
-  '</span>
-)
+'</span>)
 
-summary &lt;- session_eval(
-  sess,
-  <span class="str">'
+summary &lt;- <span class="fn-name">session_eval</span>(sess, <span class="str">'
   iris[
       select { mean_sl = mean(Sepal_Length, default = null), n = count() },
       by Species,
       order Species
   ];
-  '</span>
-)
+'</span>)
 
-ggplot(summary, aes(Species, mean_sl)) +
-  geom_col()
-
-query &lt;- ibex_tbl(trades, fallback = <span class="str">"error"</span>) |&gt;
-  filter(price &gt; <span class="num">10</span>) |&gt;
-  group_by(symbol) |&gt;
-  summarise(total = sum(price), .groups = <span class="str">"drop"</span>)
-
-show_query(query)
-result &lt;- collect(query)</code></pre>
+<span class="fn-name">ggplot</span>(summary, <span class="fn-name">aes</span>(Species, mean_sl)) +
+  <span class="fn-name">geom_col</span>()</code></pre>
         </div>
       </div>
 

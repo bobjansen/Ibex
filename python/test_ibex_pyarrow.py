@@ -741,10 +741,10 @@ def check_udfs() -> None:
             "t[filter is_in(k, ^keys)];", tables={"t": listed}, scalars={"keys": keys}))
 
     # The query runs with the GIL released: a Python thread keeps its pace
-    # while a long native query runs (about 0.9 of its idle rate; held, it
-    # managed under 0.1). With the GIL held, a UDF called on an engine worker
-    # would deadlock against the caller. The table is bound up front, so the
-    # window is the query, not the import.
+    # while a long native query runs (about 0.9 of its idle rate, 0.36 on a busy
+    # machine; held, it managed under 0.1). With the GIL held, a UDF called on
+    # an engine worker would deadlock against the caller. The table is bound up
+    # front, so the window is the query, not the import.
     big = ibex_pyarrow.bind_table(
         pa.table({"v": pa.array(range(3_000_000), pa.float64())[::-1]}))
     ticks = 0
@@ -769,7 +769,7 @@ def check_udfs() -> None:
     finally:
         stop.set()
         spinner.join()
-    assert query_rate > 0.4 * idle_rate, (
+    assert query_rate > 0.2 * idle_rate, (
         f"the GIL was held during the query: {query_rate:.0f} ticks/s vs {idle_rate:.0f} idle")
 
 

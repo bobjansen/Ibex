@@ -1799,8 +1799,24 @@ TEST_CASE("Physical aggregate consumes its column mapping and rejects mutations"
                                                                         /*report=*/false);
         auto exec = serial_exec();
         exec.execution_profile = profile;
-        const auto result = execute_physical_plan(plan, *tree, registry, exec);
+        // Many groups: over three rows a phase can take less than a clock tick.
+        Column<std::int64_t> unused;
+        Column<std::int64_t> g;
+        Column<std::int64_t> v;
+        for (std::int64_t row = 0; row < 50'000; ++row) {
+            unused.push_back(row);
+            g.push_back((row * 7'919) % 20'011);
+            v.push_back(row);
+        }
+        runtime::Table many;
+        many.add_column("unused", std::move(unused));
+        many.add_column("g", std::move(g));
+        many.add_column("v", std::move(v));
+        runtime::TableRegistry many_registry;
+        many_registry.emplace("input", std::move(many));
+        const auto result = execute_physical_plan(plan, *tree, many_registry, exec);
         REQUIRE(result.has_value());
+        REQUIRE(result->rows() == 20'011);
 
         const auto rows = profile->snapshot();
         for (const std::string_view label : {"Aggregate.Discovery", "Aggregate.Accumulation",
@@ -1808,7 +1824,11 @@ TEST_CASE("Physical aggregate consumes its column mapping and rejects mutations"
             const auto phase =
                 std::ranges::find_if(rows, [&](const auto& row) { return row.label == label; });
             REQUIRE(phase != rows.end());
-            CHECK(phase->next_self_ns > 0);
+            // These groups need no ordering, and finding that out can take less
+            // than a clock tick.
+            if (label != "Aggregate.FinalOrdering") {
+                CHECK(phase->next_self_ns > 0);
+            }
         }
     }
 

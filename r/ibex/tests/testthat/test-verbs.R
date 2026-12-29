@@ -359,6 +359,14 @@ test_that("Ibex draws samples itself on request", {
     expect_error(dplyr::slice_sample(lazy), "must be \"dplyr\" or \"ibex\"")
 })
 
+test_that("pivot_wider takes a column named n", {
+    input <- tibble::tibble(id = c(1, 1, 2), n = c("a", "b", "a"), v = 1:3)
+    expect_verbs(list(
+        function(t) tidyr::pivot_wider(t, names_from = n, values_from = v),
+        function(t) tidyr::pivot_wider(dplyr::rename(t, n = id, k = n), names_from = k, values_from = v)
+    ), sorted = TRUE, input = input)
+})
+
 test_that("other verbs run in local dplyr under each fallback policy", {
     patch <- tibble::tibble(id = 2:3, y = c(20, 30))
     expect_verbs(list(

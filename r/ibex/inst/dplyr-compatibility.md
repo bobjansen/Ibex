@@ -44,7 +44,7 @@ collection and `fallback = "collect"` makes it silent.
 | `slice` | Constant row numbers in increasing order, negative ones, and `n()`, for each group or with `.by` | Row numbers computed from columns, repeated or in another order, `.preserve = TRUE`, and the limits of `slice_head` for groups |
 | `slice_min`, `slice_max` | Constant `n`, a column or `desc(column)`, with or without ties, and `na_rm` | `prop`, `by`, and computed `order_by` |
 | `slice_head`, `slice_tail`, `head`, `tail` | Constant non-negative `n`. `head()` and `tail()` count rows of the whole table, as in dplyr, whatever its groups. The two slice verbs support existing groups in key order and per-call `by` groups in first-seen order | `prop`, negative counts and grouped TimeFrames |
-| `slice_sample`, `sample_n`, `sample_frac` | A constant size, with `replace`, weights that `mutate()` can compute, and groups. R draws the row numbers as dplyr does, so `set.seed()` gives the same rows for input in the same order. For that Ibex counts the rows at once, or collects the weights; the sampled rows stay in Ibex, and are the same each time the plan runs | A `size` computed from the group, as `n()`, and `group_by()` with a factor whose levels are not known, as of text in a Parquet file, where `by` is native |
+| `slice_sample`, `sample_n`, `sample_frac` | A constant size, with `replace`, weights that `mutate()` can compute, and groups. R draws the row numbers as dplyr does, so `set.seed()` gives the same rows for input in the same order. For that Ibex counts the rows at once, or collects the weights; the sampled rows stay in Ibex, and are the same each time the plan runs. `options(ibex.sampling = "ibex")` lets Ibex draw them, see below | A `size` computed from the group, as `n()`, and `group_by()` with a factor whose levels are not known, as of text in a Parquet file, where `by` is native |
 | `distinct` | Columns by name, `.data` pronoun, `across()` or `pick()`, and computed or renamed ones, after any grouping columns; all columns by default; `.keep_all = TRUE` | The limits of `mutate()` |
 | `reframe` | Expressions that give one row for each group, as in `summarise()` | Every other expression, such as `range(x)` |
 | `count`, `tally` | Lower to native grouping, aggregate, and optional ordering | Same restrictions as `group_by`, `summarise`, and `arrange` |
@@ -278,6 +278,15 @@ type, and a plain `NA`, as in R, takes the type of what it is combined with; a
 captured `NaN` is not translated. Captured values cross through the
 scalar registry and appear as typed, redacted placeholders in `show_query()`;
 their values are never interpolated into source.
+
+## Sampling
+
+With `options(ibex.sampling = "ibex")`, Ibex draws the rows of `slice_sample()`,
+`sample_n()` and `sample_frac()` itself. That is faster, most of all with weights. The sizes and the chance of each row are those of dplyr, but the rows are
+others than dplyr takes from the same seed. `set.seed()` repeats a sample, for the
+same version of Ibex and input in the same order. The verb runs the plan at once
+and keeps the sample in Ibex, and it restarts the random numbers of Ibex as
+`seed_rng()` does. With `replace = TRUE` R draws the rows either way.
 
 ## Ordering, grouping, and lifecycle
 

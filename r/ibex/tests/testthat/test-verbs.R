@@ -276,6 +276,89 @@ test_that("samples have the rows that dplyr draws from the same seed", {
     expect_identical(dplyr::collect(sampled), dplyr::collect(sampled))
 })
 
+test_that("Ibex draws samples itself on request", {
+    old <- options(ibex.sampling = "ibex")
+    on.exit(options(old), add = TRUE)
+    input <- tibble::tibble(id = 1:1000, g = rep(c("b", "a", NA, "c"), c(500, 300, 150, 50)), w = rep(c(0, 1), 500))
+    lazy <- ibex_tbl(input, fallback = "error")
+    sizes <- function(t) table(factor(t$g, c("a", "b", "c")), useNA = "always")
+    # As many rows as dplyr takes of each group, each once, in the order of its groups.
+    for (run in list(
+        function(t) dplyr::slice_sample(t),
+        function(t) dplyr::slice_sample(t, n = 0),
+        function(t) dplyr::slice_sample(t, n = 40),
+        function(t) dplyr::slice_sample(t, n = 20000),
+        function(t) dplyr::slice_sample(t, n = -3),
+        function(t) dplyr::slice_sample(t, prop = 0.333),
+        function(t) dplyr::slice_sample(t, prop = -0.333),
+        function(t) dplyr::slice_sample(t, n = 60, by = g),
+        function(t) dplyr::slice_sample(t, n = -60, by = g),
+        function(t) dplyr::slice_sample(t, prop = 0.07, by = g),
+        function(t) dplyr::slice_sample(t, prop = -0.07, by = g),
+        function(t) dplyr::slice_sample(dplyr::group_by(t, g), n = 7, weight_by = w),
+        function(t) dplyr::sample_n(dplyr::group_by(t, g), 50),
+        function(t) dplyr::sample_frac(t),
+        function(t) dplyr::sample_frac(dplyr::group_by(t, g), 0.05)
+    )) {
+        info <- paste(deparse(body(run)), collapse = " ")
+        query <- run(lazy)
+        expect_true(inherits(query, "ibex_tbl"), info = info)
+        actual <- dplyr::collect(query)
+        expected <- run(input)
+        expect_identical(nrow(actual), nrow(expected), info = info)
+        expect_identical(names(actual), names(expected), info = info)
+        expect_identical(dplyr::group_vars(actual), dplyr::group_vars(expected), info = info)
+        expect_false(anyDuplicated(actual$id) > 0L, info = info)
+        expect_identical(actual$g, input$g[actual$id], info = info)
+        if (grepl("g)", info, fixed = TRUE)) {
+            expect_identical(sizes(actual), sizes(expected), info = info)
+            expect_identical(actual$g, expected$g, info = info)
+        }
+        expect_identical(dplyr::collect(query), actual, info = info)
+    }
+    draw <- function(seed) {
+        set.seed(seed)
+        dplyr::collect(dplyr::slice_sample(lazy, n = 20))$id
+    }
+    expect_identical(draw(1), draw(1))
+    expect_false(identical(draw(1), draw(2)))
+    expect_true(all(dplyr::collect(dplyr::slice_sample(lazy, n = 400, weight_by = w))$w == 1))
+    # The chance of a row is the one that sample.int() gives it.
+    set.seed(11)
+    few <- ibex_tbl(tibble::tibble(id = rep(1:3, 20000), k = rep(1:20000, each = 3)), fallback = "error")
+    chosen <- dplyr::collect(dplyr::slice_sample(few, n = 2, by = k, weight_by = id))
+    # P(1 in the two) = 1 - P(2 then 3) - P(3 then 2) = 1 - 2/6 * 3/4 - 3/6 * 2/3.
+    expect_equal(mean(chosen$id == 1) * 2, 1 - 1 / 4 - 1 / 3, tolerance = 0.03)
+
+    # Every row has the same chance, also when a cutoff leaves out most of them.
+    many <- ibex_tbl(tibble::tibble(id = 1:200000), fallback = "error")
+    fifth <- dplyr::collect(dplyr::slice_sample(many, prop = 0.2))$id
+    expect_length(unique(fifth), 40000L)
+    expect_equal(tabulate(ceiling(fifth / 50000), 4) / 10000, rep(1, 4), tolerance = 0.05)
+    expect_lt(abs(stats::cor(seq_along(fifth), fifth)), 0.03)
+    # A cutoff that leaves too few rows.
+    bounds <- 0
+    testthat::with_mocked_bindings({
+        drawn <- dplyr::collect(dplyr::slice_sample(many, n = 5000))$id
+    }, ibex_sample_cutoff = function(wanted, rows) {
+        bounds <<- bounds + 1
+        wanted / rows / 2
+    }, .package = "ibex")
+    expect_identical(bounds, 1)
+    expect_length(unique(drawn), 5000L)
+
+    expect_error(dplyr::sample_n(dplyr::group_by(lazy, g), 51), "less than or equal to 50")
+    expect_error(dplyr::slice_sample(lazy, n = 501, weight_by = w), "[Tt]oo few positive")
+    expect_error(dplyr::slice_sample(lazy, n = 5, weight_by = w - 1), "not negative")
+    # R still draws with replacement.
+    set.seed(5)
+    repeated <- dplyr::collect(dplyr::slice_sample(lazy, n = 9, replace = TRUE))$id
+    set.seed(5)
+    expect_equal(repeated, dplyr::slice_sample(input, n = 9, replace = TRUE)$id)
+    options(ibex.sampling = "fast")
+    expect_error(dplyr::slice_sample(lazy), "must be \"dplyr\" or \"ibex\"")
+})
+
 test_that("other verbs run in local dplyr under each fallback policy", {
     patch <- tibble::tibble(id = 2:3, y = c(20, 30))
     expect_verbs(list(

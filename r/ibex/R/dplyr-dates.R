@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 # Dates and times: their parts, rounding, periods and text.
 
 ibex_date_calls <- list(

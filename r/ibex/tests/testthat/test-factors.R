@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 # Factors: their levels, in every verb, and cut() and factor(). Each query gives
 # what dplyr gives, natively.
 rows <- function() {

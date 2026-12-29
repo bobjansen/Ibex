@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 # Regular expressions of base R (TRE), of `perl = TRUE` (PCRE) and of stringr (ICU),
 # as RE2 patterns that find the same.
 

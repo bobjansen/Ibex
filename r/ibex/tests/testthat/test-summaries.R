@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 groups <- tibble::tibble(
     g = c(1L, 1L, 1L, 1L, 2L, 2L, 2L, 3L),
     x = c(1.5, NA, 4, 2.5, 7, 7, 1, NA),

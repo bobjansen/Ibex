@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 # Factors. Ibex holds one as dictionary-encoded text, whose order means nothing
 # to it, so the plan records the levels of each factor whose levels are known. A
 # text column that Ibex itself encoded has none.

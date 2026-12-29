@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 # Window functions in mutate() and filter(). Each query gives what dplyr gives, natively.
 values <- tibble::tibble(
     g = c("b", "a", "b", NA, "a", "b", "a", NA, "b", "a"),

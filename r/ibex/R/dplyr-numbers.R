@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 # Functions of numbers, casts, and the conditionals that compare with values.
 
 ibex_unary_math <- c("log2", "log10", "log1p", "expm1", "sin", "cos", "tan", "asin", "acos", "atan",

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
 # Summaries of a group beyond the core's own reductions.
 
 ibex_summary_calls <- list(

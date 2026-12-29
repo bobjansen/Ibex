@@ -17,6 +17,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_grid.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/index_keys.hpp>
 #include <ibex/ir/node.hpp>
@@ -1177,6 +1178,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                 sn.stream_kind() == ir::StreamKind::TimeBucket
                     ? static_cast<std::int64_t>(sn.bucket_duration().count())
                     : 0;
+            const TimeGrid bucket_grid(bucket_ns, kTimestampTicksPerDay);
 
             // Returns current wall-clock time in nanoseconds.
             const auto wall_now_ns = [] -> std::int64_t {
@@ -1204,9 +1206,9 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                         break;  // source signalled EOF
                 }
 
-                if (sn.stream_kind() == ir::StreamKind::TimeBucket && bucket_ns > 0) {
+                if (sn.stream_kind() == ir::StreamKind::TimeBucket && bucket_ns != 0) {
                     if (open_bucket_ns >= 0 && buffer.rows() > 0 &&
-                        wall_now_ns() - bucket_open_wall_ns >= bucket_ns) {
+                        wall_now_ns() - bucket_open_wall_ns >= longest_nanos(bucket_ns)) {
                         auto er = emit_buffer(buffer);
                         if (!er)
                             return std::unexpected(er.error());
@@ -1221,7 +1223,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                             const Table row_tbl = slice_row(batch, r);
                             const auto ts_opt = get_last_ts_ns(row_tbl);
                             const std::int64_t row_bucket =
-                                ts_opt ? ((*ts_opt / bucket_ns) * bucket_ns) : -1;
+                                ts_opt ? bucket_grid.start(*ts_opt) : -1;
 
                             if (open_bucket_ns >= 0 && row_bucket >= 0 &&
                                 row_bucket > open_bucket_ns) {

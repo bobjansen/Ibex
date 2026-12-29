@@ -1,0 +1,16 @@
+// Bars of months and years follow the calendar, and those of whole weeks start
+// on Monday.
+let ticks = Table {
+    t = [ts"2023-12-31T23:00:00Z", ts"2024-01-01T00:00:00Z", ts"2024-01-31T10:00:00Z",
+         ts"2024-02-29T10:00:00Z", ts"2024-03-01T00:00:00Z", ts"2024-03-30T09:00:00Z",
+         ts"2024-03-31T09:00:00Z", ts"2024-04-01T00:00:00Z"],
+    g = [1, 2, 1, 2, 1, 2, 1, 2],
+    v = [1, 2, 3, 4, 5, 6, 7, 8],
+};
+let tf = as_timeframe(ticks, "t");
+
+let bars = rbind(tf[resample 1mo, select { n = count(), s = sum(v) }],
+                 tf[resample 1y, select { n = count(), s = sum(v) }],
+                 tf[resample 1w, select { n = count(), s = sum(v) }]);
+let by_group = tf[resample 3mo, select { n = count(), s = sum(v) }, by g];
+rbind(bars[update { g = 0 }][select { t, g, n, s }], by_group[select { t, g, n, s }]);

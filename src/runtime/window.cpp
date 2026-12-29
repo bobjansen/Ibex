@@ -8,6 +8,7 @@
 #include <ibex/core/column.hpp>
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_grid.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/worker_pool.hpp>
@@ -556,44 +557,49 @@ auto window_bound_column(const Table& table, ir::Duration duration, bool aligned
         return std::unexpected(std::string(fn) + ": requires a TimeFrame");
     }
     const std::int64_t dur = duration.count();
-    if (dur <= 0) {
+    if (dur == 0) {
         return std::unexpected(std::string(fn) + ": window duration must be positive");
     }
     const std::size_t rows = table.rows();
     const auto* tcv = table.find(*table.time_index());
 
-    // Nominal bound of the window containing time `t`, in `unit` steps. aligned:
-    // start = floor(t/unit)*unit (grid boundary), end = start + unit. trailing:
-    // start = t - unit, end = t (the row's own timestamp).
-    const auto bound = [&](std::int64_t t, std::int64_t unit) -> std::int64_t {
-        if (aligned) {
-            const std::int64_t start = window_bucket_index(t, unit) * unit;
-            return want_end ? start + unit : start;
-        }
-        return want_end ? t : t - unit;
+    // Nominal bound of the window containing time `t`. aligned: the bounds of its
+    // bucket. trailing: start = t - duration, end = t (the row's own timestamp).
+    const auto bounds_of = [&](std::int64_t width, std::int64_t ticks_per_day) {
+        return [=, grid = TimeGrid(width, ticks_per_day)](std::int64_t t) -> std::int64_t {
+            if (aligned) {
+                return want_end ? grid.end(t) : grid.start(t);
+            }
+            if (want_end) {
+                return t;
+            }
+            return is_calendar_width(width) ? trailing_month_edge(t, width, ticks_per_day)
+                                            : t - width;
+        };
     };
 
     if (const auto* ts = std::get_if<Column<Timestamp>>(tcv)) {
         Column<Timestamp> out;
         out.set_meta(ts->meta());  // a bound is an instant in the index's zone
         out.resize(rows);
+        const auto bound = bounds_of(dur, kTimestampTicksPerDay);
         for (std::size_t i = 0; i < rows; ++i) {
-            out[i] = Timestamp{bound((*ts)[i].nanos, dur)};
+            out[i] = Timestamp{bound((*ts)[i].nanos)};
         }
         return ComputedColumn{.column = std::move(out), .validity = std::nullopt};
     }
     if (const auto* dt = std::get_if<Column<Date>>(tcv)) {
         // Date time index: the duration is expressed in days.
-        static constexpr std::int64_t kNsPerDay = 86'400'000'000'000LL;
-        const std::int64_t dur_days = dur / kNsPerDay;
-        if (dur_days <= 0) {
+        const std::int64_t dur_days = width_in_ticks(dur, kDateTicksPerDay);
+        if (dur_days == 0) {
             return std::unexpected(std::string(fn) +
                                    ": duration must be at least one day for a Date time index");
         }
         Column<Date> out;
         out.resize(rows);
+        const auto bound = bounds_of(dur_days, kDateTicksPerDay);
         for (std::size_t i = 0; i < rows; ++i) {
-            out[i] = Date{static_cast<std::int32_t>(bound((*dt)[i].days, dur_days))};
+            out[i] = Date{static_cast<std::int32_t>(bound((*dt)[i].days))};
         }
         return ComputedColumn{.column = std::move(out), .validity = std::nullopt};
     }
@@ -637,6 +643,7 @@ auto rolling_bounds(const ir::CallExpr& call, const Table& table, WindowSpec spe
     // Date: days (int32, widened into a temporary buffer).
     const ColumnValue* time_col_ptr = nullptr;
     ir::Duration duration{0};
+    std::int64_t ticks_per_day = kTimestampTicksPerDay;
     if (!is_count) {
         if (!table.time_index().has_value()) {
             return std::unexpected(call.callee +
@@ -658,15 +665,41 @@ auto rolling_bounds(const ir::CallExpr& call, const Table& table, WindowSpec spe
             bounds.days.resize(rows);
             for (std::size_t i = 0; i < rows; ++i)
                 bounds.days[i] = date_col[i].days;
-            static constexpr std::int64_t kNsPerDay = 86'400'000'000'000LL;
-            bounds.duration = duration.count() / kNsPerDay;
+            ticks_per_day = kDateTicksPerDay;
+            bounds.duration = width_in_ticks(duration.count(), ticks_per_day);
         }
     }
 
-    if (!is_count && bounds.duration <= 0) {
+    if (!is_count && bounds.duration == 0) {
         return std::unexpected(call.callee + ": duration must span at least one time index unit");
     }
-    bounds.aligned = aligned && !is_count;
+    if (is_count) {
+        return bounds;
+    }
+    bounds.aligned = aligned;
+    bounds.grid = TimeGrid(bounds.duration, ticks_per_day);
+    if (is_calendar_width(bounds.duration)) {
+        const std::int64_t* times = bounds.times();
+        bounds.month_edges.resize(rows);
+        if (aligned) {
+            std::int64_t begin = 0;
+            std::int64_t end = 0;
+            for (std::size_t i = 0; i < rows; ++i) {
+                if (times[i] < begin || times[i] >= end) {
+                    begin = bounds.grid.start(times[i]);
+                    end = bounds.grid.end(times[i]);
+                }
+                // The start of a bucket belongs to it, so the last tick before is out.
+                bounds.month_edges[i] =
+                    std::max(begin, std::numeric_limits<std::int64_t>::min() + 1) - 1;
+            }
+        } else {
+            TrailingMonths months(bounds.duration, ticks_per_day);
+            for (std::size_t i = 0; i < rows; ++i) {
+                bounds.month_edges[i] = months.edge(times[i]);
+            }
+        }
+    }
     return bounds;
 }
 
@@ -752,7 +785,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
             return std::unexpected(std::move(*error));
         }
     }
-    const bool aligned_dur = bounds->aligned;
+    const bool fixed_trailing = bounds->fixed_trailing();
     const auto* time_vals = bounds->times();
     const auto dur_val = bounds->duration;
     const auto should_drop = [&](std::size_t lo, std::size_t i) {
@@ -816,7 +849,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                     auto* result_values = result.data();
                     if (sv == nullptr) {
                         if constexpr (std::is_same_v<T, double>) {
-                            if (!is_count && !aligned_dur &&
+                            if (fixed_trailing &&
                                 clean_trailing_total<true>(values, time_vals, rows, dur_val,
                                                            result_values))
                                 return ComputedColumn{.column = std::move(result),
@@ -1040,9 +1073,9 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                     };
                     // The window kind is resolved here too, rather than calling
                     // the general `should_drop`, which branches on
-                    // `is_count`/`aligned_dur` and keeps their captures live.
+                    // the kind of window and keeps their captures live.
                     const bool has_nulls = sv != nullptr;
-                    if (!is_count && !aligned_dur) {
+                    if (fixed_trailing) {
                         const std::int64_t dur = dur_val;
                         const std::int64_t* times = time_vals;
                         const auto pred = [times, dur](std::size_t l, std::size_t r) {
@@ -1226,7 +1259,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
                         }
                     };
                     const bool has_nulls = sv != nullptr;
-                    if (!is_count && !aligned_dur) {
+                    if (fixed_trailing) {
                         const std::int64_t dur = dur_val;
                         const std::int64_t* times = time_vals;
                         const auto pred = [times, dur](std::size_t l, std::size_t r) {
@@ -1834,7 +1867,7 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
 /// rows share a bucket, so both hit on nearly every row of sorted input.
 #ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
 [[nodiscard]] auto zoned_bucket_start(const std::chrono::time_zone* zone, std::int64_t nanos,
-                                      std::int64_t dur_ns) -> std::int64_t {
+                                      const TimeGrid& grid) -> std::int64_t {
     thread_local const std::chrono::time_zone* cached_zone = nullptr;
     thread_local std::int64_t cached_begin = 0;
     thread_local std::int64_t cached_end = 0;
@@ -1851,12 +1884,8 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
     }
 
     const std::int64_t local = nanos + cached_offset;
-    std::int64_t q = local / dur_ns;
-    if (local < 0 && local % dur_ns != 0) {
-        --q;
-    }
     const std::chrono::local_time<std::chrono::nanoseconds> boundary{
-        std::chrono::nanoseconds{q * dur_ns}};
+        std::chrono::nanoseconds{grid.start(local)}};
     return zone->to_sys(boundary, std::chrono::choose::earliest).time_since_epoch().count();
 }
 #endif
@@ -1872,31 +1901,27 @@ struct BucketGrid {
 #else
     std::optional<std::string_view> zone;
 #endif
-    std::int64_t dur_ns = 1;
+    TimeGrid grid;
 
     /// The start of the bucket holding `nanos`.
     [[nodiscard]] auto start(std::int64_t nanos) const -> std::int64_t {
 #ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
         if (zone != nullptr) {
-            return zoned_bucket_start(zone, nanos, dur_ns);
+            return zoned_bucket_start(zone, nanos, grid);
         }
 #else
         if (zone.has_value()) {
-            return local_bucket_start(*zone, nanos, dur_ns);
+            return local_bucket_start(*zone, nanos, grid);
         }
 #endif
-        std::int64_t q = nanos / dur_ns;
-        if (nanos < 0 && nanos % dur_ns != 0) {
-            --q;  // floor for negative timestamps
-        }
-        return q * dur_ns;
+        return grid.start(nanos);
     }
 };
 
 auto bucket_grid(const Column<Timestamp>& ts_col, const std::string& ts_name, std::int64_t dur_ns)
     -> std::expected<BucketGrid, std::string> {
     BucketGrid grid;
-    grid.dur_ns = dur_ns;
+    grid.grid = TimeGrid(dur_ns, kTimestampTicksPerDay);
     if (const auto& zone_id = ts_col.meta().zone; zone_id.has_value()) {
         const std::string& name = zone_name(*zone_id);
         if (!is_known_zone(name)) {
@@ -1930,7 +1955,7 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
         return std::unexpected("resample: time index must be a Timestamp column");
 
     const std::int64_t dur_ns = bucket_dur.count();
-    if (dur_ns <= 0)
+    if (dur_ns == 0)
         return std::unexpected("resample: duration must be positive");
 
     auto grid = bucket_grid(*ts_col, ts_name, dur_ns);
@@ -1938,6 +1963,13 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
         return std::unexpected(std::move(grid.error()));
     }
     const auto& zone = grid->zone;
+
+    const bool zoned =
+#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
+        zone != nullptr;
+#else
+        zone.has_value();
+#endif
 
     const auto rows = input.rows();
     const auto bucket_of = [&](std::size_t i) -> std::int64_t {
@@ -2004,12 +2036,6 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
         // sentinel `rows` closes the last bucket. Each range starts from the
         // bucket of the row before it, and on the plain UTC grid a row still
         // inside the current bucket needs no division to say so.
-        const bool zoned =
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-            zone != nullptr;
-#else
-            zone.has_value();
-#endif
         std::vector<std::vector<std::size_t>> range_starts(workers);
         std::vector<std::vector<std::int64_t>> range_bvals(workers);
         for_blocks(rows, [&](std::size_t r, std::size_t begin, std::size_t end) {
@@ -2018,7 +2044,9 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
             }
             auto& st = range_starts[r];
             auto& bv = range_bvals[r];
-            std::int64_t cur = bucket_of(begin == 0 ? 0 : begin - 1);
+            const std::size_t before = begin == 0 ? 0 : begin - 1;
+            std::int64_t cur = bucket_of(before);
+            std::int64_t cur_end = zoned ? 0 : grid->grid.end((*ts_col)[before].nanos);
             if (begin == 0) {
                 st.push_back(0);
                 bv.push_back(cur);
@@ -2026,7 +2054,7 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
             for (std::size_t i = begin; i < end; ++i) {
                 if (!zoned) {
                     const std::int64_t nanos = (*ts_col)[i].nanos;
-                    if (nanos >= cur && nanos - cur < dur_ns) {
+                    if (nanos >= cur && nanos < cur_end) {
                         continue;
                     }
                 }
@@ -2035,6 +2063,7 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
                     st.push_back(i);
                     bv.push_back(b);
                     cur = b;
+                    cur_end = zoned ? 0 : grid->grid.end((*ts_col)[i].nanos);
                 }
             }
         });
@@ -2258,12 +2287,18 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
         starts.reserve(1024);
         bvals.reserve(1024);
         std::int64_t prev = 0;
+        std::int64_t prev_end = 0;
         for (std::size_t i = 0; i < rows; ++i) {
+            const std::int64_t nanos = (*ts_col)[i].nanos;
+            if (nanos >= prev && nanos < prev_end) {
+                continue;  // still inside the bucket of the row before
+            }
             const std::int64_t b = bucket_of(i);
             if (i == 0 || b != prev) {
                 starts.push_back(i);
                 bvals.push_back(b);
                 prev = b;
+                prev_end = zoned ? b : grid->grid.end(nanos);
             }
         }
         const std::size_t nb = bvals.size();
@@ -2431,8 +2466,15 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
     // Build bucket column: each row's bucket start on the grid above.
     Column<std::int64_t> bucket_col;
     bucket_col.reserve(rows);
+    std::int64_t bucket = 0;
+    std::int64_t bucket_end = 0;
     for (std::size_t i = 0; i < rows; ++i) {
-        bucket_col.push_back(bucket_of(i));
+        const std::int64_t nanos = (*ts_col)[i].nanos;
+        if (nanos < bucket || nanos >= bucket_end) {
+            bucket = bucket_of(i);
+            bucket_end = zoned ? bucket : grid->grid.end(nanos);
+        }
+        bucket_col.push_back(bucket);
     }
 
     // Clone input, add _bucket column

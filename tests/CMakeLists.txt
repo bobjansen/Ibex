@@ -88,6 +88,7 @@ set(IBEX_TEST_SOURCES
     test_codegen.cpp
     test_filter_range.cpp
     test_table_properties.cpp
+    test_time_grid.cpp
     test_filter_selection.cpp
     test_join.cpp
     test_join_predicate_keys.cpp

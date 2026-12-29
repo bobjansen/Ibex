@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ibex/core/decimal.hpp>
+#include <ibex/core/time_grid.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -74,9 +75,9 @@ void bind_zone_table(ZoneTable* host) noexcept;
 [[nodiscard]] auto local_day_start(std::string_view zone, std::int64_t nanos)
     -> std::optional<std::int64_t>;
 
-/// Start of the local `duration_nanos` bucket containing `nanos` in `zone`.
+/// Start of the bucket of the local `grid` containing `nanos` in `zone`.
 [[nodiscard]] auto local_bucket_start(std::string_view zone, std::int64_t nanos,
-                                      std::int64_t duration_nanos) -> std::int64_t;
+                                      const TimeGrid& grid) -> std::int64_t;
 #endif
 
 /// The offsets of a zone that were looked up before, each with the times it holds

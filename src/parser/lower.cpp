@@ -60,6 +60,7 @@
 #include <ibex/core/enums.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_grid.hpp>
 #include <ibex/ir/builder.hpp>
 #include <ibex/ir/column_name_map.hpp>
 #include <ibex/ir/expr_predicates.hpp>
@@ -7771,6 +7772,19 @@ class Lowerer {
         if (result.ec != std::errc()) {
             return std::unexpected(LowerError{.message = "invalid duration literal"});
         }
+        const auto out_of_range = [&] {
+            return std::unexpected(LowerError{.message = "duration literal out of range: '" +
+                                                         std::string(text) + "'"});
+        };
+        if (unit_part == "mo" || unit_part == "y") {
+            // Months and years keep to the calendar (core/time_grid.hpp).
+            const std::uint64_t months_per_unit = unit_part == "y" ? 12 : 1;
+            constexpr std::uint64_t kMaxMonths = std::uint64_t{12} * 285;  // the years a Timestamp spans one way
+            if (value > kMaxMonths / months_per_unit) {
+                return out_of_range();
+            }
+            return calendar_months(static_cast<std::int64_t>(value * months_per_unit));
+        }
         std::uint64_t multiplier = 0;
         if (unit_part == "ns") {
             multiplier = 1;
@@ -7788,17 +7802,12 @@ class Lowerer {
             multiplier = 24ULL * 60ULL * 60ULL * 1'000'000'000;
         } else if (unit_part == "w") {
             multiplier = 7ULL * 24ULL * 60ULL * 60ULL * 1'000'000'000;
-        } else if (unit_part == "mo") {
-            multiplier = 30ULL * 24ULL * 60ULL * 60ULL * 1'000'000'000;
-        } else if (unit_part == "y") {
-            multiplier = 365ULL * 24ULL * 60ULL * 60ULL * 1'000'000'000;
         } else {
             return std::unexpected(LowerError{.message = "invalid duration literal"});
         }
         if (value >
             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / multiplier) {
-            return std::unexpected(LowerError{.message = "duration literal out of range: '" +
-                                                         std::string(text) + "'"});
+            return out_of_range();
         }
         return ir::Duration(static_cast<std::int64_t>(value * multiplier));
     }

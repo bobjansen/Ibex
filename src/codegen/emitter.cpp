@@ -6,6 +6,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_grid.hpp>
 #include <ibex/ir/model_accessors.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/poison_carrying.hpp>
@@ -1781,8 +1782,10 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 const auto bucket_ns = static_cast<std::int64_t>(sn.bucket_duration().count());
                 *out_ << "    std::int64_t _bopen_" << var << " = -1;\n";
                 *out_ << "    std::int64_t _bwall_" << var << " = -1;\n";
-                *out_ << "    const std::int64_t _bns_" << var << " = std::int64_t{" << bucket_ns
-                      << "LL};\n\n";
+                *out_ << "    const std::int64_t _bns_" << var << " = std::int64_t{"
+                      << longest_nanos(bucket_ns) << "LL};\n";
+                *out_ << "    const ibex::TimeGrid _bgrid_" << var << "(std::int64_t{" << bucket_ns
+                      << "LL}, ibex::kTimestampTicksPerDay);\n\n";
 
                 *out_ << "    while (true) {\n";
                 *out_ << "        auto _src_" << var << " = " << call_src << "();\n";
@@ -1820,8 +1823,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                       << " = ibex::ops::stream_get_ts_ns(_batch_" << var << ", _ri_" << var
                       << ");\n";
                 *out_ << "                    const std::int64_t _rbk_" << var << " = _rts_" << var
-                      << " ? ((*_rts_" << var << " / _bns_" << var << ") * _bns_" << var
-                      << ") : -1;\n";
+                      << " ? _bgrid_" << var << ".start(*_rts_" << var << ") : -1;\n";
                 *out_ << "                    if (_bopen_" << var << " >= 0 && _rbk_" << var
                       << " >= 0 && _rbk_" << var << " > _bopen_" << var << ") {\n";
                 *out_ << "                        " << emit_fn << "(" << buf << ");\n";

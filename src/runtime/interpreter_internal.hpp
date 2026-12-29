@@ -17,6 +17,7 @@
 
 #include <ibex/core/column.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_grid.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/schema.hpp>
@@ -2162,33 +2163,28 @@ using WindowSpec = std::variant<ir::Duration, CountWindow>;
                                       bool aligned = false)
     -> std::expected<ComputedColumn, std::string>;
 
-/// Index of the aligned window bucket containing time `t`, in `unit` steps —
-/// `floor(t / unit)`, rounding toward -inf so negative timestamps bucket the
-/// same way positive ones do.
-///
-/// This is the ONE definition of the bucket grid. `apply_rolling_func` uses it
-/// to bound an aligned window, and the grouped windowed update uses it to pick
-/// the boundaries it may split a group at; if those two disagreed by one row
-/// the split would silently cut a window in half.
-[[nodiscard]] constexpr auto window_bucket_index(std::int64_t t, std::int64_t unit) noexcept
-    -> std::int64_t {
-    std::int64_t q = t / unit;
-    if (t < 0 && t % unit != 0) {
-        --q;
-    }
-    return q;
-}
 /// A rolling window ends at the current row, even among tied timestamps.
 /// Count offsets are group-local. Time indices refer to the original table.
 struct RollingBounds {
     std::size_t count = 0;
     bool aligned = false;
     std::int64_t duration = 0;
+    /// The buckets of an aligned window: `resample` cuts on the same grid, and
+    /// the grouped windowed update splits a group at its boundaries.
+    TimeGrid grid;
     const std::int64_t* timestamps = nullptr;
     std::vector<std::int64_t> days;
+    /// The excluded left edge of each row's window, where `duration` is a number
+    /// of calendar months (core/time_grid.hpp); empty for any other.
+    std::vector<std::int64_t> month_edges;
 
     [[nodiscard]] auto times() const -> const std::int64_t* {
         return timestamps != nullptr ? timestamps : days.data();
+    }
+
+    /// A trailing window of a fixed width, the one `trailing_expired` decides.
+    [[nodiscard]] auto fixed_trailing() const -> bool {
+        return count == 0 && !aligned && !is_calendar_width(duration);
     }
 
     /// The left edge of (last - width, last] is excluded. On sorted
@@ -2205,9 +2201,11 @@ struct RollingBounds {
             return distance >= count;
         }
         const auto* time = times();
+        if (!month_edges.empty()) {
+            return time[first] <= month_edges[last];
+        }
         if (aligned) {
-            return window_bucket_index(time[first], duration) !=
-                   window_bucket_index(time[last], duration);
+            return time[first] < grid.start(time[last]);
         }
         return trailing_expired(time[first], time[last], duration);
     }

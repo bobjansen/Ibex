@@ -15,7 +15,7 @@ resample(.data, duration, ..., .by = NULL, aligned = FALSE)
   \item{.data, x}{An \code{ibex_tbl}.}
   \item{index}{One Timestamp, Date, or integer-nanosecond column.}
   \item{duration}{An Ibex duration string such as \code{"5m"} or \code{"250ms"}.}
-  \item{aligned}{Whether a window resets on epoch-aligned duration boundaries. Resample bars are always aligned.}
+  \item{aligned}{Whether a window resets at the start of each bucket that \code{resample()} makes of the same duration. Bars are always aligned: weeks start on Monday, and \code{"1mo"} and \code{"1y"} are calendar months and years.}
   \item{...}{For \code{resample()}, named aggregate expressions; for \code{window()}, no additional arguments.}
   \item{.by}{Optional grouping columns for independent resample bars.}
 }

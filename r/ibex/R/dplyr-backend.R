@@ -2765,7 +2765,8 @@ as_timeframe.ibex_tbl <- function(.data, index) {
 #'
 #' @param x A TimeFrame created with [as_timeframe()].
 #' @param duration An Ibex duration string such as `"5m"`.
-#' @param aligned Reset windows on epoch-aligned duration boundaries.
+#' @param aligned Reset windows at the start of each bucket that [resample()]
+#'   makes of the same duration.
 #' @export
 window <- function(x, ...) UseMethod("window")
 
@@ -3420,7 +3421,8 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
 #' @param ... Named aggregate expressions, for example `close = last(price)`.
 #' @param .by Optional grouping columns for separate bars per group.
 #' @param aligned Accepted for symmetry with [window()]; resample buckets are
-#'   always epoch-aligned.
+#'   always aligned: weeks start on Monday, and `"1mo"` and `"1y"` are calendar
+#'   months and years.
 #' @export
 resample <- function(.data, ...) UseMethod("resample")
 

@@ -267,12 +267,6 @@ ibex_translate_group_id <- function(x, context, state, expr) {
     if (length(state$written) && any(state$written %in% groups)) {
         ibex_unsupported("Native cur_group_id() requires unchanged grouping keys.", expr)
     }
-    types <- x$schema$types[match(groups, x$schema$names)]
-    known <- types %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp") |
-        !vapply(lapply(groups, ibex_column_levels, x = x), is.null, logical(1))
-    if (!all(known)) {
-        ibex_unsupported("Native cur_group_id() does not take these keys.", expr)
-    }
     place <- function(columns, bottom) {
         options <- if (bottom) ", method = dense, na_option = bottom)" else ", method = dense)"
         keys <- unlist(lapply(columns, function(column) list(column, " asc, ")), recursive = FALSE)
@@ -283,6 +277,13 @@ ibex_translate_group_id <- function(x, context, state, expr) {
         first <- ibex_helper_column(ibex_call("min", list(row)), "Int64", x, context, state, expr, groups)
         return(ibex_expr_result(ibex_helper_column(place(list(first), FALSE), "Int64", x, context, state, expr),
                                 "Int64", FALSE))
+    }
+    # Sorted keys need an order that is known here. That of `.by` needs none.
+    types <- x$schema$types[match(groups, x$schema$names)]
+    known <- types %in% c("Int64", "Float64", "Bool", "String", "Date", "Timestamp") |
+        !vapply(lapply(groups, ibex_column_levels, x = x), is.null, logical(1))
+    if (!all(known)) {
+        ibex_unsupported("Native cur_group_id() does not take these keys.", expr)
     }
     columns <- lapply(groups, function(name) {
         # Each key's own place puts its missing value last.

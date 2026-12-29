@@ -110,6 +110,10 @@ and where answers can differ from dplyr's. In R, find it with
 
 After a fallback the result is an ordinary tibble, and later verbs run in dplyr.
 
+`slice_sample()` takes the rows that dplyr would take after the same `set.seed()`.
+`options(ibex.sampling = "ibex")` lets Ibex draw them instead, which is faster but
+gives [other rows](inst/dplyr-compatibility.md#sampling).
+
 ## Reading files
 
 `ibex_read_parquet()` and `ibex_read_csv()` return a lazy table straight from a

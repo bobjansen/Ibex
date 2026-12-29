@@ -909,6 +909,115 @@ ibex_sample_rows <- function(x, size, replace, weight, by = NULL) {
     })
 }
 
+# A bound for uniform random numbers of `rows` rows, below which at least `wanted`
+# of them lie but for a chance of less than 1e-9.
+ibex_sample_cutoff <- function(wanted, rows) min(1, (wanted + 8 * sqrt(wanted) + 40) / rows)
+
+# Whether options(ibex.sampling = ) lets Ibex draw the rows, which is faster but
+# gives others than dplyr.
+ibex_samples_natively <- function() {
+    choice <- getOption("ibex.sampling", "dplyr")
+    if (!rlang::is_string(choice) || !choice %in% c("dplyr", "ibex")) {
+        rlang::abort('The option `ibex.sampling` must be "dplyr" or "ibex".')
+    }
+    choice == "ibex"
+}
+
+# As ibex_sample_rows() without replacement, with the draw in Ibex: each row gets a
+# random key, and each group keeps the rows of its lowest keys. With weights the
+# key is exponential with the weight as its rate, which gives a row the chance it
+# has in sample.int(). `limit(rows)` is the code for the highest place to keep,
+# and `size(n)` that number in R.
+#
+# The sample is made at once, for its plan would draw anew each time it runs. Its
+# seed comes from R, so set.seed() repeats it.
+ibex_sample_natively <- function(x, size, limit, weight, by = NULL, count = NULL, check = FALSE) {
+    original <- x$schema$names
+    kept_groups <- x$groups
+    ibex_compose(x, function(x) {
+        occupied <- ibex_plan_names(x)
+        private <- setdiff(sprintf("__ibex_sample_%04d", seq_len(length(occupied) + 5L)), occupied)
+        group <- private[[1L]]
+        key <- private[[2L]]
+        place <- private[[3L]]
+        rows <- private[[4L]]
+        wt <- private[[5L]]
+        column <- function(name) list(kind = "column", name = name)
+        add <- function(x, name, value) {
+            if (is.null(by)) rlang::inject(dplyr::mutate(x, !!name := !!value))
+            else rlang::inject(dplyr::mutate(x, !!name := !!value, .by = tidyselect::all_of(!!by)))
+        }
+        weighted <- !rlang::quo_is_null(weight)
+        if (weighted) {
+            x <- add(x, wt, weight)
+            if (!ibex_column_types(x, wt) %in% c("Int64", "Float64")) {
+                ibex_unsupported("Native sampling requires numeric weights.")
+            }
+        }
+        grouped <- length(by %||% x$groups) > 0L
+        if (grouped) x <- add(x, group, quote(dplyr::cur_group_id()))
+        x$groups <- character()
+        keys <- if (grouped) group else character()
+
+        # Without groups and weights, a cutoff on the key leaves few rows to sort.
+        cut <- !grouped && !weighted
+        wanted <- NULL
+        if (weighted || check || cut) {
+            value <- rlang::sym(wt)
+            fields <- list(rows = quote(dplyr::n()))
+            if (weighted) {
+                fields$bad <- rlang::expr(sum(is.na(!!value) | !!value < 0 | !!value == Inf))
+                fields$usable <- rlang::expr(sum(!!value > 0, na.rm = TRUE))
+            }
+            counted <- collect(rlang::inject(dplyr::summarise(x, !!!fields, .by = tidyselect::all_of(!!keys))))
+            wanted <- vapply(counted$rows, size, numeric(1))
+            if (weighted && any(counted$bad[wanted > 0] > 0)) {
+                rlang::abort("Weights must be finite and not negative.", call = NULL)
+            }
+            if (weighted && any(counted$usable < wanted)) rlang::abort("Too few positive probabilities.", call = NULL)
+        }
+
+        random <- ibex_call("rand_uniform", list("0.0", "1.0"))
+        if (weighted) random <- ibex_fragment("(0.0 - ", ibex_call("log", list(random)), ") / ", column(wt))
+        x <- ibex_add_private_field(x, key, random, "Float64")
+        keep <- function(x, ...) {
+            schema <- x$schema
+            schema$rows <- NA_real_
+            ibex_append_step(x, list(kind = "filter", predicates = list(ibex_fragment("(", ..., ")"))), schema = schema)
+        }
+        number <- function(value) sprintf("%.0f", value)
+        draw <- function(cutoff = 1) {
+            if (cut) {
+                if (cutoff < 1) x <- keep(x, column(key), " < ", sprintf("%.17f", cutoff))
+                x <- dplyr::arrange(x, !!rlang::sym(key))
+                x <- ibex_add_private_field(x, place, ibex_call("cumsum", list("1")), "Int64")
+                x <- keep(x, column(place), " <= ", number(wanted))
+            } else if (!grouped && !is.null(count) && count <= 10000) {
+                # Ibex keeps the first few rows of an order without sorting the others.
+                # For more than about 20,000 of them, ranking all rows is faster.
+                x <- dplyr::slice_head(dplyr::arrange(x, !!rlang::sym(key)), n = count)
+            } else {
+                x <- ibex_add_private_field(x, place, ibex_call("rank", list(column(key), method = "first")), "Int64", by = keys)
+                x <- ibex_add_private_field(x, rows, "count()", "Int64", by = keys)
+                x <- keep(x, column(place), " <= ", limit(column(rows)))
+                x <- dplyr::arrange(x, !!!rlang::syms(c(keys, key)))
+            }
+            x <- dplyr::select(x, tidyselect::all_of(original))
+            session_eval(x$session, sprintf("seed_rng(%d);", sample.int(.Machine$integer.max, 1L)))
+            compute(x)
+        }
+        if (cut) {
+            out <- draw(ibex_sample_cutoff(wanted, counted$rows))
+            # Too few rows below the cutoff, which says nothing about which: draw anew.
+            if (out$schema$rows < wanted) out <- draw()
+        } else {
+            out <- draw()
+        }
+        out$groups <- kept_groups
+        out
+    })
+}
+
 ibex_check_replace <- function(verb, replace) {
     if (!isTRUE(replace) && !identical(replace, FALSE)) ibex_refuse_verb(verb, "requires `replace` to be TRUE or FALSE.")
 }
@@ -933,7 +1042,17 @@ slice_sample.ibex_tbl <- function(.data, ..., n, prop, by = NULL, weight_by = NU
             if (!replace || amount < 0) wanted <- min(wanted, rows)
             max(wanted, 0)
         }
-        ibex_sample_rows(.data, size, replace, weight_by, ibex_resolve_by(.data, by, arg = "by"))
+        by_cols <- ibex_resolve_by(.data, by, arg = "by")
+        if (replace || !ibex_samples_natively()) return(ibex_sample_rows(.data, size, replace, weight_by, by_cols))
+        number <- format(abs(amount), digits = 17, scientific = FALSE)
+        if (!grepl(".", number, fixed = TRUE)) number <- paste0(number, ".0")
+        limit <- function(rows) {
+            part <- if (prop_missing) number else ibex_fragment("floor(", number, " * ", rows, ")")
+            # The place is whole, so this rounds as size() does.
+            if (amount >= 0) part else if (prop_missing) ibex_fragment(rows, " - ", number)
+            else ibex_fragment("ceil(", rows, " - ", number, " * ", rows, ")")
+        }
+        ibex_sample_natively(.data, size, limit, weight_by, by_cols, count = if (prop_missing && amount >= 0) amount)
     }, function(local) {
         args <- list(...)
         if (!n_missing) args$n <- n
@@ -959,13 +1078,16 @@ sample_n.ibex_tbl <- function(tbl, size, replace = FALSE, weight = NULL, .env = 
     run <- function(local) dplyr::sample_n(local, !!size, replace = replace, weight = !!weight, .env = .env, ...)
     ibex_with_fallback(tbl, "sample_n", function() {
         wanted <- ibex_sample_size(tbl, "sample_n", size, replace, ...)
-        ibex_sample_rows(tbl, function(rows) {
+        rows_wanted <- function(rows) {
             if (wanted > rows && !replace) {
                 rlang::abort(c(paste0("`size` must be less than or equal to ", rows, " (size of data)."),
                                i = "set `replace = TRUE` to use sampling with replacement."), call = NULL)
             }
             trunc(wanted)
-        }, replace, weight)
+        }
+        if (replace || !ibex_samples_natively()) return(ibex_sample_rows(tbl, rows_wanted, replace, weight))
+        ibex_sample_natively(tbl, rows_wanted, function(rows) format(trunc(wanted), scientific = FALSE), weight,
+                             count = trunc(wanted), check = TRUE)
     }, run)
 }
 
@@ -977,7 +1099,14 @@ sample_frac.ibex_tbl <- function(tbl, size = 1, replace = FALSE, weight = NULL, 
         part <- ibex_sample_size(tbl, "sample_frac", size, replace, ...)
         # More than all rows is for dplyr to refuse.
         if (part > 1 && !replace) ibex_refuse_verb("sample_frac", "takes at most all rows.")
-        ibex_sample_rows(tbl, function(rows) round(rows * part), replace, weight)
+        if (replace || !ibex_samples_natively()) {
+            return(ibex_sample_rows(tbl, function(rows) round(rows * part), replace, weight))
+        }
+        number <- format(part + 0, digits = 17, scientific = FALSE)
+        if (!grepl(".", number, fixed = TRUE)) number <- paste0(number, ".0")
+        ibex_sample_natively(tbl, function(rows) round(rows * part), function(rows) {
+            ibex_fragment("round(", rows, " * ", number, ", Bankers)")
+        }, weight)
     }, run)
 }
 

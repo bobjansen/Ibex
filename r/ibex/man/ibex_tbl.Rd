@@ -38,6 +38,10 @@ interpolated into source. Unsupported calls are classified when their verb is
 constructed. Once a permitted fallback returns a local tibble, later verbs stay
 local. Arbitrary R closures never execute as Ibex worker kernels.
 
+\code{dplyr::slice_sample()} takes the rows that dplyr takes from the same seed.
+With \code{options(ibex.sampling = "ibex")} Ibex draws them, which is faster but
+gives other rows. \code{set.seed()} repeats those too.
+
 The installed \file{dplyr-compatibility.md} file contains the supported verb,
 function, type, null, grouping, and ordering matrix.
 }

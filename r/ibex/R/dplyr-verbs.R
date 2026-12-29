@@ -811,6 +811,219 @@ pivot_wider.ibex_tbl <- function(data, ..., id_cols = NULL, names_from = name, n
     }, replay)
 }
 
+# The older pair, whose rows come in another order: gather() has one column after the
+# other, and spread() sorts them.
+gather.ibex_tbl <- function(data, key = "key", value = "value", ..., na.rm = FALSE, convert = FALSE,
+                            factor_key = FALSE) {
+    key <- rlang::as_string(rlang::ensym(key))
+    value <- rlang::as_string(rlang::ensym(value))
+    dots <- rlang::enquos(...)
+    replay <- function(local) {
+        tidyr::gather(local, !!key, !!value, !!!dots, na.rm = na.rm, convert = convert, factor_key = factor_key)
+    }
+    ibex_with_fallback(data, "gather", function() {
+        if (!rlang::is_bool(na.rm) || !identical(convert, FALSE) || !rlang::is_bool(factor_key)) {
+            ibex_refuse_verb("gather", "requires `convert = FALSE`.")
+        }
+        names <- if (length(dots)) ibex_selected_names(data, dots) else setdiff(data$schema$names, c(key, value))
+        if (!length(names)) return(data)
+        ibex_compose(data, function(x) {
+            long <- tidyr::pivot_longer(x, tidyselect::all_of(names), names_to = key, values_to = value,
+                                        values_drop_na = na.rm)
+            place <- ibex_private_name(long)
+            state <- ibex_state(long)
+            code <- ibex_call("index_in", list(list(kind = "column", name = key), ibex_capture_series(state, names)))
+            long <- ibex_add_private_field(long, place, code, "Int64", scalars = state$scalars)
+            out <- ibex_without_column(dplyr::arrange(long, !!rlang::sym(place)), place)
+            if (factor_key) out <- dplyr::mutate(out, !!key := factor(.data[[!!key]], levels = !!names))
+            out
+        })
+    }, replay)
+}
+
+spread.ibex_tbl <- function(data, key, value, fill = NA, convert = FALSE, drop = TRUE, sep = NULL) {
+    key <- rlang::enquo(key)
+    value <- rlang::enquo(value)
+    replay <- function(local) {
+        tidyr::spread(local, !!key, !!value, fill = fill, convert = convert, drop = drop, sep = sep)
+    }
+    ibex_with_fallback(data, "spread", function() {
+        if (!identical(convert, FALSE) || !isTRUE(drop) || length(fill) != 1L || !(is.null(sep) || rlang::is_string(sep))) {
+            ibex_refuse_verb("spread", "requires `convert = FALSE`, `drop = TRUE` and one value for `fill`.")
+        }
+        key <- tidyselect::vars_pull(data$schema$names, !!key)
+        value <- tidyselect::vars_pull(data$schema$names, !!value)
+        ids <- setdiff(data$schema$names, c(key, value))
+        ibex_compose(data, function(x) {
+            # The names of the new columns are in the data, so this asks for them at once.
+            groups <- x$groups
+            x$groups <- character()
+            keys <- collect(dplyr::distinct(x, dplyr::pick(tidyselect::all_of(key))))[[key]]
+            if (anyNA(keys)) ibex_refuse_verb("spread", "requires a key without missing values.")
+            prefix <- if (!is.null(sep)) paste0(key, sep) else ""
+            columns <- paste0(prefix, as.character(sort(keys)))
+            wide <- tidyr::pivot_wider(x, names_from = tidyselect::all_of(key), values_from = tidyselect::all_of(value),
+                                       names_prefix = prefix)
+            if (!setequal(wide$schema$names, c(ids, columns))) ibex_refuse_verb("spread", "cannot name the new columns.")
+            # Here `fill` also stands in for a value that is missing in the data.
+            if (!is.na(fill)) {
+                wide <- tidyr::replace_na(wide, stats::setNames(rep(list(fill), length(columns)), columns))
+            }
+            wide <- dplyr::arrange(wide, dplyr::pick(tidyselect::all_of(ids)))
+            out <- dplyr::select(wide, tidyselect::all_of(c(ids, columns)))
+            out$groups <- intersect(groups, ids)
+            out
+        })
+    }, replay)
+}
+
+# ---- Text into columns -------------------------------------------------------
+
+# `data` with new columns in the place of `col`, or after it. `build(x, text, state)`
+# has the code of each, from the name of a column that holds the text of `col`.
+ibex_split_column <- function(verb, data, col, into, remove, convert, build) {
+    if (!is.character(into) || !identical(convert, FALSE) || !rlang::is_bool(remove)) {
+        ibex_refuse_verb(verb, "requires names for the columns, and `convert = FALSE`.")
+    }
+    others <- if (remove) setdiff(data$schema$names, col) else data$schema$names
+    named <- which(!is.na(into))
+    if (!length(named) || anyDuplicated(into[named]) || any(into[named] %in% others)) {
+        ibex_refuse_verb(verb, "requires new names for the columns.")
+    }
+    if (remove && col %in% c(data$groups, data$time_index)) {
+        ibex_refuse_verb(verb, "cannot remove a grouping column or a time index.")
+    }
+    ibex_compose(data, function(x) {
+        groups <- x$groups
+        x$groups <- character()
+        text <- ibex_private_name(x)
+        x <- dplyr::mutate(x, !!text := as.character(.data[[!!col]]))
+        state <- ibex_state(x)
+        codes <- build(x, text, state)
+        columns <- character()
+        for (i in named) {
+            columns[[length(columns) + 1L]] <- ibex_private_name(x)
+            x <- ibex_add_private_field(x, columns[[length(columns)]], codes[[i]], "String", scalars = state$scalars)
+        }
+        at <- match(col, data$schema$names)
+        before <- data$schema$names[seq_len(at - remove)]
+        after <- data$schema$names[-seq_len(at)]
+        order <- c(before, columns, after)
+        names(order) <- c(before, into[named], after)
+        out <- dplyr::select(x, tidyselect::all_of(order))
+        out$groups <- groups
+        out
+    })
+}
+
+separate.ibex_tbl <- function(data, col, into, sep = "[^[:alnum:]]+", remove = TRUE, convert = FALSE,
+                              extra = "warn", fill = "warn", ...) {
+    col <- rlang::enquo(col)
+    replay <- function(local) {
+        tidyr::separate(local, !!col, into = into, sep = sep, remove = remove, convert = convert, extra = extra,
+                        fill = fill, ...)
+    }
+    ibex_with_fallback(data, "separate", function() {
+        refuse <- function(problem) ibex_refuse_verb("separate", problem)
+        col <- tidyselect::vars_pull(data$schema$names, !!col)
+        if (...length()) refuse("takes no other arguments.")
+        n <- length(into)
+        if (is.numeric(sep)) {
+            # Between characters, counted from the start.
+            if (length(sep) != n - 1L || anyNA(sep) || any(sep < 0 | sep != trunc(sep)) || is.unsorted(sep)) {
+                refuse("splits at positions from the start, one fewer than the names.")
+            }
+            return(ibex_split_column("separate", data, col, into, remove, convert, function(x, text, state) {
+                from <- c(0, sep)
+                size <- c(diff(from), NA)
+                lapply(seq_len(n), function(i) {
+                    length <- if (i < n) format(size[[i]], scientific = FALSE)
+                    ibex_call("substring", c(list(list(kind = "column", name = text), format(from[[i]], scientific = FALSE)), length))
+                })
+            }))
+        }
+        if (!rlang::is_string(sep) || is.object(sep) || !nzchar(sep) || !n ||
+            !rlang::is_string(extra, c("warn", "merge", "drop")) || !rlang::is_string(fill, c("warn", "left", "right"))) {
+            refuse("requires a regular expression or positions, and known values of `extra` and `fill`.")
+        }
+        found <- ibex_regex_pattern(sep, "perl", "replace")
+        if (is.null(found) || !is.null(found$line_end)) refuse("cannot be sure that Ibex reads this pattern as R does.")
+        plain <- ibex_regex_plain(sep)
+        merge <- extra == "merge"
+        ibex_split_column("separate", data, col, into, remove, convert, function(x, text, state) {
+            capture <- function(value) ibex_capture_scalar(state, enc2utf8(value), NULL)$code
+            text <- list(kind = "column", name = text)
+            pieces <- ibex_fragment("(", ibex_call("regex_count", list(text, capture(found$code))), " + 1)")
+            # Ibex splits at a text, so one that is in no value takes the place of the matches.
+            mark <- "\u001f"
+            marked <- merge || is.null(plain)
+            split <- if (marked) {
+                limit <- if (merge) format(n - 1L) else "-1"
+                ibex_call("regex_replace", list(text, capture(found$code), capture(mark), limit))
+            } else text
+            ibex_check_pieces(x, pieces, if (marked) ibex_call("regex_count", list(text, capture(mark))), n,
+                              extra == "warn", fill == "warn", state)
+            get <- function(i) ibex_call("split_get", list(split, capture(if (marked) mark else plain), i))
+            lapply(seq_len(n), function(i) {
+                first <- get(format(i - 1L))
+                if (fill != "left") return(first)
+                last <- get(paste0("(", i - n - 1L, ")"))
+                ibex_fragment("(case { ", pieces, " < ", format(n), " => ", last, ", else => ", first, " })")
+            })
+        })
+    }, replay)
+}
+
+# Warns as tidyr does of rows with more or fewer than `n` pieces. For that, and to
+# see that no value holds the mark, it asks for the data at once.
+ibex_check_pieces <- function(x, pieces, marks, n, extra, missing, state) {
+    if (!extra && !missing && is.null(marks)) return(invisible())
+    count <- ibex_private_name(x)
+    x <- ibex_add_private_field(x, count, pieces, "Int64", scalars = state$scalars)
+    size <- rlang::expr(.data[[!!count]])
+    asked <- list(big = rlang::expr(sum(!!size > !!n, na.rm = TRUE)), small = rlang::expr(sum(!!size < !!n, na.rm = TRUE)))
+    if (!is.null(marks)) {
+        mark <- ibex_private_name(x)
+        x <- ibex_add_private_field(x, mark, marks, "Int64", scalars = state$scalars)
+        asked$marked <- rlang::expr(sum(.data[[!!mark]], na.rm = TRUE))
+    }
+    seen <- collect(dplyr::summarise(x, !!!asked))
+    if (!is.null(marks) && isTRUE(seen$marked > 0)) ibex_refuse_verb("separate", "cannot split text with the character U+001F.")
+    tell <- function(rows, problem, wrong) {
+        row <- ibex_private_name(x)
+        x <- ibex_add_private_field(x, row, ibex_call("cumsum", list("1")), "Int64")
+        at <- collect(dplyr::select(head(dplyr::filter(x, !!wrong), 21L), tidyselect::all_of(row)))[[1L]]
+        if (length(at) > 20L) at <- c(at[1:20], "...")
+        rlang::warn(paste0("Expected ", n, " pieces. ", problem, " in ", rows, " rows [", paste(at, collapse = ", "), "]."))
+    }
+    if (extra && isTRUE(seen$big > 0)) tell(seen$big, "Additional pieces discarded", rlang::expr(!!size > !!n))
+    if (missing && isTRUE(seen$small > 0)) tell(seen$small, "Missing pieces filled with `NA`", rlang::expr(!!size < !!n))
+}
+
+extract.ibex_tbl <- function(data, col, into, regex = "([[:alnum:]]+)", remove = TRUE, convert = FALSE, ...) {
+    col <- rlang::enquo(col)
+    replay <- function(local) {
+        tidyr::extract(local, !!col, into = into, regex = regex, remove = remove, convert = convert, ...)
+    }
+    ibex_with_fallback(data, "extract", function() {
+        refuse <- function(problem) ibex_refuse_verb("extract", problem)
+        col <- tidyselect::vars_pull(data$schema$names, !!col)
+        if (...length() || !rlang::is_string(regex) || is.object(regex) || !nzchar(regex)) refuse("requires one regular expression.")
+        found <- ibex_regex_pattern(regex, "perl", "extract")
+        if (is.null(found)) refuse("cannot be sure that Ibex reads this pattern as R does.")
+        if (found$groups - length(found$line_end) != length(into)) refuse("requires a group for each name.")
+        ibex_split_column("extract", data, col, into, remove, convert, function(x, text, state) {
+            pattern <- ibex_capture_scalar(state, enc2utf8(found$code), NULL)$code
+            group <- function(i) ibex_call("regex_extract", list(list(kind = "column", name = text), pattern, format(i)))
+            # A group that takes no part in the match is empty in R.
+            lapply(seq_along(into), function(i) {
+                ibex_fragment("(case { is_null(", group(0L), ") => null, else => ",
+                              ibex_call("coalesce", list(group(i), ibex_quote_string(""))), " })")
+            })
+        })
+    }, replay)
+}
+
 # ---- Groups ------------------------------------------------------------------
 
 # The keys of the groups, and how many rows each has.
@@ -1139,9 +1352,5 @@ group_map.ibex_tbl <- ibex_local_verb("dplyr", "group_map", ".data")
 group_modify.ibex_tbl <- ibex_local_verb("dplyr", "group_modify", ".data")
 group_data.ibex_tbl <- ibex_local_verb("dplyr", "group_data", ".data")
 group_indices.ibex_tbl <- ibex_local_verb("dplyr", "group_indices", ".data")
-gather.ibex_tbl <- ibex_local_verb("tidyr", "gather", "data")
-spread.ibex_tbl <- ibex_local_verb("tidyr", "spread", "data")
-separate.ibex_tbl <- ibex_local_verb("tidyr", "separate", "data")
 separate_rows.ibex_tbl <- ibex_local_verb("tidyr", "separate_rows", "data")
-extract.ibex_tbl <- ibex_local_verb("tidyr", "extract", "data")
 uncount.ibex_tbl <- ibex_local_verb("tidyr", "uncount", "data")

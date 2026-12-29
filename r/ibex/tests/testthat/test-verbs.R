@@ -367,6 +367,84 @@ test_that("pivot_wider takes a column named n", {
     ), sorted = TRUE, input = input)
 })
 
+test_that("gather and spread give the rows of tidyr in its order", {
+    expect_verbs(list(
+        function(t) tidyr::gather(t, k, v, x, y),
+        function(t) tidyr::gather(t, "k", "v", x, i, na.rm = TRUE),
+        function(t) tidyr::gather(dplyr::select(t, id, g, s), "k", "v", -id),
+        function(t) tidyr::gather(dplyr::select(t, x, y)),
+        function(t) tidyr::gather(dplyr::group_by(dplyr::select(t, g, x, y), g), k, v, y, x, factor_key = TRUE),
+        function(t) tidyr::spread(dplyr::select(dplyr::filter(t, !is.na(g)), id, g, x), g, x),
+        function(t) tidyr::spread(dplyr::select(dplyr::filter(t, !is.na(g)), id, g, i), g, i, fill = 0L),
+        function(t) tidyr::spread(dplyr::select(dplyr::filter(t, !is.na(f)), id, f, s), f, s, fill = "?", sep = "_"),
+        function(t) tidyr::spread(dplyr::group_by(dplyr::select(t, g, id, y), g), id, y)
+    ))
+    # Numbers sort as numbers.
+    expect_verbs(list(function(t) tidyr::spread(t, k, v)),
+                 input = tibble::tibble(id = c(2, 1, 2), k = c(10, 9, 9), v = c("a", "b", "c")))
+    expect_verbs(list(
+        function(t) tidyr::gather(t, k, v, x, y, convert = TRUE),
+        function(t) tidyr::spread(dplyr::select(t, id, g, x), g, x)
+    ), native = FALSE)
+    expect_error(tidyr::spread(ibex_tbl(tibble::tibble(k = c("a", "a"), v = 1:2, id = 1), fallback = "collect"), k, v),
+                 "unique combination")
+})
+
+test_that("separate and extract split text as tidyr does", {
+    input <- tibble::tibble(
+        id = 1:9, s = c("a-b", "a", "a-b-c", NA, "", "-a", "\u00e9_\u00fc", "a--b", "x-y-"),
+        g = rep(c("u", "v", "w"), 3), f = factor(rep(c("p.q", "r.s", NA), 3)), n = 11:19,
+        d = as.Date("2026-01-30") + 0:8
+    )
+    expect_verbs(input = input, list(
+        function(t) tidyr::separate(t, s, c("x", "y"), extra = "drop", fill = "right"),
+        function(t) tidyr::separate(t, s, c("x", "y", "z"), sep = "-", extra = "drop", fill = "left"),
+        function(t) tidyr::separate(t, s, c("x", "y"), extra = "merge", fill = "left"),
+        function(t) tidyr::separate(t, s, c("x", "y"), sep = "-", extra = "merge", fill = "right"),
+        function(t) tidyr::separate(t, s, "x", sep = "-", extra = "merge"),
+        function(t) tidyr::separate(t, s, c("s", NA), sep = "[-_]", extra = "drop", fill = "right"),
+        function(t) tidyr::separate(t, s, c("x", "y"), sep = "\\.", remove = FALSE, fill = "right"),
+        function(t) tidyr::separate(dplyr::group_by(t, g), f, c("x", "y")),
+        function(t) tidyr::separate(t, d, c("year", "month", "day")),
+        function(t) tidyr::separate(t, n, c("x", "y"), sep = 1),
+        function(t) tidyr::separate(t, s, c("x", "y", "z"), sep = c(1, 2)),
+        function(t) tidyr::extract(t, s, "x"),
+        function(t) tidyr::extract(t, s, c("x", "y"), "([a-z])-([a-z])"),
+        # A group that takes no part is empty, not missing.
+        function(t) tidyr::extract(t, s, c("x", "y"), "(a)(-b)?"),
+        function(t) tidyr::extract(t, s, c("x", NA), "^([a-z]*)(-)", remove = FALSE),
+        function(t) tidyr::extract(t, f, "x", "\\.(.)$")
+    ))
+    # The warnings of tidyr, with their rows.
+    warned <- function(t, ...) {
+        said <- character()
+        withCallingHandlers(dplyr::collect(tidyr::separate(t, s, c("x", "y"), ...)), warning = function(w) {
+            said <<- c(said, gsub("\n", " ", conditionMessage(w)))
+            invokeRestart("muffleWarning")
+        })
+        said
+    }
+    long <- tibble::tibble(s = rep(c("a", "a b", "a b c"), 25))
+    for (local in list(input, long)) {
+        lazy <- ibex_tbl(local, fallback = "error")
+        expect_length(warned(local), 2L)
+        expect_identical(warned(lazy), warned(local))
+        expect_identical(warned(lazy, extra = "merge"), warned(local, extra = "merge"))
+        expect_identical(warned(lazy, fill = "left"), warned(local, fill = "left"))
+    }
+    lazy <- ibex_tbl(input, fallback = "error")
+    refused <- function(query) expect_error(query, class = "ibex_translation_error")
+    refused(tidyr::separate(lazy, s, c("x", "y"), convert = TRUE))
+    refused(tidyr::separate(lazy, s, c("x", "y"), sep = -1))
+    refused(tidyr::separate(lazy, s, c("x", "y"), sep = "(?=-)"))
+    refused(tidyr::separate(lazy, s, c("id", "y")))
+    refused(tidyr::separate(dplyr::group_by(lazy, s), s, c("x", "y")))
+    refused(tidyr::extract(lazy, s, "x", "(a)|(b)"))
+    # Ibex marks the splits with this character.
+    marked <- ibex_tbl(tibble::tibble(s = "a\u001fb-c"), fallback = "error")
+    refused(tidyr::separate(marked, s, c("x", "y"), sep = "[-]"))
+})
+
 test_that("other verbs run in local dplyr under each fallback policy", {
     patch <- tibble::tibble(id = 2:3, y = c(20, 30))
     expect_verbs(list(
@@ -427,7 +505,7 @@ test_that("tidyr verbs are native for the common forms", {
         function(t) tidyr::pivot_longer(t, c(x, s), values_transform = as.character),
         function(t) tidyr::pivot_longer(t, c(x, y), names_prefix = "x"),
         function(t) tidyr::pivot_wider(t, id_cols = g, names_from = b, values_from = y, values_fn = length),
-        function(t) tidyr::separate(t, d, c("year", "month", "day")),
+        function(t) tidyr::separate(t, d, c("year", "month", "day"), convert = TRUE),
         function(t) tidyr::complete(dplyr::group_by(t, g), id),
         function(t) tidyr::complete(t, b, fill = list(x = 0), explicit = FALSE),
         function(t) tidyr::expand(t, id / 2),

@@ -7,6 +7,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_grid.hpp>
 
 #include <algorithm>
 #include <array>
@@ -32,7 +33,8 @@ struct NodeId {
     auto operator<=>(const NodeId&) const noexcept = default;
 };
 
-/// Duration type for window specifications (nanoseconds).
+/// Duration type for window specifications: nanoseconds, or calendar months
+/// (`calendar_months`, core/time_grid.hpp).
 using Duration = std::chrono::nanoseconds;
 
 /// Forward declarations

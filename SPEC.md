@@ -3905,13 +3905,22 @@ Duration literals specify time spans for windowing and tolerance parameters:
 | `h`    | hour         | 3,600,000,000,000      |
 | `d`    | day          | 86,400,000,000,000     |
 | `w`    | week         | 604,800,000,000,000    |
-| `mo`   | month        | ~30.44d (calendar)     |
-| `y`    | year         | ~365.25d (calendar)    |
+| `mo`   | month        | none (calendar)        |
+| `y`    | year         | none (12 months)       |
 
 `mo` (not `m`) distinguishes months from minutes. Month and year durations are
 calendar-aware: `1mo` from Jan 15 means Feb 15, not a fixed nanosecond count.
-They may only appear in `window` clauses and `tolerance` arguments, not in
-arithmetic.
+They may only appear in `resample` and `window` clauses, as the window of a
+rolling call, and in `tolerance` arguments, not in arithmetic. The longest is
+285 years.
+
+**The grid.** `resample` and `window … aligned` cut time into buckets that count
+from the start of 1970: those of a day or less begin at midnight 1970-01-01, those
+of a whole number of weeks (`1w`, `2w`, and so also `7d`) on Monday 1970-01-05, and
+those of months and years in January 1970. So a `1w` bar starts on a Monday, a
+`1mo` bar on the first of a month, a `3mo` bar is a quarter and a `1y` bar a year,
+the same starts as `date_trunc` gives (Section 12). On a zoned time index
+`resample` cuts at these times on the local clock.
 
 In an expression, a duration literal of any other unit is an `Int64`, its number
 of nanoseconds. There is no duration column type: `filled - sent` is an `Int64`
@@ -3945,6 +3954,11 @@ Note this differs from SQL's `RANGE BETWEEN INTERVAL … PRECEDING AND CURRENT
 ROW`, which is closed on both ends; it matches the pandas and Polars default
 (`closed="right"`).
 
+A window of months, as `window 1mo`, starts after the same day and time that many
+months before the row: at Mar 15 09:00 it holds the rows after Feb 15 09:00. Where
+that month has no such day it starts after the month's last instant, so at Mar 31
+it holds all of March. Months are those of UTC, also on a zoned time index.
+
 **A guard.** `where <guard> update` works in a window as anywhere else
 (Section 5.3): every rolling call and aggregate, in the guard or a field, reads
 its row's whole range, including rows the guard rejects. Only the rows the
@@ -3956,16 +3970,16 @@ sums those ranks over each row's range.
 tf[window 5m, where price > 0 update { avg_5m = rolling_mean(price) }]
 ```
 
-**`aligned`.** Adding `aligned` snaps the window to a fixed epoch-aligned grid
-instead: for a row at time `t` the range becomes `[floor(t / duration) · duration,
-t]`. Its left edge *is* closed, unlike the sliding form above — a row landing
+**`aligned`.** Adding `aligned` snaps the window to the grid of
+Section 9.2 instead: for a row at time `t` the range runs from the start of its
+bucket to `t`. Its left edge *is* closed, unlike the sliding form above — a row landing
 exactly on a bucket boundary belongs to that bucket, which is what makes the
 range agree with `resample`'s `[start, start + duration)`. The window
 **resets on each grid boundary** (`…:00.000, :00.010, …` for a
 `10ms` window) rather than sliding continuously. This is the bar-in-progress
 view — combined with `select`, each row is the OHLC accumulated since the current
 bucket opened, and the last row of each bucket equals that bucket's `resample`
-bar. The grid is always epoch-aligned.
+bar. The grid is that of UTC, also on a zoned time index.
 
 ```
 tf[select { open  = first(price), high = max(price),
@@ -3973,7 +3987,7 @@ tf[select { open  = first(price), high = max(price),
 ```
 
 `resample` accepts `aligned` too, for symmetry; resample buckets are already
-epoch-aligned, so it has no additional effect there. Empty grid buckets (no
+on that grid, so it has no additional effect there. Empty grid buckets (no
 ticks) simply produce no rows — there is no gap-filling.
 
 **Constraint.** `window` requires a `TimeFrame` (constraint C12) with
@@ -4033,8 +4047,8 @@ t[window 5m, update { sd = rolling_std(r, default = 0.0) }]
 **Window bounds.** `window_start()` and `window_end()` return the *nominal*
 bounds of the window a row belongs to (as `Timestamp`, or `Date` for a Date time
 index) — derived from the row's timestamp and the clause duration, not from where
-data actually falls. For an `aligned` window they are the grid boundaries
-`floor(t/dur)·dur` and that `+ dur`; for a trailing window they are `t - dur` and
+data actually falls. For an `aligned` window they are the boundaries of
+the bucket; for a trailing window they are `t - dur` and
 `t`. Both require an enclosing `window` clause. With `aligned`, `window_start()`
 is the canonical bar label — the same timestamp the finished `resample` bar
 carries:

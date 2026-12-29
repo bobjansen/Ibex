@@ -322,10 +322,10 @@ auto sys_time_to_local(std::string_view zone, std::int64_t nanos) -> std::int64_
     });
 }
 
-auto local_bucket_start(std::string_view zone, std::int64_t nanos, std::int64_t duration_nanos)
+auto local_bucket_start(std::string_view zone, std::int64_t nanos, const TimeGrid& grid)
     -> std::int64_t {
     const std::int64_t local_nanos = sys_time_to_local(zone, nanos);
-    const std::int64_t boundary = floor_div(local_nanos, duration_nanos) * duration_nanos;
+    const std::int64_t boundary = grid.start(local_nanos);
     // A bucket boundary is normally a valid local time. If a transition skips
     // it, mktime-based conversion below follows chrono::choose::earliest.
     return local_time_to_sys(zone, boundary).value_or(nanos);

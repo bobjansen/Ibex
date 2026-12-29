@@ -11,6 +11,7 @@
 #include <ibex/core/enums.hpp>
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/core/time_grid.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
@@ -3884,22 +3885,19 @@ struct WindowTask {
         bool cut = false;
         if (const auto* ts = std::get_if<Column<Timestamp>>(tcv)) {
             const std::int64_t unit = duration.count();
-            if (unit > 0) {
-                const auto bucket_of = [&](std::size_t r) {
-                    return window_bucket_index((*ts)[r].nanos, unit);
-                };
+            if (unit != 0) {
+                const TimeGrid grid(unit, kTimestampTicksPerDay);
+                const auto bucket_of = [&](std::size_t r) { return grid.start((*ts)[r].nanos); };
                 for (const auto& task : tasks) {
                     split_at_bucket_bounds(task.rows, target, bucket_of, split);
                 }
                 cut = true;
             }
         } else if (const auto* dt = std::get_if<Column<Date>>(tcv)) {
-            static constexpr std::int64_t kNsPerDay = 86'400'000'000'000LL;
-            const std::int64_t unit = duration.count() / kNsPerDay;
-            if (unit > 0) {
-                const auto bucket_of = [&](std::size_t r) {
-                    return window_bucket_index((*dt)[r].days, unit);
-                };
+            const std::int64_t unit = width_in_ticks(duration.count(), kDateTicksPerDay);
+            if (unit != 0) {
+                const TimeGrid grid(unit, kDateTicksPerDay);
+                const auto bucket_of = [&](std::size_t r) { return grid.start((*dt)[r].days); };
                 for (const auto& task : tasks) {
                     split_at_bucket_bounds(task.rows, target, bucket_of, split);
                 }

@@ -1,0 +1,14 @@
+// Windows of a month reach back to the same day of the month before, and aligned
+// ones to the first of the month.
+let ticks = Table {
+    t = [ts"2023-12-31T23:00:00Z", ts"2024-01-01T00:00:00Z", ts"2024-01-31T10:00:00Z",
+         ts"2024-02-29T10:00:00Z", ts"2024-03-01T00:00:00Z", ts"2024-03-30T09:00:00Z",
+         ts"2024-03-31T09:00:00Z", ts"2024-04-01T00:00:00Z"],
+    g = [1, 2, 1, 2, 1, 2, 1, 2],
+    v = [1, 2, 3, 4, 5, 6, 7, 8],
+};
+let tf = as_timeframe(ticks, "t");
+
+tf[window 1mo, update { s = rolling_sum(v), w = window_start() }]
+  [window 1mo aligned, update { a = rolling_sum(v), aw = window_start(), e = window_end() }]
+  [update { by_g = rolling_sum(v, 1mo) }, by g];

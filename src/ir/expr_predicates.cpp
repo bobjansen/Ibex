@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/time_grid.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
@@ -611,21 +612,21 @@ auto expr_window_lookback(const Expr& expr, std::int64_t clause_nanos)
             }
             const auto* lit = na.value == nullptr ? nullptr : std::get_if<Literal>(&na.value->node);
             const auto* value = lit == nullptr ? nullptr : std::get_if<std::int64_t>(&lit->value);
-            if (value == nullptr || *value <= 0) {
+            if (value == nullptr || *value == 0 || (is_n && *value < 0)) {
                 return false;  // malformed; the evaluator will report it
             }
             if (is_n) {
                 // A window of n rows spans the current row and n-1 before it.
                 bound.rows = std::max(bound.rows, static_cast<std::size_t>(*value) - 1);
             } else {
-                bound.nanos = std::max(bound.nanos, *value);
+                bound.nanos = std::max(bound.nanos, longest_nanos(*value));
             }
             return true;
         }
-        if (clause_nanos <= 0) {
+        if (clause_nanos == 0) {
             return false;  // no clause to fall back on, so no bound to state
         }
-        bound.nanos = std::max(bound.nanos, clause_nanos);
+        bound.nanos = std::max(bound.nanos, longest_nanos(clause_nanos));
         return true;
     });
     if (!ok) {

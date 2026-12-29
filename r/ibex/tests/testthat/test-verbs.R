@@ -60,6 +60,24 @@ test_that("head and tail count rows of the table, not of each group", {
     expect_verbs(list(function(t) head(dplyr::group_by(t, g), -2), function(t) tail(t, -2)), native = FALSE)
 })
 
+test_that("count and tally name their column as dplyr does", {
+    named <- function(t) dplyr::rename(t, n = i)
+    expect_verbs(list(
+        function(t) dplyr::count(t, b, name = "y"),
+        function(t) dplyr::count(named(t), b),
+        function(t) dplyr::count(named(t), b, name = "n"),
+        function(t) dplyr::tally(dplyr::group_by(named(t), b), wt = id),
+        function(t) suppressMessages(dplyr::count(named(t), n))
+    ), sorted = TRUE)
+    # After a fallback the result has the groups of the input too.
+    expect_verbs(list(
+        function(t) dplyr::count(t, b, name = "b"),
+        function(t) dplyr::count(t, b, i, wt = bitwAnd(id, 1L))
+    ), native = FALSE)
+    lazy <- named(ibex_tbl(verbs_input(), fallback = "error"))
+    expect_message(dplyr::count(lazy, n), "Storing counts in `nn`")
+})
+
 test_that("slice takes constant row numbers", {
     k <- 3L
     expect_verbs(list(

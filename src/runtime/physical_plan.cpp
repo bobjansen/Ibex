@@ -635,7 +635,8 @@ auto plan_physical(const ir::Node& root, const TableRegistry& registry,
     plan_stats().plans_built.fetch_add(1, std::memory_order_relaxed);
 
     // These breakers use a single operator with no fan-out phase. TopK uses
-    // a serial bounded-heap selection, O(n log k); Tail materializes its input.
+    // a bounded-heap selection, or a sort of row numbers for many rows; Tail materializes its
+    // input.
     if (root.kind() == ir::NodeKind::Head || root.kind() == ir::NodeKind::Tail ||
         root.kind() == ir::NodeKind::TopK || root.kind() == ir::NodeKind::FilterHead ||
         root.kind() == ir::NodeKind::FilterTail) {

@@ -44,6 +44,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -3800,6 +3801,125 @@ TEST_CASE("grouped top-k: partitioned flat heaps take each group's stable-sort r
                 INFO("output row " << i);
                 REQUIRE(static_cast<std::size_t>(pid[i]) == want[i]);
             }
+        }
+    }
+}
+
+TEST_CASE("top-k of many rows: the stable sort's rows, held as tables",
+          "[runtime][chunked][topk]") {
+    // From 4096 rows on, an ungrouped top-k sorts row numbers by the keys
+    // rather than keeping heaps. Held rows are cut back every 262144 rows, and
+    // the worst one kept bounds the rows after it; a single chunk of four times
+    // that is bounded by its own first rows. Expected rows come from a stable
+    // sort computed here: most keys tie, so arrival decides the winners.
+    struct Case {
+        std::string order;
+        std::string limit;
+        std::size_t rows;
+        std::string grain;
+        int key;  // 0 x (NaNs), 1 n (nulls), 2 s then x, 3 -id (each row wins)
+        bool desc = false;
+        bool nulls_first = false;
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const Case& test :
+         {Case{"x", "head 5000", 1'100'000, "", 0},
+          Case{"x desc", "tail 5000", 1'100'000, "", 0, true},
+          Case{"r", "head 5000", 1'100'000, "", 3}, Case{"x", "head 5000", 600'000, "70001", 0},
+          Case{"x desc", "head 30000", 600'000, "70001", 0, true},
+          Case{"x", "tail 5000", 600'000, "70001", 0}, Case{"n", "head 5000", 600'000, "70001", 1},
+          Case{"n desc", "tail 100000", 600'000, "70001", 1, true},
+          Case{"n asc_nulls_first", "head 90000", 600'000, "70001", 1, false, true},
+          Case{"s, x", "head 5000", 600'000, "70001", 2},
+          Case{"r", "head 5000", 600'000, "70001", 3},
+          Case{"x", "head 50000", 20'000, "7001", 0}}) {
+        INFO("order { " << test.order << " }, " << test.limit << " of " << test.rows << " grain '"
+                        << test.grain << "'");
+        Column<double> x;
+        Column<std::int64_t> n;
+        Column<std::string> s;
+        Column<std::int64_t> r;
+        Column<std::int64_t> id;
+        runtime::ValidityBitmap n_valid;
+        n_valid.assign(test.rows, true);
+        for (std::size_t row = 0; row < test.rows; ++row) {
+            const std::size_t mixed = (row * 104'729) % 1'009;
+            x.push_back(mixed == 0 ? nan : static_cast<double>(mixed) - 500.0);
+            n.push_back(static_cast<std::int64_t>((row * 7'919) % 211) - 100);
+            if (row % 7 == 0) {
+                n_valid.set(row, false);
+            }
+            s.push_back(std::string(1, static_cast<char>('a' + (row % 5))));
+            r.push_back(-static_cast<std::int64_t>(row));
+            id.push_back(static_cast<std::int64_t>(row));
+        }
+        const auto x_before = [&](std::size_t a, std::size_t b) {
+            // NaN is above every number.
+            return !std::isnan(x[a]) && (std::isnan(x[b]) || x[a] < x[b]);
+        };
+        const auto before = [&](std::size_t a, std::size_t b) {
+            switch (test.key) {
+                case 0:
+                    return test.desc ? x_before(b, a) : x_before(a, b);
+                case 1:
+                    if (n_valid[a] != n_valid[b]) {
+                        return test.nulls_first ? !n_valid[a] : n_valid[a];
+                    }
+                    return n_valid[a] && (test.desc ? n[b] < n[a] : n[a] < n[b]);
+                case 2:
+                    return s[a] != s[b] ? s[a] < s[b] : x_before(a, b);
+                default:
+                    return a > b;
+            }
+        };
+        std::vector<std::size_t> want(test.rows);
+        // NOLINTNEXTLINE(modernize-use-ranges): Apple libc++ does not provide ranges::iota.
+        std::iota(want.begin(), want.end(), std::size_t{0});
+        std::ranges::stable_sort(want, before);
+        const std::size_t take = std::min<std::size_t>(std::stoul(test.limit.substr(5)), test.rows);
+        if (test.limit.starts_with("tail")) {
+            want.erase(want.begin(), want.end() - static_cast<std::ptrdiff_t>(take));
+        }
+        want.resize(take);
+
+        runtime::Table t;
+        t.add_column("x", x);
+        t.add_column("n", n, n_valid);
+        t.add_column("s", s);
+        t.add_column("r", std::move(r));
+        t.add_column("id", std::move(id));
+        runtime::TableRegistry registry;
+        registry.emplace("t", std::move(t));
+        std::optional<ChunkGrainGuard> guard;
+        if (!test.grain.empty()) {
+            guard.emplace(test.grain);
+        }
+        auto program = parser::parse("t[order { " + test.order + " }, " + test.limit + "];");
+        REQUIRE(program.has_value());
+        auto ir = parser::lower(program.value());
+        REQUIRE(ir.has_value());
+        for (const std::size_t threads : {std::size_t{4}, std::size_t{1}}) {
+            INFO("threads " << threads);
+            runtime::ExecutionContext exec;
+            exec.parallel_threads = threads;
+            exec.parallel_min_rows = 0;
+            const auto out =
+                runtime::interpret(*ir.value(), registry, nullptr, nullptr, nullptr, exec);
+            REQUIRE(out.has_value());
+            REQUIRE(out->rows() == want.size());
+            REQUIRE(out->properties().ordering().has_value());
+            const auto& ids = std::get<Column<std::int64_t>>(*out->find("id"));
+            const auto& texts = std::get<Column<std::string>>(*out->find("s"));
+            const auto& counts = *out->find_entry("n");
+            std::size_t wrong = 0;
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                const bool valid = !counts.validity.has_value() || (*counts.validity)[i];
+                wrong += static_cast<std::size_t>(ids[i]) != want[i] || texts[i] != s[want[i]] ||
+                                 valid != n_valid[want[i]]
+                             ? 1
+                             : 0;
+            }
+            CHECK(wrong == 0);
         }
     }
 }

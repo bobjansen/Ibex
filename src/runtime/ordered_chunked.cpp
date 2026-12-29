@@ -508,6 +508,22 @@ auto missing_key_filter(const ir::Expr& predicate, const std::string& key) -> st
     return column != nullptr && column->name == key ? std::optional{true} : std::nullopt;
 }
 
+/// `0, 1, ..., rows - 1` as an Int64 column over shared compact Int32
+/// storage: grown once and adopted by every top-k after that needs row ids, so
+/// a query pays no per-run fill for them.
+auto shared_row_ids(std::size_t rows) -> Column<std::int64_t> {
+    static std::mutex mutex;
+    static std::shared_ptr<ibex::detail::NoInitVector<std::int32_t>> ids;
+    const std::scoped_lock lock(mutex);
+    if (ids == nullptr || ids->size() < rows) {
+        auto grown = std::make_shared<ibex::detail::NoInitVector<std::int32_t>>(rows);
+        // NOLINTNEXTLINE(modernize-use-ranges): Apple libc++ does not provide ranges::iota.
+        std::iota(grown->begin(), grown->end(), std::int32_t{0});
+        ids = std::move(grown);
+    }
+    return Column<std::int64_t>::from_external_int32(ids, ids->data(), rows);
+}
+
 class ChunkedOrderedLimitOperator final : public Operator {
    public:
     enum class KeepMode : std::uint8_t { First, Last };
@@ -527,7 +543,8 @@ class ChunkedOrderedLimitOperator final : public Operator {
           missing_filter_(missing_filter),
           drop_nan_(drop_nan),
           scalars_(scalars),
-          externs_(externs) {}
+          externs_(externs),
+          bulk_(group_by->empty() && !keys->empty() && count >= kBulkMinCount) {}
 
     [[nodiscard]] auto next() -> std::expected<std::optional<Chunk>, std::string> override {
         if (emitted_) {
@@ -546,7 +563,7 @@ class ChunkedOrderedLimitOperator final : public Operator {
             Table t = chunk_to_table(std::move(*chunk_res.value()));
             if (missing_filter_ != nullptr) {
                 const auto* key = t.find_entry(keys_->front().name);
-                if (key == nullptr || key->validity.poison != nullptr ||
+                if (bulk_ || key == nullptr || key->validity.poison != nullptr ||
                     (drop_nan_ && !std::holds_alternative<Column<double>>(*key->column))) {
                     auto filtered = filter_table(t, *missing_filter_, scalars_, externs_);
                     if (!filtered.has_value()) {
@@ -559,7 +576,7 @@ class ChunkedOrderedLimitOperator final : public Operator {
                 const std::vector<std::size_t> idx;
                 empty_template_ = gather_rows(t, idx);
             }
-            auto err = accept_chunk(std::move(t));
+            auto err = bulk_ ? accept_bulk(std::move(t)) : accept_chunk(std::move(t));
             if (err.has_value()) {
                 return std::unexpected(std::move(*err));
             }
@@ -571,6 +588,14 @@ class ChunkedOrderedLimitOperator final : public Operator {
         emitted_ = true;
         if (!empty_template_.has_value()) {
             return std::optional<Chunk>{};
+        }
+        if (bulk_) {
+            if (auto err = trim_bulk(); err.has_value()) {
+                return std::unexpected(std::move(*err));
+            }
+            return std::optional<Chunk>{table_to_chunk(bulk_pieces_.empty()
+                                                           ? empty_template_.value_or(Table{})
+                                                           : std::move(bulk_pieces_.front()))};
         }
         return std::optional<Chunk>{table_to_chunk(build_output())};
     }
@@ -1053,6 +1078,248 @@ class ChunkedOrderedLimitOperator final : public Operator {
         }
         const bool lhs_first = ascending ? cmp < 0 : cmp > 0;
         return keep_mode_ == KeepMode::First ? lhs_first : !lhs_first;
+    }
+
+    /// The bulk path: an ungrouped top-k of many rows.
+    ///
+    /// The heaps box every row they take, and copy the winners out cell by
+    /// cell. For a hundred rows that is nothing; `order u, head 200000` over 2M
+    /// rows took fourteen times as long as sorting them all. Here rows are held
+    /// as tables instead. Each time enough have come in, their keys are sorted
+    /// beside a row number and the best `count_` rows gathered, so what is held
+    /// stays within a few times the output. The worst row kept is then a bound
+    /// that most later rows fail in place.
+    ///
+    /// Both sorts are stable and held rows precede newer ones, so ties break by
+    /// arrival, as in the heaps.
+    static constexpr std::size_t kBulkMinCount = 4096;
+
+    /// The held rows at which they are cut back to the best `count_`.
+    [[nodiscard]] auto bulk_block_rows() const -> std::size_t {
+        constexpr std::size_t kMinRows = std::size_t{1} << 18;
+        constexpr std::size_t kPerWinner = 4;
+        return count_ > std::numeric_limits<std::size_t>::max() / kPerWinner
+                   ? std::numeric_limits<std::size_t>::max()
+                   : std::max(count_ * kPerWinner, kMinRows);
+    }
+
+    [[nodiscard]] auto find_key_columns(const Table& table) const
+        -> std::expected<std::vector<const ColumnEntry*>, std::string> {
+        std::vector<const ColumnEntry*> columns;
+        columns.reserve(keys_->size());
+        for (const auto& key : *keys_) {
+            const auto* column = table.find_entry(key.name);
+            if (column == nullptr) {
+                return std::unexpected("order column not found: " + key.name +
+                                       " (available: " + format_columns(table) + ")");
+            }
+            columns.push_back(column);
+        }
+        return columns;
+    }
+
+    auto accept_bulk(Table chunk) -> std::optional<std::string> {
+        if (chunk.rows() == 0) {
+            return std::nullopt;
+        }
+        const auto key_columns = find_key_columns(chunk);
+        if (!key_columns.has_value()) {
+            return key_columns.error();
+        }
+        if (bulk_bound_.has_value()) {
+            const auto rows = rows_within(*key_columns, 0, chunk.rows(), *bulk_bound_);
+            if (rows.empty()) {
+                return std::nullopt;
+            }
+            if (rows.size() < chunk.rows()) {
+                chunk = permute_table_rows(chunk, rows, {}, exec_);
+            }
+        }
+        bulk_rows_ += chunk.rows();
+        bulk_pieces_.push_back(std::move(chunk));
+        bulk_trimmed_ = false;
+        return bulk_rows_ >= bulk_block_rows() ? trim_bulk() : std::nullopt;
+    }
+
+    /// Cut the held rows back to the best `count_`, in order.
+    auto trim_bulk() -> std::optional<std::string> {
+        if (bulk_trimmed_ || bulk_pieces_.empty()) {
+            return std::nullopt;
+        }
+        Table held;
+        if (bulk_pieces_.size() == 1) {
+            held = std::move(bulk_pieces_.front());
+        } else {
+            std::vector<Chunk> chunks;
+            chunks.reserve(bulk_pieces_.size());
+            for (auto& piece : bulk_pieces_) {
+                chunks.push_back(table_to_chunk(std::move(piece)));
+            }
+            auto table = materialize_operator(std::make_unique<ChunkListSource>(std::move(chunks)));
+            if (!table.has_value()) {
+                return std::move(table.error());
+            }
+            held = std::move(*table);
+        }
+        bulk_pieces_.clear();
+        const auto best = best_rows(held);
+        if (!best.has_value()) {
+            return best.error();
+        }
+        Table kept = permute_table_rows(held, *best, *keys_, exec_);
+        bulk_rows_ = kept.rows();
+        if (bulk_rows_ == count_) {
+            const auto key_columns = find_key_columns(kept);
+            if (!key_columns.has_value()) {
+                return key_columns.error();
+            }
+            bulk_bound_ = bound_at(*key_columns, worst_of(bulk_rows_));
+        }
+        bulk_pieces_.push_back(std::move(kept));
+        bulk_trimmed_ = true;
+        return std::nullopt;
+    }
+
+    /// Where the worst of `size` winners in output order sits: a `tail` keeps
+    /// the end of the order, so its first row is the one to beat.
+    [[nodiscard]] auto worst_of(std::size_t size) const -> std::size_t {
+        return keep_mode_ == KeepMode::First ? size - 1 : 0;
+    }
+
+    /// Row `row`'s keys as an entry that every row tested against it follows.
+    [[nodiscard]] static auto bound_at(const std::vector<const ColumnEntry*>& key_columns,
+                                       std::size_t row) -> Entry {
+        Entry entry;
+        entry.key.values.reserve(key_columns.size());
+        for (const auto* column : key_columns) {
+            push_key_value(entry.key, *column, row);
+        }
+        return entry;
+    }
+
+    /// The rows of [begin, end) that beat `bound`, a row that came before them,
+    /// in input order. All of them when a key cannot be read in place.
+    [[nodiscard]] auto rows_within(const std::vector<const ColumnEntry*>& key_columns,
+                                   std::size_t begin, std::size_t end, const Entry& bound) const
+        -> std::vector<std::size_t> {
+        const std::size_t rows = end - begin;
+        const auto cols = order_key_cols(key_columns);
+        if (!cols.has_value()) {
+            std::vector<std::size_t> all(rows);
+            // NOLINTNEXTLINE(modernize-use-ranges): Apple libc++ does not provide ranges::iota.
+            std::iota(all.begin(), all.end(), begin);
+            return all;
+        }
+        auto rank = FastRank::make(key_columns, *keys_, keep_mode_ == KeepMode::First);
+        const bool ranked = rank.has_value() && rank->load(bound);
+        const std::size_t after = bound.sequence + 1;
+        const std::size_t workers =
+            std::max<std::size_t>(1, group_barrier_worker_count(exec_, rows));
+        const std::size_t grain = (rows + workers - 1) / workers;
+        std::vector<std::vector<std::size_t>> parts(workers);
+        const auto scan = [&](std::size_t w) {
+            std::vector<std::size_t> found;
+            const std::size_t last = begin + std::min(rows, (w + 1) * grain);
+            for (std::size_t row = begin + std::min(rows, w * grain); row < last; ++row) {
+                if (ranked ? rank->preferred(row, after)
+                           : row_preferred(*cols, row, after, bound)) {
+                    found.push_back(row);
+                }
+            }
+            parts[w] = std::move(found);
+        };
+        if (workers < 2) {
+            scan(0);
+            return std::move(parts.front());
+        }
+        auto batch = process_worker_pool().submit(workers, scan);
+        batch.wait();
+        std::size_t total = 0;
+        for (const auto& part : parts) {
+            total += part.size();
+        }
+        std::vector<std::size_t> out;
+        out.reserve(total);
+        for (const auto& part : parts) {
+            out.insert(out.end(), part.begin(), part.end());
+        }
+        return out;
+    }
+
+    /// The best `count_` rows of `table`, in output order.
+    [[nodiscard]] auto best_rows(const Table& table) const
+        -> std::expected<std::vector<std::size_t>, std::string> {
+        const auto key_columns = find_key_columns(table);
+        if (!key_columns.has_value()) {
+            return std::unexpected(key_columns.error());
+        }
+        Table keys;
+        for (std::size_t i = 0; i < keys_->size(); ++i) {
+            if (keys.find_entry((*keys_)[i].name) == nullptr) {
+                keys.add_column_from((*keys_)[i].name, *(*key_columns)[i]);
+            }
+        }
+        const std::size_t rows = table.rows();
+        const std::size_t block = bulk_block_rows();
+        constexpr std::size_t kMinBlocks = 4;
+        if (rows / kMinBlocks < block || !order_key_cols(*key_columns).has_value()) {
+            return sort_best(std::move(keys));
+        }
+        // Many times the block: the best rows of the first block bound the
+        // rest, and only the rows within that bound are sorted.
+        std::vector<std::size_t> candidates(block);
+        // NOLINTNEXTLINE(modernize-use-ranges): Apple libc++ does not provide ranges::iota.
+        std::iota(candidates.begin(), candidates.end(), std::size_t{0});
+        auto first = sort_best(permute_table_rows(keys, candidates, {}, exec_));
+        if (!first.has_value()) {
+            return first;
+        }
+        const Entry bound = bound_at(*key_columns, (*first)[worst_of(first->size())]);
+        const auto rest = rows_within(*key_columns, block, rows, bound);
+        // Equal keys among the first are in arrival order, as the sort needs them.
+        candidates = std::move(*first);
+        candidates.insert(candidates.end(), rest.begin(), rest.end());
+        auto best = sort_best(permute_table_rows(keys, candidates, {}, exec_));
+        if (best.has_value()) {
+            for (auto& row : *best) {
+                row = candidates[row];
+            }
+        }
+        return best;
+    }
+
+    /// The best `count_` rows of `keys`, a table of the order keys alone, by a
+    /// stable sort of all of them.
+    [[nodiscard]] auto sort_best(Table keys) const
+        -> std::expected<std::vector<std::size_t>, std::string> {
+        const std::size_t rows = keys.rows();
+        std::string row_name = "__ibex_topk_row";
+        while (keys.find_entry(row_name) != nullptr) {
+            row_name += '_';
+        }
+        if (rows < std::numeric_limits<std::int32_t>::max()) {
+            keys.add_column(row_name, shared_row_ids(rows));
+        } else {
+            Column<std::int64_t> ids;
+            ids.reserve(rows);
+            for (std::size_t row = 0; row < rows; ++row) {
+                ids.push_back(static_cast<std::int64_t>(row));
+            }
+            keys.add_column(row_name, std::move(ids));
+        }
+        const auto sorted = order_table(keys, *keys_, exec_);
+        if (!sorted.has_value()) {
+            return std::unexpected(sorted.error());
+        }
+        const auto& ids = std::get<Column<std::int64_t>>(*sorted->find(row_name));
+        const auto view = ids.integer_view();
+        const std::size_t take = std::min(count_, rows);
+        const std::size_t begin = keep_mode_ == KeepMode::First ? 0 : rows - take;
+        std::vector<std::size_t> best(take);
+        for (std::size_t i = 0; i < take; ++i) {
+            best[i] = static_cast<std::size_t>(view[begin + i]);
+        }
+        return best;
     }
 
     auto push_entry(Entry entry) -> void { push_entry(heap_, std::move(entry)); }
@@ -2590,6 +2857,12 @@ class ChunkedOrderedLimitOperator final : public Operator {
     std::vector<PodPartition<double>> pod_double_;
     std::vector<Table> pod_pieces_;
     std::size_t pod_piece_rows_ = 0;
+    /// The bulk path's state: see `kBulkMinCount`.
+    bool bulk_ = false;
+    bool bulk_trimmed_ = false;  ///< the held rows are the best so far, in order
+    std::vector<Table> bulk_pieces_;
+    std::size_t bulk_rows_ = 0;
+    std::optional<Entry> bulk_bound_;
 };
 
 }  // namespace
@@ -2620,29 +2893,13 @@ auto build_physical_order(const ir::Node& node, const TableRegistry& registry,
 }
 
 /// Build a `TopK` breaker (fused `Head(Order(x))` / `Tail(Order(x))`, canonicalize
-/// R16). `ChunkedOrderedLimitOperator` is a serial bounded-heap select
-/// (O(n log k), one pass) -- deliberately not a fan-out point, see
+/// R16). `ChunkedOrderedLimitOperator` is a bounded-heap select (O(n log k),
+/// one pass), or a sort of row numbers for many rows -- deliberately not a fan-out point, see
 /// src/runtime/PARALLELISM.md. Moved verbatim from the per-kind switch.
 namespace {
 
 /// The row-id column a late top-k's first phase carries through its chain.
 constexpr std::string_view kLateTopKRow = "__ibex_topk_row";
-
-/// `0, 1, ..., rows - 1` as an Int64 column over shared compact Int32
-/// storage: grown once and adopted by every late top-k after, so a query
-/// pays no per-run fill for its row ids.
-auto shared_row_ids(std::size_t rows) -> Column<std::int64_t> {
-    static std::mutex mutex;
-    static std::shared_ptr<ibex::detail::NoInitVector<std::int32_t>> ids;
-    const std::scoped_lock lock(mutex);
-    if (ids == nullptr || ids->size() < rows) {
-        auto grown = std::make_shared<ibex::detail::NoInitVector<std::int32_t>>(rows);
-        // NOLINTNEXTLINE(modernize-use-ranges): Apple libc++ does not provide ranges::iota.
-        std::iota(grown->begin(), grown->end(), std::int32_t{0});
-        ids = std::move(grown);
-    }
-    return Column<std::int64_t>::from_external_int32(ids, ids->data(), rows);
-}
 
 /// One step of a late top-k's key-only chain, pruned to what the keys need.
 struct LateStep {

@@ -841,6 +841,146 @@ n_groups.ibex_tbl <- function(x) {
     ibex_with_fallback(x, "n_groups", function() nrow(ibex_count_groups(x, ibex_private_name(x))), dplyr::n_groups)
 }
 
+# ---- Random rows -------------------------------------------------------------
+
+# Rows drawn at random, `size(n)` of each group of n. R draws their positions, in
+# the way and the order that dplyr does, so set.seed() gives the same rows. For
+# that the rows are counted at once, and a sample stays the same however often its
+# plan runs.
+ibex_sample_rows <- function(x, size, replace, weight, by = NULL) {
+    original <- x$schema$names
+    kept_groups <- x$groups
+    ibex_compose(x, function(x) {
+        # A name for each helper column, which no other column has.
+        occupied <- ibex_plan_names(x)
+        private <- setdiff(sprintf("__ibex_sample_%04d", seq_len(length(occupied) + 4L)), occupied)
+        group <- private[[1L]]
+        position <- private[[2L]]
+        draw <- private[[3L]]
+        wt <- private[[4L]]
+        weighted <- !rlang::quo_is_null(weight)
+        if (weighted) {
+            x <- if (is.null(by)) rlang::inject(dplyr::mutate(x, !!wt := !!weight))
+                 else rlang::inject(dplyr::mutate(x, !!wt := !!weight, .by = tidyselect::all_of(!!by)))
+            if (!ibex_column_types(x, wt) %in% c("Int64", "Float64")) {
+                ibex_unsupported("Native sampling requires numeric weights.")
+            }
+        }
+        grouped <- length(by %||% x$groups) > 0L
+        if (grouped) {
+            x <- if (is.null(by)) rlang::inject(dplyr::mutate(x, !!group := dplyr::cur_group_id()))
+                 else rlang::inject(dplyr::mutate(x, !!group := dplyr::cur_group_id(), .by = tidyselect::all_of(!!by)))
+        }
+        x$groups <- character()
+        keys <- if (grouped) group
+        x <- ibex_add_private_field(x, position, ibex_call("cumsum", list("1")), "Int64", by = keys %||% character())
+
+        weights <- NULL
+        if (weighted) {
+            columns <- collect(dplyr::select(x, tidyselect::all_of(c(keys, position, wt))))
+            columns <- columns[order(if (grouped) columns[[group]] else 0 * columns[[position]], columns[[position]]), ]
+            ids <- if (grouped) columns[[group]] else rep(1, nrow(columns))
+            weights <- unname(split(columns[[wt]], ids))
+            counts <- lengths(weights)
+        } else if (grouped) {
+            counted <- collect(dplyr::count(x, !!rlang::sym(group), name = position))
+            counts <- counted[[position]][order(counted[[group]])]
+        } else {
+            counts <- collect(dplyr::summarise(x, rows = dplyr::n()))$rows
+        }
+        drawn <- lapply(seq_along(counts), function(i) {
+            wanted <- size(counts[[i]])
+            if (wanted == 0) return(integer())
+            sample.int(counts[[i]], wanted, replace = replace, prob = weights[[i]])
+        })
+        # Positions past R's integers are doubles, and those Ibex would not match.
+        if (sum(lengths(drawn)) && max(counts) > .Machine$integer.max) {
+            ibex_unsupported("Native sampling takes groups of up to 2^31 - 1 rows.")
+        }
+        picks <- stats::setNames(tibble::tibble(rep(seq_along(drawn), lengths(drawn)),
+                                                as.integer(unlist(drawn)), seq_len(sum(lengths(drawn)))),
+                                 c(group, position, draw))
+        picks <- ibex_tbl(picks[c(keys, position, draw)], session = x$session)
+        out <- ibex_join_within(x, picks, "inner", c(keys, position))
+        out <- rlang::inject(dplyr::arrange(out, !!rlang::sym(draw)))
+        out <- dplyr::select(out, tidyselect::all_of(original))
+        out$groups <- kept_groups
+        out
+    })
+}
+
+ibex_check_replace <- function(verb, replace) {
+    if (!isTRUE(replace) && !identical(replace, FALSE)) ibex_refuse_verb(verb, "requires `replace` to be TRUE or FALSE.")
+}
+
+slice_sample.ibex_tbl <- function(.data, ..., n, prop, by = NULL, weight_by = NULL, replace = FALSE) {
+    by <- rlang::enquo(by)
+    weight_by <- rlang::enquo(weight_by)
+    n_missing <- missing(n)
+    prop_missing <- missing(prop)
+    ibex_with_fallback(.data, "slice_sample", function() {
+        if (...length()) ibex_refuse_verb("slice_sample", "takes no other arguments.")
+        ibex_check_replace("slice_sample", replace)
+        if (!n_missing && !prop_missing) ibex_refuse_verb("slice_sample", "takes `n` or `prop`, not both.")
+        amount <- if (!prop_missing) prop else if (n_missing) 1L else n
+        if (!is.numeric(amount) || is.object(amount) || length(amount) != 1L || !is.finite(amount) ||
+            prop_missing && amount != trunc(amount)) {
+            ibex_refuse_verb("slice_sample", "requires one number as `n` or `prop`.")
+        }
+        size <- function(rows) {
+            part <- if (prop_missing) amount else amount * rows
+            wanted <- if (amount < 0) ceiling(rows + part) else floor(part)
+            if (!replace || amount < 0) wanted <- min(wanted, rows)
+            max(wanted, 0)
+        }
+        ibex_sample_rows(.data, size, replace, weight_by, ibex_resolve_by(.data, by, arg = "by"))
+    }, function(local) {
+        args <- list(...)
+        if (!n_missing) args$n <- n
+        if (!prop_missing) args$prop <- prop
+        rlang::inject(dplyr::slice_sample(local, !!!args, by = !!by, weight_by = !!weight_by, replace = replace))
+    })
+}
+
+# sample_n() and sample_frac(), whose `size` is one number here.
+ibex_sample_size <- function(x, verb, size, replace, ...) {
+    if (...length()) ibex_refuse_verb(verb, "takes no other arguments.")
+    ibex_check_replace(verb, replace)
+    value <- ibex_constant_value(rlang::quo_get_expr(size), rlang::quo_get_env(size), x, ibex_state(x))
+    if (!is.numeric(value) || is.object(value) || length(value) != 1L || !is.finite(value) || value < 0) {
+        ibex_refuse_verb(verb, "requires one number as `size`.")
+    }
+    value
+}
+
+sample_n.ibex_tbl <- function(tbl, size, replace = FALSE, weight = NULL, .env = NULL, ...) {
+    size <- rlang::enquo(size)
+    weight <- rlang::enquo(weight)
+    run <- function(local) dplyr::sample_n(local, !!size, replace = replace, weight = !!weight, .env = .env, ...)
+    ibex_with_fallback(tbl, "sample_n", function() {
+        wanted <- ibex_sample_size(tbl, "sample_n", size, replace, ...)
+        ibex_sample_rows(tbl, function(rows) {
+            if (wanted > rows && !replace) {
+                rlang::abort(c(paste0("`size` must be less than or equal to ", rows, " (size of data)."),
+                               i = "set `replace = TRUE` to use sampling with replacement."), call = NULL)
+            }
+            trunc(wanted)
+        }, replace, weight)
+    }, run)
+}
+
+sample_frac.ibex_tbl <- function(tbl, size = 1, replace = FALSE, weight = NULL, .env = NULL, ...) {
+    size <- rlang::enquo(size)
+    weight <- rlang::enquo(weight)
+    run <- function(local) dplyr::sample_frac(local, !!size, replace = replace, weight = !!weight, .env = .env, ...)
+    ibex_with_fallback(tbl, "sample_frac", function() {
+        part <- ibex_sample_size(tbl, "sample_frac", size, replace, ...)
+        # More than all rows is for dplyr to refuse.
+        if (part > 1 && !replace) ibex_refuse_verb("sample_frac", "takes at most all rows.")
+        ibex_sample_rows(tbl, function(rows) round(rows * part), replace, weight)
+    }, run)
+}
+
 # ---- Verbs that only local dplyr and tidyr have ------------------------------
 
 ibex_run_locally <- function(x, verb, run) {
@@ -862,9 +1002,6 @@ ibex_local_verb <- function(package, verb, data, ...) {
     )
 }
 
-slice_sample.ibex_tbl <- ibex_local_verb("dplyr", "slice_sample", ".data")
-sample_n.ibex_tbl <- ibex_local_verb("dplyr", "sample_n", "tbl")
-sample_frac.ibex_tbl <- ibex_local_verb("dplyr", "sample_frac", "tbl")
 rowwise.ibex_tbl <- ibex_local_verb("dplyr", "rowwise", "data")
 do.ibex_tbl <- ibex_local_verb("dplyr", "do", ".data")
 group_split.ibex_tbl <- ibex_local_verb("dplyr", "group_split", ".tbl")

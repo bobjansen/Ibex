@@ -221,10 +221,64 @@ test_that("rows are changed by key natively", {
     expect_error(suppressWarnings(dplyr::rows_update(ibex_tbl(verbs_input()), twice, by = "id")), "unique")
 })
 
+test_that("samples have the rows that dplyr draws from the same seed", {
+    seeded <- function(run) {
+        body(run) <- call("{", quote(set.seed(4)), body(run))
+        run
+    }
+    expect_verbs(lapply(list(
+        function(t) dplyr::slice_sample(t),
+        function(t) dplyr::slice_sample(t, n = 3),
+        function(t) dplyr::slice_sample(t, n = 0),
+        function(t) dplyr::slice_sample(t, n = 50),
+        function(t) dplyr::slice_sample(t, n = -2),
+        function(t) dplyr::slice_sample(t, prop = 0.5),
+        function(t) dplyr::slice_sample(t, prop = 1),
+        function(t) dplyr::slice_sample(t, n = 20, replace = TRUE),
+        function(t) dplyr::slice_sample(t, prop = 2, replace = TRUE),
+        function(t) dplyr::slice_sample(t, n = 4, weight_by = id),
+        function(t) dplyr::slice_sample(t, n = 4, weight_by = id / sum(id), replace = TRUE),
+        function(t) dplyr::slice_sample(t, n = 2, by = g),
+        function(t) dplyr::slice_sample(t, prop = 0.5, by = c(g, b)),
+        function(t) dplyr::slice_sample(t, n = 3, by = f, replace = TRUE),
+        function(t) dplyr::slice_sample(t, n = 1, by = g, weight_by = id),
+        function(t) dplyr::slice_sample(dplyr::group_by(t, g), n = 2),
+        function(t) dplyr::slice_sample(dplyr::group_by(t, f, b), prop = 0.6),
+        function(t) dplyr::slice_sample(dplyr::group_by(t, x), n = 2, weight_by = id / max(id)),
+        function(t) dplyr::slice_sample(dplyr::filter(t, id > 100), n = 2),
+        function(t) dplyr::slice_sample(dplyr::filter(dplyr::group_by(t, g), id > 100), n = 2),
+        function(t) dplyr::mutate(dplyr::slice_sample(dplyr::filter(t, id > 2), n = 4), z = id * 2),
+        function(t) dplyr::sample_n(t, 4),
+        function(t) dplyr::sample_n(t, 12, replace = TRUE),
+        function(t) dplyr::sample_n(dplyr::group_by(t, g), 1, weight = id),
+        function(t) dplyr::sample_frac(t),
+        function(t) dplyr::sample_frac(t, 0.4),
+        function(t) dplyr::sample_frac(dplyr::group_by(t, g), 0.5)
+    ), seeded))
+    # Only dplyr knows the size of each group here, and its errors are its own.
+    expect_verbs(list(seeded(function(t) dplyr::sample_n(dplyr::group_by(t, g), dplyr::n()))), native = FALSE)
+    lazy <- ibex_tbl(verbs_input(), fallback = "error")
+    expect_error(dplyr::sample_n(lazy, 10), "`size` must be less than or equal to 9")
+    expect_error(dplyr::slice_sample(lazy, n = 2, weight_by = id * 0), "probabilities")
+    expect_error(suppressWarnings(dplyr::slice_sample(ibex_tbl(verbs_input()), n = 1, prop = 1)), "not both")
+    expect_error(suppressWarnings(dplyr::sample_frac(ibex_tbl(verbs_input()), 2)), "less or equal to one")
+    # The levels of a factor read from a file are not known. Only sorted groups need them.
+    local <- dplyr::filter(verbs_input()[c("id", "s")], nzchar(s))
+    path <- tempfile(fileext = ".csv")
+    on.exit(unlink(path), add = TRUE)
+    utils::write.csv(local, path, row.names = FALSE, quote = FALSE)
+    read <- ibex_read_csv(path, col_types = c(s = "cat"), fallback = "error")
+    by_text <- seeded(function(t) dplyr::slice_sample(t, n = 1, by = s))
+    expect_equal(dplyr::collect(by_text(read))$id, by_text(local)$id)
+    expect_error(dplyr::slice_sample(dplyr::group_by(read, s), n = 1), class = "ibex_translation_error")
+    # One draw, however often the plan runs.
+    sampled <- dplyr::slice_sample(lazy, n = 5)
+    expect_identical(dplyr::collect(sampled), dplyr::collect(sampled))
+})
+
 test_that("other verbs run in local dplyr under each fallback policy", {
     patch <- tibble::tibble(id = 2:3, y = c(20, 30))
     expect_verbs(list(
-        function(t) dplyr::slice_sample(t, n = 9, replace = FALSE)[0, ],
         function(t) dplyr::group_modify(dplyr::group_by(t, g), ~ head(.x, 1)),
         function(t) dplyr::do(dplyr::group_by(t, g), head(., 1)),
         function(t) dplyr::ungroup(dplyr::mutate(dplyr::rowwise(t), z = max(c(id, i)))),
@@ -232,10 +286,6 @@ test_that("other verbs run in local dplyr under each fallback policy", {
         function(t) dplyr::rows_insert(t, tibble::tibble(id = c(20L, 20L)), by = "id", conflict = "ignore", copy = TRUE)
     ), native = FALSE)
     lazy <- ibex_tbl(verbs_input(), fallback = "collect")
-    set.seed(4)
-    sampled <- dplyr::slice_sample(lazy, n = 3)
-    set.seed(4)
-    expect_equal(comparable(sampled), comparable(dplyr::slice_sample(verbs_input(), n = 3)))
     grouped <- dplyr::group_by(lazy, g)
     expect_length(dplyr::group_split(grouped), 4L)
     expect_identical(unlist(dplyr::group_map(grouped, ~ nrow(.x))), c(3L, 3L, 1L, 2L))

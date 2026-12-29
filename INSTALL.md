@@ -1,41 +1,35 @@
 # Install
 
-This project uses a standard CMake + Ninja build. The core Ibex build is
-independent of plugins. Plugins can be built separately.
+| To use | Install |
+|---|---|
+| The `ibex` program | [A release](README.md#install), with the installer or as an archive |
+| Ibex from R | [The R package](r/ibex/README.md#install) |
+| Ibex as a Polars engine | [The Python wheel](python/ibex_polars/README.md#install) |
+| The latest source | Build it, as below |
 
-## Requirements
+## Build from source
 
-- Clang 20
-- CMake 3.31+
-- Ninja
+This needs CMake 3.26+, Ninja, and a C++23 compiler such as Clang 17+ or GCC 13+.
+[Building](README.md#building) in the README covers Windows, the ADBC plugin and
+the build options.
 
-## Build (Debug)
-
-```
-cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
-```
-
-## Build (Release)
-
-```
-cmake -B build-release -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+```bash
+cmake -B build-release -G Ninja \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DIBEX_BUILD_PYTHON_BRIDGE=OFF
 cmake --build build-release --parallel
 ```
 
-## REPL
+The CSV, JSON and Parquet plugins are part of this build. The first one also
+builds Apache Arrow for Parquet; `-DIBEX_BUILD_PARQUET=OFF` leaves both out. The
+Python bridge needs Python's development headers, so it is off here.
 
-```
-./build/tools/ibex
-```
+Start the REPL:
 
-## CSV and JSON Plugins (built with core)
-
-Both CSV and JSON plugins are built automatically with the core:
-
-```
-IBEX_LIBRARY_PATH=./build/tools ./build/tools/ibex
+```bash
+./build-release/tools/ibex --plugin-path ./build-release/tools
 ```
 
 ```ibex
@@ -45,21 +39,12 @@ let df = csv::read("data.csv");
 json::write(df, "data.json");
 ```
 
-## Parquet Plugin
+## Test
 
-```
+```bash
+cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=Debug -DIBEX_BUILD_PYTHON_BRIDGE=OFF
 cmake --build build --parallel
-IBEX_LIBRARY_PATH=./build/tools ./build/tools/ibex
-```
-
-To rebuild just the Parquet plugin:
-
-```
-./scripts/ibex-parquet-build.sh
-```
-
-## End-to-End Checks
-
-```
+ctest --test-dir build --output-on-failure
 ./scripts/ibex-e2e.sh
 ```

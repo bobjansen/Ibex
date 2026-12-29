@@ -56,7 +56,7 @@
   <!-- Vocabulary -->
   <section class="section">
     <p class="section-label">Language guide</p>
-    <h2>Six ways to work with tables</h2>
+    <h2>Eight ways to work with tables</h2>
     <dl class="operations">
       <div>
         <dt><code><b>filter</b> rain_mm &gt; 0</code></dt>
@@ -163,12 +163,39 @@ query = lazy.<span class="fn-name">group_by</span>(<span class="str">"symbol"</s
 df = query.<span class="fn-name">collect</span>(engine=<span class="fn-name">IbexEngine</span>())</code></pre>
   </section>
 
+  <!-- R users -->
+  <section class="section polars-banner" aria-labelledby="r-banner-title">
+    <div>
+      <p class="section-label">Working in R?</p>
+      <h2 id="r-banner-title">dplyr pipelines on the Ibex engine</h2>
+      <p class="section-sub">
+        The <code>ibex</code> R package runs dplyr verbs in Ibex, on data frames or
+        straight from Parquet and CSV files, and returns a tibble. It is
+        experimental; calls it cannot run continue in dplyr, with a warning.
+      </p>
+      <div class="cta-row">
+        <a class="button primary" href="./r.html#install">Install the R package</a>
+        <a class="button" href="./r.html">R guide</a>
+        <a class="button" href="./r-benchmarks.html">Benchmarks</a>
+      </div>
+    </div>
+<pre><code><span class="kw">library</span>(dplyr)
+<span class="kw">library</span>(ibex)
+
+<span class="fn-name">ibex_read_parquet</span>(<span class="str">"trades.parquet"</span>) |&gt;
+  <span class="fn-name">group_by</span>(symbol) |&gt;
+  <span class="fn-name">summarise</span>(price = <span class="fn-name">mean</span>(price)) |&gt;
+  <span class="fn-name">collect</span>()</code></pre>
+  </section>
+
   <!-- Install -->
   <section class="section" id="install">
     <p class="section-label">Install &amp; run</p>
     <h2>Get Ibex on your machine</h2>
     <p class="section-sub">
-      Download a prebuilt release and start exploring immediately.
+      Download a prebuilt release and start exploring immediately. For R, see the
+      <a href="./r.html#install">R package</a>; for Polars, the
+      <a href="./polars.html#install">Python wheel</a>.
     </p>
 
     <div class="steps">

@@ -1,12 +1,82 @@
-# ibex
+# ibex: Ibex for R
 
-Experimental pure-R bindings for Ibex.
+The `ibex` package runs [Ibex](https://ibexlang.org) from R. There are two ways to
+use it:
 
-The package also provides a lazy native dplyr backend:
+- **dplyr verbs.** `ibex_tbl()`, `ibex_read_parquet()` and `ibex_read_csv()` give a
+  lazy table. dplyr and tidyr verbs add to its plan, and `collect()` runs the plan
+  in Ibex and returns a tibble.
+- **Ibex source.** `eval_ibex()` and sessions run Ibex code and return a
+  `data.frame`.
+
+The documentation calls the package Ribex where it needs a name apart from the
+language. It is experimental and is not on CRAN.
+
+- [Install](#install)
+- [dplyr verbs](#dplyr-verbs)
+- [Reading files](#reading-files)
+- [Group, don't loop](#group-dont-loop)
+- [Time series](#time-series)
+- [Running Ibex source](#running-ibex-source)
+- [R Markdown](#r-markdown)
+- [Data exchange](#data-exchange)
+
+## Install
+
+```r
+install.packages("remotes")
+remotes::install_github("bobjansen/Ibex", subdir = "r/ibex")
+```
+
+This compiles Ibex, and Apache Arrow for Parquet, from source, so the first
+installation takes a while. It needs R 4.4 or newer, CMake 3.26 or newer, `curl`,
+`tar`, and a C++23 compiler whose standard library has `<format>`:
+
+| Platform | Compiler and tools |
+|---|---|
+| Linux | GCC 13 or newer. On Debian and Ubuntu: `sudo apt install build-essential cmake curl` |
+| macOS | Xcode 15.3 or newer (`xcode-select --install`) and CMake (`brew install cmake`) |
+| Windows | The [Rtools](https://cran.r-project.org/bin/windows/Rtools/) that belongs to your version of R |
+
+To check the installation:
+
+```r
+ibex::eval_ibex("Table { x = [1, 2, 3] };")
+```
+
+Set these environment variables, for example with `Sys.setenv()`, before
+installing to change the build:
+
+| Variable | Effect |
+|---|---|
+| `IBEX_R_BUILD_PARQUET=OFF` | Leaves out Arrow, which is most of the build, and with it `ibex_read_parquet()` |
+| `IBEX_R_PARALLEL=8` | Compiler jobs for Arrow. The default of 2 limits memory use |
+| `IBEX_R_BUILD_ROOT` | Windows only: the build directory. The default is a short path under `LOCALAPPDATA`, because of the Windows path-length limit |
+
+### From a checkout
+
+To install against an existing build of Ibex, run this from the root of the
+repository:
+
+```sh
+IBEX_ROOT=$PWD IBEX_BUILD_DIR=$PWD/build-release R CMD build r/ibex
+IBEX_ROOT=$PWD IBEX_BUILD_DIR=$PWD/build-release R CMD INSTALL ibex_*.tar.gz
+```
+
+Installing the tarball rather than the directory matters after a rebuild of Ibex:
+object files left in `r/ibex/src` would keep the old engine in the package.
+
+## dplyr verbs
 
 ```r
 library(dplyr)
 library(ibex)
+
+trades <- tibble(
+  symbol = c("AAPL", "MSFT", "AAPL"),
+  price = c(101.5, 299.0, 102.0),
+  size = c(10L, 5L, 20L)
+)
 
 query <- ibex_tbl(trades) |>
   filter(price > 10) |>
@@ -19,212 +89,26 @@ show_query(query)
 result <- collect(query)
 ```
 
-`ibex_tbl()` binds an in-memory source once and records supported verbs without
-executing them. `show_query()` prints generated Ibex with captured scalar values
-redacted, `compute()` materializes to another session binding, and `collect()`
-returns a tibble. Unsupported calls follow the constructor's explicit
-`fallback = "warn" | "error" | "collect"` policy; after fallback, the result is
-an ordinary local tibble and never silently re-enters Ibex. See
-`inst/dplyr-compatibility.md` for the exact native surface and semantic notes.
+Nothing runs until `collect()`. `show_query()` prints the generated Ibex, with the
+values of captured R variables hidden. `compute()` runs the plan and keeps the
+result in Ibex, for a table that several pipelines share.
 
-Grouped `mutate()` can combine columns with group reductions, and grouped
-`filter()` evaluates aggregate predicates against the input to the whole verb.
-Grouped and ungrouped filters also accept supported rank predicates. Native shifts
-accept constant offsets and a supported column as `order_by` in `mutate()`.
-`across()`, `if_any()` and `if_all()` run natively with function names, lambdas
-of one argument and `list()`s of them.
-`slice_head()` and `slice_tail()` select rows in encounter order within each
-group, with dplyr's group ordering for both existing and per-call groups.
-`slice_min()` and `slice_max()` run natively with a constant `n` and a column (or
-`desc(column)`) to rank by, for ungrouped and `group_by()` data; `by =` replays locally.
-`slice()` takes constant row numbers, and the set operations tables of the same
-columns. Of tidyr, `drop_na()`, `replace_na()`, `fill()`, `unite()` and the plain form
-of `pivot_longer()` are native.
-Filtering joins and default `left_join()` accept equality `join_by()` conditions. If right-key uniqueness is unknown, the left join
-checks its matched pairs for dplyr's multiplicity warning during
-`collect()` or `compute()`. `relationship` and `unmatched = "error"` are validated
-then too, with dplyr's errors. Mutating equality joins with an explicit
-`relationship` accept
-matching primitive or Categorical keys. Inner and left equality joins also support
-`multiple = "first"` and `"last"` in the right input's encounter order.
-Inner and left joins also support numeric and temporal inequalities and
-directional `closest()` with all best-key ties. Eligible non-null integer,
-Date, and timestamp keys use indexed as-of matching.
-These native forms preserve encounter order and
-grouping columns still present in the result. Each input can carry its own
-scalar captures.
+Most dplyr verbs run in Ibex, and of tidyr among others `pivot_longer()`,
+`pivot_wider()`, `fill()` and `complete()`. So do many functions of base R, stringr
+and lubridate inside them. The [compatibility
+matrix](inst/dplyr-compatibility.md) lists each verb and function with its limits,
+and where answers can differ from dplyr's. In R, find it with
+`system.file("dplyr-compatibility.md", package = "ibex")`.
 
-### Group, don't loop
+`fallback` decides what happens to a call Ibex cannot run:
 
-Each query costs a few milliseconds to plan, however small its table. A loop over
-`split()` data pays that for every piece, and leaves nothing to run in parallel.
-Keep the data in one table and name the piece in `.by`:
+| `fallback` | Effect |
+|---|---|
+| `"warn"` (default) | Collects the plan so far, warns, and continues in dplyr |
+| `"collect"` | The same without the warning |
+| `"error"` | Stops |
 
-```r
-# One query per symbol
-trades |>
-  split(~symbol) |>
-  lapply(\(x) ibex_tbl(x) |> mutate(ret = price / lag(price) - 1) |>
-    summarise(symbol = first(symbol), vol = sd(ret, na.rm = TRUE)) |> collect()) |>
-  bind_rows()
-
-# One query for all of them
-ibex_tbl(trades) |>
-  mutate(ret = price / lag(price) - 1, .by = symbol) |>
-  summarise(vol = sd(ret, na.rm = TRUE), .by = symbol) |>
-  collect()
-```
-
-When the data arrives as a list of tables, bind it once first:
-`ibex_tbl(dplyr::bind_rows(tables))`.
-
-The R bridge keeps `NA` distinct from `NaN`. Native numeric reductions use R's
-zero for an empty sum and NaN for an empty mean. Floating-point minimum and
-maximum use positive and negative infinity respectively when no values remain.
-See the compatibility matrix for integer endpoints and missing-value rules.
-
-Time-series plans stay lazy too. Promote a timestamp (or Date / integer-nanosecond)
-column with `as_timeframe()`, use `window()` immediately before `mutate()` for
-rolling values, and use `resample()` for fixed, epoch-aligned bars. `window()`
-does not combine with `summarise()`:
-
-```r
-bars <- ibex_tbl(ticks, fallback = "error") |>
-  as_timeframe(timestamp) |>
-  resample("1m", open = dplyr::first(price), close = dplyr::last(price), .by = symbol)
-
-rolling <- ibex_tbl(ticks, fallback = "error") |>
-  as_timeframe(timestamp) |>
-  window("5m") |>
-  dplyr::mutate(mean_5m = rolling_mean(price))
-```
-
-The rolling helpers are `rolling_sum`, `rolling_mean`, `rolling_min`,
-`rolling_max`, `rolling_count`, `rolling_median`, `rolling_std`, `rolling_ewma`,
-`rolling_quantile`, `rolling_skew`, `rolling_kurtosis`, `rolling_first`, and
-`rolling_last`; `window_start()` and `window_end()` expose the nominal bounds.
-
-Current shape:
-- Evaluation runs on the same engine as the `ibex` REPL, so the whole language
-  works from R: `import`, `fn`, scalar and table `let` bindings, `print()`
-  (its output goes to the R console), and resources.
-- `eval_ibex()` evaluates an inline Ibex query.
-- `eval_file()` evaluates a `.ibex` file.
-- `create_session()`, `session_eval()`, and `session_eval_file()` keep every
-  binding (tables, scalars, functions, imports) alive across calls. Tables and
-  scalars passed with `tables =` / `scalars =` last for that one call.
-- `plugin_paths` is where both plugins (`csv.so`) and `import` stubs
-  (`csv.ibex`) are found.
-- `register_knitr_engines()` adds a `{ibex}` knitr engine for R Markdown.
-- `knitr_session(name)` returns the named engine-backed session for mixed R / Ibex notebooks.
-- `tables = list(name = data.frame(...))` binds R tables into Ibex by copy.
-- `tables = list(name = nanoarrow_array)` binds supported Arrow-backed tables
-  zero-copy through the Arrow C Data Interface. Other Arrow-ish R objects are
-  normalized through `nanoarrow` when possible.
-- `scalars = list(x = 1L, flag = TRUE, day = as.Date(...), ts = as.POSIXct(...))`
-  binds R scalars into Ibex by copy.
-- results return as a `data.frame` by default for immediate `ggplot2` use;
-  when the last statement is a scalar, it returns as a length-1 vector of that
-  type (`session_eval(s, "1 + 1;")` is `2`, a null scalar is `NA`), and a call
-  whose last statement produces no value returns invisible `NULL`
-- `format = "nanoarrow"` returns the lower-level Arrow-backed nanoarrow array
-- `session_table_schema()` inspects a resident table without evaluating a query
-
-Nanoarrow inputs use `nanoarrow_pointer_export()` to create an independent,
-thread-safe ownership lease. Ibex adopts that lease, not the caller's external
-pointer, so the original R object remains valid and an Ibex session may retain
-its buffers after the call returns. Results likewise own their buffers
-independently of the session that produced them. Primitive Int64/Double, Bool,
-Date/Timestamp, UTF-8, and dictionary-encoded UTF-8 categorical columns retain
-their payload and validity buffers, including nullable slices; a mutation in
-Ibex detaches the affected storage first.
-
-Narrower integers (8/16/32-bit, signed or unsigned) are accepted and widened to
-the Int64 Ibex stores, so an ordinary R `integer` column crosses the boundary.
-Widening is a conversion, so those columns are copied rather than borrowed.
-`uint64` is not accepted: it does not fit in an Int64.
-
-An R `POSIXct` arrives as an Arrow timestamp in microseconds with an IANA zone
-(`tsu:America/New_York`). Every Arrow timestamp resolution is accepted and
-rescaled to the nanoseconds Ibex stores, and the zone is carried on the column
-and re-emitted, so a `POSIXct` comes back in the zone it was handed over in
-rather than relabelled UTC. The instant is exact in both directions: an Arrow
-timestamp is UTC-relative whenever a zone is present. Only nanosecond input can
-be adopted zero-copy — the other resolutions are rescaled into owned storage, so
-a `POSIXct` column is copied rather than borrowed.
-
-A `POSIXct` in a plain `data.frame` keeps its zone the same way. One without a
-`tzone` takes the session's zone, which is the zone R prints it in.
-
-The zone travels with the column through a query, and `resample` cuts on its
-calendar: `resample 1d` over a New York column gives New York days. To cut on
-UTC days instead, relabel the column first with `in_timezone(t, "UTC")`, or in R
-with `attr(x$t, "tzone") <- "UTC"`.
-
-Arrow C Data buffers are immutable while shared. The lease prevents R garbage
-collection from releasing them and Ibex serializes cooperating query access,
-but it cannot protect against native code that writes to the same allocation
-outside either binding. Copy such writable foreign data to a `data.frame`
-before binding it. Descriptor-only nanoarrow operations such as creating a
-shallow slice do not mutate the shared buffers.
-
-Install directly from GitHub (the configure step downloads and builds the
-minimal Ibex runtime and bundled Parquet plugin; this needs CMake 3.26+, a
-C++23 toolchain with `<format>`, `curl`, and `tar):
-
-```r
-remotes::install_github("bobjansen/Ibex", subdir = "r/ibex")
-```
-
-For development, an existing build tree can be reused:
-
-```sh
-IBEX_ROOT=/path/to/ibex \
-IBEX_BUILD_DIR=/path/to/ibex/build-release \
-R CMD INSTALL r/ibex
-```
-
-Example:
-
-```r
-library(ibex)
-library(ggplot2)
-
-df <- eval_ibex('Table { x = [1, 2, 3], y = [10.0, 20.0, 30.0] };')
-ggplot(df, aes(x, y)) + geom_line()
-```
-
-Input binding example:
-
-```r
-base <- data.frame(x = c(10L, 20L))
-
-out <- eval_ibex(
-  'base[update { off = offset, when = day, tag = label }];',
-  tables = list(base = base),
-  scalars = list(
-    offset = 7L,
-    day = as.Date("2024-02-03"),
-    label = "demo"
-  )
-)
-```
-
-Session example:
-
-```r
-sess <- create_session()
-session_eval(sess, '
-  import "csv";
-  let train = csv::read("data/iris.csv");
-')
-
-summary <- session_eval(sess, '
-  train[select { avg_sepal = mean(Sepal_Length, default = null) }, by Species];
-')
-
-ggplot(summary, aes(Species, avg_sepal)) + geom_col()
-```
+After a fallback the result is an ordinary tibble, and later verbs run in dplyr.
 
 ## Reading files
 
@@ -264,14 +148,103 @@ such as `+01:00`. If they are local times, name the zone with `tz`:
 ibex_read_csv("trades.csv", col_types = c(time = "timestamp"), tz = "America/New_York")
 ```
 
-R Markdown engine example:
+## Group, don't loop
+
+Each query costs a few milliseconds to plan, however small its table. A loop over
+`split()` data pays that for every piece, and leaves nothing to run in parallel.
+Keep the data in one table and name the piece in `.by`:
 
 ```r
-library(ibex)
+# One query per symbol
+trades |>
+  split(~symbol) |>
+  lapply(\(x) ibex_tbl(x) |> mutate(ret = price / lag(price) - 1) |>
+    summarise(symbol = first(symbol), vol = sd(ret, na.rm = TRUE)) |> collect()) |>
+  bind_rows()
+
+# One query for all of them
+ibex_tbl(trades) |>
+  mutate(ret = price / lag(price) - 1, .by = symbol) |>
+  summarise(vol = sd(ret, na.rm = TRUE), .by = symbol) |>
+  collect()
+```
+
+When the data arrives as a list of tables, bind it once first:
+`ibex_tbl(dplyr::bind_rows(tables))`.
+
+## Time series
+
+`as_timeframe()` names the time column: a timestamp, a `Date`, or integer
+nanoseconds. After it, `resample()` makes bars of a fixed length, and `window()`
+gives the `mutate()` that follows it rolling functions:
+
+```r
+bars <- ibex_tbl(ticks) |>
+  as_timeframe(timestamp) |>
+  resample("1m", open = first(price), close = last(price), .by = symbol) |>
+  collect()
+
+rolling <- ibex_tbl(ticks) |>
+  as_timeframe(timestamp) |>
+  window("5m") |>
+  mutate(mean_5m = rolling_mean(price)) |>
+  collect()
+```
+
+`?rolling_mean` lists the rolling functions. `window_start()` and `window_end()`
+give the bounds of each window. `window()` does not combine with `summarise()`.
+
+## Running Ibex source
+
+`eval_ibex()` runs a string and `eval_file()` a file. The whole language works:
+`import`, `fn`, `let` and `print()`. R tables and values are passed by name:
+
+```r
+base <- data.frame(x = c(10L, 20L))
+
+eval_ibex(
+  "base[update { off = offset, when = day }];",
+  tables = list(base = base),
+  scalars = list(offset = 7L, day = as.Date("2024-02-03"))
+)
+```
+
+The value of the last statement comes back: a table as a `data.frame`, a scalar as
+a vector of length one, and nothing as invisible `NULL`. `format = "nanoarrow"`
+returns a table as a nanoarrow array instead.
+
+A session keeps tables, functions and imports between calls. What `tables` and
+`scalars` pass lasts for one call:
+
+```r
+sess <- create_session()
+session_eval(sess, '
+  import "csv";
+  let iris = csv::read("data/iris.csv");
+')
+
+summary <- session_eval(sess, '
+  iris[select { avg_sepal = mean(Sepal_Length, default = null) }, by Species];
+')
+```
+
+`session_eval_file()` runs a file in a session, `session_table_schema()` describes
+a table in one, and `reset_session()` empties it.
+
+The CSV and Parquet plugins come with the package. For others, name their directory
+in `plugin_paths`, as in `create_session(plugin_paths = c(default_plugin_paths(),
+"path/to/plugins"))`, or in the environment variable `IBEX_LIBRARY_PATH`.
+
+## R Markdown
+
+`register_knitr_engines()` adds an `ibex` engine. Chunks with the same `session`
+share their tables, and `assign` stores the result in an R variable:
+
+````
+```{r}
 ibex::register_knitr_engines()
 ```
 
-````
 ```{ibex, session="demo", quiet=TRUE}
 import "csv";
 let iris = csv::read("data/iris.csv");
@@ -282,23 +255,66 @@ iris[select { avg_sepal = mean(Sepal_Length, default = null) }, by Species, orde
 ```
 
 ```{r}
+library(ggplot2)
 ggplot(summary, aes(Species, avg_sepal)) + geom_col()
 ```
 ````
 
-The bundled Parquet and CSV plugins are discovered automatically. For development or
-custom plugin-backed queries, make sure the plugin path is discoverable:
-- set `IBEX_BUILD_DIR`
-- or set `IBEX_LIBRARY_PATH`
-- or pass `plugin_paths = c(".../build-release/tools")`
+`knitr_session("demo")` gives R chunks the same session.
 
-Set `IBEX_R_BUILD_PARQUET=OFF` only when installing from source in a constrained
-environment that does not need `ibex_read_parquet()`.
+## Data exchange
 
-The bundled Parquet build uses two compiler jobs by default to avoid
-oversubscribing build resources. Set `IBEX_R_PARALLEL` to a higher number when
-memory allows.
+A `data.frame` is copied into Ibex. A nanoarrow array is shared without a copy where
+Ibex stores its type the same way, and other Arrow objects are converted with
+nanoarrow.
 
-On Windows, compilation defaults to a short directory under `LOCALAPPDATA` to
-avoid the Windows path-length limit in Arrow's dependencies. Set
-`IBEX_R_BUILD_ROOT` to override that location.
+Nanoarrow inputs use `nanoarrow_pointer_export()` to create an independent,
+thread-safe ownership lease. Ibex adopts that lease, not the caller's external
+pointer, so the original R object remains valid and an Ibex session may retain
+its buffers after the call returns. Results likewise own their buffers
+independently of the session that produced them. Primitive Int64/Double, Bool,
+Date/Timestamp, UTF-8, and dictionary-encoded UTF-8 categorical columns retain
+their payload and validity buffers, including nullable slices; a mutation in
+Ibex detaches the affected storage first.
+
+Narrower integers (8/16/32-bit, signed or unsigned) are accepted and widened to
+the Int64 Ibex stores, so an ordinary R `integer` column crosses the boundary.
+Widening is a conversion, so those columns are copied rather than borrowed.
+`uint64` is not accepted: it does not fit in an Int64.
+
+An R `POSIXct` arrives as an Arrow timestamp in microseconds with an IANA zone
+(`tsu:America/New_York`). Every Arrow timestamp resolution is accepted and
+rescaled to the nanoseconds Ibex stores, and the zone is carried on the column
+and re-emitted, so a `POSIXct` comes back in the zone it was handed over in
+rather than relabelled UTC. The instant is exact in both directions: an Arrow
+timestamp is UTC-relative whenever a zone is present. Only nanosecond input can
+be adopted zero-copy — the other resolutions are rescaled into owned storage, so
+a `POSIXct` column is copied rather than borrowed.
+
+A `POSIXct` in a plain `data.frame` keeps its zone the same way. One without a
+`tzone` takes the session's zone, which is the zone R prints it in.
+
+The zone travels with the column through a query, and `resample` cuts on its
+calendar: `resample 1d` over a New York column gives New York days. To cut on
+UTC days instead, relabel the column first with `in_timezone(t, "UTC")`, or in R
+with `attr(x$t, "tzone") <- "UTC"`.
+
+Arrow C Data buffers are immutable while shared. The lease prevents R garbage
+collection from releasing them and Ibex serializes cooperating query access,
+but it cannot protect against native code that writes to the same allocation
+outside either binding. Copy such writable foreign data to a `data.frame`
+before binding it. Descriptor-only nanoarrow operations such as creating a
+shallow slice do not mutate the shared buffers.
+
+`NA` and `NaN` stay distinct. Ibex integers have 64 bits and come back as doubles,
+which are exact up to 2^53; collecting a larger one warns. The compatibility matrix
+has the [rules for types and missing
+values](inst/dplyr-compatibility.md#types-and-missing-values).
+
+## More
+
+- [R guide on the website](https://ibexlang.org/r.html)
+- [Benchmarks against data.table](https://ibexlang.org/r-benchmarks.html)
+- [`examples/ribex_dplyr.R`](../../examples/ribex_dplyr.R), a script of dplyr
+  pipelines, and [`examples/nycflights13`](../../examples/nycflights13), a project
+  with its queries in an `.ibex` file

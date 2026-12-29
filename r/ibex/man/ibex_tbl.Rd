@@ -6,7 +6,8 @@ ibex_tbl(
   x,
   session = ibex_default_session(),
   name = NULL,
-  fallback = c("warn", "error", "collect")
+  fallback = c("warn", "error", "collect"),
+  categorical_strings = FALSE
 )
 }
 \arguments{
@@ -18,6 +19,9 @@ wrapped tables can still be joined natively.}
 \item{fallback}{The policy for unsupported expressions. \code{"warn"} and
 \code{"collect"} collect the native prefix and replay the complete current
 verb in local dplyr; \code{"error"} prohibits that boundary.}
+\item{categorical_strings}{Whether to bind \code{character} columns as Ibex
+\code{Categorical}. Grouping, \code{distinct()} and sorting are then faster, but
+the columns collect as factors.}
 }
 \value{
 An immutable lazy \code{ibex_tbl}. Use \code{dplyr::show_query()} to inspect

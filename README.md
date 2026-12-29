@@ -26,7 +26,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/bobjansen/Ibex/rel
 
 The installer downloads the release archive for your platform, verifies its
 checksum, unpacks it into `~/.ibex` (`%LOCALAPPDATA%\Programs\Ibex` on Windows)
-and puts `ibex` on your `PATH`. `IBEX_VERSION=v0.7.2` pins a release and
+and puts `ibex` on your `PATH`. `IBEX_VERSION=v0.7.3` pins a release and
 `IBEX_HOME` picks the directory. On Linux, `ibex` needs the system readline
 and curl libraries (`sudo apt install libreadline8t64 libcurl4t64`); the
 installer names them if they are missing.
@@ -36,6 +36,9 @@ Windows) from the [releases page](https://github.com/bobjansen/Ibex/releases),
 unpack it anywhere and run `bin/ibex`. The archive is self-contained: `ibex`
 finds its plugins (`lib/ibex/`, or beside `ibex.exe` on Windows) and the
 browser UI (`bin/ui/`) relative to itself, so no environment variable is needed.
+
+The [R package](#r-and-dplyr) and the [Polars engine](#polars-engine-experimental)
+install separately.
 
 ## Start the browser UI
 
@@ -65,6 +68,7 @@ Notable language features:
   - TimeFrames for rolling, aligned, and resampled time-series analysis
   - typed functions, native extensions, and C++23 transpilation for integration and deployment
   - null-aware expressions, joins, and reshape operations
+  - an [R package](#r-and-dplyr) for dplyr and an [engine for Polars](#polars-engine-experimental)
 
 ```
 import "csv";
@@ -555,35 +559,36 @@ This keeps parallel queries lock-free and reproducible when reseeded.
 
 ## R and dplyr
 
-The in-repo `ibex` package includes a lazy dplyr backend for in-memory R and
-nanoarrow tables. Supported verbs remain an immutable Ibex plan until a
-terminal operation executes it:
+The [`ibex` R package](r/ibex/README.md) runs dplyr pipelines in Ibex, on data
+frames or straight from Parquet and CSV files:
+
+```r
+install.packages("remotes")
+remotes::install_github("bobjansen/Ibex", subdir = "r/ibex")
+```
+
+This compiles Ibex, so it needs CMake and a C++23 compiler; the [package
+README](r/ibex/README.md#install) lists the requirements for each platform.
 
 ```r
 library(dplyr)
 library(ibex)
 
-query <- ibex_tbl(trades, fallback = "error") |>
+ibex_read_parquet("trades.parquet") |>
   filter(price > 10) |>
   mutate(notional = price * size) |>
-  group_by(symbol) |>
-  summarise(total = sum(notional), .groups = "drop") |>
-  arrange(desc(total))
-
-show_query(query)
-result <- collect(query)
+  summarise(total = sum(notional), .by = symbol) |>
+  arrange(desc(total)) |>
+  collect()
 ```
 
-Captured R scalars cross as typed bindings, not interpolated source.
-Unsupported expressions use an explicit `"warn"`, `"error"`, or `"collect"`
-fallback policy; after a permitted fallback, execution stays in local dplyr.
-Arbitrary R closures never run as Ibex worker kernels. The package compatibility
-matrix documents the exact native verb, type, null, grouping, and ordering
-contract.
+`ibex_tbl()` does the same for a data frame. A call Ibex cannot run continues in
+dplyr with a warning, or stops with `fallback = "error"`. The [compatibility
+matrix](r/ibex/inst/dplyr-compatibility.md) lists what runs in Ibex. The package
+also evaluates Ibex source and has an R Markdown engine.
 
-See [`examples/ibex_dplyr.R`](examples/ibex_dplyr.R) for a complete runnable
-example with scalar capture, lazy translation, grouped aggregation, and
-collection back into R.
+See the [R guide](https://ibexlang.org/r.html) and
+[`examples/ribex_dplyr.R`](examples/ribex_dplyr.R), a complete script.
 
 ## Polars Engine (experimental)
 
@@ -604,7 +609,7 @@ Reuse the Engine and query to retain prepared resident inputs; every collection
 executes again. Unsupported plans fail explicitly. The experiment pins
 Polars 2.2.0 and its private plan visitor. Prebuilt `ibex-polars` wheels
 (Linux x86_64, Windows x86_64, macOS Apple silicon) install without a compiler:
-`pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.7.2`.
+`pip install ibex-polars --find-links https://github.com/bobjansen/Ibex/releases/expanded_assets/v0.7.3`.
 See
 [scope and setup](python/ibex_polars/README.md) and
 [resident-table measurements](python/performance.md#resident-grouped-mean-through-ibexengine).

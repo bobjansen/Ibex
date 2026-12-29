@@ -2,9 +2,8 @@
 
 CI tests dplyr 1.1.0 and 1.2.1. The development lockfile uses 1.2.1.
 
-This table describes the native `ibex_tbl` MVP. “Fallback” means the complete
-native prefix is collected once and the current verb is replayed by local
-dplyr. The default in-memory policy warns; `fallback = "error"` prohibits that
+This table lists what runs in Ibex on an `ibex_tbl`. “Fallback” means that the
+plan so far is collected once and local dplyr runs the current verb and those after it. The default policy warns; `fallback = "error"` prohibits that
 collection and `fallback = "collect"` makes it silent.
 
 | Area | Native contract | Falls back or errors |
@@ -92,7 +91,7 @@ for grouping and sorting workloads.
 cast, which truncates an instant to the calendar day containing it on **UTC** —
 the same boundary `as.Date.POSIXct` uses, since its own `tz` default is
 `"UTC"`. `as.Date(x, tz = "America/New_York")` cuts days there, as `date(x)`
-does in the zone of the column. Reading a column of text is not translated.
+does in the zone of the column. For columns of text, see “Text as dates” above.
 
 Two answers differ in the hour that a clock repeats in autumn. `ceiling_date()`
 of a rounded time in it may give the other of the two moments with the same
@@ -182,9 +181,8 @@ what survives the call: `.by` leaves the result ungrouped, so there is no
 an already-grouped table, `.by` together with `.groups`, and renaming inside
 `.by` — raise dplyr's own errors rather than falling back, since each is a
 mistake in the call and not a limit of the translation. On `filter()` the
-argument is checked and then discarded: a predicate with no aggregate in it
-asks the same question of a row whatever group the row is in, and native
-`filter()` refuses aggregates anyway.
+groups matter only to a predicate with an aggregate or a window function in it;
+any other asks the same question of a row whatever group the row is in.
 
 Neither spelling makes a claim about the order of the groups in the result.
 dplyr sorts them under `group_by()` and reports them in order of first
@@ -346,6 +344,5 @@ session: a fresh session per table would make even
 it live as long as the R session, so `ibex_reset_default_session()` discards
 them, and an explicit `session =` argument opts out.
 
-Arbitrary R callbacks are deliberately absent from the MVP. An explicit,
-vectorized main-thread R UDF barrier remains a post-MVP design; no R object or
-closure is placed in `ExternRegistry` or invoked on an Ibex worker.
+Ibex never calls an R function on the rows of a table. A call to one of your own
+functions that uses a column falls back to local dplyr.

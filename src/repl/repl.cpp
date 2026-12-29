@@ -18,6 +18,7 @@
 #include <ibex/ir/join_pushdown.hpp>
 #include <ibex/ir/join_reorder.hpp>
 #include <ibex/ir/join_semi_reduction.hpp>
+#include <ibex/ir/model_accessors.hpp>
 #include <ibex/ir/no_answer.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/ir/null_flag_aggregates.hpp>
@@ -2771,17 +2772,6 @@ auto has_model_result(const runtime::ModelResult& model) -> bool {
     return !model.method.empty();
 }
 
-auto is_model_table_accessor(std::string_view callee) -> bool {
-    return callee == "coef" || callee == "model_coef" || callee == "summary" ||
-           callee == "model_summary" || callee == "fitted" || callee == "model_fitted" ||
-           callee == "residuals" || callee == "model_residuals" || callee == "importance" ||
-           callee == "model_importance";
-}
-
-auto is_model_scalar_accessor(std::string_view callee) -> bool {
-    return callee == "r_squared" || callee == "model_r_squared";
-}
-
 auto extract_compile_time_string_list(const parser::Expr& expr)
     -> std::optional<std::vector<std::string>> {
     const auto* array = std::get_if<parser::ArrayLiteralExpr>(&expr.node);
@@ -3025,10 +3015,6 @@ auto rewrite_inline_sources(parser::Expr& expr, InlineSourceRewrites& rewrites,
                             const ExternDeclRegistry& extern_decls,
                             const runtime::ExternRegistry& externs) -> std::optional<std::string>;
 
-auto is_model_predict(std::string_view callee) -> bool {
-    return callee == "predict" || callee == "model_predict";
-}
-
 // model_predict(m, newdata): look up the model binding `m`, evaluate `newdata`
 // as a table, and predict by reusing the model's native handle.
 auto eval_model_predict(parser::CallExpr& call, runtime::TableRegistry& tables,
@@ -3066,7 +3052,7 @@ auto eval_model_predict(parser::CallExpr& call, runtime::TableRegistry& tables,
 auto is_repl_call(const parser::CallExpr& call, const FunctionRegistry& functions,
                   const ExternDeclRegistry& extern_decls) -> bool {
     if (call.callee == "scalar" || functions.contains(call.callee) ||
-        extern_decls.contains(call.callee) || is_model_scalar_accessor(call.callee) ||
+        extern_decls.contains(call.callee) || ir::is_model_scalar_accessor(call.callee) ||
         ir::is_aggregate_func(call.callee)) {
         return true;
     }
@@ -3156,14 +3142,14 @@ auto eval_expr_value(parser::Expr& expr, runtime::TableRegistry& tables,
         }
     }
     if (auto* call = std::get_if<parser::CallExpr>(&expr.node)) {
-        if (is_model_table_accessor(call->callee)) {
+        if (ir::is_model_table_accessor(call->callee)) {
             auto table = eval_model_table_accessor(*call, models);
             if (!table) {
                 return std::unexpected(table.error());
             }
             return EvalValue{std::move(table.value())};
         }
-        if (is_model_predict(call->callee)) {
+        if (ir::is_model_predict(call->callee)) {
             auto table = eval_model_predict(*call, tables, lazy_tables, scalars, columns, models,
                                             functions, compile_time_lists, extern_decls, externs);
             if (!table) {
@@ -3171,7 +3157,7 @@ auto eval_expr_value(parser::Expr& expr, runtime::TableRegistry& tables,
             }
             return EvalValue{std::move(table.value())};
         }
-        if (is_model_scalar_accessor(call->callee)) {
+        if (ir::is_model_scalar_accessor(call->callee)) {
             auto scalar = eval_model_scalar_accessor(*call, models);
             if (!scalar) {
                 return std::unexpected(scalar.error());
@@ -3839,7 +3825,7 @@ auto eval_scalar_expr(parser::Expr& expr, runtime::TableRegistry& tables,
     }
     if (auto* call = std::get_if<parser::CallExpr>(&expr.node);
         call != nullptr && is_repl_call(*call, functions, extern_decls)) {
-        if (is_model_scalar_accessor(call->callee)) {
+        if (ir::is_model_scalar_accessor(call->callee)) {
             return eval_model_scalar_accessor(*call, models);
         }
         if (functions.contains(call->callee)) {
@@ -4374,10 +4360,10 @@ auto eval_table_expr(parser::Expr& expr, runtime::TableRegistry& tables,
         return std::unexpected(*err);
     }
     if (auto* call = std::get_if<parser::CallExpr>(&expr.node)) {
-        if (is_model_table_accessor(call->callee)) {
+        if (ir::is_model_table_accessor(call->callee)) {
             return eval_model_table_accessor(*call, models);
         }
-        if (is_model_predict(call->callee)) {
+        if (ir::is_model_predict(call->callee)) {
             return eval_model_predict(*call, tables, lazy_tables, scalars, columns, models,
                                       functions, compile_time_lists, extern_decls, externs);
         }
@@ -7489,6 +7475,10 @@ auto try_execute_whole_script(parser::Program& program, runtime::ExternRegistry&
             }
             if (value != nullptr && resource_calls.first_call(*value).has_value()) {
                 return decline("script calls a resource function");
+            }
+            // A fitted model is no table, so a plan has no node that reads one.
+            if (value != nullptr && parser::contains_call_if(*value, ir::is_model_call)) {
+                return decline("script reads a fitted model");
             }
         }
     }

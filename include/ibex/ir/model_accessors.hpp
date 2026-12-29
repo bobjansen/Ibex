@@ -21,4 +21,15 @@ namespace ibex::ir {
     return callee == "r_squared" || callee == "model_r_squared";
 }
 
+/// The scoring of new rows (`predict(m, newdata)`), under either name.
+[[nodiscard]] constexpr auto is_model_predict(std::string_view callee) -> bool {
+    return callee == "predict" || callee == "model_predict";
+}
+
+/// Any call that reads a fitted model.
+[[nodiscard]] constexpr auto is_model_call(std::string_view callee) -> bool {
+    return is_model_table_accessor(callee) || is_model_scalar_accessor(callee) ||
+           is_model_predict(callee);
+}
+
 }  // namespace ibex::ir

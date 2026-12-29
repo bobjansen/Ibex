@@ -16,6 +16,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -1142,4 +1143,40 @@ TEST_CASE("e2e lazy: a shared TimeFrame keeps the time index no reader names",
                   std::set<std::vector<std::int64_t>>{{1, 1, 1}, {2, 3, 2}, {3, 6, 3}});
         }
     }
+}
+
+// A lazy source anywhere sends the script to the whole-script planner, which has
+// no node for a fitted model: every accessor was an unknown function there.
+TEST_CASE("e2e lazy: a script with a lazy source reads its fitted model", "[e2e][lazy][model]") {
+    const auto source = [] {
+        Table t;
+        t.add_column("x", Column<double>{1.0, 2.0, 3.0, 4.0});
+        t.add_column("y", Column<double>{3.0, 5.0, 7.0, 9.0});
+        return t;
+    };
+    const auto run = [&](const std::string& tail) {
+        const std::string script =
+            "extern fn read_t() -> DataFrame<{ x: Float64, y: Float64 }> from \"t.hpp\";\n"
+            "extern fn capture(df: DataFrame) -> Int from \"t.hpp\";\n"
+            "let t = read_t();\n"
+            "let m = t[model { y ~ x }];\n" +
+            tail;
+        return run_lazy_script(script.c_str(), {{"read_t", source()}});
+    };
+    const auto column = [](const Table& t, const char* name) -> const Column<double>& {
+        return std::get<Column<double>>(*t.find(name));
+    };
+
+    for (const char* accessor : {"model_coef", "coef", "model_summary", "summary"}) {
+        CAPTURE(accessor);
+        const Table out = run("let c = " + std::string(accessor) + "(m);\ncapture(c);\nt;");
+        REQUIRE(out.rows() == 2);
+        CHECK(column(out, "estimate")[0] == Catch::Approx(1.0));
+        CHECK(column(out, "estimate")[1] == Catch::Approx(2.0));
+    }
+    const Table scored = run("let p = model_predict(m, t);\ncapture(p);\nt;");
+    REQUIRE(scored.rows() == 4);
+    CHECK(column(scored, "prediction")[3] == Catch::Approx(9.0));
+    const Table fit = run("let q = model_r_squared(m);\ncapture(t[update { q = q }]);\nt;");
+    CHECK(column(fit, "q")[0] == Catch::Approx(1.0));
 }

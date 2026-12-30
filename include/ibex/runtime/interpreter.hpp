@@ -1362,6 +1362,10 @@ struct DeferredScanPlan {
                                                   const ExecutionContext& exec)
     -> std::expected<Table, std::string>;
 
+/// The values each String predictor had where a model was fitted, by column name,
+/// in the order its 0/1 columns stand in the design matrix.
+using ModelLevels = robin_hood::unordered_map<std::string, std::vector<std::string>>;
+
 /// Opaque model result produced by the `model { ... }` clause.
 /// Accessor functions (`coef`, `residuals`, `fitted`, `summary`) extract
 /// sub-tables; `predict` applies the stored formula to new data.
@@ -1375,7 +1379,8 @@ struct ModelResult {
     /// LightGBM booster), set by model plugins. Reused by model_predict; null
     /// for built-in linear methods. See ExternRegistry::ModelOps.
     std::shared_ptr<void> native;
-    ir::ModelFormula formula;
+    ir::ModelFormula formula;  ///< as fitted: `.` stands written out
+    ModelLevels levels;
     std::string method;
     double r_squared = 0.0;
     double adj_r_squared = 0.0;

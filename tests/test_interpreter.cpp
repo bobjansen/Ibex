@@ -19064,6 +19064,108 @@ TEST_CASE("model: integer columns widened", "[model]") {
     REQUIRE(estimates[1] == Catch::Approx(2.0));
 }
 
+namespace {
+/// Column `name` of `table`, with null as nullopt.
+auto cells(const runtime::Table& table, const char* name) -> std::vector<std::optional<double>> {
+    const auto* entry = table.find_entry(name);
+    REQUIRE(entry != nullptr);
+    const auto& values = std::get<Column<double>>(*entry->column);
+    std::vector<std::optional<double>> out;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const bool valid = !entry->validity.has_value() || (*entry->validity)[i];
+        out.push_back(valid ? std::optional{values[i]} : std::nullopt);
+    }
+    return out;
+}
+}  // namespace
+
+TEST_CASE("model: a row with a null is not in the fit", "[model][null]") {
+    // The nulls hold values that would bend the line, had they been read.
+    runtime::Table t;
+    t.add_column("x", Column<double>{1.0, 1e6, 2.0, 3.0, 4.0},
+                 runtime::ValidityBitmap{true, false, true, true, true});
+    t.add_column("y", Column<double>{3.0, 5.0, 5.0, -1e6, 9.0},
+                 runtime::ValidityBitmap{true, true, true, false, true});
+    t.add_column("w", Column<double>{1.0, 1.0, 1.0, 1.0, 1.0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    runtime::ExternRegistry externs;
+
+    for (const char* params :
+         {"", ", method = ridge, lambda = 0.0", ", method = wls, weights = w"}) {
+        CAPTURE(params);
+        auto ir = require_ir(("t[model { y ~ x" + std::string(params) + " }];").c_str());
+        runtime::ModelResult model;
+        auto result = runtime::interpret(*ir, registry, nullptr, &externs, &model);
+        REQUIRE(result.has_value());
+        CHECK(*cells(*result, "estimate")[0] == Catch::Approx(1.0));
+        CHECK(*cells(*result, "estimate")[1] == Catch::Approx(2.0));
+        CHECK(model.n_obs == 3);
+        // One row for each row of the input still, null where there was no fit.
+        const auto fitted = cells(model.fitted_values, "fitted");
+        REQUIRE(fitted.size() == 5);
+        CHECK_FALSE(fitted[1].has_value());
+        CHECK_FALSE(fitted[3].has_value());
+        CHECK(*fitted[4] == Catch::Approx(9.0));
+        CHECK_FALSE(cells(model.residuals, "residual")[1].has_value());
+        // A prediction needs the predictors only.
+        auto scored = runtime::predict_model(model, t, externs);
+        REQUIRE(scored.has_value());
+        CHECK_FALSE(cells(*scored, "prediction")[1].has_value());
+        CHECK(*cells(*scored, "prediction")[3] == Catch::Approx(7.0));
+    }
+}
+
+TEST_CASE("model_predict: new rows are read by the levels of the fit", "[model][predict]") {
+    runtime::Table t;
+    t.add_column("s", Column<std::string>{"a", "a", "b", "b", "c", "c"});
+    t.add_column("y", Column<double>{1.0, 1.0, 5.0, 5.0, 9.0, 9.0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    runtime::ExternRegistry externs;
+    // `.` stands for the columns of the fit, not of the new rows.
+    for (const char* query : {"t[model { y ~ s }];", "t[model { y ~ . }];"}) {
+        CAPTURE(query);
+        auto ir = require_ir(query);
+        runtime::ModelResult model;
+        REQUIRE(runtime::interpret(*ir, registry, nullptr, &externs, &model).has_value());
+
+        runtime::Table some;
+        some.add_column("other", Column<double>{0.0, 0.0});
+        some.add_column("s", Column<std::string>{"c", "b"});
+        auto scored = runtime::predict_model(model, some, externs);
+        REQUIRE(scored.has_value());
+        CHECK(*cells(*scored, "prediction")[0] == Catch::Approx(9.0));
+        CHECK(*cells(*scored, "prediction")[1] == Catch::Approx(5.0));
+
+        runtime::Table unseen;
+        unseen.add_column("s", Column<std::string>{"a", "d"});
+        auto refused = runtime::predict_model(model, unseen, externs);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().contains("'d'"));
+    }
+}
+
+TEST_CASE("model: the errors of wls count the weights", "[model]") {
+    // R: summary(lm(y ~ x, weights = w)).
+    runtime::Table t;
+    t.add_column("x", Column<double>{1.0, 2.0, 3.0, 4.0, 5.0, 6.0});
+    t.add_column("y", Column<double>{1.1, 1.9, 3.2, 3.9, 5.3, 50.0});
+    t.add_column("w", Column<double>{1.0, 2.0, 3.0, 4.0, 5.0, 0.0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    auto ir = require_ir("t[model { y ~ x, method = wls, weights = w }];");
+    runtime::ModelResult model;
+    REQUIRE(runtime::interpret(*ir, registry, nullptr, nullptr, &model).has_value());
+    CHECK(*cells(model.summary, "estimate")[1] == Catch::Approx(1.0657143));
+    CHECK(*cells(model.summary, "std_error")[0] == Catch::Approx(0.28103308));
+    CHECK(*cells(model.summary, "std_error")[1] == Catch::Approx(0.07256243));
+    CHECK(*cells(model.summary, "p_value")[1] == Catch::Approx(0.0006846723));
+    CHECK(model.r_squared == Catch::Approx(0.9862828220));
+    CHECK(model.adj_r_squared == Catch::Approx(0.9817104293));
+    CHECK(model.n_obs == 5);
+}
+
 TEST_CASE("model: dummy encoding for string columns", "[model]") {
     runtime::Table t;
     t.add_column("region", Column<std::string>{"East", "West", "North", "East", "West", "North"});

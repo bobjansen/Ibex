@@ -7,6 +7,7 @@
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/safe_arith.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <limits>
 #include <optional>
 #include <robin_hood.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include "model_internal.hpp"
+#include "runtime_internal.hpp"
 
 namespace ibex::runtime {
 
@@ -97,299 +100,242 @@ auto two_sided_t_p_value(double t, double df) -> double {
     return incomplete_beta(df / 2.0, 0.5, df / (df + (t * t)));
 }
 
-/// Build a design matrix from a DataFrame using a model formula.
-/// Returns column names and a column-major matrix (vector of column vectors).
-/// Categorical/String columns are dummy-encoded (treatment coding: first level dropped when
-/// intercept is present).
-auto build_model_matrix(const Table& input, const ir::ModelFormula& formula)
-    -> std::expected<std::pair<std::vector<std::string>, std::vector<std::vector<double>>>,
-                     std::string> {
-    const std::size_t n = input.rows();
-    if (n == 0) {
-        return std::unexpected("model: input table has no rows");
-    }
+/// A column the formula reads: numbers, or the text of a String column.
+struct FormulaColumn {
+    std::string name;
+    std::vector<double> values;
+    const Column<std::string>* text = nullptr;
+};
 
-    // Resolve which columns to include from the formula terms.
-    std::vector<std::string> requested_columns;
-    bool has_dot = false;
-    for (const auto& term : formula.terms) {
-        if (term.is_dot) {
-            has_dot = true;
-        } else {
-            for (const auto& col : term.columns) {
-                requested_columns.push_back(col);
+/// The columns of a formula over one table, each read once, and its terms as
+/// positions in `columns`: one for a predictor, several for an interaction.
+struct FormulaColumns {
+    std::vector<FormulaColumn> columns;
+    std::vector<std::vector<std::size_t>> terms;
+    /// For each row, whether every column the fit reads has a value there.
+    std::vector<bool> complete;
+};
+
+/// The design matrix over some rows, column by column.
+struct Design {
+    std::vector<std::string> names;
+    std::vector<std::vector<double>> x;
+};
+
+/// The values of numeric column `entry`; none when it is not numeric.
+auto numeric_values(const ColumnEntry& entry) -> std::optional<std::vector<double>> {
+    return std::visit(
+        [](const auto& column) -> std::optional<std::vector<double>> {
+            using T = std::decay_t<decltype(column)>;
+            if constexpr (std::is_same_v<T, Column<double>> ||
+                          std::is_same_v<T, Column<std::int64_t>>) {
+                std::vector<double> values(column.size());
+                for (std::size_t i = 0; i < values.size(); ++i) {
+                    values[i] = static_cast<double>(column[i]);
+                }
+                return values;
+            } else {
+                return std::nullopt;
             }
-        }
-    }
+        },
+        *entry.column);
+}
 
-    // If `.` is used, add all columns except the response.
-    if (has_dot) {
+void drop_null_rows(const ColumnEntry& entry, std::vector<bool>& complete) {
+    if (!entry.validity.has_value()) {
+        return;
+    }
+    for (std::size_t i = 0; i < complete.size(); ++i) {
+        complete[i] = complete[i] && (*entry.validity)[i];
+    }
+}
+
+/// `formula` with `.` written out: every column of `input` that is neither the
+/// response nor a predictor of its own. New rows are then read by the names
+/// the model was fitted on, whatever other columns they have.
+auto expand_dot(const Table& input, const ir::ModelFormula& formula) -> ir::ModelFormula {
+    ir::ModelFormula out = formula;
+    out.terms.clear();
+    const auto is_term = [&](const std::string& name) {
+        return std::ranges::any_of(formula.terms, [&](const ir::ModelTerm& term) {
+            return !term.is_dot && term.columns.size() == 1 && term.columns.front() == name;
+        });
+    };
+    for (const auto& term : formula.terms) {
+        if (!term.is_dot) {
+            out.terms.push_back(term);
+            continue;
+        }
         for (const auto& entry : input.columns) {
-            if (entry.name != formula.response) {
-                bool already = false;
-                for (const auto& r : requested_columns) {
-                    if (r == entry.name) {
-                        already = true;
-                        break;
-                    }
-                }
-                if (!already) {
-                    requested_columns.push_back(entry.name);
-                }
+            if (entry.name != formula.response && !is_term(entry.name)) {
+                out.terms.push_back(ir::ModelTerm{.columns = {entry.name}, .is_dot = false});
             }
         }
     }
+    return out;
+}
 
-    std::vector<std::string> col_names;
-    std::vector<std::vector<double>> columns;
-
-    if (formula.has_intercept) {
-        col_names.emplace_back("(intercept)");
-        columns.emplace_back(n, 1.0);
-    }
-
+/// Read the predictors of `formula` (`expand_dot`) from `input`.
+auto read_predictors(const Table& input, const ir::ModelFormula& formula)
+    -> std::expected<FormulaColumns, std::string> {
+    FormulaColumns out;
+    out.complete.assign(input.rows(), true);
+    robin_hood::unordered_map<std::string, std::size_t> seen;
     for (const auto& term : formula.terms) {
-        if (term.is_dot) {
-            for (const auto& entry : input.columns) {
-                if (entry.name == formula.response) {
-                    continue;
+        std::vector<std::size_t> positions;
+        positions.reserve(term.columns.size());
+        for (const auto& name : term.columns) {
+            auto it = seen.find(name);
+            if (it == seen.end()) {
+                const auto* entry = input.find_entry(name);
+                if (entry == nullptr) {
+                    return std::unexpected("model: column not found: " + name);
                 }
-                bool from_explicit = false;
-                for (const auto& explicit_term : formula.terms) {
-                    if (!explicit_term.is_dot && explicit_term.columns.size() == 1 &&
-                        explicit_term.columns[0] == entry.name) {
-                        from_explicit = true;
-                        break;
+                FormulaColumn column{.name = name, .values = {}, .text = nullptr};
+                if (auto values = numeric_values(*entry)) {
+                    column.values = std::move(*values);
+                } else {
+                    column.text = std::get_if<Column<std::string>>(entry->column.get());
+                    if (column.text == nullptr && term.columns.size() == 1) {
+                        return std::unexpected("model: column '" + name +
+                                               "' has unsupported type for model matrix");
                     }
                 }
-                if (from_explicit) {
-                    continue;
-                }
+                drop_null_rows(*entry, out.complete);
+                it = seen.emplace(name, out.columns.size()).first;
+                out.columns.push_back(std::move(column));
+            }
+            const auto& column = out.columns[it->second];
+            if (term.columns.size() > 1 &&
+                (column.text != nullptr || column.values.size() != input.rows())) {
+                return std::unexpected("model: interaction term requires numeric columns, '" +
+                                       name + "' is not numeric");
+            }
+            positions.push_back(it->second);
+        }
+        out.terms.push_back(std::move(positions));
+    }
+    if (out.terms.empty() && !formula.has_intercept) {
+        return std::unexpected("model: design matrix has no columns");
+    }
+    return out;
+}
 
-                const auto ok = std::visit(
-                    [&](const auto& c) -> bool {
-                        using T = std::decay_t<decltype(c)>;
-                        if constexpr (std::is_same_v<T, Column<double>>) {
-                            std::vector<double> v(n);
-                            for (std::size_t i = 0; i < n; ++i) {
-                                v[i] = c[i];
-                            }
-                            col_names.push_back(entry.name);
-                            columns.push_back(std::move(v));
-                            return true;
-                        } else if constexpr (std::is_same_v<T, Column<std::int64_t>>) {
-                            std::vector<double> v(n);
-                            for (std::size_t i = 0; i < n; ++i) {
-                                v[i] = static_cast<double>(c[i]);
-                            }
-                            col_names.push_back(entry.name);
-                            columns.push_back(std::move(v));
-                            return true;
-                        } else if constexpr (std::is_same_v<T, Column<std::string>>) {
-                            std::vector<std::string> levels;
-                            for (std::size_t i = 0; i < n; ++i) {
-                                bool found = false;
-                                for (const auto& lv : levels) {
-                                    if (lv == c[i]) {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                if (!found) {
-                                    levels.push_back(std::string(c[i]));
-                                }
-                            }
-                            const std::size_t start = formula.has_intercept ? 1 : 0;
-                            for (std::size_t li = start; li < levels.size(); ++li) {
-                                std::vector<double> dummy(n, 0.0);
-                                for (std::size_t i = 0; i < n; ++i) {
-                                    if (c[i] == levels[li]) {
-                                        dummy[i] = 1.0;
-                                    }
-                                }
-                                std::string dummy_name = entry.name;
-                                dummy_name += '_';
-                                dummy_name += levels[li];
-                                col_names.push_back(std::move(dummy_name));
-                                columns.push_back(std::move(dummy));
-                            }
-                            return true;
-                        } else {
-                            return false;
-                        }
-                    },
-                    *entry.column);
-                if (!ok) {
-                    std::string message = "model: column '";
-                    message += entry.name;
-                    message += "' has unsupported type for model matrix";
-                    return std::unexpected(std::move(message));
+/// The values of a String column over `rows`, in order of first appearance.
+auto text_levels(const Column<std::string>& text, std::span<const std::size_t> rows)
+    -> std::vector<std::string> {
+    std::vector<std::string> levels;
+    for (const std::size_t row : rows) {
+        const std::string_view value = text[row];
+        if (std::ranges::find(levels, value) == levels.end()) {
+            levels.emplace_back(value);
+        }
+    }
+    return levels;
+}
+
+/// The design matrix of `rows`. A String column becomes one 0/1 column per
+/// level, without the first when there is an intercept. `levels` holds those a
+/// model was fitted with and gets the ones it lacks: the columns of new rows
+/// are those of the fit, not of whichever values the new rows happen to have.
+auto build_design(const FormulaColumns& columns, bool has_intercept,
+                  std::span<const std::size_t> rows, ModelLevels& levels) -> Design {
+    Design out;
+    const std::size_t n = rows.size();
+    if (has_intercept) {
+        out.names.emplace_back("(intercept)");
+        out.x.emplace_back(n, 1.0);
+    }
+    for (const auto& term : columns.terms) {
+        const auto& first = columns.columns[term.front()];
+        if (first.text != nullptr) {
+            auto it = levels.find(first.name);
+            if (it == levels.end()) {
+                it = levels.emplace(first.name, text_levels(*first.text, rows)).first;
+            }
+            for (std::size_t level = has_intercept ? 1 : 0; level < it->second.size(); ++level) {
+                std::vector<double> dummy(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    dummy[i] =
+                        std::string_view((*first.text)[rows[i]]) == it->second[level] ? 1.0 : 0.0;
                 }
+                out.names.push_back(first.name + "_" + it->second[level]);
+                out.x.push_back(std::move(dummy));
             }
             continue;
         }
-
-        if (term.columns.size() == 1) {
-            const auto& name = term.columns[0];
-            const auto* entry = input.find_entry(name);
-            if (entry == nullptr) {
-                std::string message = "model: column not found: ";
-                message += name;
-                return std::unexpected(std::move(message));
+        std::string name;
+        std::vector<double> product(n, 1.0);
+        for (const std::size_t position : term) {
+            const auto& column = columns.columns[position];
+            name += (name.empty() ? "" : ":") + column.name;
+            for (std::size_t i = 0; i < n; ++i) {
+                product[i] *= column.values[rows[i]];
             }
-            const auto ok = std::visit(
-                [&](const auto& c) -> bool {
-                    using T = std::decay_t<decltype(c)>;
-                    if constexpr (std::is_same_v<T, Column<double>>) {
-                        std::vector<double> v(n);
-                        for (std::size_t i = 0; i < n; ++i) {
-                            v[i] = c[i];
-                        }
-                        col_names.push_back(name);
-                        columns.push_back(std::move(v));
-                        return true;
-                    } else if constexpr (std::is_same_v<T, Column<std::int64_t>>) {
-                        std::vector<double> v(n);
-                        for (std::size_t i = 0; i < n; ++i) {
-                            v[i] = static_cast<double>(c[i]);
-                        }
-                        col_names.push_back(name);
-                        columns.push_back(std::move(v));
-                        return true;
-                    } else if constexpr (std::is_same_v<T, Column<std::string>>) {
-                        std::vector<std::string> levels;
-                        for (std::size_t i = 0; i < n; ++i) {
-                            bool found = false;
-                            for (const auto& lv : levels) {
-                                if (lv == c[i]) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) {
-                                levels.push_back(std::string(c[i]));
-                            }
-                        }
-                        const std::size_t start = formula.has_intercept ? 1 : 0;
-                        for (std::size_t li = start; li < levels.size(); ++li) {
-                            std::vector<double> dummy(n, 0.0);
-                            for (std::size_t i = 0; i < n; ++i) {
-                                if (std::string_view(c[i]) == levels[li]) {
-                                    dummy[i] = 1.0;
-                                }
-                            }
-                            std::string dummy_name = name;
-                            dummy_name += '_';
-                            dummy_name += levels[li];
-                            col_names.push_back(std::move(dummy_name));
-                            columns.push_back(std::move(dummy));
-                        }
-                        return true;
-                    } else {
-                        return false;
-                    }
-                },
-                *entry->column);
-            if (!ok) {
-                std::string message = "model: column '";
-                message += name;
-                message += "' has unsupported type for model matrix";
-                return std::unexpected(std::move(message));
-            }
-        } else {
-            std::vector<std::vector<double>> factors;
-            std::string interaction_name;
-            for (std::size_t fi = 0; fi < term.columns.size(); ++fi) {
-                const auto& name = term.columns[fi];
-                if (fi > 0) {
-                    interaction_name += ':';
-                }
-                interaction_name += name;
-                const auto* entry = input.find_entry(name);
-                if (entry == nullptr) {
-                    std::string message = "model: column not found: ";
-                    message += name;
-                    return std::unexpected(std::move(message));
-                }
-                std::vector<double> v(n);
-                const bool ok = std::visit(
-                    [&](const auto& c) -> bool {
-                        using T = std::decay_t<decltype(c)>;
-                        if constexpr (std::is_same_v<T, Column<double>>) {
-                            for (std::size_t i = 0; i < n; ++i) {
-                                v[i] = c[i];
-                            }
-                            return true;
-                        } else if constexpr (std::is_same_v<T, Column<std::int64_t>>) {
-                            for (std::size_t i = 0; i < n; ++i) {
-                                v[i] = static_cast<double>(c[i]);
-                            }
-                            return true;
-                        } else {
-                            return false;
-                        }
-                    },
-                    *entry->column);
-                if (!ok) {
-                    std::string message = "model: interaction term requires numeric columns, '";
-                    message += name;
-                    message += "' is not numeric";
-                    return std::unexpected(std::move(message));
-                }
-                factors.push_back(std::move(v));
-            }
-            std::vector<double> product(n, 1.0);
-            for (const auto& factor : factors) {
-                for (std::size_t i = 0; i < n; ++i) {
-                    product[i] *= factor[i];
-                }
-            }
-            col_names.push_back(interaction_name);
-            columns.push_back(std::move(product));
         }
+        out.names.push_back(std::move(name));
+        out.x.push_back(std::move(product));
     }
-
-    if (columns.empty()) {
-        return std::unexpected("model: design matrix has no columns");
-    }
-    return std::make_pair(std::move(col_names), std::move(columns));
+    return out;
 }
 
-auto extract_response(const Table& input, const std::string& name)
-    -> std::expected<std::vector<double>, std::string> {
+/// Read numeric column `name`, whose nulls leave their rows out of the fit.
+auto read_numeric(const Table& input, const std::string& name, std::string_view what,
+                  std::vector<bool>& complete) -> std::expected<std::vector<double>, std::string> {
     const auto* entry = input.find_entry(name);
     if (entry == nullptr) {
-        std::string message = "model: response column not found: ";
-        message += name;
-        return std::unexpected(std::move(message));
+        return std::unexpected("model: " + std::string(what) + " column not found: " + name);
     }
-    const std::size_t n = input.rows();
-    std::vector<double> y(n);
-    const bool ok = std::visit(
-        [&](const auto& c) -> bool {
-            using T = std::decay_t<decltype(c)>;
-            if constexpr (std::is_same_v<T, Column<double>>) {
-                for (std::size_t i = 0; i < n; ++i) {
-                    y[i] = c[i];
-                }
-                return true;
-            } else if constexpr (std::is_same_v<T, Column<std::int64_t>>) {
-                for (std::size_t i = 0; i < n; ++i) {
-                    y[i] = static_cast<double>(c[i]);
-                }
-                return true;
-            } else {
-                return false;
-            }
-        },
-        *entry->column);
-    if (!ok) {
-        std::string message = "model: response column '";
-        message += name;
-        message += "' must be numeric";
-        return std::unexpected(std::move(message));
+    auto values = numeric_values(*entry);
+    if (!values) {
+        return std::unexpected("model: " + std::string(what) + " column '" + name +
+                               "' must be numeric");
     }
-    return y;
+    drop_null_rows(*entry, complete);
+    return std::move(*values);
+}
+
+auto at_rows(const std::vector<double>& values, std::span<const std::size_t> rows)
+    -> std::vector<double> {
+    std::vector<double> out(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        out[i] = values[rows[i]];
+    }
+    return out;
+}
+
+auto complete_rows(const std::vector<bool>& complete) -> std::vector<std::size_t> {
+    std::vector<std::size_t> rows;
+    rows.reserve(complete.size());
+    for (std::size_t row = 0; row < complete.size(); ++row) {
+        if (complete[row]) {
+            rows.push_back(row);
+        }
+    }
+    return rows;
+}
+
+/// `table`, with a row for each of `rows`, over all `total` rows: null in the
+/// others, which a null kept out of the fit.
+auto spread(Table table, std::span<const std::size_t> rows, std::size_t total) -> Table {
+    if (rows.size() == total || table.rows() != rows.size()) {
+        return table;
+    }
+    constexpr auto kNone = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> from(total, kNone);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        from[rows[i]] = i;
+    }
+    Table out;
+    for (const auto& entry : table.columns) {
+        auto [column, validity] = gather_entry_with_nulls(entry, from.data(), total, kNone);
+        if (validity.has_value()) {
+            out.add_column(entry.name, std::move(column), std::move(*validity));
+        } else {
+            out.add_column(entry.name, std::move(column));
+        }
+    }
+    return out;
 }
 
 auto solve_spd(const std::vector<std::vector<double>>& a, const std::vector<double>& b)
@@ -437,192 +383,207 @@ auto solve_spd(const std::vector<std::vector<double>>& a, const std::vector<doub
     return x;
 }
 
-auto compute_xtx_xty(const std::vector<std::vector<double>>& x, const std::vector<double>& y)
+/// X'WX and X'Wy, without weights when `w` is null.
+auto normal_equations(const std::vector<std::vector<double>>& x, const std::vector<double>& y,
+                      const std::vector<double>* w)
     -> std::pair<std::vector<std::vector<double>>, std::vector<double>> {
     const auto p = x.size();
     const auto n = y.size();
     std::vector<std::vector<double>> xtx(p, std::vector<double>(p, 0.0));
     std::vector<double> xty(p, 0.0);
+    std::vector<double> weighted;
     for (std::size_t a = 0; a < p; ++a) {
+        const std::vector<double>* left = &x[a];
+        if (w != nullptr) {
+            weighted.resize(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                weighted[i] = (*w)[i] * x[a][i];
+            }
+            left = &weighted;
+        }
         for (std::size_t b = a; b < p; ++b) {
             double s = 0.0;
             for (std::size_t i = 0; i < n; ++i) {
-                s += x[a][i] * x[b][i];
+                s += (*left)[i] * x[b][i];
             }
             xtx[a][b] = s;
             xtx[b][a] = s;
         }
         for (std::size_t i = 0; i < n; ++i) {
-            xty[a] += x[a][i] * y[i];
+            xty[a] += (*left)[i] * y[i];
         }
     }
     return {std::move(xtx), std::move(xty)};
 }
 
-auto build_model_result(const std::vector<std::string>& col_names,
-                        const std::vector<std::vector<double>>& x, const std::vector<double>& y,
-                        const std::vector<double>& beta, const ir::ModelFormula& formula,
-                        const std::string& method) -> ModelResult {
-    const std::size_t n = y.size();
-    const std::size_t p = beta.size();
+struct LinearFit {
+    std::vector<double> beta;
+    std::vector<double> std_error;
+    std::vector<double> fitted;
+    double r_squared = 0.0;
+    double adj_r_squared = 0.0;
+    std::size_t n_obs = 0;
+};
 
-    std::vector<double> fitted(n, 0.0);
-    std::vector<double> resid(n, 0.0);
-    for (std::size_t i = 0; i < n; ++i) {
-        for (std::size_t j = 0; j < p; ++j) {
-            fitted[i] += x[j][i] * beta[j];
-        }
-        resid[i] = y[i] - fitted[i];
+/// Least squares of `y` on the design, weighted by `w` when given, with
+/// `lambda` added on the diagonal for every column but the intercept.
+auto fit_linear(const Design& design, bool has_intercept, const std::vector<double>& y,
+                const std::vector<double>* w, double lambda)
+    -> std::expected<LinearFit, std::string> {
+    const auto& x = design.x;
+    const std::size_t p = x.size();
+    LinearFit fit;
+    // A row of weight zero is not an observation.
+    fit.n_obs =
+        w == nullptr ? y.size() : y.size() - static_cast<std::size_t>(std::ranges::count(*w, 0.0));
+    const std::size_t n = fit.n_obs;
+    if (n <= p) {
+        return std::unexpected("model: need more observations (" + std::to_string(n) +
+                               ") than parameters (" + std::to_string(p) + ")");
     }
 
+    auto [xtx, xty] = normal_equations(x, y, w);
+    auto penalized = xtx;
+    for (std::size_t j = has_intercept ? 1 : 0; j < p; ++j) {
+        penalized[j][j] += lambda;
+    }
+    auto beta = solve_spd(penalized, xty);
+    if (!beta) {
+        return std::unexpected(std::move(beta.error()));
+    }
+    fit.beta = std::move(*beta);
+
+    const auto weight = [&](std::size_t i) { return w == nullptr ? 1.0 : (*w)[i]; };
+    double total_weight = 0.0;
     double y_mean = 0.0;
-    for (const double v : y) {
-        y_mean += v;
+    for (std::size_t i = 0; i < y.size(); ++i) {
+        total_weight += weight(i);
+        y_mean += weight(i) * y[i];
     }
-    y_mean /= static_cast<double>(n);
+    y_mean /= total_weight;
+    fit.fitted.assign(y.size(), 0.0);
     double ss_tot = 0.0;
     double ss_res = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        ss_tot += (y[i] - y_mean) * (y[i] - y_mean);
-        ss_res += resid[i] * resid[i];
+    for (std::size_t i = 0; i < y.size(); ++i) {
+        for (std::size_t j = 0; j < p; ++j) {
+            fit.fitted[i] += x[j][i] * fit.beta[j];
+        }
+        const double residual = y[i] - fit.fitted[i];
+        ss_tot += weight(i) * (y[i] - y_mean) * (y[i] - y_mean);
+        ss_res += weight(i) * residual * residual;
     }
-    const double r2 = (ss_tot > 0.0) ? 1.0 - (ss_res / ss_tot) : 0.0;
-    const double adj_r2 =
-        (n > p && ss_tot > 0.0)
-            ? 1.0 - ((ss_res / static_cast<double>(n - p)) / (ss_tot / static_cast<double>(n - 1)))
-            : 0.0;
+    const double sigma2 = ss_res / static_cast<double>(n - p);
+    if (ss_tot > 0.0) {
+        fit.r_squared = 1.0 - (ss_res / ss_tot);
+        fit.adj_r_squared = 1.0 - (sigma2 / (ss_tot / static_cast<double>(n - 1)));
+    }
 
-    const double sigma2 = (n > p) ? ss_res / static_cast<double>(n - p) : 0.0;
-
-    auto [xtx, unused_xty] = compute_xtx_xty(x, y);
-    static_cast<void>(unused_xty);
-    std::vector<double> std_errors(p, 0.0);
+    fit.std_error.assign(p, 0.0);
     for (std::size_t j = 0; j < p; ++j) {
         std::vector<double> unit(p, 0.0);
         unit[j] = 1.0;
-        auto inv_col = solve_spd(xtx, unit);
-        if (inv_col.has_value()) {
-            std_errors[j] = std::sqrt(sigma2 * (*inv_col)[j]);
+        if (auto inverse_column = solve_spd(xtx, unit)) {
+            fit.std_error[j] = std::sqrt(sigma2 * (*inverse_column)[j]);
         }
     }
+    return fit;
+}
 
-    Table coef_table;
-    Column<std::string> term_col;
-    Column<double> est_col;
+/// The model of a linear fit over `rows` of the `total` rows of the input.
+auto linear_model(const Design& design, LinearFit fit, const std::vector<double>& y,
+                  std::span<const std::size_t> rows, std::size_t total) -> ModelResult {
+    const std::size_t p = design.names.size();
+    Column<std::string> term;
+    Column<double> t_stat;
+    Column<double> p_value;
     for (std::size_t j = 0; j < p; ++j) {
-        term_col.push_back(col_names[j]);
-        est_col.push_back(beta[j]);
-    }
-    coef_table.add_column("term", std::move(term_col));
-    coef_table.add_column("estimate", std::move(est_col));
-
-    Table summary_table;
-    Column<std::string> summary_term;
-    Column<double> summary_estimate;
-    Column<double> summary_std_error;
-    Column<double> summary_t_stat;
-    Column<double> summary_p_value;
-    for (std::size_t j = 0; j < p; ++j) {
-        summary_term.push_back(col_names[j]);
-        summary_estimate.push_back(beta[j]);
-        summary_std_error.push_back(std_errors[j]);
-        const double t = (std_errors[j] > 0.0) ? beta[j] / std_errors[j] : 0.0;
-        summary_t_stat.push_back(t);
+        term.push_back(design.names[j]);
+        const double t = (fit.std_error[j] > 0.0) ? fit.beta[j] / fit.std_error[j] : 0.0;
+        t_stat.push_back(t);
         // Student's t with the residual degrees of freedom, as every regression
         // summary reports it. (This was `2 * erfc(|t| / sqrt 2)`: a normal tail
         // with a spurious factor of two, so a p-value could exceed 1.)
-        summary_p_value.push_back(
-            two_sided_t_p_value(t, static_cast<double>(n) - static_cast<double>(p)));
+        p_value.push_back(two_sided_t_p_value(t, static_cast<double>(fit.n_obs - p)));
     }
-    summary_table.add_column("term", std::move(summary_term));
-    summary_table.add_column("estimate", std::move(summary_estimate));
-    summary_table.add_column("std_error", std::move(summary_std_error));
-    summary_table.add_column("t_stat", std::move(summary_t_stat));
-    summary_table.add_column("p_value", std::move(summary_p_value));
+    std::vector<double> residual(y.size());
+    for (std::size_t i = 0; i < y.size(); ++i) {
+        residual[i] = y[i] - fit.fitted[i];
+    }
 
-    Table fitted_table;
-    fitted_table.add_column("fitted", Column<double>(fitted));
-
-    Table resid_table;
-    resid_table.add_column("residual", Column<double>(resid));
-
-    return ModelResult{
-        .coefficients = std::move(coef_table),
-        .summary = std::move(summary_table),
-        .fitted_values = std::move(fitted_table),
-        .residuals = std::move(resid_table),
-        .importance = {},  // linear model: no tree feature importances
-        .native = {},      // linear model: no plugin-owned native handle
-        .formula = formula,
-        .method = method,
-        .r_squared = r2,
-        .adj_r_squared = adj_r2,
-        .n_obs = n,
-        .n_params = p,
-    };
+    ModelResult out;
+    out.coefficients.add_column("term", term);
+    out.coefficients.add_column("estimate", Column<double>(fit.beta));
+    out.summary.add_column("term", std::move(term));
+    out.summary.add_column("estimate", Column<double>(std::move(fit.beta)));
+    out.summary.add_column("std_error", Column<double>(std::move(fit.std_error)));
+    out.summary.add_column("t_stat", std::move(t_stat));
+    out.summary.add_column("p_value", std::move(p_value));
+    Table fitted;
+    fitted.add_column("fitted", Column<double>(std::move(fit.fitted)));
+    out.fitted_values = spread(std::move(fitted), rows, total);
+    Table residuals;
+    residuals.add_column("residual", Column<double>(std::move(residual)));
+    out.residuals = spread(std::move(residuals), rows, total);
+    out.r_squared = fit.r_squared;
+    out.adj_r_squared = fit.adj_r_squared;
+    out.n_obs = fit.n_obs;
+    out.n_params = p;
+    return out;
 }
 
 // Assembles a ModelResult from a model plugin's FittedModel. The plugin returns
 // in-sample predictions, feature importances, and an opaque native handle; the
 // runtime derives residuals and R² from the predictions and the response. Unlike
-// build_model_result there is no linear-coefficient reconstruction — a tree model
-// has none, and predictions come straight from the trained model.
-auto assemble_plugin_model_result(FittedModel fitted, const std::vector<std::string>& col_names,
-                                  const std::vector<double>& y, bool has_response,
-                                  const ir::ModelFormula& formula, const std::string& method)
+// a linear model there are no coefficients: predictions come straight from the
+// trained model.
+auto plugin_model(FittedModel fitted, std::size_t n_params, const std::vector<double>* y,
+                  std::span<const std::size_t> rows, std::size_t total, const std::string& method)
     -> std::expected<ModelResult, std::string> {
+    ModelResult out;
     // The fitted output may be a single column (regression/cluster id) or
     // several (e.g. a PCA projection), so size is taken from the table itself.
-    const std::size_t n = fitted.fitted.rows();
+    out.n_obs = fitted.fitted.rows();
+    out.n_params = n_params;
 
     // Residuals and R² only make sense for supervised methods. Unsupervised /
     // transform methods (kmeans, pca) leave them empty/zero, and may return a
     // multi-column fitted table. A supervised method must return a single
     // 'fitted' Float64 column so residuals can be computed.
-    Table resid_table;
-    double r2 = 0.0;
-    if (has_response) {
+    if (y != nullptr) {
         const auto* fitted_col = std::get_if<Column<double>>(fitted.fitted.find("fitted"));
         if (fitted_col == nullptr) {
             return std::unexpected(
                 "model (" + method +
                 "): a supervised plugin must return a single 'fitted' Float64 column");
         }
-        if (fitted_col->size() != y.size()) {
+        if (fitted_col->size() != y->size()) {
             return std::unexpected("model (" + method +
                                    "): plugin returned wrong number of fitted values");
         }
+        const std::size_t n = y->size();
         std::vector<double> resid(n, 0.0);
         double y_mean = 0.0;
-        for (const double v : y) {
+        for (const double v : *y) {
             y_mean += v;
         }
         y_mean /= (n > 0) ? static_cast<double>(n) : 1.0;
         double ss_tot = 0.0;
         double ss_res = 0.0;
         for (std::size_t i = 0; i < n; ++i) {
-            resid[i] = y[i] - (*fitted_col)[i];
-            ss_tot += (y[i] - y_mean) * (y[i] - y_mean);
+            resid[i] = (*y)[i] - (*fitted_col)[i];
+            ss_tot += ((*y)[i] - y_mean) * ((*y)[i] - y_mean);
             ss_res += resid[i] * resid[i];
         }
-        r2 = (ss_tot > 0.0) ? 1.0 - (ss_res / ss_tot) : 0.0;
-        resid_table.add_column("residual", Column<double>(resid));
+        out.r_squared = (ss_tot > 0.0) ? 1.0 - (ss_res / ss_tot) : 0.0;
+        Table residuals;
+        residuals.add_column("residual", Column<double>(std::move(resid)));
+        out.residuals = spread(std::move(residuals), rows, total);
     }
-
-    return ModelResult{
-        .coefficients = {},  // plugin model: no linear coefficients
-        .summary = std::move(fitted.summary),
-        .fitted_values = std::move(fitted.fitted),
-        .residuals = std::move(resid_table),
-        .importance = std::move(fitted.importance),
-        .native = std::move(fitted.native),
-        .formula = formula,
-        .method = method,
-        .r_squared = r2,
-        .adj_r_squared = 0.0,
-        .n_obs = n,
-        .n_params = col_names.size(),
-    };
+    out.fitted_values = spread(std::move(fitted.fitted), rows, total);
+    out.summary = std::move(fitted.summary);
+    out.importance = std::move(fitted.importance);
+    out.native = std::move(fitted.native);
+    return out;
 }
 
 auto promote_numeric_scalar(const ScalarValue& value) -> std::optional<double> {
@@ -723,72 +684,138 @@ auto eval_model_param_scalar(const ir::Expr& expr, const ScalarRegistry* scalars
         "model parameter must be a literal, scalar binding, or numeric scalar expression");
 }
 
+/// What a built-in linear method asks of the solver.
+struct LinearMethod {
+    double lambda = 0.0;
+    std::string weights;
+};
+
+auto linear_method(const std::string& method, const std::vector<ir::ModelParamSpec>& params,
+                   const ScalarRegistry* scalars) -> std::expected<LinearMethod, std::string> {
+    LinearMethod out;
+    const auto param = [&](std::string_view name) -> const ir::Expr* {
+        const auto it = std::ranges::find(params, name, &ir::ModelParamSpec::name);
+        return it == params.end() ? nullptr : &it->value;
+    };
+    if (method == "ols") {
+        return out;
+    }
+    if (method == "ridge") {
+        out.lambda = 1.0;
+        if (const auto* value = param("lambda")) {
+            auto scalar = eval_model_param_scalar(*value, scalars);
+            if (!scalar.has_value()) {
+                return std::unexpected("ridge: " + scalar.error());
+            }
+            const auto numeric = promote_numeric_scalar(*scalar);
+            if (!numeric) {
+                return std::unexpected("ridge: lambda must be a numeric scalar");
+            }
+            out.lambda = *numeric;
+        }
+        return out;
+    }
+    if (method == "wls") {
+        const auto* value = param("weights");
+        const auto* ref = value == nullptr ? nullptr : ir::as_column_ref(*value);
+        if (ref == nullptr || ref->name.empty()) {
+            return std::unexpected("wls: requires weights parameter (e.g. weights = w)");
+        }
+        out.weights = ref->name;
+        return out;
+    }
+    return std::unexpected(
+        "model: unknown method '" + method +
+        "' (built-ins: ols, ridge, wls; plugin methods are registered via register_model, "
+        "e.g. import \"lightgbm\")");
+}
+
+auto fit_plugin(const ModelOps& ops, const Design& design, const std::vector<double>* y,
+                const std::string& method, const std::vector<ir::ModelParamSpec>& params,
+                const ScalarRegistry* scalars) -> std::expected<FittedModel, std::string> {
+    if (!ops.fit) {
+        return std::unexpected("model: plugin method '" + method + "' has no fit implementation");
+    }
+    Table table;
+    for (std::size_t j = 0; j < design.names.size(); ++j) {
+        table.add_column(design.names[j], Column<double>(design.x[j]));
+    }
+    if (y != nullptr) {
+        table.add_column("__response", Column<double>(*y));
+    }
+    ModelParams model_params;
+    model_params.reserve(params.size());
+    for (const auto& param : params) {
+        if (param.name == "method") {
+            continue;
+        }
+        auto scalar = eval_model_param_scalar(param.value, scalars);
+        if (!scalar.has_value()) {
+            return std::unexpected("model (" + method + "): parameter '" + param.name +
+                                   "': " + scalar.error());
+        }
+        model_params.emplace_back(param.name, std::move(*scalar));
+    }
+    auto fitted =
+        ops.fit(table, y != nullptr ? std::string("__response") : std::string(), model_params);
+    if (!fitted.has_value()) {
+        return std::unexpected("model (" + method + "): " + fitted.error());
+    }
+    return fitted;
+}
+
 }  // namespace
 
-auto fit_model(const Table& input, const ir::ModelFormula& formula, const std::string& method,
+auto fit_model(const Table& input, const ir::ModelFormula& written, const std::string& method,
                const std::vector<ir::ModelParamSpec>& params, const ScalarRegistry* scalars,
                const ExternRegistry* externs) -> std::expected<ModelResult, std::string> {
-    auto matrix = build_model_matrix(input, formula);
-    if (!matrix) {
-        return std::unexpected(matrix.error());
+    const std::size_t total = input.rows();
+    if (total == 0) {
+        return std::unexpected("model: input table has no rows");
     }
-    auto& [col_names, x] = matrix.value();
-    const std::size_t n = input.rows();
-    const std::size_t p = col_names.size();
+    ir::ModelFormula formula = expand_dot(input, written);
+    auto columns = read_predictors(input, formula);
+    if (!columns) {
+        return std::unexpected(std::move(columns.error()));
+    }
 
     // The response is optional: unsupervised methods (e.g. kmeans) are written
-    // `~ x1 + x2` with no response. Linear built-ins require one (checked below).
+    // `~ x1 + x2` with no response. The built-in methods require one.
     const bool has_response = !formula.response.empty();
-    std::optional<std::vector<double>> y;
+    std::vector<double> response;
     if (has_response) {
-        auto response = extract_response(input, formula.response);
-        if (!response) {
-            return std::unexpected(response.error());
+        auto values = read_numeric(input, formula.response, "response", columns->complete);
+        if (!values) {
+            return std::unexpected(std::move(values.error()));
         }
-        y = std::move(response.value());
+        response = std::move(*values);
     }
 
+    ModelLevels levels;
+    const auto finish = [&](ModelResult model) {
+        model.formula = std::move(formula);
+        model.method = method;
+        model.levels = std::move(levels);
+        return model;
+    };
+    constexpr std::string_view kNoRows = "model: no row has a value in every column it reads";
+
     // Model plugins (e.g. lightgbm, kmeans) own their fitted model and predict on
-    // new data. They are dispatched here, before the linear-only observation/param
-    // check and normal-equation setup below, which do not apply to them.
-    if (externs != nullptr) {
-        if (const auto* ops = externs->find_model(method)) {
-            if (!ops->fit) {
-                return std::unexpected("model: plugin method '" + method +
-                                       "' has no fit implementation");
-            }
-            Table design;
-            for (std::size_t j = 0; j < p; ++j) {
-                design.add_column(col_names[j], Column<double>(x[j]));
-            }
-            if (has_response) {
-                design.add_column("__response", Column<double>(*y));
-            }
-
-            ModelParams model_params;
-            model_params.reserve(params.size());
-            for (const auto& param : params) {
-                if (param.name == "method") {
-                    continue;
-                }
-                auto scalar = eval_model_param_scalar(param.value, scalars);
-                if (!scalar.has_value()) {
-                    return std::unexpected("model (" + method + "): parameter '" + param.name +
-                                           "': " + scalar.error());
-                }
-                model_params.emplace_back(param.name, std::move(*scalar));
-            }
-
-            auto fitted = ops->fit(design, has_response ? std::string("__response") : std::string(),
-                                   model_params);
-            if (!fitted.has_value()) {
-                return std::unexpected("model (" + method + "): " + fitted.error());
-            }
-            static const std::vector<double> kNoResponse;
-            return assemble_plugin_model_result(std::move(*fitted), col_names,
-                                                has_response ? *y : kNoResponse, has_response,
-                                                formula, method);
+    // new data; the linear-only checks below do not apply to them.
+    if (const auto* ops = externs == nullptr ? nullptr : externs->find_model(method)) {
+        const auto rows = complete_rows(columns->complete);
+        if (rows.empty()) {
+            return std::unexpected(std::string(kNoRows));
         }
+        const auto design = build_design(*columns, formula.has_intercept, rows, levels);
+        const auto y = at_rows(response, has_response ? rows : std::vector<std::size_t>{});
+        const auto* const y_or_none = has_response ? &y : nullptr;
+        auto fitted = fit_plugin(*ops, design, y_or_none, method, params, scalars);
+        if (!fitted) {
+            return std::unexpected(std::move(fitted.error()));
+        }
+        return plugin_model(std::move(*fitted), design.names.size(), y_or_none, rows, total, method)
+            .transform(finish);
     }
 
     if (!has_response) {
@@ -796,115 +823,63 @@ auto fit_model(const Table& input, const ir::ModelFormula& formula, const std::s
                                "' requires a response (write `y ~ ...`); only plugin methods "
                                "support the response-less `~ ...` form");
     }
-
-    if (n <= p) {
-        std::string message = "model: need more observations (";
-        message += std::to_string(n);
-        message += ") than parameters (";
-        message += std::to_string(p);
-        message += ')';
-        return std::unexpected(std::move(message));
+    auto linear = linear_method(method, params, scalars);
+    if (!linear) {
+        return std::unexpected(std::move(linear.error()));
+    }
+    std::vector<double> weights;
+    if (!linear->weights.empty()) {
+        auto values = read_numeric(input, linear->weights, "weights", columns->complete);
+        if (!values) {
+            return std::unexpected("wls: " + values.error());
+        }
+        weights = std::move(*values);
     }
 
-    auto [xtx, xty] = compute_xtx_xty(x, y.value());
-
-    if (method == "ols") {
-        auto beta = solve_spd(xtx, xty);
-        if (!beta) {
-            return std::unexpected(beta.error());
-        }
-        return build_model_result(col_names, x, y.value(), beta.value(), formula, method);
+    const auto rows = complete_rows(columns->complete);
+    if (rows.empty()) {
+        return std::unexpected(std::string(kNoRows));
     }
-
-    if (method == "ridge") {
-        double lambda = 1.0;
-        for (const auto& param : params) {
-            if (param.name == "lambda") {
-                auto scalar = eval_model_param_scalar(param.value, scalars);
-                if (!scalar.has_value()) {
-                    std::string message = "ridge: ";
-                    message += scalar.error();
-                    return std::unexpected(std::move(message));
-                }
-                if (const auto numeric = promote_numeric_scalar(*scalar); numeric.has_value()) {
-                    lambda = *numeric;
-                } else {
-                    return std::unexpected("ridge: lambda must be a numeric scalar");
-                }
-            }
-        }
-        for (std::size_t j = 0; j < p; ++j) {
-            if (formula.has_intercept && j == 0) {
-                continue;
-            }
-            xtx[j][j] += lambda;
-        }
-        auto beta = solve_spd(xtx, xty);
-        if (!beta) {
-            return std::unexpected(beta.error());
-        }
-        return build_model_result(col_names, x, y.value(), beta.value(), formula, method);
+    const auto w = at_rows(weights, weights.empty() ? std::vector<std::size_t>{} : rows);
+    if (std::ranges::any_of(w, [](double v) { return v < 0.0; })) {
+        return std::unexpected("wls: a weight in '" + linear->weights + "' is negative");
     }
-
-    if (method == "wls") {
-        std::string weights_col;
-        for (const auto& param : params) {
-            if (param.name == "weights") {
-                if (const auto* ref = ir::as_column_ref(param.value)) {
-                    weights_col = ref->name;
-                }
-            }
-        }
-        if (weights_col.empty()) {
-            return std::unexpected("wls: requires weights parameter (e.g. weights = w)");
-        }
-        auto w_result = extract_response(input, weights_col);
-        if (!w_result) {
-            std::string message = "wls: ";
-            message += w_result.error();
-            return std::unexpected(std::move(message));
-        }
-        const auto& w = w_result.value();
-
-        std::vector<std::vector<double>> xtwx(p, std::vector<double>(p, 0.0));
-        std::vector<double> xtwy(p, 0.0);
-        for (std::size_t a = 0; a < p; ++a) {
-            for (std::size_t b = a; b < p; ++b) {
-                double s = 0.0;
-                for (std::size_t i = 0; i < n; ++i) {
-                    s += w[i] * x[a][i] * x[b][i];
-                }
-                xtwx[a][b] = s;
-                xtwx[b][a] = s;
-            }
-            for (std::size_t i = 0; i < n; ++i) {
-                xtwy[a] += w[i] * x[a][i] * y.value()[i];
-            }
-        }
-        auto beta = solve_spd(xtwx, xtwy);
-        if (!beta) {
-            return std::unexpected(beta.error());
-        }
-        return build_model_result(col_names, x, y.value(), beta.value(), formula, method);
+    const auto design = build_design(*columns, formula.has_intercept, rows, levels);
+    const auto y = at_rows(response, rows);
+    auto fit =
+        fit_linear(design, formula.has_intercept, y, w.empty() ? nullptr : &w, linear->lambda);
+    if (!fit) {
+        return std::unexpected(std::move(fit.error()));
     }
-
-    std::string message = "model: unknown method '";
-    message += method;
-    message +=
-        "' (built-ins: ols, ridge, wls; plugin methods are registered via register_model, "
-        "e.g. import \"lightgbm\")";
-    return std::unexpected(std::move(message));
+    return finish(linear_model(design, std::move(*fit), y, rows, total));
 }
 
 auto predict_model(const ModelResult& model, const Table& newdata, const ExternRegistry& externs)
     -> std::expected<Table, std::string> {
-    // Rebuild the design matrix from new data using the SAME formula, so the
-    // feature columns line up with training (same order, intercept, encodings).
-    auto matrix = build_model_matrix(newdata, model.formula);
-    if (!matrix) {
-        return std::unexpected(matrix.error());
+    // The design matrix of the new rows by the SAME formula and text levels, so
+    // the feature columns line up with training (same order, intercept,
+    // encodings). A row with a null has no prediction.
+    auto columns = read_predictors(newdata, model.formula);
+    if (!columns) {
+        return std::unexpected(std::move(columns.error()));
     }
-    auto& [col_names, x] = matrix.value();
+    const std::size_t total = newdata.rows();
+    const auto rows = complete_rows(columns->complete);
+    for (const auto& column : columns->columns) {
+        const auto it = model.levels.find(column.name);
+        if (column.text == nullptr || it == model.levels.end()) {
+            continue;
+        }
+        for (const std::size_t row : rows) {
+            const std::string_view value = (*column.text)[row];
+            if (std::ranges::find(it->second, value) == it->second.end()) {
+                return std::unexpected("model_predict: '" + column.name + "' has the value '" +
+                                       std::string(value) + "', which the model was not fitted on");
+            }
+        }
+    }
+    ModelLevels levels = model.levels;
+    const auto design = build_design(*columns, model.formula.has_intercept, rows, levels);
 
     // Plugin path: hand the design to the plugin, which reuses its trained
     // native handle (no refit, no serialization).
@@ -913,49 +888,33 @@ auto predict_model(const ModelResult& model, const Table& newdata, const ExternR
         if (model.native == nullptr) {
             return std::unexpected("model_predict: model has no trained handle to predict with");
         }
-        Table design;
-        for (std::size_t j = 0; j < col_names.size(); ++j) {
-            design.add_column(col_names[j], Column<double>(x[j]));
+        Table table;
+        for (std::size_t j = 0; j < design.names.size(); ++j) {
+            table.add_column(design.names[j], Column<double>(design.x[j]));
         }
-        return ops->predict(model.native.get(), design);
+        return ops->predict(model.native.get(), table).transform([&](Table scored) {
+            return spread(std::move(scored), rows, total);
+        });
     }
 
-    // Built-in linear path (ols / ridge / wls): prediction = X · beta, with the
-    // design columns matched to the fitted coefficients by term name (so a
-    // newdata level absent from training simply contributes nothing, while a
-    // brand-new level is an error).
-    const auto* term_cv = model.coefficients.find("term");
-    const auto* est_cv = model.coefficients.find("estimate");
-    const auto* terms = term_cv != nullptr ? std::get_if<Column<std::string>>(term_cv) : nullptr;
-    const auto* ests = est_cv != nullptr ? std::get_if<Column<double>>(est_cv) : nullptr;
-    if (terms == nullptr || ests == nullptr) {
+    // Built-in linear path (ols / ridge / wls): prediction = X · beta.
+    const auto* estimates = std::get_if<Column<double>>(model.coefficients.find("estimate"));
+    if (estimates == nullptr) {
         return std::unexpected("model_predict: method '" + model.method +
                                "' does not support prediction (no fitted coefficients)");
     }
-    robin_hood::unordered_map<std::string, double> coef;
-    coef.reserve(terms->size());
-    for (std::size_t i = 0; i < terms->size(); ++i) {
-        coef.emplace((*terms)[i], (*ests)[i]);
+    if (estimates->size() != design.x.size()) {
+        return std::unexpected("model_predict: the columns of the new data do not fit the model");
     }
-
-    const std::size_t n = x.empty() ? 0 : x.front().size();
-    Column<double> pred;
-    pred.resize(n);  // value-initialized to 0.0
-    for (std::size_t j = 0; j < col_names.size(); ++j) {
-        const auto it = coef.find(col_names[j]);
-        if (it == coef.end()) {
-            return std::unexpected("model_predict: design column '" + col_names[j] +
-                                   "' has no fitted coefficient (a new level in newdata?)");
-        }
-        const double c = it->second;
-        const auto& xj = x[j];
-        for (std::size_t i = 0; i < n; ++i) {
-            pred[i] += xj[i] * c;
+    std::vector<double> prediction(rows.size(), 0.0);
+    for (std::size_t j = 0; j < design.x.size(); ++j) {
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            prediction[i] += design.x[j][i] * (*estimates)[j];
         }
     }
     Table out;
-    out.add_column("prediction", std::move(pred));
-    return out;
+    out.add_column("prediction", Column<double>(std::move(prediction)));
+    return spread(std::move(out), rows, total);
 }
 
 }  // namespace ibex::runtime

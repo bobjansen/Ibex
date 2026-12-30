@@ -206,8 +206,11 @@ ibex_reset_default_session <- function() {
 #'   returned by [ibex_default_session()], so that tables wrapped separately
 #'   can still be joined natively.
 #' @param name An optional display name. Native binding names are generated.
-#' @param fallback What to do when a verb cannot be translated: warn and collect,
-#'   error, or collect silently.
+#' @param fallback What to do when a verb cannot be translated: `"warn"` and
+#'   collect, stop with an `"error"`, or `"collect"` silently. With `"r"`,
+#'   `mutate()`, `transmute()`, `filter()` and `summarise()` run such an
+#'   expression in R, on the columns it reads, and the table stays in Ibex; other
+#'   verbs then do as with `"warn"`.
 #' @param categorical_strings Bind `character` columns as Ibex `Categorical`
 #'   (dictionary-encoded) rather than `String`. Grouping, `distinct()` and
 #'   sorting on a dictionary-encoded key compare dense integer codes instead of
@@ -220,7 +223,7 @@ ibex_reset_default_session <- function() {
 #'   factors bind as Categorical either way.
 #' @export
 ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
-                     fallback = c("warn", "error", "collect"),
+                     fallback = c("warn", "error", "collect", "r"),
                      categorical_strings = FALSE) {
     # Capture the caller's expression before anything below rebinds `x`.
     # `substitute(x)` reports the promise's expression only while `x` is still
@@ -312,11 +315,12 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #'   returned by [ibex_default_session()].
 #' @param name An optional display name used when printing the lazy table.
 #' @param fallback What to do when a dplyr expression cannot be translated:
-#'   warn and collect, error, or collect silently.
+#'   warn and collect, error, collect silently, or run it in R and go on in Ibex.
+#'   See [ibex_tbl()].
 #' @return An immutable lazy `ibex_tbl` backed by the file.
 #' @export
 ibex_read_parquet <- function(path, session = ibex_default_session(), name = NULL,
-                              fallback = c("warn", "error", "collect")) {
+                              fallback = c("warn", "error", "collect", "r")) {
     file <- ibex_file_path(path)
     # Declaring the extern is also the activation boundary for the R host: its
     # session loader finds parquet.so in default_plugin_paths() and registers it
@@ -329,7 +333,7 @@ ibex_read_parquet <- function(path, session = ibex_default_session(), name = NUL
 #' @export
 ibex_read_csv <- function(path, delim = ",", col_names = TRUE, col_types = NULL, na = c("", "NA"),
                           tz = "UTC", session = ibex_default_session(), name = NULL,
-                          fallback = c("warn", "error", "collect")) {
+                          fallback = c("warn", "error", "collect", "r")) {
     file <- ibex_file_path(path)
     if (!is.character(delim) || length(delim) != 1L || is.na(delim) || nchar(delim, "bytes") != 1L) {
         rlang::abort("`delim` must be a single one-byte character.")
@@ -1054,7 +1058,7 @@ ibex_fallback <- function(x, verb, condition, replay) {
             class = "ibex_translation_error"
         )
     }
-    if (identical(x$fallback_policy, "warn")) {
+    if (x$fallback_policy %in% c("warn", "r")) {
         rlang::warn(
             paste0(problem, "; collected native prefix and continuing in local dplyr."),
             class = "ibex_fallback_warning"
@@ -2986,7 +2990,7 @@ ibex_filter <- function(.data, dots, by, .preserve, verb) {
         filter(local, !!!dots, .by = !!by, .preserve = .preserve)
     }
     exclude <- identical(verb, "filter_out")
-    ibex_with_fallback(.data, verb, function() {
+    native <- function(.data, dots) {
         by_columns <- ibex_resolve_by(.data, by)
         groups <- by_columns %||% .data$groups
         if (isTRUE(.preserve)) ibex_unsupported("`.preserve = TRUE` is not a native filter option.")
@@ -3046,6 +3050,10 @@ ibex_filter <- function(.data, dots, by, .preserve, verb) {
         )))
         fields <- lapply(schema$names, function(name) list(name = name, code = ibex_quote_identifier(name)))
         ibex_append_step(out, list(kind = "project", fields = fields), schema = schema)
+    }
+    ibex_with_r_steps(.data, verb, function() native(.data, dots), function() {
+        if (isTRUE(.preserve)) return(NULL)
+        ibex_filter_in_r(.data, dots, ibex_resolve_by(.data, by), native)
     }, replay)
 }
 
@@ -3278,6 +3286,11 @@ ibex_mutate_impl <- function(.data, dots, keep = "all", before = rlang::quo(NULL
     out <- .data
     if (!is.null(by)) out$groups <- by
     result <- ibex_mutate_fields(out, dots, keep %in% c("used", "unused"), !is.null(by))
+    ibex_finish_mutate(.data, result, keep, before, after, by)
+}
+
+# The table of a mutate() of `.data`, whose fields `result` holds.
+ibex_finish_mutate <- function(.data, result, keep, before, after, by) {
     out <- result$table
     columns <- ibex_mutate_columns(out, .data$schema$names, result$written, result$used,
                                    keep, before, after)
@@ -3299,21 +3312,27 @@ mutate.ibex_tbl <- function(.data, ..., .by = NULL, .keep = c("all", "used", "un
     replay <- function(local) {
         dplyr::mutate(local, !!!dots, .by = !!by, .keep = keep, .before = !!before, .after = !!after)
     }
-    ibex_with_fallback(.data, "mutate", function() {
+    ibex_with_r_steps(.data, "mutate", function() {
         ibex_mutate_impl(.data, dots, keep, before, after, by = ibex_resolve_by(.data, by))
+    }, function() {
+        # Which columns R code used is only known to dplyr.
+        if (keep %in% c("used", "unused")) return(NULL)
+        by <- ibex_resolve_by(.data, by)
+        ibex_finish_mutate(.data, ibex_mutate_in_r(.data, dots, by), keep, before, after, by)
     }, replay)
 }
 
 transmute.ibex_tbl <- function(.data, ...) {
     dots <- rlang::enquos(...)
     replay <- function(local) dplyr::transmute(local, !!!dots)
-    ibex_with_fallback(.data, "transmute", function() {
-        result <- ibex_mutate_fields(.data, dots)
+    finish <- function(result) {
         out <- result$table
         keep <- unique(c(out$groups, result$written))
         if (!length(keep)) ibex_unsupported("Native transmute() requires at least one output column.")
         rlang::inject(select(out, tidyselect::all_of(!!keep)))
-    }, replay)
+    }
+    ibex_with_r_steps(.data, "transmute", function() finish(ibex_mutate_fields(.data, dots)),
+                      function() finish(ibex_mutate_in_r(.data, dots, NULL)), replay)
 }
 
 ibex_group_by_impl <- function(x, dots, add, drop = TRUE) {
@@ -3411,7 +3430,7 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
     dots <- rlang::enquos(...)
     by <- rlang::enquo(.by)
     replay <- function(local) dplyr::summarise(local, !!!dots, .by = !!by, .groups = .groups)
-    ibex_with_fallback(.data, "summarise", function() {
+    ibex_with_r_steps(.data, "summarise", function() {
         by_cols <- ibex_resolve_by(.data, by)
         if (!is.null(by_cols) && !is.null(.groups)) rlang::abort("Can't supply both `.by` and `.groups`.")
         # `.by` groups this call and nothing after it, so the result is always
@@ -3448,7 +3467,7 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         out$time_index <- NULL
         out <- ibex_label_zones(out, translated, .data, state$scalars)
         out
-    }, replay)
+    }, function() ibex_summarise_in_r(.data, dots, ibex_resolve_by(.data, by), .groups), replay)
 }
 
 #' Aggregate a TimeFrame into fixed time bars

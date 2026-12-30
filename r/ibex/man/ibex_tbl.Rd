@@ -6,7 +6,7 @@ ibex_tbl(
   x,
   session = ibex_default_session(),
   name = NULL,
-  fallback = c("warn", "error", "collect"),
+  fallback = c("warn", "error", "collect", "r"),
   categorical_strings = FALSE
 )
 }
@@ -18,7 +18,10 @@ wrapped tables can still be joined natively.}
 \item{name}{An optional display name. Native binding names are generated.}
 \item{fallback}{The policy for unsupported expressions. \code{"warn"} and
 \code{"collect"} collect the native prefix and replay the complete current
-verb in local dplyr; \code{"error"} prohibits that boundary.}
+verb in local dplyr; \code{"error"} prohibits that boundary. With \code{"r"},
+\code{mutate()}, \code{transmute()}, \code{filter()} and \code{summarise()} run such
+an expression in R, on the columns it reads, and the table stays in Ibex; other
+verbs then do as with \code{"warn"}.}
 \item{categorical_strings}{Whether to bind \code{character} columns as Ibex
 \code{Categorical}. Grouping, \code{distinct()} and sorting are then faster, but
 the columns collect as factors.}

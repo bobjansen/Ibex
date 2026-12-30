@@ -302,6 +302,17 @@ own and of packages, in every verb and in `across()`.
 With `fallback = "error"` the message names the part of the function that is in
 the way.
 
+With `fallback = "r"`, `mutate()`, `transmute()`, `filter()` and `summarise()` run an
+expression that is not native in dplyr, on the columns it reads, and put the result
+back in the Ibex table. dplyr evaluates it, so groups, recycling and random numbers
+are those of dplyr. The other fields of a `mutate()` and the other predicates of a
+`filter()` stay native; a `summarise()` goes to dplyr as a whole. The verb falls back
+with a warning, as with `"warn"`, if the result does not fit an Ibex column (a list,
+a `difftime`, a date with a part of a day), if it writes a grouping column or a time
+index, after `window()`, and with `.keep = "used"` or `"unused"`. An expression that
+can read columns without naming them, such as one with `pick()` or `get()`, gets all
+columns. A function in C code that looks up a column by itself is not noticed.
+
 ## Sampling
 
 With `options(ibex.sampling = "ibex")`, Ibex draws the rows of `slice_sample()`,

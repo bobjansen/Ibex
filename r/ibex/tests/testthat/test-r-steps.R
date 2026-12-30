@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Bob Jansen
+
+# With fallback = "r", what Ibex cannot run is run in R and the table stays in Ibex.
+
+steps_input <- function() tibble::tibble(
+    g = rep(c("b", "a", "b"), c(4, 5, 3)),
+    x = c(1, 5, 2, 8, 3, 9, 4, 7, 6, 10, NA, 0),
+    i = 1:12,
+    s = letters[1:12],
+    f = factor(rep(c("u", "v"), 6), levels = c("v", "u")),
+    d = as.Date("2026-01-01") + 0:11,
+    p = as.POSIXct("2026-01-01 10:00:00", tz = "Europe/Amsterdam") + 3600 * (0:11)
+)
+clip <- function(v) if (length(v) > 3) pmin(v, 5) else -v
+
+expect_stays <- function(run, input = steps_input()) {
+    # From a data frame, and from a plan with steps in it.
+    for (table in list(ibex_tbl(input, fallback = "r"),
+                       dplyr::filter(ibex_tbl(input, fallback = "r"), i < 100L))) {
+        expect_no_warning(got <- run(table))
+        expect_s3_class(got, "ibex_tbl")
+        expected <- run(input)
+        expect_identical(dplyr::group_vars(got), dplyr::group_vars(expected))
+        expect_equal(as.data.frame(dplyr::collect(got)), as.data.frame(expected))
+    }
+}
+
+test_that("mutate() and transmute() keep the table in Ibex", {
+    expect_stays(\(t) dplyr::mutate(t, a = dnorm(x)))
+    expect_stays(\(t) dplyr::mutate(t, a = clip(x), .by = g))
+    expect_stays(\(t) dplyr::group_by(t, g) |> dplyr::mutate(a = clip(x), b = mean(i)))
+    expect_stays(\(t) dplyr::mutate(t, a = x * 2, b = clip(a), c = b + 1, x = clip(x), .by = g))
+    expect_stays(\(t) dplyr::mutate(t, dplyr::across(c(x, i), clip), .by = g))
+    expect_stays(\(t) dplyr::mutate(t, a = purrr::map_dbl(x, \(v) if (is.na(v)) 0 else v)))
+    expect_stays(\(t) dplyr::mutate(t, data.frame(lo = clip(x), hi = rev(i))))
+    expect_stays(\(t) dplyr::mutate(t, a = rev(s), b = rev(f), c = rev(d), e = rev(p), h = rev(x > 3)))
+    expect_stays(\(t) dplyr::mutate(t, a = clip(x), .keep = "none"))
+    expect_stays(\(t) dplyr::mutate(t, a = clip(x), .before = 1))
+    expect_stays(\(t) dplyr::transmute(t, a = clip(x), i))
+    expect_stays(\(t) dplyr::mutate(t, a = rev(seq_len(dplyr::n())), .by = g))
+})
+
+test_that("later verbs are native again", {
+    expect_stays(\(t) dplyr::mutate(t, a = clip(x)) |> dplyr::filter(a > 2) |>
+                     dplyr::summarise(m = mean(a), .by = g) |> dplyr::arrange(g))
+    expect_stays(\(t) dplyr::arrange(t, dplyr::desc(x)) |> dplyr::mutate(x = clip(x)) |> dplyr::arrange(x, i))
+})
+
+test_that("filter() takes predicates from R", {
+    expect_stays(\(t) dplyr::filter(t, clip(x) > 2))
+    expect_stays(\(t) dplyr::filter(t, clip(x) > 2) |> dplyr::filter(FALSE) |> dplyr::mutate(a = clip(x)))
+    expect_stays(\(t) dplyr::filter(t, x > 1, clip(x) > 2, i < 11, rev(i) > 2))
+    expect_stays(\(t) dplyr::filter(t, clip(x) > 2, x == max(x, na.rm = TRUE) | i > 1, .by = g))
+    expect_stays(\(t) dplyr::group_by(t, g) |> dplyr::filter(clip(x) > 2))
+    if (utils::packageVersion("dplyr") >= "1.2.0") {
+        expect_stays(\(t) dplyr::filter_out(t, clip(x) > 2, i > 3))
+    }
+})
+
+test_that("summarise() goes back to Ibex", {
+    model <- function(v, w) coef(lm(v ~ w))[[2]]
+    expect_stays(\(t) dplyr::summarise(t, slope = model(x, i), n = dplyr::n(), .by = g))
+    expect_stays(\(t) dplyr::group_by(t, g) |> dplyr::summarise(a = model(x, i)) |> dplyr::arrange(dplyr::desc(a)))
+    expect_stays(\(t) dplyr::group_by(t, g, f) |> dplyr::summarise(a = clip(x)[1], .groups = "drop_last"))
+    expect_stays(\(t) dplyr::summarise(t, a = weighted.mean(x, i, na.rm = TRUE)))
+})
+
+test_that("only the columns that the expression reads go to R", {
+    read <- function(expr) {
+        quo <- rlang::enquo(expr)
+        ibex:::ibex_columns_read(rlang::quo_get_expr(quo), rlang::quo_get_env(quo), ibex_tbl(steps_input()))
+    }
+    all <- names(steps_input())
+    named <- function(v) paste(v, get("s"))
+    picks <- function() ncol(dplyr::pick(dplyr::everything()))
+    nested <- function() picks()
+    column <- "x"
+    expect_identical(read(dnorm(x)), "x")
+    expect_identical(read(clip(x) + i), c("x", "i"))
+    expect_identical(read(dplyr::n()), character())
+    expect_identical(read(rnorm(3)), character())
+    expect_identical(read(.data$x + 1), "x")
+    expect_identical(read(.data[["x"]]), "x")
+    # rlang looks `column` up when it captures the call.
+    expect_identical(read(.data[[column]]), "x")
+    expect_identical(read(named(x)), all)
+    expect_identical(read(nested()), all)
+    # A function in a package may do so too, and this one is not known.
+    home <- new.env(parent = globalenv())
+    home$inner <- function() ncol(dplyr::pick(dplyr::everything()))
+    packaged <- function() inner()
+    environment(packaged) <- home
+    expect_identical(read(packaged()), all)
+    expect_stays(\(t) dplyr::mutate(t, a = nested(), b = rev(.data[[column]])))
+})
+
+test_that("random numbers are drawn once, in dplyr's order", {
+    draw <- function(run) { set.seed(3); run }
+    expect_equal(dplyr::collect(draw(dplyr::mutate(ibex_tbl(steps_input(), fallback = "r"),
+                                                   a = runif(dplyr::n()), b = x + 1, c = rnorm(dplyr::n()), .by = g))),
+                 draw(dplyr::mutate(steps_input(), a = runif(dplyr::n()), b = x + 1, c = rnorm(dplyr::n()), .by = g)))
+    # Also when the verb turns out to need dplyr as a whole.
+    expect_warning(got <- draw(dplyr::mutate(ibex_tbl(steps_input(), fallback = "r"),
+                                             a = runif(dplyr::n()), b = as.list(i))),
+                   class = "ibex_fallback_warning")
+    expect_equal(got, draw(dplyr::mutate(steps_input(), a = runif(dplyr::n()), b = as.list(i))))
+})
+
+test_that("what does not fit falls back as a whole, with a warning", {
+    table <- ibex_tbl(steps_input(), fallback = "r")
+    whole <- function(run) {
+        expect_warning(got <- run(table), class = "ibex_fallback_warning")
+        expect_s3_class(got, "tbl_df")
+        expect_equal(got, run(steps_input()))
+    }
+    whole(\(t) dplyr::mutate(t, a = as.list(x)))
+    whole(\(t) dplyr::mutate(t, a = d - rev(d)))
+    whole(\(t) dplyr::mutate(t, a = clip(x), .keep = "used"))
+    # A date between two days, one without an end, and a missing level.
+    whole(\(t) dplyr::mutate(t, a = mean(d)))
+    whole(\(t) dplyr::mutate(t, a = structure(rep(Inf, dplyr::n()), class = "Date")))
+    whole(\(t) dplyr::mutate(t, a = addNA(factor(ifelse(i > 3, NA, s)))))
+    whole(\(t) dplyr::group_by(t, g) |> dplyr::group_modify(~ head(.x, 1)))
+    # dplyr's own error.
+    fails <- function(v) stop("no luck")
+    expect_error(suppressWarnings(dplyr::mutate(table, a = fails(x))), "a = fails(x)", fixed = TRUE)
+    expect_error(suppressWarnings(dplyr::filter(table, fails(x))), "no luck|filter")
+    # The other settings do what they did.
+    expect_error(dplyr::mutate(ibex_tbl(steps_input(), fallback = "error"), a = clip(x)),
+                 class = "ibex_translation_error")
+    expect_s3_class(dplyr::mutate(ibex_tbl(steps_input(), fallback = "collect"), a = clip(x)), "tbl_df")
+})
+
+test_that("a TimeFrame keeps its index", {
+    frame <- as_timeframe(ibex_tbl(steps_input(), fallback = "r"), p)
+    got <- dplyr::mutate(frame, a = clip(x))
+    expect_s3_class(got, "ibex_tbl")
+    bars <- function(t) dplyr::collect(resample(t, "2h", a = sum(a, na.rm = TRUE)))
+    expect_equal(sum(bars(got)$a), sum(clip(steps_input()$x), na.rm = TRUE))
+    expect_warning(dplyr::mutate(frame, p = rev(p)), class = "ibex_fallback_warning")
+})

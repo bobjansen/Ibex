@@ -7,7 +7,7 @@ ibex_read_parquet(
   path,
   session = ibex_default_session(),
   name = NULL,
-  fallback = c("warn", "error", "collect")
+  fallback = c("warn", "error", "collect", "r")
 )
 
 ibex_read_csv(
@@ -19,7 +19,7 @@ ibex_read_csv(
   tz = "UTC",
   session = ibex_default_session(),
   name = NULL,
-  fallback = c("warn", "error", "collect")
+  fallback = c("warn", "error", "collect", "r")
 )
 }
 \arguments{
@@ -31,7 +31,7 @@ ibex_read_csv(
 \item{tz}{The time zone of the timestamps in the file, such as \code{"America/New_York"}, as in \code{data.table::fread()}. The columns also carry this zone afterwards, so that days begin at its midnight. It applies to the columns \code{col_types} calls \code{"timestamp"}; to give one column another zone, write its type as \code{"timestamp(Europe/London)"}. A time the clocks skipped is an error, and one they repeated is the earlier of the two.}
 \item{session}{A persistent Ibex session. Defaults to the shared session returned by \code{ibex_default_session()}.}
 \item{name}{An optional display name used when printing the lazy table.}
-\item{fallback}{The policy for unsupported expressions. \code{"warn"} and \code{"collect"} collect the native prefix and replay the complete current verb in local dplyr; \code{"error"} prohibits that boundary.}
+\item{fallback}{The policy for unsupported expressions. \code{"warn"} and \code{"collect"} collect the native prefix and replay the complete current verb in local dplyr; \code{"error"} prohibits that boundary; \code{"r"} runs the expression in R and goes on in Ibex. See \code{\link{ibex_tbl}}.}
 }
 \value{
 An immutable lazy \code{ibex_tbl} backed by the file.

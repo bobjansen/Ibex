@@ -2700,6 +2700,10 @@ df[model { y ~ x - 1 }]
 | Intercept | Column of 1.0 prepended by default; suppressed with `- 1` |
 | Interaction `a:b` | Element-wise product of numeric columns |
 
+A row with a null in a column the model reads (the response, a predictor, the
+weights) is left out of the fit. `model_fitted` and `model_residuals` still have
+one row for each row of the input, null for the rows left out.
+
 The `method` parameter is optional; when omitted, Ibex uses `ols`.
 
 #### Built-in Methods
@@ -2708,7 +2712,7 @@ The `method` parameter is optional; when omitted, Ibex uses `ols`.
 |--------|-----------|-------------|
 | `ols` | — | Ordinary least squares via Cholesky decomposition |
 | `ridge` | `lambda: Float64` | L2-penalized regression (intercept not penalized) |
-| `wls` | `weights: column` | Weighted least squares |
+| `wls` | `weights: column` | Weighted least squares; weights may not be negative, and a row of weight 0 is not an observation |
 
 #### ModelResult
 
@@ -2729,11 +2733,14 @@ Accessor functions extract sub-tables from a `ModelResult`:
 | `residuals(m)` / `model_residuals(m)` | `Table`: residual (y − ŷ) |
 | `importance(m)` / `model_importance(m)` | `Table`: term, gain (tree models; empty otherwise) |
 | `r_squared(m)` / `model_r_squared(m)` | `Float64`: coefficient of determination |
-| `predict(m, newdata)` / `model_predict(m, newdata)` | `Table`: prediction (plugin models only) |
+| `predict(m, newdata)` / `model_predict(m, newdata)` | `Table`: prediction, one row for each row of `newdata` |
 
-`model_predict` reuses the model's trained native handle to score `newdata`. The
-design matrix is rebuilt from `newdata` with the model's stored formula, so the
-columns line up with training (same order, intercept, and encodings).
+`model_predict` applies the fitted coefficients, or the trained native handle of
+a plugin's model, to `newdata`. The design matrix is rebuilt from `newdata` with
+the model's stored formula and the text levels it was fitted on, so the columns
+line up with training (same order, intercept, and encodings). A text value the
+model was not fitted on is an error. A row with a null predictor has a null
+prediction.
 
 #### Plugin Model Methods
 

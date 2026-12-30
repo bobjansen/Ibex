@@ -19321,6 +19321,12 @@ TEST_CASE("model with by: each group as if it were the whole table", "[model][gr
     runtime::TableRegistry registry;
     registry.emplace("t", t);
     runtime::ExternRegistry externs;
+    // Not to the last bit: a compiler may fuse a multiply and an add in one
+    // place and not in another.
+    const auto close = [](std::optional<double> a, std::optional<double> b) {
+        return a.has_value() == b.has_value() &&
+               (!a || *a == Catch::Approx(*b).epsilon(1e-9).margin(1e-7));
+    };
     std::size_t unfitted = 0;
     // A group too small or too plain for a fit is refused on its own.
     const auto fit =
@@ -19361,8 +19367,8 @@ TEST_CASE("model with by: each group as if it were the whole table", "[model][gr
                     continue;
                 }
                 const auto& one = *alone;
-                REQUIRE(cells(all.stats, "r_squared")[group] == one.r_squared);
-                REQUIRE(cells(all.stats, "adj_r_squared")[group] == one.adj_r_squared);
+                REQUIRE(close(cells(all.stats, "r_squared")[group], one.r_squared));
+                REQUIRE(close(cells(all.stats, "adj_r_squared")[group], one.adj_r_squared));
                 REQUIRE(std::get<Column<std::int64_t>>(*all.stats.find("n_obs"))[group] ==
                         static_cast<std::int64_t>(one.n_obs));
                 for (std::size_t j = 0; j < one.summary.rows(); ++j, ++at) {
@@ -19371,7 +19377,7 @@ TEST_CASE("model with by: each group as if it were the whole table", "[model][gr
                     REQUIRE(std::get<Column<std::string>>(*all.summary.find("term"))[at] ==
                             std::get<Column<std::string>>(*one.summary.find("term"))[j]);
                     for (const char* name : {"estimate", "std_error", "t_stat", "p_value"}) {
-                        REQUIRE(cells(all.summary, name)[at] == cells(one.summary, name)[j]);
+                        REQUIRE(close(cells(all.summary, name)[at], cells(one.summary, name)[j]));
                     }
                 }
                 std::vector<std::optional<double>> fitted;
@@ -19387,9 +19393,9 @@ TEST_CASE("model with by: each group as if it were the whole table", "[model][gr
                         prediction.push_back(all_scored[row]);
                     }
                 }
-                REQUIRE(fitted == cells(one.fitted_values, "fitted"));
-                REQUIRE(residual == cells(one.residuals, "residual"));
-                REQUIRE(prediction == fitted);  // the same rows, scored again
+                REQUIRE(std::ranges::equal(fitted, cells(one.fitted_values, "fitted"), close));
+                REQUIRE(std::ranges::equal(residual, cells(one.residuals, "residual"), close));
+                REQUIRE(std::ranges::equal(prediction, fitted, close));  // the same rows again
             }
             REQUIRE(at == all.summary.rows());
         }

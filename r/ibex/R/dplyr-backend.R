@@ -1068,7 +1068,7 @@ ibex_with_fallback <- function(x, verb, native, replay) {
 }
 
 ibex_capture_scalar <- function(state, value, expr) {
-    if (length(value) != 1L || is.object(value) && !inherits(value, c("Date", "POSIXct"))) {
+    if (length(value) != 1L || !is.atomic(value) || is.object(value) && !inherits(value, c("Date", "POSIXct"))) {
         ibex_unsupported("Captured values must be supported length-one scalars.", expr)
     }
     missing <- is.na(value)
@@ -1215,7 +1215,11 @@ ibex_known_calls <- function() {
 
 ibex_call_identity <- function(head, env) {
     if (is.call(head) && identical(head[[1]], as.name("::")) && length(head) == 3L) {
-        return(paste0(as.character(head[[2]]), "::", as.character(head[[3]])))
+        package <- as.character(head[[2]])
+        name <- as.character(head[[3]])
+        identity <- paste0(package, "::", name)
+        known <- identical(ibex_known_calls()[[name]]$identity, identity) || name %in% ibex_optional_calls[[package]]
+        return(if (known) identity)
     }
     if (!is.symbol(head)) return(NULL)
     name <- as.character(head)
@@ -1317,11 +1321,15 @@ ibex_across_call <- function(fn, column, extra, env) {
         parameters <- c(".x", ".", "..1")
         body <- fn[[2]]
         env <- attr(fn, ".Environment") %||% env
-    } else if (rlang::is_call(fn, "function") && length(fn[[2]]) == 1L) {
-        parameters <- names(fn[[2]])
+    } else if (rlang::is_call(fn, "function")) {
         body <- fn[[3]]
+        while (rlang::is_call(body, "{", n = 1L)) body <- body[[2]]
+        if (length(extra) || length(fn[[2]]) != 1L || rlang::is_call(body, "{")) {
+            return(rlang::new_quosure(as.call(c(list(fn, column), extra)), env))
+        }
+        parameters <- names(fn[[2]])
     } else {
-        ibex_unsupported("The functions of a native across() are names or lambdas of one argument.", fn)
+        ibex_unsupported("The functions of a native across() are names or lambdas.", fn)
     }
     if (length(extra)) ibex_unsupported("Pass further arguments of across() inside a lambda.", fn)
     while (rlang::is_call(body, "{", n = 1L)) body <- body[[2]]
@@ -2267,7 +2275,11 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         constant <- ibex_evaluate_constant(expr, quo_env, x, state)
         if (!is.null(constant)) return(constant)
     }
-    if (is.null(identity)) ibex_unsupported("Call is not in the Ibex translation registry or its R binding is masked.", expr)
+    if (is.null(identity)) {
+        expanded <- ibex_translate_function(expr, quo_env, x, context, state, inside_aggregate, drops_missing)
+        if (!is.null(expanded)) return(expanded)
+        ibex_unsupported("Call is not in the Ibex translation registry or its R binding is masked.", expr)
+    }
     if (number || (identity == "base::log" && length(expr) == 3L)) {
         return(ibex_translate_number(identity, expr, quo_env, x, context, state, inside_aggregate, drops_missing))
     }

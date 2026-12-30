@@ -28,14 +28,15 @@ test_that("a call that may depend on the rows is not", {
     refuse <- function(...) expect_error(dplyr::mutate(t, ...), class = "ibex_translation_error")
     refuse(a = get("x"))
     refuse(a = eval(quote(x)))
-    refuse(a = identity(x))
-    refuse(a = identity(.env$x))
-    refuse(a = size())
-    refuse(a = identity(dplyr::n()))
     refuse(a = rev(c(1, 2, 3)))
     refuse(a = list(1))
     refuse(a = as.Date("not a date"))
     refuse(a = as.integer("one"))
+
+    # Functions written in R: their body decides.
+    same <- function(verbs) expect_equal(dplyr::collect(verbs(t)), verbs(input))
+    same(function(t) dplyr::mutate(t, a = identity(x), b = identity(.env$x)))
+    same(function(t) dplyr::mutate(t, a = size(), b = identity(dplyr::n()), .by = g))
 
     set.seed(1)
     before <- .Random.seed

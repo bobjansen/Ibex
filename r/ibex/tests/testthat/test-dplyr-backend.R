@@ -796,8 +796,8 @@ test_that("cumsum() runs over a table or its groups like R", {
                      class = "ibex_translation_error")
     }
     cumsum <- function(x) x
-    expect_error(dplyr::mutate(ibex_tbl(input, fallback = "error"), a = cumsum(x)),
-                 class = "ibex_translation_error")
+    masked <- dplyr::collect(dplyr::mutate(ibex_tbl(input, fallback = "error"), a = cumsum(x)))
+    expect_equal(masked$a, input$x)
 })
 
 test_that("dates and logical values take part in arithmetic like R", {
@@ -2124,7 +2124,7 @@ test_that("ifelse() answers as R does where its types agree", {
     expect_equal(dplyr::mutate(replay, a = ifelse(flag, d, p), b = ifelse(flag, i, s)),
                  dplyr::mutate(df, a = ifelse(flag, d, p), b = ifelse(flag, i, s)))
     ifelse <- function(test, yes, no) no
-    expect_error(dplyr::mutate(lazy, a = ifelse(flag, 1, 2)), class = "ibex_translation_error")
+    expect_equal(dplyr::collect(dplyr::mutate(lazy, a = ifelse(flag, 1, 2)))$a, rep(2, nrow(df)))
 })
 
 test_that("ifelse() turns dates and times into the numbers R does", {
@@ -2195,7 +2195,7 @@ test_that("fifelse() answers as data.table does", {
                      class = "ibex_translation_error")
     }
     fifelse <- function(test, yes, no) no
-    expect_error(dplyr::mutate(lazy, a = fifelse(flag, 1, 2)), class = "ibex_translation_error")
+    expect_equal(dplyr::collect(dplyr::mutate(lazy, a = fifelse(flag, 1, 2)))$a, rep(2, nrow(df)))
 })
 
 test_that("mutate retains columns and places only new ones", {

@@ -110,6 +110,20 @@ and where answers can differ from dplyr's. In R, find it with
 
 After a fallback the result is an ordinary tibble, and later verbs run in dplyr.
 
+Functions of your own run in Ibex too, if their body is something Ibex can run:
+
+```r
+zscore <- function(x) (x - mean(x)) / sd(x)
+
+ibex_tbl(trades) |>
+  mutate(z = zscore(price), .by = symbol) |>
+  collect()
+```
+
+The body is one expression, or a few assignments followed by one. A function with
+`if`, a loop, or a call to C code falls back; the [compatibility
+matrix](inst/dplyr-compatibility.md#your-own-functions) has the details.
+
 `slice_sample()` takes the rows that dplyr would take after the same `set.seed()`.
 `options(ibex.sampling = "ibex")` lets Ibex draw them instead, which is faster but
 gives [other rows](inst/dplyr-compatibility.md#sampling).

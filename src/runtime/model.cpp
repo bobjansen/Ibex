@@ -426,6 +426,18 @@ auto normal_equations(const std::vector<std::vector<double>>& x, const std::vect
     return {std::move(xtx), std::move(xty)};
 }
 
+/// X · beta.
+auto apply_estimates(const Design& design, std::span<const double> estimates)
+    -> std::vector<double> {
+    std::vector<double> out(design.x.empty() ? 0 : design.x.front().size(), 0.0);
+    for (std::size_t j = 0; j < design.x.size(); ++j) {
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            out[i] += design.x[j][i] * estimates[j];
+        }
+    }
+    return out;
+}
+
 struct LinearFit {
     std::vector<double> beta;
     std::vector<double> std_error;
@@ -471,13 +483,10 @@ auto fit_linear(const Design& design, bool has_intercept, const std::vector<doub
         y_mean += weight(i) * y[i];
     }
     y_mean /= total_weight;
-    fit.fitted.assign(y.size(), 0.0);
+    fit.fitted = apply_estimates(design, fit.beta);
     double ss_tot = 0.0;
     double ss_res = 0.0;
     for (std::size_t i = 0; i < y.size(); ++i) {
-        for (std::size_t j = 0; j < p; ++j) {
-            fit.fitted[i] += x[j][i] * fit.beta[j];
-        }
         const double residual = y[i] - fit.fitted[i];
         ss_tot += weight(i) * (y[i] - y_mean) * (y[i] - y_mean);
         ss_res += weight(i) * residual * residual;
@@ -511,18 +520,6 @@ auto coefficient_stat(const LinearFit& fit, std::size_t j) -> CoefficientStat {
     // with a spurious factor of two, so a p-value could exceed 1.)
     return {.t = t,
             .p_value = two_sided_t_p_value(t, static_cast<double>(fit.n_obs - fit.beta.size()))};
-}
-
-/// X · beta.
-auto apply_estimates(const Design& design, std::span<const double> estimates)
-    -> std::vector<double> {
-    std::vector<double> out(design.x.empty() ? 0 : design.x.front().size(), 0.0);
-    for (std::size_t j = 0; j < design.x.size(); ++j) {
-        for (std::size_t i = 0; i < out.size(); ++i) {
-            out[i] += design.x[j][i] * estimates[j];
-        }
-    }
-    return out;
 }
 
 /// The text column whose value in `row` is none of the `levels` of a fit.

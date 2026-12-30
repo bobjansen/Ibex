@@ -188,9 +188,9 @@ auto Builder::clone_node(const ir::Node& node) -> ir::NodePtr {
         }
         case ir::NodeKind::Model: {
             const auto& mn = ir::node_cast<ir::ModelNode>(node);
-            clone = this->model(mn.formula(), mn.method(),
-                                std::vector<ir::ModelParamSpec>(mn.params()),
-                                std::vector<ir::ColumnRef>(mn.group_by()));
+            clone =
+                this->model(mn.formula(), mn.method(), std::vector<ir::ModelParamSpec>(mn.params()),
+                            std::vector<ir::ColumnRef>(mn.group_by()));
             break;
         }
         case ir::NodeKind::Construct: {

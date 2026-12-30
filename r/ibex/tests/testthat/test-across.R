@@ -164,18 +164,20 @@ test_that("across() leaves the rest to dplyr", {
     double_it <- function(v) v * 2
     fns <- list(lo = min, hi = max)
     expect_local(list(
-        function(data) dplyr::mutate(data, dplyr::across(c(x, i), double_it)),
         function(data) dplyr::summarise(data, dplyr::across(i, fns)),
         function(data) dplyr::mutate(data, both = dplyr::across(c(x, i))),
         function(data) dplyr::mutate(data, dplyr::across(c(x, i), ~ .x * nchar(dplyr::cur_column()))),
-        function(data) dplyr::mutate(data, dplyr::across(i, function(v, by = 2) v * by)),
         # The empty table a selection is resolved against has no values to test.
         function(data) dplyr::mutate(data, dplyr::across(where(anyNA), is.na)),
         function(data) dplyr::mutate(data, dplyr::across(where(~ is.numeric(.x) && !anyNA(.x)), ~ .x + 1))
     ))
+    expect_native(list(
+        function(data) dplyr::mutate(data, dplyr::across(c(x, i), double_it)),
+        function(data) dplyr::mutate(data, dplyr::across(i, function(v, by = 2) v * by))
+    ))
     # A package or a user may have an across() of their own.
     across <- function(...) 1
-    expect_local(list(function(data) dplyr::mutate(data, z = across(x))))
+    expect_native(list(function(data) dplyr::mutate(data, z = across(x))))
 })
 
 test_that("a where() that reads values sees the values", {

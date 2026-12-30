@@ -36,7 +36,7 @@ collection and `fallback = "collect"` makes it silent.
 | `case_when()` | Conditions on columns, `TRUE` and `.default`, with values that go together as in `if_else()`. A missing condition does not match | `.ptype` and `.size`, a scalar condition other than `TRUE` |
 | `ifelse()` | As `if_else()` without `missing`. Date and `POSIXct` branches become numbers, as in R: days and seconds since 1970 | A date beside a timestamp; branches of different types, other than integer with decimal; a condition that is not logical; column branches with a scalar condition |
 | `data.table::fifelse()` | As `if_else()`, with `na` for `missing`. A timestamp takes the time zone of the first branch that is not a plain `NA` | As `if_else()`, and a date beside a timestamp, which is an error in data.table |
-| `across()`, `pick()` | In `mutate()`, `transmute()`, `summarise()`, `resample()`, `group_by()`, `count()`, `arrange()` and `distinct()`: any selection by name, position or type, `.names`, and as `.fns` nothing, as in `pick()`, a function name, a lambda of one argument, or a `list()` of them written in the call. Each column's expression has the limits of the verb. | `where()` with a predicate that reads values (`where(anyNA)`), functions or lists held in a variable, `across()` or `pick()` with a name, `.unpack`, `cur_column()`, and use inside another call |
+| `across()`, `pick()` | In `mutate()`, `transmute()`, `summarise()`, `resample()`, `group_by()`, `count()`, `arrange()` and `distinct()`: any selection by name, position or type, `.names`, and as `.fns` nothing, as in `pick()`, a function name, a lambda, or a `list()` of them written in the call. Each column's expression has the limits of the verb. | `where()` with a predicate that reads values (`where(anyNA)`), a list of functions held in a variable, `across()` or `pick()` with a name, `.unpack`, `cur_column()`, and use inside another call |
 | `if_any()`, `if_all()` | Wherever a logical expression is native, with the same selections and functions | A selection of no columns, whose result depends on the dplyr version, and predicates that are not logical |
 | `group_by`, `ungroup` | Existing columns, `.add`, and `.drop = TRUE`. Supported computed keys are evaluated sequentially on the ungrouped input and added as columns in the lazy plan. | Grouping expressions outside native `mutate()` support and `.drop = FALSE` |
 | `summarise` | `sum`, `mean`, `min`, `max`, `median`, `sd`, `var`, `cor`, `cov`, `quantile` with one probability, `IQR`, `weighted.mean`, `any`, `all`, `n`, `n_distinct`, `length(x)`, `length(unique(x))` and `diff(range(x))`, where a missing value counts as one unless `na.rm = TRUE`; `first`, `last` and `nth`, also with `order_by`; `x[1]`, `x[n()]` and `x[which.max(y)]`; `prod()` and `mad()`, with its `constant`; `cur_group_id()`; `paste()`, `paste0()` and `str_c()` with `collapse`, `toString()` and `str_flatten()`, also of `unique(x)`; the reductions of `x[condition]`; expressions of these, `if_else()` and `case_when()` included, which may read an earlier field; `.groups = "drop"`, `"drop_last"`, or `"keep"`; `.by` | Summaries of more or fewer than one row, `center`, `low` and `high` of `mad()`, `last` of `str_flatten()`, a reduction of an earlier field, and with a time index `nth`, `order_by`, `prod`, `mad`, `cur_group_id` and joining `unique(x)` |
@@ -278,6 +278,29 @@ type, and a plain `NA`, as in R, takes the type of what it is combined with; a
 captured `NaN` is not translated. Captured values cross through the
 scalar registry and appear as typed, redacted placeholders in `show_query()`;
 their values are never interpolated into source.
+
+## Your own functions
+
+A call to a function written in R runs in Ibex if the body of the function would:
+Ibex writes the body out in place of the call. That goes for functions of your
+own and of packages, in every verb and in `across()`.
+
+- The body is one expression, or assignments to local variables followed by one.
+  Calls to other such functions, defaults, `...`, and functions passed as an
+  argument work.
+- What the body does has the limits of the verb. `(v - mean(v)) / sd(v)` runs in
+  Ibex, and `max(v - min(v))` does not, inside a function or out of it.
+- As in R, the body does not see the columns, only its arguments and the
+  environment of the function.
+- `if`, loops, `stopifnot()`, functions that look at how they were called
+  (`substitute()`, `match.arg()`, `missing()`), S3 generics, and code in C such as
+  `dnorm()` are left to dplyr, as `fallback` says. So are a variable that is
+  assigned but not used, and a default that uses a variable the body assigns.
+- `sapply()`, `purrr::map()`, `group_modify()` and `do()` call their function from
+  R and are left to dplyr.
+
+With `fallback = "error"` the message names the part of the function that is in
+the way.
 
 ## Sampling
 

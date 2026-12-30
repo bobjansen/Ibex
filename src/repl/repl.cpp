@@ -2849,6 +2849,9 @@ auto eval_model_table_accessor(const parser::CallExpr& call, const ModelRegistry
     if (call.callee == "importance" || call.callee == "model_importance") {
         return model.value()->importance;
     }
+    if (call.callee == "model_stats") {
+        return model.value()->stats;
+    }
     return model.value()->residuals;
 }
 
@@ -2858,7 +2861,11 @@ auto eval_model_scalar_accessor(const parser::CallExpr& call, const ModelRegistr
     if (!model) {
         return std::unexpected(model.error());
     }
-    return runtime::ScalarValue{model.value()->r_squared};
+    auto r_squared = runtime::model_r_squared(*model.value());
+    if (!r_squared) {
+        return std::unexpected(std::move(r_squared.error()));
+    }
+    return runtime::ScalarValue{*r_squared};
 }
 
 /// Which functions touch resources, as the registries declare them now (see

@@ -1,0 +1,33 @@
+// ─────────────────────────────────────────────────────────────────────────────
+//  Ibex Grouped Regression Demo  ·  model { ... }, by key
+//
+//  The beta of each stock: one regression of its return on the market's return
+//  per symbol, in one query.
+//
+//  Run:  ./build-release/tools/ibex examples/model_by.ibex
+// ─────────────────────────────────────────────────────────────────────────────
+
+seed_rng(7);
+
+// 250 days of made-up returns for four stocks that follow the market 0.5, 1, 1.5
+// and 2 times over.
+let market = Table(250)[update { day = seq(1), market = rand_normal(0.0, 0.01) }];
+let stocks = Table { symbol = ["AAA", "BBB", "CCC", "DDD"], follows = [0.5, 1.0, 1.5, 2.0] };
+let returns = (market cross join stocks)[
+    update { r = follows * market + rand_normal(0.0, 0.005) }
+];
+
+// ── 1. A fit per symbol ─────────────────────────────────────────────────────
+let m = returns[model { r ~ market }, by symbol];
+print("══════════ 1. alpha (intercept) and beta (market) ══════════");
+print(model_summary(m));
+
+// ── 2. How well each one fits ───────────────────────────────────────────────
+print("══════════ 2. R² by symbol ══════════");
+print(model_stats(m));
+
+// ── 3. What a 3 % fall of the market would do ───────────────────────────────
+// Each row is scored by the fit of its symbol. ZZZ has none: null.
+let shock = Table { symbol = ["AAA", "DDD", "ZZZ"], market = [-0.03, -0.03, -0.03] };
+print("══════════ 3. the market falls 3 % ══════════");
+print(model_predict(m, shock));

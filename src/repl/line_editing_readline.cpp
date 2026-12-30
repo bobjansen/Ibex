@@ -134,6 +134,7 @@ constexpr auto kCompletionBuiltins = std::to_array<std::string_view>({
     "model_predict",
     "model_residuals",
     "model_r_squared",
+    "model_stats",
     "model_summary",
     "nrow",
     "null_if_nan",

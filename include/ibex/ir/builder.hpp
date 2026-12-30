@@ -159,9 +159,10 @@ class Builder {
     [[nodiscard]] auto rbind() -> NodePtr { return std::make_unique<RbindNode>(next_id()); }
 
     [[nodiscard]] auto model(ModelFormula formula, std::string method,
-                             std::vector<ModelParamSpec> params) -> NodePtr {
+                             std::vector<ModelParamSpec> params,
+                             std::vector<ColumnRef> group_by = {}) -> NodePtr {
         return std::make_unique<ModelNode>(next_id(), std::move(formula), std::move(method),
-                                           std::move(params));
+                                           std::move(params), std::move(group_by));
     }
 
     [[nodiscard]] auto dcast(std::string pivot_column, std::string value_column,

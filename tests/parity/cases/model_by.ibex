@@ -1,0 +1,12 @@
+// `model` with `by`: a fit per group, one of which cannot be made, by every
+// built-in method, and with a computed key. (The harness binds no fitted model,
+// so the accessors are not here.)
+let t = Table {
+    s = ["a", "b", "a", "b", "a", "b", "a", "b", "c", "a"],
+    d = [1, 1, 2, 2, 3, 3, 4, 4, 4, 5],
+    x = [1.0, 2.0, 2.0, 1.0, 3.0, 5.0, 4.0, 4.0, 1.0, null],
+    y = [1.1, 7.8, 2.3, 9.1, 2.9, 5.2, 4.2, 6.1, 3.0, 9.0],
+    w = [1.0, 2.0, 1.0, 1.0, 3.0, 1.0, 2.0, 1.0, 1.0, 1.0] };
+rbind(t[model { y ~ x }, by s],
+      t[model { y ~ x, method = ridge, lambda = 0.5 }, by s],
+      t[model { y ~ x, method = wls, weights = w }, by { s = case { d > 2 => "late", else => "early" } }]);

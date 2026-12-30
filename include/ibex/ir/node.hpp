@@ -1691,27 +1691,33 @@ struct ModelParamSpec {
 
 /// Model node: fit a statistical model via formula + method.
 /// child[0] = input table.
-/// The node carries the formula, method name, and extra parameters.
+/// The node carries the formula, method name, extra parameters, and the `by`
+/// keys, with one fit per group.
 /// Returns a ModelResult (wrapped in the runtime value system).
 class ModelNode final : public Node {
    public:
     ModelNode(NodeId id, ModelFormula formula, std::string method,
-              std::vector<ModelParamSpec> params)
+              std::vector<ModelParamSpec> params, std::vector<ColumnRef> group_by = {})
         : Node(NodeKind::Model, id),
           formula_(std::move(formula)),
           method_(std::move(method)),
-          params_(std::move(params)) {}
+          params_(std::move(params)),
+          group_by_(std::move(group_by)) {}
 
     [[nodiscard]] auto formula() const noexcept -> const ModelFormula& { return formula_; }
     [[nodiscard]] auto method() const noexcept -> const std::string& { return method_; }
     [[nodiscard]] auto params() const noexcept -> const std::vector<ModelParamSpec>& {
         return params_;
     }
+    [[nodiscard]] auto group_by() const noexcept -> const std::vector<ColumnRef>& {
+        return group_by_;
+    }
 
    private:
     ModelFormula formula_;
     std::string method_;
     std::vector<ModelParamSpec> params_;
+    std::vector<ColumnRef> group_by_;
 };
 
 /// Fused Head(Filter(x)) — produced by canonicalize R7 when the Head has

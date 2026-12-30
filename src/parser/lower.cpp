@@ -4038,10 +4038,10 @@ class Lowerer {
         if (state.distinct && state.by) {
             return std::unexpected(LowerError{.message = "distinct cannot be used with by"});
         }
-        if (state.by && !state.select && !state.update && !state.head && !state.tail &&
-            !state.resample && !state.dcast) {
+        if (state.by && !state.model && !state.select && !state.update && !state.head &&
+            !state.tail && !state.resample && !state.dcast) {
             return std::unexpected(
-                LowerError{.message = "by requires select, update, head, or tail"});
+                LowerError{.message = "by requires select, update, model, head, or tail"});
         }
         if (state.resample && state.window) {
             return std::unexpected(
@@ -4088,11 +4088,11 @@ class Lowerer {
         }
 
         // model is standalone — mutually exclusive with most other clauses.
-        if (state.model && (state.select || state.update || state.by || state.distinct ||
-                            state.melt || state.dcast || state.window || state.resample ||
-                            state.rename || state.cov || state.corr || state.transpose)) {
+        if (state.model && (state.select || state.update || state.distinct || state.melt ||
+                            state.dcast || state.window || state.resample || state.rename ||
+                            state.cov || state.corr || state.transpose)) {
             return std::unexpected(LowerError{
-                .message = "model is mutually exclusive with select, update, by, distinct, "
+                .message = "model is mutually exclusive with select, update, distinct, "
                            "melt, dcast, window, resample, rename, cov, corr, and transpose"});
         }
 
@@ -4397,8 +4397,24 @@ class Lowerer {
                 return std::unexpected(model_result.error());
             }
             auto& [formula, method, params] = model_result.value();
-            auto model_node =
-                builder_.model(std::move(formula), std::move(method), std::move(params));
+            std::vector<ir::ColumnRef> keys;
+            if (state.by != nullptr) {
+                auto group_by = lower_group_by(*state.by);
+                if (!group_by.has_value()) {
+                    return std::unexpected(group_by.error());
+                }
+                keys = std::move(group_by->keys);
+                if (auto error = check_model_keys(formula, keys)) {
+                    return std::unexpected(std::move(*error));
+                }
+                if (!group_by->preagg_updates.empty()) {
+                    auto computed = builder_.update(std::move(group_by->preagg_updates));
+                    computed->add_child(std::move(node));
+                    node = std::move(computed);
+                }
+            }
+            auto model_node = builder_.model(std::move(formula), std::move(method),
+                                             std::move(params), std::move(keys));
             model_node->add_child(std::move(node));
             node = std::move(model_node);
         }
@@ -4773,6 +4789,28 @@ class Lowerer {
             }
         }
         return std::make_tuple(std::move(formula), std::move(method), std::move(params));
+    }
+
+    /// `by` in front of a model: a key is one value in its group, which leaves
+    /// nothing to fit on, and stands beside the columns the model gives.
+    static auto check_model_keys(const ir::ModelFormula& formula,
+                                 const std::vector<ir::ColumnRef>& keys)
+        -> std::optional<LowerError> {
+        for (const auto& key : keys) {
+            if (key.name == formula.response ||
+                std::ranges::any_of(formula.terms, [&](const ir::ModelTerm& term) {
+                    return std::ranges::contains(term.columns, key.name);
+                })) {
+                return LowerError{.message = "model: '" + key.name +
+                                             "' is a key of `by`, the same in every row of its "
+                                             "group, so it cannot be in the formula"};
+            }
+            if (ir::is_model_output_column(key.name)) {
+                return LowerError{.message = "model: the result has a column '" + key.name +
+                                             "' of its own; rename the key of `by` first"};
+            }
+        }
+        return std::nullopt;
     }
 
     static auto lower_rename(const RenameClause& clause)

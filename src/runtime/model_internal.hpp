@@ -13,10 +13,12 @@
 
 namespace ibex::runtime {
 
-[[nodiscard]] auto fit_model(const Table& input, const ir::ModelFormula& formula,
+[[nodiscard]] auto fit_model(const Table& input, const ir::ModelFormula& written,
                              const std::string& method,
                              const std::vector<ir::ModelParamSpec>& params,
-                             const ScalarRegistry* scalars, const ExternRegistry* externs)
+                             const std::vector<ir::ColumnRef>& group_by,
+                             const ScalarRegistry* scalars, const ExternRegistry* externs,
+                             const ExecutionContext& exec)
     -> std::expected<ModelResult, std::string>;
 
 }  // namespace ibex::runtime

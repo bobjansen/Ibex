@@ -6,8 +6,10 @@
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/safe_arith.hpp>
+#include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +25,10 @@
 #include <variant>
 #include <vector>
 
+#include "execution_scope.hpp"
+#include "interpreter_internal.hpp"
 #include "model_internal.hpp"
+#include "reshape_internal.hpp"
 #include "runtime_internal.hpp"
 
 namespace ibex::runtime {
@@ -151,9 +156,10 @@ void drop_null_rows(const ColumnEntry& entry, std::vector<bool>& complete) {
 }
 
 /// `formula` with `.` written out: every column of `input` that is neither the
-/// response nor a predictor of its own. New rows are then read by the names
+/// response, a key of `by`, nor a predictor of its own. New rows are then read by the names
 /// the model was fitted on, whatever other columns they have.
-auto expand_dot(const Table& input, const ir::ModelFormula& formula) -> ir::ModelFormula {
+auto expand_dot(const Table& input, const ir::ModelFormula& formula,
+                const std::vector<ir::ColumnRef>& keys) -> ir::ModelFormula {
     ir::ModelFormula out = formula;
     out.terms.clear();
     const auto is_term = [&](const std::string& name) {
@@ -167,7 +173,8 @@ auto expand_dot(const Table& input, const ir::ModelFormula& formula) -> ir::Mode
             continue;
         }
         for (const auto& entry : input.columns) {
-            if (entry.name != formula.response && !is_term(entry.name)) {
+            if (entry.name != formula.response && !is_term(entry.name) &&
+                !std::ranges::contains(keys, entry.name, &ir::ColumnRef::name)) {
                 out.terms.push_back(ir::ModelTerm{.columns = {entry.name}, .is_dot = false});
             }
         }
@@ -492,6 +499,48 @@ auto fit_linear(const Design& design, bool has_intercept, const std::vector<doub
     return fit;
 }
 
+struct CoefficientStat {
+    double t = 0.0;
+    double p_value = 0.0;
+};
+
+auto coefficient_stat(const LinearFit& fit, std::size_t j) -> CoefficientStat {
+    const double t = (fit.std_error[j] > 0.0) ? fit.beta[j] / fit.std_error[j] : 0.0;
+    // Student's t with the residual degrees of freedom, as every regression
+    // summary reports it. (This was `2 * erfc(|t| / sqrt 2)`: a normal tail
+    // with a spurious factor of two, so a p-value could exceed 1.)
+    return {.t = t,
+            .p_value = two_sided_t_p_value(t, static_cast<double>(fit.n_obs - fit.beta.size()))};
+}
+
+/// X · beta.
+auto apply_estimates(const Design& design, std::span<const double> estimates)
+    -> std::vector<double> {
+    std::vector<double> out(design.x.empty() ? 0 : design.x.front().size(), 0.0);
+    for (std::size_t j = 0; j < design.x.size(); ++j) {
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            out[i] += design.x[j][i] * estimates[j];
+        }
+    }
+    return out;
+}
+
+/// The text column whose value in `row` is none of the `levels` of a fit.
+auto unseen_level(const FormulaColumns& columns, const ModelLevels& levels, std::size_t row)
+    -> const FormulaColumn* {
+    for (const auto& column : columns.columns) {
+        const auto it = levels.find(column.name);
+        if (column.text == nullptr || it == levels.end()) {
+            continue;
+        }
+        const std::string_view value = (*column.text)[row];
+        if (std::ranges::find(it->second, value) == it->second.end()) {
+            return &column;
+        }
+    }
+    return nullptr;
+}
+
 /// The model of a linear fit over `rows` of the `total` rows of the input.
 auto linear_model(const Design& design, LinearFit fit, const std::vector<double>& y,
                   std::span<const std::size_t> rows, std::size_t total) -> ModelResult {
@@ -501,12 +550,9 @@ auto linear_model(const Design& design, LinearFit fit, const std::vector<double>
     Column<double> p_value;
     for (std::size_t j = 0; j < p; ++j) {
         term.push_back(design.names[j]);
-        const double t = (fit.std_error[j] > 0.0) ? fit.beta[j] / fit.std_error[j] : 0.0;
-        t_stat.push_back(t);
-        // Student's t with the residual degrees of freedom, as every regression
-        // summary reports it. (This was `2 * erfc(|t| / sqrt 2)`: a normal tail
-        // with a spurious factor of two, so a p-value could exceed 1.)
-        p_value.push_back(two_sided_t_p_value(t, static_cast<double>(fit.n_obs - p)));
+        const auto stat = coefficient_stat(fit, j);
+        t_stat.push_back(stat.t);
+        p_value.push_back(stat.p_value);
     }
     std::vector<double> residual(y.size());
     for (std::size_t i = 0; i < y.size(); ++i) {
@@ -767,16 +813,260 @@ auto fit_plugin(const ModelOps& ops, const Design& design, const std::vector<dou
     return fitted;
 }
 
+/// The key columns of `table`, `rows` of them.
+auto key_columns(const Table& table, const std::vector<ir::ColumnRef>& keys,
+                 std::span<const std::size_t> rows) -> Table {
+    Table out;
+    for (const auto& key : keys) {
+        auto [column, validity] = gather_entry_with_nulls(*table.find_entry(key.name), rows.data(),
+                                                          rows.size(), std::nullopt);
+        if (validity.has_value()) {
+            out.add_column(key.name, std::move(column), std::move(*validity));
+        } else {
+            out.add_column(key.name, std::move(column));
+        }
+    }
+    return out;
+}
+
+/// The key columns of `table`, all rows.
+auto key_columns(const Table& table, const std::vector<ir::ColumnRef>& keys) -> Table {
+    Table out;
+    for (const auto& key : keys) {
+        out.add_column_from(key.name, *table.find_entry(key.name));
+    }
+    return out;
+}
+
+/// Numbers filled in from several threads, a missing one null.
+struct OptionalColumn {
+    std::vector<double> values;
+    std::vector<std::uint8_t> present;  // not vector<bool>: neighbours are written at once
+
+    explicit OptionalColumn(std::size_t rows) : values(rows, 0.0), present(rows, 0) {}
+    void set(std::size_t row, double value) {
+        values[row] = value;
+        present[row] = 1;
+    }
+    void add_to(Table& table, const char* name) && {
+        if (std::ranges::all_of(present, [](std::uint8_t p) { return p != 0; })) {
+            table.add_column(name, Column<double>(std::move(values)));
+            return;
+        }
+        ValidityBitmap validity(present.size(), true);
+        for (std::size_t i = 0; i < present.size(); ++i) {
+            validity.set(i, present[i] != 0);
+        }
+        table.add_column(name, Column<double>(std::move(values)), std::move(validity));
+    }
+};
+
+/// Run `body(g)` for every group, on the workers `exec` has for `rows` rows.
+template <typename Body>
+void for_each_group(std::size_t groups, std::size_t rows, const ExecutionContext& exec,
+                    const Body& body) {
+    const std::size_t workers = std::min(group_barrier_worker_count(exec, rows), groups);
+    if (workers < 2) {
+        for (std::size_t g = 0; g < groups; ++g) {
+            body(g);
+        }
+        return;
+    }
+    std::atomic<std::size_t> next{0};
+    auto batch = process_worker_pool().submit(workers, [&](std::size_t) {
+        // A few groups at a time: a group may be a handful of rows.
+        constexpr std::size_t kClaim = 16;
+        while (true) {
+            const std::size_t begin = next.fetch_add(kClaim, std::memory_order_relaxed);
+            if (begin >= groups) {
+                return;
+            }
+            for (std::size_t g = begin; g < std::min(begin + kClaim, groups); ++g) {
+                body(g);
+            }
+        }
+    });
+    batch.wait();
+}
+
+/// One linear fit per group of `group_by`, each as if its rows were the whole
+/// table. A group that cannot be fitted (too few rows, a constant predictor)
+/// keeps its terms, with null estimates: one bad group does not stop the rest.
+auto grouped_model(const Table& input, const std::vector<ir::ColumnRef>& group_by,
+                   const FormulaColumns& columns, bool has_intercept,
+                   const std::vector<double>& response, const std::vector<double>& weights,
+                   double lambda, const ExecutionContext& exec)
+    -> std::expected<ModelResult, std::string> {
+    auto scope = ExecutionScope::grouped(input, group_by, exec);
+    if (!scope) {
+        return std::unexpected(std::move(scope.error()));
+    }
+    const std::size_t groups = scope->partition_count();
+    const std::size_t total = input.rows();
+
+    struct Fit {
+        std::vector<std::string> terms;
+        std::optional<LinearFit> linear;
+        std::size_t n_obs = 0;
+    };
+    std::vector<Fit> fits(groups);
+    ModelResult out;
+    out.groups.resize(groups);
+    OptionalColumn fitted(total);
+    OptionalColumn residual(total);
+    for_each_group(groups, total, exec, [&](std::size_t g) {
+        std::vector<std::size_t> rows;
+        rows.reserve(scope->partition(g).size());
+        for (const std::size_t row : scope->partition(g)) {
+            if (columns.complete[row]) {
+                rows.push_back(row);
+            }
+        }
+        auto design = build_design(columns, has_intercept, rows, out.groups[g].levels);
+        const auto y = at_rows(response, rows);
+        const auto w = weights.empty() ? std::vector<double>{} : at_rows(weights, rows);
+        auto fit = fit_linear(design, has_intercept, y, w.empty() ? nullptr : &w, lambda);
+        fits[g].terms = std::move(design.names);
+        fits[g].n_obs = rows.size() - static_cast<std::size_t>(std::ranges::count(w, 0.0));
+        if (!fit) {
+            return;
+        }
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            fitted.set(rows[i], fit->fitted[i]);
+            residual.set(rows[i], y[i] - fit->fitted[i]);
+        }
+        fit->fitted = {};
+        out.groups[g].estimates = fit->beta;
+        fits[g].linear = std::move(*fit);
+    });
+
+    std::vector<std::size_t> first_rows(groups);
+    std::vector<std::size_t> term_rows;  // a row of the group, for each of its terms
+    for (std::size_t g = 0; g < groups; ++g) {
+        first_rows[g] = scope->partition(g).front();
+        term_rows.insert(term_rows.end(), fits[g].terms.size(), first_rows[g]);
+    }
+    Column<std::string> term;
+    OptionalColumn estimate(term_rows.size());
+    OptionalColumn std_error(term_rows.size());
+    OptionalColumn t_stat(term_rows.size());
+    OptionalColumn p_value(term_rows.size());
+    OptionalColumn r_squared(groups);
+    OptionalColumn adj_r_squared(groups);
+    Column<std::int64_t> n_obs;
+    Column<std::int64_t> n_params;
+    std::size_t at = 0;
+    for (std::size_t g = 0; g < groups; ++g) {
+        const auto& fit = fits[g];
+        for (std::size_t j = 0; j < fit.terms.size(); ++j, ++at) {
+            term.push_back(fit.terms[j]);
+            if (fit.linear) {
+                const auto stat = coefficient_stat(*fit.linear, j);
+                estimate.set(at, fit.linear->beta[j]);
+                std_error.set(at, fit.linear->std_error[j]);
+                t_stat.set(at, stat.t);
+                p_value.set(at, stat.p_value);
+            }
+        }
+        if (fit.linear) {
+            r_squared.set(g, fit.linear->r_squared);
+            adj_r_squared.set(g, fit.linear->adj_r_squared);
+        }
+        n_obs.push_back(static_cast<std::int64_t>(fit.n_obs));
+        n_params.push_back(static_cast<std::int64_t>(fit.terms.size()));
+    }
+
+    out.group_keys = key_columns(input, group_by, first_rows);
+    out.coefficients = key_columns(input, group_by, term_rows);
+    out.coefficients.add_column("term", std::move(term));
+    std::move(estimate).add_to(out.coefficients, "estimate");
+    out.summary = out.coefficients;
+    std::move(std_error).add_to(out.summary, "std_error");
+    std::move(t_stat).add_to(out.summary, "t_stat");
+    std::move(p_value).add_to(out.summary, "p_value");
+    out.stats = out.group_keys;
+    std::move(r_squared).add_to(out.stats, "r_squared");
+    std::move(adj_r_squared).add_to(out.stats, "adj_r_squared");
+    out.stats.add_column("n_obs", std::move(n_obs));
+    out.stats.add_column("n_params", std::move(n_params));
+    out.fitted_values = key_columns(input, group_by);
+    std::move(fitted).add_to(out.fitted_values, "fitted");
+    out.residuals = key_columns(input, group_by);
+    std::move(residual).add_to(out.residuals, "residual");
+    return out;
+}
+
+/// Score `newdata` with the fits of a grouped model, each row by its group's.
+/// Null where there is none to go by: a group the model was not fitted on, one
+/// that could not be fitted, or a text value its group did not have.
+auto predict_grouped(const ModelResult& model, const Table& newdata, const FormulaColumns& columns)
+    -> std::expected<Table, std::string> {
+    std::vector<ir::ColumnRef> keys;
+    for (const auto& entry : model.group_keys.columns) {
+        if (newdata.find(entry.name) == nullptr) {
+            return std::unexpected("model_predict: the new data has no column '" + entry.name +
+                                   "', a key of the model");
+        }
+        keys.push_back(ir::ColumnRef{.name = entry.name});
+    }
+    // Group the model's keys and the new ones together. The model's come first,
+    // each once, so group `g` of the model is group `g` here.
+    Table out = key_columns(newdata, keys);
+    auto all_keys = rbind_table({&model.group_keys, &out});
+    if (!all_keys) {
+        return std::unexpected("model_predict: the keys of the new data and of the model differ: " +
+                               all_keys.error());
+    }
+    const ExecutionContext exec;
+    auto scope = ExecutionScope::grouped(*all_keys, keys, exec);
+    if (!scope) {
+        return std::unexpected(std::move(scope.error()));
+    }
+    OptionalColumn prediction(newdata.rows());
+    for (std::size_t g = 0; g < model.groups.size(); ++g) {
+        const auto& group = model.groups[g];
+        std::vector<std::size_t> rows;
+        for (const std::size_t at : scope->partition(g).subspan(1)) {
+            const std::size_t row = at - model.groups.size();
+            if (columns.complete[row] && !unseen_level(columns, group.levels, row)) {
+                rows.push_back(row);
+            }
+        }
+        if (group.estimates.empty() || rows.empty()) {
+            continue;
+        }
+        ModelLevels levels = group.levels;
+        const auto design = build_design(columns, model.formula.has_intercept, rows, levels);
+        const auto values = apply_estimates(design, group.estimates);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            prediction.set(rows[i], values[i]);
+        }
+    }
+    std::move(prediction).add_to(out, "prediction");
+    return out;
+}
+
 }  // namespace
 
+auto model_r_squared(const ModelResult& model) -> std::expected<double, std::string> {
+    if (!model.group_keys.columns.empty()) {
+        return std::unexpected(
+            "model_r_squared: a model with `by` has one for each group; model_stats(m) has them "
+            "all");
+    }
+    return model.r_squared;
+}
+
 auto fit_model(const Table& input, const ir::ModelFormula& written, const std::string& method,
-               const std::vector<ir::ModelParamSpec>& params, const ScalarRegistry* scalars,
-               const ExternRegistry* externs) -> std::expected<ModelResult, std::string> {
+               const std::vector<ir::ModelParamSpec>& params,
+               const std::vector<ir::ColumnRef>& group_by, const ScalarRegistry* scalars,
+               const ExternRegistry* externs, const ExecutionContext& exec)
+    -> std::expected<ModelResult, std::string> {
     const std::size_t total = input.rows();
     if (total == 0) {
         return std::unexpected("model: input table has no rows");
     }
-    ir::ModelFormula formula = expand_dot(input, written);
+    ir::ModelFormula formula = expand_dot(input, written, group_by);
     auto columns = read_predictors(input, formula);
     if (!columns) {
         return std::unexpected(std::move(columns.error()));
@@ -799,6 +1089,14 @@ auto fit_model(const Table& input, const ir::ModelFormula& written, const std::s
         model.formula = std::move(formula);
         model.method = method;
         model.levels = std::move(levels);
+        if (group_by.empty()) {
+            model.stats.add_column("r_squared", Column<double>{model.r_squared});
+            model.stats.add_column("adj_r_squared", Column<double>{model.adj_r_squared});
+            model.stats.add_column("n_obs",
+                                   Column<std::int64_t>{static_cast<std::int64_t>(model.n_obs)});
+            model.stats.add_column("n_params",
+                                   Column<std::int64_t>{static_cast<std::int64_t>(model.n_params)});
+        }
         return model;
     };
     constexpr std::string_view kNoRows = "model: no row has a value in every column it reads";
@@ -806,6 +1104,11 @@ auto fit_model(const Table& input, const ir::ModelFormula& written, const std::s
     // Model plugins (e.g. lightgbm, kmeans) own their fitted model and predict on
     // new data; the linear-only checks below do not apply to them.
     if (const auto* ops = externs == nullptr ? nullptr : externs->find_model(method)) {
+        if (!group_by.empty()) {
+            return std::unexpected("model: method '" + method +
+                                   "' comes from a plugin and does not take `by`; the built-in "
+                                   "methods do (ols, ridge, wls)");
+        }
         const auto rows = complete_rows(columns->complete);
         if (rows.empty()) {
             return std::unexpected(std::string(kNoRows));
@@ -840,13 +1143,19 @@ auto fit_model(const Table& input, const ir::ModelFormula& written, const std::s
     }
 
     const auto rows = complete_rows(columns->complete);
+    if (std::ranges::any_of(at_rows(weights, weights.empty() ? std::vector<std::size_t>{} : rows),
+                            [](double v) { return v < 0.0; })) {
+        return std::unexpected("wls: a weight in '" + linear->weights + "' is negative");
+    }
+    if (!group_by.empty()) {
+        return grouped_model(input, group_by, *columns, formula.has_intercept, response, weights,
+                             linear->lambda, exec)
+            .transform(finish);
+    }
     if (rows.empty()) {
         return std::unexpected(std::string(kNoRows));
     }
     const auto w = at_rows(weights, weights.empty() ? std::vector<std::size_t>{} : rows);
-    if (std::ranges::any_of(w, [](double v) { return v < 0.0; })) {
-        return std::unexpected("wls: a weight in '" + linear->weights + "' is negative");
-    }
     const auto design = build_design(*columns, formula.has_intercept, rows, levels);
     const auto y = at_rows(response, rows);
     auto fit =
@@ -866,19 +1175,16 @@ auto predict_model(const ModelResult& model, const Table& newdata, const ExternR
     if (!columns) {
         return std::unexpected(std::move(columns.error()));
     }
+    if (!model.group_keys.columns.empty()) {
+        return predict_grouped(model, newdata, *columns);
+    }
     const std::size_t total = newdata.rows();
     const auto rows = complete_rows(columns->complete);
-    for (const auto& column : columns->columns) {
-        const auto it = model.levels.find(column.name);
-        if (column.text == nullptr || it == model.levels.end()) {
-            continue;
-        }
-        for (const std::size_t row : rows) {
-            const std::string_view value = (*column.text)[row];
-            if (std::ranges::find(it->second, value) == it->second.end()) {
-                return std::unexpected("model_predict: '" + column.name + "' has the value '" +
-                                       std::string(value) + "', which the model was not fitted on");
-            }
+    for (const std::size_t row : rows) {
+        if (const auto* column = unseen_level(*columns, model.levels, row)) {
+            return std::unexpected("model_predict: '" + column->name + "' has the value '" +
+                                   std::string((*column->text)[row]) +
+                                   "', which the model was not fitted on");
         }
     }
     ModelLevels levels = model.levels;
@@ -909,14 +1215,9 @@ auto predict_model(const ModelResult& model, const Table& newdata, const ExternR
     if (estimates->size() != design.x.size()) {
         return std::unexpected("model_predict: the columns of the new data do not fit the model");
     }
-    std::vector<double> prediction(rows.size(), 0.0);
-    for (std::size_t j = 0; j < design.x.size(); ++j) {
-        for (std::size_t i = 0; i < rows.size(); ++i) {
-            prediction[i] += design.x[j][i] * (*estimates)[j];
-        }
-    }
+    const std::span<const double> values{estimates->data(), estimates->size()};
     Table out;
-    out.add_column("prediction", Column<double>(std::move(prediction)));
+    out.add_column("prediction", Column<double>(apply_estimates(design, values)));
     return spread(std::move(out), rows, total);
 }
 

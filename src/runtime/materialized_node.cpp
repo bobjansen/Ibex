@@ -1385,8 +1385,8 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
             if (!child) {
                 return std::unexpected(child.error());
             }
-            auto result =
-                fit_model(child.value(), mn.formula(), mn.method(), mn.params(), scalars, externs);
+            auto result = fit_model(child.value(), mn.formula(), mn.method(), mn.params(),
+                                    mn.group_by(), scalars, externs, exec);
             if (!result) {
                 return std::unexpected(result.error());
             }

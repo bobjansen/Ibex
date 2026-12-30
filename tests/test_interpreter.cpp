@@ -19287,6 +19287,188 @@ TEST_CASE("model: error on rank-deficient design matrix", "[model]") {
     REQUIRE(result.error().find("rank-deficient") != std::string::npos);
 }
 
+TEST_CASE("model with by: each group as if it were the whole table", "[model][grouped]") {
+    // Groups interleaved, of unequal size, with nulls and a text predictor
+    // whose levels come in another order in each group.
+    constexpr std::size_t kRows = 4000;
+    constexpr std::size_t kGroups = 60;
+    runtime::Table t;
+    Column<std::int64_t> g;
+    Column<std::string> s;
+    Column<double> x;
+    Column<double> y;
+    Column<double> w;
+    runtime::ValidityBitmap valid(kRows, true);
+    std::uint64_t state = 0x9E3779B97F4A7C15ULL;
+    const auto draw = [&](std::uint64_t n) {
+        state = (state * 6364136223846793005ULL) + 1442695040888963407ULL;
+        return (state >> 33U) % n;
+    };
+    for (std::size_t i = 0; i < kRows; ++i) {
+        const auto group = std::min(draw(kGroups), draw(kGroups));
+        g.push_back(static_cast<std::int64_t>(group));
+        s.push_back(std::string(1, static_cast<char>('a' + draw(3))));
+        x.push_back(static_cast<double>(draw(1000)) / 10.0);
+        y.push_back((x[i] * static_cast<double>(group)) + static_cast<double>(draw(100)));
+        w.push_back(static_cast<double>(draw(4)));
+        valid.set(i, draw(9) != 0);
+    }
+    t.add_column("g", std::move(g));
+    t.add_column("s", std::move(s));
+    t.add_column("x", std::move(x), std::move(valid));
+    t.add_column("y", std::move(y));
+    t.add_column("w", std::move(w));
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    runtime::ExternRegistry externs;
+    std::size_t unfitted = 0;
+    // A group too small or too plain for a fit is refused on its own.
+    const auto fit =
+        [&](const std::string& query,
+            const runtime::ExecutionContext& exec) -> std::optional<runtime::ModelResult> {
+        auto ir = require_ir(query.c_str());
+        runtime::ModelResult model;
+        if (!runtime::interpret(*ir, registry, nullptr, &externs, &model, exec)) {
+            return std::nullopt;
+        }
+        return model;
+    };
+    runtime::ExecutionContext serial;
+    serial.parallel_min_rows = kRows + 1;
+    runtime::ExecutionContext parallel;
+    parallel.parallel_min_rows = 1;
+
+    for (const std::string params :
+         {"", ", method = ridge, lambda = 0.5", ", method = wls, weights = w"}) {
+        for (const auto* exec : {&serial, &parallel}) {
+            CAPTURE(params);
+            const auto all = fit("t[model { y ~ x + s" + params + " }, by g];", *exec).value();
+            const auto scored = runtime::predict_model(all, t, externs);
+            REQUIRE(scored.has_value());
+            REQUIRE(scored->rows() == kRows);
+            const auto& keys = std::get<Column<std::int64_t>>(*t.find("g"));
+            const auto& groups = std::get<Column<std::int64_t>>(*all.stats.find("g"));
+            std::size_t at = 0;
+            for (std::size_t group = 0; group < groups.size(); ++group) {
+                const auto where = "t[filter g == " + std::to_string(groups[group]) + "]";
+                CAPTURE(where);
+                const auto alone = fit(where + "[model { y ~ x + s" + params + " }];", *exec);
+                if (!alone) {
+                    ++unfitted;
+                    REQUIRE_FALSE(cells(all.stats, "r_squared")[group].has_value());
+                    at += static_cast<std::size_t>(
+                        std::get<Column<std::int64_t>>(*all.stats.find("n_params"))[group]);
+                    continue;
+                }
+                const auto& one = *alone;
+                REQUIRE(cells(all.stats, "r_squared")[group] == one.r_squared);
+                REQUIRE(cells(all.stats, "adj_r_squared")[group] == one.adj_r_squared);
+                REQUIRE(std::get<Column<std::int64_t>>(*all.stats.find("n_obs"))[group] ==
+                        static_cast<std::int64_t>(one.n_obs));
+                for (std::size_t j = 0; j < one.summary.rows(); ++j, ++at) {
+                    REQUIRE(std::get<Column<std::int64_t>>(*all.summary.find("g"))[at] ==
+                            groups[group]);
+                    REQUIRE(std::get<Column<std::string>>(*all.summary.find("term"))[at] ==
+                            std::get<Column<std::string>>(*one.summary.find("term"))[j]);
+                    for (const char* name : {"estimate", "std_error", "t_stat", "p_value"}) {
+                        REQUIRE(cells(all.summary, name)[at] == cells(one.summary, name)[j]);
+                    }
+                }
+                std::vector<std::optional<double>> fitted;
+                std::vector<std::optional<double>> residual;
+                std::vector<std::optional<double>> prediction;
+                const auto all_fitted = cells(all.fitted_values, "fitted");
+                const auto all_residual = cells(all.residuals, "residual");
+                const auto all_scored = cells(*scored, "prediction");
+                for (std::size_t row = 0; row < kRows; ++row) {
+                    if (keys[row] == groups[group]) {
+                        fitted.push_back(all_fitted[row]);
+                        residual.push_back(all_residual[row]);
+                        prediction.push_back(all_scored[row]);
+                    }
+                }
+                REQUIRE(fitted == cells(one.fitted_values, "fitted"));
+                REQUIRE(residual == cells(one.residuals, "residual"));
+                REQUIRE(prediction == fitted);  // the same rows, scored again
+            }
+            REQUIRE(at == all.summary.rows());
+        }
+    }
+    CHECK(unfitted > 0);
+    CHECK(unfitted < kGroups);
+}
+
+TEST_CASE("model with by: groups without a fit, and rows without a group", "[model][grouped]") {
+    runtime::Table t;
+    t.add_column("k", Column<std::string>{"ok", "ok", "ok", "flat", "flat", "flat", "few", "gone"});
+    t.add_column("x", Column<double>{1.0, 2.0, 3.0, 0.1, 0.1, 0.1, 1.0, 0.0},
+                 runtime::ValidityBitmap{true, true, true, true, true, true, true, false});
+    t.add_column("y", Column<double>{3.0, 5.0, 7.0, 1.0, 2.0, 3.0, 1.0, 1.0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    runtime::ExternRegistry externs;
+    // `.` leaves the key out.
+    auto ir = require_ir("t[model { y ~ . }, by k];");
+    runtime::ModelResult model;
+    auto result = runtime::interpret(*ir, registry, nullptr, &externs, &model);
+    REQUIRE(result.has_value());
+    REQUIRE(result->columns.front().name == "k");
+    const auto estimate = cells(*result, "estimate");
+    REQUIRE(estimate.size() == 8);  // every group keeps both its terms
+    CHECK(*estimate[0] == Catch::Approx(1.0));
+    CHECK(*estimate[1] == Catch::Approx(2.0));
+    CHECK(std::ranges::none_of(estimate.begin() + 2, estimate.end(),
+                               [](const auto& e) { return e.has_value(); }));
+    CHECK(std::ranges::equal(std::get<Column<std::int64_t>>(*model.stats.find("n_obs")),
+                             std::vector<std::int64_t>{3, 3, 1, 0}));
+    CHECK_FALSE(cells(model.stats, "r_squared")[1].has_value());
+    CHECK_FALSE(runtime::model_r_squared(model).has_value());
+
+    runtime::Table some;
+    some.add_column("x", Column<double>{10.0, 10.0, 10.0});
+    some.add_column("k", Column<std::string>{"new", "ok", "flat"});
+    auto scored = runtime::predict_model(model, some, externs);
+    REQUIRE(scored.has_value());
+    const auto prediction = cells(*scored, "prediction");
+    CHECK_FALSE(prediction[0].has_value());
+    CHECK(*prediction[1] == Catch::Approx(21.0));
+    CHECK_FALSE(prediction[2].has_value());
+
+    runtime::Table keyless;
+    keyless.add_column("x", Column<double>{10.0});
+    auto refused = runtime::predict_model(model, keyless, externs);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().contains("no column 'k'"));
+}
+
+TEST_CASE("model with by: what it refuses", "[model][grouped]") {
+    const auto lower_error = [](const char* source) {
+        auto parsed = parser::parse(source);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE_FALSE(lowered.has_value());
+        return lowered.error().message;
+    };
+    CHECK(lower_error("t[model { y ~ x + k }, by k];").contains("'k' is a key of `by`"));
+    CHECK(lower_error("t[model { k ~ x }, by k];").contains("'k' is a key of `by`"));
+    CHECK(lower_error("t[model { y ~ x }, by term];").contains("column 'term' of its own"));
+
+    runtime::Table t;
+    t.add_column("k", Column<std::int64_t>{1, 1, 2, 2});
+    t.add_column("x", Column<double>{1.0, 2.0, 3.0, 4.0});
+    t.add_column("y", Column<double>{1.0, 2.0, 3.0, 4.0});
+    runtime::TableRegistry registry;
+    registry.emplace("t", t);
+    runtime::ExternRegistry externs;
+    register_mock_model(externs);
+    auto plugin = require_ir("t[model { y ~ x, method = lightgbm }, by k];");
+    auto result = runtime::interpret(*plugin, registry, nullptr, &externs);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().contains("does not take `by`"));
+    auto missing = require_ir("t[model { y ~ x }, by nope];");
+    CHECK_FALSE(runtime::interpret(*missing, registry, nullptr, &externs).has_value());
+}
+
 TEST_CASE("model: a constant predictor has no slope, whatever its value", "[model]") {
     for (const double value : {0.1, 0.3, 2.7, 1234.567}) {
         CAPTURE(value);

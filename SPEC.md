@@ -2681,6 +2681,7 @@ import "lightgbm";
 df[model { y ~ x1 + x2, method = lightgbm, iterations = 300, learning_rate = 0.03 }]
 df[model { y ~ . }]
 df[model { y ~ x - 1 }]
+df[model { y ~ x }, by symbol]
 ```
 
 #### Formula Syntax
@@ -2733,6 +2734,7 @@ Accessor functions extract sub-tables from a `ModelResult`:
 | `residuals(m)` / `model_residuals(m)` | `Table`: residual (y − ŷ) |
 | `importance(m)` / `model_importance(m)` | `Table`: term, gain (tree models; empty otherwise) |
 | `r_squared(m)` / `model_r_squared(m)` | `Float64`: coefficient of determination |
+| `model_stats(m)` | `Table`: r_squared, adj_r_squared, n_obs, n_params; one row for each fit |
 | `predict(m, newdata)` / `model_predict(m, newdata)` | `Table`: prediction, one row for each row of `newdata` |
 
 `model_predict` applies the fitted coefficients, or the trained native handle of
@@ -2741,6 +2743,32 @@ the model's stored formula and the text levels it was fitted on, so the columns
 line up with training (same order, intercept, and encodings). A text value the
 model was not fitted on is an error. A row with a null predictor has a null
 prediction.
+
+#### One Model per Group
+
+With `by`, each group gets a fit of its own, as if its rows were the whole table:
+
+```
+let m = returns[model { stock ~ market }, by symbol];
+model_coef(m);      // symbol, term, estimate
+model_stats(m);     // symbol, r_squared, adj_r_squared, n_obs, n_params
+model_predict(m, new_returns);
+```
+
+- Every table an accessor gives starts with the key columns, the groups in order
+  of first appearance. `model_fitted` and `model_residuals` have the rows of the
+  input, in its order.
+- `.` in the formula leaves the keys out. A key cannot be in the formula, since it
+  is the same in every row of its group, nor have the name of a column of the
+  result, such as `term`.
+- A group that cannot be fitted (too few complete rows, a constant predictor) does
+  not stop the others: its terms are there with null estimates, and `n_obs` in
+  `model_stats` says how many rows it had. Without `by` that is an error.
+- `model_predict` scores each row by the fit of its group, so `newdata` needs the
+  key columns. The prediction is null for a group the model was not fitted on, or a
+  text value its group did not have.
+- `model_r_squared` gives one number, so it refuses such a model; use `model_stats`.
+- The built-in methods take `by`; those of plugins do not.
 
 #### Plugin Model Methods
 
@@ -2787,10 +2815,10 @@ method error.
 
 | ID | Constraint |
 |----|-----------|
-| C24 | `model` is mutually exclusive with `select`, `update`, `by`, `distinct`, `melt`, `dcast`, `window`, `resample`, `rename`, `cov`, `corr`, `transpose` |
+| C24 | `model` is mutually exclusive with `select`, `update`, `distinct`, `melt`, `dcast`, `window`, `resample`, `rename`, `cov`, `corr`, `transpose` |
 | C25 | `model` requires a `method` parameter |
 | C26 | Response column must be numeric (Int64 or Float64) |
-| C27 | Number of observations must exceed number of parameters |
+| C27 | Number of observations must exceed number of parameters (with `by`: or the group has null estimates) |
 
 ### 5.6 Join Expressions
 

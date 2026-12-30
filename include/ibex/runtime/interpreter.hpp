@@ -1366,7 +1366,14 @@ struct DeferredScanPlan {
 /// in the order its 0/1 columns stand in the design matrix.
 using ModelLevels = robin_hood::unordered_map<std::string, std::vector<std::string>>;
 
-/// Opaque model result produced by the `model { ... }` clause.
+/// What predicting takes from the fit of one group of `model { ... }, by ..`.
+struct ModelGroup {
+    ModelLevels levels;
+    std::vector<double> estimates;  ///< empty when the group could not be fitted
+};
+
+/// Opaque model result produced by the `model { ... }` clause. With `by`, every
+/// table starts with the key columns, and `group_keys` has one row per group.
 /// Accessor functions (`coef`, `residuals`, `fitted`, `summary`) extract
 /// sub-tables; `predict` applies the stored formula to new data.
 struct ModelResult {
@@ -1375,6 +1382,9 @@ struct ModelResult {
     Table fitted_values;  ///< single column: fitted
     Table residuals;      ///< single column: residual
     Table importance;     ///< term | gain (tree models; empty otherwise)
+    Table stats;          ///< r_squared | adj_r_squared | n_obs | n_params, a row per fit
+    Table group_keys;     ///< the `by` keys of each of `groups`
+    std::vector<ModelGroup> groups;  ///< with `by`: one for each group
     /// Opaque, self-freeing handle to a plugin-owned native model (e.g. a
     /// LightGBM booster), set by model plugins. Reused by model_predict; null
     /// for built-in linear methods. See ExternRegistry::ModelOps.
@@ -1485,9 +1495,12 @@ using Selection = ::ibex::detail::NoInitVector<std::size_t>;
                                     const ScalarRegistry* scalars = nullptr)
     -> std::expected<Selection, std::string>;
 
-/// Predicts on new data with a previously fitted plugin model, reusing its
-/// native handle. Rebuilds the design matrix from `newdata` using the model's
-/// stored formula. Returns a single-column "prediction" table.
+/// `r_squared(m)`; an error for a model with `by`, which has one per group.
+[[nodiscard]] auto model_r_squared(const ModelResult& model) -> std::expected<double, std::string>;
+
+/// Predicts on new data with a fitted model. Rebuilds the design matrix from
+/// `newdata` using the model's stored formula. Returns a "prediction" column,
+/// after the key columns for a model with `by`.
 [[nodiscard]] auto predict_model(const ModelResult& model, const Table& newdata,
                                  const ExternRegistry& externs)
     -> std::expected<Table, std::string>;

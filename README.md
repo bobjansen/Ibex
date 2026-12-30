@@ -449,7 +449,7 @@ let coefs = model_coef(m);        // coefficient table
 let stats = model_summary(m);     // std errors, t-stats, p-values
 let yhat  = model_fitted(m);      // fitted values
 let e     = model_residuals(m);   // residuals
-let r2    = model_r_squared(m);   // R² as a scalar table
+let r2    = model_r_squared(m);   // R² as a number
 
 // Dot notation: regress on all other columns
 prices[model { close ~ . }]
@@ -468,6 +468,10 @@ prices[model { close ~ open + volume, method = ridge, lambda = 0.1 }]
 
 // Weighted least squares
 prices[model { close ~ open, method = wls, weights = w }]
+
+// One regression per symbol: every accessor's table starts with the key
+let per_symbol = prices[model { close ~ open }, by symbol];
+model_stats(per_symbol)           // symbol, r_squared, adj_r_squared, n_obs, n_params
 ```
 
 Built-in methods: `ols` (default), `ridge` (requires `lambda`), `wls` (requires

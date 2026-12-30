@@ -451,8 +451,8 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 /// available in a compiled program). The fitted model goes in `out`; the returned
 /// table is what the `model` clause evaluates to (the coefficients).
 [[nodiscard]] auto fit_model(const runtime::Table& t, ir::ModelFormula formula, std::string method,
-                             std::vector<ir::ModelParamSpec> params, runtime::ModelResult& out)
-    -> runtime::Table;
+                             std::vector<ir::ModelParamSpec> params, runtime::ModelResult& out,
+                             std::vector<ir::ColumnRef> group_by = {}) -> runtime::Table;
 
 /// Model accessor functions — extract sub-tables from a ModelResult.
 [[nodiscard]] auto model_coef(const runtime::ModelResult& m) -> runtime::Table;
@@ -460,6 +460,7 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
 [[nodiscard]] auto model_fitted(const runtime::ModelResult& m) -> runtime::Table;
 [[nodiscard]] auto model_residuals(const runtime::ModelResult& m) -> runtime::Table;
 [[nodiscard]] auto model_importance(const runtime::ModelResult& m) -> runtime::Table;
+[[nodiscard]] auto model_stats(const runtime::ModelResult& m) -> runtime::Table;
 [[nodiscard]] auto model_r_squared(const runtime::ModelResult& m) -> double;
 
 // Each join carries its `suffix { "_l", "_r" }` policy, defaulted to absent,

@@ -593,10 +593,11 @@ auto rbind(const std::vector<runtime::Table>& tables) -> runtime::Table {
 }
 
 auto fit_model(const runtime::Table& t, ir::ModelFormula formula, std::string method,
-               std::vector<ir::ModelParamSpec> params, runtime::ModelResult& out)
-    -> runtime::Table {
+               std::vector<ir::ModelParamSpec> params, runtime::ModelResult& out,
+               std::vector<ir::ColumnRef> group_by) -> runtime::Table {
     ir::Builder b;
-    auto node = b.model(std::move(formula), std::move(method), std::move(params));
+    auto node =
+        b.model(std::move(formula), std::move(method), std::move(params), std::move(group_by));
     node->add_child(b.scan(kSrcKey));
     runtime::TableRegistry reg;
     reg.emplace(kSrcKey, t);
@@ -622,8 +623,15 @@ auto model_residuals(const runtime::ModelResult& m) -> runtime::Table {
 auto model_importance(const runtime::ModelResult& m) -> runtime::Table {
     return m.importance;
 }
+auto model_stats(const runtime::ModelResult& m) -> runtime::Table {
+    return m.stats;
+}
 auto model_r_squared(const runtime::ModelResult& m) -> double {
-    return m.r_squared;
+    auto r_squared = runtime::model_r_squared(m);
+    if (!r_squared) {
+        throw std::runtime_error(r_squared.error());
+    }
+    return *r_squared;
 }
 
 auto inner_join(const runtime::Table& left, const runtime::Table& right,

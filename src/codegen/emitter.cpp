@@ -1543,7 +1543,16 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << "ibex::ir::ModelParamSpec{\"" << escape_string(param.name) << "\", "
                       << emit_expr(param.value) << "}";
             }
-            *out_ << "}, " << model_var << ");\n";
+            *out_ << "}, " << model_var;
+            if (!mn.group_by().empty()) {
+                *out_ << ", {";
+                for (std::size_t i = 0; i < mn.group_by().size(); ++i) {
+                    *out_ << (i == 0 ? "" : ", ") << "ibex::ir::ColumnRef{.name = \""
+                          << escape_string(mn.group_by()[i].name) << "\"}";
+                }
+                *out_ << "}";
+            }
+            *out_ << ");\n";
             last_model_ = model_var;
             return var;
         }

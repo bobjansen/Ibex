@@ -9121,6 +9121,150 @@ namespace {
 
 }  // namespace
 
+TEST_CASE("rolling_cov, rolling_corr and rolling_beta match a from-scratch pass", "[rolling]") {
+    // Long runs where a column is constant, after values large enough to leave
+    // a rounding error behind in a sum they were taken out of: those windows
+    // have no correlation, and must not get one from what is left over.
+    constexpr std::size_t kRows = 700;
+    std::vector<std::optional<double>> xs(kRows);
+    std::vector<std::optional<double>> ys(kRows);
+    std::uint64_t state = 0x64C7D8B2F3A15E09ULL;
+    const auto draw = [&] {
+        state = (state * 6364136223846793005ULL) + 1442695040888963407ULL;
+        return static_cast<double>((state >> 33U) % 1000U) / 7.0;
+    };
+    runtime::Table table;
+    Column<Timestamp> ts;
+    Column<double> x;
+    Column<double> y;
+    runtime::ValidityBitmap x_valid(kRows, true);
+    runtime::ValidityBitmap y_valid(kRows, true);
+    for (std::size_t i = 0; i < kRows; ++i) {
+        const bool flat = i % 100 >= 50;
+        xs[i] = flat ? 0.1 : draw() * 1e7;
+        ys[i] = draw() + (*xs[i] / 3e6);
+        if (i % 11 == 3) {
+            xs[i].reset();
+        }
+        if (i % 13 == 5) {
+            ys[i].reset();
+        }
+        ts.push_back(ts_from_nanos(static_cast<std::int64_t>(i)));
+        x.push_back(xs[i].value_or(1e300));
+        y.push_back(ys[i].value_or(1e300));
+        x_valid.set(i, xs[i].has_value());
+        y_valid.set(i, ys[i].has_value());
+    }
+    table.add_column("ts", std::move(ts));
+    table.add_column("x", std::move(x), std::move(x_valid));
+    table.add_column("y", std::move(y), std::move(y_valid));
+    table.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
+    runtime::TableRegistry registry;
+    registry.emplace("data", table);
+
+    for (const std::size_t w : {std::size_t{1}, std::size_t{2}, std::size_t{7}, std::size_t{30},
+                                std::size_t{256}, std::size_t{5000}}) {
+        CAPTURE(w);
+        const auto width = std::to_string(w);
+        // The same windows, by rows and by time.
+        for (const std::string& window : {width, width + "ns"}) {
+            const std::string src = "data[update { v = rolling_cov(x, y, " + window +
+                                    "), r = rolling_corr(x, y, " + window +
+                                    "), b = rolling_beta(y, x, " + window + ") }];";
+            auto ir = require_ir(src.c_str());
+            auto result = runtime::interpret(*ir, registry);
+            REQUIRE(result.has_value());
+            const auto at = [&](const char* name, std::size_t row) -> std::optional<double> {
+                const auto* entry = result->find_entry(name);
+                if (entry->validity.has_value() && !(*entry->validity)[row]) {
+                    return std::nullopt;
+                }
+                return std::get<Column<double>>(*entry->column)[row];
+            };
+            for (std::size_t i = 0; i < kRows; ++i) {
+                double n = 0;
+                double mx = 0;
+                double my = 0;
+                const std::size_t lo = i + 1 >= w ? i + 1 - w : 0;
+                for (std::size_t j = lo; j <= i; ++j) {
+                    if (xs[j] && ys[j]) {
+                        n += 1;
+                        mx += *xs[j];
+                        my += *ys[j];
+                    }
+                }
+                mx /= n;
+                my /= n;
+                double cxy = 0;
+                double cxx = 0;
+                double cyy = 0;
+                std::set<double> distinct;
+                for (std::size_t j = lo; j <= i; ++j) {
+                    if (xs[j] && ys[j]) {
+                        cxy += (*xs[j] - mx) * (*ys[j] - my);
+                        cxx += (*xs[j] - mx) * (*xs[j] - mx);
+                        cyy += (*ys[j] - my) * (*ys[j] - my);
+                        distinct.insert(*xs[j]);
+                    }
+                }
+                CAPTURE(window, i, n);
+                const auto cov = at("v", i);
+                const auto corr = at("r", i);
+                const auto beta = at("b", i);
+                REQUIRE(cov.has_value() == (n >= 2));
+                REQUIRE(corr.has_value() == (distinct.size() >= 2));
+                REQUIRE(beta.has_value() == (distinct.size() >= 2));
+                if (corr) {
+                    const double scale = std::sqrt(cxx * cyy);
+                    REQUIRE(*cov ==
+                            Catch::Approx(cxy / (n - 1)).epsilon(1e-9).margin(1e-9 * scale));
+                    REQUIRE(*corr == Catch::Approx(cxy / scale).epsilon(1e-9).margin(1e-9));
+                    REQUIRE(*beta ==
+                            Catch::Approx(cxy / cxx).epsilon(1e-9).margin(1e-9 * scale / cxx));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("the paired rolling functions say what they take", "[rolling]") {
+    runtime::Table table;
+    table.add_column("ts", Column<Timestamp>{ts_from_nanos(0), ts_from_nanos(1), ts_from_nanos(2)});
+    table.add_column("x", Column<std::int64_t>{1, 2, 4});
+    table.add_column("y", Column<double>{2.0, std::nan(""), 8.0});
+    table.add_column("s", Column<std::string>{"a", "b", "c"});
+    table.set_properties(ibex::runtime::TableProperties::time_frame("ts"));
+    runtime::TableRegistry registry;
+    registry.emplace("data", table);
+
+    for (const char* call : {"rolling_corr(x)", "rolling_corr(x, 2)", "rolling_beta(x, 2ns)",
+                             "rolling_cov(x, y, x)", "rolling_cov(x, y, x, 2)"}) {
+        CAPTURE(call);
+        auto parsed = parser::parse("data[update { r = " + std::string(call) + " }];");
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE_FALSE(lowered.has_value());
+        CHECK(lowered.error().message.contains("takes two columns"));
+    }
+    {
+        auto ir = require_ir("data[update { r = rolling_corr(x, s, 2) }];");
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().contains("rolling_corr: columns must be numeric"));
+    }
+    // As the aggregates: a NaN makes a covariance NaN and leaves no
+    // correlation, until it is out of the window.
+    auto ir = require_ir(
+        "data[update { v = rolling_cov(x, y, 2), r = rolling_corr(x, y, 2), "
+        "w = rolling_cov(x, x * 2, 2) }];");
+    auto result = runtime::interpret(*ir, registry);
+    REQUIRE(result.has_value());
+    CHECK(std::isnan(std::get<Column<double>>(*result->find("v"))[1]));
+    CHECK_FALSE((*result->find_entry("r")->validity)[1]);
+    CHECK(std::get<Column<double>>(*result->find("w"))[1] == Catch::Approx(1.0));
+    CHECK(std::get<Column<double>>(*result->find("w"))[2] == Catch::Approx(4.0));
+}
+
 TEST_CASE("rolling_skew and rolling_kurtosis match a brute-force reference") {
     // Coverage here was a handful of five-row cases. These kernels now take
     // their mean from a running compensated sum rather than a second pass over

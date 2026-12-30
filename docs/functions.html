@@ -155,6 +155,9 @@
           <tr><td><code>rolling_quantile(col, p)</code></td><td>Rolling quantile within each window.</td></tr>
           <tr><td><code>rolling_skew(col)</code></td><td>Rolling sample skewness.</td></tr>
           <tr><td><code>rolling_kurtosis(col)</code></td><td>Rolling sample excess kurtosis.</td></tr>
+          <tr><td><code>rolling_cov(x, y)</code></td><td>Rolling sample covariance over the rows where both are non-null.</td></tr>
+          <tr><td><code>rolling_corr(x, y)</code></td><td>Rolling Pearson correlation over the rows where both are non-null; null where either is constant.</td></tr>
+          <tr><td><code>rolling_beta(y, x)</code></td><td>Rolling slope of <code>y</code> on <code>x</code>: a stock&rsquo;s beta is <code>rolling_beta(stock, market, 60)</code>, both as returns.</td></tr>
           <tr><td><code>lag(col, n)</code></td><td>Shift backward by <code>n</code> rows in current row order; <code>n</code> may be an <code>Int64</code> scalar expression.</td></tr>
           <tr><td><code>lead(col, n)</code></td><td>Shift forward by <code>n</code> rows in current row order; <code>n</code> may be an <code>Int64</code> scalar expression.</td></tr>
           <tr><td><code>Date - Date</code></td><td>Calendar day delta as <code>Int64</code>, useful with <code>lag</code>/<code>lead</code>.</td></tr>

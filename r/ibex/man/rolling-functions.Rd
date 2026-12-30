@@ -10,6 +10,9 @@
 \alias{rolling_quantile}
 \alias{rolling_skew}
 \alias{rolling_kurtosis}
+\alias{rolling_cov}
+\alias{rolling_corr}
+\alias{rolling_beta}
 \alias{rolling_first}
 \alias{rolling_last}
 \alias{window_start}
@@ -27,13 +30,17 @@ rolling_ewma(x, alpha)
 rolling_quantile(x, p)
 rolling_skew(x, ...)
 rolling_kurtosis(x, ...)
+rolling_cov(x, y, ...)
+rolling_corr(x, y, ...)
+rolling_beta(y, x, ...)
 rolling_first(x, ...)
 rolling_last(x, ...)
 window_start()
 window_end()
 }
 \arguments{
-  \item{x}{A column expression.}
+  \item{x, y}{Column expressions. \code{rolling_beta(y, x)} is the slope of
+    \code{y} on \code{x}, such as a stock on its market.}
   \item{...}{An optional numeric count window where supported.}
   \item{alpha}{The EWMA smoothing parameter.}
   \item{p}{The quantile probability.}

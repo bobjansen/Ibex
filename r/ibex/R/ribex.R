@@ -44,6 +44,12 @@ rolling_skew <- ibex_window_marker
 #' @export
 rolling_kurtosis <- ibex_window_marker
 #' @export
+rolling_cov <- ibex_window_marker
+#' @export
+rolling_corr <- ibex_window_marker
+#' @export
+rolling_beta <- ibex_window_marker
+#' @export
 rolling_first <- ibex_window_marker
 #' @export
 rolling_last <- ibex_window_marker

@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  Ibex Correlation Demo  ·  grouped corr(x, y) / cov(x, y)
+//  Ibex Correlation Demo  ·  grouped and rolling corr(x, y) / cov(x, y)
 //
 //  `corr(x, y)` and `cov(x, y)` are aggregates: one value per group, over the
 //  rows where both x and y are present. The bare `[corr]` / `[cov]` clauses
@@ -18,21 +18,22 @@ let trades = Table {
 
 // ── 1. One value per desk ───────────────────────────────────────────────────
 // `rates` has a null pnl: that row drops out of both pnl aggregates. `fx` has
-// a constant spread, so corr(qty, spread) is null there (cov is 0).
+// a constant spread, so corr(qty, spread) is null there (cov is 0). A query
+// says what it wants where there is no answer: here `default = null`.
 print("══════════ 1. corr / cov by desk ══════════");
 print(trades[select {
-    r_pnl    = corr(qty, pnl),
-    cov_pnl  = cov(qty, pnl),
-    r_spread = corr(qty, spread),
+    r_pnl    = corr(qty, pnl, default = null),
+    cov_pnl  = cov(qty, pnl, default = null),
+    r_spread = corr(qty, spread, default = null),
 }, by desk]);
 
 // ── 2. Arguments may be expressions; r² is just corr squared ────────────────
 print("══════════ 2. r² of notional vs pnl ══════════");
-print(trades[select { r2 = corr(qty * 100.0, pnl) * corr(qty * 100.0, pnl) }, by desk]);
+print(trades[select { r2 = corr(qty * 100.0, pnl, default = null) * corr(qty * 100.0, pnl, default = null) }, by desk]);
 
 // ── 3. Broadcast back onto every row with update + by ───────────────────────
 print("══════════ 3. update + by ══════════");
-print(trades[update { desk_r = corr(qty, pnl) }, by desk]);
+print(trades[update { desk_r = corr(qty, pnl, default = null) }, by desk]);
 
 // ── 4. NaN instead of null: corr_or_nan ─────────────────────────────────────
 // corr follows SQL: null wherever the correlation is undefined. corr_or_nan
@@ -44,3 +45,18 @@ print(trades[select { r_spread = corr_or_nan(qty, spread) }, by desk]);
 // ── 5. Contrast: the matrix clause over all numeric columns ─────────────────
 print("══════════ 5. [corr] matrix ══════════");
 print(trades[filter desk == "fx", select { qty, spread, pnl }][corr]);
+
+// ── 6. Over a moving window: rolling_corr and rolling_beta ──────────────────
+// The window comes after both columns. rolling_beta(y, x) is the slope of y on
+// x: how much the stock moves for a move of the market. The first row has no
+// answer, hence the `default`.
+let returns = Table {
+    day    = [1, 2, 3, 4, 5, 6],
+    market = [0.010, -0.005, 0.007, 0.002, -0.012, 0.004],
+    stock  = [0.021, -0.011, 0.013, 0.005, -0.006, 0.002],
+};
+print("══════════ 6. rolling correlation and beta ══════════");
+print(returns[order day][update {
+    r    = rolling_corr(stock, market, 3, default = null),
+    beta = rolling_beta(stock, market, 3, default = null),
+}]);

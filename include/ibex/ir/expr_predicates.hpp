@@ -136,6 +136,10 @@ struct BuiltinFunctionInfo {
 /// lowering uses it only to parse the rolling window argument syntax.
 [[nodiscard]] auto is_rolling_func(std::string_view name) -> bool;
 
+/// How many columns a rolling function reads, its first arguments: two for the
+/// paired ones (`rolling_corr(x, y)`), none for `rolling_count()`.
+[[nodiscard]] auto rolling_column_count(std::string_view name) -> std::size_t;
+
 /// True for built-in aggregate functions.
 [[nodiscard]] auto is_aggregate_func(std::string_view name) -> bool;
 

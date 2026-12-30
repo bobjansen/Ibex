@@ -68,7 +68,7 @@ auto message(std::string_view what, std::string_view why, std::string_view colum
 }
 
 auto several_reason(std::string_view name) -> std::string {
-    if (name.ends_with("cov") || name.ends_with("corr")) {
+    if (name.ends_with("cov") || name.ends_with("corr") || name.ends_with("beta")) {
         return "it needs at least 2 rows where both arguments are present";
     }
     if (name.ends_with("skew")) {

@@ -6587,11 +6587,10 @@ class Lowerer {
                 }
             }
             if (ir::is_rolling_func(call->callee)) {
-                std::size_t base = 1;  // most rolling funcs take just `col`
+                const std::size_t columns = ir::rolling_column_count(call->callee);
+                std::size_t base = columns;
                 if (call->callee == "rolling_ewma" || call->callee == "rolling_quantile") {
-                    base = 2;  // col + alpha/p precede the window
-                } else if (call->callee == "rolling_count") {
-                    base = 0;  // takes no column
+                    ++base;  // col + alpha/p precede the window
                 }
                 std::optional<ir::NamedArg> window_named;
                 std::size_t n_positional = call->args.size();
@@ -6615,6 +6614,13 @@ class Lowerer {
                             n_positional = call->args.size() - 1;
                         }
                     }
+                }
+                // `rolling_corr(x, 20)`: a literal is the window, not a column.
+                if (columns == 2 && (n_positional != 2 ||
+                                     std::holds_alternative<LiteralExpr>(call->args[1]->node))) {
+                    return std::unexpected(LowerError{
+                        .message = call->callee + " takes two columns, and a window after them: " +
+                                   call->callee + "(x, y, 20)"});
                 }
                 ir::CallExpr rolling;
                 rolling.callee = call->callee;
@@ -7779,7 +7785,8 @@ class Lowerer {
         if (unit_part == "mo" || unit_part == "y") {
             // Months and years keep to the calendar (core/time_grid.hpp).
             const std::uint64_t months_per_unit = unit_part == "y" ? 12 : 1;
-            constexpr std::uint64_t kMaxMonths = std::uint64_t{12} * 285;  // the years a Timestamp spans one way
+            constexpr std::uint64_t kMaxMonths =
+                std::uint64_t{12} * 285;  // the years a Timestamp spans one way
             if (value > kMaxMonths / months_per_unit) {
                 return out_of_range();
             }

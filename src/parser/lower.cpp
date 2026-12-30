@@ -4050,6 +4050,10 @@ class Lowerer {
             return std::unexpected(
                 LowerError{.message = "resample and window are mutually exclusive"});
         }
+        if (state.window && state.window->rows.has_value() && !state.update && !state.select) {
+            return std::unexpected(
+                LowerError{.message = "a window of rows requires an update or select clause"});
+        }
         if (state.resample && !state.select) {
             return std::unexpected(LowerError{.message = "resample requires a select clause"});
         }
@@ -4253,6 +4257,11 @@ class Lowerer {
                 }
                 update.value()->set_guard(std::move(guard.value()));
             }
+            if (state.window && state.window->rows.has_value()) {
+                if (auto error = window_over_rows(**update, *state.window->rows)) {
+                    return std::unexpected(std::move(*error));
+                }
+            }
             update.value()->add_child(std::move(node));
             node = std::move(update.value());
         }
@@ -4264,32 +4273,38 @@ class Lowerer {
             node = lower_order(*state.order, std::move(node));
         }
 
-        if (state.window) {
+        if (window_select) {
+            // The rolling computation is an Update (reusing `by` for the
+            // per-group window).
+            const ExprPtr no_merge;
+            auto update = lower_update(state.by, expanded_select_fields, {}, no_merge);
+            if (!update.has_value()) {
+                return std::unexpected(update.error());
+            }
+            if (state.window->rows.has_value()) {
+                if (auto error = window_over_rows(**update, *state.window->rows)) {
+                    return std::unexpected(std::move(*error));
+                }
+            }
+            update.value()->add_child(std::move(node));
+            node = std::move(update.value());
+        }
+
+        // A window of rows is in the update's calls already.
+        if (state.window && !state.window->rows.has_value()) {
             auto duration = parse_duration(state.window->duration.text);
             if (!duration.has_value()) {
                 return std::unexpected(duration.error());
             }
             auto window_node = builder_.window(duration.value(), state.window->aligned);
-            if (window_select) {
-                // Build the rolling computation as an Update (reusing `by` for the
-                // per-group window), then project down to the index, keys, and
-                // listed fields.
-                const ExprPtr no_merge;
-                auto update = lower_update(state.by, expanded_select_fields, {}, no_merge);
-                if (!update.has_value()) {
-                    return std::unexpected(update.error());
-                }
-                update.value()->add_child(std::move(node));
-                window_node->add_child(std::move(update.value()));
-            } else {
-                window_node->add_child(std::move(node));
-            }
+            window_node->add_child(std::move(node));
             node = std::move(window_node);
-            if (window_select) {
-                auto project = builder_.project(std::move(window_columns));
-                project->add_child(std::move(node));
-                node = std::move(project);
-            }
+        }
+
+        if (window_select) {
+            auto project = builder_.project(std::move(window_columns));
+            project->add_child(std::move(node));
+            node = std::move(project);
         }
 
         if (state.resample) {
@@ -4718,6 +4733,76 @@ class Lowerer {
             }
             std::ranges::find(columns, field.alias, &ir::ColumnRef::name)->copy_of = source->name;
         }
+    }
+
+    /// `window <rows> rows` over `update`: every rolling call without a window
+    /// of its own gets one of `rows` rows, and the update is then as any other.
+    /// It needs no time index.
+    static auto window_over_rows(ir::UpdateNode& update, std::int64_t rows)
+        -> std::optional<LowerError> {
+        if (!update.tuple_fields().empty()) {
+            return LowerError{.message = "window: a window update does not support tuple fields"};
+        }
+        for (auto& field : update.mutable_fields()) {
+            if (auto error = window_calls_over_rows(field.expr, rows)) {
+                return error;
+            }
+        }
+        if (update.guard() != nullptr) {
+            ir::Expr guard = *update.guard();
+            if (auto error = window_calls_over_rows(guard, rows)) {
+                return error;
+            }
+            update.set_guard(std::move(guard));
+        }
+        return std::nullopt;
+    }
+
+    static auto window_calls_over_rows(ir::Expr& expr, std::int64_t rows)
+        -> std::optional<LowerError> {
+        const auto over = [rows](ir::ExprPtr& operand) -> std::optional<LowerError> {
+            return operand != nullptr ? window_calls_over_rows(*operand, rows) : std::nullopt;
+        };
+        return std::visit(
+            [&]<typename T>(T& node) -> std::optional<LowerError> {
+                if constexpr (std::is_same_v<T, ir::BinaryExpr> ||
+                              std::is_same_v<T, ir::CompareExpr> ||
+                              std::is_same_v<T, ir::LogicalExpr>) {
+                    if (auto error = over(node.left)) {
+                        return error;
+                    }
+                    return over(node.right);
+                } else if constexpr (std::is_same_v<T, ir::IsNullExpr>) {
+                    return over(node.operand);
+                } else if constexpr (std::is_same_v<T, ir::CallExpr>) {
+                    if (node.callee == "window_start" || node.callee == "window_end") {
+                        return LowerError{.message = node.callee +
+                                                     "() needs a window of time, as in "
+                                                     "`window 5m`; one of rows has no bounds"};
+                    }
+                    for (auto& arg : node.args) {
+                        if (auto error = over(arg)) {
+                            return error;
+                        }
+                    }
+                    for (auto& arg : node.named_args) {
+                        if (auto error = over(arg.value)) {
+                            return error;
+                        }
+                    }
+                    if (ir::is_rolling_func(node.callee) &&
+                        std::ranges::none_of(node.named_args, [](const ir::NamedArg& arg) {
+                            return arg.name == "__window_n" || arg.name == "__window_ns";
+                        })) {
+                        node.named_args.push_back(ir::NamedArg{
+                            .name = "__window_n",
+                            .value =
+                                ir::make_expr_ptr(ir::Expr{.node = ir::Literal{.value = rows}})});
+                    }
+                }
+                return std::nullopt;
+            },
+            expr.node);
     }
 
     /// What `window` + `select` keeps of the windowed update: the time index,

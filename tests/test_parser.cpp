@@ -1063,6 +1063,29 @@ TEST_CASE("Parse window clause") {
     REQUIRE(window.duration.text == "5m");
 }
 
+TEST_CASE("Parse a window of rows") {
+    const auto window_of = [](const char* source) {
+        auto result = parse(source);
+        REQUIRE(result.has_value());
+        const auto& block =
+            require_block(require_expr(std::get<ExprStmt>(result->statements.front()).expr));
+        return std::get<WindowClause>(block.clauses.front()).rows;
+    };
+    CHECK(window_of("t[window 20 rows, update { m = mean(rows) }];") == 20);
+    CHECK(window_of("t[window 1 row, update { m = mean(x) }];") == 1);
+    CHECK_FALSE(window_of("t[window 5m, update { m = mean(x) }];").has_value());
+
+    const auto error_of = [](const char* source) {
+        auto result = parse(source);
+        REQUIRE_FALSE(result.has_value());
+        return result.error().message;
+    };
+    CHECK(error_of("t[window 20, update { m = mean(x) }];").contains("expected 'rows'"));
+    CHECK(error_of("t[window 0 rows, update { m = mean(x) }];").contains("at least 1 row"));
+    CHECK(error_of("t[window 20 rows aligned, update { m = mean(x) }];")
+              .contains("'aligned' needs a window of time"));
+}
+
 TEST_CASE("Parse error for missing semicolon") {
     const char* source = "let x = 1";
     auto result = parse(source);

@@ -2468,11 +2468,15 @@ class Parser {
             return ByClause{.keys = std::move(keys), .is_braced = false};
         }
         if (match(TokenKind::KeywordWindow)) {
+            if (match(TokenKind::IntLiteral)) {
+                return parse_row_window();
+            }
             if (!consume(TokenKind::DurationLiteral, "expected duration literal after 'window'")) {
                 return std::nullopt;
             }
             DurationLiteral duration{.text = std::string(previous().lexeme)};
-            return WindowClause{.duration = std::move(duration), .aligned = match_aligned()};
+            return WindowClause{
+                .duration = std::move(duration), .rows = std::nullopt, .aligned = match_aligned()};
         }
         if (match(TokenKind::KeywordResample)) {
             if (!consume(TokenKind::DurationLiteral,
@@ -3352,6 +3356,29 @@ class Parser {
         }
         advance();
         return true;
+    }
+
+    // `20 rows`, after `window` and its number. `rows` is matched as `aligned`
+    // is, so it stays usable as a column name.
+    auto parse_row_window() -> std::optional<Clause> {
+        const Token number = previous();
+        const auto rows = parse_int(number.lexeme);
+        if (!check(TokenKind::Identifier) || (peek().lexeme != "rows" && peek().lexeme != "row")) {
+            error_ =
+                make_error(peek(), "expected 'rows' after 'window " + std::string(number.lexeme) +
+                                       "' (a window of time has a unit, as in 'window 5m')");
+            return std::nullopt;
+        }
+        advance();
+        if (!rows.has_value() || *rows <= 0) {
+            error_ = make_error(number, "a window needs at least 1 row");
+            return std::nullopt;
+        }
+        if (check(TokenKind::Identifier) && peek().lexeme == "aligned") {
+            error_ = make_error(peek(), "'aligned' needs a window of time, as in 'window 5m'");
+            return std::nullopt;
+        }
+        return WindowClause{.duration = {}, .rows = rows};
     }
 
     // Optional `aligned` modifier after a `window`/`resample` duration. Matched

@@ -282,7 +282,8 @@ struct ByClause {
 };
 
 struct WindowClause {
-    DurationLiteral duration;
+    DurationLiteral duration;                         ///< `window 5m`; not set where `rows` is
+    std::optional<std::int64_t> rows = std::nullopt;  ///< `window 20 rows`
     bool aligned = false;  ///< `aligned` modifier: reset rolling windows on the epoch grid
 };
 

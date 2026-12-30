@@ -1616,7 +1616,7 @@ order_key       = col_name [ "asc" | "desc" | "asc_nulls_first" | "desc_nulls_fi
 by_clause       = "by" col_name
                 | "by" "{" field { "," field } [ "," ] "}" ;
 
-window_clause   = "window" DURATION_LIT [ "aligned" ] ;
+window_clause   = "window" ( DURATION_LIT [ "aligned" ] | INT_LIT ( "rows" | "row" ) ) ;
 resample_clause = "resample" DURATION_LIT [ "aligned" ] ;
 
 melt_clause     = "melt" plain_fields ;
@@ -1799,7 +1799,7 @@ Within a single block:
 | C9 | At most **one** `by` clause. |
 | C10 | At most **one** `window` clause. |
 | C11 | `by` requires `select`, `update`, `head`, `tail`, `resample`, or `dcast`. |
-| C12 | `window` requires the operand to be a `TimeFrame`. |
+| C12 | `window` with a duration requires the operand to be a `TimeFrame`. `window N rows` does not. |
 | C13 | At most **one** `rename` clause. |
 | C14 | `rename` is mutually compatible with `filter`, `select`, `update`, `distinct`, `order`, `head`, `tail`, and `by`. |
 | C15 | At most **one** `melt` clause. |
@@ -2430,10 +2430,10 @@ Rules:
 - `tail` is applied after other clauses in the block have produced their
   result table.
 
-**`window <duration>`**
+**`window <duration>`** and **`window <n> rows`**
 
-Specifies a time-based window for rolling computations. Only valid when the
-operand is a `TimeFrame`. See Section 8.
+Specifies the window of rolling computations, in time or in rows. A window of
+time is only valid when the operand is a `TimeFrame`. See Section 9.3.
 
 **`melt { id_cols }`**
 
@@ -4025,9 +4025,24 @@ tf[select { open  = first(price), high = max(price),
 on that grid, so it has no additional effect there. Empty grid buckets (no
 ticks) simply produce no rows — there is no gap-filling.
 
-**Constraint.** `window` requires a `TimeFrame` (constraint C12) with
-nondecreasing time within each window partition (Section 9.5). Using `window`
-on a `DataFrame` is a compile-time error.
+**Constraint.** `window` with a duration requires a `TimeFrame` (constraint C12)
+with nondecreasing time within each window partition (Section 9.5). Using it on a
+`DataFrame` is an error.
+
+**Rows.** `window N rows` measures the window in rows: the row itself and the
+`N - 1` before it, or as many as there are, in the order of the table (after
+`order` or `index` in the same block). With `by` it counts within the group. It
+needs no time index and works on a `DataFrame`:
+
+```
+df[window 20 rows, update { m20 = mean(price), hi20 = max(price) }, by symbol]
+```
+
+It is the same as giving every rolling call in the clause the per-call window `N`
+(Section 9.4). A call with a window of its own keeps that one. `N` is an integer
+literal of at least 1, and `row` may be written for `rows`; neither word is
+reserved. The clause goes with `update`, guarded or not, or `select`. `aligned`,
+`window_start()` and `window_end()` are about time, and are errors here.
 
 ### 9.4 Temporal Functions
 
@@ -4098,7 +4113,7 @@ bounds of the window a row belongs to (as `Timestamp`, or `Date` for a Date time
 index) — derived from the row's timestamp and the clause duration, not from where
 data actually falls. For an `aligned` window they are the boundaries of
 the bucket; for a trailing window they are `t - dur` and
-`t`. Both require an enclosing `window` clause. With `aligned`, `window_start()`
+`t`. Both require an enclosing `window` clause with a duration. With `aligned`, `window_start()`
 is the canonical bar label — the same timestamp the finished `resample` bar
 carries:
 
@@ -4118,7 +4133,7 @@ tf[select { open  = first(price), high = max(price),
             low   = min(price),  close = last(price) }, by symbol, window 10ms]
 ```
 
-With `select`, the result keeps only the time index, group keys, and listed
+With `select`, the result keeps only the time index (if any), group keys, and listed
 fields (row-preserving — one row per input tick, each computed over its trailing
 window). With `update`, the fields are unioned onto the input as usual. For
 fixed, non-overlapping bars (one row per bucket) use `resample` instead.

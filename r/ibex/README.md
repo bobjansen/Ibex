@@ -196,7 +196,8 @@ rolling <- ibex_tbl(ticks) |>
 ```
 
 `?rolling_mean` lists the rolling functions. `window_start()` and `window_end()`
-give the bounds of each window. `window()` does not combine with `summarise()`.
+give the bounds of each window. `window("20 rows")` counts rows instead, and needs
+no time column. `window()` does not combine with `summarise()`.
 
 ## Running Ibex source
 

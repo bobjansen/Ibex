@@ -349,7 +349,10 @@ auto solve_spd(const std::vector<std::vector<double>>& a, const std::vector<doub
             sum += l[j][k] * l[j][k];
         }
         const double diag = a[j][j] - sum;
-        if (diag <= 0.0) {
+        // What is left of a column once the ones before it are taken out. Rounding
+        // leaves a little of a constant or repeated column, and dividing by that
+        // gives an estimate made of nothing else.
+        if (!(diag > a[j][j] * 1e-13)) {
             return std::unexpected(
                 "model: design matrix is rank-deficient (not positive definite)");
         }

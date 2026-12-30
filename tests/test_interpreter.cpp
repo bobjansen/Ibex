@@ -18704,7 +18704,7 @@ TEST_CASE("model: OLS with filter", "[model]") {
 TEST_CASE("model: OLS dot notation (all predictors)", "[model]") {
     runtime::Table t;
     t.add_column("x1", Column<double>{1.0, 2.0, 3.0, 4.0, 5.0});
-    t.add_column("x2", Column<double>{5.0, 4.0, 3.0, 2.0, 1.0});
+    t.add_column("x2", Column<double>{5.0, 4.0, 3.0, 1.0, 1.0});
     t.add_column("y", Column<double>{6.0, 6.0, 6.0, 6.0, 6.0});
 
     runtime::TableRegistry registry;
@@ -19285,6 +19285,21 @@ TEST_CASE("model: error on rank-deficient design matrix", "[model]") {
     auto result = runtime::interpret(*ir, registry);
     REQUIRE_FALSE(result.has_value());
     REQUIRE(result.error().find("rank-deficient") != std::string::npos);
+}
+
+TEST_CASE("model: a constant predictor has no slope, whatever its value", "[model]") {
+    for (const double value : {0.1, 0.3, 2.7, 1234.567}) {
+        CAPTURE(value);
+        runtime::Table t;
+        t.add_column("x", Column<double>(std::vector<double>(7, value)));
+        t.add_column("y", Column<double>{1.0, 2.0, 1.5, 3.0, 2.0, 5.0, 1.0});
+        runtime::TableRegistry registry;
+        registry.emplace("t", t);
+        auto ir = require_ir("t[model { y ~ x }];");
+        auto result = runtime::interpret(*ir, registry);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().contains("rank-deficient"));
+    }
 }
 
 TEST_CASE("model: WLS requires weights parameter", "[model]") {

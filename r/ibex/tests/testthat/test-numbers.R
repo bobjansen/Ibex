@@ -106,3 +106,25 @@ test_that("the median of no values is NA", {
     lazy <- dplyr::filter(ibex_tbl(numbers), is.na(i))
     expect_false(is.nan(dplyr::collect(dplyr::summarise(lazy, a = median(i, na.rm = TRUE)))$a))
 })
+
+test_that("`&`, `|` and `!` take numbers as R does", {
+    input <- tidyr::expand_grid(x = c(0, 1, -0.5, NA, NaN), i = c(0L, 2L, NA), flag = c(TRUE, FALSE, NA))
+    input$s <- "a"
+    input$d <- as.Date("2026-01-01")
+    table <- ibex_tbl(input, fallback = "error")
+    none <- 0
+    calls <- rlang::exprs(x | i, x & i, x & flag, flag | i, !x, !i, !(x | i), !x & !i, xor(x, i), x | 0, x & 2L,
+                          i & none, !none, x | NA, (x + 1) & i, !(x > 0) | i, is.na(x) | x, !is.na(x) & i)
+    for (call in calls) {
+        info <- rlang::expr_text(call)
+        expect_identical(dplyr::collect(dplyr::mutate(table, a = !!call))$a, dplyr::mutate(input, a = !!call)$a,
+                         info = info)
+        expect_equal(nrow(dplyr::collect(dplyr::filter(table, !!call))), nrow(dplyr::filter(input, !!call)),
+                     info = info)
+    }
+    grouped <- function(t) dplyr::summarise(t, a = sum(x | i, na.rm = TRUE), b = sum(i, na.rm = TRUE) | 0, .by = flag)
+    expect_equal(as.data.frame(dplyr::collect(grouped(table))), as.data.frame(grouped(input)))
+    for (call in rlang::exprs(s | flag, d & flag, !s)) {
+        expect_error(dplyr::mutate(table, a = !!call), "logical operators", class = "ibex_translation_error")
+    }
+})

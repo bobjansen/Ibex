@@ -342,32 +342,13 @@ void poison_source_rows(ColumnEntry& entry, const std::map<PoisonRow, PanicSiteI
     poison_rows(entry, set);
 }
 
-/// The columns a `window` clause's update outputs: without the row ids, and
-/// with `select` only the time index, the keys and the fields.
-auto window_output(const Table& windowed, const ir::WindowNode& window,
-                   const ir::UpdateNode& update) -> std::expected<Table, std::string> {
+/// The columns a `window` clause's update outputs: all but the row ids.
+auto window_output(const Table& windowed) -> std::expected<Table, std::string> {
     std::vector<ir::ColumnRef> keep;
-    robin_hood::unordered_set<std::string> seen;
-    const auto keep_col = [&](const std::string& name) {
-        if (seen.insert(name).second) {
-            keep.push_back(ir::ColumnRef{.name = name});
-        }
-    };
-    if (window.select_only()) {
-        if (windowed.time_index().has_value()) {
-            keep_col(*windowed.time_index());
-        }
-        for (const auto& key : update.group_by()) {
-            keep_col(key.name);
-        }
-        for (const auto& field : update.fields()) {
-            keep_col(field.alias);
-        }
-    } else {
-        for (const auto& entry : windowed.columns) {
-            if (entry.name != kSourceRow) {
-                keep_col(entry.name);
-            }
+    keep.reserve(windowed.columns.size());
+    for (const auto& entry : windowed.columns) {
+        if (entry.name != kSourceRow) {
+            keep.push_back(ir::ColumnRef{.name = entry.name});
         }
     }
     return project_table(windowed, keep);
@@ -411,7 +392,7 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
         if (!windowed.has_value()) {
             return windowed;
         }
-        return window_output(*windowed, window, update);
+        return window_output(*windowed);
     }
     {
         Column<std::int64_t> ids;
@@ -510,7 +491,7 @@ auto run_window_pass(const Table& source, const ir::WindowNode& window,
         poison_source_rows(out, poisoned, out_row);
     }
 
-    return window_output(*windowed, window, update);
+    return window_output(*windowed);
 }
 
 }  // namespace
@@ -652,7 +633,7 @@ auto window_update_carrying_poison(const Table& source, const ir::WindowNode& wi
     if (!ordered) {
         return ordered;
     }
-    auto shown = window_output(*ordered, window, update);
+    auto shown = window_output(*ordered);
     if (!shown) {
         return shown;
     }

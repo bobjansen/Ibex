@@ -383,8 +383,7 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
             return;
         }
 
-        // The update below adds what its fields read. `window` + `select` keeps
-        // only those fields, the keys and the time index.
+        // The update below adds what its fields read.
         case NodeKind::Window: {
             const auto& window = node_cast<WindowNode>(node);
             if (window.children().size() != 1 || window.children().front() == nullptr ||
@@ -393,13 +392,6 @@ void visit(const Node& node, const ColumnDemand& need, DemandSink& out) {
                 return;
             }
             ColumnDemand below = need;
-            if (window.select_only()) {
-                below = ColumnDemand{};
-                for (const auto& field :
-                     node_cast<UpdateNode>(*window.children().front()).fields()) {
-                    below.add(field.alias);
-                }
-            }
             below.time_index = true;
             visit_children(node, below, out);
             return;

@@ -1133,10 +1133,10 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
             }
             const auto source = emit_node(require_single_child(upd, "UpdateNode (window payload)"));
             auto var = fresh_var();
-            // The common `window + update` keeps its short form; the `select`,
-            // `aligned` and guarded forms take the full one.
+            // The common form is short; the `aligned` and guarded forms take the
+            // full one.
             const bool guarded = upd.guard() != nullptr;
-            const bool full = guarded || win.select_only() || win.aligned();
+            const bool full = guarded || win.aligned();
             *out_ << "    auto " << var << " = ibex::ops::"
                   << (guarded ? "guarded_window_update"
                       : full  ? "window_update"
@@ -1165,8 +1165,7 @@ auto Emitter::emit_node(const ir::Node& node) -> std::string {
                 *out_ << ",\n        " << emit_expr(*upd.guard());
             }
             if (full) {
-                *out_ << ", " << (win.select_only() ? "true" : "false") << ", "
-                      << (win.aligned() ? "true" : "false");
+                *out_ << ", " << (win.aligned() ? "true" : "false");
             }
             if (win.carry_poison()) {
                 *out_ << ", true";

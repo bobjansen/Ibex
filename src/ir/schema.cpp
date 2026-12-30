@@ -566,10 +566,16 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
     std::vector<SchemaField> out;
     out.reserve(columns.size());
     bool open = false;
+    const bool marker_first =
+        input.time_index().has_value() && !columns.empty() && columns.front().name.empty();
     for (const auto& ref : columns) {
         if (ref.name.empty()) {
             // Internal Project marker: retain the runtime time index. When the
-            // input does not name one, the output has a column this cannot.
+            // input does not name one, the output has a column this cannot,
+            // and of an input not known at all, one a query may well name.
+            if (!input.is_known()) {
+                return SchemaInfo::unknown();
+            }
             const auto* index =
                 input.time_index().has_value() ? input.find(*input.time_index()) : nullptr;
             if (index != nullptr) {
@@ -578,6 +584,9 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
                 open = true;
             }
             continue;
+        }
+        if (marker_first && ref.name == *input.time_index()) {
+            continue;  // the marker before it put it out
         }
         // A projection moves a column, so every proof about its values -- type
         // and nullability alike -- moves with it.
@@ -1222,31 +1231,7 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
         // one operand can repeat across them. Window's row multiplicity is not
         // modelled here.
         case NodeKind::Window: {
-            const auto& win = node_cast<WindowNode>(node);
-            SchemaInfo child = without_unique_keys(child_schema(node, sources));
-            if (!win.select_only() || !child.is_known()) {
-                return child;
-            }
-            // `window` + `select`: the child Update computes S ∪ fields; the
-            // result keeps only [time index, group keys, listed fields].
-            const auto& update = node_cast<UpdateNode>(*node.children().front());
-            std::vector<ColumnRef> keep;
-            robin_hood::unordered_set<std::string> seen;
-            const auto keep_col = [&](const std::string& name) {
-                if (seen.insert(name).second) {
-                    keep.push_back(ColumnRef{.name = name});
-                }
-            };
-            if (child.time_index().has_value()) {
-                keep_col(*child.time_index());
-            }
-            for (const auto& key : update.group_by()) {
-                keep_col(key.name);
-            }
-            for (const auto& field : update.fields()) {
-                keep_col(field.alias);
-            }
-            return project_schema(keep, child);
+            return without_unique_keys(child_schema(node, sources));
         }
         case NodeKind::Rbind: {
             // The operands share child[0]'s column set, so its names and types

@@ -1,0 +1,7 @@
+// `window` with `select` keeps the time index, the keys and the listed fields,
+// also when the update below it runs over the same groups and joins it.
+let t = Table { ts = [1, 2, 3, 4], g = ["b", "a", "b", "a"], x = [1.0, 2.0, 3.0, 4.0] };
+let f = as_timeframe(t, "ts");
+
+f[update { before = lag(x, 1, default = null) }, by g]
+ [window 3ns, select { x, ts, m = sum(x) }, by g];

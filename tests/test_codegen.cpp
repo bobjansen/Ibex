@@ -634,31 +634,27 @@ TEST_CASE("emitter: window node - tuple fields are still rejected", "[codegen]")
     REQUIRE_THROWS_WITH(emit_to_string(*win), Catch::Matchers::ContainsSubstring("tuple fields"));
 }
 
-TEST_CASE("emitter: window + select and aligned windows take the full form", "[codegen]") {
+TEST_CASE("emitter: an aligned window takes the full form", "[codegen]") {
     ir::Builder b;
     constexpr std::int64_t ns = 2LL * 1'000'000'000LL;
-    const auto make = [&](bool select_only, bool aligned) {
+    const auto make = [&](bool aligned) {
         auto price_arg = ir::make_expr_ptr(ir::Expr{ir::ColumnRef{.name = "price"}});
         auto upd = b.update(
             {ir::FieldSpec{.alias = "m",
                            .expr = ir::Expr{ir::CallExpr{
                                .callee = "rolling_mean", .args = {price_arg}, .named_args = {}}}}});
         upd->add_child(make_source(b, "ticks.csv"));
-        auto win = b.window(ir::Duration(ns), select_only, aligned);
+        auto win = b.window(ir::Duration(ns), aligned);
         win->add_child(std::move(upd));
         return win;
     };
 
-    const auto select_form = emit_to_string(*make(/*select_only=*/true, /*aligned=*/false));
-    CHECK(contains(select_form, "ibex::ops::window_update("));
-    CHECK(contains(select_form, "}, true, false);"));
-
-    const auto aligned_form = emit_to_string(*make(false, true));
+    const auto aligned_form = emit_to_string(*make(true));
     CHECK(contains(aligned_form, "ibex::ops::window_update("));
-    CHECK(contains(aligned_form, "}, false, true);"));
+    CHECK(contains(aligned_form, "}, true);"));
 
     // The plain `window + update` keeps its short form.
-    const auto plain = emit_to_string(*make(false, false));
+    const auto plain = emit_to_string(*make(false));
     CHECK(contains(plain, "ibex::ops::windowed_update("));
     CHECK_FALSE(contains(plain, "window_update("));
 }

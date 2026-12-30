@@ -101,7 +101,6 @@ auto clone_node_shallow(const Node& node, std::uint64_t& next) -> NodePtr {
             // What it computes is in the update below it.
             const auto& window = node_cast<WindowNode>(node);
             auto clone = std::make_unique<WindowNode>(id, window.duration());
-            clone->set_select_only(window.select_only());
             clone->set_aligned(window.aligned());
             return clone;
         }

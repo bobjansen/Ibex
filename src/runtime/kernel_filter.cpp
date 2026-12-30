@@ -377,6 +377,9 @@ auto project_chunk(const Chunk& input, const std::vector<ir::ColumnRef>& columns
             }
             continue;
         }
+        if (std::ranges::find(map, column.name, &MappedChunkColumn::name) != map.end()) {
+            continue;  // the time index, which the marker before it put out
+        }
         const auto position = view.find_column(column.name);
         if (!position.has_value() && ir::is_optional_hidden_column(column.name)) {
             continue;

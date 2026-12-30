@@ -403,21 +403,18 @@ void forward_cli_args(int argc, char** argv);  // NOLINT(misc-const-correctness)
                                    const std::vector<std::string>& group_by = {},
                                    bool carry_poison = false) -> runtime::Table;
 
-/// A `window` clause with its `select` form (rolling aggregates projected to the
-/// time index, keys and the fields) and `aligned` grid windows. `windowed_update`
-/// above is the common `window + update`.
+/// `windowed_update` with the choice of `aligned` grid windows.
 [[nodiscard]] auto window_update(const runtime::Table& t, ir::Duration duration,
                                  const std::vector<ir::FieldSpec>& fields,
-                                 const std::vector<std::string>& group_by, bool select_only,
-                                 bool aligned, bool carry_poison = false) -> runtime::Table;
+                                 const std::vector<std::string>& group_by, bool aligned,
+                                 bool carry_poison = false) -> runtime::Table;
 
 /// `window ..., where <guard> update { ... }`: `window_update` whose update
 /// applies only to the rows where `guard` is true (SPEC.md 5.3).
 [[nodiscard]] auto guarded_window_update(const runtime::Table& t, ir::Duration duration,
                                          const std::vector<ir::FieldSpec>& fields,
                                          const std::vector<std::string>& group_by, ir::Expr guard,
-                                         bool select_only, bool aligned, bool carry_poison = false)
-    -> runtime::Table;
+                                         bool aligned, bool carry_poison = false) -> runtime::Table;
 
 [[nodiscard]] auto melt(const runtime::Table& t, const std::vector<std::string>& id_cols,
                         const std::vector<std::string>& measure_cols) -> runtime::Table;

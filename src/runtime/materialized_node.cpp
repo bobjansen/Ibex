@@ -688,35 +688,7 @@ auto run_materialized_node(const ir::Node& node, const TableRegistry& registry,
                     std::move(source.value()), update_node.fields(), win.duration(),
                     update_node.group_by(), scalars, externs, exec, win.aligned(), *scope);
             }
-            if (!windowed.has_value() || !win.select_only()) {
-                return windowed;
-            }
-            // `window` + `select`: keep only the time index, group keys, and the
-            // listed fields (row-preserving). The time index leads so the result
-            // stays a TimeFrame; a set dedupes fields that name a key or the index.
-            std::vector<ir::ColumnRef> keep;
-            robin_hood::unordered_set<std::string> seen;
-            const auto keep_col = [&](const std::string& name) {
-                if (seen.insert(name).second) {
-                    keep.push_back(ir::ColumnRef{.name = name});
-                }
-            };
-            if (windowed->time_index().has_value()) {
-                keep_col(*windowed->time_index());
-            }
-            for (const auto& key : update_node.group_by()) {
-                keep_col(key.name);
-            }
-            for (const auto& field : update_node.fields()) {
-                keep_col(field.alias);
-            }
-            // A grouped window leaves the rows group-major, and `project_table`
-            // preserves that: it derives its metadata with `RowTransform::
-            // Preserve`, which carries `grouped_by` through and drops the
-            // ordering only if the projection removes one of its keys, and
-            // `normalize_time_index` leaves a group-major ordering alone rather
-            // than rewriting it to the (false) "time index ascending".
-            return project_table(windowed.value(), keep);
+            return windowed;
         }
         case ir::NodeKind::Index: {
             auto child =

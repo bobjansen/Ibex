@@ -47,12 +47,38 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-18 cmake ninja-build libcurl4-openssl-dev libuv1-dev
-          Rscript --vanilla -e 'install.packages(c("remotes", "nanoarrow", "data.table", "rlang", "tibble", "tidyselect", "vctrs", "testthat", "lubridate", "stringr", "tidyr"), repos = "https://cloud.r-project.org")'
+          # Not from cloud.r-project.org: it redirects some packages to an address
+          # that does not exist, and its cache holds on to that for half an hour.
+          # R only warns when a download fails, so ask again for what is missing, and
+          # stop here if it stays so.
+          cat > "$RUNNER_TEMP/install.R" <<'EOF'
+          repos <- "https://packagemanager.posit.co/cran/latest"
+          retry <- function(what, done, install) {
+              for (pause in c(0, 15, 60, 120)) {
+                  Sys.sleep(pause)
+                  try(install())
+                  if (done()) return(invisible())
+              }
+              stop("could not install ", what, call. = FALSE)
+          }
+          wanted <- c("remotes", "nanoarrow", "data.table", "rlang", "tibble", "tidyselect",
+                      "vctrs", "testthat", "lubridate", "stringr", "tidyr")
+          missing_packages <- function() wanted[!wanted %in% rownames(installed.packages())]
+          retry("the R packages", function() length(missing_packages()) == 0L,
+                function() install.packages(missing_packages(), repos = repos))
+          install_version <- function(package, version) {
+              retry(paste(package, version),
+                    function() package %in% rownames(installed.packages()) &&
+                        packageVersion(package) == version,
+                    function() remotes::install_version(package, version = version,
+                                                        upgrade = "never", repos = repos))
+          }
+          dplyr <- commandArgs(trailingOnly = TRUE)[[1L]]
           # vctrs 0.7 made vec_is_vector() defunct. dplyr 1.1.0 still calls it.
-          if [ "${{ matrix.dplyr }}" = "1.1.0" ]; then
-            Rscript --vanilla -e 'remotes::install_version("vctrs", version = "0.6.5", upgrade = "never", repos = "https://cloud.r-project.org")'
-          fi
-          Rscript --vanilla -e 'remotes::install_version("dplyr", version = "${{ matrix.dplyr }}", upgrade = "never", repos = "https://cloud.r-project.org")'
+          if (dplyr == "1.1.0") install_version("vctrs", "0.6.5")
+          install_version("dplyr", dplyr)
+          EOF
+          Rscript --vanilla "$RUNNER_TEMP/install.R" "${{ matrix.dplyr }}"
 
       - name: Build Ibex libraries for ibex
         run: |

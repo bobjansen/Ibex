@@ -133,10 +133,9 @@ ibex_translate_number <- function(identity, expr, quo_env, x, context, state, in
     }
     if (fn == "xor") {
         args <- arguments(function(x, y) NULL)
-        values <- lapply(list(args$x, args$y), function(arg) ibex_adapt_na(translate(arg), "Bool", state, expr))
-        if (!all(vapply(values, function(value) value$type == "Bool", logical(1)))) {
-            ibex_unsupported("Native xor() requires logical values.", expr)
-        }
+        values <- lapply(list(args$x, args$y), function(arg) {
+            ibex_logical_operand(ibex_adapt_na(translate(arg), "Bool", state, expr), state, expr)
+        })
         return(ibex_result_of(values, ibex_fragment("(", values[[1L]]$code, " != ", values[[2L]]$code, ")"), "Bool"))
     }
     if (fn %in% c("is.finite", "is.infinite")) {

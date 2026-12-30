@@ -2031,6 +2031,17 @@ ibex_is_difference <- function(expr) {
     rlang::is_call(expr, "-", n = 2)
 }
 
+# An operand of `&`, `|` or `!`. To R a number other than 0 is TRUE, and NaN is NA.
+ibex_logical_operand <- function(value, state, expr) {
+    if (value$type %in% c("Bool", "Unknown")) return(value)
+    if (!value$type %in% c("Int64", "Float64")) {
+        ibex_unsupported(paste0("Native logical operators do not take ", value$type, " values."), expr)
+    }
+    constant <- ibex_captured(value, state)
+    if (!is.null(constant)) return(ibex_capture_scalar(state, as.logical(constant), expr))
+    ibex_translate_cast("as.logical", value, state, expr)
+}
+
 ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggregate = FALSE) {
     if (rlang::is_quosure(expr)) {
         return(ibex_translate_expr(rlang::quo_get_expr(expr), rlang::quo_get_env(expr),
@@ -2164,6 +2175,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             compared_extrema <- ibex_compare_extrema(left, right, operator)
             if (!is.null(compared_extrema)) return(compared_extrema)
         }
+        if (operator %in% c("&", "|")) {
+            left <- ibex_logical_operand(left, state, expr)
+            right <- ibex_logical_operand(right, state, expr)
+        }
         dates <- character()
         arithmetic <- operator %in% c("+", "-", "*", "/", "%%", "%/%")
         # In arithmetic a logical counts, and dates and times move by a count.
@@ -2243,6 +2258,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     if (identical(operator, "!")) {
         if (length(expr) != 2L) ibex_unsupported("`!` has unsupported arity.", expr)
         value <- ibex_translate_expr(expr[[2]], quo_env, x, context, state, inside_aggregate)
+        value <- ibex_logical_operand(value, state, expr)
         value$code <- value$negated_code %||% ibex_fragment("(!", value$code, ")")
         value$negated_code <- NULL
         value$type <- "Bool"

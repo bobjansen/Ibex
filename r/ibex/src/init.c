@@ -18,6 +18,8 @@ SEXP ibex_c_session_eval_file(SEXP session_sexp, SEXP path_sexp, SEXP tables_sex
                               SEXP scalars_sexp);
 SEXP ibex_c_session_table_info(SEXP session_sexp, SEXP name_sexp);
 SEXP ibex_c_session_table_generation(SEXP session_sexp, SEXP name_sexp);
+SEXP ibex_c_session_attach_columns(SEXP session_sexp, SEXP source_sexp, SEXP added_sexp,
+                                   SEXP target_sexp);
 SEXP ibex_c_session_erase(SEXP session_sexp, SEXP name_sexp);
 SEXP ibex_c_session_join_repeats(SEXP session_sexp, SEXP name_sexp, SEXP left_sexp, SEXP right_sexp,
                                  SEXP both_sexp, SEXP rows_sexp);
@@ -37,6 +39,7 @@ static const R_CallMethodDef call_methods[] = {
     {"ibex_c_reset_session", (DL_FUNC)&ibex_c_reset_session, 1},
     {"ibex_c_session_eval_file", (DL_FUNC)&ibex_c_session_eval_file, 4},
     {"ibex_c_session_eval_ibex", (DL_FUNC)&ibex_c_session_eval_ibex, 4},
+    {"ibex_c_session_attach_columns", (DL_FUNC)&ibex_c_session_attach_columns, 4},
     {"ibex_c_session_erase", (DL_FUNC)&ibex_c_session_erase, 2},
     {"ibex_c_session_join_repeats", (DL_FUNC)&ibex_c_session_join_repeats, 6},
     {"ibex_c_session_join_broken_promise", (DL_FUNC)&ibex_c_session_join_broken_promise, 5},

@@ -1558,6 +1558,63 @@ extern "C" SEXP ibex_c_session_table_generation(SEXP session_sexp, SEXP name_sex
     return Rf_ScalarReal(static_cast<double>((*session)->generation));
 }
 
+namespace {
+
+/// The table bound to `source` with the columns of `added`, under the name
+/// `target`. The columns of `source` are shared, not copied.
+auto attach_columns(RSession& session, const std::string& source, SEXP added_sexp,
+                    const std::string& target) -> std::expected<void, std::string> {
+    auto table = session.repl->table_binding(source);
+    if (!table.has_value()) {
+        return std::unexpected(table.error());
+    }
+    auto added = build_runtime_table_from_r(added_sexp);
+    if (!added.has_value()) {
+        return std::unexpected(added.error());
+    }
+    if (added->rows() != table->rows()) {
+        return std::unexpected("the columns to attach have another number of rows");
+    }
+    bool replaced = false;
+    for (const auto& entry : added->columns) {
+        if (table->time_index() == entry.name) {
+            return std::unexpected("cannot replace the time index '" + entry.name + "'");
+        }
+        replaced = replaced || table->index.contains(entry.name);
+        table->add_column_from(entry.name, entry);
+    }
+    if (replaced && !table->time_index().has_value()) {
+        // The rows may no longer be in the order the table claims.
+        table->set_properties(ibex::runtime::TableProperties::none());
+    }
+    const std::string input = target + "_input";
+    ibex::runtime::TableRegistry tables;
+    tables.insert_or_assign(input, std::move(*table));
+    auto evaluated = run_in_session(session, "let " + target + " = collect(" + input + ");",
+                                    std::move(tables), {});
+    if (!evaluated.has_value()) {
+        return std::unexpected(evaluated.error());
+    }
+    return {};
+}
+
+}  // namespace
+
+extern "C" SEXP ibex_c_session_attach_columns(SEXP session_sexp, SEXP source_sexp, SEXP added_sexp,
+                                              SEXP target_sexp) {
+    auto session = session_from_sexp(session_sexp);
+    auto source = scalar_string(source_sexp, "'source'");
+    auto target = scalar_string(target_sexp, "'target'");
+    if (!session.has_value() || !source.has_value() || !target.has_value()) {
+        Rf_error("invalid arguments to ibex_c_session_attach_columns");
+    }
+    const auto attached = attach_columns(**session, *source, added_sexp, *target);
+    if (!attached.has_value()) {
+        Rf_error("%s", attached.error().c_str());
+    }
+    return R_NilValue;
+}
+
 extern "C" SEXP ibex_c_session_erase(SEXP session_sexp, SEXP name_sexp) {
     auto session = session_from_sexp(session_sexp);
     auto name = scalar_string(name_sexp, "'name'");

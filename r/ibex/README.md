@@ -107,8 +107,26 @@ and where answers can differ from dplyr's. In R, find it with
 | `"warn"` (default) | Collects the plan so far, warns, and continues in dplyr |
 | `"collect"` | The same without the warning |
 | `"error"` | Stops |
+| `"r"` | Runs that expression in R, and keeps the table in Ibex |
 
 After a fallback the result is an ordinary tibble, and later verbs run in dplyr.
+
+With `"r"` only the columns that the expression reads go to R, and its result goes
+back. The verbs that follow run in Ibex:
+
+```r
+fit <- function(y, x) coef(lm(y ~ x))[[2]]
+
+ibex_tbl(trades, fallback = "r") |>
+  mutate(ret = price / lag(price) - 1, .by = symbol) |>
+  summarise(slope = fit(ret, size), .by = symbol) |>
+  arrange(desc(slope)) |>
+  collect()
+```
+
+This holds for `mutate()`, `transmute()`, `filter()` and `summarise()`; other verbs
+warn and collect. R runs its part at once, on one thread, and the plan so far runs
+with it. So `select()` the columns you need first, above all from a wide file.
 
 Functions of your own run in Ibex too, if their body is something Ibex can run:
 

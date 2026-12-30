@@ -1,0 +1,16 @@
+// `window N rows`: rolling calls and aggregates over the last N rows, in frame
+// order, with and without a time index, groups, a guard, a computed argument,
+// a call with a window of its own, and a null.
+let t = Table { g = ["b", "a", "b", "a", "b", "a"], x = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0],
+                y = [3, null, 1, 7, 5, 2], ts = [10, 20, 30, 40, 50, 60] };
+
+let plain = t[window 3 rows, update { s = sum(x), hi = max(y, default = null),
+                                      n = rolling_count(), own = rolling_sum(x, 1),
+                                      e = rolling_ewma(x * 2.0, 0.5) + 1.0 }];
+let grouped = plain[window 2 rows, update { gs = sum(x), gf = first(x) }, by g];
+let guarded = grouped[window 2 rows, where sum(x) > 5.0 update { big = sum(x) }, by g];
+let framed = as_timeframe(guarded, "ts")
+    [window 2 rows, update { back = rolling_sum(x, 25ns), r = corr(x, s, default = null) }];
+
+framed[window 2 rows, select { x, s, n, hi, own, e, gs, gf, big, back, r, d = x - mean(x) },
+       by g, order { ts desc }];

@@ -49,6 +49,7 @@
         <tbody>
           <tr><td><code>df[select { x = sum(col) }, by key]</code></td><td>Standard aggregate usage.</td></tr>
           <tr><td><code>tf[window 5m, update { x = rolling_mean(price, default = null) }]</code></td><td>Typical rolling-window usage.</td></tr>
+          <tr><td><code>t[window 20 rows, update { x = mean(price, default = null) }, by symbol]</code></td><td>A window counted in rows: this one and the 19 before it in its group. Needs no time index.</td></tr>
           <tr><td><code>df[update { x = fill_forward(x) }]</code></td><td>Typical null-fill usage.</td></tr>
           <tr><td><code>df[map { y = effect(x) }]</code></td><td>Ordered row-wise scalar evaluation, including effectful extern calls.</td></tr>
           <tr><td><code>df as { price: Float64? }</code></td><td>Keep the price column and check its type. See <a href="./language.html#schema-ascription">schema ascription</a>.</td></tr>
@@ -141,7 +142,7 @@
     </article>
     <article class="card">
       <h3>Window and cumulative functions</h3>
-      <p>Rolling functions are usually used with <code>window</code> on a time-indexed table; cumulative functions also work in plain <code>update</code>/<code>select</code>. The rolling functions take <code>default =</code> as the aggregates do, for a window with no answer; <code>lag</code> and <code>lead</code> take it for the rows past the edge (<code>lag(px, 1, default = null)</code>).</p>
+      <p>Rolling functions are usually used with <code>window</code>: <code>window 5m</code> on a time-indexed table, or <code>window 20 rows</code> on any table; cumulative functions also work in plain <code>update</code>/<code>select</code>. The rolling functions take <code>default =</code> as the aggregates do, for a window with no answer; <code>lag</code> and <code>lead</code> take it for the rows past the edge (<code>lag(px, 1, default = null)</code>).</p>
       <table class="function-table">
         <tbody>
           <tr><td><code>rolling_count()</code></td><td>Row count in the active window.</td></tr>

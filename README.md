@@ -357,8 +357,8 @@ enriched[filter { dept_name is not null || salary > 80000 }]
 ### TimeFrame and rolling windows
 
 A `TimeFrame` is a `DataFrame` with a designated `Timestamp` index, always
-sorted in ascending order. Rolling window operations are **time-based** (not
-row-count based) and use duration literals:
+sorted in ascending order. Its rolling windows are **time-based** and use
+duration literals. A window counted in rows, `window 20 rows`, works on any table:
 
 ```
 import "csv";
@@ -368,6 +368,9 @@ let tf = as_timeframe(prices, timestamp);
 
 // 5-minute rolling mean
 tf[window 5m, update { ma5 = rolling_mean(price, default = null) }]
+
+// Mean of the last 20 rows of each symbol; no time index needed
+prices[window 20 rows, update { ma20 = mean(price, default = null) }, by symbol]
 
 // Lag / lead (positional shifts, no window clause needed)
 tf[update { prev_price = lag(price, 1, default = null) }]

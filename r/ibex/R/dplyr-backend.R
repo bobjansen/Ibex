@@ -2766,12 +2766,14 @@ as_timeframe.ibex_tbl <- function(.data, index) {
     out
 }
 
-#' Set the time window used by the next mutate
+#' Set the window used by the next mutate
 #'
-#' @param x A TimeFrame created with [as_timeframe()].
-#' @param duration An Ibex duration string such as `"5m"`.
+#' @param x An [ibex_tbl()]. A window of time needs a TimeFrame, made with
+#'   [as_timeframe()].
+#' @param duration An Ibex duration string such as `"5m"`, or a number of rows
+#'   such as `"20 rows"`: each row and those before it, in the order of the table.
 #' @param aligned Reset windows at the start of each bucket that [resample()]
-#'   makes of the same duration.
+#'   makes of the same duration. For a window of time only.
 #' @export
 window <- function(x, ...) UseMethod("window")
 
@@ -2779,10 +2781,12 @@ window <- function(x, ...) UseMethod("window")
 window.ibex_tbl <- function(x, duration, aligned = FALSE, ...) {
     ibex_assert_live(x)
     if (length(list(...))) rlang::abort("window() has no arguments beyond `duration` and `aligned`.")
-    ibex_require_timeframe(x, "window")
+    in_rows <- is.character(duration) && length(duration) == 1L && grepl("^[1-9][0-9]* rows?$", duration)
+    if (!in_rows) ibex_require_timeframe(x, "window")
     if (!is.null(x$pending_window)) rlang::abort("A window is already pending; follow it with mutate().")
     if (!is.logical(aligned) || length(aligned) != 1L || is.na(aligned)) rlang::abort("`aligned` must be TRUE or FALSE.")
-    x$pending_window <- list(duration = ibex_duration(duration), aligned = aligned)
+    if (in_rows && aligned) rlang::abort("`aligned` needs a window of time, such as \"5m\".")
+    x$pending_window <- list(duration = if (in_rows) duration else ibex_duration(duration), aligned = aligned)
     x
 }
 

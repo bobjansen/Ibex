@@ -1,0 +1,32 @@
+// Windows counted in rows: the last N rows of each group, up to this one.
+//
+// `window 5m` is a stretch of time and needs a time index. `window 3 rows`
+// counts rows in the order the table has, so any table will do.
+//
+//  Run:  ./build-release/tools/ibex examples/window_rows.ibex
+
+let closes = Table {
+    day = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+    symbol = ["A", "B", "A", "B", "A", "B", "A", "B", "A", "B"],
+    close = [10.0, 50.0, 11.0, 49.0, 13.0, 51.0, 12.0, 54.0, 15.0, 52.0],
+};
+
+// One window for every call in the clause; aggregates run over it too.
+closes[window 3 rows, update {
+    mean_3 = mean(close),
+    high_3 = max(close),
+    days = rolling_count()
+}, by symbol];
+
+// `select` keeps the group keys and what it lists. A call with a window of its
+// own uses that one.
+closes[window 3 rows, select {
+    day,
+    close,
+    from_mean = close - mean(close),
+    pair_mean = rolling_mean(close, 2)
+}, by symbol];
+
+// Leave out the rows whose window is not full yet.
+closes[window 3 rows, update { mean_3 = mean(close), days = rolling_count() }, by symbol]
+      [filter days == 3];

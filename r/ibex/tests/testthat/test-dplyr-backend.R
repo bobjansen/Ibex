@@ -204,6 +204,24 @@ test_that("summarise() does not read a column that an earlier field replaced", {
     expect_equal(dplyr::collect(share(ibex_tbl(input, fallback = "error"))), share(input))
 })
 
+test_that("window() counts rows", {
+    ticks <- data.frame(g = c("a", "b", "a", "b", "a"), x = c(1, 2, 4, 8, 16))
+    lazy <- ibex_tbl(ticks, fallback = "error")
+    result <- window(lazy, "2 rows") |>
+        dplyr::mutate(total = sum(x), mean = rolling_mean(x), own = rolling_sum(x, 3)) |>
+        dplyr::collect()
+    expect_equal(result$total, c(1, 3, 6, 12, 24))
+    expect_equal(result$mean, c(1, 1.5, 3, 6, 12))
+    expect_equal(result$own, c(1, 3, 7, 14, 28))
+    grouped <- window(lazy, "2 rows") |>
+        dplyr::mutate(total = sum(x), .by = g) |>
+        dplyr::collect()
+    expect_equal(grouped$total, c(1, 2, 5, 10, 20))
+    expect_error(window(lazy, "2 rows", aligned = TRUE), "needs a window of time")
+    expect_error(window(lazy, "0 rows"), "requires as_timeframe")
+    expect_error(window(lazy, "2m"), "requires as_timeframe")
+})
+
 test_that("a windowed mutate() takes several min() and max() fields", {
     ticks <- data.frame(
         ts = as.POSIXct("2024-06-01 09:30:00", tz = "America/New_York") + c(0, 60, 120, 180),

@@ -9227,6 +9227,53 @@ TEST_CASE("rolling_cov, rolling_corr and rolling_beta match a from-scratch pass"
     }
 }
 
+TEST_CASE("window N rows gives its calls a window of N rows", "[rolling]") {
+    runtime::Table table;
+    table.add_column("g", Column<std::string>{"b", "a", "b", "a", "b"});
+    table.add_column("x", Column<double>{1.0, 2.0, 4.0, 8.0, 16.0});
+    runtime::TableRegistry registry;
+    registry.emplace("data", table);
+    const auto cells = [&](const std::string& query) {
+        CAPTURE(query);
+        auto result = runtime::interpret(*require_ir(query.c_str()), registry);
+        REQUIRE(result.has_value());
+        return *result;
+    };
+    const auto column = [](const runtime::Table& from, const char* name) {
+        const auto& values = std::get<Column<double>>(*from.find(name));
+        return std::vector<double>(values.begin(), values.end());
+    };
+
+    auto plain = cells(
+        "data[window 2 rows, update { s = sum(x), nested = coalesce(sum(x), 0.0) * 2.0, "
+        "own = rolling_sum(x, 3) }];");
+    CHECK(column(plain, "s") == std::vector{1.0, 3.0, 6.0, 12.0, 24.0});
+    CHECK(column(plain, "nested") == std::vector{2.0, 6.0, 12.0, 24.0, 48.0});
+    CHECK(column(plain, "own") == std::vector{1.0, 3.0, 7.0, 14.0, 28.0});
+
+    auto grouped = cells("data[window 2 rows, select { x, s = sum(x) }, by g];");
+    REQUIRE(grouped.columns.size() == 3);
+    CHECK(grouped.columns[0].name == "g");
+    CHECK(column(grouped, "x") == std::vector{1.0, 2.0, 4.0, 8.0, 16.0});
+    CHECK(column(grouped, "s") == std::vector{1.0, 2.0, 5.0, 10.0, 20.0});
+
+    // The guard's window holds the rows it rejects as well.
+    auto guarded = cells("data[window 2 rows, where sum(x) > 5.0 update { x = sum(x) }];");
+    CHECK(column(guarded, "x") == std::vector{1.0, 2.0, 6.0, 12.0, 24.0});
+
+    for (const auto& [query, message] : std::vector<std::pair<const char*, const char*>>{
+             {"data[window 2 rows, update { a = window_start() }];", "needs a window of time"},
+             {"data[window 2 rows, update { (a, b) = data }];", "tuple fields"},
+             {"data[window 2 rows];", "requires an update or select"}}) {
+        CAPTURE(query);
+        auto parsed = parser::parse(query);
+        REQUIRE(parsed.has_value());
+        auto lowered = parser::lower(*parsed);
+        REQUIRE_FALSE(lowered.has_value());
+        CHECK(lowered.error().message.contains(message));
+    }
+}
+
 TEST_CASE("the paired rolling functions say what they take", "[rolling]") {
     runtime::Table table;
     table.add_column("ts", Column<Timestamp>{ts_from_nanos(0), ts_from_nanos(1), ts_from_nanos(2)});

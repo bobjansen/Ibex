@@ -107,7 +107,7 @@ auto Builder::clone_node(const ir::Node& node) -> ir::NodePtr {
         }
         case ir::NodeKind::Window: {
             const auto& window = ir::node_cast<ir::WindowNode>(node);
-            clone = this->window(window.duration(), window.select_only(), window.aligned());
+            clone = this->window(window.duration(), window.aligned());
             break;
         }
         case ir::NodeKind::Resample: {

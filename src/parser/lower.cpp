@@ -1305,6 +1305,9 @@ auto infer_output_column_names(const ir::Node& node) -> std::optional<std::vecto
             std::vector<std::string> names;
             names.reserve(project.columns().size());
             for (const auto& col : project.columns()) {
+                if (col.name.empty()) {
+                    return std::nullopt;  // the time index, whose name only the runtime has
+                }
                 names.push_back(col.name);
             }
             return names;
@@ -4166,7 +4169,12 @@ class Lowerer {
         // It is handled entirely in the `window` block below, so it must skip the
         // aggregate/projection lowering here.
         const bool window_select = state.window && state.select;
+        std::vector<ir::ColumnRef> window_columns;
         if (window_select) {
+            window_columns = window_select_columns(state.by, expanded_select_fields);
+            // A bare column is only kept, not computed.
+            std::erase_if(expanded_select_fields,
+                          [](const Field& field) { return field.expr == nullptr; });
             for (auto& field : expanded_select_fields) {
                 if (field.expr != nullptr) {
                     rewrite_aggregates_to_rolling(*field.expr);
@@ -4261,12 +4269,11 @@ class Lowerer {
             if (!duration.has_value()) {
                 return std::unexpected(duration.error());
             }
-            auto window_node =
-                builder_.window(duration.value(), window_select, state.window->aligned);
+            auto window_node = builder_.window(duration.value(), state.window->aligned);
             if (window_select) {
                 // Build the rolling computation as an Update (reusing `by` for the
-                // per-group window); the select-only flag makes the interpreter
-                // project down to the index, keys, and listed fields.
+                // per-group window), then project down to the index, keys, and
+                // listed fields.
                 const ExprPtr no_merge;
                 auto update = lower_update(state.by, expanded_select_fields, {}, no_merge);
                 if (!update.has_value()) {
@@ -4278,6 +4285,11 @@ class Lowerer {
                 window_node->add_child(std::move(node));
             }
             node = std::move(window_node);
+            if (window_select) {
+                auto project = builder_.project(std::move(window_columns));
+                project->add_child(std::move(node));
+                node = std::move(project);
+            }
         }
 
         if (state.resample) {
@@ -4706,6 +4718,27 @@ class Lowerer {
             }
             std::ranges::find(columns, field.alias, &ir::ColumnRef::name)->copy_of = source->name;
         }
+    }
+
+    /// What `window` + `select` keeps of the windowed update: the time index,
+    /// the group keys and the listed fields.
+    static auto window_select_columns(const ByClause* by, const std::vector<Field>& fields)
+        -> std::vector<ir::ColumnRef> {
+        // The empty name is the projection's marker for the time index, which
+        // only the runtime can name.
+        std::vector<ir::ColumnRef> columns{ir::ColumnRef{.name = ""}};
+        const auto keep = [&](const std::vector<Field>& named) {
+            for (const auto& field : named) {
+                if (std::ranges::find(columns, field.name, &ir::ColumnRef::name) == columns.end()) {
+                    columns.push_back(ir::ColumnRef{.name = field.name});
+                }
+            }
+        };
+        if (by != nullptr) {
+            keep(by->keys);
+        }
+        keep(fields);
+        return columns;
     }
 
     auto lower_update(const ByClause* by, const std::vector<Field>& clause_fields,

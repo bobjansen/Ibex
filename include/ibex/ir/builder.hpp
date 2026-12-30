@@ -102,10 +102,8 @@ class Builder {
         return std::make_unique<MapNode>(next_id(), std::move(fields));
     }
 
-    [[nodiscard]] auto window(Duration duration, bool select_only = false, bool aligned = false)
-        -> NodePtr {
+    [[nodiscard]] auto window(Duration duration, bool aligned = false) -> NodePtr {
         auto node = std::make_unique<WindowNode>(next_id(), duration);
-        node->set_select_only(select_only);
         node->set_aligned(aligned);
         return node;
     }

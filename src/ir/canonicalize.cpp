@@ -824,10 +824,7 @@ auto try_join_grouped_updates(NodePtr node) -> TryResult {
         return {.changed = false, .node = std::move(node)};
     }
     auto& inner = node_cast<WindowNode>(*next.mutable_children().front());
-    const auto plain = [](const WindowNode& window) {
-        return !window.select_only() && !window.carry_poison();
-    };
-    if (!plain(outer) || !plain(inner) || outer.duration() != inner.duration() ||
+    if (outer.carry_poison() || inner.carry_poison() || outer.duration() != inner.duration() ||
         outer.aligned() != inner.aligned() || inner.children().size() != 1 ||
         inner.children().front()->kind() != NodeKind::Update) {
         return {.changed = false, .node = std::move(node)};

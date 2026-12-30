@@ -120,7 +120,6 @@ TEST_CASE("a plan is replayed unless it draws or runs code nobody has classified
 
     auto window = std::make_unique<ir::WindowNode>(ir::NodeId{4}, std::chrono::minutes{5});
     window->set_aligned(true);
-    window->set_select_only(true);
     const auto framed = with_child(
         std::move(window),
         with_child(std::make_unique<ir::UpdateNode>(ir::NodeId{3}, std::vector<ir::FieldSpec>{}),
@@ -131,7 +130,6 @@ TEST_CASE("a plan is replayed unless it draws or runs code nobody has classified
     const auto& copied = ir::node_cast<ir::WindowNode>(*copy);
     CHECK(copied.duration() == std::chrono::minutes{5});
     CHECK(copied.aligned());
-    CHECK(copied.select_only());
     CHECK(ir::node_cast<ir::AsTimeframeNode>(*copied.children().front()->children().front())
               .column() == "ts");
 }

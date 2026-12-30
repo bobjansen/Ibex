@@ -443,13 +443,13 @@ auto update_where(const runtime::Table& t, const std::vector<ir::FieldSpec>& fie
 
 auto window_update(const runtime::Table& t, ir::Duration duration,
                    const std::vector<ir::FieldSpec>& fields,
-                   const std::vector<std::string>& group_by, bool select_only, bool aligned,
-                   bool carry_poison) -> runtime::Table {
+                   const std::vector<std::string>& group_by, bool aligned, bool carry_poison)
+    -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto upd_node = b.update(fields, {}, to_col_refs(group_by));
     upd_node->add_child(std::move(scan_node));
-    auto win_node = b.window(duration, select_only, aligned);
+    auto win_node = b.window(duration, aligned);
     ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(carry_poison);
     win_node->add_child(std::move(upd_node));
     return delegate(std::move(win_node), t);
@@ -457,14 +457,14 @@ auto window_update(const runtime::Table& t, ir::Duration duration,
 
 auto guarded_window_update(const runtime::Table& t, ir::Duration duration,
                            const std::vector<ir::FieldSpec>& fields,
-                           const std::vector<std::string>& group_by, ir::Expr guard,
-                           bool select_only, bool aligned, bool carry_poison) -> runtime::Table {
+                           const std::vector<std::string>& group_by, ir::Expr guard, bool aligned,
+                           bool carry_poison) -> runtime::Table {
     ir::Builder b;
     auto scan_node = b.scan(kSrcKey);
     auto upd_node = b.update(fields, {}, to_col_refs(group_by));
     ir::node_cast<ir::UpdateNode>(*upd_node).set_guard(std::move(guard));
     upd_node->add_child(std::move(scan_node));
-    auto win_node = b.window(duration, select_only, aligned);
+    auto win_node = b.window(duration, aligned);
     ir::node_cast<ir::WindowNode>(*win_node).set_carry_poison(carry_poison);
     win_node->add_child(std::move(upd_node));
     return delegate(std::move(win_node), t);

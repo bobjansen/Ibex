@@ -1199,6 +1199,7 @@ ibex_known_calls <- function() {
                   intersect(ibex_number_calls$dplyr, getNamespaceExports("dplyr"))),
         ibex = c("rolling_sum", "rolling_mean", "rolling_min", "rolling_max", "rolling_count", "rolling_median",
                  "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis",
+                 "rolling_cov", "rolling_corr", "rolling_beta",
                  "rolling_first", "rolling_last", "window_start", "window_end")
     )
     known <- new.env(parent = emptyenv())
@@ -2360,10 +2361,13 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
     }
     if (startsWith(identity, "ibex::")) {
         fn <- sub(".*::", "", identity)
+        paired <- c("rolling_cov", "rolling_corr", "rolling_beta")
         if (fn %in% c("rolling_count", "window_start", "window_end")) {
             if (length(args) || any(nzchar(arg_names))) ibex_unsupported(paste0("`", fn, "()` takes no arguments."), expr)
         } else if (fn %in% c("rolling_ewma", "rolling_quantile")) {
             if (length(args) != 2L || any(nzchar(arg_names))) ibex_unsupported(paste0("`", fn, "()` requires a column and a numeric parameter."), expr)
+        } else if (fn %in% paired) {
+            if (!length(args) %in% c(2L, 3L) || any(nzchar(arg_names))) ibex_unsupported(paste0("`", fn, "()` requires two columns and an optional count window."), expr)
         } else if (!length(args) %in% c(1L, 2L) || any(nzchar(arg_names))) {
             ibex_unsupported(paste0("`", fn, "()` requires a column and an optional count window."), expr)
         }
@@ -2371,7 +2375,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         # Ibex deliberately requires the rolling count, EWMA alpha, and
         # quantile probability to be source literals. Keep those literals in
         # the emitted Ibex rather than turning them into scalar bindings.
-        literal_pos <- if (fn %in% c("rolling_ewma", "rolling_quantile")) 2L else if (length(args) == 2L) 2L else NULL
+        columns <- if (fn %in% paired) 2L else 1L
+        literal_pos <- if (length(args) > columns) columns + 1L
         if (!is.null(literal_pos)) {
             literal <- args[[literal_pos]]
             if (!is.atomic(literal) || length(literal) != 1L || !is.numeric(literal) || is.na(literal) || !is.finite(literal)) {
@@ -2385,10 +2390,10 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
         codes <- lapply(translated, `[[`, "code")
         nullable <- any(vapply(translated, `[[`, logical(1), "nullable"))
         refs <- unlist(lapply(translated, `[[`, "refs"), use.names = FALSE)
-        type <- if (fn %in% c("rolling_mean", "rolling_median", "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis")) "Float64" else if (fn == "rolling_count") "Int64" else if (fn %in% c("window_start", "window_end")) "Timestamp" else if (length(translated)) translated[[1]]$type else "Unknown"
+        type <- if (fn %in% c("rolling_mean", "rolling_median", "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew", "rolling_kurtosis", paired)) "Float64" else if (fn == "rolling_count") "Int64" else if (fn %in% c("window_start", "window_end")) "Timestamp" else if (length(translated)) translated[[1]]$type else "Unknown"
         if (fn %in% c("rolling_mean", "rolling_min", "rolling_max", "rolling_median",
                       "rolling_std", "rolling_ewma", "rolling_quantile", "rolling_skew",
-                      "rolling_kurtosis")) {
+                      "rolling_kurtosis", paired)) {
             codes$default <- "null"
             nullable <- TRUE
         }

@@ -261,6 +261,24 @@ test_that("TimeFrame windows render lazily and execute rolling expressions", {
     expect_equal(result$n, c(1, 2, 2))
 })
 
+test_that("rolling_cov(), rolling_corr() and rolling_beta() match R", {
+    x <- c(1, 2, 4, NA, 3, 3, 3, 8)
+    y <- c(2, 1, 5, 6, 2, 9, 4, 4)
+    data <- ibex_tbl(tibble::tibble(id = 1:8, x = x, y = y), fallback = "error")
+    result <- data |> dplyr::arrange(id) |>
+        dplyr::mutate(v = rolling_cov(x, y, 3), r = rolling_corr(x, y, 3), b = rolling_beta(y, x, 3)) |>
+        dplyr::collect()
+    by_window <- function(f) vapply(1:8, function(i) {
+        rows <- max(1L, i - 2L):i
+        rows <- rows[!is.na(x[rows])]
+        if (length(rows) < 2L) NA_real_ else suppressWarnings(f(x[rows], y[rows]))
+    }, numeric(1))
+    expect_equal(result$v, by_window(stats::cov))
+    expect_equal(result$r, by_window(stats::cor))
+    expect_equal(result$b, by_window(function(x, y) if (stats::var(x) == 0) NA_real_ else stats::cov(x, y) / stats::var(x)))
+    expect_error(dplyr::mutate(data, r = rolling_corr(x)), "two columns")
+})
+
 test_that("resample() bars are known to hold no missing values", {
     data <- tibble::tibble(
         ts = as.POSIXct("2024-06-01", tz = "UTC") + 86400 * c(0, 0, 1, 3),

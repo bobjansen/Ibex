@@ -91,6 +91,21 @@ constexpr auto kBuiltinFunctionInfo = std::to_array<std::pair<std::string_view, 
       .rolling = true,
       .order_dependent = true,
       .answer = AnswerRequirement::SeveralValues}},
+    {"rolling_cov",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
+    {"rolling_corr",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
+    {"rolling_beta",
+     {.kind = FnKind::Transform,
+      .rolling = true,
+      .order_dependent = true,
+      .answer = AnswerRequirement::SeveralValues}},
     {"rolling_first", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
     {"rolling_last", {.kind = FnKind::Transform, .rolling = true, .order_dependent = true}},
     {"cumsum",
@@ -302,6 +317,13 @@ auto builtin_function_info(std::string_view name) -> const BuiltinFunctionInfo* 
 auto is_rolling_func(std::string_view name) -> bool {
     const auto* info = builtin_function_info(name);
     return info != nullptr && info->rolling;
+}
+
+auto rolling_column_count(std::string_view name) -> std::size_t {
+    if (name == "rolling_count") {
+        return 0;
+    }
+    return name == "rolling_cov" || name == "rolling_corr" || name == "rolling_beta" ? 2 : 1;
 }
 
 auto is_aggregate_func(std::string_view name) -> bool {

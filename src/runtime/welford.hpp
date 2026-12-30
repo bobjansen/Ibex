@@ -120,6 +120,15 @@ inline void co_moment_merge(CoMoment& a, const CoMoment& b) noexcept {
     return std::clamp(m.cxy / std::sqrt(m.m2x * m.m2y), -1.0, 1.0);
 }
 
+/// Slope of the least-squares line of x on y (`rolling_beta(x, y)`); none below
+/// two pairs or when y is constant.
+[[nodiscard]] inline auto co_moment_beta(const CoMoment& m) noexcept -> std::optional<double> {
+    if (m.n < 2.0 || !(m.m2y > 0.0)) {
+        return std::nullopt;
+    }
+    return m.cxy / m.m2y;
+}
+
 /// corr_or_nan: as co_moment_corr, but NaN where that is undefined over at
 /// least one pair (one pair, a constant side, NaN input), as Polars and NumPy
 /// return; none only without any pair.

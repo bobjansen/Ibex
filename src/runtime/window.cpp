@@ -9,6 +9,7 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/core/time_grid.hpp>
+#include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/worker_pool.hpp>
@@ -19,6 +20,7 @@
 #include <ibex/runtime/table_properties.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -48,6 +50,7 @@
 
 #include "float_extrema.hpp"
 #include "interpreter_internal.hpp"
+#include "welford.hpp"
 
 namespace ibex::runtime {
 
@@ -749,6 +752,105 @@ auto rows_out_of_time_order(const ir::CallExpr& call, const Table& table, const 
            std::to_string(row) + "\n  hint: " + hint + ", or `order " + name + "` first";
 }
 
+/// `rolling_cov`, `rolling_corr` and `rolling_beta`, over the rows of each
+/// window where both columns are present. `expired(lo, i)`: row `lo` has left
+/// the window of row `i`.
+///
+/// Rows are never subtracted out of the moments. What that leaves behind makes
+/// a window where a column is constant look as if it varied a little, and its
+/// correlation, which is null, some number. Instead a window is two parts:
+/// `suffix[lo]`, the moments of rows [lo, middle) for every `lo` at once, and
+/// `tail`, those of [middle, i]. When the window leaves the first part, the
+/// rows of the second become it. Each row is added twice, whatever the width.
+template <typename Expired>
+auto rolling_pair(const ir::CallExpr& call, const Table& table, const Expired& expired)
+    -> std::expected<ComputedColumn, std::string> {
+    if (call.args.size() != 2) {
+        return std::unexpected(call.callee + ": expected two columns");
+    }
+    std::array<const ColumnEntry*, 2> sides{};
+    for (std::size_t s = 0; s < sides.size(); ++s) {
+        const auto* ref = ir::as_column_ref(*call.args[s]);
+        if (ref == nullptr) {
+            return std::unexpected(call.callee + ": argument must be a column name");
+        }
+        sides[s] = table.find_entry(ref->name);
+        if (sides[s] == nullptr) {
+            return std::unexpected(call.callee + ": unknown column '" + ref->name + "'");
+        }
+    }
+    auto* const answer = call.callee == "rolling_cov"    ? &co_moment_cov
+                         : call.callee == "rolling_corr" ? &co_moment_corr
+                                                         : &co_moment_beta;
+    const auto present = [&](std::size_t row) {
+        return std::ranges::all_of(sides, [row](const ColumnEntry* side) {
+            return !side->validity.has_value() || (*side->validity)[row];
+        });
+    };
+    const bool has_nulls = std::ranges::any_of(
+        sides, [](const ColumnEntry* side) { return side->validity.has_value(); });
+
+    return std::visit(
+        [&](const auto& x, const auto& y) -> std::expected<ComputedColumn, std::string> {
+            using X = std::decay_t<decltype(x)>::value_type;
+            using Y = std::decay_t<decltype(y)>::value_type;
+            constexpr auto kNumeric = []<typename T>(std::type_identity<T>) {
+                return std::is_same_v<T, std::int64_t> || std::is_same_v<T, double>;
+            };
+            if constexpr (!kNumeric(std::type_identity<X>{}) ||
+                          !kNumeric(std::type_identity<Y>{})) {
+                return std::unexpected(call.callee + ": columns must be numeric (Int or Float)");
+            } else {
+                const std::size_t rows = table.rows();
+                const auto xs = value_reader(x);
+                const auto ys = value_reader(y);
+                const auto add = [&](CoMoment& moments, std::size_t row) {
+                    if (!has_nulls || present(row)) {
+                        co_moment_add(moments, static_cast<double>(xs[row]),
+                                      static_cast<double>(ys[row]));
+                    }
+                };
+                Column<double> result;
+                result.resize_for_overwrite(rows);
+                auto* out = result.data();
+                std::optional<ValidityBitmap> validity;
+                std::vector<CoMoment> suffix;  // suffix[k]: rows [middle - 1 - k, middle)
+                std::size_t middle = 0;
+                CoMoment tail;
+                std::size_t lo = 0;
+                for (std::size_t i = 0; i < rows; ++i) {
+                    add(tail, i);
+                    while (lo < i && expired(lo, i)) {
+                        ++lo;
+                    }
+                    if (lo >= middle) {
+                        suffix.clear();
+                        CoMoment moments;
+                        for (std::size_t row = i + 1; row-- > lo;) {
+                            add(moments, row);
+                            suffix.push_back(moments);
+                        }
+                        middle = i + 1;
+                        tail = {};
+                    }
+                    CoMoment window = suffix[middle - 1 - lo];
+                    co_moment_merge(window, tail);
+                    const auto value = answer(window);
+                    out[i] = value.value_or(0.0);
+                    if (!value) {
+                        if (!validity) {
+                            validity.emplace(rows, true);
+                        }
+                        validity->set(i, false);
+                    }
+                }
+                return ComputedColumn{.column = std::move(result),
+                                      .validity = Nullness::fresh(std::move(validity))};
+            }
+        },
+        *sides[0]->column, *sides[1]->column);
+}
+
 }  // namespace
 
 // RESOLVED for `rolling_sum`, OPEN for `rolling_std` (2026-08-02).
@@ -808,6 +910,10 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
             result_values[i] = static_cast<std::int64_t>(i - lo + 1);
         }
         return ComputedColumn{.column = std::move(result), .validity = std::nullopt};
+    }
+
+    if (ir::rolling_column_count(call.callee) == 2) {
+        return rolling_pair(call, table, should_drop);
     }
 
     if (call.args.empty()) {

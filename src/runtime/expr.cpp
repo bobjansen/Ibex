@@ -2576,28 +2576,37 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                 if (!spec) {
                     return std::unexpected(spec.error());
                 }
-                if (call.args.empty() || call.args.front() == nullptr ||
-                    std::holds_alternative<ir::ColumnRef>(call.args.front()->node)) {
-                    return apply_rolling_func(call, input, *spec, ctx.window_aligned);
-                }
                 // A computed argument is evaluated once, with its validity and
                 // poison, beside the input's columns (its rows and time index
                 // bound the windows), and the kernel reads it as a column.
-                auto argument = evaluate_field_carrying(*call.args.front(), input,
-                                                        RowRange::whole(input.rows()), ctx);
-                if (!argument) {
-                    return std::unexpected(std::move(argument.error()));
-                }
-                constexpr const char* kArgument =
-                    "\x1f"
-                    "rolling_argument";
-                Table with_argument = input;
-                with_argument.add_column(kArgument, std::move(argument->column));
-                with_argument.columns.back().validity = std::move(argument->validity);
+                std::optional<Table> with_arguments;
                 ir::CallExpr direct = call;
-                direct.args.front() =
-                    ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = kArgument}});
-                return apply_rolling_func(direct, with_argument, *spec, ctx.window_aligned);
+                const std::size_t columns =
+                    std::min(ir::rolling_column_count(call.callee), call.args.size());
+                for (std::size_t i = 0; i < columns; ++i) {
+                    if (call.args[i] == nullptr ||
+                        std::holds_alternative<ir::ColumnRef>(call.args[i]->node)) {
+                        continue;
+                    }
+                    auto argument = evaluate_field_carrying(*call.args[i], input,
+                                                            RowRange::whole(input.rows()), ctx);
+                    if (!argument) {
+                        return std::unexpected(std::move(argument.error()));
+                    }
+                    if (!with_arguments) {
+                        with_arguments = input;
+                    }
+                    const std::string name =
+                        "\x1f"
+                        "rolling_argument_" +
+                        std::to_string(i);
+                    with_arguments->add_column(name, std::move(argument->column));
+                    with_arguments->columns.back().validity = std::move(argument->validity);
+                    direct.args[i] =
+                        ir::make_expr_ptr(ir::Expr{.node = ir::ColumnRef{.name = name}});
+                }
+                return apply_rolling_func(direct, with_arguments ? *with_arguments : input, *spec,
+                                          ctx.window_aligned);
             }},
         };
         for (const auto* fn : {
@@ -2612,6 +2621,9 @@ const robin_hood::unordered_map<std::string_view, BuiltinFn>& builtins() {
                  "rolling_quantile",
                  "rolling_skew",
                  "rolling_kurtosis",
+                 "rolling_cov",
+                 "rolling_corr",
+                 "rolling_beta",
                  "rolling_first",
                  "rolling_last",
              }) {

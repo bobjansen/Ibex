@@ -2340,13 +2340,19 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                     const Table* kernel_input = table;
                     ir::CallExpr rewritten_call;
                     Table materialized_input;
-                    if (ir::is_rolling_func(node.callee) && !node.args.empty() &&
-                        ir::as_column_ref(*node.args.front()) == nullptr) {
-                        // Rolling kernels use a single source column. Materialize a
-                        // row-local argument such as `price * volume` so windowed
-                        // aggregate expressions can compose without a separate
-                        // user-visible update step.
-                        auto arg = eval_value_vec(*node.args.front(), input, scalars,
+                    // Rolling kernels read whole columns. Materialize a row-local
+                    // argument such as `price * volume` so windowed aggregate
+                    // expressions can compose without a separate user-visible
+                    // update step.
+                    const std::size_t columns =
+                        ir::is_rolling_func(node.callee)
+                            ? std::min(ir::rolling_column_count(node.callee), node.args.size())
+                            : 0;
+                    for (std::size_t i = 0; i < columns; ++i) {
+                        if (ir::as_column_ref(*node.args[i]) != nullptr) {
+                            continue;
+                        }
+                        auto arg = eval_value_vec(*node.args[i], input, scalars,
                                                   RowRange::whole(kernel_rows), window,
                                                   window_aligned, externs);
                         if (!arg) {
@@ -2355,7 +2361,12 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                         ColumnValue argument = std::holds_alternative<ColumnValue>(arg->data)
                                                    ? std::move(std::get<ColumnValue>(arg->data))
                                                    : *std::get<const ColumnValue*>(arg->data);
-                        materialized_input = *table;
+                        if (kernel_call == &node) {
+                            materialized_input = *table;
+                            rewritten_call = node;
+                            kernel_call = &rewritten_call;
+                            kernel_input = &materialized_input;
+                        }
                         std::string name = "__ibex_rolling_arg__";
                         while (materialized_input.find(name) != nullptr) {
                             name += '_';
@@ -2365,12 +2376,9 @@ auto eval_value_vec(const ir::Expr& expr, const PredicateInput& input,
                         } else {
                             materialized_input.add_column(name, std::move(argument));
                         }
-                        rewritten_call = node;
                         ir::Expr ref;
-                        ref.node = ir::ColumnRef{.name = name};
-                        rewritten_call.args.front() = ir::make_expr_ptr(std::move(ref));
-                        kernel_call = &rewritten_call;
-                        kernel_input = &materialized_input;
+                        ref.node = ir::ColumnRef{.name = std::move(name)};
+                        rewritten_call.args[i] = ir::make_expr_ptr(std::move(ref));
                     }
                     auto col = column_eval_of(*fn)(*kernel_call, *kernel_input, kernel_rows, ctx);
                     if (!col) {

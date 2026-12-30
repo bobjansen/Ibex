@@ -4015,6 +4015,9 @@ window argument (below); `lag` and `lead` do not.
 | `rolling_quantile(col, p)` | Quantile `p` within window (`Float64`); `p` is a numeric literal    |
 | `rolling_skew(col)`        | Sample skewness within window (`Float64`)                           |
 | `rolling_kurtosis(col)`    | Excess kurtosis within window (`Float64`)                           |
+| `rolling_cov(x, y)`        | Sample covariance over the window's rows where both `x` and `y` are non-null (`Float64`; null when fewer than 2) |
+| `rolling_corr(x, y)`       | Pearson correlation over the same rows (`Float64`; null when fewer than 2, or where `x` or `y` is constant) |
+| `rolling_beta(y, x)`       | Slope of the least-squares line of `y` on `x` over the same rows, `cov(y, x) / var(x)` (`Float64`; null when fewer than 2, or where `x` is constant) |
 | `rolling_first(col)`       | Value at the window's leading edge (first in-window row); any type   |
 | `rolling_last(col)`        | Value at the window's trailing edge (the current row); any type      |
 | `window_start()`           | Nominal start of the current row's window (time-index type)         |
@@ -4031,9 +4034,20 @@ For Decimal inputs, `rolling_sum` returns `Decimal(38, s)`; `rolling_min`,
 `rolling_max`, `rolling_first`, and `rolling_last` preserve `Decimal(p, s)`.
 The statistical rolling functions still require an explicit `Float64` cast.
 
+`rolling_cov`, `rolling_corr` and `rolling_beta` read two `Int64` or `Float64`
+columns, and a per-call window comes after both: `rolling_corr(x, y, 20)`. They
+answer as `cov` and `corr` do over the rows of the window (Section 7.1), and in a
+`window` block `cov(x, y)` and `corr(x, y)` mean the rolling functions. In
+`rolling_beta` the asset comes first and what it is measured against second:
+
+```
+returns[update { beta = rolling_beta(stock, market, 60, default = null) }]
+```
+
 **`default =` on the rolling functions.** `rolling_mean`,
 `rolling_min`, `rolling_max`, `rolling_median`, `rolling_std`,
-`rolling_ewma`, `rolling_quantile`, `rolling_skew` and `rolling_kurtosis` take
+`rolling_ewma`, `rolling_quantile`, `rolling_skew`, `rolling_kurtosis`,
+`rolling_cov`, `rolling_corr` and `rolling_beta` take
 `default =` as the aggregates do (§7.1): the value for a window with no answer
 (no non-null value, or too few for the statistic), so `f(.., default = d)` is
 `coalesce(f(..), d)`. `rolling_count`, `rolling_first` and `rolling_last`
@@ -4083,8 +4097,7 @@ tf[update { m5s = rolling_mean(price, 5s) }]     // 5-second duration window
 ```
 
 A count window (`20`) needs no time index and is valid on any ordered frame; a
-duration window (`5s`) requires a `TimeFrame`. Interpreter only for now; the
-transpiler does not yet emit per-call windows.
+duration window (`5s`) requires a `TimeFrame`.
 
 **Composition.** Rolling, shift, cumulative, and fill functions produce a
 column and compose inside arithmetic, comparisons, `&&`/`||`/`!`, `case` and

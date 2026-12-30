@@ -295,7 +295,8 @@ auto expr_type(const Expr& expr, const SchemaInfo& input) -> std::optional<Colum
             call->callee == "rolling_mean" || call->callee == "rolling_median" ||
             call->callee == "rolling_std" || call->callee == "rolling_ewma" ||
             call->callee == "rolling_quantile" || call->callee == "rolling_skew" ||
-            call->callee == "rolling_kurtosis") {
+            call->callee == "rolling_kurtosis" || call->callee == "rolling_cov" ||
+            call->callee == "rolling_corr" || call->callee == "rolling_beta") {
             return ColumnType::Float64;
         }
         if (call->callee == "__ibex_numeric_quantile") {

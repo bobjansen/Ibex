@@ -2,10 +2,7 @@ import "csv";
 
 let employee = csv::read(
     "examples/leetcode/data/employee_second_highest.csv",
-    "",
-    ",",
-    true,
-    "id:int,salary:int"
+    schema = "id:int,salary:int"
 );
 
 // Functions can already express "this table must contain these columns".

@@ -160,6 +160,8 @@ ibex_translate_number <- function(identity, expr, quo_env, x, context, state, in
         args <- arguments(function(x, units = NULL) NULL)
         difference <- ibex_translate_difference(args$x, args$units, quo_env, x, context, state, inside_aggregate, expr)
         if (!is.null(difference)) return(if (fn == "as.integer") ibex_translate_cast(fn, difference, state, expr) else difference)
+        # As a number, a difference of dates has no unit but the day.
+        state$compared_difference <- ibex_is_difference(args$x)
     }
     if (startsWith(fn, "as.")) return(ibex_translate_cast(fn, translate(arguments(function(x) NULL)$x), state, expr))
     if (fn == "na_if") return(ibex_translate_na_if(arguments(function(x, y) NULL), translate, state, expr))

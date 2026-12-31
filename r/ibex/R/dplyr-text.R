@@ -79,7 +79,7 @@ ibex_translate_text <- function(identity, expr, quo_env, x, context, state, insi
         separator <- if (fn == "toString") ", " else text_value("collapse", if (fn == "str_flatten") "")
         na <- if (base) "NA"
         text <- function(arg) {
-            value <- if (is.list(arg)) arg else ibex_translate_expr(arg, quo_env, x, context, state, TRUE)
+            value <- if (is.list(arg)) arg else ibex_row_value(arg, quo_env, x, context, state, expr)
             ibex_as_text(value, expr, na, x, state)
         }
         drop <- FALSE

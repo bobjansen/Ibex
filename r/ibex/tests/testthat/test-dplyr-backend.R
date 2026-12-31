@@ -785,7 +785,7 @@ test_that("cumsum() runs over a table or its groups like R", {
         function(data) dplyr::mutate(data, a = cumsum(dplyr::n())),
         function(data) dplyr::mutate(data, a = cumsum(sum(i))),
         function(data) dplyr::mutate(data, a = cumsum(2)),
-        function(data) dplyr::summarise(data, a = max(cumsum(x)))
+        function(data) dplyr::summarise(data, a = cumsum(sum(x)))
     )
     for (run in refused) {
         expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error")

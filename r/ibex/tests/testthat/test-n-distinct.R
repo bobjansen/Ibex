@@ -42,10 +42,10 @@ test_that("n_distinct leaves the rest to dplyr", {
     input <- tibble::tibble(a = c(1, 1, 2), b = c("x", "y", "x"))
     t <- ibex_tbl(input, fallback = "error")
     values <- c(1, 2)
-    expect_error(dplyr::summarise(t, n = dplyr::n_distinct(a, b)), class = "ibex_translation_error")
+    expect_error(dplyr::summarise(t, n = dplyr::n_distinct(a, values)), class = "ibex_translation_error")
     expect_error(dplyr::summarise(t, n = dplyr::n_distinct(values)), class = "ibex_translation_error")
     expect_error(dplyr::summarise(t, n = dplyr::n_distinct(1)), class = "ibex_translation_error")
     replay <- ibex_tbl(input, fallback = "collect")
-    expect_equal(dplyr::summarise(replay, n = dplyr::n_distinct(a, b)),
-                 dplyr::summarise(input, n = dplyr::n_distinct(a, b)))
+    expect_equal(dplyr::summarise(replay, n = dplyr::n_distinct(values)),
+                 dplyr::summarise(input, n = dplyr::n_distinct(values)))
 })

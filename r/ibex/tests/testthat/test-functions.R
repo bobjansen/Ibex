@@ -136,7 +136,7 @@ test_that("a function that needs R falls back, and says why", {
     forever <- function(v) forever(v + 1)
     expect_error(dplyr::mutate(ibex_tbl(data, fallback = "error"), a = forever(x)), "nest too deep")
     # The warning names the call as it was written.
-    expect_warning(dplyr::mutate(ibex_tbl(data), a = branch(x)), "`branch(x)`", fixed = TRUE)
+    expect_warning(dplyr::mutate(ibex_tbl(data, fallback = "warn"), a = branch(x)), "`branch(x)`", fixed = TRUE)
 })
 
 test_that("the values a function brings are hidden in show_query()", {

@@ -110,9 +110,9 @@ averages <- ibex_tbl(prices, fallback = "error") |>
     ungroup()
 print(collect(averages))
 
-# Ibex cannot fit this model. With fallback = "r", R does, and the table stays in Ibex.
+# Ibex cannot fit this model, so R does, and the result goes back to Ibex.
 slope <- function(y, x) coef(lm(y ~ x))[[2]]
-trends <- ibex_tbl(prices, fallback = "r") |>
+trends <- ibex_tbl(prices) |>
     summarise(trend = slope(price, day), .by = symbol) |>
     arrange(desc(trend))
 print(collect(trends))

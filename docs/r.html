@@ -117,7 +117,7 @@ result &lt;- <span class="fn-name">collect</span>(query)</code></pre>
           <span class="tour-tag">Coverage</span>
           <h3>Know when a call leaves Ibex</h3>
           <p>Most dplyr verbs run in Ibex, and so do many of tidyr and many functions of base R, stringr and lubridate. The <a href="https://github.com/bobjansen/Ibex/blob/main/r/ibex/inst/dplyr-compatibility.md" target="_blank" rel="noopener">compatibility matrix &#8599;</a> lists them with their limits.</p>
-          <p>For any other call Ibex runs the plan so far, warns, and hands the result to dplyr, where the rest of the pipeline runs. With <code>fallback = "error"</code> it stops instead, and <code>"collect"</code> drops the warning. A fourth setting, <code>"r"</code>, <a href="#r-step">keeps the table in Ibex</a>.</p>
+          <p>R runs anything else, and <a href="#r-step">its result goes back to Ibex</a>. A message names what R runs, once per session. To be sure that everything runs in Ibex, set <code>fallback = "error"</code>, which stops instead.</p>
         </div>
         <div class="tour-code">
 <pre><code><span class="cm"># Stop if anything cannot run in Ibex</span>
@@ -149,14 +149,15 @@ zscore &lt;- <span class="kw">function</span>(x) (x - <span class="fn-name">mean
       <div class="tour-item" id="r-step">
         <div class="tour-text">
           <span class="tour-tag">R in the middle</span>
-          <h3>Run one step in R and stay in Ibex</h3>
-          <p>With <code>fallback = "r"</code>, an expression that Ibex cannot run is run in R, and the table stays in Ibex. Only the columns the expression reads go to R, and the verbs that follow are native again.</p>
-          <p>This holds for <code>mutate()</code>, <code>transmute()</code>, <code>filter()</code> and <code>summarise()</code>; other verbs still collect, with a warning. The plan so far runs at that point, so <code>select()</code> the columns you need first when the file is wide.</p>
+          <h3>R fills in what Ibex does not have</h3>
+          <p>Ibex will never have all of R. When it cannot run an expression, R does, and the table stays in Ibex: in <code>mutate()</code>, <code>filter()</code> and <code>summarise()</code>, only the columns the expression reads go to R. The verbs that follow run in Ibex again.</p>
+          <p>A verb that Ibex does not have, such as <code>group_modify()</code>, takes the whole table to R and back. The plan so far runs at that point, so <code>select()</code> the columns you need first when the file is wide.</p>
+          <p>With <code>fallback = "warn"</code> the rest of the pipeline runs in dplyr instead, after a warning.</p>
         </div>
         <div class="tour-code">
 <pre><code>slope &lt;- <span class="kw">function</span>(y, x) <span class="fn-name">coef</span>(<span class="fn-name">lm</span>(y ~ x))[[<span class="num">2</span>]]
 
-<span class="fn-name">ibex_tbl</span>(prices, fallback = <span class="str">"r"</span>) |&gt;
+<span class="fn-name">ibex_tbl</span>(prices) |&gt;
   <span class="fn-name">summarise</span>(trend = <span class="fn-name">slope</span>(price, day), .by = symbol) |&gt;  <span class="cm"># in R</span>
   <span class="fn-name">arrange</span>(<span class="fn-name">desc</span>(trend)) |&gt;                                <span class="cm"># in Ibex</span>
   <span class="fn-name">collect</span>()</code></pre>

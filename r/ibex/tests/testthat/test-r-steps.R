@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Bob Jansen
 
-# With fallback = "r", what Ibex cannot run is run in R and the table stays in Ibex.
+# With fallback = "r", the default, what Ibex cannot run is run in R and the table stays in Ibex.
 
 steps_input <- function() tibble::tibble(
     g = rep(c("b", "a", "b"), c(4, 5, 3)),
@@ -16,9 +16,9 @@ clip <- function(v) if (length(v) > 3) pmin(v, 5) else -v
 
 expect_stays <- function(run, input = steps_input()) {
     # From a data frame, and from a plan with steps in it.
-    for (table in list(ibex_tbl(input, fallback = "r"),
-                       dplyr::filter(ibex_tbl(input, fallback = "r"), i < 100L))) {
-        expect_no_warning(got <- run(table))
+    for (table in list(ibex_tbl(input),
+                       dplyr::filter(ibex_tbl(input), i < 100L))) {
+        expect_no_warning(got <- suppressMessages(run(table)))
         expect_s3_class(got, "ibex_tbl")
         expected <- run(input)
         expect_identical(dplyr::group_vars(got), dplyr::group_vars(expected))
@@ -107,6 +107,43 @@ test_that("random numbers are drawn once, in dplyr's order", {
     expect_equal(got, draw(dplyr::mutate(steps_input(), a = runif(dplyr::n()), b = as.list(i))))
 })
 
+test_that("a verb that Ibex does not have gives its table back", {
+    expect_stays(\(t) dplyr::group_by(t, g) |> dplyr::group_modify(~ head(.x, 1)) |> dplyr::filter(i > 1))
+    expect_stays(\(t) dplyr::group_by(t, g) |> dplyr::do(head(., 2)))
+    expect_stays(\(t) dplyr::arrange(t, dnorm(x)))
+    expect_stays(\(t) dplyr::mutate(t, a = clip(x), .keep = "used"))
+    grouped <- dplyr::group_by(ibex_tbl(steps_input()), g)
+    expect_length(suppressMessages(dplyr::group_split(grouped)), 2L)
+})
+
+test_that("R does not run a function inside a window()", {
+    for (policy in c("r", "warn", "error")) {
+        table <- window(ibex_tbl(steps_input(), fallback = policy), "2 rows")
+        expect_error(dplyr::mutate(table, a = clip(x)), if (policy == "error") "Cannot translate" else "R has no window",
+                     class = "ibex_translation_error")
+    }
+})
+
+test_that("a message says what R runs, once", {
+    odd <- function(v) if (length(v)) v
+    table <- ibex_tbl(steps_input())
+    said <- function(code) {
+        messages <- character()
+        withCallingHandlers(code, ibex_r_step_message = function(m) {
+            messages <<- c(messages, strsplit(conditionMessage(m), "\n")[[1L]][[1L]])
+            invokeRestart("muffleMessage")
+        })
+        messages
+    }
+    expect_identical(said(dplyr::mutate(table, a = odd(x + 41), b = x + 1)), "Ibex cannot run `odd(x + 41)`, so R does.")
+    expect_identical(said(dplyr::filter(table, odd(x + 41) > 1)), character())
+    expect_identical(said(dplyr::group_indices(table)), "Ibex cannot run `group_indices()`, so R does.")
+    expect_identical(said(dplyr::mutate(table, a = x + 1)), character())
+    long <- said(dplyr::mutate(table, a = odd(x + 1000000 + 2000000 + 3000000 + 4000000 + 5000000 + 6000000)))
+    expect_lt(nchar(long), 100)
+    expect_identical(said(dplyr::mutate(ibex_tbl(steps_input(), fallback = "collect"), a = odd(x + 42))), character())
+})
+
 test_that("what does not fit falls back as a whole, with a warning", {
     table <- ibex_tbl(steps_input(), fallback = "r")
     whole <- function(run) {
@@ -116,16 +153,15 @@ test_that("what does not fit falls back as a whole, with a warning", {
     }
     whole(\(t) dplyr::mutate(t, a = as.list(x)))
     whole(\(t) dplyr::mutate(t, a = d - rev(d)))
-    whole(\(t) dplyr::mutate(t, a = clip(x), .keep = "used"))
     # A date between two days, one without an end, and a missing level.
     whole(\(t) dplyr::mutate(t, a = mean(d)))
     whole(\(t) dplyr::mutate(t, a = structure(rep(Inf, dplyr::n()), class = "Date")))
     whole(\(t) dplyr::mutate(t, a = addNA(factor(ifelse(i > 3, NA, s)))))
-    whole(\(t) dplyr::group_by(t, g) |> dplyr::group_modify(~ head(.x, 1)))
+    whole(\(t) dplyr::rowwise(t))
     # dplyr's own error.
     fails <- function(v) stop("no luck")
-    expect_error(suppressWarnings(dplyr::mutate(table, a = fails(x))), "a = fails(x)", fixed = TRUE)
-    expect_error(suppressWarnings(dplyr::filter(table, fails(x))), "no luck|filter")
+    expect_error(dplyr::mutate(table, a = fails(x)), "a = fails(x)", fixed = TRUE)
+    expect_error(dplyr::filter(table, fails(x)), "no luck|filter")
     # The other settings do what they did.
     expect_error(dplyr::mutate(ibex_tbl(steps_input(), fallback = "error"), a = clip(x)),
                  class = "ibex_translation_error")
@@ -138,5 +174,6 @@ test_that("a TimeFrame keeps its index", {
     expect_s3_class(got, "ibex_tbl")
     bars <- function(t) dplyr::collect(resample(t, "2h", a = sum(a, na.rm = TRUE)))
     expect_equal(sum(bars(got)$a), sum(clip(steps_input()$x), na.rm = TRUE))
-    expect_warning(dplyr::mutate(frame, p = rev(p)), class = "ibex_fallback_warning")
+    # Overwritten, it is an index no more.
+    expect_null(suppressMessages(dplyr::mutate(frame, p = rev(p)))$time_index)
 })

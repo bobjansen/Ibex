@@ -111,7 +111,7 @@ test_that("cut() names the intervals as base R does", {
         function(t) dplyr::mutate(t, a = cut(x - mean(i), c(-5, 0, 5)), .by = h),
         function(t) dplyr::arrange(dplyr::mutate(t, a = cut(x, c(0, 2, 5, 10))), a)
     )
-    refuse(function(t) dplyr::mutate(t, a = cut(x, 3)), function(t) dplyr::mutate(t, a = cut(x, c(1, 1, 2))),
+    refuse(function(t) dplyr::mutate(t, a = cut(x, 3), .by = h), function(t) dplyr::mutate(t, a = cut(x, c(1, 1, 2))),
            function(t) dplyr::mutate(t, a = cut(x, c(0, 5, 9), labels = "one")), function(t) dplyr::mutate(t, a = cut(s, 1:3)))
 })
 
@@ -125,7 +125,7 @@ test_that("factor() takes constant levels", {
         function(t) dplyr::mutate(t, a = factor(o, levels = c("l", "m")), b = ordered(s, levels = known)),
         function(t) dplyr::arrange(dplyr::mutate(t, a = factor(s, levels = known)), a)
     )
-    refuse(function(t) dplyr::mutate(t, a = factor(s)), function(t) dplyr::mutate(t, a = as.factor(s)),
+    refuse(function(t) dplyr::mutate(t, a = factor(s), .by = h), function(t) dplyr::mutate(t, a = factor(s, exclude = "a")),
            function(t) dplyr::mutate(t, a = factor(x, levels = c(1, 1.5))),
            function(t) dplyr::mutate(t, a = factor(i, levels = c("a", "b"))),
            function(t) dplyr::mutate(t, a = factor(s, levels = c("a", "a"))))
@@ -147,4 +147,36 @@ test_that("if_else() and case_when() give factors with the levels of all values"
         function(t) dplyr::mutate(t, a = dplyr::case_when(x > 4 ~ f, i > 3 ~ h), b = dplyr::case_when(i > 3 ~ factor("q"), .default = f)),
         function(t) dplyr::arrange(dplyr::mutate(t, a = dplyr::if_else(i > 2, f, h)), a)
     )
+})
+
+test_that("factor() and cut() find levels in the data", {
+    input <- tibble::tibble(
+        s = c("b", "a", "C", NA, "B", "a", "10", "9"), x = c(1.5, 2, NA, 0, -0, 1e5, 0.1, 3),
+        i = c(3L, NA, 10L, 2L, 2L, -1L, 3L, 7L), b = c(TRUE, NA, FALSE, TRUE, TRUE, FALSE, NA, FALSE),
+        d = as.Date("2026-01-01") + c(3, NA, 1, 1, 0, 9, 4, 5),
+        f = factor(c("m", "l", NA, "m", "l", "l", "m", "m"), levels = c("m", "zz", "l")),
+        o = factor(rep(c("u", "v"), 4), levels = c("w", "v", "u"), ordered = TRUE)
+    )
+    prepare <- list(identity, function(t) dplyr::filter(t, i > 2), function(t) dplyr::mutate(t, s = toupper(s), x = x * 2))
+    for (expr in rlang::exprs(
+        factor(s), as.factor(s), ordered(s), as.integer(factor(s)), factor(x), factor(i), factor(b), factor(d), factor(f), factor(o),
+        droplevels(f), droplevels(o), factor(b, labels = c("n", "y")), factor(b, labels = "v"), factor(paste(b, i)),
+        factor(ifelse(i > 2, "hi", "lo")), cut(x, 3), cut(i, 4), cut(i, 3, labels = FALSE), cut(x, 2, labels = c("lo", "hi")),
+        cut(x, 3, right = FALSE)
+    )) for (first in prepare) {
+        run <- function(t) dplyr::collect(dplyr::mutate(first(t), v = !!expr))$v
+        got <- run(ibex_tbl(input, fallback = "error"))
+        expected <- run(input)
+        if (is.integer(expected)) got <- as.integer(got)
+        expect_identical(got, expected, info = rlang::expr_text(expr))
+    }
+    nan <- ibex_tbl(tibble::tibble(x = c(1, NaN)), fallback = "error")
+    # R has a level for NaN.
+    expect_error(dplyr::mutate(nan, v = factor(x)), class = "ibex_translation_error")
+    # Rows that Ibex draws stay the same, and have only their own levels.
+    old <- options(ibex.sampling = "ibex")
+    on.exit(options(old))
+    random <- dplyr::slice_sample(ibex_tbl(input, fallback = "error"), n = 4)
+    drawn <- dplyr::collect(dplyr::mutate(random, v = factor(i)))
+    expect_identical(drawn$v, factor(drawn$i))
 })

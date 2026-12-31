@@ -1761,10 +1761,10 @@ test_that("add_count and add_tally retain rows and restore grouping", {
     expect_s3_class(got, "ibex_tbl")
     expect_identical(dplyr::group_vars(got), "g")
     expect_equal(dplyr::collect(got), counted(input))
-    expect_error(dplyr::add_count(rx, bucket = as.factor(h)), class = "ibex_translation_error")
+    expect_error(dplyr::add_count(rx, bucket = factor(h, exclude = "a")), class = "ibex_translation_error")
     replay <- ibex_tbl(input, fallback = "collect")
-    expect_equal(dplyr::add_count(replay, bucket = as.factor(h)),
-                 dplyr::add_count(input, bucket = as.factor(h)))
+    expect_equal(dplyr::add_count(replay, bucket = factor(h, exclude = "a")),
+                 dplyr::add_count(input, bucket = factor(h, exclude = "a")))
 })
 
 test_that("filter_out drops only true predicates and preserves group semantics", {
@@ -2255,8 +2255,8 @@ test_that("computed group keys are evaluated on the whole input in sequence", {
     expect_equal(dplyr::collect(check_missing(ibex_tbl(missing, fallback = "error"))),
                  check_missing(missing))
     replay <- ibex_tbl(input, fallback = "collect")
-    expect_equal(dplyr::group_by(replay, bucket = as.factor(x)),
-                 dplyr::group_by(input, bucket = as.factor(x)))
+    expect_equal(dplyr::group_by(replay, bucket = factor(x, exclude = 1)),
+                 dplyr::group_by(input, bucket = factor(x, exclude = 1)))
 })
 
 test_that("%in% takes a long list", {

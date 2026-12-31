@@ -169,6 +169,7 @@ ibex_translate_cut <- function(expr, quo_env, x, context, state, inside_aggregat
                                                 dig.lab = 3L, ordered_result = FALSE) NULL)
     flag <- function(arg, default) ibex_constant_flag(arg, default, quo_env, x, state, expr)
     breaks <- ibex_constant_argument(args$breaks, quo_env, x, state, expr)
+    if (is.numeric(breaks) && length(breaks) == 1L) breaks <- ibex_even_breaks(args$x, breaks, quo_env, x, context, state, expr)
     if (!is.numeric(breaks) || is.object(breaks) || length(breaks) < 2L || length(breaks) > 1000L || anyNA(breaks) ||
         anyDuplicated(breaks)) {
         ibex_unsupported("Native cut() requires the breaks themselves, each once.", expr)
@@ -237,16 +238,87 @@ ibex_level_values <- function(levels, type) {
     as.double(numbers)
 }
 
-# factor() with constant levels. Without them they are the values of the column,
-# which a lazy plan does not know.
+# What `summary`, a function of a table with the one column `value`, gives for the
+# rows that the verb gets. This runs the plan so far, for that column.
+ibex_ask_rows <- function(value, summary, x, context, state, expr) {
+    refuse <- function(message) ibex_unsupported(message, expr)
+    if (!context %in% c("update", "filter") || !is.null(state$positions) || length(state$groups)) {
+        # By group, each has levels of its own.
+        refuse("Levels that depend on the data are native only in a mutate() or filter() without groups.")
+    }
+    if (!is.null(x$pending_window) || length(state$ordered_shifts) || !length(value$refs)) {
+        refuse("The levels of this factor depend on the data. Use factor() with `levels`.")
+    }
+    rows <- ibex_add_helpers(x, state)
+    name <- ibex_private_name(rows)
+    rows <- ibex_add_private_field(rows, name, value$code, value$type, scalars = state$scalars)
+    rows$fallback_policy <- "error"
+    column <- rlang::inject(dplyr::select(dplyr::ungroup(rows), value = !!name))
+    tryCatch(collect(summary(column)), error = function(e) refuse("The values of this column could not be read."))
+}
+
+# factor() without levels: they are the values of the column in R's order. A factor
+# keeps those of its levels that are there.
+ibex_factor_of_values <- function(value, labels, ordered, x, context, state, expr) {
+    if (!value$type %in% c("String", "Categorical", "Int64", "Float64", "Bool", "Date") ||
+        (value$type == "Categorical" && is.null(value$levels) && !identical(value$code$kind, "column"))) {
+        ibex_unsupported(paste0("Native factor() does not find the levels of ", value$type, " values."), expr)
+    }
+    present <- ibex_ask_rows(value, function(column) head(dplyr::distinct(column), 10002L), x, context, state, expr)$value
+    if (is.factor(present)) present <- as.character(present)
+    # R has a level for NaN, which index_in() does not find.
+    if (is.double(present) && any(is.nan(present))) ibex_unsupported("Native factor() takes no NaN.", expr)
+    present <- present[!is.na(present)]
+    if (!length(present) || length(present) > 10000L) {
+        ibex_unsupported("Native factor() takes a column with one to 10,000 different values.", expr)
+    }
+    values <- if (is.null(value$levels)) sort(unique(present)) else {
+        value$levels[value$levels %in% enc2utf8(present)]
+    }
+    if (value$type == "Int64") {
+        # Its text is that of an integer.
+        if (any(abs(values) > .Machine$integer.max)) ibex_unsupported("Native factor() takes integers of 32 bits.", expr)
+        values <- as.integer(values)
+    }
+    levels <- as.character(values)
+    if (anyDuplicated(levels)) ibex_unsupported("Different values have the same text.", expr)
+    if (is.null(labels)) labels <- levels
+    if (is.atomic(labels) && length(labels) == 1L && length(values) > 1L) labels <- paste0(labels, seq_along(values))
+    if (!is.atomic(labels) || length(labels) != length(values) || anyNA(labels)) {
+        ibex_unsupported("Native factor() requires a label for each level.", expr)
+    }
+    if (value$type %in% c("String", "Categorical")) values <- enc2utf8(levels)
+    place <- ibex_call("index_in", list(value$code, ibex_capture_series(state, values)))
+    ibex_new_factor(value, place, as.character(labels), ordered, state)
+}
+
+# The breaks that cut() makes for `count` intervals of one width.
+ibex_even_breaks <- function(arg, count, quo_env, x, context, state, expr) {
+    if (is.na(count) || count < 2 || count > 1000) ibex_unsupported("Native cut() takes two to 1000 intervals.", expr)
+    value <- ibex_translate_expr(arg, quo_env, x, context, state)
+    if (!value$type %in% c("Int64", "Float64")) ibex_unsupported("Native cut() requires a numeric column.", expr)
+    ends <- ibex_ask_rows(value, function(column) {
+        dplyr::summarise(column, low = min(.data$value, na.rm = TRUE), high = max(.data$value, na.rm = TRUE))
+    }, x, context, state, expr)
+    ends <- as.double(c(ends$low, ends$high))
+    if (length(ends) != 2L || !all(is.finite(ends)) || ends[[1L]] == ends[[2L]]) {
+        ibex_unsupported("Native cut() requires different finite values.", expr)
+    }
+    # As cut.default() has it.
+    count <- as.integer(count + 1)
+    width <- ends[[2L]] - ends[[1L]]
+    breaks <- seq.int(ends[[1L]], ends[[2L]], length.out = count)
+    breaks[c(1L, count)] <- c(ends[[1L]] - width / 1000, ends[[2L]] + width / 1000)
+    breaks
+}
+
+# factor() with constant levels, or with those that the values of the column make.
 ibex_translate_factor <- function(fn, expr, quo_env, x, context, state, inside_aggregate) {
     if (fn == "as.factor") {
         value <- ibex_translate_expr(ibex_match_arguments(expr, function(x) NULL)$x, quo_env, x, context, state,
                                      inside_aggregate)
-        if (!ibex_is_known_factor(value)) {
-            ibex_unsupported("The levels of this factor depend on the data. Use factor() with `levels`.", expr)
-        }
-        return(value)
+        if (ibex_is_known_factor(value)) return(value)
+        return(ibex_factor_of_values(value, NULL, FALSE, x, context, state, expr))
     }
     if (!ibex_uses_column(expr, x, state)) {
         # One value, for every row.
@@ -257,11 +329,15 @@ ibex_translate_factor <- function(fn, expr, quo_env, x, context, state, inside_a
         one <- ibex_expr_result(NULL, "Int64", FALSE)
         return(ibex_new_factor(one, "0", levels(value)[value], is.ordered(value), state, levels(value)))
     }
-    args <- ibex_match_arguments(expr, if (fn == "ordered") function(x, levels, labels = levels) NULL else
-        function(x, levels, labels = levels, ordered = NULL) NULL)
+    args <- ibex_match_arguments(expr, if (fn == "ordered") function(x, levels = NULL, labels = levels) NULL else
+        function(x, levels = NULL, labels = levels, ordered = NULL) NULL)
     value <- ibex_translate_expr(args$x, quo_env, x, context, state, inside_aggregate)
     ordered <- if (fn == "ordered") TRUE else {
         ibex_constant_flag(args$ordered, ibex_is_known_factor(value) && ibex_is_ordered(value$levels), quo_env, x, state, expr)
+    }
+    if (is.null(args$levels)) {
+        labels <- if (!is.null(args$labels)) ibex_constant_argument(args$labels, quo_env, x, state, expr) %||% NA
+        return(ibex_factor_of_values(value, labels, ordered, x, context, state, expr))
     }
     levels <- ibex_constant_argument(args$levels, quo_env, x, state, expr)
     if (is.factor(levels)) levels <- as.character(levels)

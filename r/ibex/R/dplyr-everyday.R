@@ -6,7 +6,7 @@
 
 ibex_everyday_calls <- list(
     base = c("duplicated", "seq_along", "seq_len", "rowSums", "rowMeans", "anyNA", "is.element", "match", "proportions",
-             "prop.table", "which", "sort", "order", "c", ":"),
+             "prop.table", "droplevels", "which", "sort", "order", "c", ":"),
     utils = c("head", "tail"),
     stats = "na.omit"
 )
@@ -304,6 +304,11 @@ ibex_translate_everyday <- function(identity, expr, quo_env, x, context, state, 
         seen <- ibex_occurrence(list(value), x, context, state, expr)
         return(ibex_expr_result(ibex_fragment("(", seen, " > 1)"), "Bool", FALSE,
                                 refs = if (inside_aggregate) character() else seen$name))
+    }
+    if (fn == "droplevels") {
+        value <- translate(ibex_match_arguments(expr, function(x) NULL)$x)
+        if (!ibex_is_known_factor(value)) refuse("requires a factor.")
+        return(ibex_factor_of_values(value, NULL, ibex_is_ordered(value$levels), x, context, state, expr))
     }
     if (fn == "match") return(ibex_translate_match(expr, quo_env, x, context, state, inside_aggregate))
     if (fn %in% c("rowSums", "rowMeans")) {

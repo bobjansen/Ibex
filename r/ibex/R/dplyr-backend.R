@@ -2538,7 +2538,8 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             return(ibex_translate_joint_reduction(fn, value_args, args, arg_names, quo_env, x, context, state, inside_aggregate, expr))
         }
         if (length(value_args) != 1L) ibex_unsupported(paste0("`", fn, "()` requires one data argument."), expr)
-        subset <- ibex_translate_subset(value_args[[1L]], quo_env, x, context, state)
+        subset <- (if (!fn %in% c("first", "last")) ibex_translate_plain_diff(value_args[[1L]], quo_env, x, context, state, expr)) %||%
+            ibex_translate_subset(value_args[[1L]], quo_env, x, context, state)
         if (!is.null(subset) && fn %in% c("first", "last")) {
             if (length(args) != 1L) ibex_unsupported(paste0("Unsupported arguments to `", fn, "()`."), expr)
             return(ibex_subset_element(subset, if (fn == "first") 1 else -1, x, context, state, expr))
@@ -2580,6 +2581,7 @@ ibex_translate_expr <- function(expr, quo_env, x, context, state, inside_aggrega
             if (!is.null(subset) && fn %in% c("sd", "var", "median") && value$type == "Float64") {
                 missing_test <- ibex_fragment(missing_test, " || ", ibex_call("is_nan", list(value$code)))
             }
+            if (identical(missing_test, "false")) missing_test <- NULL
             value$nullable <- FALSE
         }
         if (value$nullable && !na_rm && !fn %in% c("median", "sd", "var", "first", "last")) ibex_unsupported(paste0("`", fn, "()` on nullable data requires `", na_name, " = TRUE` for native execution."), expr)

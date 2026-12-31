@@ -90,3 +90,29 @@ print(collect(left_join(
     ibex_tbl(events, fallback = "error"), quotes,
     by = join_by(closest(event >= quote)), multiple = "all"
 )))
+
+# A function of your own runs in Ibex if its body does.
+prices <- tibble(
+    symbol = rep(c("A", "B"), each = 50),
+    day = rep(1:50, 2),
+    price = 100 + cumsum(sin(1:100))
+)
+zscore <- function(x) (x - mean(x)) / sd(x)
+scored <- ibex_tbl(prices, fallback = "error") |>
+    mutate(z = zscore(price), .by = symbol)
+print(collect(scored))
+
+# The last 20 rows of each symbol, in the order of the table.
+averages <- ibex_tbl(prices, fallback = "error") |>
+    group_by(symbol) |>
+    window("20 rows") |>
+    mutate(average = mean(price), high = max(price)) |>
+    ungroup()
+print(collect(averages))
+
+# Ibex cannot fit this model. With fallback = "r", R does, and the table stays in Ibex.
+slope <- function(y, x) coef(lm(y ~ x))[[2]]
+trends <- ibex_tbl(prices, fallback = "r") |>
+    summarise(trend = slope(price, day), .by = symbol) |>
+    arrange(desc(trend))
+print(collect(trends))

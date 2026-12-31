@@ -8,6 +8,8 @@
 #include <ibex/ir/node.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
+#include <ibex/repl/repl.hpp>
+#include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
@@ -22,12 +24,15 @@
 #include <exception>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <ranges>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -158,25 +163,29 @@ auto context(std::size_t threads) -> runtime::ExecutionContext {
     return exec;
 }
 
-/// `table` with each text column as String: files number their texts differently.
-auto with_plain_text(const Table& table) -> Table {
+/// `table` with each text column as String, as files number their texts differently,
+/// and without a bitmap where no row is null.
+auto normal(const Table& table) -> Table {
     Table out;
     for (const auto& entry : table.columns) {
-        const auto* codes = std::get_if<Column<Categorical>>(entry.column.get());
-        if (codes == nullptr) {
-            out.add_column_from(entry.name, entry);
-            continue;
-        }
         const auto* validity = entry.validity.has_value() ? &*entry.validity : nullptr;
-        Column<std::string> texts;
-        for (std::size_t row = 0; row < codes->size(); ++row) {
-            const bool is_null = validity != nullptr && !(*validity)[row];
-            texts.push_back(is_null ? std::string_view{} : (*codes)[row]);
+        bool any_null = false;
+        for (std::size_t row = 0; validity != nullptr && row < validity->size(); ++row) {
+            any_null = any_null || !(*validity)[row];
         }
-        if (validity != nullptr) {
-            out.add_column(entry.name, std::move(texts), *validity);
+        runtime::ColumnValue column = *entry.column;
+        if (const auto* codes = std::get_if<Column<Categorical>>(entry.column.get())) {
+            Column<std::string> texts;
+            for (std::size_t row = 0; row < codes->size(); ++row) {
+                const bool is_null = any_null && !(*validity)[row];
+                texts.push_back(is_null ? std::string_view{} : (*codes)[row]);
+            }
+            column = std::move(texts);
+        }
+        if (any_null) {
+            out.add_column(entry.name, std::move(column), *validity);
         } else {
-            out.add_column(entry.name, std::move(texts));
+            out.add_column(entry.name, std::move(column));
         }
     }
     return out;
@@ -184,7 +193,7 @@ auto with_plain_text(const Table& table) -> Table {
 
 void check_same(const Table& expected, const Table& actual) {
     CHECK(expected.rows() == actual.rows());
-    if (auto mismatch = runtime::compare_tables(with_plain_text(expected), with_plain_text(actual));
+    if (auto mismatch = runtime::compare_tables(normal(expected), normal(actual));
         mismatch.has_value()) {
         FAIL_CHECK(mismatch->message());
     }
@@ -417,4 +426,270 @@ TEST_CASE("parquet folder: a file that changes after opening is an error", "[par
     fs::remove(folder.path("s7/part-1004.parquet"));
     CHECK_FALSE(
         read_parquet_lazy(folder.path("s7"))->materialize(context(1)).value().columns.empty());
+}
+
+namespace {
+
+/// Rows [begin, end) with the columns that `hive` puts in the folder names.
+auto rows_with_folders(std::size_t begin, std::size_t end, std::int64_t year,
+                       const std::optional<std::string>& place, Date day) -> Table {
+    Table table = rows_of(begin, end);
+    const std::size_t rows = end - begin;
+    Column<std::int64_t> years;
+    Column<std::string> places;
+    Column<Date> days;
+    for (std::size_t row = 0; row < rows; ++row) {
+        years.push_back(year);
+        places.push_back(place.value_or(""));
+        days.push_back(day);
+    }
+    table.add_column("year", std::move(years));
+    if (place.has_value()) {
+        table.add_column("place", std::move(places));
+    } else {
+        table.add_column("place", std::move(places), runtime::ValidityBitmap(rows, false));
+    }
+    table.add_column("week", std::move(days));
+    return table;
+}
+
+/// 24 files below `hive`, and the same rows and columns in `one.parquet`.
+void write_hive(const TempFolder& folder) {
+    std::vector<Table> parts;
+    std::size_t row = 0;
+    for (const std::int64_t year : {2024, 2025, 2026}) {
+        // In the order of the folder names.
+        for (const char* place : {"New%20York", "__HIVE_DEFAULT_PARTITION__", "a", "z=z"}) {
+            for (const char* week : {"2026-01-05", "2026-01-12"}) {
+                const std::size_t rows = 100 + ((row * 7) % 1500);
+                std::string name = "hive/year=" + std::to_string(year);
+                name.append("/place=").append(place).append("/week=").append(week);
+                folder.add(name + "/0.parquet", rows_of(row, row + rows));
+                const std::string text = place;
+                const auto shown = text == "New%20York"     ? std::optional<std::string>{"New York"}
+                                   : text.starts_with("__") ? std::nullopt
+                                                            : std::optional{text};
+                parts.push_back(rows_with_folders(
+                    row, row + rows, year, shown,
+                    Date{std::string_view{week} == "2026-01-05" ? 20'458 : 20'465}));
+                parts.back().logical_rows = rows;
+                row += rows;
+            }
+        }
+    }
+    folder.add("one.parquet", value_of(join_dataset_parts(std::move(parts), context(1))));
+}
+
+/// `table` without the parts that `where` rules out, as a planner asks for it.
+auto pruned_by(const runtime::LazyTable& table, const std::vector<ir::Expr>& where)
+    -> runtime::LazyTable::Pruned {
+    auto pruned = table.pruned(where, nullptr);
+    if (!pruned.has_value()) {
+        throw std::runtime_error("no condition is on a folder column");
+    }
+    return std::move(*pruned);
+}
+
+/// A query on a source, as a planner runs it: whole parts are left out first.
+auto pruned_where(const runtime::LazyTable& table, const std::set<std::string>& names,
+                  const std::vector<ir::Expr>& where, const runtime::ExecutionContext& exec)
+    -> Table {
+    const auto pruned = pruned_by(table, where);
+    return value_of(pruned.source->project_where(names, pruned.conjuncts, exec));
+}
+
+}  // namespace
+
+TEST_CASE("parquet folder: the folder names give columns", "[parquet][dataset]") {
+    const TempFolder folder;
+    write_hive(folder);
+    const auto one = read_parquet_lazy(folder.path("one.parquet"));
+    const auto shape = read_parquet_lazy(folder.path("hive"));
+    std::set<std::string> all;
+    REQUIRE(shape->schema().columns.size() == one->schema().columns.size());
+    for (std::size_t i = 0; i < one->schema().columns.size(); ++i) {
+        all.insert(one->schema().columns[i].name);
+        CHECK(shape->schema().columns[i].name == one->schema().columns[i].name);
+    }
+    CHECK(shape->column_stats().at("year").min == 2024);
+    CHECK(shape->column_stats().at("year").max == 2026);
+    CHECK(shape->column_stats().at("place").null_count ==
+          one->column_stats().at("place").null_count);
+
+    // The filter, the columns, and whether a folder column decides some of it.
+    using Read = std::tuple<std::string, std::set<std::string>, bool>;
+    const std::vector<Read> reads{
+        {"", all, false},
+        {"", {"year"}, false},
+        {"", {"place", "id"}, false},
+        {"year == 2025", all, true},
+        {"year == 2025", {"id"}, true},
+        {"year == 2025", {"place"}, true},
+        {"year >= 2025 && id < 9000", {"id", "week"}, true},
+        {"year == 2031", all, true},
+        {"year == 2031 && holes > 5.0", {"id", "place"}, true},
+        {R"(place == "New York")", all, true},
+        {R"(place != "a" && key < 700)", {"key", "place"}, true},
+        {"place is null", {"id", "place"}, true},
+        {R"(place is not null && sym == "s2")", {"id"}, true},
+        {R"(week == date"2026-01-12" && note == "note 77")", {"id", "week"}, true},
+        {R"(year == 2024 || place == "a")", {"id", "year"}, true},
+        {"year == 2024 || key < 100", {"id", "year"}, false},
+        {"year + key > 6000", {"id", "place"}, false},
+        {"id >= 3000 && id < 9000", {"id", "year", "place"}, false},
+    };
+    for (const auto& [filter, names, by_folder] : reads) {
+        const auto where = conjuncts(filter);
+        const auto expected = value_of(one->project_where(names, where, context(1)));
+        for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+            INFO(threads << " threads, filter " << filter);
+            const auto exec = context(threads);
+            const auto lazy = read_parquet_lazy(folder.path("hive"));
+            check_same(expected, value_of(lazy->project_where(names, where, exec)));
+            CHECK(lazy->pruned(where, nullptr).has_value() == by_folder);
+
+            lazy->clear_cache();
+            runtime::LazyTablePtr source = lazy;
+            auto rest = where;
+            if (by_folder) {
+                check_same(expected, pruned_where(*lazy, names, where, exec));
+                const auto pruned = pruned_by(*lazy, where);
+                source = pruned.source;
+                rest = pruned.conjuncts;
+                CHECK(rest.size() < where.size());
+            }
+            std::vector<Table> parts;
+            for (const auto& unit : source->scan_units()) {
+                parts.push_back(value_of(source->project_where_unit(names, rest, unit, exec)));
+                parts.back().logical_rows = parts.back().rows();
+            }
+            if (!parts.empty()) {
+                check_same(expected, value_of(join_dataset_parts(std::move(parts), exec)));
+            }
+        }
+    }
+    check_same(ext::parquet::read(folder.path("one.parquet")),
+               ext::parquet::read(folder.path("hive")));
+}
+
+TEST_CASE("parquet folder: a filter on a folder does not read the others", "[parquet][dataset]") {
+    const TempFolder folder;
+    write_hive(folder);
+    const auto lazy = read_parquet_lazy(folder.path("hive"));
+    fs::remove_all(folder.path("hive/year=2024"));
+    fs::remove_all(folder.path("hive/year=2025"));
+    const auto where = conjuncts("year == 2026 && key < 2500");
+    const auto expected = value_of(
+        read_parquet_lazy(folder.path("one.parquet"))->project_where({"id"}, where, context(1)));
+    REQUIRE(expected.rows() > 0);
+    for (const std::size_t threads : {std::size_t{1}, std::size_t{4}}) {
+        check_same(expected, pruned_where(*lazy, {"id"}, where, context(threads)));
+    }
+    // Narrowed, as a declared schema does, and narrowed further.
+    const auto some = lazy->narrowed({"id", "year"});
+    const auto pruned = pruned_by(*some, conjuncts("year == 2026"));
+    CHECK(pruned.source->schema().columns.size() == 2);
+    CHECK(pruned_by(*pruned.source, conjuncts("year < 2026")).source->rows() == 0);
+    CHECK_FALSE(lazy->materialize(context(1)).has_value());
+}
+
+TEST_CASE("parquet folder: a query opens only the folders its filters keep", "[parquet][dataset]") {
+    const TempFolder folder;
+    write_hive(folder);
+    const auto run = [&](const std::string& path, const std::string& query, bool cut) {
+        std::optional<Table> captured;
+        runtime::LazyTablePtr lazy;
+        runtime::ExternRegistry registry;
+        registry.register_lazy_table(
+            "read",
+            [&](const runtime::ExternArgs&) -> std::expected<runtime::LazyTablePtr, std::string> {
+                if (lazy == nullptr) {
+                    lazy = read_parquet_lazy(folder.path(path));
+                    if (cut) {  // any read of these files is now an error
+                        fs::rename(folder.path("hive/year=2024"), folder.path("away"));
+                    }
+                }
+                return lazy;
+            });
+        registry.register_scalar_table_consumer(
+            "capture", runtime::ScalarKind::Int,
+            [&](const Table& table,
+                const runtime::ExternArgs&) -> std::expected<runtime::ExternValue, std::string> {
+                captured = table;
+                return runtime::ExternValue{std::int64_t{0}};
+            });
+        const std::string script =
+            "extern fn read() -> DataFrame from \"x.hpp\";"
+            "extern fn capture(df: DataFrame) -> Int from "
+            "\"x.hpp\"; let t = read(); capture(" +
+            query + ");";
+        CHECK(repl::execute_script(script, registry));
+        if (cut) {
+            fs::rename(folder.path("away"), folder.path("hive/year=2024"));
+        }
+        REQUIRE(captured.has_value());
+        return *captured;
+    };
+    for (const std::string query : {
+             "t[filter year == 2025]",
+             "t[filter year > 2024 && id > 8000 && place is null, select { id, week }]",
+             "t[filter year > 2024, select { n = count(), s = sum(id) }, by { place }]",
+             "t[filter year == 2026][head 3]",
+             "t[filter year == 2030, select { n = count() }]",
+             // Two parts of one source, and a part of it on either side of a join.
+             "t[filter year == 2025, select { key, a = id }] join "
+             "t[filter year == 2026, select { key, b = id }] on key",
+             "t[filter year == 2025 && id < 6000, select { key, a = id }] semi join "
+             "t[filter year == 2026 && holes > 100.0, select { key }] on key",
+         }) {
+        INFO(query);
+        check_same(run("one.parquet", query, false), run("hive", query, true));
+    }
+    // Here all of the table is read, once.
+    const std::string both =
+        "t[select { key, a = id }] join t[filter year == 2026, "
+        "select { key, b = id }] on key";
+    check_same(run("one.parquet", both, false), run("hive", both, false));
+}
+
+TEST_CASE("parquet folder: a column in the folder and in the files", "[parquet][dataset]") {
+    const TempFolder folder;
+    const auto table = [](auto first, Column<double> second) {
+        Table out;
+        out.add_column("k", std::move(first));
+        out.add_column("v", std::move(second));
+        return out;
+    };
+    // As Polars writes them: the column keeps its place.
+    folder.add("same/k=1/a.parquet", table(Column<std::int64_t>{1, 1}, {1.0, 2.0}));
+    folder.add("same/k=2/a.parquet", table(Column<std::int64_t>{2, 2}, {3.0, 4.0}));
+    const auto same = read_parquet_lazy(folder.path("same"));
+    CHECK(same->schema().columns.front().name == "k");
+    CHECK(same->schema().columns.size() == 2);
+    check_same(table(Column<std::int64_t>{1, 1, 2, 2}, {1.0, 2.0, 3.0, 4.0}),
+               value_of(same->materialize(context(1))));
+    // With every column in memory there is nothing to leave out.
+    CHECK_FALSE(same->pruned(conjuncts("k == 2"), nullptr).has_value());
+    same->clear_cache();
+    CHECK(pruned_where(*same, {"v"}, conjuncts("k == 2"), context(1)).rows() == 2);
+
+    folder.add("other/k=1/a.parquet", table(Column<std::int64_t>{1, 1}, {1.0, 2.0}));
+    folder.add("other/k=2/a.parquet", table(Column<std::int64_t>{2, 7}, {3.0, 4.0}));
+    CHECK(error_of(folder.path("other")).contains("column 'k' has other values in"));
+    CHECK(error_of(folder.path("other")).contains("k=2/a.parquet"));
+
+    folder.add("text/k=x/a.parquet", table(Column<std::int64_t>{1, 1}, {1.0, 2.0}));
+    CHECK(error_of(folder.path("text")).contains("its folder says 'x'"));
+
+    // The type is that of the files: text keeps its zero.
+    folder.add("zero/k=01/a.parquet", table(Column<std::string>{"01", "01"}, {1.0, 2.0}));
+    check_same(table(Column<std::string>{"01", "01"}, {1.0, 2.0}),
+               value_of(read_parquet_lazy(folder.path("zero"))->materialize(context(1))));
+
+    // A folder name is no exact Float64, so the files give it.
+    folder.add("float/k=1.5/a.parquet", table(Column<double>{1.5, 1.5}, {1.0, 2.0}));
+    const auto floats = read_parquet_lazy(folder.path("float"));
+    check_same(table(Column<double>{1.5, 1.5}, {1.0, 2.0}),
+               value_of(floats->materialize(context(1))));
+    CHECK_FALSE(floats->pruned(conjuncts("k > 1.0"), nullptr).has_value());
 }

@@ -99,6 +99,12 @@ struct ScanInstanceSplit {
                                                   const std::set<std::string>& sources)
     -> ScanInstanceSplit;
 
+/// Give each occurrence of `sources` its own name, for a caller that also gives each
+/// name a source of its own: the parts of a folder of files that its filter keeps.
+/// Such instances share no decode, so they need none of the care described below.
+[[nodiscard]] auto isolate_scan_instances(NodePtr root, const std::set<std::string>& sources)
+    -> ScanInstanceSplit;
+
 /// Give each occurrence of a repeatedly-scanned, FILTERED source its own name.
 ///
 /// `scan_predicates` can only push a source's predicates when the source has

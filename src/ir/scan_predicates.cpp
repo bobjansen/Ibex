@@ -699,6 +699,17 @@ auto isolate_deferrable_probe_scans(NodePtr root, const std::set<std::string>& s
     return split;
 }
 
+auto isolate_scan_instances(NodePtr root, const std::set<std::string>& sources)
+    -> ScanInstanceSplit {
+    ScanInstanceSplit split;
+    if (root != nullptr && !sources.empty()) {
+        std::map<std::string, std::size_t> next_instance;
+        isolate_filtered(root, sources, next_instance, split.instances);
+    }
+    split.plan = std::move(root);
+    return split;
+}
+
 auto isolate_filtered_scan_instances(NodePtr root, const std::set<std::string>& sources)
     -> ScanInstanceSplit {
     ScanInstanceSplit split;

@@ -406,12 +406,19 @@ struct AbsorbedScanFilters {
 
         if (names.size() == 1) {
             const auto& name = *names.front();
-            const bool filtered = absorbed.applied.contains(name);
+            auto conjuncts = conjuncts_of(name);
+            auto* source = lazy;
+            auto pruned = lazy->pruned(conjuncts, scalars);
+            if (pruned.has_value()) {
+                source = pruned->source.get();
+                conjuncts = std::move(pruned->conjuncts);
+            }
             const auto limit = row_limits.find(name);
-            auto table = !filtered && limit != row_limits.end()
-                             ? decode_leading_lazy_rows(*lazy, demand.at(name), limit->second, exec)
-                             : decode_demanded_lazy_source(*lazy, demand.at(name), filtered,
-                                                           conjuncts_of(name), exec, scalars);
+            auto table =
+                conjuncts.empty() && limit != row_limits.end()
+                    ? decode_leading_lazy_rows(*source, demand.at(name), limit->second, exec)
+                    : decode_demanded_lazy_source(*source, demand.at(name), !conjuncts.empty(),
+                                                  conjuncts, exec, scalars);
             if (!table.has_value()) {
                 return std::unexpected(table.error());
             }
@@ -6919,6 +6926,38 @@ auto plan_calls_any_extern(const ir::Node& node, const std::set<std::string>& ca
     });
 }
 
+/// The sources that `plan` scans more than once, where the filter of every scan
+/// keeps only some parts of the source (`runtime::SourceParts`), and all scans
+/// together read no more rows than the source has.
+[[nodiscard]] auto sources_read_in_parts(const ir::Node& plan, const LazyTableRegistry& sources,
+                                         const runtime::ScalarRegistry& scalars)
+    -> std::set<std::string> {
+    struct Scans {
+        std::size_t count = 0;
+        std::size_t rows = 0;
+        bool all_in_parts = true;
+    };
+    std::map<std::string, Scans> by_source;
+    for (const auto& scan : ir::scan_predicates_by_occurrence(plan)) {
+        const auto source = sources.find(scan.source);
+        if (source == sources.end()) {
+            continue;
+        }
+        auto& scans = by_source[scan.source];
+        ++scans.count;
+        const auto pruned = source->second->pruned(scan.conjuncts, &scalars);
+        scans.all_in_parts = scans.all_in_parts && pruned.has_value();
+        scans.rows += pruned.has_value() ? pruned->source->rows() : 0;
+    }
+    std::set<std::string> out;
+    for (const auto& [name, scans] : by_source) {
+        if (scans.count > 1 && scans.all_in_parts && scans.rows <= sources.at(name)->rows()) {
+            out.insert(name);
+        }
+    }
+    return out;
+}
+
 /// Run the whole-script optimizer pipeline over one plan and execute it,
 /// returning the materialized result. Called once per shared binding, once per
 /// sink input, and once for the result plan by `try_execute_whole_script` --
@@ -7133,6 +7172,11 @@ auto plan_calls_any_extern(const ir::Node& node, const std::set<std::string>& ca
     // column aliases. Normalize those wrappers again so scan planning sees
     // predicates on the source's own columns, before decoding any payload.
     rewritten = ir::canonicalize(std::move(rewritten));
+    // One year of a folder of files joined to another: each occurrence becomes a
+    // source of its own, with only the parts that its filter keeps.
+    const auto read_in_parts = sources_read_in_parts(*rewritten, lazy_sources, scalars);
+    auto part_split = ir::isolate_scan_instances(std::move(rewritten), read_in_parts);
+    rewritten = std::move(part_split.plan);
     // Give the probe side of a self-referenced source its own name so its
     // decode can be deferred and bounded by the build side while the other
     // occurrence still reads the whole table (TPC-H q18).
@@ -7157,22 +7201,48 @@ auto plan_calls_any_extern(const ir::Node& node, const std::set<std::string>& ca
         eager_only.insert(instance);
     }
     auto instances = std::move(probe_split.instances);
+    instances.merge(std::move(part_split.instances));
     instances.merge(std::move(filter_split.instances));
-    const auto resolve_lazy = [&](const std::string& name) -> runtime::LazyTable* {
+    // Sources without the parts that their absorbed filters rule out.
+    std::map<std::string, runtime::LazyTablePtr> pruned_sources;
+    const auto resolve_lazy_ptr = [&](const std::string& name) -> runtime::LazyTablePtr {
+        if (const auto pruned = pruned_sources.find(name); pruned != pruned_sources.end()) {
+            return pruned->second;
+        }
         auto it = lazy_sources.find(name);
         if (it == lazy_sources.end()) {
             if (const auto inst = instances.find(name); inst != instances.end()) {
                 it = lazy_sources.find(inst->second);
             }
         }
-        return it == lazy_sources.end() ? nullptr : it->second.get();
+        return it == lazy_sources.end() ? nullptr : it->second;
+    };
+    const auto resolve_lazy = [&](const std::string& name) -> runtime::LazyTable* {
+        return resolve_lazy_ptr(name).get();
     };
     // Absorb scan filters before computing demand, so a column referenced
     // only by a pushed filter is decoded for the selection but never
     // gathered into the scan's output. Scalar lets are resolved before this
     // plan is built, so pushed predicates can evaluate lexical scalar refs.
-    const auto absorbed = absorb_lazy_scan_filters(
+    auto absorbed = absorb_lazy_scan_filters(
         rewritten, [&](const std::string& name) { return resolve_lazy(name) != nullptr; });
+    // The part of each source's rows that is left after leaving out whole parts.
+    std::map<std::string, double> kept_of_source;
+    for (const auto& name : absorbed.applied) {
+        if (eager_only.contains(name)) {
+            continue;  // `decode_demanded_lazy_sources` weighs its occurrences together
+        }
+        auto& conjuncts = absorbed.predicates.at(name);
+        const auto whole = resolve_lazy_ptr(name);
+        if (auto pruned = whole->pruned(conjuncts, &scalars); pruned.has_value()) {
+            kept_of_source.emplace(name, whole->rows() == 0
+                                             ? 1.0
+                                             : static_cast<double>(pruned->source->rows()) /
+                                                   static_cast<double>(whole->rows()));
+            conjuncts = std::move(pruned->conjuncts);
+            pruned_sources.emplace(name, std::move(pruned->source));
+        }
+    }
     // What absorption just took out of the tree. The deferred-probe gate
     // weighs a build side's filtered row estimate against its own table's
     // size, and `remove_applied_scan_filters` deleted exactly the Filter
@@ -7185,7 +7255,8 @@ auto plan_calls_any_extern(const ir::Node& node, const std::set<std::string>& ca
         if (conjuncts == absorbed.predicates.end()) {
             continue;
         }
-        double selectivity = 1.0;
+        const auto kept = kept_of_source.find(name);
+        double selectivity = kept == kept_of_source.end() ? 1.0 : kept->second;
         for (const auto& conjunct : conjuncts->second) {
             selectivity *= ir::compound_selectivity(conjunct);
         }
@@ -7202,15 +7273,6 @@ auto plan_calls_any_extern(const ir::Node& node, const std::set<std::string>& ca
     // publishing build-side key bounds into its filter slot — see
     // `git show 10b26c19:plans/dynamic-filter-pushdown-plan.md`. The shared LazyTable is what
     // makes this safe: project_where bypasses its whole-column cache.
-    const auto resolve_lazy_ptr = [&](const std::string& name) -> runtime::LazyTablePtr {
-        auto it = lazy_sources.find(name);
-        if (it == lazy_sources.end()) {
-            if (const auto inst = instances.find(name); inst != instances.end()) {
-                it = lazy_sources.find(inst->second);
-            }
-        }
-        return it == lazy_sources.end() ? nullptr : it->second;
-    };
     std::set<std::string> deferrable_names = lazy_names;
     for (const auto& [instance_name, source] : instances) {
         deferrable_names.insert(instance_name);
@@ -7263,6 +7325,9 @@ auto plan_calls_any_extern(const ir::Node& node, const std::set<std::string>& ca
         const auto it = scan_counts.find(name);
         return it != scan_counts.end() && it->second > 1;
     };
+    const auto has_filter = [&](const std::string& name) {
+        return absorbed.applied.contains(name) && !absorbed.predicates.at(name).empty();
+    };
     if (exec.stream_scans) {
         for (const auto& [name, needed] : demand) {
             if (deferred_scans.contains(name)) {
@@ -7270,15 +7335,14 @@ auto plan_calls_any_extern(const ir::Node& node, const std::set<std::string>& ca
             }
             auto* lazy = resolve_lazy(name);
             if (lazy == nullptr || lazy->scan_units().size() <= 1 || repeated_scan(name) ||
-                eager_only.contains(name) ||
-                (row_limits.contains(name) && !absorbed.applied.contains(name))) {
+                eager_only.contains(name) || (row_limits.contains(name) && !has_filter(name))) {
                 continue;
             }
             // The left input of an inner join gets a slot for the join's built
             // right-side keys -- only without an absorbed filter of its own, so
             // the join knows the scan's row count exactly and its choice of
             // build side (hence its output order) cannot change.
-            const bool absorbed_filter = absorbed.applied.contains(name);
+            const bool absorbed_filter = has_filter(name);
             const auto left_of_join = streamed_left.find(name);
             // A semi join's right input may carry its own absorbed filter:
             // the join's swap choice reads source row counts, which the

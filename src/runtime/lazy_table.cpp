@@ -223,6 +223,51 @@ auto LazyTable::narrowed(const std::set<std::string>& names) const -> std::share
     return view;
 }
 
+auto LazyTable::pruned(const std::vector<ir::Expr>& conjuncts, const ScalarRegistry* scalars) const
+    -> std::optional<Pruned> {
+    // Columns that are all in memory are filtered there.
+    if (parts_ == nullptr || cache_.size() >= schema_.columns.size()) {
+        return std::nullopt;
+    }
+    std::vector<ir::Expr> decided;
+    Pruned out;
+    for (const auto& conjunct : conjuncts) {
+        robin_hood::unordered_set<std::string> names;
+        ir::collect_expr_column_refs(conjunct, names);
+        std::size_t of_part = 0;
+        std::size_t of_row = 0;
+        for (const auto& name : names) {
+            // A name that is no column is a bound scalar.
+            if (schema_.find(name) != nullptr) {
+                ++(parts_->values.find(name) != nullptr ? of_part : of_row);
+            }
+        }
+        const bool by_part = of_part > 0 && of_row == 0;
+        (by_part ? decided : out.conjuncts).push_back(conjunct);
+    }
+    if (decided.empty()) {
+        return std::nullopt;
+    }
+    // An error is for the scan to report, as it would for any other column.
+    const auto kept = filter_selection(parts_->values, decided, ExecutionContext{}, scalars);
+    if (!kept.has_value()) {
+        return std::nullopt;
+    }
+    if (kept->size() == parts_->values.rows()) {
+        out.source = std::make_shared<LazyTable>(*this);
+        return out;
+    }
+    out.source = parts_->keep(*kept);
+    if (out.source->schema_.columns.size() != schema_.columns.size()) {
+        std::set<std::string> shown;
+        for (const auto& entry : schema_.columns) {
+            shown.insert(entry.name);
+        }
+        out.source = out.source->narrowed(shown);
+    }
+    return out;
+}
+
 auto LazyTable::project(const std::set<std::string>& names, const ExecutionContext& exec)
     -> std::expected<Table, std::string> {
     std::vector<std::string> missing;

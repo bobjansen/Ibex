@@ -34,6 +34,9 @@ struct FolderColumn {
     std::string name;
     FolderType type = FolderType::Text;
     std::vector<FolderValue> values;
+    /// The same values as written, without the `%20`s. For a column that the files
+    /// have too, whose type is theirs.
+    std::vector<std::optional<std::string>> texts;
 };
 
 struct Dataset {
@@ -300,9 +303,9 @@ inline auto folder_names(const std::filesystem::path& file) -> std::vector<Folde
 }
 
 /// Whole numbers if all values are, or else dates if all are, or else text.
-inline auto typed_column(std::string name, const std::vector<std::optional<std::string>>& texts)
+inline auto typed_column(std::string name, std::vector<std::optional<std::string>> texts)
     -> FolderColumn {
-    FolderColumn out{.name = std::move(name), .type = FolderType::Text, .values = {}};
+    FolderColumn out{.name = std::move(name), .type = FolderType::Text, .values = {}, .texts = {}};
     const auto all = [&](const auto& parse) {
         return std::ranges::all_of(
             texts, [&](const auto& text) { return !text.has_value() || parse(*text).has_value(); });
@@ -322,6 +325,7 @@ inline auto typed_column(std::string name, const std::vector<std::optional<std::
             out.values.emplace_back(*text);
         }
     }
+    out.texts = std::move(texts);
     return out;
 }
 
@@ -399,7 +403,7 @@ inline auto list_dataset(std::string_view path) -> std::expected<Dataset, std::s
     }
     out.columns.reserve(names.size());
     for (std::size_t i = 0; i < names.size(); ++i) {
-        out.columns.push_back(detail::typed_column(std::move(names[i]), values[i]));
+        out.columns.push_back(detail::typed_column(std::move(names[i]), std::move(values[i])));
     }
     return out;
 }

@@ -185,6 +185,18 @@ struct ColumnStats {
 /// absent, which means "nothing known" and never "nothing there".
 using SourceColumnStats = robin_hood::unordered_map<std::string, ColumnStats>;
 
+class LazyTable;
+
+/// A source whose rows come in parts that each have one value for some columns:
+/// the files of a folder `year=2026/`. A filter on those columns takes or leaves
+/// a part whole, and is decided before any data is read.
+struct SourceParts {
+    /// A row for each part, with those columns.
+    Table values;
+    /// The source with only the parts that are the rows `parts` of `values`.
+    std::function<std::shared_ptr<LazyTable>(const Selection& parts)> keep;
+};
+
 /// A table source whose schema is known up front but whose column data is
 /// decoded only when a query asks for it, and cached once decoded.
 ///
@@ -228,6 +240,20 @@ class LazyTable {
     void set_ordering(std::vector<ir::OrderKey> keys);
     /// Give `out`, some of this source's rows in source order, that claim.
     void claim_ordering(Table& out) const;
+
+    /// Say that the rows come in parts; see `SourceParts`.
+    void set_parts(std::shared_ptr<const SourceParts> parts) { parts_ = std::move(parts); }
+
+    /// A source and the conjuncts still to apply to its rows.
+    struct Pruned {
+        std::shared_ptr<LazyTable> source;
+        std::vector<ir::Expr> conjuncts;
+    };
+    /// This source without the parts that `conjuncts`, which must be row-local,
+    /// leave no row of. The conjuncts that this decides are not in the result.
+    /// nullopt when it decides none.
+    [[nodiscard]] auto pruned(const std::vector<ir::Expr>& conjuncts,
+                              const ScalarRegistry* scalars) const -> std::optional<Pruned>;
 
     /// Forget every column decoded so far. The cache saves work while one
     /// query runs (a key proof and the scan after it); a REPL session clears
@@ -529,6 +555,7 @@ class LazyTable {
     /// Only an ordering, and `OrderingBasis::Source`.
     TableProperties properties_;
     KeyFilterScanFn key_filter_scan_;
+    std::shared_ptr<const SourceParts> parts_;
     robin_hood::unordered_map<std::string, ColumnEntry> cache_;
 };
 

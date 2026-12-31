@@ -102,6 +102,31 @@ ibex_sort_by <- function(x, names, descending, nan_as_na = TRUE) {
     ibex_append_step(out, list(kind = "project", fields = fields), schema = x$schema, ordering = ordering)
 }
 
+# The result `x` of a summary, sorted by its `keys` as dplyr sorts the groups of
+# group_by(). NaN and NA, which arrange() leaves as they come, are two groups: NaN is
+# the first of them.
+ibex_sort_groups <- function(x, keys) {
+    sorted <- ibex_sort_keys(x, keys)
+    out <- sorted$table
+    order <- character()
+    for (i in seq_along(keys)) {
+        order <- c(order, sorted$keys[[i]])
+        if (!identical(x$schema$types[[match(keys[[i]], x$schema$names)]], "Float64")) next
+        occupied <- ibex_plan_names(out)
+        name <- setdiff(sprintf("__ibex_order_%04d", seq_len(length(occupied) + 1L)), occupied)[[1L]]
+        column <- list(kind = "column", name = keys[[i]])
+        code <- ibex_fragment("(case { ", ibex_call("is_null", list(column)), " => 1, else => 0 })")
+        out <- ibex_add_private_field(out, name, code, "Int64")
+        order <- c(order, name)
+    }
+    ordering <- data.frame(name = keys, descending = FALSE)
+    out <- ibex_append_step(out, list(kind = "order", names = order, descending = rep(FALSE, length(order))),
+                            ordering = ordering)
+    if (identical(order, keys)) return(out)
+    fields <- lapply(x$schema$names, function(name) list(name = name, code = ibex_quote_identifier(name)))
+    ibex_append_step(out, list(kind = "project", fields = fields), schema = x$schema, ordering = ordering)
+}
+
 # The operands of a comparison with a factor, as the core can compare them.
 ibex_compare_factors <- function(operator, left, right, state, expr) {
     values <- list(left, right)

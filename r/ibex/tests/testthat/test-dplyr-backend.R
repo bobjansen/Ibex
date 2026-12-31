@@ -2356,3 +2356,32 @@ test_that("a plan's kept text stays that of its own steps", {
     expect_equal(dplyr::collect(dplyr::filter(named, v < !!3))$`__ibex_dplyr_scalar_0001`, 3)
     expect_equal(dplyr::collect(joined)$m, c(10, 15))
 })
+
+test_that("groups come in the order of dplyr", {
+    input <- tibble::tibble(
+        s = c("b", "a", NA, "C", "b", "", "a", "C"), x = c(2, NaN, NA, -1, NaN, 2, NA, -1), i = c(3L, NA, 1L, 2L, 3L, 1L, NA, 2L),
+        b = c(TRUE, NA, FALSE, TRUE, FALSE, NA, TRUE, TRUE), d = as.Date("2026-01-01") + c(3, 1, NA, 2, 1, 0, 3, NA),
+        f = factor(c("z", "y", NA, "w", "y", "z", "w", "w"), levels = c("z", "w", "q", "y")), v = 1:8 / 2
+    )
+    pick <- dplyr::pick
+    for (keys in list("s", "x", "i", "b", "d", "f", c("f", "s"), c("b", "x"))) for (run in list(
+        function(t) dplyr::group_by(t, pick(tidyselect::all_of(keys))) |> dplyr::summarise(m = mean(v), .groups = "keep"),
+        function(t) dplyr::count(t, pick(tidyselect::all_of(keys))),
+        function(t) dplyr::count(t, pick(tidyselect::all_of(keys)), sort = TRUE),
+        function(t) dplyr::count(t, pick(tidyselect::all_of(keys))) |> dplyr::mutate(c = cumsum(n)) |> head(3),
+        function(t) dplyr::group_by(t, pick(tidyselect::all_of(keys))) |> dplyr::reframe(m = max(v)),
+        function(t) dplyr::summarise(t, m = mean(v), .by = tidyselect::all_of(keys))
+    )) {
+        expect_equal(as.data.frame(dplyr::collect(run(ibex_tbl(input, fallback = "error")))), as.data.frame(run(input)),
+                     info = paste(keys, collapse = " "))
+    }
+    # A field may take the name of a key, by which the groups are still sorted.
+    for (run in list(function(t) dplyr::group_by(t, f) |> dplyr::summarise(f = mean(v)),
+                     function(t) dplyr::group_by(t, i, s) |> dplyr::summarise(i = max(v), n = dplyr::n(), .groups = "drop"))) {
+        expect_equal(as.data.frame(dplyr::collect(suppressMessages(run(ibex_tbl(input))))), as.data.frame(run(input)))
+    }
+    # Also where R computes the key.
+    kind <- function(v) vapply(v, function(e) if (e > 2) "a" else "b", "")
+    counted <- function(t) dplyr::count(t, k = kind(v))
+    expect_equal(dplyr::collect(suppressMessages(counted(ibex_tbl(input)))), counted(input))
+})

@@ -187,11 +187,9 @@ mistake in the call and not a limit of the translation. On `filter()` the
 groups matter only to a predicate with an aggregate or a window function in it;
 any other asks the same question of a row whatever group the row is in.
 
-Neither spelling makes a claim about the order of the groups in the result.
-dplyr sorts them under `group_by()` and reports them in order of first
-appearance under `.by`; Ibex is asked for neither, and an aggregate discards
-ordering (see below), so a pipeline that depends on group order should end in
-`arrange()`.
+The groups come in the order of dplyr. Under `group_by()`, and so from `count()`,
+they are sorted by their keys: text as in the C locale, factors by level, and `NaN`
+and then `NA` last. A field with the name of such a key is left to R. Under `.by` they come in order of first appearance.
 
 A captured scalar — an R value that reached the plan through the scalar
 registry — is carried across a join, so a `filter(x > threshold)` before an

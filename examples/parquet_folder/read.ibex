@@ -1,0 +1,22 @@
+// A folder of Parquet files as one table. run.sh writes the files first.
+import "csv";
+import "parquet";
+
+// The columns of the files, and then those of the folder names: year and venue.
+let trades = parquet::read("trades/");
+print(trades[order { year, venue, symbol, price }]);
+
+// Reads only the two files below trades/year=2026/.
+print(trades[filter year == 2026 && size >= 50,
+             select { shares = sum(size) }, by { venue, symbol }, order { venue, symbol }]);
+
+// A pattern: the files of one venue in all years.
+print(parquet::read("trades/*/venue=X/*.parquet")[select { n = count() }, by year, order year]);
+
+// One year beside another. Each side reads its own folder.
+let summary =
+    (trades[filter year == 2025, select { before = sum(price * size) }, by symbol]
+     join trades[filter year == 2026, select { after = sum(price * size) }, by symbol] on symbol)
+    [update { growth = after / before }, order symbol];
+print(summary);
+csv::write(summary, "summary.csv");

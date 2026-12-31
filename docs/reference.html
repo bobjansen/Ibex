@@ -132,6 +132,12 @@
       <dd>After <code>import "parquet"</code>, <code>let h = parquet::read(path)</code>
         creates a lazy source. Use <code>collect(h[select { a, b }])</code> to materialize
         the selected columns once for several queries.</dd>
+      <dt>Parquet folders</dt>
+      <dd><code>parquet::read("trades/")</code> reads all Parquet files below a folder as
+        one table, and <code>parquet::read("trades/*/part-?.parquet")</code> those that a
+        pattern matches. Folders called <code>year=2026</code> give a column
+        <code>year</code>, and a filter on it skips the other folders. See the
+        <a href="./io.html#parquet-folders">rules</a>.</dd>
       <dt>Parquet writes</dt>
       <dd><code>parquet::write(df, path)</code> returns the row count and can stream a
         lazy query at the top level. Defaults are <code>compression</code> of

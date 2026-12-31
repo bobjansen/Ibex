@@ -4862,7 +4862,7 @@ bundled I/O backends are:
 |--------|--------|--------|--------|
 | `csv`  | `csv::read(path)` | `csv::write(df, path)` | RFC 4180 CSV, optional custom delimiter, optional no-header mode |
 | `json` | `json::read(path)` | `json::write(df, path)` | JSON array-of-objects / JSON-Lines |
-| `parquet` | `parquet::read(path)` | `parquet::write(df, path)` | Apache Parquet; local files, HTTPS URLs, and `s3://` object reads |
+| `parquet` | `parquet::read(path)` | `parquet::write(df, path)` | Apache Parquet; local files, folders and patterns, HTTPS URLs, and `s3://` object reads |
 | `args` | `args::parse(spec[, argv])` | — | Command-line argument parsing (see below) |
 | `fs` | `fs::list(dir[, pattern[, recursive]])` | — | Directory listing as a DataFrame (see below) |
 | `adbc` | `adbc::read(driver, uri, sql[, options])`, `adbc::query(db, sql[, params])` | `adbc::write(db, df, table[, mode])` | Databases through ADBC drivers (see 12.1.1) |
@@ -4941,7 +4941,8 @@ value in any row, still infers as String, with empty fields kept as `""`.
 
 The standard CLI, REPL, and Python hosts link the first-party Parquet backend
 directly; an optional thin compatibility plugin delegates to that same backend.
-It accepts local file paths, HTTPS URLs, and S3 object URIs in `parquet::read`.
+`parquet::read` accepts local file paths, local folders and patterns (see below),
+HTTPS URLs, and S3 object URIs.
 HTTPS URLs require no cloud credentials and are suitable for public objects,
 presigned S3 URLs, and CDN-hosted files. S3 credentials and profiles are
 resolved by the AWS SDK through the usual environment, config-file, and
@@ -4964,6 +4965,56 @@ intermediate Arrow table. A timestamp column keeps the time zone the file names
 (section 2.4). Repeated scans of the same binding conservatively
 fall back to unfiltered projection pushdown, and the ordinary Filter node is
 retained so these optimizations do not change query semantics.
+
+**Folders and patterns.** `parquet::read` reads many local files as one table when
+its path is a folder or a pattern:
+
+```
+let trades = parquet::read("trades/");                      // every file below it
+let recent = parquet::read("trades/year=2026/*.parquet");   // a pattern
+trades[filter year == 2026 && price > 10.0, select { n = count() }, by symbol];
+```
+
+*Which files.* A folder stands for all files below it, at any depth, whose names end
+in `.parquet`. In a pattern, `*` stands for any text within one name, `?` for one
+character, and a part `**` for any number of folders; a folder that a pattern matches
+stands for the files below it. A last part that ends in `*` matches only `.parquet`
+files, and one with another ending, such as `*.pq`, says which files it means. Names
+that begin with `_` or `.`, such as `_SUCCESS`, are skipped unless the pattern itself
+begins that way. A path that exists is itself, also if its name has a `*` in it. It
+is an error if there are no files.
+
+*Rows* come in the order of the sorted paths, and within a file in its own order.
+
+*Columns.* All files must have the same column names with the same types, in any
+order; the result has the order of the first file. Anything else is an error that
+names the file and the column. Text that is `Categorical` in some files and `String`
+in others is `String`.
+
+*Columns from folder names.* A folder called `name=value`, anywhere in the path of
+the files, gives each row below it that value in the column `name`:
+`trades/year=2026/venue=X/0.parquet` gives `year` and `venue`. They come after the
+columns of the files, from the outermost folder in, and every file must have the same
+ones. A folder column is `Int64` if all its values are whole numbers (`month=01` is
+1), `Date` if all are dates like `2026-01-31`, and otherwise `Categorical`. An empty
+value and `__HIVE_DEFAULT_PARTITION__` are null, and `%20` and the like are decoded.
+Folders above the ones asked for count too, so `parquet::read("trades/year=2026/")`
+has the same columns as `parquet::read("trades/")`.
+
+If the files have the column as well, it keeps their place, and their type where the
+value can be of that type, and its values come from the folder. It is an error if the
+statistics of a file with whole numbers show that it holds another value.
+
+*Skipping files.* Making the table reads the footer of every file and no column data.
+A filter on folder columns alone is decided from the names, before any data is read,
+and the files it excludes are not opened again. This also holds for each side of a
+join of a folder with itself. Conditions on other columns skip row groups by their
+statistics, as in one file. In a program made by `ibex_compile`, `parquet::read`
+reads whole files, and so also whole folders.
+
+Not supported: folders on `s3://` or HTTPS, files with different columns, folders of
+CSV files, and writing a table divided over folders. `parquet::write` writes one file,
+into a folder that exists. `examples/parquet_folder` is a complete example.
 
 The bundled CSV plugin's full declaration (`import "csv";` provides it) is:
 
@@ -6452,7 +6503,8 @@ Mutating equality joins also accept it when
 `relationship = "many-to-many"` is explicit and the keys have matching
 primitive types. That form preserves encounter order and surviving left
 grouping names. `ibex_read_parquet()` and `ibex_read_csv()` are constructors for
-local files, whose rows then never pass through R. Translation checks registered
+local files, whose rows then never pass through R; `ibex_read_parquet()` also takes
+a folder or a pattern (section 12.1). Translation checks registered
 R function identity so masked functions retain their local behavior.
 
 Unsupported expressions are decided at the verb boundary. `fallback = "error"`

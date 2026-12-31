@@ -1,0 +1,13 @@
+// Six files, in folders that say which year and venue the trades in them are of.
+// The files themselves hold neither. run.sh makes the folders.
+import "parquet";
+
+let a = Table { symbol = ["ACME", "ACME", "INIT"], price = [10.0, 10.5, 99.0], size = [100, 50, 10] };
+let b = Table { symbol = ["INIT", "ACME"], price = [98.0, 11.0], size = [20, 200] };
+
+parquet::write(a, "trades/year=2024/venue=X/part-0.parquet");
+parquet::write(b, "trades/year=2024/venue=New%20York/part-0.parquet");
+parquet::write(a[update { price = price * 2.0 }], "trades/year=2025/venue=X/part-0.parquet");
+parquet::write(b[update { price = price * 2.0 }], "trades/year=2025/venue=New%20York/part-0.parquet");
+parquet::write(a[update { price = price * 3.0 }], "trades/year=2026/venue=X/part-0.parquet");
+parquet::write(b[update { price = price * 3.0 }], "trades/year=2026/venue=New%20York/part-0.parquet");

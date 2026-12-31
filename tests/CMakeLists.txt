@@ -328,6 +328,14 @@ if(TARGET ibex_adbc_plugin AND ADBC_DRIVER_SQLITE_LIBRARY)
     endif()
 endif()
 
+# The examples/parquet_folder walkthrough, checked against its expected summary.
+if(TARGET ibex_repl_bin AND TARGET ibex_parquet AND TARGET ibex_csv_plugin AND NOT WIN32)
+    add_test(NAME parquet:folder_demo
+        COMMAND bash "${PROJECT_SOURCE_DIR}/examples/parquet_folder/run.sh")
+    set_tests_properties(parquet:folder_demo PROPERTIES
+        ENVIRONMENT "IBEX_BIN=$<TARGET_FILE:ibex_repl_bin>;IBEX_PLUGIN_DIR=${IBEX_PLUGIN_OUTPUT_DIR}")
+endif()
+
 if(TARGET ibex_eval_bin AND TARGET ibex_compile_bin AND NOT WIN32)
     # Row-local scalar externs for the parity effect cases: the interpreter loads
     # this plugin, a transpiled program includes the same header.

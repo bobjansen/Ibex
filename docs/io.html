@@ -450,7 +450,8 @@ python3 demo/kafka/ohlc_ws_client.py --port 8776</code></pre>
           Parquet is the cleaner choice when you control the data pipeline and
           want strong type preservation, compact files, faster reloads than CSV,
           and the same reader for disk, public HTTPS URLs, presigned URLs, or
-          S3-compatible object storage.
+          S3-compatible object storage. A <a href="#parquet-folders">folder of
+          files</a> reads as one table.
         </p>
         <p>
           Ibex reads referenced Parquet columns directly into Ibex storage. For
@@ -473,6 +474,56 @@ python3 demo/kafka/ohlc_ws_client.py --port 8776</code></pre>
 <span class="kw">let</span> public_prices = <span class="fn-name">parquet::read</span>(<span class="str">"https://data.example.com/prices.parquet"</span>);
 <span class="kw">let</span> cloud = <span class="fn-name">parquet::read</span>(<span class="str">"s3://market-data/prices.parquet?region=us-east-1"</span>);
 <span class="kw">let</span> held = <span class="fn-name">collect</span>(prices[<span class="kw">select</span> { ts, symbol, price }]);</code></pre>
+      </article>
+      <article class="card" style="margin-top:1rem;">
+        <h3 id="parquet-folders">Read a folder of files as one table</h3>
+        <p>
+          Give <code>parquet::read</code> a folder, and it reads every
+          <code>.parquet</code> file below it as one table. A folder called
+          <code>year=2026</code> gives its rows the value 2026 in a column
+          <code>year</code>. Spark, Hive, DuckDB and Polars write such folders.
+        </p>
+<pre><code>trades/
+  year=2025/venue=X/part-0.parquet
+  year=2025/venue=New%20York/part-0.parquet
+  year=2026/venue=X/part-0.parquet
+  year=2026/venue=New%20York/part-0.parquet</code></pre>
+<pre><code><span class="kw">import</span> <span class="str">"parquet"</span>;
+
+<span class="kw">let</span> trades = <span class="fn-name">parquet::read</span>(<span class="str">"trades/"</span>);
+
+<span class="cm">// Reads only the files below trades/year=2026/.</span>
+trades[<span class="kw">filter</span> year == 2026 &amp;&amp; price &gt; 10.0, <span class="kw">select</span> { n = <span class="fn-name">count</span>() }, <span class="kw">by</span> { venue, symbol }];
+
+<span class="cm">// A pattern: the files of one venue in all years.</span>
+<span class="kw">let</span> one_venue = <span class="fn-name">parquet::read</span>(<span class="str">"trades/*/venue=X/*.parquet"</span>);</code></pre>
+        <ul>
+          <li><strong>Filters skip files.</strong> A condition on
+            <code>year</code> or <code>venue</code> is decided from the folder
+            names, so the data of the other files is never read.</li>
+          <li><strong>Patterns.</strong> <code>*</code> stands for any text in one
+            name, <code>?</code> for one character, and <code>**</code> for any
+            number of folders. Names that begin with <code>_</code> or
+            <code>.</code>, such as <code>_SUCCESS</code>, are skipped.</li>
+          <li><strong>Folder columns</strong> come after those of the files. They are
+            <code>Int64</code> if all values are whole numbers, <code>Date</code> if all
+            are dates like <code>2026-01-31</code>, and otherwise text. An empty value and
+            <code>__HIVE_DEFAULT_PARTITION__</code> are null, and <code>%20</code> is
+            a space.</li>
+          <li><strong>The files</strong> must have the same columns with the same
+            types, in any order. If one differs, the error names the file and the
+            column.</li>
+          <li><strong>If the files hold a folder column too,</strong> it keeps its
+            place among their columns, and the folder decides its value.</li>
+          <li><strong>Rows</strong> come in the order of the sorted paths.</li>
+        </ul>
+        <p>
+          Opening the table reads the footer of every file, which takes a
+          millisecond or two for 200 files on a local disk. Folders on S3, folders of
+          CSV files, and writing a table divided over folders are not supported.
+          <code>examples/parquet_folder/run.sh</code> in the repository writes a
+          folder like this one and queries it.
+        </p>
       </article>
       <article class="card" style="margin-top:1rem;">
         <h3>Write Parquet</h3>
@@ -770,6 +821,7 @@ measurements[<span class="kw">select</span> {
           <li>You control both ends of the pipeline.</li>
           <li>You want better typed persistence and faster reloads.</li>
           <li>You are caching a cleaned dataset for repeated analysis.</li>
+          <li>Your data is divided over folders by date, region or the like.</li>
         </ul>
       </article>
       <article class="card">

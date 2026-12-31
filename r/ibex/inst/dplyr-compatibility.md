@@ -9,7 +9,7 @@ or without a warning. `fallback = "error"` refuses.
 
 | Area | Native contract | Falls back or errors |
 |---|---|---|
-| Sources | In-memory data frames, tibbles, nanoarrow-compatible tables, and local files via `ibex_read_parquet()` and `ibex_read_csv()` | Other session-resident and plugin sources have no dplyr constructor |
+| Sources | In-memory data frames, tibbles, nanoarrow-compatible tables, and local files via `ibex_read_parquet()`, which also takes a folder or a pattern, and `ibex_read_csv()` | Other session-resident and plugin sources have no dplyr constructor |
 | Time series | `as_timeframe(timestamp)` promotes Timestamp, Date, or Int64-nanosecond data; `window("5m")` applies to the next native `mutate()`; rolling helpers and `window_start()` / `window_end()` translate lazily; `resample("1m", close = last(price), .by = symbol)` produces fixed bars | A missing/nullable index, invalid duration, local evaluation of a rolling marker, resampling without a TimeFrame, or `window()` followed by `summarise()`, `count()` or `tally()` |
 | `$`, `[[` | One column as a vector, by name or, with `[[`, by position. Each use runs the plan, so `collect()` first to read several. An unknown name gives `NULL` and a warning | Assigning a column, as in `t$y <- 1`, is an error: use `mutate()`. `[[` takes one column |
 | `[` | `t["x"]`, `t[c(1, 3)]` and `t[, "x"]` select columns and stay lazy | Rows, as in `t[1:3, ]`, `drop = TRUE` and a column selected twice are errors |

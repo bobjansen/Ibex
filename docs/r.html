@@ -168,6 +168,7 @@ zscore &lt;- <span class="kw">function</span>(x) (x - <span class="fn-name">mean
           <span class="tour-tag">Files</span>
           <h3>Start from Parquet or CSV</h3>
           <p><code>ibex_read_parquet()</code> and <code>ibex_read_csv()</code> read a file straight into Ibex, so its rows never become R objects. This is the fastest way to use the package: from a Parquet file, Ibex reads only the columns the pipeline uses.</p>
+          <p>Give <code>ibex_read_parquet()</code> a folder or a pattern to read many files as one table. Folders called <code>year=2026</code> give a column <code>year</code>, and a filter on it reads only the folders it needs. The <a href="./io.html#parquet-folders">I/O guide</a> has the rules.</p>
           <p>A CSV file does not say which columns are dates or times. Name them in <code>col_types</code>, and the time zone in <code>tz</code> if it is not UTC.</p>
         </div>
         <div class="tour-code">
@@ -177,6 +178,11 @@ zscore &lt;- <span class="kw">function</span>(x) (x - <span class="fn-name">mean
     vwap = <span class="fn-name">sum</span>(price * size) / <span class="fn-name">sum</span>(size),
     .by = symbol
   ) |&gt;
+  <span class="fn-name">collect</span>()
+
+<span class="fn-name">ibex_read_parquet</span>(<span class="str">"trades/"</span>) |&gt;    <span class="cm"># trades/year=2026/...</span>
+  <span class="fn-name">filter</span>(year == <span class="num">2026</span>) |&gt;
+  <span class="fn-name">count</span>(symbol) |&gt;
   <span class="fn-name">collect</span>()
 
 <span class="fn-name">ibex_read_csv</span>(

@@ -1020,7 +1020,7 @@ hosts that use dynamic plugins.
 |--------|-----------|--------|
 | `csv`  | `csv::read`, `csv::write` | RFC 4180 CSV with type inference |
 | `json` | `json::read`, `json::write` | JSON array-of-objects, JSON-Lines, single object |
-| `parquet` | `parquet::read`, `parquet::write` | Apache Parquet, including HTTPS and `s3://` reads |
+| `parquet` | `parquet::read`, `parquet::write` | Apache Parquet, including folders of files, HTTPS and `s3://` reads |
 | `adbc` | `adbc::read`, `adbc::connect`, `adbc::query`, `adbc::execute`, `adbc::write`, `adbc::tables`, `adbc::table_schema`, `adbc::begin`, `adbc::commit`, `adbc::rollback`, `adbc::close` | Optional ADBC/Arrow driver-manager plugin: read, write and run SQL, in transactions; list tables and columns |
 | `kafka` | `kafka::recv`, `kafka::recv_avro`, `kafka::send` | Optional Kafka streaming plugin for JSON and Schema-Registry-backed Avro |
 | `udp`  | `udp::recv`, `udp::send` | JSON-over-UDP streaming |
@@ -1036,6 +1036,20 @@ import "parquet";
 let public_prices = parquet::read("https://data.example.com/prices.parquet");
 let prices = parquet::read("s3://market-data/prices.parquet?region=us-east-1");
 ```
+
+A folder, or a pattern, is read as one table. Folders called `year=2025`,
+`year=2026` and so on give the column `year`, and a filter on it reads only the
+folders it needs:
+
+```
+import "parquet";
+let trades = parquet::read("trades/");
+trades[filter year == 2026, select { volume = sum(size) }, by symbol];
+let one_venue = parquet::read("trades/*/venue=X/*.parquet");
+```
+
+`examples/parquet_folder/run.sh` writes such a folder and queries it. The rules are in
+[SPEC.md](SPEC.md) section 12.1.
 
 Use `import` to load a plugin without explicit `extern fn` declarations:
 

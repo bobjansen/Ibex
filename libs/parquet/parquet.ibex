@@ -1,6 +1,7 @@
 namespace parquet {
 
-// Read a Parquet file into a DataFrame.
+// Read a Parquet file into a DataFrame, or a folder or a pattern such as
+// "trades/year=2026/*.parquet" as one. Folders called name=value give columns.
 // Uses the bundled parquet plugin and preserves supported column types.
 extern fn read(path: String) -> DataFrame from "parquet.hpp";
 

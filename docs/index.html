@@ -91,6 +91,9 @@
         <dd>Keep each city's days together, in time order, ready for rolling windows.</dd>
       </div>
     </dl>
+    <p class="section-sub">Data comes from CSV, JSON, Parquet, databases and Kafka. A
+      <a href="./io.html#parquet-folders">folder of Parquet files</a> reads as one table,
+      and a filter on <code>year</code> skips the other <code>year=…</code> folders.</p>
     <p class="section-sub">Combine these operations in the
       <a href="./getting-started.html#transform">tutorial</a> or browse the
       <a href="./reference.html">language reference</a>. See how
@@ -170,7 +173,7 @@ df = query.<span class="fn-name">collect</span>(engine=<span class="fn-name">Ibe
       <h2 id="r-banner-title">dplyr pipelines on the Ibex engine</h2>
       <p class="section-sub">
         The <code>ibex</code> R package runs dplyr verbs in Ibex, on data frames or
-        straight from Parquet and CSV files, and returns a tibble. It is
+        straight from Parquet files, folders of them, and CSV files, and returns a tibble. It is
         experimental. What Ibex cannot run, R runs, and the pipeline goes on in Ibex.
       </p>
       <div class="cta-row">

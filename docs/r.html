@@ -117,12 +117,48 @@ result &lt;- <span class="fn-name">collect</span>(query)</code></pre>
           <span class="tour-tag">Coverage</span>
           <h3>Know when a call leaves Ibex</h3>
           <p>Most dplyr verbs run in Ibex, and so do many of tidyr and many functions of base R, stringr and lubridate. The <a href="https://github.com/bobjansen/Ibex/blob/main/r/ibex/inst/dplyr-compatibility.md" target="_blank" rel="noopener">compatibility matrix &#8599;</a> lists them with their limits.</p>
-          <p>For any other call Ibex runs the plan so far, warns, and hands the result to dplyr, where the rest of the pipeline runs. With <code>fallback = "error"</code> it stops instead, and <code>"collect"</code> drops the warning.</p>
+          <p>For any other call Ibex runs the plan so far, warns, and hands the result to dplyr, where the rest of the pipeline runs. With <code>fallback = "error"</code> it stops instead, and <code>"collect"</code> drops the warning. A fourth setting, <code>"r"</code>, <a href="#r-step">keeps the table in Ibex</a>.</p>
         </div>
         <div class="tour-code">
 <pre><code><span class="cm"># Stop if anything cannot run in Ibex</span>
 <span class="fn-name">ibex_tbl</span>(trades, fallback = <span class="str">"error"</span>) |&gt;
   <span class="fn-name">summarise</span>(high = max(price), .by = symbol) |&gt;
+  <span class="fn-name">collect</span>()</code></pre>
+        </div>
+      </div>
+      <div class="tour-item">
+        <div class="tour-text">
+          <span class="tour-tag">Your functions</span>
+          <h3>Use functions of your own</h3>
+          <p>Ibex runs a function written in R if its body is something Ibex can run: one expression, or a few assignments followed by one. It writes the body out in place of the call, so it is as fast as the formula itself. That works in every verb, and in <code>across()</code>.</p>
+          <p>A function with an <code>if</code>, a loop or a call to C code, such as <code>dnorm()</code>, needs R. With <code>fallback = "error"</code> the message says what is in the way.</p>
+        </div>
+        <div class="tour-code">
+<pre><code>prices &lt;- <span class="fn-name">tibble</span>(
+  symbol = <span class="fn-name">rep</span>(<span class="fn-name">c</span>(<span class="str">"A"</span>, <span class="str">"B"</span>), each = <span class="num">50</span>),
+  day = <span class="fn-name">rep</span>(<span class="num">1</span>:<span class="num">50</span>, <span class="num">2</span>),
+  price = <span class="num">100</span> + <span class="fn-name">cumsum</span>(<span class="fn-name">sin</span>(<span class="num">1</span>:<span class="num">100</span>))
+)
+zscore &lt;- <span class="kw">function</span>(x) (x - <span class="fn-name">mean</span>(x)) / <span class="fn-name">sd</span>(x)
+
+<span class="fn-name">ibex_tbl</span>(prices) |&gt;
+  <span class="fn-name">mutate</span>(z = <span class="fn-name">zscore</span>(price), .by = symbol) |&gt;
+  <span class="fn-name">collect</span>()</code></pre>
+        </div>
+      </div>
+      <div class="tour-item" id="r-step">
+        <div class="tour-text">
+          <span class="tour-tag">R in the middle</span>
+          <h3>Run one step in R and stay in Ibex</h3>
+          <p>With <code>fallback = "r"</code>, an expression that Ibex cannot run is run in R, and the table stays in Ibex. Only the columns the expression reads go to R, and the verbs that follow are native again.</p>
+          <p>This holds for <code>mutate()</code>, <code>transmute()</code>, <code>filter()</code> and <code>summarise()</code>; other verbs still collect, with a warning. The plan so far runs at that point, so <code>select()</code> the columns you need first when the file is wide.</p>
+        </div>
+        <div class="tour-code">
+<pre><code>slope &lt;- <span class="kw">function</span>(y, x) <span class="fn-name">coef</span>(<span class="fn-name">lm</span>(y ~ x))[[<span class="num">2</span>]]
+
+<span class="fn-name">ibex_tbl</span>(prices, fallback = <span class="str">"r"</span>) |&gt;
+  <span class="fn-name">summarise</span>(trend = <span class="fn-name">slope</span>(price, day), .by = symbol) |&gt;  <span class="cm"># in R</span>
+  <span class="fn-name">arrange</span>(<span class="fn-name">desc</span>(trend)) |&gt;                                <span class="cm"># in Ibex</span>
   <span class="fn-name">collect</span>()</code></pre>
         </div>
       </div>
@@ -154,6 +190,7 @@ result &lt;- <span class="fn-name">collect</span>(query)</code></pre>
           <span class="tour-tag">Time series</span>
           <h3>Bars and rolling windows</h3>
           <p><code>as_timeframe()</code> names the time column. <code>resample()</code> then makes bars of a fixed length, and <code>window()</code> gives the next <code>mutate()</code> rolling functions over that duration.</p>
+          <p>A window can also count rows: <code>window("20 rows")</code> is each row and the 19 before it in its group. It needs no time column, only rows in the right order.</p>
         </div>
         <div class="tour-code">
 <pre><code>ticks &lt;- <span class="fn-name">tibble</span>(
@@ -170,6 +207,11 @@ result &lt;- <span class="fn-name">collect</span>(query)</code></pre>
   <span class="fn-name">as_timeframe</span>(time) |&gt;
   <span class="fn-name">window</span>(<span class="str">"30s"</span>) |&gt;
   <span class="fn-name">mutate</span>(smooth = <span class="fn-name">rolling_mean</span>(price)) |&gt;
+  <span class="fn-name">collect</span>()
+
+<span class="fn-name">ibex_tbl</span>(ticks) |&gt;
+  <span class="fn-name">window</span>(<span class="str">"20 rows"</span>) |&gt;
+  <span class="fn-name">mutate</span>(average = <span class="fn-name">mean</span>(price), high = <span class="fn-name">max</span>(price)) |&gt;
   <span class="fn-name">collect</span>()</code></pre>
         </div>
       </div>

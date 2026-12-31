@@ -87,12 +87,16 @@ orders <span class="kw">left join</span> customers <span class="kw">on</span> cu
   <section class="section" id="analytics">
     <p class="section-label">Analytics</p><h2>Aggregates, windows, and ordered calculations</h2>
     <p>Aggregate expressions include count, sum, mean, min, max, first, last, median, quantiles, standard deviation, and correlation. With <code>by</code>, they run per group; without it, they reduce the whole table. Grouped <code>update</code> broadcasts a group result back to each row.</p>
-    <p>For ordered data, use <code>lag</code>, <code>lead</code>, rank functions, cumulative sums and products. Promote an ordered table with <code>as_timeframe</code>, then use <code>window duration</code> for rolling aggregates or <code>resample duration</code> for fixed time buckets.</p>
+    <p>For ordered data, use <code>lag</code>, <code>lead</code>, rank functions, cumulative sums and products. Promote an ordered table with <code>as_timeframe</code>, then use <code>window duration</code> for rolling aggregates or <code>resample duration</code> for time buckets.</p>
+    <p>A window can also count rows. <code>window 20 rows</code> is each row and the 19 before it, within its group. It needs no time index and works on any table, in the order its rows have.</p>
 <pre><code><span class="kw">let</span> tf = <span class="fn-name">as_timeframe</span>(ticks, <span class="str">"ts"</span>);
 tf[<span class="kw">window</span> <span class="num">5m</span>, <span class="kw">update</span> {
   vwap = <span class="fn-name">sum</span>(price * size) / <span class="fn-name">sum</span>(size),
   volume_5m = <span class="fn-name">rolling_sum</span>(size)
-}, <span class="kw">by</span> symbol];</code></pre>
+}, <span class="kw">by</span> symbol];
+
+<span class="cm">// The last 20 rows of each symbol</span>
+ticks[<span class="kw">window</span> <span class="num">20</span> rows, <span class="kw">update</span> { average = <span class="fn-name">mean</span>(price) }, <span class="kw">by</span> symbol];</code></pre>
   </section>
 
   <section class="section" id="values">

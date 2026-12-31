@@ -223,7 +223,12 @@ ibex_translate_parallel_extreme <- function(fn, args, translate, expr) {
     # Where one is missing, another takes its place, which changes no extreme.
     filled <- lapply(seq_along(present), function(i) ibex_call("coalesce", c(present[i], present[-i])))
     code <- ibex_call(fn, filled)
-    if (types == "Float64") {
+    if (length(values) == 2L) {
+        # Of only missing values R gives the last, NA or NaN.
+        code <- ibex_fragment("(case { ", ibex_call("is_null", present[1L]), " => ", values[[2L]]$code, ", ",
+                              ibex_call("is_null", present[2L]), " => ", values[[1L]]$code, ", else => ",
+                              ibex_call(fn, lapply(values, `[[`, "code")), " })")
+    } else if (types == "Float64") {
         # Of only missing values R gives the last, NA or NaN.
         code <- ibex_fragment("(case { ", ibex_call("is_null", list(ibex_call("coalesce", present))), " => ", last$code,
                               ", else => ", code, " })")
@@ -447,4 +452,20 @@ ibex_translate_joint_reduction <- function(fn, value_args, args, arg_names, quo_
         rlang::call2(paste0("p", fn), !!!parts, .ns = "base")
     }
     ibex_translate_expr(together, quo_env, x, context, state, inside_aggregate)
+}
+
+# A calculation with diff() of columns without missing values, as ibex_translate_subset()
+# has a subset. Only the first row has no difference, which a reduction skips, so no
+# condition has to keep it out. NULL if `arg` is not that.
+ibex_translate_plain_diff <- function(arg, quo_env, x, context, state, expr) {
+    if (!is.call(arg)) return(NULL)
+    columns <- all.vars(arg)
+    calls <- setdiff(all.names(arg), columns)
+    # A comparison with NaN is missing too.
+    if (!"diff" %in% calls || !all(calls %in% c("diff", "(", "+", "-", "*", "/", "abs", "sqrt", "exp")) ||
+        any(columns %in% state$created) || !all(columns %in% x$schema$names) ||
+        any(x$schema$nullable[match(columns, x$schema$names)]) || any(grepl("NA", deparse(arg), fixed = TRUE))) return(NULL)
+    changes <- ibex_expand_diff(ibex_without_parentheses(arg), quo_env, x, state)
+    if (is.null(changes)) return(NULL)
+    list(value = ibex_translate_reduced(changes, quo_env, x, context, state, expr), missing = "false")
 }

@@ -3519,6 +3519,9 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         state$by <- !is.null(by_cols)
         translated <- ibex_aggregate_fields(.data, dots, keys, state, "summarise")
         translated <- lapply(translated, function(field) field[c("name", "code", "type", "levels")])
+        if (is.null(by_cols) && any(names(translated) %in% keys)) {
+            ibex_unsupported("The result is sorted by its keys, of which a field takes the name.")
+        }
         group_pos <- match(keys, .data$schema$names)
         group_fields <- lapply(keys, function(name) list(name = name, code = ibex_quote_identifier(name)))
         fields <- c(group_fields, translated)
@@ -3543,6 +3546,9 @@ summarise.ibex_tbl <- function(.data, ..., .by = NULL, .groups = NULL) {
         # An aggregate returns a DataFrame, even when the index is a group key.
         out$time_index <- NULL
         out <- ibex_label_zones(out, translated, .data, state$scalars)
+        # As dplyr does, sort by the keys of group_by(), and leave the groups of `.by` in
+        # the order in which they first appear.
+        if (is.null(by_cols) && length(keys)) out <- ibex_sort_groups(out, keys)
         out
     }, function(condition) {
         ibex_summarise_in_r(.data, dots, ibex_resolve_by(.data, by), .groups, condition)

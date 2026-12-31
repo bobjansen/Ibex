@@ -4748,8 +4748,9 @@ auto stated_let_schema(const parser::Expr& value, const std::optional<parser::Ty
     if (stated != nullptr) {
         schema.set_min_rows(stated->min_rows());
         // As after an `as` with this type.
-        schema.set_row_facts(
-            {.single_valued = stated->row_facts().single_valued, .time_within = {}});
+        schema.set_row_facts({.single_valued = stated->row_facts().single_valued,
+                              .time_within = {},
+                              .unnamed_time_index = false});
     }
     return std::make_shared<const ir::SchemaInfo>(std::move(schema));
 }

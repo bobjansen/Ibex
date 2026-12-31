@@ -487,6 +487,28 @@ TEST_CASE("schema: as_timeframe keeps the index type it does not convert", "[ir]
     REQUIRE(s.find("day")->type == type);
 }
 
+TEST_CASE("schema: a query may name the time index of bars whose input is unknown",
+          "[ir][schema]") {
+    // Lowering checks the names.
+    const auto is_accepted = [](const std::string& query) {
+        const auto parsed =
+            ibex::parser::parse("unknown[resample 1h, select { n = count() }]" + query);
+        REQUIRE(parsed.has_value());
+        return ibex::parser::lower(*parsed).has_value();
+    };
+    for (const char* query :
+         {"[select { ts, n }];", "[filter ts > n, select { ts }];", "[order ts];",
+          "[update { m = n }][select { ts, m }];", "[rename { at = ts }][select { at, n }];",
+          "[head 3][select { ts }];"}) {
+        INFO(query);
+        CHECK(is_accepted(query));
+    }
+    // Only one name can be that of the index, and it can be dropped.
+    CHECK_FALSE(is_accepted("[select { ts, other }];"));
+    CHECK_FALSE(is_accepted("[select { n }][select { ts }];"));
+    CHECK_FALSE(is_accepted("[select { m = sum(n), k = count() }][select { ts }];"));
+}
+
 TEST_CASE("schema: resample over a time-indexed input is closed", "[ir][schema]") {
     SourceSchemas sources{
         {"src", SchemaInfo::known({{.name = "ts", .type = ColumnType::Int64},

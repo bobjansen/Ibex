@@ -7,10 +7,13 @@
 #include <ibex/core/column.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/core/time_grid.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/parser/lower.hpp>
 #include <ibex/parser/parser.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
+#include <ibex/runtime/table_compare.hpp>
+#include <ibex/runtime/table_properties.hpp>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -22,6 +25,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <random>
 #include <string>
 #include <utility>
@@ -426,4 +430,181 @@ TEST_CASE("a duration of months out of range is an error", "[time_grid][parser]"
         REQUIRE(parsed.has_value());
         CHECK_FALSE(parser::lower(*parsed).has_value());
     }
+}
+
+TEST_CASE("a local grid cuts time where the clock of its zone does", "[time_grid][timezone]") {
+    struct Change {
+        const char* zone;
+        std::int64_t day;  // the clocks change on it, or in the night after
+    };
+    // Forward and back; back at midnight (Havana); by half an hour (Lord Howe); and
+    // forward over midnight (Sao Paulo).
+    const std::vector<Change> changes{
+        {.zone = "America/New_York", .day = day_number(2026, 3, 8)},
+        {.zone = "America/New_York", .day = day_number(2026, 11, 1)},
+        {.zone = "America/Havana", .day = day_number(2024, 11, 3)},
+        {.zone = "Australia/Lord_Howe", .day = day_number(2024, 4, 6)},
+        {.zone = "Australia/Lord_Howe", .day = day_number(2024, 10, 5)},
+        {.zone = "America/Sao_Paulo", .day = day_number(2018, 11, 4)}};
+    constexpr std::int64_t kMinute = kHour / 60;
+    const std::vector<std::int64_t> widths{
+        10 * kMinute, 30 * kMinute, 40 * kMinute, kHour, 90 * kMinute, 2 * kHour, 8 * kHour,
+        kDay,         7 * kDay,     -1,           -3};
+    for (const auto& change : changes) {
+        const ZoneId zone = intern_zone(change.zone);
+        LocalClock clock(zone);
+        for (const std::int64_t width : widths) {
+            INFO(change.zone << " width " << width);
+            LocalGrid grid(zone, width);
+            const TimeGrid wall_grid(width, kDay);
+            std::optional<std::int64_t> begin;
+            std::int64_t end = 0;
+            for (std::int64_t t = (change.day - 1) * kDay; t < (change.day + 2) * kDay;
+                 t += 10 * kMinute) {
+                const std::int64_t start = grid.start(t);
+                if (begin.has_value() && start == *begin) {
+                    if (t >= end) {
+                        FAIL("at " << t << ": after the end " << end);
+                    }
+                    continue;
+                }
+                // The next bucket begins where the last one ended, at a boundary on
+                // the clock, or where the clock skipped that.
+                const bool follows = !begin.has_value() || start == end;
+                begin = start;
+                end = grid.end(t);
+                const std::int64_t wall = clock.wall(start);
+                const bool at_boundary =
+                    wall_grid.start(wall) == wall || clock.wall(start - kMinute) + kMinute < wall;
+                if (!follows || !at_boundary || start > t || end <= t ||
+                    LocalGrid(zone, width).start(start) != start) {
+                    FAIL("at " << t << ": [" << start << ", " << end << ")");
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("each reading of a repeated hour has its own bars", "[time_grid][resample][timezone]") {
+    // From 00:50 to 02:10 in New York, where 01:00 to 02:00 comes twice.
+    runtime::Table t;
+    const std::int64_t base = (day_number(2026, 11, 1) * kDay) + (4 * kHour);
+    constexpr std::int64_t kMinute = kHour / 60;
+    Column<Timestamp> ts;
+    for (const std::int64_t minute : {50, 70, 100, 130, 160, 190}) {
+        ts.push_back(Timestamp{base + (minute * kMinute)});
+    }
+    ts.set_meta({.zone = intern_zone("America/New_York"), .decimal = std::nullopt});
+    t.add_column("ts", std::move(ts));
+    t.add_column("v", Column<std::int64_t>{1, 2, 3, 4, 5, 6});
+    const auto bars = [&](const char* width) {
+        return execute(
+            "as_timeframe(t, \"ts\")[resample " + std::string(width) + ", select { s = sum(v) }];",
+            {{"t", t}});
+    };
+    const auto starts_and_sums = [&](const char* width, const std::vector<std::int64_t>& minutes,
+                                     const std::vector<std::int64_t>& sums) {
+        INFO(width);
+        const auto out = bars(width);
+        REQUIRE(out.rows() == minutes.size());
+        for (std::size_t i = 0; i < minutes.size(); ++i) {
+            CHECK(values<Timestamp>(out, "ts")[i].nanos == base + (minutes[i] * kMinute));
+            CHECK(values<std::int64_t>(out, "s")[i] == sums[i]);
+        }
+    };
+    starts_and_sums("30m", {30, 60, 90, 120, 150, 180}, {1, 2, 3, 4, 5, 6});
+    starts_and_sums("1h", {0, 60, 120, 180}, {1, 5, 9, 6});
+    starts_and_sums("90m", {0, 90}, {3, 18});
+    starts_and_sums("1d", {0}, {21});
+}
+
+TEST_CASE("windows follow the clock of a zoned time index", "[time_grid][window][timezone]") {
+    // A row every 40 minutes over a year, for two symbols, in New York.
+    runtime::Table t;
+    Column<Timestamp> ts;
+    Column<std::int64_t> v;
+    Column<std::string> sym;
+    std::mt19937 random(7);
+    for (std::int64_t at = day_number(2026, 1, 1) * kDay; at < day_number(2027, 1, 1) * kDay;
+         at += 2 * kHour / 3) {
+        ts.push_back(Timestamp{at});
+        v.push_back(static_cast<std::int64_t>(random() % 100));
+        sym.push_back(random() % 2 == 0 ? "a" : "b");
+    }
+    const ZoneId zone = intern_zone("America/New_York");
+    ts.set_meta({.zone = zone, .decimal = std::nullopt});
+    t.add_column("ts", std::move(ts));
+    t.add_column("v", std::move(v));
+    t.add_column("sym", std::move(sym));
+    const runtime::TableRegistry tables{{"t", t}};
+    runtime::ExecutionContext serial;
+    serial.parallel_threads = 1;
+    runtime::ExecutionContext parallel;
+    parallel.parallel_threads = 4;
+    parallel.parallel_min_rows = 0;
+    parallel.operator_grain_policy.window_split_rows = 500;
+
+    for (const auto& [clause, width] :
+         std::vector<std::pair<std::string, std::int64_t>>{{"1h aligned", kHour},
+                                                           {"90m aligned", 90 * (kHour / 60)},
+                                                           {"1d aligned", kDay},
+                                                           {"1w aligned", 7 * kDay},
+                                                           {"1mo aligned", -1},
+                                                           {"1mo", -1}}) {
+        INFO(clause);
+        const std::string query = "as_timeframe(t, \"ts\")[window " + clause +
+                                  ", update { n = rolling_count(), s = rolling_sum(v), "
+                                  "a = window_start() }, by sym];";
+        const auto one = execute(query, tables, nullptr, serial);
+        const auto four = execute(query, tables, nullptr, parallel);
+        if (auto mismatch = runtime::compare_tables(one, four); mismatch.has_value()) {
+            FAIL(mismatch->message());
+        }
+        const bool aligned = clause.ends_with("aligned");
+        LocalGrid grid(zone, width);
+        const auto& at = values<Timestamp>(one, "ts");
+        const auto& value = values<std::int64_t>(one, "v");
+        const auto& symbol = values<std::string>(one, "sym");
+        const auto& starts = values<Timestamp>(one, "a");
+        const auto& counts = values<std::int64_t>(one, "n");
+        const auto& sums = values<std::int64_t>(one, "s");
+        for (std::size_t i = 0; i < one.rows(); i += 197) {
+            const std::int64_t edge =
+                aligned ? grid.start(at[i].nanos) - 1 : grid.trailing_edge(at[i].nanos);
+            std::int64_t count = 0;
+            std::int64_t sum = 0;
+            for (std::size_t j = 0; j < one.rows(); ++j) {
+                if (symbol[j] == symbol[i] && at[j].nanos <= at[i].nanos && at[j].nanos > edge) {
+                    ++count;
+                    sum += value[j];
+                }
+            }
+            if (counts[i] != count || sums[i] != sum ||
+                starts[i].nanos != edge + (aligned ? 1 : 0)) {
+                FAIL("row " << i << ": " << counts[i] << " rows for " << count);
+            }
+        }
+    }
+}
+
+TEST_CASE("a trailing month ends at the same time on the local clock", "[time_grid][timezone]") {
+    LocalGrid grid(intern_zone("America/New_York"), -1);
+    const auto at = [](int year, unsigned month, unsigned day, std::int64_t hour) {
+        return (day_number(year, month, day) * kDay) + (hour * kHour);
+    };
+    // 09:00 on March 15 is 13:00 UTC, and on February 15 it is 14:00.
+    CHECK(grid.trailing_edge(at(2026, 3, 15, 13)) == at(2026, 2, 15, 14));
+    // 23:00 on March 31 is April in UTC. February has no such day.
+    CHECK(grid.trailing_edge(at(2026, 4, 1, 3)) == at(2026, 3, 1, 5) - 1);
+    // 02:30 on March 8 was skipped: the window has all rows from 03:00.
+    CHECK(grid.trailing_edge(at(2026, 4, 8, 6) + (kHour / 2)) == at(2026, 3, 8, 7) - 1);
+    // An edge never moves back, also not with the clock.
+    std::int64_t last = std::numeric_limits<std::int64_t>::min();
+    bool ascending = true;
+    for (std::int64_t t = at(2026, 10, 30, 0); t < at(2026, 12, 3, 0); t += kHour / 12) {
+        const std::int64_t edge = grid.trailing_edge(t);
+        ascending = ascending && edge >= last;
+        last = edge;
+    }
+    CHECK(ascending);
 }

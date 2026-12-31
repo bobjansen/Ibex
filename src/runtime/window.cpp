@@ -9,20 +9,16 @@
 #include <ibex/core/decimal.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/core/time_grid.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/node.hpp>
 #include <ibex/runtime/interpreter.hpp>
-#include <ibex/runtime/worker_pool.hpp>
-
-// `std::chrono::time_zone` is used under `IBEX_HAS_STD_CHRONO_TIME_ZONES`, which
-// an include-what-you-use pass run with that macro off cannot see.
-#include <ibex/core/time_zone.hpp>
 #include <ibex/runtime/table_properties.hpp>
+#include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +33,7 @@
 #include <robin_hood.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -553,6 +550,21 @@ auto rolling_window_spec(const ir::CallExpr& call, std::optional<ir::Duration> b
         call.callee + "(col, 20) for 20 rows or " + call.callee + "(col, 5s) for a time window");
 }
 
+namespace {
+
+/// An error where the zone of the time index `name` is not in the host's database.
+auto check_known_zone(const Column<Timestamp>& index, const std::string& name,
+                      std::string_view operation) -> std::expected<void, std::string> {
+    const auto& zone = index.meta().zone;
+    if (zone.has_value() && !is_known_zone(zone_name(*zone))) {
+        return std::unexpected(std::string(operation) + ": unknown time zone '" + zone_name(*zone) +
+                               "' on time index '" + name + "'");
+    }
+    return {};
+}
+
+}  // namespace
+
 auto window_bound_column(const Table& table, ir::Duration duration, bool aligned, bool want_end)
     -> std::expected<ComputedColumn, std::string> {
     const char* fn = want_end ? "window_end" : "window_start";
@@ -585,6 +597,19 @@ auto window_bound_column(const Table& table, ir::Duration duration, bool aligned
         Column<Timestamp> out;
         out.set_meta(ts->meta());  // a bound is an instant in the index's zone
         out.resize(rows);
+        if (ts->meta().zone.has_value() && (aligned || (is_calendar_width(dur) && !want_end))) {
+            if (auto known = check_known_zone(*ts, *table.time_index(), fn); !known.has_value()) {
+                return std::unexpected(std::move(known.error()));
+            }
+            LocalGrid grid(*ts->meta().zone, dur);
+            for (std::size_t i = 0; i < rows; ++i) {
+                const std::int64_t t = (*ts)[i].nanos;
+                out[i] = Timestamp{!aligned   ? grid.trailing_edge(t)
+                                   : want_end ? grid.end(t)
+                                              : grid.start(t)};
+            }
+            return ComputedColumn{.column = std::move(out), .validity = std::nullopt};
+        }
         const auto bound = bounds_of(dur, kTimestampTicksPerDay);
         for (std::size_t i = 0; i < rows; ++i) {
             out[i] = Timestamp{bound((*ts)[i].nanos)};
@@ -681,9 +706,28 @@ auto rolling_bounds(const ir::CallExpr& call, const Table& table, WindowSpec spe
     }
     bounds.aligned = aligned;
     bounds.grid = TimeGrid(bounds.duration, ticks_per_day);
+    const auto* const zoned = std::get_if<Column<Timestamp>>(time_col_ptr);
+    if (zoned != nullptr && zoned->meta().zone.has_value() &&
+        (aligned || is_calendar_width(bounds.duration))) {
+        if (auto known = check_known_zone(*zoned, table.time_index().value_or(""), call.callee);
+            !known.has_value()) {
+            return std::unexpected(std::move(known.error()));
+        }
+        LocalGrid grid(*zoned->meta().zone, bounds.duration);
+        const std::int64_t* times = bounds.times();
+        bounds.left_edges.resize(rows);
+        for (std::size_t i = 0; i < rows; ++i) {
+            bounds.left_edges[i] =
+                aligned
+                    ? std::max(grid.start(times[i]), std::numeric_limits<std::int64_t>::min() + 1) -
+                          1
+                    : grid.trailing_edge(times[i]);
+        }
+        return bounds;
+    }
     if (is_calendar_width(bounds.duration)) {
         const std::int64_t* times = bounds.times();
-        bounds.month_edges.resize(rows);
+        bounds.left_edges.resize(rows);
         if (aligned) {
             std::int64_t begin = 0;
             std::int64_t end = 0;
@@ -693,13 +737,13 @@ auto rolling_bounds(const ir::CallExpr& call, const Table& table, WindowSpec spe
                     end = bounds.grid.end(times[i]);
                 }
                 // The start of a bucket belongs to it, so the last tick before is out.
-                bounds.month_edges[i] =
+                bounds.left_edges[i] =
                     std::max(begin, std::numeric_limits<std::int64_t>::min() + 1) - 1;
             }
         } else {
             TrailingMonths months(bounds.duration, ticks_per_day);
             for (std::size_t i = 0; i < rows; ++i) {
-                bounds.month_edges[i] = months.edge(times[i]);
+                bounds.left_edges[i] = months.edge(times[i]);
             }
         }
     }
@@ -1954,93 +1998,47 @@ auto apply_rolling_func(const ir::CallExpr& call, const Table& table, WindowSpec
         *src);
 }
 
-/// Start of the `dur_ns` bucket containing `nanos`, cut on LOCAL boundaries in
-/// `zone`.
-///
-/// A day is not 86400 seconds everywhere: the two DST days are 23 and 25 hours
-/// long, and several zones sit at :30 or :45 offsets, so even an hourly grid
-/// differs from the UTC one. Bucketing on the UTC grid over zoned data
-/// therefore answers a different question than the one asked -- for nycflights13
-/// it moves 11% of departures into a different calendar day.
-///
-/// Converting the local boundary back uses `choose::earliest`, which resolves
-/// the case where local midnight does not exist (Brazil used to start DST at
-/// midnight, so the day began at 01:00) to the transition instant -- the moment
-/// the day actually started.
-///
-/// The caches are `thread_local` rather than captured state because the
-/// resample paths are threaded. Offsets change twice a year and consecutive
-/// rows share a bucket, so both hit on nearly every row of sorted input.
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-[[nodiscard]] auto zoned_bucket_start(const std::chrono::time_zone* zone, std::int64_t nanos,
-                                      const TimeGrid& grid) -> std::int64_t {
-    thread_local const std::chrono::time_zone* cached_zone = nullptr;
-    thread_local std::int64_t cached_begin = 0;
-    thread_local std::int64_t cached_end = 0;
-    thread_local std::int64_t cached_offset = 0;
-
-    if (zone != cached_zone || nanos < cached_begin || nanos >= cached_end) {
-        const std::chrono::sys_time<std::chrono::nanoseconds> instant{
-            std::chrono::nanoseconds{nanos}};
-        const std::chrono::sys_info info = zone->get_info(instant);
-        cached_zone = zone;
-        cached_offset = std::chrono::duration_cast<std::chrono::nanoseconds>(info.offset).count();
-        cached_begin = zone_change_nanos(info.begin);
-        cached_end = zone_change_nanos(info.end);
-    }
-
-    const std::int64_t local = nanos + cached_offset;
-    const std::chrono::local_time<std::chrono::nanoseconds> boundary{
-        std::chrono::nanoseconds{grid.start(local)}};
-    return zone->to_sys(boundary, std::chrono::choose::earliest).time_since_epoch().count();
-}
-#endif
-
 namespace {
+
+/// The start of the bucket of `width` that holds `nanos`, on the clock of `zone`.
+///
+/// One LocalGrid is kept for each thread: the resample paths are threaded, and the
+/// grid remembers the offsets it looked up, which change twice a year.
+auto zoned_bucket_start(ZoneId zone, std::int64_t width, std::int64_t nanos) -> std::int64_t {
+    struct Kept {
+        ZoneId zone;
+        std::int64_t width;
+        LocalGrid grid;
+    };
+    thread_local std::optional<Kept> kept;
+    if (!kept.has_value() || kept->zone != zone || kept->width != width) {
+        kept.emplace(Kept{.zone = zone, .width = width, .grid = LocalGrid(zone, width)});
+    }
+    return kept->grid.start(nanos);
+}
 
 /// A resample's bucket grid: a zoned time index buckets on LOCAL boundaries;
 /// an unzoned one is an instant with no wall clock attached, so it keeps the
 /// UTC grid (SPEC 2.4).
 struct BucketGrid {
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-    const std::chrono::time_zone* zone = nullptr;
-#else
-    std::optional<std::string_view> zone;
-#endif
+    std::optional<ZoneId> zone;
+    std::int64_t width = 1;
     TimeGrid grid;
 
     /// The start of the bucket holding `nanos`.
     [[nodiscard]] auto start(std::int64_t nanos) const -> std::int64_t {
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-        if (zone != nullptr) {
-            return zoned_bucket_start(zone, nanos, grid);
-        }
-#else
-        if (zone.has_value()) {
-            return local_bucket_start(*zone, nanos, grid);
-        }
-#endif
-        return grid.start(nanos);
+        return zone.has_value() ? zoned_bucket_start(*zone, width, nanos) : grid.start(nanos);
     }
 };
 
 auto bucket_grid(const Column<Timestamp>& ts_col, const std::string& ts_name, std::int64_t dur_ns)
     -> std::expected<BucketGrid, std::string> {
-    BucketGrid grid;
-    grid.grid = TimeGrid(dur_ns, kTimestampTicksPerDay);
-    if (const auto& zone_id = ts_col.meta().zone; zone_id.has_value()) {
-        const std::string& name = zone_name(*zone_id);
-        if (!is_known_zone(name)) {
-            return std::unexpected("resample: unknown time zone '" + name + "' on time index '" +
-                                   ts_name + "'");
-        }
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-        grid.zone = std::chrono::locate_zone(name);
-#else
-        grid.zone = name;
-#endif
+    if (auto known = check_known_zone(ts_col, ts_name, "resample"); !known.has_value()) {
+        return std::unexpected(std::move(known.error()));
     }
-    return grid;
+    return BucketGrid{.zone = ts_col.meta().zone,
+                      .width = dur_ns,
+                      .grid = TimeGrid(dur_ns, kTimestampTicksPerDay)};
 }
 
 }  // namespace
@@ -2068,14 +2066,7 @@ auto resample_table_impl(const Table& input, ir::Duration bucket_dur,
     if (!grid.has_value()) {
         return std::unexpected(std::move(grid.error()));
     }
-    const auto& zone = grid->zone;
-
-    const bool zoned =
-#ifdef IBEX_HAS_STD_CHRONO_TIME_ZONES
-        zone != nullptr;
-#else
-        zone.has_value();
-#endif
+    const bool zoned = grid->zone.has_value();
 
     const auto rows = input.rows();
     const auto bucket_of = [&](std::size_t i) -> std::int64_t {

@@ -2174,9 +2174,10 @@ struct RollingBounds {
     TimeGrid grid;
     const std::int64_t* timestamps = nullptr;
     std::vector<std::int64_t> days;
-    /// The excluded left edge of each row's window, where `duration` is a number
-    /// of calendar months (core/time_grid.hpp); empty for any other.
-    std::vector<std::int64_t> month_edges;
+    /// The excluded left edge of each row's window, where no fixed width gives it:
+    /// `duration` is a number of calendar months (core/time_grid.hpp), or the window
+    /// is `aligned` on a time index with a zone (LocalGrid). Empty for any other.
+    std::vector<std::int64_t> left_edges;
 
     [[nodiscard]] auto times() const -> const std::int64_t* {
         return timestamps != nullptr ? timestamps : days.data();
@@ -2201,8 +2202,8 @@ struct RollingBounds {
             return distance >= count;
         }
         const auto* time = times();
-        if (!month_edges.empty()) {
-            return time[first] <= month_edges[last];
+        if (!left_edges.empty()) {
+            return time[first] <= left_edges[last];
         }
         if (aligned) {
             return time[first] < grid.start(time[last]);

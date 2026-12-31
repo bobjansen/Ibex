@@ -74,10 +74,6 @@ void bind_zone_table(ZoneTable* host) noexcept;
 /// whole day.
 [[nodiscard]] auto local_day_start(std::string_view zone, std::int64_t nanos)
     -> std::optional<std::int64_t>;
-
-/// Start of the bucket of the local `grid` containing `nanos` in `zone`.
-[[nodiscard]] auto local_bucket_start(std::string_view zone, std::int64_t nanos,
-                                      const TimeGrid& grid) -> std::int64_t;
 #endif
 
 /// The offsets of a zone that were looked up before, each with the times it holds
@@ -160,6 +156,48 @@ class LocalClock {
     [[maybe_unused]] const void* zone_ = nullptr;
     /// By instant.
     ZoneOffsets offsets_;
+};
+
+/// The grid of a `resample` or an `aligned` window on the wall clock of a zone, and
+/// the left edge of a trailing window of months there. All times are instants.
+///
+/// Where the clocks go back, an hour is read twice. If whole buckets fill that hour,
+/// as minutes and hours do, each reading has buckets of its own; a longer bucket,
+/// such as a day, holds both. Where the clocks skip the start of a bucket, it begins
+/// at the change. A later instant never has an earlier bucket or edge.
+class LocalGrid {
+   public:
+    /// `width` is that of a `TimeGrid` of nanoseconds. Throws std::runtime_error if
+    /// the zone is not known.
+    LocalGrid(ZoneId zone, std::int64_t width);
+
+    /// The start of the bucket that holds `nanos`.
+    [[nodiscard]] auto start(std::int64_t nanos) -> std::int64_t;
+
+    /// The start of the bucket after the one that holds `nanos`.
+    [[nodiscard]] auto end(std::int64_t nanos) -> std::int64_t;
+
+    /// The excluded left edge of the trailing window that ends at `nanos`, for a
+    /// width of months: `TrailingMonths` on the wall clock.
+    [[nodiscard]] auto trailing_edge(std::int64_t nanos) -> std::int64_t;
+
+    /// How much longer than its width a window can be: where a bucket holds an hour
+    /// twice, or a month a change of the clocks. No zone has moved by over a day.
+    [[nodiscard]] static auto slack(std::int64_t width) -> std::int64_t;
+
+   private:
+    /// The first instant at which the clock reads `wall` or later, for a `wall` that
+    /// it reads or skips at or before `nanos`.
+    [[nodiscard]] auto first_instant(std::int64_t wall, std::int64_t nanos) -> std::int64_t;
+    /// What the clock last read before it went back, for an instant `nanos` whose
+    /// wall clock was read at `earlier` as well.
+    [[nodiscard]] auto wall_before_change(std::int64_t earlier, std::int64_t nanos) -> std::int64_t;
+
+    WallClock instants_;
+    LocalClock clock_;
+    TimeGrid grid_;
+    TrailingMonths months_;
+    std::int64_t width_;
 };
 
 /// What a column's VALUES mean, as opposed to where its rows sit.

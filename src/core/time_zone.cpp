@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
+#include <ibex/core/time_grid.hpp>
 #include <ibex/core/time_zone.hpp>
 
 // `locate_zone` lives here, and it is used under `IBEX_HAS_STD_CHRONO_TIME_ZONES`.
@@ -15,6 +16,7 @@
 #include <deque>
 #include <exception>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <robin_hood.h>
@@ -28,7 +30,6 @@
 // include-what-you-use can analyse each configuration independently.
 #ifndef IBEX_HAS_STD_CHRONO_TIME_ZONES
 #include <filesystem>
-#include <limits>
 #include <system_error>
 #endif
 
@@ -179,7 +180,7 @@ auto same_civil_time(const std::tm& lhs, const std::tm& rhs) -> bool {
 /// TZ and tzset are process-global, so every with_zone call shares this one
 /// lock. It must not be a static local of the template below: each
 /// instantiation would get its own mutex, and two callers with different
-/// lambdas (local_bucket_start and local_time_to_sys) could then restore TZ
+/// lambdas (sys_time_to_local and local_time_to_sys) could then restore TZ
 /// under each other mid-conversion.
 auto timezone_mutex() -> std::mutex& {
     static std::mutex mutex;
@@ -322,14 +323,6 @@ auto sys_time_to_local(std::string_view zone, std::int64_t nanos) -> std::int64_
     });
 }
 
-auto local_bucket_start(std::string_view zone, std::int64_t nanos, const TimeGrid& grid)
-    -> std::int64_t {
-    const std::int64_t local_nanos = sys_time_to_local(zone, nanos);
-    const std::int64_t boundary = grid.start(local_nanos);
-    // A bucket boundary is normally a valid local time. If a transition skips
-    // it, mktime-based conversion below follows chrono::choose::earliest.
-    return local_time_to_sys(zone, boundary).value_or(nanos);
-}
 #endif
 
 void ZoneOffsets::add(std::int64_t begin, std::int64_t end, std::int64_t offset) {
@@ -437,5 +430,108 @@ auto LocalClock::resolve(std::int64_t nanos) -> std::int64_t {
     return sys_time_to_local(*name_, nanos);
 }
 #endif
+
+LocalGrid::LocalGrid(ZoneId zone, std::int64_t width)
+    : instants_(zone),
+      clock_(zone),
+      grid_(width, kTimestampTicksPerDay),
+      months_(width, kTimestampTicksPerDay),
+      width_(width) {}
+
+namespace {
+
+constexpr std::int64_t kSecond = 1'000'000'000;
+
+/// The first whole second in (before, after] at which `changed` holds, which it does
+/// from then on. The clocks change at one, and MSVC looks a time up in milliseconds
+/// held in a double, where a nanosecond is lost.
+template <typename Changed>
+auto first_second(std::int64_t before, std::int64_t after, const Changed& changed) -> std::int64_t {
+    std::int64_t low = time_grid_detail::floor_div(before, kSecond);
+    std::int64_t high = time_grid_detail::floor_div(after, kSecond);
+    while (high - low > 1) {
+        const std::int64_t middle = low + ((high - low) / 2);
+        (changed(middle * kSecond) ? high : low) = middle;
+    }
+    return high * kSecond;
+}
+
+}  // namespace
+
+auto LocalGrid::first_instant(std::int64_t wall, std::int64_t nanos) -> std::int64_t {
+    if (const auto instant = instants_.instant(wall); instant.has_value()) {
+        return *instant;
+    }
+    // Skipped: the clocks went forward over it, at the first instant that reads more.
+    // With the offset of `nanos`, `wall` is less than a day after that change.
+    const std::int64_t before = wall - (clock_.wall(nanos) - nanos) - kTimestampTicksPerDay;
+    return first_second(before, nanos,
+                        [&](std::int64_t instant) { return clock_.wall(instant) >= wall; });
+}
+
+auto LocalGrid::wall_before_change(std::int64_t earlier, std::int64_t nanos) -> std::int64_t {
+    const std::int64_t offset = clock_.wall(nanos) - nanos;
+    const std::int64_t change = first_second(earlier, nanos, [&](std::int64_t instant) {
+        return clock_.wall(instant) - instant == offset;
+    });
+    return clock_.wall(change - kSecond) + kSecond - 1;
+}
+
+auto LocalGrid::start(std::int64_t nanos) -> std::int64_t {
+    const std::int64_t wall = clock_.wall(nanos);
+    const std::int64_t begin = grid_.start(wall);
+    if (begin == std::numeric_limits<std::int64_t>::min()) {
+        return begin;
+    }
+    const std::int64_t first = first_instant(begin, nanos);
+    // The last time that the clock read `begin`, if it did so with the offset of `nanos`.
+    const std::int64_t again = begin - (wall - nanos);
+    if (again > first && !is_calendar_width(width_) && (again - first) % width_ == 0 &&
+        clock_.wall(again) == begin) {
+        return again;
+    }
+    const std::int64_t earlier = first_instant(wall, nanos);
+    if (earlier == nanos) {
+        return first;
+    }
+    // Read for the second time, in a bucket that holds both readings.
+    return first_instant(std::max(begin, grid_.start(wall_before_change(earlier, nanos))), nanos);
+}
+
+auto LocalGrid::end(std::int64_t nanos) -> std::int64_t {
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t kTwoDays = 2 * kTimestampTicksPerDay;
+    const std::int64_t begin = start(nanos);
+    const std::int64_t next = grid_.end(clock_.wall(begin));
+    if (next > kMax - kTwoDays) {
+        return kMax;
+    }
+    // Two days on, the clock reads more than that.
+    const std::int64_t last = first_instant(next, next + kTwoDays);
+    // In an hour that is read twice, `last` can be of the other reading.
+    if (last <= begin ||
+        (!is_calendar_width(width_) && begin < last - width_ && start(begin + width_) != begin)) {
+        return begin + width_;
+    }
+    return last;
+}
+
+auto LocalGrid::trailing_edge(std::int64_t nanos) -> std::int64_t {
+    std::int64_t wall = clock_.wall(nanos);
+    if (const std::int64_t earlier = first_instant(wall, nanos); earlier != nanos) {
+        wall = wall_before_change(earlier, nanos);
+    }
+    const std::int64_t edge = months_.edge(wall);
+    if (const auto instant = instants_.instant(edge); instant.has_value()) {
+        return *instant;
+    }
+    // The first row after a skipped time is in the window.
+    return first_instant(edge, nanos) - 1;
+}
+
+auto LocalGrid::slack(std::int64_t width) -> std::int64_t {
+    constexpr std::int64_t kHalfHour = kTimestampTicksPerDay / 48;
+    return !is_calendar_width(width) && kHalfHour % width == 0 ? 0 : kTimestampTicksPerDay;
+}
 
 }  // namespace ibex

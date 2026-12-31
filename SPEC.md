@@ -362,7 +362,12 @@ because only it has to name an instant for a wall clock that may not have one.
 on the UTC grid when it does not. A day is not 86400 seconds everywhere — the
 two DST days are 23 and 25 hours long, and several zones sit at :30 or :45
 offsets, so even an hourly grid differs from the UTC one. Where local midnight
-does not exist, the bucket begins at the transition instant.
+does not exist, the bucket begins at the transition instant. Where the clocks go
+back, an hour is read twice: if whole buckets fill it, as with `1m` or `1h`, each
+reading has buckets of its own, and a longer bucket, as `1d`, holds both. An
+`aligned` window cuts at the same boundaries, and `window 1mo` counts its months on
+the local clock. A window of a fixed length, as `window 1d`, is that many hours in
+any zone.
 
 This fixes what crossing the Arrow boundary means. Arrow timestamps come at four
 resolutions and may carry an IANA zone (`ts{s|m|u|n}:{zone}`); all four are
@@ -3954,8 +3959,8 @@ from the start of 1970: those of a day or less begin at midnight 1970-01-01, tho
 of a whole number of weeks (`1w`, `2w`, and so also `7d`) on Monday 1970-01-05, and
 those of months and years in January 1970. So a `1w` bar starts on a Monday, a
 `1mo` bar on the first of a month, a `3mo` bar is a quarter and a `1y` bar a year,
-the same starts as `date_trunc` gives (Section 12). On a zoned time index
-`resample` cuts at these times on the local clock.
+the same starts as `date_trunc` gives (Section 12). On a zoned time index both cut
+at these times on the local clock.
 
 In an expression, a duration literal of any other unit is an `Int64`, its number
 of nanoseconds. There is no duration column type: `filled - sent` is an `Int64`
@@ -3992,7 +3997,8 @@ ROW`, which is closed on both ends; it matches the pandas and Polars default
 A window of months, as `window 1mo`, starts after the same day and time that many
 months before the row: at Mar 15 09:00 it holds the rows after Feb 15 09:00. Where
 that month has no such day it starts after the month's last instant, so at Mar 31
-it holds all of March. Months are those of UTC, also on a zoned time index.
+it holds all of March. On a zoned time index the day and time are those of the local
+clock.
 
 **A guard.** `where <guard> update` works in a window as anywhere else
 (Section 5.3): every rolling call and aggregate, in the guard or a field, reads
@@ -4014,7 +4020,7 @@ range agree with `resample`'s `[start, start + duration)`. The window
 `10ms` window) rather than sliding continuously. This is the bar-in-progress
 view — combined with `select`, each row is the OHLC accumulated since the current
 bucket opened, and the last row of each bucket equals that bucket's `resample`
-bar. The grid is that of UTC, also on a zoned time index.
+bar. On a zoned time index the grid is the local one of `resample` (Section 2.4).
 
 ```
 tf[select { open  = first(price), high = max(price),

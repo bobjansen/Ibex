@@ -1285,6 +1285,13 @@ quotes[<span class="kw">select</span> { avg_px = <span class="fn-name">mean</spa
             Duration literals: <code>1s</code>, <code>30s</code>, <code>1m</code>,
             <code>5m</code>, <code>1h</code>, &hellip;
           </p>
+          <p>
+            <code>window&nbsp;20&nbsp;rows</code> counts rows instead: each row and
+            the 19 before it, within its <code>by</code> group. It works on any
+            table, without a time index, in the order the rows have. The first
+            rows of a group have a shorter window; <code>rolling_count()</code>
+            tells how many rows it holds.
+          </p>
         </div>
         <div class="tour-code">
 <pre><code><span class="kw">let</span> tf = <span class="fn-name">as_timeframe</span>(ticks, <span class="str">"ts"</span>);
@@ -1299,7 +1306,13 @@ tf[<span class="kw">window</span> <span class="num">1m</span>, <span class="kw">
 tf[<span class="kw">window</span> <span class="num">5m</span>, <span class="kw">update</span> {
     sum_5m  = <span class="fn-name">rolling_sum</span>(price),
     mean_5m = <span class="fn-name">rolling_mean</span>(price)
-}];</code></pre>
+}];
+
+<span class="cm">// The last 20 rows of each symbol, once there are 20</span>
+ticks[<span class="kw">window</span> <span class="num">20</span> rows, <span class="kw">update</span> {
+    mean_20 = <span class="fn-name">mean</span>(price),
+    held    = <span class="fn-name">rolling_count</span>()
+}, <span class="kw">by</span> symbol][<span class="kw">filter</span> held == <span class="num">20</span>];</code></pre>
         </div>
       </div>
 

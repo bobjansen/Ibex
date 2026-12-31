@@ -589,10 +589,12 @@ ibex_read_parquet("trades.parquet") |>
   collect()
 ```
 
-`ibex_tbl()` does the same for a data frame. A call Ibex cannot run continues in
-dplyr with a warning, or stops with `fallback = "error"`. The [compatibility
-matrix](r/ibex/inst/dplyr-compatibility.md) lists what runs in Ibex. The package
-also evaluates Ibex source and has an R Markdown engine.
+`ibex_tbl()` does the same for a data frame. A function of your own runs in Ibex if
+its body is a formula Ibex can run, such as `function(x) (x - mean(x)) / sd(x)`. A
+call Ibex cannot run continues in dplyr with a warning, stops with
+`fallback = "error"`, or with `fallback = "r"` runs in R while the table stays in
+Ibex. The [compatibility matrix](r/ibex/inst/dplyr-compatibility.md) lists what runs
+in Ibex. The package also evaluates Ibex source and has an R Markdown engine.
 
 See the [R guide](https://ibexlang.org/r.html) and
 [`examples/ribex_dplyr.R`](examples/ribex_dplyr.R), a complete script.

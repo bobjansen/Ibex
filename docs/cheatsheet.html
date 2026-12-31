@@ -116,7 +116,13 @@ tf[<span class="kw">window</span> <span class="num">1m</span>, <span class="kw">
     rsum = <span class="fn-name">rolling_sum</span>(price),
     rmean = <span class="fn-name">rolling_mean</span>(price, default = null),
     prev = <span class="fn-name">lag</span>(price, <span class="num">1</span>, default = null)
-}];</code></pre>
+}];
+
+<span class="cm">// counted in rows; any table, no time index</span>
+ticks[<span class="kw">window</span> <span class="num">20</span> rows, <span class="kw">update</span> {
+    mean_20 = <span class="fn-name">mean</span>(price),
+    high_20 = <span class="fn-name">max</span>(price)
+}, <span class="kw">by</span> symbol];</code></pre>
       </article>
       <article class="card">
 <pre><code><span class="cm">// bucketed aggregates</span>

@@ -432,6 +432,15 @@ TEST_CASE("a duration of months out of range is an error", "[time_grid][parser]"
     }
 }
 
+#ifndef IBEX_HAS_STD_CHRONO_TIME_ZONES
+TEST_CASE("local times before 1970 keep their fraction of a second", "[time_grid][timezone]") {
+    // Half a second before 1969-12-31 19:00 in New York, which is five hours behind.
+    constexpr std::int64_t kHalf = 500'000'000;
+    CHECK(local_time_to_sys("America/New_York", (-5 * kHour) - kHalf) == -kHalf);
+    CHECK(local_time_to_sys("America/New_York", (-29 * kHour) + kHalf) == (-kDay) + kHalf);
+}
+#endif
+
 TEST_CASE("a local grid cuts time where the clock of its zone does", "[time_grid][timezone]") {
     struct Change {
         const char* zone;

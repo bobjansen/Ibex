@@ -262,8 +262,7 @@ auto local_time_to_sys(std::string_view zone, std::int64_t nanos) -> std::option
              instant_seconds >
                  (std::numeric_limits<std::int64_t>::max() - remainder) / nanos_per_second) ||
             (instant_seconds < 0 &&
-             instant_seconds <
-                 (std::numeric_limits<std::int64_t>::min() - remainder) / nanos_per_second)) {
+             instant_seconds < std::numeric_limits<std::int64_t>::min() / nanos_per_second)) {
             return std::nullopt;
         }
         return instant_seconds * nanos_per_second + remainder;

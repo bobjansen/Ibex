@@ -12,6 +12,7 @@
 #include <ibex/core/scalar_value.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/core/time_grid.hpp>
+#include <ibex/core/time_zone.hpp>
 #include <ibex/ir/expr_predicates.hpp>
 #include <ibex/ir/expression_staging.hpp>
 #include <ibex/ir/node.hpp>
@@ -3886,10 +3887,23 @@ struct WindowTask {
         if (const auto* ts = std::get_if<Column<Timestamp>>(tcv)) {
             const std::int64_t unit = duration.count();
             if (unit != 0) {
-                const TimeGrid grid(unit, kTimestampTicksPerDay);
-                const auto bucket_of = [&](std::size_t r) { return grid.start((*ts)[r].nanos); };
-                for (const auto& task : tasks) {
-                    split_at_bucket_bounds(task.rows, target, bucket_of, split);
+                const auto split_on = [&](auto&& bucket_start) {
+                    const auto bucket_of = [&](std::size_t r) {
+                        return bucket_start((*ts)[r].nanos);
+                    };
+                    for (const auto& task : tasks) {
+                        split_at_bucket_bounds(task.rows, target, bucket_of, split);
+                    }
+                };
+                if (const auto& zone = ts->meta().zone; zone.has_value()) {
+                    if (!is_known_zone(zone_name(*zone))) {
+                        return tasks;  // the evaluation says so
+                    }
+                    LocalGrid grid(*zone, unit);
+                    split_on([&](std::int64_t nanos) { return grid.start(nanos); });
+                } else {
+                    const TimeGrid grid(unit, kTimestampTicksPerDay);
+                    split_on([&](std::int64_t nanos) { return grid.start(nanos); });
                 }
                 cut = true;
             }
@@ -3928,6 +3942,22 @@ struct WindowTask {
     const auto ticks = TimeIndexTicks::of(input);
     if (!ticks.has_value()) {
         return tasks;
+    }
+    // On the clock of a zone a bucket or a month can be longer than its width, and
+    // each window that a field nests adds its own.
+    const auto& index = input.time_index();
+    const auto* ts =
+        index.has_value() ? std::get_if<Column<Timestamp>>(input.find(*index)) : nullptr;
+    if (ts != nullptr && ts->meta().zone.has_value() && lookback->nanos > 0) {
+        const std::int64_t slack = LocalGrid::slack(duration.count());
+        const std::int64_t windows =
+            (lookback->nanos / std::max<std::int64_t>(longest_nanos(duration.count()), 1)) + 1;
+        if (slack > 0) {
+            if (windows > (std::numeric_limits<std::int64_t>::max() - lookback->nanos) / slack) {
+                return tasks;
+            }
+            lookback->nanos += windows * slack;
+        }
     }
     // The lookback is stated in nanoseconds; a Date index counts days. Round the
     // conversion UP — a halo one tick too long is merely wasted work, one tick

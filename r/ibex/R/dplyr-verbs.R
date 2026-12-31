@@ -128,13 +128,14 @@ reframe.ibex_tbl <- function(.data, ..., .by = NULL) {
     by <- rlang::enquo(.by)
     # One row per group is what summarise() gives. Whether another expression
     # gives more, only its values tell.
-    ibex_with_fallback(.data, "reframe", function() {
+    ibex_with_r_steps(.data, "reframe", function() {
         if (!length(dots)) ibex_refuse_verb("reframe", "requires an expression.")
         ibex_compose(.data, function(x) {
             if (rlang::quo_is_null(by)) dplyr::summarise(x, !!!dots, .groups = "drop")
             else dplyr::summarise(x, !!!dots, .by = !!by)
         })
-    }, function(local) dplyr::reframe(local, !!!dots, .by = !!by))
+    }, function(condition) ibex_reframe_in_r(.data, dots, ibex_resolve_by(.data, by), condition),
+    function(local) dplyr::reframe(local, !!!dots, .by = !!by))
 }
 
 # ---- Set operations ----------------------------------------------------------

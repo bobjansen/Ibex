@@ -122,7 +122,8 @@ ibex_tbl(trades) |>
   collect()
 ```
 
-In `mutate()`, `transmute()`, `filter()` and `summarise()`, only the columns that the
+In `mutate()`, `filter()`, `summarise()`, `arrange()`, `group_by()`, `count()`,
+`distinct()`, `slice_max()` and `reframe()`, only the columns that the
 expression reads go to R. A verb that Ibex does not have, such as `group_modify()`,
 takes the whole table there and back. In a `summarise()`, Ibex computes the other fields. R runs its part at once, on one thread, and the
 plan so far runs with it. So `select()` the columns you need first, above all from a

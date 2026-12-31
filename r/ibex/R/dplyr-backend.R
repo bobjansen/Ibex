@@ -3408,7 +3408,9 @@ transmute.ibex_tbl <- function(.data, ...) {
                       function(condition) finish(ibex_mutate_in_r(.data, dots, NULL)), replay)
 }
 
-ibex_group_by_impl <- function(x, dots, add, drop = TRUE) {
+# `compute` adds the computed keys: ibex_mutate_fields(), or ibex_compute_in_r()
+# for those that Ibex cannot run.
+ibex_group_by_impl <- function(x, dots, add, drop = TRUE, compute = ibex_mutate_fields) {
     if (!isTRUE(drop)) ibex_unsupported("`.drop = FALSE` cannot be represented by native grouping.")
     original_groups <- x$groups
     keys <- names(rlang::exprs_auto_name(dots)) %||% character()
@@ -3417,7 +3419,7 @@ ibex_group_by_impl <- function(x, dots, add, drop = TRUE) {
         pending_window <- x$pending_window
         x$groups <- character()
         x$pending_window <- NULL
-        result <- ibex_mutate_fields(x, dots)
+        result <- compute(x, dots)
         x <- result$table
         keys <- result$written
         x$pending_window <- pending_window
@@ -3431,9 +3433,8 @@ group_by.ibex_tbl <- function(.data, ..., .add = FALSE, .drop = TRUE) {
     ibex_assert_live(.data)
     dots <- rlang::enquos(..., .ignore_empty = "all")
     replay <- function(local) dplyr::group_by(local, !!!dots, .add = .add, .drop = .drop)
-    ibex_with_fallback(.data, "group_by", function() {
-        ibex_group_by_impl(.data, dots, .add, .drop)
-    }, replay)
+    run <- function(compute) ibex_group_by_impl(.data, dots, .add, .drop, compute)
+    ibex_with_r_steps(.data, "group_by", function() run(ibex_mutate_fields), function(condition) run(ibex_compute_in_r), replay)
 }
 
 group_vars.ibex_tbl <- function(x) x$groups
@@ -3602,7 +3603,7 @@ resample.ibex_tbl <- function(.data, duration, ..., .by = NULL, aligned = FALSE)
 arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
     dots <- rlang::enquos(...)
     replay <- function(local) dplyr::arrange(local, !!!dots, .by_group = .by_group)
-    ibex_with_fallback(.data, "arrange", function() {
+    run <- function(compute) {
         fields <- do.call(c, lapply(seq_along(dots), function(i) {
             ibex_expand_dot(dots[i], .data, groups = character())
         }))
@@ -3644,7 +3645,7 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
         x <- .data
         x$groups <- character()
         x$pending_window <- NULL
-        x <- ibex_mutate_fields(x, computed)$table
+        x <- compute(x, computed)$table
         x$groups <- .data$groups
         out <- ibex_sort_by(x, names, descending)
         out <- ibex_append_step(out, list(kind = "project", fields = lapply(.data$schema$names, function(name) {
@@ -3652,7 +3653,8 @@ arrange.ibex_tbl <- function(.data, ..., .by_group = FALSE) {
         })), schema = .data$schema, ordering = NULL)
         out$pending_window <- .data$pending_window
         out
-    }, replay)
+    }
+    ibex_with_r_steps(.data, "arrange", function() run(ibex_mutate_fields), function(condition) run(ibex_compute_in_r), replay)
 }
 
 ibex_slice_ends <- function(.data, dots, n, prop, by, direction) {
@@ -3749,7 +3751,7 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
         rlang::inject(slice(local, order_by = !!order_by, !!!args,
                             with_ties = with_ties, na_rm = na_rm))
     }
-    ibex_with_fallback(.data, verb, function() {
+    run <- function(in_r) {
         if (length(dots) || !prop_missing) {
             ibex_unsupported(paste0("Native ", verb, "() requires a constant `n`."))
         }
@@ -3777,8 +3779,13 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
             column <- column[[2]]
             flipped <- TRUE
         }
-        if (!is.symbol(column) || !as.character(column) %in% .data$schema$names) {
-            ibex_unsupported(paste0("Native ", verb, "() accepts a column name or desc(column)."))
+        original <- .data$schema$names
+        computed <- !is.symbol(column) || !as.character(column) %in% original
+        if (computed) {
+            occupied <- ibex_plan_names(.data)
+            place <- setdiff(sprintf("__ibex_order_%04d", seq_len(length(occupied) + 1L)), occupied)[[1]]
+            .data <- ibex_add_order(.data, place, rlang::new_quosure(column, env), in_r, verb)
+            column <- as.name(place)
         }
         name <- as.character(column)
         descending <- xor(identical(verb, "slice_max"), flipped)
@@ -3791,7 +3798,6 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
         # rest. The ranks for ties therefore come from a copy with NaN turned
         # into null (dropped by `na_rm` instead). arrange() does so itself.
         sort_name <- name
-        original <- .data$schema$names
         if (isTRUE(with_ties) && !is.null(ibex_column_levels(input, name))) {
             keyed <- ibex_sort_keys(input, name)
             input <- keyed$table
@@ -3825,9 +3831,10 @@ ibex_slice_ranked <- function(.data, order_by, dots, n, prop, by, with_ties, na_
             if (descending) rlang::call2("desc", key, .ns = "dplyr") else key, env)
         sorted <- rlang::inject(dplyr::arrange(input, !!ranked))
         sliced <- rlang::inject(dplyr::slice_head(sorted, !!!args))
-        if (is.null(rank_name)) return(sliced)
+        if (is.null(rank_name) && !computed) return(sliced)
         rlang::inject(dplyr::select(sliced, !!!rlang::syms(original)))
-    }, replay)
+    }
+    ibex_with_r_steps(.data, verb, function() run(FALSE), function(condition) run(TRUE), replay)
 }
 
 slice_min.ibex_tbl <- function(.data, order_by, ..., n, prop, by = NULL,
@@ -3845,7 +3852,7 @@ slice_max.ibex_tbl <- function(.data, order_by, ..., n, prop, by = NULL,
 # The columns `distinct()` compares, in output order, and the table that has
 # them. Its arguments are expressions, not selections: only a bare name or a
 # `.data` pronoun names an existing column, and `-g` is computed.
-ibex_distinct_names <- function(x, dots) {
+ibex_distinct_names <- function(x, dots, compute = ibex_mutate_fields) {
     if (!length(dots)) return(list(table = x, names = x$schema$names))
     dots <- rlang::as_quosures(do.call(c, lapply(seq_along(dots), function(i) {
         ibex_expand_dot(dots[i], x)
@@ -3870,7 +3877,7 @@ ibex_distinct_names <- function(x, dots) {
         # dplyr computes them from all rows, whatever the groups.
         groups <- x$groups
         x$groups <- character()
-        x <- ibex_mutate_fields(x, dots)$table
+        x <- compute(x, dots)$table
         x$groups <- groups
         keys <- names(named)
     }
@@ -3884,8 +3891,8 @@ ibex_distinct_names <- function(x, dots) {
 distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
     dots <- rlang::enquos(...)
     replay <- function(local) dplyr::distinct(local, !!!dots, .keep_all = .keep_all)
-    ibex_with_fallback(.data, "distinct", function() {
-        prepared <- ibex_distinct_names(.data, dots)
+    run <- function(compute) {
+        prepared <- ibex_distinct_names(.data, dots, compute)
         selected <- prepared$names
         .data <- prepared$table
         if (isTRUE(.keep_all)) {
@@ -3908,7 +3915,8 @@ distinct.ibex_tbl <- function(.data, ..., .keep_all = FALSE) {
         out <- ibex_append_step(.data, list(kind = "distinct", names = selected), schema, groups, NULL)
         if (!is.null(out$time_index) && !out$time_index %in% selected) out$time_index <- NULL
         out
-    }, replay)
+    }
+    ibex_with_r_steps(.data, "distinct", function() run(ibex_mutate_fields), function(condition) run(ibex_compute_in_r), replay)
 }
 
 ibex_tally_quosure <- function(wt) {
@@ -3975,8 +3983,8 @@ add_count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL,
     replay <- function(local) {
         dplyr::add_count(local, !!!dots, wt = !!weights, sort = sort, name = name)
     }
-    ibex_with_fallback(x, "add_count", function() {
-        grouped <- ibex_group_by_impl(x, dots, add = TRUE)
+    run <- function(compute) {
+        grouped <- ibex_group_by_impl(x, dots, add = TRUE, compute = compute)
         column <- name
         if (is.null(column)) {
             column <- "n"
@@ -3996,7 +4004,8 @@ add_count.ibex_tbl <- function(x, ..., wt = NULL, sort = FALSE, name = NULL,
             return(result)
         }
         dplyr::group_by(result, !!!rlang::syms(groups))
-    }, replay)
+    }
+    ibex_with_r_steps(x, "add_count", function() run(ibex_mutate_fields), function(condition) run(ibex_compute_in_r), replay)
 }
 
 # dplyr checks for repeated matches only when user code calls the join: from

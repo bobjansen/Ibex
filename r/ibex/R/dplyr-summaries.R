@@ -32,7 +32,8 @@ ibex_uses_column <- function(expr, x, state) {
 
 # A row expression to reduce.
 ibex_translate_reduced <- function(arg, quo_env, x, context, state, expr) {
-    value <- ibex_translate_expr(arg, quo_env, x, context, state, TRUE)
+    value <- ibex_row_value(arg, quo_env, x, context, state, expr)
+    if (isTRUE(value$computed)) return(value)
     if (value$aggregate || value$rank || value$ordered || !ibex_uses_column(arg, x, state)) {
         ibex_unsupported("A native summary requires a row expression on a column.", expr)
     }
@@ -51,13 +52,17 @@ ibex_flag_argument <- function(arg, quo_env, expr) {
 # NULL if `arg` is no such call.
 ibex_translate_subset <- function(arg, quo_env, x, context, state) {
     while (rlang::is_call(arg, "(", n = 1L)) arg <- arg[[2L]]
-    if (!rlang::is_call(arg, "[", n = 2L) || any(nzchar(names(arg) %||% "")) ||
-        !identical(ibex_called_function("[", quo_env), base::`[`)) {
-        return(NULL)
+    rows <- ibex_as_subset(arg, quo_env, x, state)
+    if (is.null(rows)) {
+        if (!rlang::is_call(arg, "[", n = 2L) || any(nzchar(names(arg) %||% "")) ||
+            !identical(ibex_called_function("[", quo_env), base::`[`)) {
+            return(NULL)
+        }
+        rows <- as.list(arg)[-1L]
     }
-    condition <- ibex_translate_reduced(arg[[3L]], quo_env, x, context, state, arg)
+    condition <- ibex_translate_reduced(rows[[2L]], quo_env, x, context, state, arg)
     if (condition$type != "Bool") ibex_unsupported("A native subset requires a logical condition.", arg)
-    value <- ibex_translate_reduced(arg[[2L]], quo_env, x, context, state, arg)
+    value <- ibex_translate_reduced(rows[[1L]], quo_env, x, context, state, arg)
     if (value$type == "Categorical") ibex_unsupported("A native subset does not take a factor.", arg)
     tests <- c(if (condition$nullable) list(ibex_call("is_null", list(condition$code))),
                if (value$nullable) list(ibex_fragment("(", condition$code, " && ",
@@ -90,17 +95,19 @@ ibex_translate_summary <- function(identity, expr, quo_env, x, context, state, i
     if (fn %in% c("any", "all")) {
         args <- arguments(function(x, na.rm = FALSE) NULL)
         na_rm <- ibex_flag_argument(args$na.rm, quo_env, expr)
-        value <- reduced(args$x)
+        subset <- ibex_translate_subset(args$x, quo_env, x, context, state)
+        value <- subset$value %||% reduced(args$x)
         if (value$type != "Bool") ibex_unsupported(paste0("Native ", fn, "() requires a logical."), expr)
+        missing <- if (!is.null(subset)) subset$missing else if (value$nullable) ibex_call("is_null", list(value$code))
         # One value decides, whatever is missing.
         decisive <- if (fn == "any") value$code else ibex_fragment("!", value$code)
         found <- ibex_fragment(ibex_count_where(decisive), " > 0")
         answer <- if (fn == "any") c("true", "false") else c("false", "true")
-        unknown <- value$nullable && !na_rm
+        unknown <- !is.null(missing) && !identical(missing, "false") && !na_rm
         code <- ibex_fragment(
             "(case { ", found, " => ", answer[[1L]], ", ",
             if (unknown) {
-                ibex_fragment(ibex_count_where(ibex_call("is_null", list(value$code))), " > 0 => null, ")
+                ibex_fragment(ibex_count_where(missing), " > 0 => null, ")
             } else "",
             "else => ", answer[[2L]], " })")
         return(result(code, "Bool", unknown))
@@ -111,6 +118,11 @@ ibex_translate_summary <- function(identity, expr, quo_env, x, context, state, i
         if (is.call(arg) && identical(ibex_call_identity(arg[[1L]], quo_env), "base::unique")) {
             of <- ibex_match_arguments(arg, function(x) NULL)$x
             return(ibex_translate_n_distinct(rlang::call2("n_distinct", of), quo_env, x, context, state))
+        }
+        if (ibex_is_call_to(arg, "base::which", quo_env)) {
+            of <- ibex_match_arguments(arg, function(x) NULL)$x
+            if (reduced(of)$type != "Bool") ibex_unsupported("which() requires a logical.", expr)
+            return(ibex_translate_expr(rlang::expr(base::sum(!!of, na.rm = TRUE)), quo_env, x, context, state))
         }
         subset <- ibex_translate_subset(arg, quo_env, x, context, state)
         if (is.null(subset)) {
@@ -126,6 +138,11 @@ ibex_translate_summary <- function(identity, expr, quo_env, x, context, state, i
 
     if (fn == "diff") {
         arg <- arguments(function(x) NULL)$x
+        if (ibex_is_call_to(arg, "base::c", quo_env) && length(arg) == 3L && identical(arg[[2L]], NA)) {
+            # The change from the row before, which the first one does not have.
+            of <- arg[[3L]]
+            return(ibex_translate_expr(call("-", call("(", of), rlang::expr(dplyr::lag(!!of))), quo_env, x, context, state))
+        }
         if (!is.call(arg) || !identical(ibex_call_identity(arg[[1L]], quo_env), "base::range")) {
             ibex_unsupported("diff() is native only of a range().", expr)
         }
@@ -197,7 +214,10 @@ ibex_translate_summary <- function(identity, expr, quo_env, x, context, state, i
 
     if (fn %in% c("quantile", "IQR")) {
         args <- arguments(if (fn == "IQR") function(x, na.rm = FALSE) NULL else
-            function(x, probs, na.rm = FALSE, names = TRUE) NULL)
+            function(x, probs, na.rm = FALSE, names = TRUE, type = 7) NULL)
+        if (!is.null(args$type) && !isTRUE(ibex_constant_argument(args$type, quo_env, x, state, expr) == 7)) {
+            ibex_unsupported("Native quantile() has the default `type`, 7.", expr)
+        }
         na_rm <- ibex_flag_argument(args$na.rm, quo_env, expr)
         ibex_flag_argument(args$names, quo_env, expr)
         probs <- if (fn == "IQR") c(0.75, 0.25) else {
@@ -340,6 +360,17 @@ ibex_translate_element <- function(expr, quo_env, x, context, state, inside_aggr
         ibex_unsupported("This subset is not native.", expr)
     }
     at <- expr[[3L]]
+    from <- ibex_without_parentheses(expr[[2L]])
+    if (ibex_is_call_to(from, "base::range", quo_env) && rlang::is_scalar_integerish(at, finite = TRUE) && at %in% 1:2) {
+        within <- ibex_match_arguments(from, function(x, na.rm = FALSE) NULL)
+        return(ibex_translate_expr(rlang::call2(if (at == 1) "min" else "max", within$x, na.rm = within$na.rm %||% FALSE, .ns = "base"),
+                                   quo_env, x, context, state))
+    }
+    subset <- if (is.call(from)) ibex_translate_subset(from, quo_env, x, context, state)
+    if (!is.null(subset)) {
+        if (!rlang::is_scalar_integerish(at, finite = TRUE) || at < 1) ibex_unsupported("A native subset takes one row.", expr)
+        return(ibex_subset_element(subset, at, x, context, state, expr))
+    }
     value <- ibex_translate_reduced(expr[[2L]], quo_env, x, context, state, expr)
     if (value$type == "Categorical") ibex_unsupported("A native subset does not take a factor.", expr)
     element <- function(fn) ibex_expr_result(ibex_call(fn, list(value$code)), value$type, TRUE, TRUE)
@@ -387,6 +418,13 @@ ibex_joins_rows <- function(expr, identity) {
 # `drop` says to leave out the missing ones, which make the result missing otherwise.
 ibex_join_rows <- function(arg, text, separator, empty, drop, quo_env, x, context, state, expr) {
     while (rlang::is_call(arg, "(", n = 1L)) arg <- arg[[2L]]
+    sorted <- ibex_sorted_rows(arg, quo_env, x, context, state, expr)
+    if (is.null(sorted)) {
+        state$plain_joins <- TRUE
+    } else {
+        ibex_order_rows(sorted$key, sorted$descending, quo_env, x, context, state, expr)
+        arg <- ibex_without_parentheses(sorted$of)
+    }
     once <- is.call(arg) && identical(ibex_call_identity(arg[[1L]], quo_env), "base::unique")
     if (once) arg <- ibex_match_arguments(arg, function(x) NULL)$x
     subset <- if (is.call(arg) && !once) ibex_translate_subset(arg, quo_env, x, context, state)
@@ -407,6 +445,13 @@ ibex_join_rows <- function(arg, text, separator, empty, drop, quo_env, x, contex
         seen <- ibex_helper_column(ibex_call("cumsum", list("1")), "Int64", x, context, state, expr,
                                    c(state$groups, column$name))
         kept <- ibex_fragment(seen, " == 1")
+    }
+    if (isTRUE(sorted$drop)) {
+        absent <- ibex_missing_test(subset$value %||% ibex_translate_reduced(arg, quo_env, x, context, state, expr))
+        if (!is.null(absent)) {
+            absent <- ibex_fragment("!(", absent, ")")
+            kept <- if (is.null(kept)) absent else ibex_fragment("(", kept, " && ", absent, ")")
+        }
     }
     code <- value$code
     if (!is.null(kept)) code <- ibex_fragment("case { ", kept, " => ", code, ", else => null }")

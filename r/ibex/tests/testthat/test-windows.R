@@ -59,7 +59,7 @@ test_that("running values are missing from the first missing one on", {
     refuse(a = cummax(s))
     refuse(a = cummax(2))
     refuse(a = dplyr::cumany(x))
-    refuse(a = sum(cummax(i)))
+    refuse(a = sum(cummax(2)))
 })
 
 test_that("ranks take columns, expressions and desc()", {

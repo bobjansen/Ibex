@@ -45,12 +45,9 @@ test_that("row_number() works on a TimeFrame, in time order", {
                  dplyr::mutate(sorted, id = dplyr::row_number(), .by = g))
 })
 
-test_that("row_number() in a summary goes to dplyr", {
+test_that("row_number() may be reduced", {
     input <- tibble::tibble(x = c(3, 1))
     lazy <- ibex_tbl(input, fallback = "error")
-    expect_error(dplyr::summarise(lazy, n = max(dplyr::row_number())), class = "ibex_translation_error")
-    expect_error(dplyr::mutate(lazy, n = sum(dplyr::row_number())), class = "ibex_translation_error")
-    replay <- ibex_tbl(input, fallback = "collect")
-    expect_equal(dplyr::summarise(replay, n = max(dplyr::row_number())),
-                 dplyr::summarise(input, n = max(dplyr::row_number())))
+    expect_equal(dplyr::collect(dplyr::summarise(lazy, n = max(dplyr::row_number()))), tibble::tibble(n = 2))
+    expect_equal(dplyr::collect(dplyr::mutate(lazy, n = sum(dplyr::row_number())))$n, c(3, 3))
 })

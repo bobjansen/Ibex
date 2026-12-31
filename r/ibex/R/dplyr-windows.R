@@ -21,7 +21,11 @@ ibex_reads_rows <- function(expr, quo_env, x) {
     identity <- ibex_call_identity(expr[[1L]], quo_env)
     if (!is.null(identity)) {
         if (identity == "dplyr::cur_group_id" || ibex_joins_rows(expr, identity)) return(FALSE)
-        if (identity %in% c(ibex_window_identities(), "dplyr::if_any", "dplyr::if_all")) return(TRUE)
+        if (identity %in% c(ibex_window_identities(), "dplyr::if_any", "dplyr::if_all", "base::c", "base::seq_len", "base:::")) {
+            return(TRUE)
+        }
+        if (identity == "base::diff" && length(expr) == 2L && ibex_is_call_to(expr[[2L]], "base::c", quo_env)) return(TRUE)
+        if (identity == "base::anyNA") return(FALSE)
         if (identity %in% c(ibex_summary_identities(), "stats::median", "stats::sd", "stats::var", "stats::cor",
                             paste0("base::", c("sum", "mean", "min", "max")),
                             paste0("dplyr::", c("n", "n_distinct", "first", "last")))) {
@@ -36,7 +40,7 @@ ibex_reads_rows <- function(expr, quo_env, x) {
 # function of the core that takes a column. `groups` are those `code` reduces over.
 ibex_helper_column <- function(code, type, x, context, state, expr, groups = character()) {
     if (is.list(code) && identical(code$kind, "column") && code$name %in% ibex_plan_names(x)) return(code)
-    if (identical(context, "aggregate") && !is.null(state$positions) && is.null(x$time_index)) {
+    if (!is.null(state$positions) && is.null(x$time_index)) {
         return(ibex_position_column(code, type, x, state, groups))
     }
     if (!context %in% c("update", "filter")) {

@@ -445,6 +445,11 @@ void inherit_single_valued(const SchemaInfo& input, SchemaInfo& out) {
 /// in their order. The time order needs every key it is stated in.
 void inherit_row_facts(const SchemaInfo& input, SchemaInfo& out) {
     inherit_single_valued(input, out);
+    if (input.row_facts().unnamed_time_index) {
+        RowFacts facts = out.row_facts();
+        facts.unnamed_time_index = true;
+        out.set_row_facts(std::move(facts));
+    }
     const auto& within = input.row_facts().time_within;
     if (input.time_index() == out.time_index() &&
         std::ranges::all_of(within, [&](const std::string& key) { return may_have(out, key); })) {
@@ -615,6 +620,12 @@ auto project_schema(const std::vector<ColumnRef>& columns, const SchemaInfo& inp
     // Row-preserving, so a key survives iff the projection keeps all its columns.
     inherit_unique_keys(input, result);
     inherit_row_facts(input, result);
+    if (std::ranges::none_of(columns, [](const ColumnRef& ref) { return ref.name.empty(); })) {
+        // A time index without a name is dropped, or named here.
+        RowFacts facts = result.row_facts();
+        facts.unnamed_time_index = false;
+        result.set_row_facts(std::move(facts));
+    }
     return result;
 }
 
@@ -1775,6 +1786,11 @@ auto infer_schema(const Node& node, const SourceSchemas& sources) -> SchemaInfo 
                 result.add_unique_key(std::move(keys));
             }
             inherit_single_valued(input, result);
+            if (!bucket.has_value()) {
+                RowFacts facts = result.row_facts();
+                facts.unnamed_time_index = true;
+                result.set_row_facts(std::move(facts));
+            }
             return result;
         }
 
@@ -1921,10 +1937,25 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
         return std::nullopt;
     }
 
+    // The one name the schema lacks may be that of a time index it cannot name.
+    std::optional<std::string> unnamed_index;
+    const auto has_column = [&](const std::string& name) {
+        if (input.find(name) != nullptr) {
+            return true;
+        }
+        if (!input.row_facts().unnamed_time_index) {
+            return false;
+        }
+        if (!unnamed_index.has_value()) {
+            unnamed_index = name;
+        }
+        return *unnamed_index == name;
+    };
+
     // A name in an expression position is valid if it is a column of the input
     // or any in-scope lexical binding (scalar etc.).
     auto resolvable = [&](const std::string& name) {
-        return input.find(name) != nullptr || lexical_names.contains(name);
+        return lexical_names.contains(name) || has_column(name);
     };
 
     // `^name` skips column scope entirely, so it must name a lexical binding.
@@ -1987,14 +2018,14 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
                 if (ref.name.empty()) {
                     continue;  // internal runtime-time-index projection marker
                 }
-                if (input.find(ref.name) == nullptr) {
+                if (!has_column(ref.name)) {
                     return missing_column("select", ref.name);
                 }
             }
             break;
         case NodeKind::Order:
             for (const auto& key : node_cast<OrderNode>(node).keys()) {
-                if (input.find(key.name) == nullptr) {
+                if (!has_column(key.name)) {
                     return missing_column("order", key.name);
                 }
             }
@@ -2003,14 +2034,15 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
             const auto& index = node_cast<IndexNode>(node);
             const auto& keys = index.keys();
             for (const auto& key : keys) {
-                if (input.find(key.name) == nullptr) {
+                if (!has_column(key.name)) {
                     return missing_column("index", key.name);
                 }
             }
             // A named key of unknown type is checked when the rows are there.
             const auto time_key =
                 index_time_key(keys, index.time_key(), [&](const std::string& name) {
-                    const auto& type = input.find(name)->type;
+                    const auto* field = input.find(name);
+                    const auto type = field != nullptr ? field->type : std::nullopt;
                     return is_time(type) || (index.time_key().has_value() && !type.has_value());
                 });
             if (!time_key.has_value()) {
@@ -2024,7 +2056,13 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
             for (const auto& field : input.fields()) {
                 input_names.push_back(field.name);
             }
-            const ColumnNameMap names(node_cast<RenameNode>(node).renames());
+            const auto& renames = node_cast<RenameNode>(node).renames();
+            for (const auto& rename : renames) {
+                if (input.find(rename.old_name) == nullptr && has_column(rename.old_name)) {
+                    input_names.push_back(rename.old_name);
+                }
+            }
+            const ColumnNameMap names(renames);
             if (auto valid = names.validate_input(input_names); !valid.has_value()) {
                 return valid.error();
             }
@@ -2033,7 +2071,7 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
         case NodeKind::Aggregate: {
             const auto& agg = node_cast<AggregateNode>(node);
             for (const auto& key : agg.group_by()) {
-                if (input.find(key.name) == nullptr) {
+                if (!has_column(key.name)) {
                     return missing_column("by", key.name);
                 }
             }
@@ -2043,7 +2081,7 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
                 if (spec.func == AggFunc::Count || spec.column.name.empty()) {
                     continue;
                 }
-                if (input.find(spec.column.name) == nullptr) {
+                if (!has_column(spec.column.name)) {
                     return missing_column("aggregate", spec.column.name);
                 }
             }
@@ -2051,21 +2089,21 @@ auto check_column_refs(const Node& node, const SourceSchemas& sources,
         }
         case NodeKind::Head:
             for (const auto& ref : node_cast<HeadNode>(node).group_by()) {
-                if (input.find(ref.name) == nullptr) {
+                if (!has_column(ref.name)) {
                     return missing_column("by", ref.name);
                 }
             }
             break;
         case NodeKind::Tail:
             for (const auto& ref : node_cast<TailNode>(node).group_by()) {
-                if (input.find(ref.name) == nullptr) {
+                if (!has_column(ref.name)) {
                     return missing_column("by", ref.name);
                 }
             }
             break;
         case NodeKind::Update:
             for (const auto& ref : node_cast<UpdateNode>(node).group_by()) {
-                if (input.find(ref.name) == nullptr) {
+                if (!has_column(ref.name)) {
                     return missing_column("by", ref.name);
                 }
             }

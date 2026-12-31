@@ -46,6 +46,10 @@ struct RowFacts {
     /// Date and Timestamp keys: the rows are in time order within each
     /// combination of them. Empty when nothing is known.
     std::vector<std::string> time_within;
+    /// The rows have a time index whose name is not known: `resample` gives its
+    /// bars the time index of its input, which may be a table of unknown schema.
+    /// The one column that a program names and the schema lacks may be that index.
+    bool unnamed_time_index = false;
 };
 
 /// Result of schema propagation for a node: either a `Known` ordered list of

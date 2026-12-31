@@ -37,7 +37,19 @@ expect_verbs <- function(queries, native = TRUE, sorted = FALSE, input = verbs_i
             expect_identical(names(lazy), names(expected), info = info)
         } else {
             expect_error(run(ibex_tbl(input, fallback = "error")), class = "ibex_translation_error", info = info)
-            expect_warning(lazy <- run(ibex_tbl(input)), class = "ibex_fallback_warning")
+            # By default the result goes back to Ibex, or a warning says that it does not
+            # fit. Its columns have no names of their own.
+            warned <- FALSE
+            back <- withCallingHandlers(suppressMessages(run(ibex_tbl(input))), ibex_fallback_warning = function(w) {
+                warned <<- TRUE
+                invokeRestart("muffleWarning")
+            })
+            expect_identical(inherits(back, "ibex_tbl"), !warned, info = info)
+            back <- dplyr::collect(back)
+            expect_identical(dplyr::group_vars(back), dplyr::group_vars(expected), info = info)
+            expect_equal(lapply(rows(back), unname), lapply(rows(expected), unname), info = info)
+
+            expect_warning(lazy <- run(ibex_tbl(input, fallback = "warn")), class = "ibex_fallback_warning")
             expect_false(inherits(lazy, "ibex_tbl"), info = info)
         }
         actual <- dplyr::collect(lazy)

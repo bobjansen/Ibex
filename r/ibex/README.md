@@ -104,29 +104,32 @@ and where answers can differ from dplyr's. In R, find it with
 
 | `fallback` | Effect |
 |---|---|
-| `"warn"` (default) | Collects the plan so far, warns, and continues in dplyr |
+| `"r"` (default) | Runs it in R and puts the result back in Ibex |
+| `"warn"` | Collects the table, warns, and runs the rest of the pipeline in dplyr |
 | `"collect"` | The same without the warning |
 | `"error"` | Stops |
-| `"r"` | Runs that expression in R, and keeps the table in Ibex |
 
-After a fallback the result is an ordinary tibble, and later verbs run in dplyr.
-
-With `"r"` only the columns that the expression reads go to R, and its result goes
-back. The verbs that follow run in Ibex:
+By default R fills in what Ibex does not have, and the verbs that follow run in Ibex
+again. A message names each expression that R runs, once per session:
 
 ```r
 fit <- function(y, x) coef(lm(y ~ x))[[2]]
 
-ibex_tbl(trades, fallback = "r") |>
+ibex_tbl(trades) |>
   mutate(ret = price / lag(price) - 1, .by = symbol) |>
   summarise(slope = fit(ret, size), .by = symbol) |>
   arrange(desc(slope)) |>
   collect()
 ```
 
-This holds for `mutate()`, `transmute()`, `filter()` and `summarise()`; other verbs
-warn and collect. R runs its part at once, on one thread, and the plan so far runs
-with it. So `select()` the columns you need first, above all from a wide file.
+In `mutate()`, `transmute()`, `filter()` and `summarise()`, only the columns that the
+expression reads go to R. A verb that Ibex does not have, such as `group_modify()`,
+takes the whole table there and back. R runs its part at once, on one thread, and the
+plan so far runs with it. So `select()` the columns you need first, above all from a
+wide file. A result that Ibex cannot hold, such as a list column, stays in R as a
+tibble, with a warning.
+
+Use `fallback = "error"` to be sure that everything runs in Ibex.
 
 Functions of your own run in Ibex too, if their body is something Ibex can run:
 

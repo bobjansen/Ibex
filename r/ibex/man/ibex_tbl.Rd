@@ -6,7 +6,7 @@ ibex_tbl(
   x,
   session = ibex_default_session(),
   name = NULL,
-  fallback = c("warn", "error", "collect", "r"),
+  fallback = c("r", "warn", "error", "collect"),
   categorical_strings = FALSE
 )
 }
@@ -16,12 +16,13 @@ ibex_tbl(
 session returned by \code{\link{ibex_default_session}}, so that separately
 wrapped tables can still be joined natively.}
 \item{name}{An optional display name. Native binding names are generated.}
-\item{fallback}{The policy for unsupported expressions. \code{"warn"} and
-\code{"collect"} collect the native prefix and replay the complete current
-verb in local dplyr; \code{"error"} prohibits that boundary. With \code{"r"},
-\code{mutate()}, \code{transmute()}, \code{filter()} and \code{summarise()} run such
-an expression in R, on the columns it reads, and the table stays in Ibex; other
-verbs then do as with \code{"warn"}.}
+\item{fallback}{What to do with an expression or a verb that Ibex cannot run.
+\code{"r"} runs it in R and puts the result back in Ibex: in \code{mutate()},
+\code{transmute()}, \code{filter()} and \code{summarise()} only the columns the
+expression reads go to R, for other verbs the whole table does. A message says
+so, once per session for each expression. \code{"warn"} collects the table, warns,
+and leaves the rest of the pipeline to dplyr; \code{"collect"} does that silently.
+\code{"error"} stops.}
 \item{categorical_strings}{Whether to bind \code{character} columns as Ibex
 \code{Categorical}. Grouping, \code{distinct()} and sorting are then faster, but
 the columns collect as factors.}
@@ -38,8 +39,8 @@ an Ibex-native lazy plan.
 \details{
 Captured length-one R values cross as typed scalar bindings and are not
 interpolated into source. Unsupported calls are classified when their verb is
-constructed. Once a permitted fallback returns a local tibble, later verbs stay
-local. Arbitrary R closures never execute as Ibex worker kernels.
+constructed. What R runs, it runs at once, on its own thread, and the plan so far
+runs with it.
 
 \code{dplyr::slice_sample()} takes the rows that dplyr takes from the same seed.
 With \code{options(ibex.sampling = "ibex")} Ibex draws them, which is faster but

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Bob Jansen
 
-# With `fallback = "r"`, an expression that Ibex cannot run is run by dplyr, on
-# the columns it reads, and its result joins the table in Ibex. The rest of the
-# data does not pass through R, and the verbs that follow are native again.
+# With `fallback = "r"`, the default, an expression that Ibex cannot run is run by
+# dplyr, on the columns it reads, and its result joins the table in Ibex. The rest
+# of the data does not pass through R, and the verbs that follow are native again.
+# A verb that Ibex does not have takes the whole table to R, and its result back.
 
 # Calls that can read a column without naming it.
 ibex_column_readers <- c(
@@ -146,15 +147,19 @@ ibex_attach_from_r <- function(x, dot, by) {
 ibex_mutate_in_r <- function(x, dots, by) {
     if (!is.null(by)) x$groups <- by
     written <- character()
+    said <- list()
     for (i in seq_along(dots)) {
         result <- tryCatch(ibex_mutate_fields(x, dots[i], by = !is.null(by)), ibex_unsupported = function(e) {
-            ibex_attach_from_r(x, dots[i], by)
+            in_r <- ibex_attach_from_r(x, dots[i], by)
+            said <<- c(said, list(e))
+            in_r
         })
         x <- result$table
         written <- union(written, result$written)
         # The groups are those from the start of the verb.
         if (any(written %in% x$groups)) ibex_unsupported("The verb writes a grouping column.")
     }
+    for (condition in said) ibex_say_in_r(condition, "mutate")
     list(table = x, written = written, used = character())
 }
 
@@ -164,10 +169,12 @@ ibex_filter_in_r <- function(x, dots, by, native) {
     columns <- x$schema$names
     groups <- x$groups
     out <- x
+    said <- list()
     private <- setdiff(sprintf("__ibex_predicate_%04d", seq_len(length(columns) + length(dots))), columns)
     for (i in seq_along(dots)) {
-        runs <- tryCatch({ native(x, dots[i]); TRUE }, ibex_unsupported = function(e) FALSE)
-        if (runs) next
+        condition <- tryCatch({ native(x, dots[i]); NULL }, ibex_unsupported = identity)
+        if (is.null(condition)) next
+        said <- c(said, list(condition))
         name <- private[[i]]
         # The predicates before this one are in `out`, and it does not see them.
         out <- ibex_attach_from_r(out, stats::setNames(dots[i], name), by)$table
@@ -177,11 +184,13 @@ ibex_filter_in_r <- function(x, dots, by, native) {
         }
         dots[[i]] <- rlang::new_quosure(as.name(name), baseenv())
     }
-    rlang::inject(select(native(out, dots), tidyselect::all_of(!!columns)))
+    out <- rlang::inject(select(native(out, dots), tidyselect::all_of(!!columns)))
+    for (condition in said) ibex_say_in_r(condition, "filter")
+    out
 }
 
 # A summarise() by dplyr, whose result goes back to Ibex.
-ibex_summarise_in_r <- function(x, dots, by, .groups) {
+ibex_summarise_in_r <- function(x, dots, by, .groups, condition) {
     if (!is.null(x$pending_window)) ibex_unsupported("Local dplyr has no windows.")
     columns <- unlist(lapply(dots, function(dot) {
         ibex_columns_read(rlang::quo_get_expr(dot), rlang::quo_get_env(dot), x)
@@ -190,25 +199,62 @@ ibex_summarise_in_r <- function(x, dots, by, .groups) {
     result <- ibex_try_in_r(
         dplyr::summarise(local, !!!dots, .by = !!ibex_by_selection(by), .groups = .groups)
     )
-    if (inherits(result, "rowwise_df")) ibex_unsupported("Ibex has no rowwise tables.")
-    groups <- dplyr::group_vars(result)
-    result <- dplyr::ungroup(result)
-    if (!length(result) || !all(vapply(result, ibex_holds_column, logical(1)))) {
-        ibex_unsupported("Ibex cannot hold the result.")
-    }
-    out <- ibex_try_in_r(ibex_tbl(result, session = x$session, name = x$display_name, fallback = x$fallback_policy))
-    out$groups <- groups
+    out <- ibex_table_from_r(x, result)
+    if (is.null(out)) ibex_unsupported("Ibex cannot hold the result.")
+    ibex_say_in_r(condition, "summarise")
     out
 }
 
-# `native()`, or under `fallback = "r"`, where that is not possible, `in_r()`. If that
+# `result`, a data frame that R made of `x`, as a table in Ibex. NULL if it does not fit.
+ibex_table_from_r <- function(x, result) {
+    if (inherits(result, "rowwise_df")) return(NULL)
+    groups <- dplyr::group_vars(result)
+    result <- dplyr::ungroup(result)
+    names <- names(result)
+    if (!length(names) || anyNA(names) || !all(nzchar(names)) || anyDuplicated(names) ||
+        !all(vapply(result, ibex_holds_column, logical(1)))) return(NULL)
+    out <- tryCatch(ibex_tbl(result, session = x$session, name = x$display_name, fallback = x$fallback_policy),
+                    error = function(e) NULL)
+    if (!is.null(out)) out$groups <- groups
+    out
+}
+
+# Say that R runs what `condition` could not translate: once, for it is no problem,
+# but it takes R's time and not that of Ibex.
+ibex_say_in_r <- function(condition, verb) {
+    what <- if (isTRUE(condition$whole_verb)) NULL else condition$expression
+    what <- trimws(gsub("\\s+", " ", paste(what, collapse = " ")))
+    if (!nzchar(what)) what <- paste0(verb, "()")
+    if (nchar(what) > 60L) what <- paste0(substr(what, 1L, 57L), "...")
+    rlang::inform(paste0("Ibex cannot run `", what, "`, so R does."), class = "ibex_r_step_message",
+                  .frequency = "once", .frequency_id = paste0("ibex_r_step_", rlang::hash(what)))
+}
+
+# A verb that dplyr runs on the whole table. If the result is a table that Ibex can
+# hold, it goes back.
+ibex_replay_in_r <- function(x, verb, condition, replay) {
+    result <- replay(collect(x))
+    out <- if (is.data.frame(result)) ibex_table_from_r(x, result)
+    if (is.data.frame(result) && is.null(out)) {
+        rlang::warn(
+            paste0("Ibex cannot hold the result of ", verb, "(), so it is now a tibble in R, ",
+                   "and the verbs that follow run in dplyr."),
+            class = "ibex_fallback_warning"
+        )
+        return(result)
+    }
+    ibex_say_in_r(condition, verb)
+    out %||% result
+}
+
+# `native()`, or under `fallback = "r"`, where that is not possible, `in_r(condition)`. If that
 # is not possible either, which a NULL says too, `replay` runs the verb in dplyr.
 ibex_with_r_steps <- function(x, verb, native, in_r, replay) {
     if (!identical(x$fallback_policy, "r")) return(ibex_with_fallback(x, verb, native, replay))
     tryCatch(native(), ibex_unsupported = function(condition) {
         global <- globalenv()
         seed <- global[[".Random.seed"]]
-        result <- tryCatch(in_r(), ibex_unsupported = function(e) NULL)
+        result <- tryCatch(in_r(condition), ibex_unsupported = function(e) NULL)
         if (!is.null(result)) return(result)
         # dplyr draws the random numbers again.
         if (is.null(seed)) suppressWarnings(rm(".Random.seed", envir = global)) else {

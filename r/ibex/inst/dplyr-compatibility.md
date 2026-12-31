@@ -2,9 +2,10 @@
 
 CI tests dplyr 1.1.0 and 1.2.1. The development lockfile uses 1.2.1.
 
-This table lists what runs in Ibex on an `ibex_tbl`. “Fallback” means that the
-plan so far is collected once and local dplyr runs the current verb and those after it. The default policy warns; `fallback = "error"` prohibits that
-collection and `fallback = "collect"` makes it silent.
+This table lists what runs in Ibex on an `ibex_tbl`. “Fallback” means that R runs the expression or the verb with dplyr. By default its
+result goes back to Ibex, as [described below](#what-r-runs). With `fallback = "warn"` or
+`"collect"` it stays in R as a tibble, and dplyr runs the verbs after it too, with
+or without a warning. `fallback = "error"` refuses.
 
 | Area | Native contract | Falls back or errors |
 |---|---|---|
@@ -294,24 +295,34 @@ own and of packages, in every verb and in `across()`.
   environment of the function.
 - `if`, loops, `stopifnot()`, functions that look at how they were called
   (`substitute()`, `match.arg()`, `missing()`), S3 generics, and code in C such as
-  `dnorm()` are left to dplyr, as `fallback` says. So are a variable that is
+  `dnorm()` are left to R, as `fallback` says. So are a variable that is
   assigned but not used, and a default that uses a variable the body assigns.
 - `sapply()`, `purrr::map()`, `group_modify()` and `do()` call their function from
-  R and are left to dplyr.
+  R, and so run there.
 
 With `fallback = "error"` the message names the part of the function that is in
 the way.
 
-With `fallback = "r"`, `mutate()`, `transmute()`, `filter()` and `summarise()` run an
-expression that is not native in dplyr, on the columns it reads, and put the result
-back in the Ibex table. dplyr evaluates it, so groups, recycling and random numbers
+## What R runs
+
+By default, `fallback = "r"`, the verbs `mutate()`, `transmute()`, `filter()` and
+`summarise()` run an expression that is not native in dplyr, on the columns it reads,
+and put the result back in the Ibex table. dplyr evaluates it, so groups, recycling and random numbers
 are those of dplyr. The other fields of a `mutate()` and the other predicates of a
-`filter()` stay native; a `summarise()` goes to dplyr as a whole. The verb falls back
-with a warning, as with `"warn"`, if the result does not fit an Ibex column (a list,
-a `difftime`, a date with a part of a day), if it writes a grouping column or a time
-index, after `window()`, and with `.keep = "used"` or `"unused"`. An expression that
-can read columns without naming them, such as one with `pick()` or `get()`, gets all
-columns. A function in C code that looks up a column by itself is not noticed.
+`filter()` stay native; a `summarise()` goes to dplyr as a whole. A message names
+each expression that R runs, once per session.
+
+dplyr runs the whole verb on the whole table, and the result goes back to Ibex, if
+the verb is not native, as with `group_modify()`; if a new column does not fit in
+Ibex, or replaces a grouping column or a time index; and with `.keep = "used"` or `"unused"`.
+A table that Ibex cannot hold stays in R as a tibble, with a warning, and dplyr runs
+the verbs after it: one that is rowwise, or has a list, a `difftime`, or a date with a
+part of a day. A TimeFrame that dplyr ran a whole verb on is a plain table, which
+`as_timeframe()` promotes again. After `window()` R runs nothing, and the verb stops.
+
+An expression that can read columns without naming them, such as one with `pick()`
+or `get()`, gets all columns. A function in C code that looks up a column by itself
+is not noticed.
 
 ## Sampling
 

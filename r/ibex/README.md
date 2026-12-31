@@ -124,7 +124,7 @@ ibex_tbl(trades) |>
 
 In `mutate()`, `transmute()`, `filter()` and `summarise()`, only the columns that the
 expression reads go to R. A verb that Ibex does not have, such as `group_modify()`,
-takes the whole table there and back. R runs its part at once, on one thread, and the
+takes the whole table there and back. In a `summarise()`, Ibex computes the other fields. R runs its part at once, on one thread, and the
 plan so far runs with it. So `select()` the columns you need first, above all from a
 wide file. A result that Ibex cannot hold, such as a list column, stays in R as a
 tibble, with a warning.

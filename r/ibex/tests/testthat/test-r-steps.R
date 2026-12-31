@@ -58,6 +58,43 @@ test_that("filter() takes predicates from R", {
     }
 })
 
+test_that("summarise() leaves to R only the fields that need it", {
+    model <- function(v, w) coef(lm(v ~ w))[[2]]
+    # The columns that R gets.
+    seen <- NULL
+    real <- ibex_local_columns
+    local_mocked_bindings(ibex_local_columns = function(x, columns, by) {
+        seen <<- c(seen, list(sort(unique(columns))))
+        real(x, columns, by)
+    })
+    only <- function(query, columns) {
+        seen <<- NULL
+        expect_stays(query)
+        expect_true(length(seen) > 0L && all(vapply(seen, identical, logical(1), columns)), info = paste(deparse(query), collapse = ""))
+    }
+    only(\(t) dplyr::summarise(t, n = dplyr::n(), slope = model(x, i), m = max(d), .by = g), c("g", "i", "x"))
+    only(\(t) dplyr::group_by(t, g, f) |> dplyr::summarise(a = clip(x)[1], n = dplyr::n(), .groups = "drop_last"), c("f", "g", "x"))
+    only(\(t) dplyr::group_by(t, g, f) |> dplyr::summarise(n = dplyr::n(), a = clip(x)[1], .groups = "keep"), c("f", "g", "x"))
+    only(\(t) dplyr::summarise(t, n = dplyr::n(), a = clip(x)[1], m = mean(i)), "x")
+    only(\(t) dplyr::filter(t, i > 2) |> dplyr::summarise(n = dplyr::n(), a = clip(x)[1], .by = g), c("g", "x"))
+    # A field goes where those that it reads go, also one that takes the name of a column.
+    only(\(t) dplyr::summarise(t, n = dplyr::n(), a = clip(x)[1], b = a + 1, c = n * 2, .by = g), c("g", "x"))
+    expect_stays(\(t) dplyr::summarise(t, x = mean(i), a = clip(x)[1], n = dplyr::n(), .by = g))
+    expect_stays(\(t) dplyr::summarise(t, a = clip(i)[1], i = a, n = dplyr::n(), .by = g))
+    expect_stays(\(t) dplyr::summarise(t, dplyr::across(c(x, i), \(v) clip(v)[1]), n = dplyr::n(), .by = g))
+    # Numbers drawn at random are those of dplyr.
+    draw <- function(t) dplyr::summarise(t, n = dplyr::n(), a = stats::rnorm(1), .by = g)
+    input <- tibble::tibble(g = c(2, 1, NA, 2, NaN))
+    set.seed(4)
+    got <- dplyr::collect(suppressMessages(draw(ibex_tbl(input))))
+    set.seed(4)
+    expect_equal(as.data.frame(got), as.data.frame(draw(input)))
+    # What Ibex cannot hold, and errors, are those of dplyr.
+    listed <- function(t) dplyr::summarise(t, n = dplyr::n(), a = list(range(g)), .by = g)
+    expect_equal(as.data.frame(suppressWarnings(listed(ibex_tbl(input)))), as.data.frame(listed(input)))
+    expect_error(suppressMessages(dplyr::summarise(ibex_tbl(input), n = dplyr::n(), a = stop("no such luck"), .by = g)))
+})
+
 test_that("summarise() goes back to Ibex", {
     model <- function(v, w) coef(lm(v ~ w))[[2]]
     expect_stays(\(t) dplyr::summarise(t, slope = model(x, i), n = dplyr::n(), .by = g))

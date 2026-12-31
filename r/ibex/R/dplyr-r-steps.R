@@ -189,9 +189,148 @@ ibex_filter_in_r <- function(x, dots, by, native) {
     out
 }
 
+# How a summarise() of `dots` divides over Ibex and R: the fields for each, and what
+# kept those of R out of Ibex. A field goes where the earlier ones that it reads go.
+# NULL if there is nothing to divide.
+ibex_divide_summary <- function(x, dots, by) {
+    keys <- by %||% x$groups
+    given <- names(dots) %||% rep("", length(dots))
+    count <- length(dots)
+    if (count < 2L) return(NULL)
+    names <- lapply(seq_len(count), function(i) {
+        if (nzchar(given[[i]])) return(given[[i]])
+        expr <- rlang::quo_get_expr(dots[[i]])
+        identity <- if (is.call(expr)) ibex_call_identity(expr[[1L]], rlang::quo_get_env(dots[[i]]))
+        if (!isTRUE(identity %in% c("dplyr::across", "dplyr::pick"))) return(names(rlang::exprs_auto_name(dots[i])))
+        tryCatch(names(ibex_expand_dot(dots[i], x, keys)), error = function(e) NULL)
+    })
+    all <- c(keys, unlist(names))
+    if (any(lengths(names) == 0L) || anyDuplicated(all) || !all(nzchar(all))) return(NULL)
+
+    strict <- x
+    strict$fallback_policy <- "error"
+    refusal <- function(fields) {
+        tryCatch({
+            ibex_summarise_part(strict, dots[fields], by)
+            NULL
+        }, error = identity)
+    }
+    wider <- list(schema = list(names = union(x$schema$names, all)))
+    reads <- lapply(seq_len(count), function(i) {
+        read <- ibex_columns_read(rlang::quo_get_expr(dots[[i]]), rlang::quo_get_env(dots[[i]]), wider)
+        Filter(function(j) any(names[[j]] %in% read), seq_len(i - 1L))
+    })
+    in_r <- logical(count)
+    needs <- list()
+    said <- list()
+    for (i in seq_len(count)) {
+        needs[[i]] <- sort(unique(c(unlist(needs[reads[[i]]]), reads[[i]])))
+        if (any(in_r[needs[[i]]])) {
+            in_r[[i]] <- TRUE
+            next
+        }
+        problem <- refusal(c(needs[[i]], i))
+        if (is.null(problem)) next
+        in_r[[i]] <- TRUE
+        said <- c(said, list(problem$parent %||% problem))
+    }
+    # R computes what its own fields read, and so what else reads that.
+    repeat {
+        before <- in_r
+        in_r[unlist(needs[in_r])] <- TRUE
+        in_r <- in_r | vapply(needs, function(of) any(in_r[of]), logical(1))
+        if (identical(before, in_r)) break
+    }
+    if (all(in_r) || !any(in_r) || !is.null(refusal(which(!in_r)))) return(NULL)
+    list(native = which(!in_r), local = which(in_r), names = names, said = said)
+}
+
+# A summarise() of some of the fields, without groups after it.
+ibex_summarise_part <- function(x, dots, by) {
+    if (is.null(by)) return(dplyr::summarise(x, !!!dots, .groups = "drop"))
+    dplyr::summarise(x, !!!dots, .by = !!ibex_by_selection(by))
+}
+
+# A summarise() of which Ibex computes the fields that it can, and dplyr the others.
+# The result has the rows in the order of dplyr. NULL if there is nothing to divide.
+ibex_summarise_divided <- function(x, dots, by, .groups) {
+    keys <- by %||% x$groups
+    mode <- if (!is.null(by)) "drop" else .groups %||% if (length(keys)) "drop_last" else "drop"
+    if (!mode %in% c("drop", "drop_last", "keep") || (!is.null(by) && !is.null(.groups))) return(NULL)
+    parts <- ibex_divide_summary(x, dots, by)
+    if (is.null(parts)) return(NULL)
+
+    columns_of <- function(dots) unlist(lapply(dots, function(dot) {
+        ibex_columns_read(rlang::quo_get_expr(dot), rlang::quo_get_env(dot), x)
+    }))
+    # Both parts read the rows, which are computed once.
+    if (length(x$steps) || is.null(x$source_frame)) {
+        read <- union(union(keys, x$time_index), columns_of(dots))
+        if (!length(read)) read <- x$schema$names[[1L]]
+        plain <- x
+        plain$groups <- character()
+        rows <- compute(rlang::inject(select(plain, tidyselect::all_of(!!intersect(x$schema$names, read)))))
+        rows$groups <- x$groups
+        x <- rows
+    }
+    strict <- x
+    strict$fallback_policy <- "error"
+    native <- tryCatch(compute(ibex_summarise_part(strict, dots[parts$native], by)), error = function(e) NULL)
+    if (is.null(native)) return(NULL)
+
+    local <- ibex_local_columns(x, union(keys, columns_of(dots[parts$local])), by)
+    result <- ibex_try_in_r(dplyr::ungroup(ibex_summarise_part(local, dots[parts$local], by)))
+    names <- unlist(parts$names[parts$local])
+    if (!setequal(names(result), c(keys, names)) || !all(vapply(result[names], ibex_holds_column, logical(1)))) {
+        ibex_unsupported("Ibex cannot hold the result.")
+    }
+    # Where the group of each row of Ibex is in the result of R.
+    place <- if (!length(keys)) 1L else {
+        ours <- collect(rlang::inject(select(native, tidyselect::all_of(!!keys))))
+        row <- ibex_private_name(native)
+        theirs <- result[keys]
+        if (nrow(ours) != nrow(theirs) || anyDuplicated(theirs)) ibex_unsupported("The groups do not match.")
+        theirs[[row]] <- seq_len(nrow(theirs))
+        tryCatch(suppressWarnings(dplyr::left_join(ours, theirs, by = keys, na_matches = "na"))[[row]], error = function(e) NA)
+    }
+    if (length(place) != nrow(result) || anyNA(place) || anyDuplicated(place)) ibex_unsupported("The groups do not match.")
+    order <- ibex_private_name(native)
+    added <- as.list(result[place, names])
+    added[[order]] <- place
+    out <- ibex_attach_columns(native, added)
+    fields <- c(keys, unlist(parts$names))
+    out <- ibex_append_step(out, list(kind = "order", names = order, descending = FALSE), ordering = NULL)
+    at <- match(fields, out$schema$names)
+    schema <- out$schema
+    schema[ibex_schema_columns] <- lapply(schema[ibex_schema_columns], `[`, at)
+    out <- ibex_append_step(out, list(kind = "project", fields = lapply(fields, function(name) {
+        list(name = name, code = ibex_quote_identifier(name))
+    })), schema = schema)
+    out$groups <- switch(mode, drop = character(), drop_last = head(keys, -1L), keep = keys)
+    out$fallback_policy <- "r"
+    for (condition in parts$said) ibex_say_in_r(condition, "summarise")
+    out
+}
+
+# The table `x`, which holds no steps, with the vectors `columns` beside its own.
+ibex_attach_columns <- function(x, columns) {
+    binding <- ibex_new_binding_name(x$session, "attached")
+    ibex_try_in_r(.Call(ibex_c_session_attach_columns, x$session, x$source,
+                       tibble::new_tibble(columns, nrow = length(columns[[1L]])), binding))
+    info <- ibex_table_info(x$session, binding)
+    levels <- stats::setNames(x$schema$levels, x$schema$names)
+    levels[names(columns)] <- lapply(columns, ibex_factor_levels)
+    new_ibex_tbl(
+        session = x$session, source = binding, schema = ibex_schema_from_info(info, levels), generation = info$generation,
+        fallback_policy = x$fallback_policy, display_name = x$display_name
+    )
+}
+
 # A summarise() by dplyr, whose result goes back to Ibex.
 ibex_summarise_in_r <- function(x, dots, by, .groups, condition) {
     if (!is.null(x$pending_window)) ibex_unsupported("Local dplyr has no windows.")
+    divided <- ibex_summarise_divided(x, dots, by, .groups)
+    if (!is.null(divided)) return(divided)
     columns <- unlist(lapply(dots, function(dot) {
         ibex_columns_read(rlang::quo_get_expr(dot), rlang::quo_get_env(dot), x)
     }))

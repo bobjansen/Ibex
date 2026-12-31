@@ -103,12 +103,14 @@ ibex_try_in_r <- function(code) {
     tryCatch(code, error = function(e) ibex_unsupported(conditionMessage(e)))
 }
 
+# Whether the rows of `x` are in Ibex as they are: no step waits, and no file is read.
+ibex_is_computed <- function(x) !length(x$steps) && !isTRUE(x$unique_cache$file)
+
 # `x` with the fields of `dot`, one argument of a mutate(), computed by dplyr.
 ibex_attach_from_r <- function(x, dot, by) {
     if (!is.null(x$pending_window)) ibex_unsupported("Local dplyr has no windows.")
     groups <- by %||% x$groups
-    # Without steps on a data frame, the table is in Ibex as it is.
-    if (is.null(x$source_frame) || length(x$steps)) x <- compute(x)
+    if (!ibex_is_computed(x)) x <- compute(x)
     x$groups <- if (is.null(by)) groups else character()
     columns <- ibex_columns_read(rlang::quo_get_expr(dot[[1L]]), rlang::quo_get_env(dot[[1L]]), x)
     local <- ibex_local_columns(x, union(groups, columns), by)
@@ -189,6 +191,43 @@ ibex_filter_in_r <- function(x, dots, by, native) {
     out
 }
 
+# ibex_mutate_fields() for what a verb groups, sorts or tells rows apart by, of which
+# R computes what Ibex cannot.
+ibex_compute_in_r <- function(x, dots) ibex_mutate_in_r(x, dots, NULL)
+
+# `x` with the column `name`, by which slice_min() and slice_max() order the rows. It
+# is computed by group, and dplyr takes no single value for all rows.
+ibex_add_order <- function(x, name, order_by, in_r, verb) {
+    native <- function() {
+        value <- ibex_translate_quosure(order_by, x, "update", ibex_state(x))
+        if (!length(value$refs) && !value$rank && !value$ordered) {
+            ibex_unsupported(paste0("Native ", verb, "() orders by a value for each row."), rlang::quo_get_expr(order_by))
+        }
+        ibex_mutate_fields(x, stats::setNames(list(order_by), name))$table
+    }
+    if (!in_r) return(native())
+    tryCatch(native(), ibex_unsupported = function(condition) {
+        full <- function(value, size) if (NROW(value) == size) value else stop("One value for each row, please.")
+        field <- rlang::new_quosure(rlang::call2(full, order_by, quote(dplyr::n())), baseenv())
+        out <- ibex_attach_from_r(x, stats::setNames(list(field), name), NULL)$table
+        ibex_say_in_r(condition, verb)
+        out
+    })
+}
+
+# A reframe() by dplyr of the columns that it reads.
+ibex_reframe_in_r <- function(x, dots, by, condition) {
+    if (!is.null(x$pending_window)) ibex_unsupported("Local dplyr has no windows.")
+    columns <- unlist(lapply(dots, function(dot) {
+        ibex_columns_read(rlang::quo_get_expr(dot), rlang::quo_get_env(dot), x)
+    }))
+    local <- ibex_local_columns(x, union(by %||% x$groups, columns), by)
+    out <- ibex_table_from_r(x, ibex_try_in_r(dplyr::reframe(local, !!!dots, .by = !!ibex_by_selection(by))))
+    if (is.null(out)) ibex_unsupported("Ibex cannot hold the result.")
+    ibex_say_in_r(condition, "reframe")
+    out
+}
+
 # How a summarise() of `dots` divides over Ibex and R: the fields for each, and what
 # kept those of R out of Ibex. A field goes where the earlier ones that it reads go.
 # NULL if there is nothing to divide.
@@ -264,7 +303,7 @@ ibex_summarise_divided <- function(x, dots, by, .groups) {
         ibex_columns_read(rlang::quo_get_expr(dot), rlang::quo_get_env(dot), x)
     }))
     # Both parts read the rows, which are computed once.
-    if (length(x$steps) || is.null(x$source_frame)) {
+    if (!ibex_is_computed(x)) {
         read <- union(union(keys, x$time_index), columns_of(dots))
         if (!length(read)) read <- x$schema$names[[1L]]
         plain <- x

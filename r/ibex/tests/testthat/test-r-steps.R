@@ -95,6 +95,54 @@ test_that("summarise() leaves to R only the fields that need it", {
     expect_error(suppressMessages(dplyr::summarise(ibex_tbl(input), n = dplyr::n(), a = stop("no such luck"), .by = g)))
 })
 
+test_that("the other verbs take from R only what they group and sort by", {
+    label <- function(v) vapply(v, function(e) if (is.na(e)) NA_character_ else if (e > 4) "many" else "few", "")
+    only <- NULL
+    real <- ibex_local_columns
+    local_mocked_bindings(ibex_local_columns = function(x, columns, by) {
+        only <<- unique(columns)
+        real(x, columns, by)
+    }, ibex_replay_in_r = function(...) stop("The whole table went to R."))
+    expect_reads <- function(query, columns) {
+        only <<- NULL
+        expect_stays(query)
+        expect_setequal(only, columns)
+    }
+    expect_reads(\(t) dplyr::arrange(t, clip(x), i), "x")
+    expect_reads(\(t) dplyr::group_by(t, g) |> dplyr::arrange(dplyr::desc(label(x)), .by_group = TRUE), "x")
+    expect_reads(\(t) dplyr::count(t, k = label(x)) |> dplyr::arrange(k), "x")
+    expect_reads(\(t) dplyr::add_count(t, k = label(x)), "x")
+    expect_reads(\(t) dplyr::group_by(t, g) |> dplyr::group_by(k = label(x), .add = TRUE), "x")
+    expect_reads(\(t) dplyr::distinct(t, k = label(x)), "x")
+    expect_reads(\(t) dplyr::distinct(t, g, k = label(x), .keep_all = TRUE), "x")
+    expect_reads(\(t) dplyr::slice_max(t, clip(x), n = 2), "x")
+    expect_reads(\(t) dplyr::group_by(t, g) |> dplyr::slice_min(dplyr::desc(clip(x)), n = 1, with_ties = FALSE), c("g", "x"))
+    expect_reads(\(t) dplyr::reframe(t, q = quantile(i, c(0.1, 0.9)), .by = g), c("g", "i"))
+})
+
+test_that("slice_max() orders by an expression, of which each row has a value", {
+    input <- tibble::tibble(g = c(1, 1, 2, 2, 2), x = c(-3, 2, NA, NaN, 1))
+    for (run in list(function(t) dplyr::slice_max(t, abs(x), n = 1), function(t) dplyr::slice_min(t, x * 2, n = 2),
+                     function(t) dplyr::slice_max(dplyr::group_by(t, g), x - mean(x, na.rm = TRUE), n = 1),
+                     function(t) dplyr::slice_max(t, -x, n = 2, with_ties = FALSE, na_rm = TRUE))) {
+        expect_equal(as.data.frame(dplyr::collect(run(ibex_tbl(input, fallback = "error")))), as.data.frame(run(input)))
+    }
+    total <- function(v) { s <- 0; for (e in v) s <- s + e; s }
+    for (run in list(function(t) dplyr::slice_max(t, mean(x), n = 1), function(t) dplyr::slice_max(t, total(x), n = 1))) {
+        expect_error(run(input))
+        expect_error(suppressMessages(run(ibex_tbl(input))))
+    }
+})
+
+test_that("a file is read once for R and Ibex", {
+    path <- tempfile(fileext = ".csv")
+    on.exit(unlink(path))
+    writeLines(c("g,x,z", "a,1,5", "b,2,6", "a,4,7"), path)
+    typed <- ibex_read_csv(path, col_types = c("string", "f64", "f64"))
+    got <- suppressMessages(dplyr::summarise(typed, n = dplyr::n(), a = clip(x)[1], .by = g))
+    expect_equal(as.data.frame(dplyr::collect(got)), data.frame(g = c("a", "b"), n = c(2, 1), a = clip(c(1, 4, 2))[c(1, 3)]))
+})
+
 test_that("summarise() goes back to Ibex", {
     model <- function(v, w) coef(lm(v ~ w))[[2]]
     expect_stays(\(t) dplyr::summarise(t, slope = model(x, i), n = dplyr::n(), .by = g))

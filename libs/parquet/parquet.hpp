@@ -87,6 +87,7 @@
 #include <parquet/page_index.h>
 #include <parquet/statistics.h>
 #include <random>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -102,6 +103,7 @@
 #if !defined(IBEX_PARQUET_LOCAL_ONLY)
 #include "../common/curl_api.hpp"
 #endif
+#include "dataset_paths.hpp"
 #include "dictionary_policy.hpp"
 #include "selection_check.hpp"
 #include "stats_range.hpp"
@@ -1325,13 +1327,23 @@ struct ParsedParquetFooter {
 /// current time; restoring it takes a system clock change or a write to the
 /// raw device, both of which need root.
 inline constexpr std::int64_t kParquetFooterSettleNs = 2'000'000'000;
+/// The cache keeps this many footers, and more while they are small: a folder of
+/// files is read through all of its footers on every query.
 inline constexpr std::size_t kParquetFooterCacheEntries = 64;
+inline constexpr std::size_t kParquetFooterCacheBytes = std::size_t{64} << 20;
 
 struct ParsedParquetFooterCache {
     std::mutex mutex;
     /// Most recently used first; `entries` maps a path to its node.
     std::list<std::pair<std::string, std::shared_ptr<const ParsedParquetFooter>>> order;
     robin_hood::unordered_flat_map<std::string, decltype(order)::iterator> entries;
+    std::size_t bytes = 0;  ///< of the footers in the files
+
+    void erase(decltype(order)::iterator entry) {
+        bytes -= entry->second->metadata->size();
+        entries.erase(entry->first);
+        order.erase(entry);
+    }
 };
 
 inline auto parsed_footer_cache() -> ParsedParquetFooterCache& {
@@ -1349,8 +1361,7 @@ inline auto lookup_parsed_footer(const std::string& path, const LocalFileVersion
         return nullptr;
     }
     if (it->second->second->version != version) {
-        cache.order.erase(it->second);  // stale: the file changed
-        cache.entries.erase(it);
+        cache.erase(it->second);  // stale: the file changed
         return nullptr;
     }
     cache.order.splice(cache.order.begin(), cache.order, it->second);
@@ -1375,14 +1386,14 @@ inline void store_parsed_footer(const std::string& path,
     auto& cache = parsed_footer_cache();
     const std::lock_guard lock(cache.mutex);
     if (const auto it = cache.entries.find(path); it != cache.entries.end()) {
-        cache.order.erase(it->second);
-        cache.entries.erase(it);
+        cache.erase(it->second);
     }
+    cache.bytes += footer->metadata->size();
     cache.order.emplace_front(path, std::move(footer));
     cache.entries[path] = cache.order.begin();
-    while (cache.order.size() > kParquetFooterCacheEntries) {
-        cache.entries.erase(cache.order.back().first);
-        cache.order.pop_back();
+    while (cache.order.size() > kParquetFooterCacheEntries &&
+           cache.bytes > kParquetFooterCacheBytes) {
+        cache.erase(std::prev(cache.order.end()));
     }
 }
 
@@ -1516,6 +1527,8 @@ struct DirectDecodeGroups {
     int end = 0;
     std::size_t source_start = 0;
     std::size_t rows = 0;
+    /// In a decode of several files, the row groups before those of this file.
+    int earlier = 0;
 };
 
 inline auto all_decode_groups(const parquet::FileMetaData& metadata) -> DirectDecodeGroups {
@@ -2571,7 +2584,7 @@ inline void sharded_dictionary(ShardedColumn& planned, int leaf_index,
     planned.decode_range = [base, leaf_index, selection, local_dicts, shard_bounds, groups_begin](
                                parquet::arrow::FileReader& reader, const DirectDecodeGroups& range,
                                std::size_t output_start, std::size_t rows) -> std::size_t {
-        const auto shard = static_cast<std::size_t>(range.begin - groups_begin);
+        const auto shard = static_cast<std::size_t>(range.begin + range.earlier - groups_begin);
         DirectValidity validity(rows);
         ibex::Column<ibex::Categorical>::codes_storage local_codes;
         local_codes.reserve(rows);
@@ -2668,8 +2681,6 @@ inline void sharded_bool(ShardedColumn& planned, int leaf_index,
     };
 }
 
-/// nullopt when this column cannot be split by row group — see `ShardedColumn`
-/// for which columns those are and why.
 /// Selected decodes with at most this many output rows split a string column
 /// by row group (see `sharded_string`), as do whole-column decodes; a large
 /// selected decode stays one task (its concat would copy most of the column
@@ -2703,7 +2714,7 @@ inline void sharded_string(ShardedColumn& planned, int leaf_index,
     planned.decode_range = [parts, leaf_index, selection, groups_begin](
                                parquet::arrow::FileReader& reader, const DirectDecodeGroups& range,
                                std::size_t /*output_start*/, std::size_t rows) -> std::size_t {
-        auto& part = (*parts)[static_cast<std::size_t>(range.begin - groups_begin)];
+        auto& part = (*parts)[static_cast<std::size_t>(range.begin + range.earlier - groups_begin)];
         part.reserve(rows);
         // Null-free by construction (plan_sharded_column), so the validity
         // this collects is all-valid and not kept.
@@ -2774,16 +2785,21 @@ inline void sharded_string(ShardedColumn& planned, int leaf_index,
     };
 }
 
-inline auto plan_sharded_column(parquet::arrow::FileReader& reader, const arrow::Field& field,
-                                int leaf_index, const ibex::runtime::Selection* selection,
-                                const DirectDecodeGroups& groups, std::size_t output_rows)
+/// Whether the footer shows that the column holds no null in `groups`, as a column
+/// that is split by row group must.
+inline auto shards_have_no_nulls(const parquet::FileMetaData& metadata,
+                                 const DirectDecodeGroups& groups, int leaf_index) -> bool {
+    return metadata.schema()->Column(leaf_index)->max_definition_level() == 0 ||
+           groups_have_no_nulls(metadata, groups, leaf_index);
+}
+
+/// `plan_sharded_column` for a column that the caller knows to have no null in
+/// `groups`, which may be in several files.
+inline auto plan_null_free_column(parquet::arrow::FileReader& reader, const arrow::Field& field,
+                                  int leaf_index, const ibex::runtime::Selection* selection,
+                                  const DirectDecodeGroups& groups, std::size_t output_rows)
     -> std::optional<ShardedColumn> {
     const auto& metadata = *reader.parquet_reader()->metadata();
-    if (metadata.schema()->Column(leaf_index)->max_definition_level() != 0 &&
-        !groups_have_no_nulls(metadata, groups, leaf_index)) {
-        return std::nullopt;
-    }
-
     ShardedColumn planned;
     planned.entry.name = field.name();
     const auto id = field.type()->id();
@@ -2892,6 +2908,18 @@ inline auto plan_sharded_column(parquet::arrow::FileReader& reader, const arrow:
             return std::nullopt;
     }
     return planned;
+}
+
+/// nullopt when this column cannot be split by row group — see `ShardedColumn`
+/// for which columns those are and why.
+inline auto plan_sharded_column(parquet::arrow::FileReader& reader, const arrow::Field& field,
+                                int leaf_index, const ibex::runtime::Selection* selection,
+                                const DirectDecodeGroups& groups, std::size_t output_rows)
+    -> std::optional<ShardedColumn> {
+    if (!shards_have_no_nulls(*reader.parquet_reader()->metadata(), groups, leaf_index)) {
+        return std::nullopt;
+    }
+    return plan_null_free_column(reader, field, leaf_index, selection, groups, output_rows);
 }
 
 inline auto direct_column(parquet::arrow::FileReader& reader, const arrow::Field& field,
@@ -3974,9 +4002,11 @@ inline auto footer_estimated_pass(const parquet::FileMetaData& metadata, int lea
 
 /// The abandon rule itself, over totals accumulated in file order. Both the
 /// serial and the parallel driver ask this same question at the same points,
-/// so they cannot drift apart.
-inline auto key_scan_abandons(std::size_t scanned, std::size_t passing) -> bool {
-    return scanned >= kAbandonMinRows &&
+/// so they cannot drift apart. A pass rate limit above 1 asks for the answer
+/// whatever it is: the caller has decided over more rows than these.
+inline auto key_scan_abandons(const ibex::runtime::DynamicScanFilter& filter, std::size_t scanned,
+                              std::size_t passing) -> bool {
+    return filter.footer_pass_rate_limit <= 1.0 && scanned >= kAbandonMinRows &&
            static_cast<double>(passing) > kAbandonPassRate * static_cast<double>(scanned);
 }
 
@@ -4111,7 +4141,7 @@ inline auto filtered_key_selection(std::span<parquet::arrow::FileReader* const> 
             }
             scanned += groups[i].rows;
             passing += parts[i].size();
-            if (key_scan_abandons(scanned, passing)) {
+            if (key_scan_abandons(filter, scanned, passing)) {
                 return std::nullopt;
             }
         }
@@ -4147,7 +4177,7 @@ inline auto filtered_key_selection(std::span<parquet::arrow::FileReader* const> 
                     scanned += groups[prefix].rows;
                     passing += parts[prefix].size();
                     ++prefix;
-                    if (key_scan_abandons(scanned, passing)) {
+                    if (key_scan_abandons(filter, scanned, passing)) {
                         stop.store(true, std::memory_order_relaxed);
                         return;
                     }
@@ -4857,12 +4887,15 @@ class ParquetLazyReaderFactoryState {
     ParquetLazyReaderFactoryState(std::shared_ptr<arrow::io::RandomAccessFile> input,
                                   std::shared_ptr<parquet::FileMetaData> metadata,
                                   std::unique_ptr<parquet::arrow::FileReader> first_reader,
-                                  std::string path, std::vector<int> dictionary_columns)
+                                  std::string path, std::vector<int> dictionary_columns,
+                                  std::shared_ptr<ParquetDictionaryCache> dictionary_cache =
+                                      std::make_shared<ParquetDictionaryCache>())
         : input_(std::move(input)),
           metadata_(std::move(metadata)),
           dictionary_columns_(std::move(dictionary_columns)),
           first_reader_(std::move(first_reader)),
-          path_(std::move(path)) {}
+          path_(std::move(path)),
+          dictionary_cache_(std::move(dictionary_cache)) {}
 
     ParquetLazyReaderFactoryState(std::shared_ptr<arrow::io::RandomAccessFile> input,
                                   std::shared_ptr<parquet::FileMetaData> metadata,
@@ -4885,7 +4918,7 @@ class ParquetLazyReaderFactoryState {
     }
 
     /// Shared by every unit this factory's readers decode: one scan.
-    auto dictionary_cache() -> ParquetDictionaryCache& { return dictionary_cache_; }
+    auto dictionary_cache() -> ParquetDictionaryCache& { return *dictionary_cache_; }
 
     auto make_reader() -> std::unique_ptr<parquet::arrow::FileReader> {
         {
@@ -4912,7 +4945,8 @@ class ParquetLazyReaderFactoryState {
     std::unique_ptr<parquet::arrow::FileReader> first_reader_;
     std::string path_;
     std::mutex first_reader_mutex_;
-    ParquetDictionaryCache dictionary_cache_;
+    std::shared_ptr<ParquetDictionaryCache> dictionary_cache_ =
+        std::make_shared<ParquetDictionaryCache>();
 };
 
 /// One independent Parquet decoder product. The Arrow schema and name index are
@@ -4925,17 +4959,54 @@ class ParquetLazySourceReader final : public ibex::runtime::LazySourceReader {
                             std::shared_ptr<ParquetLazyReaderFactoryState> factory,
                             std::shared_ptr<const std::map<std::string, int>> indices,
                             std::shared_ptr<arrow::Schema> schema, std::size_t rows,
-                            std::string path)
+                            std::string path, std::size_t units_elsewhere = 0)
         : reader_(std::move(reader)),
           factory_(std::move(factory)),
           indices_(std::move(indices)),
           schema_(std::move(schema)),
           rows_(rows),
           path_(std::move(path)),
-          unit_count_(coalesced_units(*reader_->parquet_reader()->metadata()).size()) {}
+          unit_count_(units_elsewhere +
+                      coalesced_units(*reader_->parquet_reader()->metadata()).size()) {}
 
     auto decode_units() -> std::vector<ibex::runtime::SourceUnit> override {
         return coalesced_units(*reader_->parquet_reader()->metadata());
+    }
+
+    /// The row-group range covering exactly `unit`. `decode_units` builds units
+    /// from row-group boundaries, so this always lands on them; a unit that did
+    /// not is a caller mixing units from a different source, which is a bug
+    /// rather than something to round.
+    static auto unit_decode_groups(const parquet::FileMetaData& metadata,
+                                   const ibex::runtime::SourceUnit& unit) -> DirectDecodeGroups {
+        std::size_t start = 0;
+        int begin = -1;
+        for (int group = 0; group < metadata.num_row_groups(); ++group) {
+            if (start == unit.start) {
+                begin = group;
+            }
+            start += static_cast<std::size_t>(metadata.RowGroup(group)->num_rows());
+            if (begin >= 0 && start == unit.start + unit.rows) {
+                return DirectDecodeGroups{.begin = begin,
+                                          .end = group + 1,
+                                          .source_start = unit.start,
+                                          .rows = unit.rows};
+            }
+        }
+        throw std::runtime_error("parquet::read: decode unit does not match row groups");
+    }
+
+    /// Rows a coalesced unit aims for: large enough that downstream breakers
+    /// fan out within a chunk, small enough that the file still yields about
+    /// `kMinUnits` units for the scan workers to balance. A fixed 1M target
+    /// left orders (98 groups at SF-8) 11 units and q13 +25%: the last wave
+    /// idled most workers. A function of the DATA alone, never the thread
+    /// count, because the unit is the chunk and the chunk decides where
+    /// reductions cut: same file, same answer, any machine.
+    static auto unit_target_rows(std::size_t file_rows) -> std::size_t {
+        constexpr std::size_t kMaxUnitRows = std::size_t{1} << 20;
+        constexpr std::size_t kMinUnits = 64;
+        return std::min(kMaxUnitRows, file_rows / kMinUnits);
     }
 
     /// Whole row groups, coalesced until a unit holds `unit_target_rows`. The
@@ -5103,6 +5174,32 @@ class ParquetLazySourceReader final : public ibex::runtime::LazySourceReader {
         }
     }
 
+    [[nodiscard]] auto file_reader() -> parquet::arrow::FileReader& { return *reader_; }
+
+    /// The part of `unit`'s rows in row groups that the footer shows to lie wholly
+    /// inside the range of `filter`.
+    [[nodiscard]] auto covered_fraction(const std::string& key,
+                                        const ibex::runtime::DynamicScanFilter& filter,
+                                        const ibex::runtime::SourceUnit& unit) const -> double {
+        const auto it = indices_->find(key);
+        const auto& manifest = reader_->manifest();
+        if (it == indices_->end() ||
+            it->second >= static_cast<int>(manifest.schema_fields.size()) ||
+            !manifest.schema_fields[static_cast<std::size_t>(it->second)].is_leaf()) {
+            return 0.0;
+        }
+        const int leaf = manifest.schema_fields[static_cast<std::size_t>(it->second)].column_index;
+        const auto& metadata = *reader_->parquet_reader()->metadata();
+        switch (metadata.schema()->Column(leaf)->physical_type()) {
+            case parquet::Type::INT64:
+                return footer_covered_fraction<parquet::Int64Type>(metadata, leaf, filter, &unit);
+            case parquet::Type::INT32:
+                return footer_covered_fraction<parquet::Int32Type>(metadata, leaf, filter, &unit);
+            default:
+                return 0.0;
+        }
+    }
+
     auto string_filter_scan(const std::string& column,
                             const ibex::runtime::StringScanFilter& filter,
                             const ibex::runtime::Selection* within,
@@ -5203,42 +5300,6 @@ class ParquetLazySourceReader final : public ibex::runtime::LazySourceReader {
     }
 
    private:
-    /// Rows a coalesced unit aims for: large enough that downstream breakers
-    /// fan out within a chunk, small enough that the file still yields about
-    /// `kMinUnits` units for the scan workers to balance. A fixed 1M target
-    /// left orders (98 groups at SF-8) 11 units and q13 +25%: the last wave
-    /// idled most workers. A function of the DATA alone, never the thread
-    /// count, because the unit is the chunk and the chunk decides where
-    /// reductions cut: same file, same answer, any machine.
-    static auto unit_target_rows(std::size_t file_rows) -> std::size_t {
-        constexpr std::size_t kMaxUnitRows = std::size_t{1} << 20;
-        constexpr std::size_t kMinUnits = 64;
-        return std::min(kMaxUnitRows, file_rows / kMinUnits);
-    }
-
-    /// The row-group range covering exactly `unit`. `decode_units` builds units
-    /// from row-group boundaries, so this always lands on them; a unit that did
-    /// not is a caller mixing units from a different source, which is a bug
-    /// rather than something to round.
-    static auto unit_decode_groups(const parquet::FileMetaData& metadata,
-                                   const ibex::runtime::SourceUnit& unit) -> DirectDecodeGroups {
-        std::size_t start = 0;
-        int begin = -1;
-        for (int group = 0; group < metadata.num_row_groups(); ++group) {
-            if (start == unit.start) {
-                begin = group;
-            }
-            start += static_cast<std::size_t>(metadata.RowGroup(group)->num_rows());
-            if (begin >= 0 && start == unit.start + unit.rows) {
-                return DirectDecodeGroups{.begin = begin,
-                                          .end = group + 1,
-                                          .source_start = unit.start,
-                                          .rows = unit.rows};
-            }
-        }
-        throw std::runtime_error("parquet::read: decode unit does not match row groups");
-    }
-
     /// The scan groups lying inside `unit`. Both fused scans plan over the
     /// whole file and index their answers file-globally, so restricting them
     /// to a unit is a filter on the group list and nothing else — which is why
@@ -5379,12 +5440,970 @@ class ParquetLazySourceReader final : public ibex::runtime::LazySourceReader {
     std::size_t unit_count_;
 };
 
+/// Everything a query needs to know from the footer of the file behind `input`, kept
+/// in the cache if `version` can vouch for it. `reader` is the reader that it took.
+inline auto parse_parquet_footer(const std::string& path,
+                                 const std::shared_ptr<arrow::io::RandomAccessFile>& input,
+                                 const std::optional<LocalFileVersion>& version,
+                                 std::unique_ptr<parquet::arrow::FileReader>& reader)
+    -> std::shared_ptr<const ParsedParquetFooter> {
+    reader = make_parquet_reader(input, path);
+
+    std::shared_ptr<arrow::Schema> arrow_schema;
+    auto st = reader->GetSchema(&arrow_schema);
+    if (!st.ok()) {
+        throw std::runtime_error("parquet::read: failed to read schema: " + path + " (" +
+                                 st.ToString() + ")");
+    }
+    auto metadata = reader->parquet_reader()->metadata();
+
+    // Column name -> field index, so a demand expressed in names can be
+    // turned into the indices Arrow's selective read wants.
+    auto indices = std::make_shared<std::map<std::string, int>>();
+    for (int i = 0; i < arrow_schema->num_fields(); ++i) {
+        indices->emplace(arrow_schema->field(i)->name(), i);
+    }
+    auto parsed = std::make_shared<ParsedParquetFooter>(ParsedParquetFooter{
+        .version = version.value_or(LocalFileVersion{}),
+        .metadata = metadata,
+        .schema = arrow_schema,
+        .indices = std::move(indices),
+        .dictionary_columns =
+            cached_dictionary_column_indices(*reader->parquet_reader(), path, input.get()),
+        .stats = read_column_stats(*metadata, *arrow_schema),
+        .ordering = parquet_file_ordering(*metadata, *arrow_schema)});
+    if (version.has_value()) {
+        const auto after = local_file_version(*input);
+        if (after.has_value() && parsed_footer_cache_entry(*version, *after)) {
+            store_parsed_footer(path, parsed);
+        }
+    }
+    return parsed;
+}
+
+namespace {
+
+/// One file of a folder that is read as one table.
+struct ParquetDatasetFile {
+    std::string path;
+    /// Its columns that are not Categorical in every file are String in `schema`.
+    std::shared_ptr<const ParsedParquetFooter> footer;
+    std::optional<LocalFileVersion> version;
+    std::int64_t bytes = 0;
+    std::size_t start = 0;  ///< the row of the table that its first row is
+    std::size_t rows = 0;
+};
+
+/// Rows of one file, as a unit of that file.
+struct ParquetDatasetPiece {
+    std::size_t file = 0;
+    ibex::runtime::SourceUnit unit;
+};
+
+/// The files of a folder as one source: what all its readers share.
+///
+/// Files are open only while a reader is at them, and a reader is at one file at a
+/// time. A folder can have more files than a process may have open.
+class ParquetDatasetState {
+   public:
+    explicit ParquetDatasetState(std::vector<ParquetDatasetFile> files)
+        : files_(std::move(files)), open_(files_.size()) {
+        for (auto& file : files_) {
+            file.start = rows_;
+            rows_ += file.rows;
+        }
+        // Row groups make units as in one file, and small files share one.
+        const std::size_t target = ParquetLazySourceReader::unit_target_rows(rows_);
+        std::size_t start = 0;
+        std::size_t rows = 0;
+        for (const auto& file : files_) {
+            for (int group = 0; group < file.footer->metadata->num_row_groups(); ++group) {
+                rows +=
+                    static_cast<std::size_t>(file.footer->metadata->RowGroup(group)->num_rows());
+                if (rows > 0 && rows >= target) {
+                    units_.push_back({.start = start, .rows = rows});
+                    start += rows;
+                    rows = 0;
+                }
+            }
+        }
+        if (rows > 0) {
+            units_.push_back({.start = start, .rows = rows});
+        }
+    }
+
+    [[nodiscard]] auto files() const -> const std::vector<ParquetDatasetFile>& { return files_; }
+    [[nodiscard]] auto rows() const -> std::size_t { return rows_; }
+    [[nodiscard]] auto units() const -> const std::vector<ibex::runtime::SourceUnit>& {
+        return units_;
+    }
+
+    /// `unit` by file.
+    void add_pieces(const ibex::runtime::SourceUnit& unit,
+                    std::vector<ParquetDatasetPiece>& out) const {
+        const std::size_t end = unit.start + unit.rows;
+        auto file = std::ranges::upper_bound(files_, unit.start, {}, &ParquetDatasetFile::start);
+        for (file = std::prev(file); file != files_.end() && file->start < end; ++file) {
+            const std::size_t from = std::max(unit.start, file->start);
+            const std::size_t to = std::min(end, file->start + file->rows);
+            if (from < to) {
+                out.push_back({.file = static_cast<std::size_t>(file - files_.begin()),
+                               .unit = {.start = from - file->start, .rows = to - from}});
+            }
+        }
+    }
+
+    /// A reader of file `index`, which is opened unless another reader has it open.
+    [[nodiscard]] auto make_reader(std::size_t index) -> std::unique_ptr<ParquetLazySourceReader> {
+        const auto& file = files_[index];
+        const auto& footer = *file.footer;
+        auto open = [&] {
+            const std::lock_guard lock(mutex_);
+            return open_[index].lock();
+        }();
+        if (open == nullptr) {
+            auto input = open_parquet_input(file.path);
+            if (local_file_version(*input) != file.version || input_size(*input) != file.bytes) {
+                throw std::runtime_error("the file changed after the folder was opened");
+            }
+            auto first =
+                make_parquet_reader(input, file.path, footer.metadata, footer.dictionary_columns);
+            // Labels are found by column number, so only equal files can share them.
+            const bool same_columns =
+                footer.metadata->schema()->Equals(*files_.front().footer->metadata->schema());
+            open = std::make_shared<ParquetLazyReaderFactoryState>(
+                std::move(input), footer.metadata, std::move(first), file.path,
+                footer.dictionary_columns,
+                same_columns ? dictionaries_ : std::make_shared<ParquetDictionaryCache>());
+            const std::lock_guard lock(mutex_);
+            open_[index] = open;
+        }
+        return std::make_unique<ParquetLazySourceReader>(open->make_reader(), open, footer.indices,
+                                                         footer.schema, file.rows, file.path,
+                                                         units_.size());
+    }
+
+    static auto input_size(arrow::io::RandomAccessFile& input) -> std::int64_t {
+        return input.GetSize().ValueOr(-1);
+    }
+
+   private:
+    std::vector<ParquetDatasetFile> files_;
+    std::size_t rows_ = 0;
+    std::vector<ibex::runtime::SourceUnit> units_;
+    std::shared_ptr<ParquetDictionaryCache> dictionaries_ =
+        std::make_shared<ParquetDictionaryCache>();
+    std::mutex mutex_;
+    std::vector<std::weak_ptr<ParquetLazyReaderFactoryState>> open_;
+};
+
+/// `parts`, one below the other. Categorical columns get one dictionary.
+inline auto join_dataset_parts(std::vector<ibex::runtime::Table> parts,
+                               const ibex::runtime::ExecutionContext& exec)
+    -> std::expected<ibex::runtime::Table, std::string> {
+    if (parts.size() == 1) {
+        return std::move(parts.front());
+    }
+    class Column final : public ibex::runtime::Operator {
+       public:
+        Column(std::vector<ibex::runtime::Table>& parts, std::size_t column)
+            : parts_(&parts), column_(column) {}
+        [[nodiscard]] auto next()
+            -> std::expected<std::optional<ibex::runtime::Chunk>, std::string> override {
+            if (part_ == parts_->size()) {
+                return std::optional<ibex::runtime::Chunk>{};
+            }
+            ibex::runtime::Chunk chunk;
+            chunk.columns.push_back(std::move((*parts_)[part_++].columns[column_]));
+            return std::optional{std::move(chunk)};
+        }
+
+       private:
+        std::vector<ibex::runtime::Table>* parts_;
+        std::size_t column_;
+        std::size_t part_ = 0;
+    };
+
+    std::size_t rows = 0;
+    for (const auto& part : parts) {
+        rows += part.logical_rows.value_or(0);
+    }
+    const std::size_t columns = parts.front().columns.size();
+    std::vector<std::expected<ibex::runtime::Table, std::string>> joined(columns);
+    const auto join = [&](std::size_t i) {
+        joined[i] = ibex::runtime::MaterializeOperator(std::make_unique<Column>(parts, i)).run();
+    };
+    auto& pool = ibex::runtime::process_worker_pool();
+    const std::size_t workers = std::min({columns, exec.compute_budget(), pool.size()});
+    if (workers > 1 && exec.can_fan_out() && rows >= exec.parallel_min_rows &&
+        !ibex::runtime::on_worker_pool_thread()) {
+        std::atomic<std::size_t> next{0};
+        pool.submit(workers,
+                    [&](std::size_t) {
+                        for (std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                             i < columns; i = next.fetch_add(1, std::memory_order_relaxed)) {
+                            join(i);
+                        }
+                    })
+            .wait();
+    } else {
+        for (std::size_t i = 0; i < columns; ++i) {
+            join(i);
+        }
+    }
+
+    ibex::runtime::Table out;
+    for (auto& column : joined) {
+        if (!column.has_value()) {
+            return std::unexpected(std::move(column.error()));
+        }
+        auto& entry = column->columns.front();
+        out.add_column_from(entry.name, entry);
+    }
+    out.logical_rows = rows;
+    return out;
+}
+
+/// Reads a folder of files as one source. Its work is that of the readers of the
+/// files, on the pieces of its units; this only renumbers rows and joins answers.
+class ParquetDatasetReader final : public ibex::runtime::LazySourceReader {
+   public:
+    explicit ParquetDatasetReader(std::shared_ptr<ParquetDatasetState> state)
+        : state_(std::move(state)) {}
+
+    auto decode_units() -> std::vector<ibex::runtime::SourceUnit> override {
+        return state_->units();
+    }
+
+    auto decode(const std::vector<std::string>& names, const ibex::runtime::Selection* selection,
+                const ibex::runtime::SourceUnit* unit, const ibex::runtime::ExecutionContext& exec)
+        -> std::expected<ibex::runtime::Table, std::string> override {
+        auto pieces = pieces_of(unit);
+        if (selection != nullptr) {
+            std::erase_if(pieces,
+                          [&](const auto& piece) { return within(*selection, piece).empty(); });
+        }
+        if (pieces.empty()) {
+            // No rows, but the columns still have their types.
+            const ibex::runtime::Selection none;
+            return with_file(0, [&](ParquetLazySourceReader& reader) {
+                return reader.decode(names, &none, nullptr, exec);
+            });
+        }
+        std::map<std::string, ibex::runtime::ColumnEntry> in_place;
+        if (pieces.size() > 1) {
+            auto done = decode_in_place(names, selection, pieces, unit != nullptr, exec, in_place);
+            if (!done.has_value()) {
+                return std::unexpected(std::move(done.error()));
+            }
+        }
+        std::vector<std::string> rest;
+        std::ranges::copy_if(names, std::back_inserter(rest),
+                             [&](const auto& name) { return !in_place.contains(name); });
+        ibex::runtime::Table joined;
+        if (!rest.empty() || names.empty()) {
+            auto table = decode_and_join(rest, selection, pieces, exec);
+            if (!table.has_value() || in_place.empty()) {
+                return table;
+            }
+            joined = std::move(*table);
+        }
+        ibex::runtime::Table out;
+        for (const auto& name : names) {
+            const auto found = in_place.find(name);
+            out.add_column_from(name,
+                                found != in_place.end() ? found->second : *joined.find_entry(name));
+        }
+        out.logical_rows = output_rows(selection, pieces);
+        return out;
+    }
+
+    auto key_filter_scan(const std::string& key, const ibex::runtime::DynamicScanFilter& filter,
+                         const ibex::runtime::SourceUnit* unit,
+                         const ibex::runtime::ExecutionContext& exec,
+                         ibex::Column<std::int64_t>* values)
+        -> std::expected<std::optional<ibex::runtime::Selection>, std::string> override {
+        const auto pieces = pieces_of(unit);
+        const bool whole_answer = pieces.size() > 1 && !filter.has_membership();
+        ibex::runtime::DynamicScanFilter asked = filter;
+        if (whole_answer) {
+            // Whether a range is worth its scan is a question about all pieces: in
+            // files sorted by the key, most lie wholly inside the range or outside.
+            double covered = 0.0;
+            double rows = 0.0;
+            for (const auto& piece : pieces) {
+                auto part = with_file(piece.file, [&](ParquetLazySourceReader& reader) {
+                    return std::expected<double, std::string>{
+                        reader.covered_fraction(key, filter, piece.unit)};
+                });
+                if (!part.has_value()) {
+                    return std::unexpected(std::move(part.error()));
+                }
+                covered += *part * static_cast<double>(piece.unit.rows);
+                rows += static_cast<double>(piece.unit.rows);
+            }
+            if (covered > filter.footer_pass_rate_limit * rows) {
+                return std::optional<ibex::runtime::Selection>{};
+            }
+            asked.footer_pass_rate_limit = 2.0;
+        }
+        std::vector<std::optional<ibex::runtime::Selection>> parts(pieces.size());
+        std::vector<ibex::Column<std::int64_t>> part_values(values != nullptr ? pieces.size() : 0);
+        auto done = for_pieces(
+            pieces, exec,
+            [&](ParquetLazySourceReader& reader, std::size_t i,
+                const ibex::runtime::SourceUnit* part) -> std::expected<void, std::string> {
+                auto rows = reader.key_filter_scan(key, asked, part, exec,
+                                                   values != nullptr ? &part_values[i] : nullptr);
+                if (!rows.has_value()) {
+                    return std::unexpected(std::move(rows.error()));
+                }
+                parts[i] = std::move(*rows);
+                return {};
+            });
+        if (!done.has_value()) {
+            return std::unexpected(std::move(done.error()));
+        }
+        if (pieces.size() > 1 && filter.has_membership()) {
+            // The filter of a join may keep too many rows, never too few. So a
+            // piece without an answer keeps all, unless that leaves too many.
+            std::size_t scanned = 0;
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < pieces.size(); ++i) {
+                scanned += pieces[i].unit.rows;
+                kept += parts[i].has_value() ? parts[i]->size() : pieces[i].unit.rows;
+            }
+            if (static_cast<double>(kept) > kAbandonPassRate * static_cast<double>(scanned)) {
+                return std::optional<ibex::runtime::Selection>{};
+            }
+            for (std::size_t i = 0; i < pieces.size(); ++i) {
+                if (!parts[i].has_value()) {
+                    ibex::runtime::Selection every(pieces[i].unit.rows);
+                    std::iota(every.begin(), every.end(), pieces[i].unit.start);
+                    parts[i] = std::move(every);
+                }
+            }
+        }
+        if (values != nullptr) {
+            join_values(parts, part_values, *values);
+        }
+        return joined_rows(pieces, parts);
+    }
+
+    auto string_filter_scan(const std::string& column,
+                            const ibex::runtime::StringScanFilter& filter,
+                            const ibex::runtime::Selection* within,
+                            const ibex::runtime::SourceUnit* unit,
+                            const ibex::runtime::ExecutionContext& exec)
+        -> std::expected<std::optional<ibex::runtime::Selection>, std::string> override {
+        return filter_scan(
+            within, unit, exec,
+            [&](ParquetLazySourceReader& reader, const ibex::runtime::Selection* local,
+                const ibex::runtime::SourceUnit* part) {
+                return reader.string_filter_scan(column, filter, local, part, exec);
+            });
+    }
+
+    auto dictionary_filter_scan(const std::string& column,
+                                const ibex::runtime::DictionaryPredicate& keep,
+                                const ibex::runtime::Selection* within,
+                                const ibex::runtime::SourceUnit* unit,
+                                const ibex::runtime::ExecutionContext& exec)
+        -> std::expected<std::optional<ibex::runtime::Selection>, std::string> override {
+        return filter_scan(
+            within, unit, exec,
+            [&](ParquetLazySourceReader& reader, const ibex::runtime::Selection* local,
+                const ibex::runtime::SourceUnit* part) {
+                return reader.dictionary_filter_scan(column, keep, local, part, exec);
+            });
+    }
+
+   private:
+    [[nodiscard]] auto output_rows(const ibex::runtime::Selection* selection,
+                                   const std::vector<ParquetDatasetPiece>& pieces) const
+        -> std::size_t {
+        std::size_t rows = 0;
+        for (const auto& piece : pieces) {
+            rows += selection != nullptr ? within(*selection, piece).size() : piece.unit.rows;
+        }
+        return rows;
+    }
+
+    /// Decode each piece to a table of its own, and join those: for the columns that
+    /// `decode_in_place` does not take.
+    auto decode_and_join(const std::vector<std::string>& names,
+                         const ibex::runtime::Selection* selection,
+                         const std::vector<ParquetDatasetPiece>& pieces,
+                         const ibex::runtime::ExecutionContext& exec)
+        -> std::expected<ibex::runtime::Table, std::string> {
+        std::vector<ibex::runtime::Table> parts(pieces.size());
+        auto done = for_pieces(
+            pieces, exec,
+            [&](ParquetLazySourceReader& reader, std::size_t i,
+                const ibex::runtime::SourceUnit* part) -> std::expected<void, std::string> {
+                std::optional<ibex::runtime::Selection> local;
+                if (selection != nullptr) {
+                    local = local_rows(*selection, pieces[i]);
+                }
+                auto table =
+                    reader.decode(names, local.has_value() ? &*local : nullptr, part, exec);
+                if (!table.has_value()) {
+                    return std::unexpected(std::move(table.error()));
+                }
+                parts[i] = std::move(*table);
+                return {};
+            });
+        if (!done.has_value()) {
+            return std::unexpected(std::move(done.error()));
+        }
+        return join_dataset_parts(std::move(parts), exec);
+    }
+
+    /// Decode the row groups of `pieces` straight to their place in the column, as
+    /// `direct_decode_table` does for one file (`ShardedColumn`). Takes the columns
+    /// that are stored alike in all pieces and hold no null, and leaves the others.
+    auto decode_in_place(const std::vector<std::string>& names,
+                         const ibex::runtime::Selection* selection,
+                         const std::vector<ParquetDatasetPiece>& pieces, bool is_unit,
+                         const ibex::runtime::ExecutionContext& exec,
+                         std::map<std::string, ibex::runtime::ColumnEntry>& out)
+        -> std::expected<void, std::string> {
+        struct Shard {
+            std::size_t file;
+            DirectDecodeGroups range;
+            std::size_t output_start;
+            std::size_t rows;
+        };
+        std::vector<Shard> shards;
+        std::vector<DirectDecodeGroups> groups_of;  // by piece
+        std::size_t total = 0;
+        std::size_t read = 0;
+        for (const auto& piece : pieces) {
+            const auto& file = state_->files()[piece.file];
+            const auto& metadata = *file.footer->metadata;
+            auto groups = ParquetLazySourceReader::unit_decode_groups(metadata, piece.unit);
+            groups.earlier = static_cast<int>(shards.size()) - groups.begin;
+            groups_of.push_back(groups);
+            std::size_t start = file.start + piece.unit.start;
+            for (int group = groups.begin; group < groups.end; ++group) {
+                const auto rows = static_cast<std::size_t>(metadata.RowGroup(group)->num_rows());
+                const DirectDecodeGroups range{.begin = group,
+                                               .end = group + 1,
+                                               .source_start = start,
+                                               .rows = rows,
+                                               .earlier = groups.earlier};
+                const std::size_t taken = decode_output_rows(selection, range);
+                shards.push_back(
+                    {.file = piece.file, .range = range, .output_start = total, .rows = taken});
+                start += rows;
+                total += taken;
+                read += rows;
+            }
+        }
+        if (selection != nullptr && !ibex::parquet_selection::whole_valid(
+                                        std::span<const std::size_t>{*selection}, state_->rows())) {
+            return std::unexpected("parquet::read: invalid row selection");
+        }
+
+        std::vector<std::pair<std::string, ShardedColumn>> columns;
+        const DirectDecodeGroups all{.begin = 0,
+                                     .end = static_cast<int>(shards.size()),
+                                     .source_start = 0,
+                                     .rows = state_->rows()};
+        for (const auto& name : names) {
+            const auto& first = *state_->files()[pieces.front().file].footer;
+            const auto index = first.indices->find(name);
+            if (index == first.indices->end()) {
+                return std::unexpected("parquet::read: no column '" + name + "'");
+            }
+            const auto& field = *first.schema->field(index->second);
+            // The codes of a unit are over the labels all units share, which only
+            // the reader of a file finds.
+            if (is_unit && field.type()->id() == arrow::Type::DICTIONARY) {
+                continue;
+            }
+            const auto* const leaf = first.metadata->schema()->Column(index->second);
+            bool alike = first.metadata->schema()->num_columns() == first.schema->num_fields();
+            for (std::size_t i = 0; i < pieces.size() && alike; ++i) {
+                const auto& footer = *state_->files()[pieces[i].file].footer;
+                const auto found = footer.indices->find(name);
+                alike = found != footer.indices->end() && found->second == index->second &&
+                        footer.metadata->schema()->num_columns() == footer.schema->num_fields() &&
+                        footer.schema->field(found->second)->type()->Equals(*field.type()) &&
+                        footer.metadata->schema()->Column(found->second)->physical_type() ==
+                            leaf->physical_type() &&
+                        shards_have_no_nulls(*footer.metadata, groups_of[i], found->second);
+            }
+            if (!alike) {
+                continue;
+            }
+            auto planned =
+                with_file(pieces.front().file,
+                          [&](ParquetLazySourceReader& reader)
+                              -> std::expected<std::optional<ShardedColumn>, std::string> {
+                              return plan_null_free_column(reader.file_reader(), field,
+                                                           index->second, selection, all, total);
+                          });
+            if (!planned.has_value()) {
+                return std::unexpected(std::move(planned.error()));
+            }
+            if (planned->has_value()) {
+                columns.emplace_back(name, std::move(**planned));
+            }
+        }
+        if (columns.empty()) {
+            return {};
+        }
+
+        std::erase_if(shards, [](const Shard& shard) { return shard.rows == 0; });
+        // A reader is at one file at a time, so a task is all columns of a row group,
+        // unless that makes too few tasks.
+        const std::size_t split = shards.size() < 4 * exec.compute_budget() ? columns.size() : 1;
+        auto done = for_tasks(
+            shards.size() * split, read, exec,
+            [&](std::size_t i) { return shards[i / split].file; },
+            [&](ParquetLazySourceReader& reader,
+                std::size_t i) -> std::expected<void, std::string> {
+                const auto& shard = shards[i / split];
+                const std::size_t begin = split == 1 ? 0 : i % split;
+                const std::size_t end = split == 1 ? columns.size() : begin + 1;
+                for (std::size_t c = begin; c < end; ++c) {
+                    columns[c].second.decode_range(reader.file_reader(), shard.range,
+                                                   shard.output_start, shard.rows);
+                }
+                return {};
+            });
+        if (!done.has_value()) {
+            return done;
+        }
+        for (auto& [name, column] : columns) {
+            if (column.finalize) {
+                column.finalize(column.entry);
+            }
+            out.emplace(name, std::move(column.entry));
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto pieces_of(const ibex::runtime::SourceUnit* unit) const
+        -> std::vector<ParquetDatasetPiece> {
+        std::vector<ParquetDatasetPiece> out;
+        if (unit != nullptr) {
+            state_->add_pieces(*unit, out);
+            return out;
+        }
+        for (const auto& each : state_->units()) {
+            state_->add_pieces(each, out);
+        }
+        return out;
+    }
+
+    /// The rows of `selection` in `piece`, by their numbers in the table.
+    [[nodiscard]] auto within(const ibex::runtime::Selection& selection,
+                              const ParquetDatasetPiece& piece) const
+        -> std::span<const std::size_t> {
+        const std::size_t start = state_->files()[piece.file].start + piece.unit.start;
+        const auto* const begin = selection.data();
+        const auto* const end = begin + selection.size();
+        const auto* const from = std::lower_bound(begin, end, start);
+        return {from, std::lower_bound(from, end, start + piece.unit.rows)};
+    }
+
+    /// The same rows by their numbers in the file.
+    [[nodiscard]] auto local_rows(const ibex::runtime::Selection& selection,
+                                  const ParquetDatasetPiece& piece) const
+        -> ibex::runtime::Selection {
+        const auto rows = within(selection, piece);
+        const std::size_t start = state_->files()[piece.file].start;
+        ibex::runtime::Selection out;
+        out.resize(rows.size());
+        std::ranges::transform(rows, out.begin(), [&](std::size_t row) { return row - start; });
+        return out;
+    }
+
+    /// Run `body` with a reader of file `index`; an error names the file.
+    template <typename Body>
+    auto with_file(std::size_t index, const Body& body)
+        -> std::invoke_result_t<const Body&, ParquetLazySourceReader&> {
+        try {
+            if (reader_ == nullptr || file_ != index) {
+                reader_ = nullptr;  // closes that file first
+                reader_ = state_->make_reader(index);
+                file_ = index;
+            }
+            return body(*reader_);
+        } catch (const std::exception& e) {
+            return std::unexpected("parquet::read: failed to read " + state_->files()[index].path +
+                                   " (" + e.what() + ")");
+        }
+    }
+
+    /// Run `body(reader, i, unit)` for each piece. With few pieces the workers are for
+    /// the readers of the files, which can split a row group.
+    template <typename Body>
+    auto for_pieces(const std::vector<ParquetDatasetPiece>& pieces,
+                    const ibex::runtime::ExecutionContext& exec, const Body& body)
+        -> std::expected<void, std::string> {
+        std::size_t rows = 0;
+        for (const auto& piece : pieces) {
+            rows += piece.unit.rows;
+        }
+        const bool few = pieces.size() < exec.compute_budget();
+        return for_tasks(
+            pieces.size(), few ? 0 : rows, exec, [&](std::size_t i) { return pieces[i].file; },
+            [&](ParquetLazySourceReader& reader, std::size_t i) {
+                const auto& unit = pieces[i].unit;
+                const bool whole_file = few && unit.rows == state_->files()[pieces[i].file].rows;
+                return body(reader, i, whole_file ? nullptr : &unit);
+            });
+    }
+
+    /// Run `body(reader, i)` for each of `count` tasks, with a reader of file
+    /// `file_of(i)`, and on all workers if the tasks read enough `rows`.
+    template <typename FileOf, typename Body>
+    auto for_tasks(std::size_t count, std::size_t rows, const ibex::runtime::ExecutionContext& exec,
+                   const FileOf& file_of, const Body& body) -> std::expected<void, std::string> {
+        const auto run = [&](ParquetDatasetReader& reader,
+                             std::size_t i) -> std::expected<void, std::string> {
+            if (ibex::runtime::interrupt_requested()) {
+                return std::unexpected(ibex::runtime::interrupt_message());
+            }
+            return reader.with_file(file_of(i),
+                                    [&](ParquetLazySourceReader& file) { return body(file, i); });
+        };
+        auto& pool = ibex::runtime::process_worker_pool();
+        const std::size_t workers = std::min({exec.compute_budget(), pool.size(), count});
+        if (workers < 2 || !exec.can_fan_out() || rows == 0 || rows < exec.parallel_min_rows ||
+            ibex::runtime::on_worker_pool_thread()) {
+            for (std::size_t i = 0; i < count; ++i) {
+                if (auto done = run(*this, i); !done.has_value()) {
+                    return done;
+                }
+            }
+            return {};
+        }
+        while (others_.size() + 1 < workers) {
+            others_.push_back(std::make_unique<ParquetDatasetReader>(state_));
+        }
+        std::atomic<std::size_t> next{0};
+        std::vector<std::expected<void, std::string>> done(workers);
+        pool.submit(workers,
+                    [&](std::size_t worker) {
+                        auto& reader = worker == 0 ? *this : *others_[worker - 1];
+                        for (std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                             i < count && done[worker].has_value();
+                             i = next.fetch_add(1, std::memory_order_relaxed)) {
+                            done[worker] = run(reader, i);
+                        }
+                        if (worker != 0) {
+                            reader.reader_ = nullptr;
+                        }
+                    })
+            .wait();
+        for (auto& each : done) {
+            if (!each.has_value()) {
+                return each;
+            }
+        }
+        return {};
+    }
+
+    template <typename Scan>
+    auto filter_scan(const ibex::runtime::Selection* candidates,
+                     const ibex::runtime::SourceUnit* unit,
+                     const ibex::runtime::ExecutionContext& exec, const Scan& scan)
+        -> std::expected<std::optional<ibex::runtime::Selection>, std::string> {
+        auto pieces = pieces_of(unit);
+        if (candidates != nullptr) {
+            std::erase_if(pieces,
+                          [&](const auto& piece) { return within(*candidates, piece).empty(); });
+        }
+        std::vector<std::optional<ibex::runtime::Selection>> parts(pieces.size());
+        auto done = for_pieces(
+            pieces, exec,
+            [&](ParquetLazySourceReader& reader, std::size_t i,
+                const ibex::runtime::SourceUnit* part) -> std::expected<void, std::string> {
+                std::optional<ibex::runtime::Selection> local;
+                if (candidates != nullptr) {
+                    local = local_rows(*candidates, pieces[i]);
+                }
+                auto rows = scan(reader, local.has_value() ? &*local : nullptr, part);
+                if (!rows.has_value()) {
+                    return std::unexpected(std::move(rows.error()));
+                }
+                parts[i] = std::move(*rows);
+                return {};
+            });
+        if (!done.has_value()) {
+            return std::unexpected(std::move(done.error()));
+        }
+        return joined_rows(pieces, parts);
+    }
+
+    /// The rows of all pieces by their numbers in the table, if every piece answered.
+    [[nodiscard]] auto joined_rows(const std::vector<ParquetDatasetPiece>& pieces,
+                                   std::vector<std::optional<ibex::runtime::Selection>>& parts)
+        const -> std::optional<ibex::runtime::Selection> {
+        std::size_t total = 0;
+        for (const auto& part : parts) {
+            if (!part.has_value()) {
+                return std::nullopt;
+            }
+            total += part->size();
+        }
+        ibex::runtime::Selection out;
+        if (parts.size() == 1) {
+            out = std::move(*parts.front());
+        } else {
+            out.resize(total);
+        }
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const std::size_t start = state_->files()[pieces[i].file].start;
+            if (parts.size() == 1) {
+                if (start != 0) {
+                    std::ranges::for_each(out, [&](std::size_t& row) { row += start; });
+                }
+                break;
+            }
+            for (const std::size_t row : *parts[i]) {
+                out[at++] = row + start;
+            }
+        }
+        return out;
+    }
+
+    /// The keys of all pieces, or none if a piece did not give them.
+    static void join_values(const std::vector<std::optional<ibex::runtime::Selection>>& parts,
+                            std::vector<ibex::Column<std::int64_t>>& values,
+                            ibex::Column<std::int64_t>& out) {
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (!parts[i].has_value() || parts[i]->size() != values[i].size()) {
+                return;
+            }
+            total += values[i].size();
+        }
+        if (parts.size() == 1) {
+            out = std::move(values.front());
+            return;
+        }
+        out.resize_for_overwrite(total);
+        std::size_t at = 0;
+        for (const auto& part : values) {
+            for (std::size_t row = 0; row < part.size(); ++row) {
+                out.data()[at++] = part[row];
+            }
+        }
+    }
+
+    std::shared_ptr<ParquetDatasetState> state_;
+    std::unique_ptr<ParquetLazySourceReader> reader_;
+    std::size_t file_ = 0;
+    std::vector<std::unique_ptr<ParquetDatasetReader>> others_;
+};
+
+/// Open file `path` of a folder for its footer only.
+inline auto open_dataset_file(const std::string& path) -> ParquetDatasetFile {
+    auto input = open_parquet_input(path);
+    ParquetDatasetFile file{.path = path,
+                            .footer = nullptr,
+                            .version = local_file_version(*input),
+                            .bytes = ParquetDatasetState::input_size(*input)};
+    if (file.version.has_value()) {
+        file.footer = lookup_parsed_footer(path, *file.version);
+    }
+    if (file.footer == nullptr) {
+        std::unique_ptr<parquet::arrow::FileReader> reader;
+        file.footer = parse_parquet_footer(path, input, file.version, reader);
+    }
+    file.rows = static_cast<std::size_t>(file.footer->metadata->num_rows());
+    return file;
+}
+
+/// What a column of `schema_table_from_arrow` is called in a message.
+inline auto dataset_type_name(const ibex::runtime::ColumnValue& column) -> std::string {
+    return std::visit(
+        []<typename T>(const T& values) -> std::string {
+            if constexpr (std::is_same_v<T, ibex::Column<std::int64_t>>) {
+                return "Int64";
+            } else if constexpr (std::is_same_v<T, ibex::Column<double>>) {
+                return "Float64";
+            } else if constexpr (std::is_same_v<T, ibex::Column<bool>>) {
+                return "Bool";
+            } else if constexpr (std::is_same_v<T, ibex::Column<ibex::Date>>) {
+                return "Date";
+            } else if constexpr (std::is_same_v<T, ibex::Column<ibex::Timestamp>>) {
+                const auto& zone = values.meta().zone;
+                return zone.has_value() ? "Timestamp in " + ibex::zone_name(*zone) : "Timestamp";
+            } else if constexpr (std::is_same_v<T, ibex::Column<std::string>> ||
+                                 std::is_same_v<T, ibex::Column<ibex::Categorical>>) {
+                return "String";
+            } else {
+                return "Decimal";
+            }
+        },
+        column);
+}
+
+/// Check that `files` have the same columns, in any order, and give each column one
+/// type in Ibex: a text column that is Categorical in some files only is String.
+inline void unify_dataset_schemas(std::vector<ParquetDatasetFile>& files) {
+    const auto& first = files.front();
+    const auto expected = schema_table_from_arrow(*first.footer->schema);
+    std::set<std::string> plain;  // text columns that some file does not have a dictionary for
+    for (const auto& file : files) {
+        const auto schema = schema_table_from_arrow(*file.footer->schema);
+        for (const auto& column : expected.columns) {
+            const auto* found = schema.find_entry(column.name);
+            if (found == nullptr) {
+                throw std::runtime_error("parquet::read: '" + file.path + "' has no column '" +
+                                         column.name + "', which '" + first.path + "' has");
+            }
+            const auto* stamps = std::get_if<ibex::Column<ibex::Timestamp>>(column.column.get());
+            const auto name = dataset_type_name(*column.column);
+            const auto found_name = dataset_type_name(*found->column);
+            const auto& type = first.footer->schema->field(first.footer->indices->at(column.name));
+            const auto& found_type =
+                file.footer->schema->field(file.footer->indices->at(column.name));
+            const bool same =
+                name == found_name &&
+                (name != "Decimal" || type->type()->Equals(*found_type->type())) &&
+                (stamps == nullptr ||
+                 stamps->meta().zone ==
+                     std::get<ibex::Column<ibex::Timestamp>>(*found->column).meta().zone);
+            if (!same) {
+                const auto describe = [](const std::string& shown, const auto& field) {
+                    return shown == "Decimal" ? field->type()->ToString() : shown;
+                };
+                throw std::runtime_error("parquet::read: column '" + column.name + "' is " +
+                                         describe(found_name, found_type) + " in '" + file.path +
+                                         "' but " + describe(name, type) + " in '" + first.path +
+                                         "'");
+            }
+            // An empty file has no dictionaries, and no text to keep.
+            if (file.rows > 0 &&
+                std::holds_alternative<ibex::Column<std::string>>(*found->column)) {
+                plain.insert(column.name);
+            }
+        }
+        for (const auto& column : schema.columns) {
+            if (expected.find_entry(column.name) == nullptr) {
+                throw std::runtime_error("parquet::read: '" + first.path + "' has no column '" +
+                                         column.name + "', which '" + file.path + "' has");
+            }
+        }
+    }
+    for (auto& file : files) {
+        const auto& schema = *file.footer->schema;
+        std::vector<std::shared_ptr<arrow::Field>> fields = schema.fields();
+        bool changed = false;
+        for (auto& field : fields) {
+            if (field->type()->id() == arrow::Type::DICTIONARY && plain.contains(field->name())) {
+                field = field->WithType(
+                    static_cast<const arrow::DictionaryType&>(*field->type()).value_type());
+                changed = true;
+            }
+        }
+        if (!changed) {
+            continue;
+        }
+        auto footer = std::make_shared<ParsedParquetFooter>(*file.footer);
+        footer->schema = arrow::schema(std::move(fields), schema.metadata());
+        std::erase_if(footer->dictionary_columns, [&](int leaf) {
+            return plain.contains(footer->metadata->schema()->Column(leaf)->path()->ToDotString());
+        });
+        file.footer = std::move(footer);
+    }
+}
+
+/// What the footers of all `files` together say about each column.
+inline auto dataset_column_stats(const std::vector<ParquetDatasetFile>& files)
+    -> ibex::runtime::SourceColumnStats {
+    ibex::runtime::SourceColumnStats out;
+    bool first = true;
+    for (const auto& file : files) {
+        if (file.rows == 0) {
+            continue;
+        }
+        if (std::exchange(first, false)) {
+            out = file.footer->stats;
+            continue;
+        }
+        for (auto& [name, all] : out) {
+            const auto found = file.footer->stats.find(name);
+            if (found == file.footer->stats.end()) {
+                all = {};
+                continue;
+            }
+            const auto& stats = found->second;
+            const bool ranges = all.min.has_value() && all.max.has_value() &&
+                                stats.min.has_value() && stats.max.has_value();
+            all.min = ranges ? std::optional{std::min(*all.min, *stats.min)} : std::nullopt;
+            all.max = ranges ? std::optional{std::max(*all.max, *stats.max)} : std::nullopt;
+            all.null_count = all.null_count.has_value() && stats.null_count.has_value()
+                                 ? std::optional{*all.null_count + *stats.null_count}
+                                 : std::nullopt;
+        }
+    }
+    return out;
+}
+
+/// Open the files of a folder or a pattern (`ibex::parquet_dataset`) for deferred
+/// reading, as one table. Reads every footer: the row counts number the rows.
+inline auto read_parquet_dataset(std::string_view path) -> ibex::runtime::LazyTablePtr {
+    auto listed = ibex::parquet_dataset::list_dataset(path);
+    if (!listed.has_value()) {
+        throw std::runtime_error("parquet::read: " + listed.error());
+    }
+    const auto& paths = listed->files;
+    std::vector<ParquetDatasetFile> files(paths.size());
+    // Opening a file is a few small reads, so only many files pay for a fan-out.
+    constexpr std::size_t kFilesPerWorker = 8;
+    auto& pool = ibex::runtime::process_worker_pool();
+    const std::size_t workers = std::min(pool.size(), paths.size() / kFilesPerWorker);
+    if (workers < 2 || ibex::runtime::on_worker_pool_thread()) {
+        std::ranges::transform(paths, files.begin(), open_dataset_file);
+    } else {
+        std::atomic<std::size_t> next{0};
+        pool.submit(workers,
+                    [&](std::size_t) {
+                        for (std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                             i < paths.size(); i = next.fetch_add(1, std::memory_order_relaxed)) {
+                            files[i] = open_dataset_file(paths[i]);
+                        }
+                    })
+            .wait();
+    }
+    unify_dataset_schemas(files);
+    // The first file with rows knows which text columns are Categorical.
+    const auto shown = std::ranges::find_if(files, [](const auto& file) { return file.rows > 0; });
+    auto schema =
+        schema_table_from_arrow(*(shown == files.end() ? files.front() : *shown).footer->schema);
+    auto stats = dataset_column_stats(files);
+    auto state = std::make_shared<ParquetDatasetState>(std::move(files));
+    const std::size_t rows = state->rows();
+    return std::make_shared<ibex::runtime::LazyTable>(
+        std::move(schema), rows,
+        [state =
+             std::move(state)]() -> std::expected<ibex::runtime::LazySourceReaderPtr, std::string> {
+            return std::make_unique<ParquetDatasetReader>(state);
+        },
+        std::move(stats));
+}
+
+}  // namespace
+
 /// Open `path` for deferred reading: take its schema and row count from the
 /// footer, and hand back a handle that decodes individual columns on demand.
 ///
 /// This is what gives `let t = parquet::read(p)` projection pushdown. Binding
 /// touches metadata only; a query that references 4 of 16 columns decodes 4.
+/// A folder or a pattern opens all of its files (`read_parquet_dataset`).
 inline auto read_parquet_lazy(std::string_view path) -> ibex::runtime::LazyTablePtr {
+    if (ibex::parquet_dataset::is_dataset(path)) {
+        return read_parquet_dataset(path);
+    }
     std::string path_string{path};
     auto input = open_parquet_input(path);
     const auto version = local_file_version(*input);
@@ -5404,45 +6423,11 @@ inline auto read_parquet_lazy(std::string_view path) -> ibex::runtime::LazyTable
             std::move(input), footer->metadata, std::move(first_reader), path_string,
             footer->dictionary_columns);
     } else {
-        // This reader exists only long enough to bind immutable metadata.
-        // Decode work receives fresh readers from the factory below.
-        auto metadata_reader = make_parquet_reader(input, path_string);
-
-        std::shared_ptr<arrow::Schema> arrow_schema;
-        auto st = metadata_reader->GetSchema(&arrow_schema);
-        if (!st.ok()) {
-            throw std::runtime_error("parquet::read: failed to read schema: " + path_string + " (" +
-                                     st.ToString() + ")");
-        }
-        auto parquet_metadata = metadata_reader->parquet_reader()->metadata();
-
-        // Column name -> field index, so a demand expressed in names can be
-        // turned into the indices Arrow's selective read wants.
-        auto indices = std::make_shared<const std::map<std::string, int>>([&arrow_schema] {
-            std::map<std::string, int> result;
-            for (int i = 0; i < arrow_schema->num_fields(); ++i) {
-                result.emplace(arrow_schema->field(i)->name(), i);
-            }
-            return result;
-        }());
-
+        std::unique_ptr<parquet::arrow::FileReader> metadata_reader;
+        footer = parse_parquet_footer(path_string, input, version, metadata_reader);
         factory_state = std::make_shared<ParquetLazyReaderFactoryState>(
-            input, parquet_metadata, std::move(metadata_reader), path_string);
-        auto parsed = std::make_shared<ParsedParquetFooter>(ParsedParquetFooter{
-            .version = version.value_or(LocalFileVersion{}),
-            .metadata = parquet_metadata,
-            .schema = arrow_schema,
-            .indices = std::move(indices),
-            .dictionary_columns = factory_state->dictionary_columns(),
-            .stats = read_column_stats(*parquet_metadata, *arrow_schema),
-            .ordering = parquet_file_ordering(*parquet_metadata, *arrow_schema)});
-        if (version.has_value()) {
-            const auto after = local_file_version(*factory_state->input());
-            if (after.has_value() && parsed_footer_cache_entry(*version, *after)) {
-                store_parsed_footer(path_string, parsed);
-            }
-        }
-        footer = std::move(parsed);
+            input, footer->metadata, std::move(metadata_reader), path_string,
+            footer->dictionary_columns);
     }
 
     const auto rows = static_cast<std::size_t>(footer->metadata->num_rows());
@@ -5471,6 +6456,13 @@ namespace ibex::ext::parquet {
 
 inline auto read(std::string_view path) -> ibex::runtime::Table {
     std::string path_string{path};
+    if (ibex::parquet_dataset::is_dataset(path)) {
+        auto table = read_parquet_dataset(path)->materialize(ibex::runtime::ExecutionContext{});
+        if (!table.has_value()) {
+            throw std::runtime_error(table.error());
+        }
+        return std::move(*table);
+    }
     auto input = open_parquet_input(path);
 
     auto reader = make_parquet_reader(std::move(input), path_string);
@@ -5499,6 +6491,41 @@ inline auto read(std::string_view path) -> ibex::runtime::Table {
 
 }  // namespace ibex::ext::parquet
 
+/// Streams a folder of files, a unit at a time.
+class ChunkedParquetDatasetOperator final : public ibex::runtime::Operator {
+   public:
+    explicit ChunkedParquetDatasetOperator(ibex::runtime::LazyTablePtr table)
+        : table_(std::move(table)), units_(table_->scan_units()) {
+        for (const auto& column : table_->schema().columns) {
+            names_.insert(column.name);
+        }
+    }
+
+    [[nodiscard]] auto next()
+        -> std::expected<std::optional<ibex::runtime::Chunk>, std::string> override {
+        if (next_unit_ == units_.size()) {
+            return std::optional<ibex::runtime::Chunk>{};
+        }
+        auto table = table_->project_where_unit(names_, {}, units_[next_unit_++],
+                                                ibex::runtime::ExecutionContext{});
+        if (!table.has_value()) {
+            return std::unexpected(std::move(table.error()));
+        }
+        ibex::runtime::Chunk chunk;
+        chunk.columns = std::move(table->columns);
+        if (chunk.columns.empty()) {
+            chunk.logical_rows = table->logical_rows;
+        }
+        return std::optional{std::move(chunk)};
+    }
+
+   private:
+    ibex::runtime::LazyTablePtr table_;
+    std::vector<ibex::runtime::SourceUnit> units_;
+    std::set<std::string> names_;
+    std::size_t next_unit_ = 0;
+};
+
 /// Row-group streaming source for `parquet::read`, registered via
 /// `ExternRegistry::register_chunked_table` alongside the whole-file
 /// `parquet::read()` above. Each row group is decoded directly into an Ibex
@@ -5512,6 +6539,9 @@ class ChunkedParquetSourceOperator final : public ibex::runtime::Operator {
    public:
     static auto create(std::string path) -> std::expected<ibex::runtime::OperatorPtr, std::string> {
         try {
+            if (ibex::parquet_dataset::is_dataset(path)) {
+                return std::make_unique<ChunkedParquetDatasetOperator>(read_parquet_dataset(path));
+            }
             auto op =
                 std::unique_ptr<ChunkedParquetSourceOperator>(new ChunkedParquetSourceOperator());
             op->init(std::move(path));

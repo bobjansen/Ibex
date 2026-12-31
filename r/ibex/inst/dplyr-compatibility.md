@@ -311,8 +311,10 @@ By default, `fallback = "r"`, the verbs `mutate()`, `transmute()`, `filter()` an
 `summarise()` run an expression that is not native in dplyr, on the columns it reads,
 and put the result back in the Ibex table. dplyr evaluates it, so groups, recycling and random numbers
 are those of dplyr. The other fields of a `mutate()` and the other predicates of a
-`filter()` stay native; a `summarise()` goes to dplyr as a whole. A message names
-each expression that R runs, once per session.
+`filter()` stay native, and so do those of a `summarise()`: Ibex and R each compute
+their fields, and the groups are matched. A field goes to R with the earlier fields that
+it reads, and a `summarise()` goes to dplyr as a whole if a name is used twice or a key is
+overwritten. A message names each expression that R runs, once per session.
 
 dplyr runs the whole verb on the whole table, and the result goes back to Ibex, if
 the verb is not native, as with `group_modify()`; if a new column does not fit in

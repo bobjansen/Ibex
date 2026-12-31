@@ -292,13 +292,22 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #' plan runs, it reads the columns the plan uses, and skips rows a filter rules
 #' out where it can. Timestamps keep the time zone the file names.
 #'
+#' A folder is read as one table, with its subfolders, and so is a pattern: `*` stands
+#' for any text in one name, `?` for one character and `**` for any folders. The
+#' rows come in the order of the sorted paths. All files must have the same columns,
+#' in any order. A folder called `year=2026` gives every row in it the value 2026 in
+#' the column `year`, and `filter(year == 2026)` then reads only that folder. Such
+#' columns hold whole numbers or dates if all their values are, and otherwise text,
+#' which collects as a factor.
+#'
 #' `ibex_read_csv()` reads the whole file at once, and its rows stay in Ibex. Numbers
 #' are recognised; dates and timestamps need `col_types`, or they are read as
 #' text. A timestamp looks like `2026-01-05 09:30:00`. A CSV file cannot say which
 #' time zone such times are in, so name it with `tz` if it is not UTC. A timestamp
 #' that ends in `Z` or an offset such as `+01:00` needs no such help.
 #'
-#' @param path A local path.
+#' @param path A local path. For `ibex_read_parquet()` also a folder or a pattern,
+#'   such as `"trades/"` or `"trades/year=2026/*.parquet"`.
 #' @param delim The character between fields.
 #' @param col_names Whether the first row holds the column names. Without them
 #'   the columns are called `col1`, `col2` and so on.
@@ -322,7 +331,7 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #' @export
 ibex_read_parquet <- function(path, session = ibex_default_session(), name = NULL,
                               fallback = c("r", "warn", "error", "collect")) {
-    file <- ibex_file_path(path)
+    file <- ibex_file_path(path, several = TRUE)
     # Declaring the extern is also the activation boundary for the R host: its
     # session loader finds parquet.so in default_plugin_paths() and registers it
     # once. Repeating the declaration in a session is harmless.
@@ -379,12 +388,20 @@ ibex_csv_schema <- function(col_types, tz) {
     paste(c(if (!is.null(columns)) paste0(columns, ":", col_types) else col_types), collapse = ",")
 }
 
-# `path` as Ibex can open it later, also after setwd().
-ibex_file_path <- function(path) {
+# `path` as Ibex can open it later, also after setwd(). With `several`, it may also be a
+# folder or a pattern.
+ibex_file_path <- function(path, several = FALSE) {
     if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
         rlang::abort("`path` must be one non-empty, non-missing character string.")
     }
     if (grepl("^[A-Za-z][A-Za-z0-9+.-]+://", path)) return(path)
+    if (several && (dir.exists(path) || (!file.exists(path) && grepl("[*?]", path)))) {
+        # Not normalizePath(): a link called year=2026 must keep its name.
+        path <- path.expand(path)
+        if (.Platform$OS.type == "windows") path <- chartr("\\", "/", path)
+        if (!grepl("^([A-Za-z]:)?/", path)) path <- paste0(sub("/$", "", getwd()), "/", path)
+        return(enc2utf8(path))
+    }
     if (!file.exists(path)) rlang::abort(paste0("`path` does not exist: ", path))
     enc2utf8(normalizePath(path, winslash = "/"))
 }

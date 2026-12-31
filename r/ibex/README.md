@@ -172,6 +172,18 @@ between each copies the data once more. So keep one pipeline from the file to
 the result, and `collect()` only at the end. Use `compute()` for a table that
 several pipelines share; its rows stay in Ibex.
 
+`ibex_read_parquet()` also takes a folder, or a pattern such as
+`"trades/*/part-*.parquet"`, and reads its files as one table. Folders called
+`year=2025`, `year=2026` and so on give a column `year`, and a filter on it reads only
+the folders it needs:
+
+```r
+ibex_read_parquet("trades/") |>
+  filter(year == 2026, price > 10) |>
+  count(symbol) |>
+  collect()
+```
+
 `ibex_read_csv()` reads the whole file, but the rows stay in Ibex. It
 recognises numbers; dates and timestamps need `col_types`, or they are read as text. Text
 that serves as a key groups faster as `"cat"`:

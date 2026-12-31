@@ -23,7 +23,7 @@ ibex_read_csv(
 )
 }
 \arguments{
-\item{path}{A local path.}
+\item{path}{A local path. For \code{ibex_read_parquet()} also a folder or a pattern, such as \code{"trades/"} or \code{"trades/year=2026/*.parquet"}.}
 \item{delim}{The character between fields.}
 \item{col_names}{Whether the first row holds the column names. Without them the columns are called \code{col1}, \code{col2} and so on.}
 \item{col_types}{A character vector of column types: \code{"int"}, \code{"double"}, \code{"str"}, \code{"cat"} (text that collects as a factor and groups faster), \code{"date"}, \code{"timestamp"} or \code{"decimal(p,s)"}. With names, each is the type of the column of that name. Without, they go by position. Other columns are inferred.}
@@ -45,6 +45,14 @@ to the plan, and only the result of \code{collect()} becomes an R object.
 plan runs, it reads the columns the plan uses, and skips rows a filter rules out
 where it can. Timestamps keep the time zone the file names.
 
+A folder is read as one table, with its subfolders, and so is a pattern: \code{*}
+stands for any text in one name, \code{?} for one character and \code{**} for any
+folders. The rows come in the order of the sorted paths. All files must have the
+same columns, in any order. A folder called \code{year=2026} gives every row in it
+the value 2026 in the column \code{year}, and \code{filter(year == 2026)} then reads
+only that folder. Such columns hold whole numbers or dates if all their values are,
+and otherwise text, which collects as a factor.
+
 \code{ibex_read_csv()} reads the whole file at once, and its rows stay in Ibex. Numbers
 are recognised; dates and timestamps need \code{col_types}, or they are read as
 text. A timestamp looks like \code{2026-01-05 09:30:00}. A CSV file cannot say
@@ -59,6 +67,12 @@ library(dplyr)
 ibex_read_parquet("trades.parquet") |>
   filter(price > 10) |>
   summarise(volume = sum(volume), .by = symbol) |>
+  collect()
+
+# Reads only the folder trades/year=2026/.
+ibex_read_parquet("trades/") |>
+  filter(year == 2026) |>
+  count(symbol) |>
   collect()
 
 ibex_read_csv("trades.csv", col_types = c(symbol = "cat", date = "date")) |>

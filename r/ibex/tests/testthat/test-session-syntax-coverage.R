@@ -181,6 +181,41 @@ test_that("ibex_read_parquet() finds its file after setwd()", {
     expect_error(ibex_read_parquet("a.parquet", session = session), "`path` does not exist: a.parquet", fixed = TRUE)
 })
 
+test_that("ibex_read_parquet() reads a folder and a pattern as one table", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("parquet", .Platform$dynlib.ext)))),
+                "Parquet plugin not on the plugin path")
+    dir <- tempfile()
+    for (year in 2024:2026) for (place in c("a%20b", "c")) {
+        dir.create(file.path(dir, "trades", paste0("year=", year), paste0("place=", place)), recursive = TRUE)
+    }
+    old <- setwd(dir)
+    on.exit({setwd(old); unlink(dir, recursive = TRUE)})
+    session <- create_session(plugin_paths = paths)
+    session_eval(session, 'import "parquet";')
+    x <- 0
+    for (year in 2024:2026) for (place in c("a%20b", "c")) {
+        x <- x + 1
+        session_eval(session, sprintf(
+            'parquet::write(Table { x = [%d.0, %d.5] }, "trades/year=%d/place=%s/0.parquet");', x, x, year, place
+        ))
+    }
+    whole <- tibble::tibble(x = rep(1:6, each = 2) + c(0, 0.5), year = rep(c(2024, 2025, 2026), each = 4),
+                            place = factor(rep(rep(c("a b", "c"), each = 2), 3)))
+    all <- ibex_read_parquet("trades", session = session, fallback = "error")
+    some <- ibex_read_parquet("trades/year=202?/place=c/*.parquet", session = session, fallback = "error")
+    # The other years are not read.
+    unlink("trades/year=2024", recursive = TRUE)
+    setwd(old)
+    late <- dplyr::filter(all, year > 2024)
+    expect_equal(dplyr::collect(late), whole[whole$year > 2024, ])
+    expect_equal(dplyr::collect(dplyr::summarise(late, x = sum(x), .by = c(year, place))),
+                 dplyr::summarise(whole[whole$year > 2024, ], x = sum(x), .by = c(year, place)))
+    expect_equal(dplyr::collect(dplyr::filter(some, year == 2026))$x, c(6, 6.5))
+    expect_error(ibex_read_parquet(file.path(dir, "trades", "*.csv"), session = session), "no Parquet files in")
+    expect_error(ibex_read_parquet(file.path(dir, "nothing"), session = session), "`path` does not exist")
+})
+
 test_that("ibex_read_parquet() knows from the footer which columns have missing values", {
     paths <- default_plugin_paths()
     skip_if_not(any(file.exists(file.path(paths, paste0("parquet", .Platform$dynlib.ext)))),

@@ -392,6 +392,31 @@ TEST_CASE("Parse rejects required parameter after defaulted parameter") {
             std::string::npos);
 }
 
+TEST_CASE("Parse takes `by` as the name of an argument of an extern function") {
+    auto result = parse(R"(
+extern fn save(df: DataFrame, by: Series<String> = [], path: String = "") -> Int from "x.hpp";
+save(t[select { n = count() }, by year], by = ["year"]);
+)");
+    REQUIRE(result.has_value());
+    const auto& decl = std::get<ExternDecl>(result->statements.at(0));
+    CHECK(decl.params.at(1).name == "by");
+    const auto& call = std::get<CallExpr>(std::get<ExprStmt>(result->statements.at(1)).expr->node);
+    REQUIRE(call.named_args.size() == 1);
+    CHECK(call.named_args.front().name == "by");
+    // A function of Ibex could not use the name, and it is still a clause elsewhere.
+    CHECK_FALSE(parse("fn f(by: Int) -> Int { 1 }").has_value());
+    CHECK_FALSE(parse("f(by);").has_value());
+    CHECK_FALSE(parse("let by = 1;").has_value());
+    // A built-in function would ignore it, and the result would not be grouped.
+    for (const std::string begin : {"sum(x", "count(", "lag(x, 1", "rolling_mean(x, 3", "abs(x",
+                                    "cumsum(x", "quantile(x, 0.5", "rand_normal(0.0, 1.0"}) {
+        const std::string comma = begin.ends_with('(') ? "" : ", ";
+        const auto grouped = parse("t[select { y = " + begin + comma + "by = g) }];");
+        REQUIRE_FALSE(grouped.has_value());
+        CHECK(grouped.error().message.find("has no argument 'by'") != std::string::npos);
+    }
+}
+
 TEST_CASE("Parse rejects positional arguments after named arguments") {
     auto result = parse(R"(f(x = 1, 2);)");
     REQUIRE_FALSE(result.has_value());

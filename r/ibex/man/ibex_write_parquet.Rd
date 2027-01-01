@@ -3,13 +3,24 @@
 \alias{ibex_write_csv}
 \title{Write a Table to a Parquet or CSV File}
 \usage{
-ibex_write_parquet(x, path, compression = c("zstd", "snappy", "uncompressed"))
+ibex_write_parquet(
+  x,
+  path,
+  by = NULL,
+  existing = c("error", "replace"),
+  compression = c("zstd", "snappy", "uncompressed")
+)
 
 ibex_write_csv(x, path)
 }
 \arguments{
 \item{x}{An \code{ibex_tbl}, or a data frame. Groups are not written.}
-\item{path}{The path of the local file to write.}
+\item{path}{The path of the local file to write, or with \code{by} of the folder.}
+\item{by}{The names of columns to divide the rows by, from the outer folder in.}
+\item{existing}{With \code{by}, what to do if the folder has files in it already. By
+default that is an error. \code{"replace"} puts the new files in place of those in the
+same folders, and leaves the other folders as they are: to write one year again,
+write only that year.}
 \item{compression}{\code{"zstd"}, \code{"snappy"} or \code{"uncompressed"}.}
 }
 \value{
@@ -28,6 +39,15 @@ A Parquet file keeps all types, and factors as text with a dictionary.
 
 Folders that do not exist yet are made, and a file that does is replaced. A Parquet
 file may be replaced by a query that reads it.
+
+With \code{by}, \code{ibex_write_parquet()} divides the rows over folders.
+\code{by = "year"} makes the folders \code{year=2025}, \code{year=2026} and so on below
+\code{path}, with the rows of each year. \code{ibex_read_parquet(path)} gives the whole
+table back, with \code{year} as its last column, and a filter on \code{year} then reads
+only the folders it needs. The columns can hold whole numbers (integers, not doubles),
+dates or text. Text that looks like a number, such as \code{"01"}, is read back as one.
+All files are complete before any is put in place, so an error leaves the folder as it
+was.
 }
 \examples{
 \dontrun{
@@ -36,5 +56,9 @@ library(dplyr)
 ibex_read_csv("trades.csv.gz") |>
   filter(price > 10) |>
   ibex_write_parquet("trades.parquet")
+
+# One folder for each year
+ibex_read_parquet("trades.parquet") |>
+  ibex_write_parquet("trades", by = "year")
 }
 }

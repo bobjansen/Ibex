@@ -200,6 +200,22 @@ such as `+01:00`. If they are local times, name the zone with `tz`:
 ibex_read_csv("trades.csv", col_types = c(time = "timestamp"), tz = "America/New_York")
 ```
 
+A CSV file compressed with gzip, such as `trades.csv.gz`, is read as it is.
+
+## Writing files
+
+`ibex_write_parquet()` and `ibex_write_csv()` take the place of `collect()`. Ibex
+runs the query and writes the result, which never passes through R:
+
+```r
+ibex_read_csv("trades.csv.gz", col_types = c(symbol = "cat", time = "timestamp")) |>
+  filter(price > 10) |>
+  ibex_write_parquet("trades.parquet")
+```
+
+Use Parquet to read a table again later: it keeps the types and is smaller and faster.
+In a CSV file missing values are empty fields, and times are in UTC.
+
 ## Group, don't loop
 
 Each query costs a few milliseconds to plan, however small its table. A loop over

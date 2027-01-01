@@ -58,7 +58,7 @@ are recognised; dates and timestamps need \code{col_types}, or they are read as
 text. A timestamp looks like \code{2026-01-05 09:30:00}. A CSV file cannot say
 which time zone such times are in, so name it with \code{tz} if it is not UTC. A
 timestamp that ends in \code{Z} or an offset such as \code{+01:00} needs no such
-help.
+help. A file compressed with gzip, such as \code{trades.csv.gz}, is read as it is.
 }
 \examples{
 \dontrun{

@@ -589,6 +589,9 @@ ibex_read_parquet("trades.parquet") |>
   collect()
 ```
 
+`ibex_write_parquet("totals.parquet")` in place of `collect()` writes the result to a
+file without bringing it into R.
+
 `ibex_tbl()` does the same for a data frame. A function of your own runs in Ibex if
 its body is a formula Ibex can run, such as `function(x) (x - mean(x)) / sd(x)`. What
 Ibex cannot run, R runs, and the pipeline goes on in Ibex; `fallback = "error"` stops
@@ -1018,7 +1021,7 @@ hosts that use dynamic plugins.
 
 | Backend | Functions | Format |
 |--------|-----------|--------|
-| `csv`  | `csv::read`, `csv::write` | RFC 4180 CSV with type inference |
+| `csv`  | `csv::read`, `csv::write` | RFC 4180 CSV with type inference; reads `.csv.gz` too |
 | `json` | `json::read`, `json::write` | JSON array-of-objects, JSON-Lines, single object |
 | `parquet` | `parquet::read`, `parquet::write` | Apache Parquet, including folders of files, HTTPS and `s3://` reads |
 | `adbc` | `adbc::read`, `adbc::connect`, `adbc::query`, `adbc::execute`, `adbc::write`, `adbc::tables`, `adbc::table_schema`, `adbc::begin`, `adbc::commit`, `adbc::rollback`, `adbc::close` | Optional ADBC/Arrow driver-manager plugin: read, write and run SQL, in transactions; list tables and columns |

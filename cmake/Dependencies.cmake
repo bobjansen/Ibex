@@ -80,6 +80,23 @@ set_target_properties(re2 PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY
 ibex_silence_external_target(re2)
 install(FILES "${ibex_re2_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/ibex RENAME RE2-LICENSE)
 
+# libdeflate — reads gzip files (MIT). Its objects go into the runtime library, as
+# those of RE2 do, so that compiled scripts, plugins and R need no further library.
+FetchContent_Declare(ibex_libdeflate
+    URL https://github.com/ebiggers/libdeflate/releases/download/v1.27/libdeflate-1.27.tar.gz
+    URL_HASH SHA256=fd87458fadf2cbac51d66762c81f41ed7c7a2bb42047f3c4e6cb74675bae9c72)
+set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_COMPRESSION_SUPPORT OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_ZLIB_SUPPORT OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(ibex_libdeflate)
+set_target_properties(libdeflate_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ibex_silence_external_target(libdeflate_static)
+install(FILES "${ibex_libdeflate_SOURCE_DIR}/COPYING"
+    DESTINATION share/licenses/ibex RENAME LIBDEFLATE-LICENSE)
+
 # robin-hood-hashing — fast open-addressing hash map (header-only)
 FetchContent_Declare(
     robin_hood

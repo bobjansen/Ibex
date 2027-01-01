@@ -1,6 +1,6 @@
 namespace csv {
 
-// Read a CSV file into a DataFrame.
+// Read a CSV file into a DataFrame. It may be compressed with gzip.
 // `nulls` lists field values read as null, each matched exactly; "<empty>"
 // stands for an empty field. The default `[]` keeps empty fields as strings.
 // `delimiter` defaults to ",".

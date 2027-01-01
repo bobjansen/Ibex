@@ -405,7 +405,7 @@
       <p>Typical workflow: <code>import "csv"</code> or <code>import "json"</code>, then call these directly.</p>
       <table class="function-table">
         <tbody>
-          <tr><td><code>csv::read(path)</code></td><td>Load a CSV file into a DataFrame.</td></tr>
+          <tr><td><code>csv::read(path)</code></td><td>Load a CSV file, or one compressed with gzip, into a DataFrame.</td></tr>
           <tr><td><code>csv::write(df, path)</code></td><td>Write a DataFrame as CSV and return row count.</td></tr>
           <tr><td><code>json::read(path)</code></td><td>Load JSON (array, object, or JSON-lines) into a DataFrame.</td></tr>
           <tr><td><code>json::write(df, path)</code></td><td>Write a DataFrame to JSON and return row count.</td></tr>

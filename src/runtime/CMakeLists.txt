@@ -8,6 +8,7 @@ add_library(ibex_runtime STATIC
     bound_plan.cpp
     paired_aggregate.cpp
     calendar.cpp
+    compression.cpp
     chunk_conversion.cpp
     decimal_aggregate.cpp
     distinct_chunked.cpp
@@ -22,6 +23,7 @@ add_library(ibex_runtime STATIC
     text_functions.cpp
     list_functions.cpp
     $<TARGET_OBJECTS:re2>
+    $<TARGET_OBJECTS:libdeflate_static>
     extern_call.cpp
     extern_registry.cpp
     filter.cpp
@@ -76,8 +78,9 @@ target_include_directories(ibex_runtime
 )
 
 # Standalone transpiled programs and plugins link libibex_runtime.a directly.
-# Including the RE2 objects keeps that archive self-contained.
-target_include_directories(ibex_runtime SYSTEM PRIVATE "${ibex_re2_SOURCE_DIR}")
+# Including the objects of RE2 and libdeflate keeps that archive self-contained.
+target_include_directories(ibex_runtime SYSTEM PRIVATE
+    "${ibex_re2_SOURCE_DIR}" "${ibex_libdeflate_SOURCE_DIR}")
 
 target_link_libraries(ibex_runtime
     PUBLIC

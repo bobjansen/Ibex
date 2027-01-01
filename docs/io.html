@@ -191,6 +191,10 @@
           <code>Int64</code>, <code>Float64</code>, or string/categorical
           columns, and returns a <code>DataFrame</code>.
         </p>
+        <p>
+          A file compressed with gzip needs nothing special:
+          <code>csv::read("trades.csv.gz")</code>.
+        </p>
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
 
 <span class="kw">let</span> trades = <span class="fn-name">csv::read</span>(<span class="str">"data/trades.csv"</span>);</code></pre>
@@ -426,7 +430,9 @@ python3 demo/kafka/ohlc_ws_client.py --port 8776</code></pre>
       <p>
         <code>csv::write</code> writes a header row plus all data rows and
         returns the number of data rows written. Nulls become empty fields and
-        strings are quoted according to RFC 4180.
+        strings are quoted according to RFC 4180. Large tables are written on
+        several cores. It does not compress, and a name that ends in
+        <code>.gz</code> is an error.
       </p>
 <pre><code><span class="kw">import</span> <span class="str">"csv"</span>;
 

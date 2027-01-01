@@ -12,6 +12,7 @@
 #include "csv.hpp"
 
 #include <ibex/core/time_zone.hpp>
+#include <ibex/runtime/dataset_paths.hpp>
 #include <ibex/runtime/extern_registry.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
@@ -106,7 +107,8 @@ auto csv_read_args(const ibex::runtime::ExternArgs& args)
 /// std::nullopt otherwise, so the caller falls back to the eager reader.
 auto try_make_chunked_csv_source(const CsvReadArgs& read)
     -> std::optional<std::expected<ibex::runtime::OperatorPtr, std::string>> {
-    if (!read.all_given || read.options.has_header || !read.no_nulls || !read.has_schema) {
+    if (!read.all_given || read.options.has_header || !read.no_nulls || !read.has_schema ||
+        ibex::dataset::is_dataset(read.path)) {
         return std::nullopt;
     }
     const auto& hint = read.options.schema;

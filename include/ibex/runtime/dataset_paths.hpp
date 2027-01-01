@@ -3,9 +3,9 @@
 
 #pragma once
 
-// The files of a folder or a pattern that `parquet::read` takes as one table, and
-// the columns that folders named `year=2026` give. Knows nothing about Parquet, so
-// it can be tested without a Parquet file.
+// The files of a folder or a pattern that `parquet::read` and `csv::read` take as one
+// table, and the columns that folders named `year=2026` give. Knows nothing about
+// what is in the files.
 
 #include <algorithm>
 #include <charconv>
@@ -15,6 +15,7 @@
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -22,7 +23,15 @@
 #include <variant>
 #include <vector>
 
-namespace ibex::parquet_dataset {
+namespace ibex::dataset {
+
+/// The files that a folder stands for.
+struct FileKind {
+    /// What they are called in a message.
+    std::string_view name;
+    /// How their names end, in lower case.
+    std::span<const std::string_view> endings;
+};
 
 /// A value from a folder name. Null is `std::monostate`; a date is in days since 1970.
 using FolderValue = std::variant<std::monostate, std::int64_t, std::chrono::sys_days, std::string>;
@@ -101,12 +110,15 @@ inline auto is_hidden(std::string_view name) -> bool {
     return name.starts_with('_') || name.starts_with('.');
 }
 
-inline auto is_parquet_name(std::string_view name) -> bool {
-    constexpr std::string_view kEnding = ".parquet";
-    return name.size() > kEnding.size() &&
-           std::ranges::equal(name.substr(name.size() - kEnding.size()), kEnding, {}, [](char c) {
-               return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-           });
+/// Whether `name` ends in one of `endings`, in upper or lower case.
+inline auto has_ending(std::string_view name, std::span<const std::string_view> endings) -> bool {
+    const auto lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    return std::ranges::any_of(endings, [&](std::string_view ending) {
+        return name.size() > ending.size() &&
+               std::ranges::equal(ending, name.substr(name.size() - ending.size()), {}, {}, lower);
+    });
 }
 
 /// `%20` and the like, as Hive and Spark write what a folder name cannot hold.
@@ -128,6 +140,8 @@ inline auto percent_decoded(std::string_view text) -> std::string {
     }
     return out;
 }
+
+inline constexpr std::string_view kNullFolder = "__HIVE_DEFAULT_PARTITION__";
 
 inline auto as_int(std::string_view text) -> std::optional<std::int64_t> {
     std::int64_t value = 0;
@@ -159,7 +173,9 @@ inline auto as_date(std::string_view text) -> std::optional<std::chrono::sys_day
 /// The files below a folder, or those that a pattern matches.
 class Lister {
    public:
-    /// All Parquet files below `folder`. `parents` are the folders it was reached
+    explicit Lister(std::span<const std::string_view> endings) : endings_(endings) {}
+
+    /// All files of the kind below `folder`. `parents` are the folders it was reached
     /// through, to end at a link that leads back to one of them.
     auto add_folder(const std::filesystem::path& folder,
                     std::vector<std::filesystem::path> parents = {}) -> bool {
@@ -180,7 +196,7 @@ class Lister {
             if (is_folder) {
                 return add_folder(path, parents);
             }
-            if (is_parquet_name(name)) {
+            if (has_ending(name, endings_)) {
                 files_.push_back(path);
             }
             return true;
@@ -216,7 +232,7 @@ class Lister {
                     return !is_folder || add_matches(path, pattern, at + 1);
                 }
                 // `*` says nothing about the kind of file, and `*.pq` does.
-                if (!is_folder && part.ends_with('*') && !is_parquet_name(name)) {
+                if (!is_folder && part.ends_with('*') && !has_ending(name, endings_)) {
                     return true;
                 }
                 return add_match(path, is_folder);
@@ -279,6 +295,7 @@ class Lister {
         return false;
     }
 
+    std::span<const std::string_view> endings_;
     std::vector<std::filesystem::path> files_;
     std::optional<std::string> error_;
 };
@@ -295,7 +312,7 @@ inline auto folder_names(const std::filesystem::path& file) -> std::vector<Folde
             continue;
         }
         const std::string_view value = std::string_view{text}.substr(equals + 1);
-        const bool is_null = value.empty() || value == "__HIVE_DEFAULT_PARTITION__";
+        const bool is_null = value.empty() || value == kNullFolder;
         out.emplace_back(percent_decoded(std::string_view{text}.substr(0, equals)),
                          is_null ? std::nullopt : std::optional{percent_decoded(value)});
     }
@@ -334,7 +351,7 @@ inline auto typed_column(std::string name, std::vector<std::optional<std::string
 /// Whether `path` names more than one file: a folder, or a pattern with `*` or `?`.
 /// A file that exists is itself, whatever its name, and so is anything with a scheme.
 inline auto is_dataset(std::string_view path) -> bool {
-    if (path.find("://") != std::string_view::npos) {
+    if (path.contains("://")) {
         return false;
     }
     std::error_code error;
@@ -346,8 +363,9 @@ inline auto is_dataset(std::string_view path) -> bool {
 /// The files that `path`, a folder or a pattern, stands for, and the columns that
 /// their folders give. Every `name=value` folder in the path counts, also one that
 /// the caller wrote out, so a narrower path has the same columns.
-inline auto list_dataset(std::string_view path) -> std::expected<Dataset, std::string> {
-    detail::Lister lister;
+inline auto list_dataset(std::string_view path, const FileKind& kind)
+    -> std::expected<Dataset, std::string> {
+    detail::Lister lister(kind.endings);
     const auto whole = detail::to_path(path);
     std::error_code error;
     if (std::filesystem::is_directory(whole, error)) {
@@ -373,7 +391,8 @@ inline auto list_dataset(std::string_view path) -> std::expected<Dataset, std::s
         return std::unexpected(std::move(files.error()));
     }
     if (files->empty()) {
-        return std::unexpected("no Parquet files in '" + std::string{path} + "'");
+        return std::unexpected("no " + std::string{kind.name} + " files in '" + std::string{path} +
+                               "'");
     }
 
     Dataset out;
@@ -408,4 +427,4 @@ inline auto list_dataset(std::string_view path) -> std::expected<Dataset, std::s
     return out;
 }
 
-}  // namespace ibex::parquet_dataset
+}  // namespace ibex::dataset

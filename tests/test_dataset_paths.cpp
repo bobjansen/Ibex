@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Bob Jansen
 
-// The files and folder columns of `parquet::read` on a folder or a pattern.
+// The files and folder columns of a folder or a pattern that is read as one table.
+
+#include <ibex/runtime/dataset_paths.hpp>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -20,12 +23,13 @@
 #include <variant>
 #include <vector>
 
-#include "../libs/parquet/dataset_paths.hpp"
-
 namespace {
 
-using namespace ibex::parquet_dataset;
+using namespace ibex::dataset;
 namespace fs = std::filesystem;
+
+constexpr std::array<std::string_view, 1> kEndings{".parquet"};
+constexpr FileKind kParquet{.name = "Parquet", .endings = kEndings};
 
 /// A folder with these (empty) files, removed at the end.
 class Tree {
@@ -55,7 +59,7 @@ class Tree {
     }
     /// The files that `path` stands for, below the root.
     [[nodiscard]] auto files(std::string_view path) const -> std::vector<std::string> {
-        const auto found = list_dataset(at(path));
+        const auto found = list_dataset(at(path), kParquet);
         if (!found.has_value()) {
             return {"error: " + found.error()};
         }
@@ -66,7 +70,7 @@ class Tree {
         return out;
     }
     [[nodiscard]] auto error(std::string_view path) const -> std::string {
-        const auto found = list_dataset(at(path));
+        const auto found = list_dataset(at(path), kParquet);
         return found.has_value() ? "" : found.error();
     }
 
@@ -102,7 +106,7 @@ TEST_CASE("parquet dataset: a folder is read with its subfolders, in order", "[p
     CHECK(tree.files("**") == all);
     CHECK(tree.files("**/*") == all);
     CHECK(tree.files("a") == Names{"a/y/x.PARQUET", "a/z.parquet"});
-    CHECK(list_dataset(tree.at("a"))->columns.empty());
+    CHECK(list_dataset(tree.at("a"), kParquet)->columns.empty());
 }
 
 TEST_CASE("parquet dataset: a pattern matches files, and folders to read", "[parquet][dataset]") {
@@ -141,7 +145,7 @@ TEST_CASE("parquet dataset: folder names give columns", "[parquet][dataset]") {
     const Tree tree{"year=2026/day=2026-01-31/sym=A/f.parquet",
                     "year=2026/day=2026-02-01/sym=x%20%2F%zz%4/f.parquet",
                     "year=-1/day=__HIVE_DEFAULT_PARTITION__/sym=2/plain/f.parquet"};
-    const auto found = list_dataset(tree.at(""));
+    const auto found = list_dataset(tree.at(""), kParquet);
     REQUIRE(found.has_value());
     REQUIRE(found->columns.size() == 3);
     const auto& [year, day, sym] =
@@ -162,7 +166,7 @@ TEST_CASE("parquet dataset: folder names give columns", "[parquet][dataset]") {
     // A narrower path has the same columns.
     for (const char* path : {"year=2026", "year=2026/*/*/*.parquet", "year=2026/day=2026-01-31"}) {
         INFO(path);
-        const auto part = list_dataset(tree.at(path));
+        const auto part = list_dataset(tree.at(path), kParquet);
         REQUIRE(part.has_value());
         REQUIRE(part->columns.size() == 3);
         CHECK(part->columns[0].values.front() == FolderValue{std::int64_t{2026}});

@@ -50,7 +50,8 @@ set(IBEX_TEST_SOURCES
     test_ir_optimizer.cpp
     test_ir_pending_order.cpp
     test_ir_column_origins.cpp
-    test_parquet_dataset_paths.cpp
+    test_csv_dataset.cpp
+    test_dataset_paths.cpp
     test_parquet_dictionary_policy.cpp
     test_hyperloglog.cpp
     test_join_key_bitmap.cpp

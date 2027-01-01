@@ -29,6 +29,9 @@
 //
 // A file compressed with gzip is decompressed in memory, whatever its name.
 //
+// A folder, or a pattern such as "trades/*.csv", is read as the one file that holds
+// the rows of all its files ("Folders of files" below).
+//
 // The reader maps the file (mmap on POSIX) and parses it into views over the
 // mapped bytes; only fields that contain escaped `""` sequences allocate a
 // heap string. On more than one core a large file is parsed in parallel byte
@@ -43,6 +46,7 @@
 #include <ibex/core/time.hpp>
 #include <ibex/core/time_zone.hpp>
 #include <ibex/runtime/compression.hpp>
+#include <ibex/runtime/dataset_paths.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
@@ -65,12 +69,16 @@
 #include "../common/curl_api.hpp"
 #endif
 #include <deque>
+#include <exception>
 #include <fast_float/fast_float.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <random>
 #include <robin_hood.h>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -381,7 +389,7 @@ class CsvSource {
                 void* addr = ::mmap(nullptr, size_, PROT_READ, kMapFlags, fd, 0);
                 if (addr != MAP_FAILED) {
                     ::madvise(addr, size_, MADV_SEQUENTIAL);
-                    fd_ = fd;
+                    ::close(fd);  // the mapping stays
                     mapped_ = addr;
                     data_ = static_cast<const char*>(addr);
                     return;
@@ -414,17 +422,12 @@ class CsvSource {
             ::munmap(mapped_, size_);
             mapped_ = nullptr;
         }
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
 #endif
     }
 
     const char* data_ = nullptr;
     std::size_t size_ = 0;
 #if IBEX_CSV_HAVE_MMAP
-    int fd_ = -1;
     void* mapped_ = nullptr;
 #endif
     std::vector<char> fallback_;
@@ -2033,31 +2036,44 @@ auto csv_concat_sinks(const std::vector<CsvRangeRows>& ranges, std::size_t c,
     return out;
 }
 
-/// The parallel read of `layout.body .. end`, after `csv_read_layout` has
-/// parsed the header and the first data row.
+/// A file with at least one data row, after `csv_read_layout` has parsed its header
+/// and that row.
+struct CsvFileText {
+    const CsvLayout* layout = nullptr;
+    const char* end = nullptr;
+    /// The field that holds each column of the first file, or empty if they are in
+    /// the same order.
+    std::vector<std::size_t> fields;
+};
+
+/// The parallel read of `files`, as if they were one file.
 ///
-/// The eager reader calls this with no `take` and no `forced_workers`: it then
-/// declines (nullopt) whenever the serial reader should run instead -- too
+/// The eager reader calls this with one file, no `take` and no `forced_workers`: it
+/// then declines (nullopt) whenever the serial reader should run instead -- too
 /// small, one core, a cut inside a quoted field, or a value a declared type
 /// rejects.
 ///
 /// The lazy source calls it with `take` (only those columns are stored and
 /// returned; the rest are tokenized past) and `forced_workers` (its query's
 /// budget, possibly 1). It never wants the serial reader, which builds every
-/// column: a failed boundary check retries as one range instead, so the only
-/// nullopt it can see is a rejected value.
-inline auto csv_read_parallel(const char* end, const CsvLayout& layout,
-                              const CsvReadOptions& options,
+/// column: a failed boundary check retries with one range per file instead, so the
+/// only nullopt it can see is a rejected value. So does the read of a folder, which
+/// also takes the number of rows of each file (`file_rows`).
+inline auto csv_read_parallel(std::span<const CsvFileText> files, const CsvReadOptions& options,
                               const std::vector<std::uint8_t>* take = nullptr,
-                              std::size_t forced_workers = 0, bool single_range = false)
-    -> std::optional<ibex::runtime::Table> {
-    const char* body = layout.body;
-    const auto& first_row = layout.first_row;
-    const auto first_row_bytes = layout.first_row_bytes;
-    const auto& col_names = layout.names;
-    const auto& hints = layout.hints;
-    const auto& metas = layout.metas;
-    const auto bytes = static_cast<std::size_t>(end - body);
+                              std::size_t forced_workers = 0,
+                              std::vector<std::size_t>* file_rows = nullptr,
+                              bool range_per_file = false) -> std::optional<ibex::runtime::Table> {
+    const auto& col_names = files.front().layout->names;
+    const auto& hints = files.front().layout->hints;
+    const auto& metas = files.front().layout->metas;
+    const auto bytes_of = [](const CsvFileText& file) {
+        return static_cast<std::size_t>(file.end - file.layout->body);
+    };
+    std::size_t bytes = 0;
+    for (const auto& file : files) {
+        bytes += bytes_of(file);
+    }
     std::size_t workers = forced_workers;
     if (forced_workers == 0) {
         if (bytes < csv_env_size("IBEX_CSV_PARALLEL_MIN_BYTES", kCsvParallelMinBytes) ||
@@ -2074,52 +2090,99 @@ inline auto csv_read_parallel(const char* end, const CsvLayout& layout,
     const std::vector<std::uint8_t> take_mask =
         take != nullptr ? *take : std::vector<std::uint8_t>(n_cols, 1);
     const CsvNullSet null_set(options);
-    const auto modes = csv_choose_sinks(body, end, options.delimiter, first_row, hints, null_set);
+    const auto modes =
+        csv_choose_sinks(files.front().layout->body, files.front().end, options.delimiter,
+                         files.front().layout->first_row, hints, null_set);
 
     // A few ranges per worker, so one dense range cannot strand the rest.
     const std::size_t range_bytes = std::max<std::size_t>(
         csv_env_size("IBEX_CSV_PARALLEL_RANGE_BYTES", kCsvParallelMinRangeBytes), 1);
-    const std::size_t parts =
-        single_range ? 1 : std::clamp<std::size_t>(bytes / range_bytes, 1, workers * 4);
-    const auto cuts = csv_split_ranges(body, end, parts);
-    std::vector<CsvRangeRows> ranges(cuts.size());
-    for (auto& range : ranges) {
-        range.sinks.resize(n_cols);
-        for (std::size_t c = 0; c < n_cols; ++c) {
-            range.sinks[c].mode = modes[c];
-            range.sinks[c].decimal_type = csv_decimal_type(metas[c]);
-            range.sinks[c].stamp_parser = CsvTimestampParser{metas[c].zone};
-        }
-    }
-    // The first data row was parsed to learn the column count; it leads range 0.
-    for (std::size_t c = 0; c < n_cols; ++c) {
-        if (take_mask[c] != 0) {
-            ranges[0].sinks[c].push(c < first_row.size() ? first_row[c] : std::string_view{}, 0,
-                                    null_set);
-        }
-    }
-    ranges[0].rows = 1;
-    const std::size_t row_bytes = std::max<std::size_t>(first_row_bytes, 1);
-    const auto reserve_for = [&](std::size_t r) {
-        const auto span = static_cast<std::size_t>(cuts[r].second - cuts[r].first) / row_bytes;
-        return span + span / 8 + 16;
+    const std::size_t share = std::max(range_bytes, bytes / (workers * 4));
+    struct Cut {
+        const char* begin;
+        const char* end;
+        const CsvFileText* file;
+        bool first;  ///< the first range of its file
     };
+    std::vector<Cut> cuts;
+    for (const auto& file : files) {
+        const std::size_t parts =
+            range_per_file ? 1 : std::clamp<std::size_t>(bytes_of(file) / share, 1, workers * 4);
+        bool first = true;
+        for (const auto& [begin, end] : csv_split_ranges(file.layout->body, file.end, parts)) {
+            cuts.push_back({.begin = begin, .end = end, .file = &file, .first = first});
+            first = false;
+        }
+    }
+    // Parse range `r` into `rows`, whose sinks are set up.
+    const auto parse_range = [&](std::size_t r, std::vector<std::uint8_t> wanted,
+                                 CsvRangeRows& rows) {
+        const Cut& cut = cuts[r];
+        const CsvLayout& layout = *cut.file->layout;
+        // While they are filled, the sinks are in the order of the fields of this file.
+        const auto& fields = cut.file->fields;
+        if (!fields.empty()) {
+            std::vector<CsvColumnSink> sinks(n_cols);
+            std::vector<std::uint8_t> wanted_fields(n_cols);
+            for (std::size_t c = 0; c < n_cols; ++c) {
+                sinks[fields[c]] = std::move(rows.sinks[c]);
+                wanted_fields[fields[c]] = wanted[c];
+            }
+            rows.sinks = std::move(sinks);
+            wanted = std::move(wanted_fields);
+        }
+        if (cut.first) {
+            // The first data row was parsed to learn the column count.
+            for (std::size_t c = 0; c < n_cols; ++c) {
+                if (wanted[c] != 0) {
+                    rows.sinks[c].push(
+                        c < layout.first_row.size() ? layout.first_row[c] : std::string_view{}, 0,
+                        null_set);
+                }
+            }
+            rows.rows = 1;
+        }
+        const auto span = static_cast<std::size_t>(cut.end - cut.begin) /
+                          std::max<std::size_t>(layout.first_row_bytes, 1);
+        csv_parse_range(cut.begin, cut.end, cut.file->end, options.delimiter,
+                        span + (span / 8) + 16, null_set, wanted, rows);
+        if (!fields.empty()) {
+            std::vector<CsvColumnSink> sinks(n_cols);
+            for (std::size_t c = 0; c < n_cols; ++c) {
+                sinks[c] = std::move(rows.sinks[fields[c]]);
+            }
+            rows.sinks = std::move(sinks);
+        }
+    };
+    std::vector<CsvRangeRows> ranges(cuts.size());
     csv_run_parallel(cuts.size(), workers, [&](std::size_t r) {
-        csv_parse_range(cuts[r].first, cuts[r].second, end, options.delimiter, reserve_for(r),
-                        null_set, take_mask, ranges[r]);
+        auto& sinks = ranges[r].sinks;
+        sinks.resize(n_cols);
+        for (std::size_t c = 0; c < n_cols; ++c) {
+            sinks[c].mode = modes[c];
+            sinks[c].decimal_type = csv_decimal_type(metas[c]);
+            sinks[c].stamp_parser = CsvTimestampParser{metas[c].zone};
+        }
+        parse_range(r, take_mask, ranges[r]);
     });
 
     std::vector<std::size_t> offsets(ranges.size());
     std::size_t rows = 0;
     for (std::size_t r = 0; r < ranges.size(); ++r) {
         if (!ranges[r].consistent) {
-            if (forced_workers != 0 && !single_range) {
-                return csv_read_parallel(end, layout, options, take, forced_workers, true);
+            if (forced_workers != 0 && !range_per_file) {
+                return csv_read_parallel(files, options, take, forced_workers, file_rows, true);
             }
             return std::nullopt;
         }
         offsets[r] = rows;
         rows += ranges[r].rows;
+    }
+    if (file_rows != nullptr) {
+        file_rows->assign(files.size(), 0);
+        for (std::size_t r = 0; r < ranges.size(); ++r) {
+            (*file_rows)[static_cast<std::size_t>(cuts[r].file - files.data())] += ranges[r].rows;
+        }
     }
 
     // Per column: a declared type that rejected a value sends the whole read
@@ -2157,17 +2220,7 @@ inline auto csv_read_parallel(const char* end, const CsvLayout& layout,
             auto& range = ranges[r];
             CsvRangeRows views;
             views.sinks.resize(n_cols);
-            if (r == 0) {
-                for (std::size_t c = 0; c < n_cols; ++c) {
-                    if (reread[c] != 0) {
-                        views.sinks[c].views.push_back(c < first_row.size() ? first_row[c]
-                                                                            : std::string_view{});
-                    }
-                }
-                views.rows = 1;
-            }
-            csv_parse_range(cuts[r].first, cuts[r].second, end, options.delimiter, reserve_for(r),
-                            null_set, reread, views);
+            parse_range(r, reread, views);
             for (std::size_t c = 0; c < n_cols; ++c) {
                 if (reread[c] != 0) {
                     range.sinks[c].views = std::move(views.sinks[c].views);
@@ -2288,8 +2341,14 @@ inline auto csv_read_parallel(const char* end, const CsvLayout& layout,
     return table;
 }
 
+inline auto csv_read_dataset(std::string_view path, const CsvReadOptions& options)
+    -> ibex::runtime::Table;
+
 inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& options)
     -> ibex::runtime::Table {
+    if (ibex::dataset::is_dataset(path)) {
+        return csv_read_dataset(path, options);
+    }
     auto local = resolve_csv_path(path);
     const std::string path_string = local.path;
     std::error_code ec;
@@ -2332,7 +2391,8 @@ inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& o
     const bool need_null_check = options.null_if_empty || !options.null_tokens.empty();
 
     if (has_first_row) {
-        if (auto table = csv_read_parallel(end, layout, options)) {
+        const CsvFileText file{.layout = &layout, .end = end, .fields = {}};
+        if (auto table = csv_read_parallel({&file, 1}, options)) {
             return std::move(*table);
         }
     }
@@ -2911,6 +2971,320 @@ inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& o
     return table;
 }
 
+/// `table`'s rows at the ascending positions `selection`, which may repeat. Codes keep
+/// their dictionary.
+inline auto csv_gather_rows(const ibex::runtime::Table& table,
+                            const ibex::runtime::Selection& selection) -> ibex::runtime::Table {
+    ibex::runtime::Table out;
+    const std::size_t n = selection.size();
+    for (const auto& entry : table.columns) {
+        auto gathered = std::visit(
+            [&](const auto& column) -> ibex::runtime::ColumnValue {
+                using C = std::decay_t<decltype(column)>;
+                if constexpr (std::is_same_v<C, ibex::Column<ibex::Categorical>>) {
+                    ibex::Column<ibex::Categorical>::codes_storage codes;
+                    codes.reserve(n);
+                    for (const auto row : selection) {
+                        codes.push_back(column.code_at(row));
+                    }
+                    return ibex::Column<ibex::Categorical>(column.dictionary_ptr(),
+                                                           column.index_ptr(), std::move(codes));
+                } else {
+                    C result;
+                    result.reserve(n);
+                    for (const auto row : selection) {
+                        result.push_back(column[row]);
+                    }
+                    result.set_meta(column.meta());
+                    return result;
+                }
+            },
+            *entry.column);
+        if (entry.validity.has_value()) {
+            ibex::runtime::ValidityBitmap validity;
+            validity.assign(n, true);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!(*entry.validity)[selection[i]]) {
+                    validity.set(i, false);
+                }
+            }
+            out.add_column(entry.name, std::move(gathered), std::move(validity));
+        } else {
+            out.add_column(entry.name, std::move(gathered));
+        }
+    }
+    return out;
+}
+
+// ── Folders of files ─────────────────────────────────────────────────────────
+//
+// `csv::read("trades/")` gives the table that one file with the rows of all files
+// would give. So an inferred type is that of all files together: whole numbers in one
+// and decimals in another are Double. Which files a folder or a pattern stands for,
+// and the columns that folders called `year=2026` give, are as for `parquet::read`
+// (ibex/runtime/dataset_paths.hpp).
+
+inline constexpr std::array<std::string_view, 2> kCsvEndings{".csv", ".csv.gz"};
+inline constexpr ibex::dataset::FileKind kCsvFiles{.name = "CSV", .endings = kCsvEndings};
+
+/// An open file of a folder.
+struct CsvDatasetFile {
+    std::unique_ptr<CsvSource> source;
+    CsvLayout layout;
+    std::exception_ptr error;
+};
+
+/// The field of `file` that holds each column of `first`, or empty if they are in the
+/// same order. An error if they do not have the same columns.
+inline auto csv_match_columns(const std::vector<std::string>& first, const std::string& first_path,
+                              const std::vector<std::string>& file, const std::string& path,
+                              bool has_header) -> std::vector<std::size_t> {
+    if (first == file) {
+        return {};
+    }
+    if (!has_header) {
+        throw std::runtime_error("csv::read: '" + path + "' has " + std::to_string(file.size()) +
+                                 " columns, and '" + first_path + "' has " +
+                                 std::to_string(first.size()));
+    }
+    const auto missing = [](const std::vector<std::string>& from,
+                            const std::vector<std::string>& names) {
+        return std::ranges::find_if(
+            names, [&](const auto& name) { return std::ranges::find(from, name) == from.end(); });
+    };
+    if (const auto name = missing(file, first); name != first.end()) {
+        throw std::runtime_error("csv::read: '" + path + "' has no column '" + *name +
+                                 "', which '" + first_path + "' has");
+    }
+    if (const auto name = missing(first, file); name != file.end()) {
+        throw std::runtime_error("csv::read: '" + first_path + "' has no column '" + *name +
+                                 "', which '" + path + "' has");
+    }
+    std::vector<std::size_t> fields;
+    fields.reserve(first.size());
+    for (const auto& name : first) {
+        fields.push_back(static_cast<std::size_t>(std::ranges::find(file, name) - file.begin()));
+    }
+    std::vector<std::size_t> once = fields;
+    std::ranges::sort(once);
+    if (first.size() != file.size() || std::ranges::adjacent_find(once) != once.end()) {
+        throw std::runtime_error("csv::read: the columns of '" + first_path + "' and '" + path +
+                                 "' are in another order, and a name is there twice");
+    }
+    return fields;
+}
+
+/// One value of `folder` for each file, as a column of type `hint`. Null if a name is
+/// no value of that type.
+inline auto csv_folder_column(const ibex::dataset::FolderColumn& folder, CsvColumnKind hint,
+                              const ibex::ColumnMeta& meta, const CsvReadOptions& options)
+    -> std::optional<ibex::runtime::Table> {
+    CsvNullSet nulls(options);
+    nulls.if_empty = true;
+    std::vector<std::string_view> texts;
+    texts.reserve(folder.texts.size());
+    for (const auto& text : folder.texts) {
+        texts.push_back(text.has_value() ? std::string_view{*text} : std::string_view{});
+    }
+    CsvSegments seg;
+    seg.views.push_back(&texts);
+    seg.offsets.push_back(0);
+    seg.rows = texts.size();
+    ibex::runtime::Table out;
+    if (!csv_build_column_from_views(out, seg, folder.name, hint, meta, nulls)) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+/// Check that `column` of the files, which is also in their folder names, holds what
+/// those say in the rows of each file.
+inline void csv_check_folder_column(const ibex::runtime::ColumnEntry& column,
+                                    const ibex::dataset::FolderColumn& folder,
+                                    const std::vector<std::string>& paths,
+                                    const std::vector<std::size_t>& rows,
+                                    const CsvReadOptions& options) {
+    const auto hint = std::visit(
+        []<typename C>(const C&) {
+            if constexpr (std::is_same_v<C, ibex::Column<std::int64_t>>) {
+                return CsvColumnKind::Int;
+            } else if constexpr (std::is_same_v<C, ibex::Column<ibex::Date>>) {
+                return CsvColumnKind::Date;
+            } else if constexpr (std::is_same_v<C, ibex::Column<std::string>> ||
+                                 std::is_same_v<C, ibex::Column<ibex::Categorical>>) {
+                return CsvColumnKind::String;
+            } else {
+                return CsvColumnKind::Infer;  // no folder name is exact for such a column
+            }
+        },
+        *column.column);
+    if (hint == CsvColumnKind::Infer) {
+        return;
+    }
+    const auto differs = [&](std::size_t file) {
+        return std::runtime_error("csv::read: column '" + column.name + "' has other values in '" +
+                                  paths[file] + "' than its folder says, which is " +
+                                  folder.texts[file].value_or("null"));
+    };
+    const auto said = csv_folder_column(folder, hint, {}, options);
+    if (!said.has_value()) {
+        for (std::size_t file = 0; file < paths.size(); ++file) {
+            auto one = folder;
+            one.texts = {folder.texts[file]};
+            if (!csv_folder_column(one, hint, {}, options).has_value()) {
+                throw differs(file);
+            }
+        }
+        return;
+    }
+    const auto& names = said->columns.front();
+    std::visit(
+        [&](const auto& values) {
+            std::size_t row = 0;
+            for (std::size_t file = 0; file < paths.size(); ++file) {
+                const bool is_null = ibex::runtime::is_null(names, file);
+                for (const std::size_t end = row + rows[file]; row < end; ++row) {
+                    if (ibex::runtime::is_null(column, row) != is_null) {
+                        throw differs(file);
+                    }
+                    if (is_null) {
+                        continue;
+                    }
+                    const bool same = std::visit(
+                        [&](const auto& texts) {
+                            using Value = std::decay_t<decltype(values[row])>;
+                            using Said = std::decay_t<decltype(texts[file])>;
+                            if constexpr (std::is_same_v<Value, Said>) {
+                                return values[row] == texts[file];
+                            } else {
+                                return false;
+                            }
+                        },
+                        *names.column);
+                    if (!same) {
+                        throw differs(file);
+                    }
+                }
+            }
+        },
+        *column.column);
+}
+
+/// The files of a folder or a pattern as one table.
+inline auto csv_read_dataset(std::string_view path, const CsvReadOptions& options)
+    -> ibex::runtime::Table {
+    const auto listed = ibex::dataset::list_dataset(path, kCsvFiles);
+    if (!listed.has_value()) {
+        throw std::runtime_error("csv::read: " + listed.error());
+    }
+    const auto& paths = listed->files;
+    const std::size_t workers =
+        ibex::runtime::on_worker_pool_thread()
+            ? 1
+            : std::max<std::size_t>(1, std::min(ibex::runtime::compute_thread_count(),
+                                                ibex::runtime::process_worker_pool().size()));
+    std::vector<CsvDatasetFile> files(paths.size());
+    csv_run_parallel(files.size(), workers, [&](std::size_t i) {
+        auto& file = files[i];
+        try {
+            file.source = std::make_unique<CsvSource>(paths[i]);
+            const char* data = file.source->data();
+            csv_read_layout(data, data + file.source->size(), options, file.layout);
+        } catch (...) {
+            file.error = std::current_exception();
+        }
+    });
+
+    for (const auto& file : files) {
+        if (file.error != nullptr) {
+            std::rethrow_exception(file.error);
+        }
+    }
+
+    // The columns are those of the first file with rows, or else with a header.
+    const auto with_rows =
+        std::ranges::find_if(files, [](const auto& file) { return file.layout.has_first_row; });
+    const auto shown =
+        with_rows != files.end() ? with_rows : std::ranges::find_if(files, [](const auto& file) {
+            return !file.layout.names.empty();
+        });
+    const auto first = shown == files.end() ? 0 : static_cast<std::size_t>(shown - files.begin());
+    std::vector<CsvFileText> texts;
+    std::vector<std::size_t> text_files;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const auto& layout = files[i].layout;
+        if (layout.no_header_row || (!options.has_header && !layout.has_first_row)) {
+            continue;  // an empty file has no columns
+        }
+        auto fields = csv_match_columns(files[first].layout.names, paths[first], layout.names,
+                                        paths[i], options.has_header);
+        if (layout.has_first_row) {
+            texts.push_back({.layout = &layout,
+                             .end = files[i].source->data() + files[i].source->size(),
+                             .fields = std::move(fields)});
+            text_files.push_back(i);
+        }
+    }
+
+    ibex::runtime::Table table;
+    std::vector<std::size_t> rows(files.size(), 0);
+    if (texts.empty()) {
+        table = read_csv_with_options(paths[first], options);
+    } else {
+        std::vector<std::size_t> text_rows;
+        auto read = csv_read_parallel(texts, options, nullptr, workers, &text_rows);
+        if (!read.has_value()) {
+            // A declared type rejected a value. The reader of one file says which.
+            for (const std::size_t i : text_files) {
+                try {
+                    (void)read_csv_with_options(paths[i], options);
+                } catch (const std::exception& error) {
+                    throw std::runtime_error(std::string{error.what()} + " in '" + paths[i] + "'");
+                }
+            }
+            throw std::runtime_error("csv::read: a value in '" + std::string{path} +
+                                     "' does not match its declared type");
+        }
+        table = std::move(*read);
+        for (std::size_t t = 0; t < text_files.size(); ++t) {
+            rows[text_files[t]] = text_rows[t];
+        }
+    }
+    files.clear();
+
+    ibex::runtime::Selection file_of_row;
+    for (const auto& folder : listed->columns) {
+        if (const auto* column = table.find_entry(folder.name); column != nullptr) {
+            csv_check_folder_column(*column, folder, paths, rows, options);
+            continue;
+        }
+        // Only a type declared by name is for a folder column.
+        constexpr auto kNoPosition = std::numeric_limits<std::size_t>::max();
+        auto hint = csv_resolve_hint(options, kNoPosition, folder.name);
+        if (hint == CsvColumnKind::Infer) {
+            using ibex::dataset::FolderType;
+            hint = folder.type == FolderType::Int    ? CsvColumnKind::Int
+                   : folder.type == FolderType::Date ? CsvColumnKind::Date
+                                                     : CsvColumnKind::Categorical;
+        }
+        const auto meta = csv_resolve_meta(options, kNoPosition, folder.name);
+        const auto values = csv_folder_column(folder, hint, meta, options);
+        if (!values.has_value()) {
+            throw std::runtime_error("csv::read: the folders of '" + std::string{path} +
+                                     "' do not all give column '" + folder.name +
+                                     "' a value of its declared type");
+        }
+        if (file_of_row.empty()) {
+            for (std::size_t file = 0; file < rows.size(); ++file) {
+                file_of_row.insert(file_of_row.end(), rows[file], file);
+            }
+        }
+        const auto column = csv_gather_rows(*values, file_of_row);
+        table.add_column_from(folder.name, column.columns.front());
+    }
+    return table;
+}
+
 // ── Lazy read with a declared schema ─────────────────────────────────────────
 //
 // `let t = csv::read(path, ..., schema = "...")` with a type for EVERY column
@@ -3009,51 +3383,6 @@ inline auto csv_count_rows(const char* body, const char* end, char delim, std::s
     return *tokenized(1);
 }
 
-/// `table`'s rows at the ascending positions `selection`, for a decode asked
-/// to materialize only some rows. Codes keep their dictionary.
-inline auto csv_gather_rows(const ibex::runtime::Table& table,
-                            const ibex::runtime::Selection& selection) -> ibex::runtime::Table {
-    ibex::runtime::Table out;
-    const std::size_t n = selection.size();
-    for (const auto& entry : table.columns) {
-        auto gathered = std::visit(
-            [&](const auto& column) -> ibex::runtime::ColumnValue {
-                using C = std::decay_t<decltype(column)>;
-                if constexpr (std::is_same_v<C, ibex::Column<ibex::Categorical>>) {
-                    ibex::Column<ibex::Categorical>::codes_storage codes;
-                    codes.reserve(n);
-                    for (const auto row : selection) {
-                        codes.push_back(column.code_at(row));
-                    }
-                    return ibex::Column<ibex::Categorical>(column.dictionary_ptr(),
-                                                           column.index_ptr(), std::move(codes));
-                } else {
-                    C result;
-                    result.reserve(n);
-                    for (const auto row : selection) {
-                        result.push_back(column[row]);
-                    }
-                    result.set_meta(column.meta());
-                    return result;
-                }
-            },
-            *entry.column);
-        if (entry.validity.has_value()) {
-            ibex::runtime::ValidityBitmap validity;
-            validity.assign(n, true);
-            for (std::size_t i = 0; i < n; ++i) {
-                if (!(*entry.validity)[selection[i]]) {
-                    validity.set(i, false);
-                }
-            }
-            out.add_column(entry.name, std::move(gathered), std::move(validity));
-        } else {
-            out.add_column(entry.name, std::move(gathered));
-        }
-    }
-    return out;
-}
-
 /// What a bound lazy CSV source remembers; shared by every reader it makes.
 struct CsvLazyState {
     std::string path;
@@ -3095,7 +3424,8 @@ class CsvLazyReader final : public ibex::runtime::LazySourceReader {
             }
             const std::size_t workers = std::max<std::size_t>(
                 1, std::min(exec.compute_budget(), ibex::runtime::process_worker_pool().size()));
-            auto table = csv_read_parallel(end, layout, state_->options, &take, workers);
+            const CsvFileText file{.layout = &layout, .end = end, .fields = {}};
+            auto table = csv_read_parallel({&file, 1}, state_->options, &take, workers);
             if (!table.has_value()) {
                 // A declared type rejected a value. The eager reader raises
                 // the error in its own words (column and row).

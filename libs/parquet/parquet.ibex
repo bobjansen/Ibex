@@ -5,10 +5,14 @@ namespace parquet {
 // Uses the bundled parquet plugin and preserves supported column types.
 extern fn read(path: String) -> DataFrame from "parquet.hpp";
 
-// Write a DataFrame to a Parquet file.
+// Write a DataFrame to a Parquet file, or with `by = ["year"]` to files in folders
+// year=2025, year=2026 and so on below `path`. If there are files there already, that
+// is an error, unless `existing = "replace"`: then the new files take the place of
+// those in the same folders, and other folders stay as they are.
 // Returns the number of rows written.
 extern fn write(df: DataFrame, path: String, compression: String = "zstd",
                 compression_level: Int = 3, row_group_size: Int = 122880,
-                statistics: Bool = true) -> Int from "parquet.hpp";
+                statistics: Bool = true, by: Series<String> = [],
+                existing: String = "error") -> Int from "parquet.hpp";
 
 }

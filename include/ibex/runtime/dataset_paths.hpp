@@ -141,6 +141,29 @@ inline auto percent_decoded(std::string_view text) -> std::string {
     return out;
 }
 
+/// The reverse, for what a file system or another tool may not take in a name.
+inline auto percent_encoded(std::string_view text) -> std::string {
+    constexpr std::string_view kDigits = "0123456789ABCDEF";
+    constexpr std::string_view kSpecial = "\"#%'*/:<=>?\\[]^{|}\x7f";
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        const auto code = static_cast<unsigned char>(c);
+        // A name that begins like this is hidden, and Windows drops such an end.
+        const bool at_edge =
+            (i == 0 && (c == '_' || c == '.')) || (i + 1 == text.size() && (c == '.' || c == ' '));
+        if (code < 0x20U || at_edge || kSpecial.contains(c)) {
+            out.push_back('%');
+            out.push_back(kDigits[code >> 4U]);
+            out.push_back(kDigits[code & 0x0fU]);
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 inline constexpr std::string_view kNullFolder = "__HIVE_DEFAULT_PARTITION__";
 
 inline auto as_int(std::string_view text) -> std::optional<std::int64_t> {
@@ -347,6 +370,13 @@ inline auto typed_column(std::string name, std::vector<std::optional<std::string
 }
 
 }  // namespace detail
+
+/// The folder that gives its files `value`, or null, in column `name`.
+inline auto folder_name(std::string_view name, const std::optional<std::string>& value)
+    -> std::string {
+    return detail::percent_encoded(name) + "=" +
+           (value.has_value() ? detail::percent_encoded(*value) : std::string{detail::kNullFolder});
+}
 
 /// Whether `path` names more than one file: a folder, or a pattern with `*` or `?`.
 /// A file that exists is itself, whatever its name, and so is anything with a scheme.

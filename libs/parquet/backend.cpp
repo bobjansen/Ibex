@@ -12,7 +12,9 @@
 #include <exception>
 #include <expected>
 #include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "parquet.hpp"
 
@@ -109,7 +111,7 @@ void register_backend(runtime::ExternRegistry& registry) {
     const runtime::ExternChunkConsumerFn write_chunks =
         [](const runtime::ExternTableProducer& produce,
            const runtime::ExternArgs& args) -> std::expected<runtime::ExternValue, std::string> {
-        if (args.size() != 1 && args.size() != 5) {
+        if (args.size() != 1 && args.size() != 5 && args.size() != 7) {
             return std::unexpected("parquet::write: expected a path and optional writer options");
         }
         const auto* path = std::get_if<std::string>(&args[0]);
@@ -118,18 +120,51 @@ void register_backend(runtime::ExternRegistry& registry) {
         }
         try {
             const bool defaults = args.size() == 1;
-            auto writer = open_writer(*path, defaults ? "zstd" : std::get<std::string>(args[1]),
-                                      defaults ? 3 : std::get<std::int64_t>(args[2]),
-                                      defaults ? 122880 : std::get<std::int64_t>(args[3]),
-                                      defaults || std::get<bool>(args[4]), 1024 * 1024, true);
-            auto produced = produce([&](runtime::Table chunk) -> std::expected<void, std::string> {
-                writer->push(std::move(chunk));
-                return {};
-            });
-            if (!produced) {
-                return std::unexpected(std::move(produced.error()));
+            const std::string compression = defaults ? "zstd" : std::get<std::string>(args[1]);
+            const std::int64_t level = defaults ? 3 : std::get<std::int64_t>(args[2]);
+            const std::int64_t group_rows = defaults ? 122880 : std::get<std::int64_t>(args[3]);
+            const bool statistics = defaults || std::get<bool>(args[4]);
+            const auto write =
+                [&](auto& writer) -> std::expected<runtime::ExternValue, std::string> {
+                auto produced =
+                    produce([&](runtime::Table chunk) -> std::expected<void, std::string> {
+                        writer.push(std::move(chunk));
+                        return {};
+                    });
+                if (!produced) {
+                    return std::unexpected(std::move(produced.error()));
+                }
+                return runtime::ExternValue{runtime::ScalarValue{writer.finish()}};
+            };
+            std::vector<std::string> by;
+            bool replace = false;
+            if (args.size() == 7) {
+                const auto names = args.column_as<std::string>(5);
+                if (!names.has_value()) {
+                    return std::unexpected(
+                        "parquet::write: `by` must be a list of column names, such as [\"year\"]");
+                }
+                by.reserve((*names)->size());
+                for (const auto name : **names) {
+                    by.emplace_back(name);
+                }
+                replace =
+                    ext::parquet::replaces_existing(std::get<std::string>(args[6]), !by.empty());
             }
-            return runtime::ExternValue{runtime::ScalarValue{writer->finish()}};
+            if (by.empty()) {
+                const auto writer = open_writer(*path, compression, level, group_rows, statistics,
+                                                1024 * 1024, true);
+                return write(*writer);
+            }
+            if (!std::in_range<int>(level)) {
+                return std::unexpected("parquet::write: compression level out of range");
+            }
+            ext::parquet::DividedWriter writer(*path, std::move(by), replace,
+                                               {.compression = compression,
+                                                .level = static_cast<int>(level),
+                                                .group_rows = group_rows,
+                                                .statistics = statistics});
+            return write(writer);
         } catch (const std::exception& error) {
             return std::unexpected(std::string(error.what()));
         }

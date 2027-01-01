@@ -24,8 +24,6 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 
-# Ibex writes a file into a folder that exists.
-mkdir -p trades/year={2024,2025,2026}/venue={X,New%20York}
 "$ibex" --plugin-path "$plugins" "$here/write.ibex" > /dev/null
 "$ibex" --plugin-path "$plugins" "$here/read.ibex"
 

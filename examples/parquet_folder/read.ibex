@@ -1,4 +1,4 @@
-// A folder of Parquet files as one table. run.sh writes the files first.
+// A folder of Parquet files as one table. write.ibex makes it.
 import "csv";
 import "parquet";
 

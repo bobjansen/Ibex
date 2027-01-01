@@ -358,7 +358,7 @@ class Parser {
         std::vector<Param> params;
         if (!check(TokenKind::RParen)) {
             do {
-                auto param = parse_param(/*allow_resource=*/true);
+                auto param = parse_param(/*allow_resource=*/true, /*is_extern=*/true);
                 if (!param.has_value()) {
                     return std::nullopt;
                 }
@@ -606,7 +606,7 @@ class Parser {
         return spec;
     }
 
-    auto parse_param(bool allow_resource = false) -> std::optional<Param> {
+    auto parse_param(bool allow_resource = false, bool is_extern = false) -> std::optional<Param> {
         Param::Effect effect = Param::Effect::Const;
         if (check(TokenKind::Identifier) && peek_next().kind == TokenKind::Identifier) {
             if (auto parsed = param_effect_from_name(peek().lexeme); parsed.has_value()) {
@@ -615,7 +615,10 @@ class Parser {
             }
         }
 
-        auto param_name = consume_identifier("expected parameter name");
+        // An extern function has no body in which `by` could be read as a clause.
+        auto param_name = is_extern && match(TokenKind::KeywordBy)
+                              ? std::optional{std::string(previous().lexeme)}
+                              : consume_identifier("expected parameter name");
         if (!param_name.has_value()) {
             return std::nullopt;
         }
@@ -1897,8 +1900,16 @@ class Parser {
                 const auto add_written = [&] {
                     written.append(written.empty() ? "" : ", ").append(source_text(begin));
                 };
-                // Named arg: identifier = expr (only when not followed by == or !=)
-                if (peek().kind == TokenKind::Identifier && peek_next().kind == TokenKind::Eq) {
+                // Named arg: identifier = expr (only when not followed by == or !=). Of the
+                // keywords only `by` is the name of an argument (`parquet::write`).
+                if ((check(TokenKind::Identifier) || check(TokenKind::KeywordBy)) &&
+                    peek_next().kind == TokenKind::Eq) {
+                    if (check(TokenKind::KeywordBy) &&
+                        ir::builtin_function_info(callee) != nullptr) {
+                        return fail_expr(peek(), callee +
+                                                     "() has no argument 'by'. To group, use the "
+                                                     "clause: t[select { ... }, by column]");
+                    }
                     seen_named = true;
                     std::string arg_name{peek().lexeme};
                     advance();  // consume identifier

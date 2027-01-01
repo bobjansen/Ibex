@@ -37,6 +37,8 @@
 #include <ibex/runtime/operator.hpp>
 #include <ibex/runtime/row_order.hpp>
 #include <ibex/runtime/safe_arith.hpp>
+#include <ibex/runtime/table_format.hpp>
+#include <ibex/runtime/table_properties.hpp>
 #include <ibex/runtime/worker_pool.hpp>
 
 #include <algorithm>
@@ -7038,14 +7040,16 @@ class Writer {
 
         auto open(std::string_view path, bool create_parents)
             -> std::shared_ptr<arrow::io::FileOutputStream> {
-            target_ = std::filesystem::path(path);
+            target_ = dataset::detail::to_path(path);
             const auto parent =
                 target_.has_parent_path() ? target_.parent_path() : std::filesystem::path(".");
             if (create_parents) {
                 std::filesystem::create_directories(parent);
             }
             if (std::filesystem::is_directory(target_)) {
-                throw std::invalid_argument("parquet::write: output path is a directory");
+                throw std::invalid_argument(
+                    "parquet::write: output path is a directory. To divide the table over folders "
+                    "in it, pass `by`");
             }
             // Stage beside the destination so the file becomes visible with a
             // complete footer, even if the input plan reads the same path.
@@ -7060,7 +7064,8 @@ class Writer {
                     break;
                 }
             }
-            return value(arrow::io::FileOutputStream::Open((directory_ / "data").string()));
+            return value(
+                arrow::io::FileOutputStream::Open(dataset::detail::to_text(directory_ / "data")));
         }
 
         void publish() { std::filesystem::rename(directory_ / "data", target_); }
@@ -8187,11 +8192,535 @@ class Writer {
     std::optional<runtime::WorkerPool::TaskGroup> tasks_;
 };
 
+/// Writes a table divided over folders: the rows with 2026 in column `year` go to a
+/// file below `year=2026/`, which does not hold that column.
+///
+/// All files are first written to a folder beside them that readers skip, and then
+/// moved into place, so that an error leaves what was there.
+class DividedWriter {
+   public:
+    struct FileOptions {
+        std::string compression = "zstd";
+        int level = 3;
+        std::int64_t group_rows = 122880;
+        bool statistics = true;
+        /// Write out what is held after this many rows, so that a result larger than
+        /// memory can be written. Each time gives every folder in it one more file.
+        std::size_t held_rows = std::size_t{1} << 23U;
+    };
+
+    /// `replace`: take the place of the files of the same folders. Otherwise it is an
+    /// error if there are any files.
+    DividedWriter(std::string_view path, std::vector<std::string> by, bool replace,
+                  FileOptions options)
+        : by_(std::move(by)), options_(std::move(options)) {
+        if (path.empty() || path.contains("://")) {
+            throw std::invalid_argument(
+                "parquet::write: with `by`, the path must be that of a local folder");
+        }
+        for (auto name = by_.begin(); name != by_.end(); ++name) {
+            if (std::find(by_.begin(), name, *name) != name) {
+                throw std::invalid_argument("parquet::write: `by` names '" + *name + "' twice");
+            }
+        }
+        root_ = dataset::detail::to_path(path);
+        if (std::filesystem::exists(root_)) {
+            if (!std::filesystem::is_directory(root_)) {
+                throw std::invalid_argument("parquet::write: '" + std::string{path} +
+                                            "' is a file. With `by`, the path is a folder");
+            }
+            find_existing(replace);
+        }
+        create_stage();
+    }
+
+    DividedWriter(const DividedWriter&) = delete;
+    DividedWriter(DividedWriter&&) = delete;
+    auto operator=(const DividedWriter&) -> DividedWriter& = delete;
+    auto operator=(DividedWriter&&) -> DividedWriter& = delete;
+    ~DividedWriter() {
+        std::error_code ignored;
+        std::filesystem::remove_all(stage_, ignored);
+        if (made_root_) {
+            std::filesystem::remove(root_, ignored);  // only if nothing is in it
+        }
+    }
+
+    void push(runtime::Table input) {
+        const auto table = std::make_shared<const runtime::Table>(std::move(input));
+        const auto keys = key_columns(*table);
+        if (table->rows() == 0) {
+            return;
+        }
+        divide(table, keys);
+        rows_ += static_cast<std::int64_t>(table->rows());
+        pending_rows_ += table->rows();
+        if (pending_rows_ >= options_.held_rows) {
+            write_pending();
+        }
+    }
+
+    auto finish() -> std::int64_t {
+        write_pending();
+        publish();
+        return rows_;
+    }
+
+   private:
+    /// The values of a folder in the `by` columns, as its name has them.
+    using Key = std::vector<std::optional<std::string>>;
+
+    /// Some rows of a table.
+    struct Piece {
+        std::shared_ptr<const runtime::Table> table;
+        runtime::Selection rows;
+    };
+    struct Division {
+        std::vector<Piece> pending;
+        std::size_t pending_rows = 0;
+        std::vector<std::filesystem::path> written;
+    };
+    struct ExistingFile {
+        std::filesystem::path path;
+        Key key;
+    };
+
+    /// More folders than this are a mistake, such as a division by an identifier.
+    static constexpr std::size_t kMaxDivisions = 10'000;
+
+    void find_existing(bool replace) {
+        constexpr std::array<std::string_view, 1> kAnyEnding{""};
+        dataset::detail::Lister lister(replace ? std::span<const std::string_view>{kParquetEndings}
+                                               : std::span<const std::string_view>{kAnyEnding});
+        lister.add_folder(root_);
+        auto files = lister.take();
+        if (!files.has_value()) {
+            throw std::runtime_error("parquet::write: " + files.error());
+        }
+        if (!replace && !files->empty()) {
+            throw std::runtime_error(
+                "parquet::write: there are files in '" + dataset::detail::to_text(root_) +
+                "' already. To replace those in the folders that are written, pass "
+                "existing = \"replace\"");
+        }
+        for (const auto& file : *files) {
+            const auto folders = dataset::detail::folder_names(file.lexically_relative(root_));
+            if (!std::ranges::equal(folders, by_, {}, &dataset::detail::FolderName::first)) {
+                throw std::runtime_error("parquet::write: '" + dataset::detail::to_text(file) +
+                                         "' is not in folders by the same columns, so the folder "
+                                         "could not be read as one table");
+            }
+            Key key;
+            key.reserve(folders.size());
+            for (const auto& [name, value] : folders) {
+                key.push_back(value);
+            }
+            existing_.push_back({.path = file, .key = std::move(key)});
+        }
+    }
+
+    void create_stage() {
+        made_root_ = std::filesystem::create_directories(root_);
+        static std::atomic<std::uint64_t> next{0};
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        do {
+            stage_ = root_ / (".ibex-parquet-" + std::to_string(now) + "-" +
+                              std::to_string(next.fetch_add(1, std::memory_order_relaxed)));
+        } while (!std::filesystem::create_directory(stage_));
+    }
+
+    /// The `by` columns of `table`.
+    auto key_columns(const runtime::Table& table) -> std::vector<const runtime::ColumnEntry*> {
+        std::vector<const runtime::ColumnEntry*> out;
+        out.reserve(by_.size());
+        for (const auto& name : by_) {
+            const auto* entry = table.find_entry(name);
+            if (entry == nullptr) {
+                throw std::invalid_argument("parquet::write: `by` names '" + name +
+                                            "', and there is no such column");
+            }
+            const auto& values = *entry->column;
+            if (!std::holds_alternative<ibex::Column<std::int64_t>>(values) &&
+                !std::holds_alternative<ibex::Column<ibex::Date>>(values) &&
+                !std::holds_alternative<ibex::Column<std::string>>(values) &&
+                !std::holds_alternative<ibex::Column<ibex::Categorical>>(values)) {
+                throw std::invalid_argument("parquet::write: cannot divide by column '" + name +
+                                            "', which is " + dataset_type_name(values) +
+                                            ". Only Int64, Date and String columns can be in the "
+                                            "names of folders");
+            }
+            out.push_back(entry);
+        }
+        whole_.assign(out.size(), false);
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            whole_[i] = std::holds_alternative<ibex::Column<std::int64_t>>(*out[i]->column);
+        }
+        if (table.columns.size() == by_.size()) {
+            throw std::invalid_argument(
+                "parquet::write: `by` names every column, so none are left for the files");
+        }
+        return out;
+    }
+
+    static void check_divisions(std::size_t count) {
+        if (count > kMaxDivisions) {
+            throw std::invalid_argument("parquet::write: `by` would make more than " +
+                                        std::to_string(kMaxDivisions) + " folders");
+        }
+    }
+
+    /// The distinct values of `entry` as texts, and which of them each row has.
+    static auto value_codes(const runtime::ColumnEntry& entry, std::vector<std::uint32_t>& codes)
+        -> Key {
+        Key texts;
+        std::optional<std::uint32_t> null_code;
+        const auto new_code = [&](std::optional<std::string> text) {
+            texts.push_back(std::move(text));
+            check_divisions(texts.size());
+            return static_cast<std::uint32_t>(texts.size() - 1);
+        };
+        const auto each_row = [&](const auto& code_of) {
+            for (std::size_t row = 0; row < codes.size(); ++row) {
+                if (!runtime::is_null(entry, row)) {
+                    codes[row] = code_of(row);
+                    continue;
+                }
+                if (!null_code.has_value()) {
+                    null_code = new_code(std::nullopt);
+                }
+                codes[row] = *null_code;
+            }
+        };
+        robin_hood::unordered_flat_map<std::string, std::uint32_t> known_texts;
+        const auto text_code = [&](std::string_view value) {
+            if (value.empty()) {
+                throw std::invalid_argument("parquet::write: column '" + entry.name +
+                                            "' has an empty text, which the name of a folder "
+                                            "cannot tell from null");
+            }
+            std::string text{value};
+            if (const auto found = known_texts.find(text); found != known_texts.end()) {
+                return found->second;
+            }
+            const auto code = new_code(text);
+            known_texts.emplace(std::move(text), code);
+            return code;
+        };
+        // Rows with the same value are often next to each other.
+        const auto numbers = [&](const auto& number_at, const auto& text_of) {
+            robin_hood::unordered_flat_map<std::int64_t, std::uint32_t> known;
+            std::optional<std::pair<std::int64_t, std::uint32_t>> last;
+            each_row([&](std::size_t row) {
+                const std::int64_t value = number_at(row);
+                if (!last.has_value() || last->first != value) {
+                    auto found = known.find(value);
+                    if (found == known.end()) {
+                        found = known.emplace(value, new_code(text_of(value))).first;
+                    }
+                    last = {value, found->second};
+                }
+                return last->second;
+            });
+        };
+        std::visit(
+            [&]<typename C>(const C& values) {
+                if constexpr (std::is_same_v<C, ibex::Column<std::int64_t>>) {
+                    numbers([&](std::size_t row) { return values[row]; },
+                            [](std::int64_t value) { return std::to_string(value); });
+                } else if constexpr (std::is_same_v<C, ibex::Column<ibex::Date>>) {
+                    numbers([&](std::size_t row) { return std::int64_t{values[row].days}; },
+                            [&](std::int64_t value) {
+                                auto text =
+                                    runtime::format_date(Date{static_cast<std::int32_t>(value)});
+                                if (!dataset::detail::as_date(text).has_value()) {
+                                    throw std::invalid_argument(
+                                        "parquet::write: column '" + entry.name +
+                                        "' has a date outside the years 0 to 9999");
+                                }
+                                return text;
+                            });
+                } else if constexpr (std::is_same_v<C, ibex::Column<ibex::Categorical>>) {
+                    std::vector<std::optional<std::uint32_t>> code_of(values.dictionary().size());
+                    each_row([&](std::size_t row) {
+                        auto& code = code_of[static_cast<std::size_t>(values.code_at(row))];
+                        if (!code.has_value()) {
+                            code = text_code(values[row]);
+                        }
+                        return *code;
+                    });
+                } else if constexpr (std::is_same_v<C, ibex::Column<std::string>>) {
+                    std::optional<std::pair<std::string_view, std::uint32_t>> last;
+                    each_row([&](std::size_t row) {
+                        const std::string_view value = values[row];
+                        if (!last.has_value() || last->first != value) {
+                            last = {value, text_code(value)};
+                        }
+                        return last->second;
+                    });
+                }
+            },
+            *entry.column);
+        return texts;
+    }
+
+    /// Add the rows of `table` to the divisions that they belong to.
+    void divide(const std::shared_ptr<const runtime::Table>& table,
+                const std::vector<const runtime::ColumnEntry*>& keys) {
+        // Group the rows by one column after the other.
+        std::vector<std::uint32_t> groups(table->rows(), 0);
+        std::vector<Key> group_keys(1);
+        std::vector<std::uint32_t> codes(table->rows());
+        for (const auto* entry : keys) {
+            const Key texts = value_codes(*entry, codes);
+            robin_hood::unordered_flat_map<std::uint64_t, std::uint32_t> known;
+            std::vector<Key> next_keys;
+            for (std::size_t row = 0; row < groups.size(); ++row) {
+                const std::uint64_t both = (std::uint64_t{groups[row]} << 32U) | codes[row];
+                auto found = known.find(both);
+                if (found == known.end()) {
+                    check_divisions(next_keys.size() + 1);
+                    found = known.emplace(both, static_cast<std::uint32_t>(next_keys.size())).first;
+                    next_keys.push_back(group_keys[groups[row]]);
+                    next_keys.back().push_back(texts[codes[row]]);
+                }
+                groups[row] = found->second;
+            }
+            group_keys = std::move(next_keys);
+        }
+        std::vector<std::size_t> counts(group_keys.size(), 0);
+        for (const auto group : groups) {
+            ++counts[group];
+        }
+        std::vector<runtime::Selection> rows(group_keys.size());
+        for (std::size_t group = 0; group < rows.size(); ++group) {
+            rows[group].reserve(counts[group]);
+        }
+        for (std::size_t row = 0; row < groups.size(); ++row) {
+            rows[groups[row]].push_back(row);
+        }
+        for (std::size_t group = 0; group < rows.size(); ++group) {
+            const auto [found, is_new] = divisions_.try_emplace(std::move(group_keys[group]));
+            check_divisions(divisions_.size());
+            auto& division = found->second;
+            division.pending_rows += rows[group].size();
+            division.pending.push_back({.table = table, .rows = std::move(rows[group])});
+        }
+    }
+
+    /// The rows of `piece` without the `by` columns.
+    [[nodiscard]] auto gather(const Piece& piece) const -> runtime::Table {
+        runtime::Table out;
+        const bool all = piece.rows.size() == piece.table->rows();
+        for (const auto& entry : piece.table->columns) {
+            if (std::ranges::find(by_, entry.name) != by_.end()) {
+                continue;
+            }
+            if (all) {
+                out.add_column_from(entry.name, entry);
+                continue;
+            }
+            auto column = std::visit(
+                [&]<typename C>(const C& values) -> runtime::ColumnValue {
+                    if constexpr (std::is_same_v<C, ibex::Column<ibex::Categorical>>) {
+                        ibex::Column<ibex::Categorical>::codes_storage codes;
+                        codes.reserve(piece.rows.size());
+                        for (const auto row : piece.rows) {
+                            codes.push_back(values.code_at(row));
+                        }
+                        return C(values.dictionary_ptr(), values.index_ptr(), std::move(codes));
+                    } else {
+                        C some;
+                        some.reserve(piece.rows.size());
+                        for (const auto row : piece.rows) {
+                            some.push_back(values[row]);
+                        }
+                        some.set_meta(values.meta());
+                        return some;
+                    }
+                },
+                *entry.column);
+            if (!entry.validity.has_value()) {
+                out.add_column(entry.name, std::move(column));
+                continue;
+            }
+            runtime::ValidityBitmap validity(piece.rows.size(), true);
+            for (std::size_t i = 0; i < piece.rows.size(); ++i) {
+                if (!(*entry.validity)[piece.rows[i]]) {
+                    validity.set(i, false);
+                }
+            }
+            out.add_column(entry.name, std::move(column), std::move(validity));
+        }
+        // The `by` columns do not change within a folder, so the others keep the order.
+        if (const auto& ordering = piece.table->ordering(); ordering.has_value()) {
+            auto order = *ordering;
+            std::erase_if(order, [&](const ir::OrderKey& key) {
+                return std::ranges::find(by_, key.name) != by_.end();
+            });
+            if (!order.empty()) {
+                out.set_properties(runtime::TableProperties::sorted_by(std::move(order)));
+            }
+        }
+        return out;
+    }
+
+    void write_file(Division& division, const std::filesystem::path& file) const {
+        Writer writer(dataset::detail::to_text(file), options_.compression, options_.level,
+                      options_.group_rows, options_.statistics);
+        for (auto& piece : division.pending) {
+            writer.push(gather(piece));
+            piece = {};
+        }
+        (void)writer.finish();
+        division.written.push_back(file);
+        division.pending.clear();
+        division.pending_rows = 0;
+    }
+
+    /// Write one file for each division with rows.
+    void write_pending() {
+        std::vector<std::pair<Division*, std::filesystem::path>> small;
+        // One file is encoded on all cores. Small ones are faster side by side.
+        const std::size_t workers =
+            runtime::on_worker_pool_thread()
+                ? 1
+                : std::min(runtime::compute_thread_count(), runtime::process_worker_pool().size());
+        for (auto& [key, division] : divisions_) {
+            if (division.pending_rows == 0) {
+                continue;
+            }
+            auto file = stage_ / (std::to_string(files_++) + ".parquet");
+            if (workers > 1 && division.pending_rows < pending_rows_ / workers) {
+                small.emplace_back(&division, std::move(file));
+            } else {
+                write_file(division, file);
+            }
+        }
+        if (!small.empty()) {
+            std::atomic<std::size_t> next{0};
+            std::vector<std::exception_ptr> errors(small.size());
+            runtime::process_worker_pool()
+                .submit(std::min(workers, small.size()),
+                        [&](std::size_t) {
+                            for (std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                                 i < small.size();
+                                 i = next.fetch_add(1, std::memory_order_relaxed)) {
+                                try {
+                                    write_file(*small[i].first, small[i].second);
+                                } catch (...) {
+                                    errors[i] = std::current_exception();
+                                }
+                            }
+                        })
+                .wait();
+            for (const auto& error : errors) {
+                if (error != nullptr) {
+                    std::rethrow_exception(error);
+                }
+            }
+        }
+        pending_rows_ = 0;
+    }
+
+    /// Move the files into place, and those they replace out of it.
+    void publish() {
+        std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moves;
+        for (std::size_t old = 0; old < existing_.size(); ++old) {
+            Key key = existing_[old].key;
+            for (std::size_t i = 0; i < key.size(); ++i) {
+                // `month=01` holds what `month=1` does.
+                if (const auto whole = key[i].has_value() && whole_[i]
+                                           ? dataset::detail::as_int(*key[i])
+                                           : std::nullopt;
+                    whole.has_value()) {
+                    key[i] = std::to_string(*whole);
+                }
+            }
+            if (divisions_.contains(key)) {
+                moves.emplace_back(existing_[old].path, stage_ / ("old-" + std::to_string(old)));
+            }
+        }
+        std::set<std::filesystem::path> folders;
+        for (const auto& [key, division] : divisions_) {
+            auto folder = root_;
+            for (std::size_t i = 0; i < by_.size(); ++i) {
+                folder /= dataset::detail::to_path(dataset::folder_name(by_[i], key[i]));
+            }
+            std::filesystem::create_directories(folder);
+            if (!folders.insert(std::filesystem::canonical(folder)).second) {
+                throw std::runtime_error("parquet::write: '" + dataset::detail::to_text(folder) +
+                                         "' is the folder of two values, because this file system "
+                                         "does not tell upper from lower case");
+            }
+            for (std::size_t i = 0; i < division.written.size(); ++i) {
+                auto number = std::to_string(i);
+                number.insert(0, 4 - std::min<std::size_t>(4, number.size()), '0');
+                moves.emplace_back(division.written[i], folder / ("part-" + number + ".parquet"));
+            }
+        }
+        std::size_t moved = 0;
+        try {
+            for (; moved < moves.size(); ++moved) {
+                std::filesystem::rename(moves[moved].first, moves[moved].second);
+            }
+        } catch (...) {
+            while (moved > 0) {
+                --moved;
+                std::error_code ignored;
+                std::filesystem::rename(moves[moved].second, moves[moved].first, ignored);
+            }
+            throw;
+        }
+    }
+
+    std::vector<std::string> by_;
+    std::vector<bool> whole_;  ///< which of `by_` are whole numbers
+    FileOptions options_;
+    std::filesystem::path root_;
+    std::filesystem::path stage_;
+    bool made_root_ = false;
+    std::vector<ExistingFile> existing_;
+    std::map<Key, Division> divisions_;
+    std::size_t pending_rows_ = 0;
+    std::size_t files_ = 0;
+    std::int64_t rows_ = 0;
+};
+
+/// Whether `existing` asks to replace files. It only has a meaning with `by`.
+inline auto replaces_existing(std::string_view existing, bool divided) -> bool {
+    if (existing != "error" && existing != "replace") {
+        throw std::invalid_argument("parquet::write: `existing` must be \"error\" or \"replace\"");
+    }
+    if (existing == "replace" && !divided) {
+        throw std::invalid_argument(
+            "parquet::write: `existing` is for a table divided with `by`. One file always "
+            "replaces the one that is there");
+    }
+    return existing == "replace";
+}
+
 inline auto write(const runtime::Table& table, std::string_view path,
                   std::string_view compression = "zstd", int64_t level = 3,
-                  int64_t row_group_size = 122880, bool statistics = true) -> int64_t {
+                  int64_t row_group_size = 122880, bool statistics = true,
+                  const ibex::Column<std::string>& by = {}, std::string_view existing = "error")
+    -> int64_t {
     if (!std::in_range<int>(level)) {
         throw std::invalid_argument("parquet::write: compression level out of range");
+    }
+    const bool replace = replaces_existing(existing, !by.empty());
+    if (!by.empty()) {
+        std::vector<std::string> names;
+        names.reserve(by.size());
+        for (const auto name : by) {
+            names.emplace_back(name);
+        }
+        DividedWriter writer(path, std::move(names), replace,
+                             {.compression = std::string{compression},
+                              .level = static_cast<int>(level),
+                              .group_rows = row_group_size,
+                              .statistics = statistics});
+        writer.push(table);
+        return writer.finish();
     }
     Writer writer(path, compression, static_cast<int>(level), row_group_size, statistics);
     writer.push(table);

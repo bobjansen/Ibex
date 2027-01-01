@@ -1,13 +1,19 @@
-// Six files, in folders that say which year and venue the trades in them are of.
-// The files themselves hold neither. run.sh makes the folders.
+// Trades divided over folders, one for each year and venue. The files themselves hold
+// neither: a folder called year=2024 says it.
 import "parquet";
 
-let a = Table { symbol = ["ACME", "ACME", "INIT"], price = [10.0, 10.5, 99.0], size = [100, 50, 10] };
-let b = Table { symbol = ["INIT", "ACME"], price = [98.0, 11.0], size = [20, 200] };
+let a = Table { symbol = ["ACME", "ACME", "INIT"], price = [10.0, 10.5, 99.0], size = [100, 50, 10] }
+    [update { venue = "X" }];
+let b = Table { symbol = ["INIT", "ACME"], price = [98.0, 11.0], size = [20, 200] }
+    [update { venue = "New York" }];
+let day = rbind(a, b);
+let trades = rbind(
+    day[update { year = 2024 }],
+    day[update { year = 2025, price = price * 2.0 }],
+    day[update { year = 2026 }]);
 
-parquet::write(a, "trades/year=2024/venue=X/part-0.parquet");
-parquet::write(b, "trades/year=2024/venue=New%20York/part-0.parquet");
-parquet::write(a[update { price = price * 2.0 }], "trades/year=2025/venue=X/part-0.parquet");
-parquet::write(b[update { price = price * 2.0 }], "trades/year=2025/venue=New%20York/part-0.parquet");
-parquet::write(a[update { price = price * 3.0 }], "trades/year=2026/venue=X/part-0.parquet");
-parquet::write(b[update { price = price * 3.0 }], "trades/year=2026/venue=New%20York/part-0.parquet");
+parquet::write(trades, "trades", by = ["year", "venue"]);
+
+// The prices of 2026 were wrong. Only the folders of that year are written again.
+parquet::write(parquet::read("trades/")[filter year == 2026, update { price = price * 3.0 }],
+               "trades", by = ["year", "venue"], existing = "replace");

@@ -171,7 +171,8 @@ if(TARGET ibex_parquet)
                                       test_parquet_time_zones.cpp
                                       test_parquet_writer_dictionary.cpp
                                       test_parquet_file_ordering.cpp
-                                      test_parquet_dataset.cpp)
+                                      test_parquet_dataset.cpp
+                                      test_parquet_divided.cpp)
     target_include_directories(ibex_tests SYSTEM PRIVATE
         $<TARGET_PROPERTY:ibex_parquet,INCLUDE_DIRECTORIES>)
     target_link_libraries(ibex_tests PRIVATE ibex_parquet parquet_shared arrow_shared)

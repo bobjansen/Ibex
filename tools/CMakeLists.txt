@@ -81,6 +81,11 @@ endif()
 add_executable(ibex_bench ibex_bench.cpp)
 
 target_include_directories(ibex_bench PRIVATE "${PROJECT_SOURCE_DIR}/libs/csv")
+if(MSVC)
+    # The CSV and Parquet headers give it more sections than an object file may
+    # have in Debug builds (error C1128).
+    target_compile_options(ibex_bench PRIVATE /bigobj)
+endif()
 
 target_link_libraries(ibex_bench
     PRIVATE

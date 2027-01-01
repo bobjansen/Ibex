@@ -257,3 +257,22 @@ TEST_CASE("Errors in a folder of CSV files name the file", "[csv][dataset]") {
     folder.add("c.csv.gz", std::string_view("\x1f\x8b\x08\x00zzzzzzzzzzzzzzzzzzz", 23));
     CHECK_THROWS_WITH(read(folder.path()), ContainsSubstring("c.csv.gz' is a gzip file, and"));
 }
+
+TEST_CASE("CSV files may have names outside ASCII", "[csv][dataset]") {
+    // Names are UTF-8, also on Windows, where the system's own are not.
+    const Folder scratch;
+    const std::string name =
+        "venue=caf\xC3\xA9/donn\xC3\xA9"
+        "es.csv";
+    scratch.add("plain.csv", "id\n1\n2\n");
+    ext::csv::write(read(scratch.path("plain.csv")), scratch.path() + "/trades/" + name);
+    CHECK(ints(read(scratch.path() + "/trades/" + name), "id") == std::vector<std::int64_t>{1, 2});
+    const auto folder = read(scratch.path("trades"));
+    CHECK(ints(folder, "id") == std::vector<std::int64_t>{1, 2});
+    CHECK(folder.find("venue") != nullptr);
+    ibex::csv::detail::CsvReadOptions options;
+    options.schema = ibex::csv::detail::csv_parse_schema("id:int");
+    const auto lazy = ibex::csv::detail::csv_lazy_read(scratch.path() + "/trades/" + name, options);
+    REQUIRE(lazy.has_value());
+    CHECK(*lazy != nullptr);
+}

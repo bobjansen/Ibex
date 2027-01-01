@@ -126,7 +126,7 @@ inline void close_and_remove_temp(std::FILE* file, const std::string& path) {
         (void)std::fclose(file);
     }
     std::error_code ec;
-    std::filesystem::remove(path, ec);
+    std::filesystem::remove(ibex::dataset::detail::to_path(path), ec);
 }
 
 // mkstemp() is POSIX-only; use stdio's "x" exclusive-create flag instead
@@ -145,9 +145,9 @@ inline auto make_temp_parquet_file() -> std::pair<std::FILE*, std::string> {
     for (int attempt = 0; attempt < 16; ++attempt) {
         std::ostringstream name;
         name << "ibex-parquet-" << std::hex << rng();
-        auto path = (temp_dir / name.str()).string();
-        if (std::FILE* file = std::fopen(path.c_str(), "wbx")) {
-            return {file, path};
+        const auto path = temp_dir / name.str();
+        if (std::FILE* file = std::fopen(path.string().c_str(), "wbx")) {
+            return {file, ibex::dataset::detail::to_text(path)};
         }
     }
     throw std::runtime_error("parquet::read: failed to create temp file: " +
@@ -309,7 +309,7 @@ inline auto open_parquet_input(std::string_view path)
         auto temp_path = download_https_to_temp(path);
         auto input_result = arrow::io::ReadableFile::Open(temp_path);
         std::error_code remove_ec;
-        std::filesystem::remove(temp_path, remove_ec);
+        std::filesystem::remove(ibex::dataset::detail::to_path(temp_path), remove_ec);
         if (!input_result.ok()) {
             throw std::runtime_error("parquet::read: failed to open downloaded '" + path_string +
                                      "' (" + input_result.status().ToString() + ")");
@@ -338,7 +338,7 @@ inline auto open_parquet_input(std::string_view path)
 #endif
 
     std::error_code ec;
-    const bool exists = std::filesystem::exists(path_string, ec);
+    const bool exists = std::filesystem::exists(ibex::dataset::detail::to_path(path_string), ec);
     if (ec) {
         throw std::runtime_error("parquet::read: failed to inspect path '" + path_string +
                                  "': " + ec.message());

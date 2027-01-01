@@ -398,7 +398,7 @@ class CsvSource {
             ::close(fd);
         }
 #endif
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(ibex::dataset::detail::to_path(path), std::ios::binary);
         if (!in) {
             throw std::runtime_error("csv::read: failed to open '" + path + "'");
         }
@@ -985,9 +985,9 @@ inline auto csv_open_unique_temp(const std::filesystem::path& dir, std::string& 
     std::random_device rd;
     std::mt19937_64 rng(rd());
     for (int attempt = 0; attempt < 100; ++attempt) {
-        auto candidate = (dir / ("ibex-csv-" + std::to_string(rng()) + ".tmp")).string();
-        if (std::FILE* fp = std::fopen(candidate.c_str(), "wbx"); fp != nullptr) {
-            out_path = std::move(candidate);
+        const auto candidate = (dir / ("ibex-csv-" + std::to_string(rng()) + ".tmp"));
+        if (std::FILE* fp = std::fopen(candidate.string().c_str(), "wbx"); fp != nullptr) {
+            out_path = ibex::dataset::detail::to_text(candidate);
             return fp;
         }
     }
@@ -1025,7 +1025,7 @@ inline auto csv_download_https_to_temp(std::string_view url) -> std::string {
             fp_open = false;
         }
         std::error_code rm_ec;
-        std::filesystem::remove(temp_path, rm_ec);
+        std::filesystem::remove(ibex::dataset::detail::to_path(temp_path), rm_ec);
     };
 
     CURL* curl = api.easy_init();
@@ -1068,7 +1068,7 @@ inline auto csv_download_https_to_temp(std::string_view url) -> std::string {
 
     if (rc != CURLE_OK) {
         std::error_code rm_ec;
-        std::filesystem::remove(temp_path, rm_ec);
+        std::filesystem::remove(ibex::dataset::detail::to_path(temp_path), rm_ec);
         const std::string detail =
             error_buffer[0] != '\0' ? error_buffer.data() : api.easy_strerror(rc);
         throw std::runtime_error("csv::read: failed to download '" + url_string + "' (" + detail +
@@ -1076,7 +1076,7 @@ inline auto csv_download_https_to_temp(std::string_view url) -> std::string {
     }
     if (close_result != 0) {
         std::error_code rm_ec;
-        std::filesystem::remove(temp_path, rm_ec);
+        std::filesystem::remove(ibex::dataset::detail::to_path(temp_path), rm_ec);
         throw std::runtime_error("csv::read: failed to finish temp download for '" + url_string +
                                  "'");
     }
@@ -1086,29 +1086,29 @@ inline auto csv_download_https_to_temp(std::string_view url) -> std::string {
 
 struct CsvLocalPath {
     std::string path;
-    bool is_temp = false;
+    std::filesystem::path temp;  ///< A download to remove, or empty.
     ~CsvLocalPath() {
-        if (is_temp) {
+        if (!temp.empty()) {
             std::error_code ec;
-            std::filesystem::remove(path, ec);
+            std::filesystem::remove(temp, ec);
         }
     }
     CsvLocalPath() = default;
     CsvLocalPath(const CsvLocalPath&) = delete;
     auto operator=(const CsvLocalPath&) -> CsvLocalPath& = delete;
     CsvLocalPath(CsvLocalPath&& other) noexcept
-        : path(std::move(other.path)), is_temp(other.is_temp) {
-        other.is_temp = false;
+        : path(std::move(other.path)), temp(std::move(other.temp)) {
+        other.temp.clear();
     }
     auto operator=(CsvLocalPath&& other) noexcept -> CsvLocalPath& {
         if (this != &other) {
-            if (is_temp) {
+            if (!temp.empty()) {
                 std::error_code ec;
-                std::filesystem::remove(path, ec);
+                std::filesystem::remove(temp, ec);
             }
             path = std::move(other.path);
-            is_temp = other.is_temp;
-            other.is_temp = false;
+            temp = std::move(other.temp);
+            other.temp.clear();
         }
         return *this;
     }
@@ -1119,7 +1119,7 @@ inline auto resolve_csv_path(std::string_view path) -> CsvLocalPath {
     if (is_https_uri(path)) {
 #ifdef IBEX_CSV_HAVE_CURL
         out.path = csv_download_https_to_temp(path);
-        out.is_temp = true;
+        out.temp = ibex::dataset::detail::to_path(out.path);
         return out;
 #else
         throw std::runtime_error(
@@ -2352,7 +2352,7 @@ inline auto read_csv_with_options(std::string_view path, const CsvReadOptions& o
     auto local = resolve_csv_path(path);
     const std::string path_string = local.path;
     std::error_code ec;
-    const bool exists = std::filesystem::exists(path_string, ec);
+    const bool exists = std::filesystem::exists(ibex::dataset::detail::to_path(path_string), ec);
     if (ec) {
         throw std::runtime_error("csv::read: failed to inspect path '" + path_string +
                                  "': " + ec.message());
@@ -3458,7 +3458,7 @@ inline auto csv_lazy_read(std::string_view path, const CsvReadOptions& options)
     }
     const std::string path_string{path};
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(path_string, ec)) {
+    if (!std::filesystem::is_regular_file(ibex::dataset::detail::to_path(path_string), ec)) {
         return ibex::runtime::LazyTablePtr{};
     }
     try {
@@ -3683,12 +3683,12 @@ inline auto write(const ibex::runtime::Table& table, std::string_view path) -> s
                                      std::string{ending} + "'");
         }
     }
-    if (const std::filesystem::path parent = std::filesystem::path(path_str).parent_path();
-        !parent.empty()) {
+    const auto file_path = ibex::dataset::detail::to_path(path_str);
+    if (const std::filesystem::path parent = file_path.parent_path(); !parent.empty()) {
         std::error_code mkdir_ec;
         std::filesystem::create_directories(parent, mkdir_ec);
     }
-    std::ofstream ofs{path_str};
+    std::ofstream ofs{file_path};
     if (!ofs) {
         throw std::runtime_error("csv::write: cannot open for writing: " + path_str);
     }

@@ -23,7 +23,7 @@ ibex_read_csv(
 )
 }
 \arguments{
-\item{path}{A local path. For \code{ibex_read_parquet()} also a folder or a pattern, such as \code{"trades/"} or \code{"trades/year=2026/*.parquet"}.}
+\item{path}{A local path: a file, a folder such as \code{"trades/"}, or a pattern such as \code{"trades/year=2026/*.parquet"}.}
 \item{delim}{The character between fields.}
 \item{col_names}{Whether the first row holds the column names. Without them the columns are called \code{col1}, \code{col2} and so on.}
 \item{col_types}{A character vector of column types: \code{"int"}, \code{"double"}, \code{"str"}, \code{"cat"} (text that collects as a factor and groups faster), \code{"date"}, \code{"timestamp"} or \code{"decimal(p,s)"}. With names, each is the type of the column of that name. Without, they go by position. Other columns are inferred.}
@@ -53,8 +53,10 @@ the value 2026 in the column \code{year}, and \code{filter(year == 2026)} then r
 only that folder. Such columns hold whole numbers or dates if all their values are,
 and otherwise text, which collects as a factor.
 
-\code{ibex_read_csv()} reads the whole file at once, and its rows stay in Ibex. Numbers
-are recognised; dates and timestamps need \code{col_types}, or they are read as
+\code{ibex_read_csv()} reads the whole file at once, and its rows stay in Ibex. It also
+takes a folder or a pattern, for all \code{.csv} and \code{.csv.gz} files, as above, but
+then reads them all: to read one year, name its folder in \code{path}. Numbers
+are recognised, in a folder by the values of all files together; dates and timestamps need \code{col_types}, or they are read as
 text. A timestamp looks like \code{2026-01-05 09:30:00}. A CSV file cannot say
 which time zone such times are in, so name it with \code{tz} if it is not UTC. A
 timestamp that ends in \code{Z} or an offset such as \code{+01:00} needs no such

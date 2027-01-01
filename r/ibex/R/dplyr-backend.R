@@ -300,15 +300,17 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #' columns hold whole numbers or dates if all their values are, and otherwise text,
 #' which collects as a factor.
 #'
-#' `ibex_read_csv()` reads the whole file at once, and its rows stay in Ibex. Numbers
-#' are recognised; dates and timestamps need `col_types`, or they are read as
+#' `ibex_read_csv()` reads the whole file at once, and its rows stay in Ibex. It also
+#' takes a folder or a pattern, for all `.csv` and `.csv.gz` files, as above, but then
+#' reads them all: to read one year, name its folder in `path`. Numbers
+#' are recognised, in a folder by the values of all files together; dates and timestamps need `col_types`, or they are read as
 #' text. A timestamp looks like `2026-01-05 09:30:00`. A CSV file cannot say which
 #' time zone such times are in, so name it with `tz` if it is not UTC. A timestamp
 #' that ends in `Z` or an offset such as `+01:00` needs no such help. A file
 #' compressed with gzip, such as `trades.csv.gz`, is read as it is.
 #'
-#' @param path A local path. For `ibex_read_parquet()` also a folder or a pattern,
-#'   such as `"trades/"` or `"trades/year=2026/*.parquet"`.
+#' @param path A local path: a file, a folder such as `"trades/"`, or a pattern such as
+#'   `"trades/year=2026/*.parquet"`.
 #' @param delim The character between fields.
 #' @param col_names Whether the first row holds the column names. Without them
 #'   the columns are called `col1`, `col2` and so on.
@@ -345,7 +347,7 @@ ibex_read_parquet <- function(path, session = ibex_default_session(), name = NUL
 ibex_read_csv <- function(path, delim = ",", col_names = TRUE, col_types = NULL, na = c("", "NA"),
                           tz = "UTC", session = ibex_default_session(), name = NULL,
                           fallback = c("r", "warn", "error", "collect")) {
-    file <- ibex_file_path(path)
+    file <- ibex_file_path(path, several = TRUE)
     if (!is.character(delim) || length(delim) != 1L || is.na(delim) || nchar(delim, "bytes") != 1L) {
         rlang::abort("`delim` must be a single one-byte character.")
     }
@@ -380,8 +382,21 @@ ibex_read_csv <- function(path, delim = ",", col_names = TRUE, col_types = NULL,
 #' Folders that do not exist yet are made, and a file that does is replaced. A Parquet
 #' file may be replaced by a query that reads it.
 #'
+#' With `by`, `ibex_write_parquet()` divides the rows over folders. `by = "year"` makes
+#' the folders `year=2025`, `year=2026` and so on below `path`, with the rows of each
+#' year. `ibex_read_parquet(path)` gives the whole table back, with `year` as its last
+#' column, and a filter on `year` then reads only the folders it needs. The columns can
+#' hold whole numbers (integers, not doubles), dates or text. Text that looks like a
+#' number, such as `"01"`, is read back as one. All files are complete before any is
+#' put in place, so an error leaves the folder as it was.
+#'
 #' @param x An `ibex_tbl`, or a data frame. Groups are not written.
-#' @param path The path of the local file to write.
+#' @param path The path of the local file to write, or with `by` of the folder.
+#' @param by The names of columns to divide the rows by, from the outer folder in.
+#' @param existing With `by`, what to do if the folder has files in it already. By
+#'   default that is an error. `"replace"` puts the new files in place of those in the
+#'   same folders, and leaves the other folders as they are: to write one year again,
+#'   write only that year.
 #' @param compression `"zstd"`, `"snappy"` or `"uncompressed"`.
 #' @return `x`, invisibly.
 #' @examples
@@ -391,12 +406,29 @@ ibex_read_csv <- function(path, delim = ",", col_names = TRUE, col_types = NULL,
 #' ibex_read_csv("trades.csv.gz") |>
 #'   filter(price > 10) |>
 #'   ibex_write_parquet("trades.parquet")
+#'
+#' # One folder for each year
+#' ibex_read_parquet("trades.parquet") |>
+#'   ibex_write_parquet("trades", by = "year")
 #' }
 #' @export
-ibex_write_parquet <- function(x, path, compression = c("zstd", "snappy", "uncompressed")) {
+ibex_write_parquet <- function(x, path, by = NULL, existing = c("error", "replace"),
+                               compression = c("zstd", "snappy", "uncompressed")) {
+    existing <- match.arg(existing)
     compression <- match.arg(compression)
+    if (!is.null(by) && (!is.character(by) || !length(by) || anyNA(by))) {
+        rlang::abort("`by` must be a character vector of column names.")
+    }
+    if (is.null(by) && existing != "error") {
+        rlang::abort("`existing` is for a table divided with `by`. One file always replaces the one that is there.")
+    }
+    divided <- if (!is.null(by)) {
+        paste0(", by = [", paste(vapply(by, ibex_quote_string, character(1)), collapse = ", "),
+               "], existing = ", ibex_quote_string(existing))
+    }
     ibex_write_file(x, path, 'import "parquet";', "parquet::write",
-                    paste0(", compression = ", ibex_quote_string(compression)))
+                    paste0(", compression = ", ibex_quote_string(compression), divided),
+                    folder = !is.null(by))
 }
 
 #' @rdname ibex_write_parquet
@@ -408,12 +440,12 @@ ibex_write_csv <- function(x, path) {
     ibex_write_file(x, path, 'import "csv";', "csv::write", "")
 }
 
-ibex_write_file <- function(x, path, declaration, writer, arguments) {
+ibex_write_file <- function(x, path, declaration, writer, arguments, folder = FALSE) {
     if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
         rlang::abort("`path` must be one non-empty, non-missing character string.")
     }
     if (grepl("^[A-Za-z][A-Za-z0-9+.-]+://", path)) rlang::abort("`path` must be the path of a local file.")
-    if (dir.exists(path)) rlang::abort(paste0("`path` is a folder: ", path))
+    if (!folder && dir.exists(path)) rlang::abort(paste0("`path` is a folder: ", path))
     table <- if (inherits(x, "ibex_tbl")) x else ibex_tbl(x)
     ibex_assert_live(table)
     session_eval(table$session, declaration)

@@ -200,7 +200,8 @@ such as `+01:00`. If they are local times, name the zone with `tz`:
 ibex_read_csv("trades.csv", col_types = c(time = "timestamp"), tz = "America/New_York")
 ```
 
-A CSV file compressed with gzip, such as `trades.csv.gz`, is read as it is.
+A CSV file compressed with gzip, such as `trades.csv.gz`, is read as it is. A folder or
+a pattern works as for Parquet files, but all of its files are read.
 
 ## Writing files
 
@@ -215,6 +216,19 @@ ibex_read_csv("trades.csv.gz", col_types = c(symbol = "cat", time = "timestamp")
 
 Use Parquet to read a table again later: it keeps the types and is smaller and faster.
 In a CSV file missing values are empty fields, and times are in UTC.
+
+`by` divides the rows over folders `year=2025`, `year=2026` and so on, of which a later
+`filter(year == 2026)` reads only one. To write one year again, replace its folder:
+
+```r
+trades |> ibex_write_parquet("trades", by = "year")
+
+trades |>
+  filter(year == 2026) |>
+  ibex_write_parquet("trades", by = "year", existing = "replace")
+```
+
+Without `existing = "replace"`, writing to a folder that has files in it is an error.
 
 ## Group, don't loop
 

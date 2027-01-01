@@ -507,3 +507,49 @@ test_that("a session releases a bound table once nothing refers to it", {
     rm(late)
     expect_true(held(sweep()))
 })
+
+test_that("ibex_read_csv() reads a folder and a pattern as one table", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("csv", .Platform$dynlib.ext)))), "CSV plugin not on the plugin path")
+    session <- create_session(plugin_paths = paths)
+    dir <- tempfile()
+    on.exit(unlink(dir, recursive = TRUE))
+    for (year in 2025:2026) dir.create(file.path(dir, paste0("year=", year)), recursive = TRUE)
+    writeLines(c("x,s", "1,a", "NA,b"), file.path(dir, "year=2025", "a.csv"))
+    gz <- gzfile(file.path(dir, "year=2026", "b.csv.gz"), "w")
+    writeLines(c("s,x", "c,2.5"), gz)
+    close(gz)
+    all <- ibex_read_csv(dir, session = session, fallback = "error")
+    expect_equal(dplyr::collect(all), tibble::tibble(x = c(1, NA, 2.5), s = c("a", "b", "c"), year = c(2025, 2025, 2026)))
+    some <- ibex_read_csv(file.path(dir, "*", "*.gz"), session = session)
+    expect_equal(dplyr::collect(some)$year, 2026)
+    expect_error(ibex_read_csv(file.path(dir, "*.csv"), session = session), "no CSV files in")
+})
+
+test_that("ibex_write_parquet() divides the rows over folders", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("parquet", .Platform$dynlib.ext)))),
+                "Parquet plugin not on the plugin path")
+    session <- create_session(plugin_paths = paths)
+    dir <- tempfile()
+    on.exit(unlink(dir, recursive = TRUE))
+    data <- tibble::tibble(x = c(1, 2, 3, 4), venue = factor(c("X", "New York", "X", NA)), year = c(2025L, 2026L, 2026L, 2026L))
+    table <- ibex_tbl(data, session = session)
+    read <- function() dplyr::collect(dplyr::arrange(ibex_read_parquet(dir, session = session), x))
+    expect_identical(ibex_write_parquet(table, dir, by = c("year", "venue")), table)
+    expect_equal(sort(list.files(dir, recursive = TRUE)),
+                 sort(c("year=2025/venue=X/part-0000.parquet", "year=2026/venue=New York/part-0000.parquet",
+                        "year=2026/venue=X/part-0000.parquet",
+                        "year=2026/venue=__HIVE_DEFAULT_PARTITION__/part-0000.parquet")))
+    back <- read()
+    expect_equal(back$x, data$x)
+    expect_equal(back$year, as.numeric(data$year))
+    expect_equal(as.character(back$venue), as.character(data$venue))
+    expect_error(ibex_write_parquet(table, dir, by = c("year", "venue")), "could not write")
+    ibex_write_parquet(dplyr::mutate(dplyr::filter(table, year == 2025L), x = -1), dir,
+                       by = c("year", "venue"), existing = "replace")
+    expect_equal(read()$x, c(-1, 2, 3, 4))
+    expect_error(ibex_write_parquet(table, dir, by = character()), "character vector of column names")
+    expect_error(ibex_write_parquet(table, dir, existing = "replace"), "`existing` is for")
+    expect_error(ibex_write_parquet(table, dir), "`path` is a folder")
+})

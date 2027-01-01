@@ -304,7 +304,8 @@ ibex_tbl <- function(x, session = ibex_default_session(), name = NULL,
 #' are recognised; dates and timestamps need `col_types`, or they are read as
 #' text. A timestamp looks like `2026-01-05 09:30:00`. A CSV file cannot say which
 #' time zone such times are in, so name it with `tz` if it is not UTC. A timestamp
-#' that ends in `Z` or an offset such as `+01:00` needs no such help.
+#' that ends in `Z` or an offset such as `+01:00` needs no such help. A file
+#' compressed with gzip, such as `trades.csv.gz`, is read as it is.
 #'
 #' @param path A local path. For `ibex_read_parquet()` also a folder or a pattern,
 #'   such as `"trades/"` or `"trades/year=2026/*.parquet"`.
@@ -365,6 +366,72 @@ ibex_read_csv <- function(path, delim = ",", col_names = TRUE, col_types = NULL,
     ibex_file_tbl(session, "csv", 'import "csv";', call, name %||% path, match.arg(fallback))
 }
 
+#' Write a table to a Parquet or CSV file
+#'
+#' Ibex runs the query and writes its result itself, so that the rows do not pass
+#' through R. A query on a Parquet file is written while it is read where that is
+#' possible, so the data may be larger than memory.
+#'
+#' Missing values are empty fields in a CSV file, and dates and times are written as
+#' `2026-01-05` and `2026-01-05T09:30:00Z`, in UTC. To read those back as dates and
+#' times, name them in the `col_types` of [ibex_read_csv()]. A Parquet file keeps all
+#' types, and factors as text with a dictionary.
+#'
+#' Folders that do not exist yet are made, and a file that does is replaced. A Parquet
+#' file may be replaced by a query that reads it.
+#'
+#' @param x An `ibex_tbl`, or a data frame. Groups are not written.
+#' @param path The path of the local file to write.
+#' @param compression `"zstd"`, `"snappy"` or `"uncompressed"`.
+#' @return `x`, invisibly.
+#' @examples
+#' \dontrun{
+#' library(dplyr)
+#'
+#' ibex_read_csv("trades.csv.gz") |>
+#'   filter(price > 10) |>
+#'   ibex_write_parquet("trades.parquet")
+#' }
+#' @export
+ibex_write_parquet <- function(x, path, compression = c("zstd", "snappy", "uncompressed")) {
+    compression <- match.arg(compression)
+    ibex_write_file(x, path, 'import "parquet";', "parquet::write",
+                    paste0(", compression = ", ibex_quote_string(compression)))
+}
+
+#' @rdname ibex_write_parquet
+#' @export
+ibex_write_csv <- function(x, path) {
+    if (is.character(path) && any(grepl("[.](gz|zst|bz2|xz|zip)$", path))) {
+        rlang::abort("ibex_write_csv() does not compress. Give a `path` that ends in .csv.")
+    }
+    ibex_write_file(x, path, 'import "csv";', "csv::write", "")
+}
+
+ibex_write_file <- function(x, path, declaration, writer, arguments) {
+    if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
+        rlang::abort("`path` must be one non-empty, non-missing character string.")
+    }
+    if (grepl("^[A-Za-z][A-Za-z0-9+.-]+://", path)) rlang::abort("`path` must be the path of a local file.")
+    if (dir.exists(path)) rlang::abort(paste0("`path` is a folder: ", path))
+    table <- if (inherits(x, "ibex_tbl")) x else ibex_tbl(x)
+    ibex_assert_live(table)
+    session_eval(table$session, declaration)
+    file <- ibex_quote_string(ibex_absolute_path(path))
+    tryCatch(
+        ibex_execute_plan(table, function(query, observed) session_eval(
+            table$session,
+            paste0(writer, "(", sub(";$", "", query$code), ", ", file, arguments, ");"),
+            scalars = if (length(query$scalars)) query$scalars else NULL
+        )),
+        error = function(e) {
+            if (inherits(e, "dplyr_error_join")) rlang::cnd_signal(e)
+            rlang::abort(paste0("Ibex could not write ", path, "."), parent = e, class = "ibex_execution_error")
+        }
+    )
+    invisible(x)
+}
+
 # The `schema` argument of csv::read() for `col_types`, with the timestamps in `tz`.
 ibex_csv_schema <- function(col_types, tz) {
     if (!is.character(tz) || length(tz) != 1L || is.na(tz) || !nzchar(tz)) {
@@ -396,14 +463,19 @@ ibex_file_path <- function(path, several = FALSE) {
     }
     if (grepl("^[A-Za-z][A-Za-z0-9+.-]+://", path)) return(path)
     if (several && (dir.exists(path) || (!file.exists(path) && grepl("[*?]", path)))) {
-        # Not normalizePath(): a link called year=2026 must keep its name.
-        path <- path.expand(path)
-        if (.Platform$OS.type == "windows") path <- chartr("\\", "/", path)
-        if (!grepl("^([A-Za-z]:)?/", path)) path <- paste0(sub("/$", "", getwd()), "/", path)
-        return(enc2utf8(path))
+        return(ibex_absolute_path(path))
     }
     if (!file.exists(path)) rlang::abort(paste0("`path` does not exist: ", path))
     enc2utf8(normalizePath(path, winslash = "/"))
+}
+
+# Not normalizePath(): a link called year=2026 must keep its name, and a file to write
+# need not exist.
+ibex_absolute_path <- function(path) {
+    path <- path.expand(path)
+    if (.Platform$OS.type == "windows") path <- chartr("\\", "/", path)
+    if (!grepl("^([A-Za-z]:)?/", path)) path <- paste0(sub("/$", "", getwd()), "/", path)
+    enc2utf8(path)
 }
 
 # The lazy table that `call`, a read by `plugin`, gives. `declaration` makes the

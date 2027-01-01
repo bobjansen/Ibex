@@ -297,6 +297,89 @@ test_that("a Parquet file of many row groups is read on several cores", {
     expect_identical(tail(out, 1), "finished")
 })
 
+test_that("a query is written to a file without going through R", {
+    paths <- default_plugin_paths()
+    for (plugin in c("csv", "parquet")) {
+        skip_if_not(any(file.exists(file.path(paths, paste0(plugin, .Platform$dynlib.ext)))),
+                    paste(plugin, "plugin not on the plugin path"))
+    }
+    dir <- tempfile()
+    dir.create(dir)
+    old <- setwd(dir)
+    on.exit({setwd(old); unlink(dir, recursive = TRUE)})
+    session <- create_session(plugin_paths = paths)
+    data <- tibble::tibble(s = factor(c("a", "b,c", NA)), x = c(1.5, NA, 3), i = c(1, 2, 3),
+                           d = as.Date("2026-01-05") + 0:2, b = c(TRUE, NA, FALSE),
+                           t = as.POSIXct("2026-01-05 09:30:00", tz = "UTC") + 0:2)
+    table <- ibex_tbl(data, session = session, fallback = "error")
+    limit <- 2
+    query <- dplyr::filter(table, i <= limit)
+    expect_invisible(ibex_write_parquet(query, "new/a.parquet"))
+    expect_identical(ibex_write_parquet(query, "a.parquet", compression = "snappy"), query)
+    back <- function(path) ibex_read_parquet(path, session = session, fallback = "error")
+    expect_equal(dplyr::collect(back("new/a.parquet")), droplevels(data[1:2, ]))
+    expect_equal(dplyr::collect(back("a.parquet")), droplevels(data[1:2, ]))
+
+    ibex_write_csv(query, "a.csv")
+    expect_identical(readLines("a.csv"), c("s,x,i,d,b,t", "a,1.5,1,2026-01-05,true,2026-01-05T09:30:00Z",
+                                           "\"b,c\",,2,2026-01-06,,2026-01-05T09:30:01Z"))
+    read <- ibex_read_csv("a.csv", col_types = c(s = "cat", d = "date", t = "timestamp"), session = session)
+    expect_equal(dplyr::collect(read)[c("s", "x", "d", "t")], droplevels(data[1:2, c("s", "x", "d", "t")]))
+
+    # Groups, a join, and a step that runs in R.
+    grouped <- dplyr::group_by(ibex_tbl(data, session = session), s)
+    ibex_write_parquet(dplyr::mutate(grouped, n = dplyr::n()), "g.parquet")
+    expect_equal(dplyr::collect(back("g.parquet"))$n, c(1, 1, 1))
+    ibex_write_csv(dplyr::inner_join(table, dplyr::select(table, i, y = x), by = "i"), "j.csv")
+    expect_length(readLines("j.csv"), 4L)
+    f <- function(x) rev(x)
+    environment(f) <- globalenv()
+    ibex_write_csv(dplyr::mutate(ibex_tbl(data, session = session), r = f(i)), "r.csv")
+    expect_equal(utils::read.csv("r.csv")$r, c(3, 2, 1))
+
+    # A data frame, without a session.
+    ibex_write_csv(data.frame(a = 1:2), "d.csv")
+    expect_identical(readLines("d.csv"), c("a", "1", "2"))
+
+    expect_error(ibex_write_csv(table, "a.csv.gz"), "does not compress")
+    expect_error(ibex_write_csv(table, "new"), "`path` is a folder: new")
+    expect_error(ibex_write_parquet(table, "s3://bucket/a.parquet"), "local file")
+    expect_error(ibex_write_parquet(table, character()), "one non-empty")
+    bad <- dplyr::mutate(table, y = x)
+    file.create("file")
+    expect_error(ibex_write_parquet(bad, "file/a.parquet"), "could not write file/a.parquet")
+})
+
+test_that("a query may replace the Parquet file that it reads", {
+    skip_on_os("windows")  # which does not replace an open file
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("parquet", .Platform$dynlib.ext)))),
+                "Parquet plugin not on the plugin path")
+    session <- create_session(plugin_paths = paths)
+    path <- tempfile(fileext = ".parquet")
+    on.exit(unlink(path))
+    ibex_write_parquet(ibex_tbl(data.frame(x = as.numeric(1:300000)), session = session), path)
+    lazy <- ibex_read_parquet(path, session = session, fallback = "error")
+    ibex_write_parquet(dplyr::mutate(dplyr::filter(lazy, x > 10), x = x * 2), path)
+    again <- dplyr::collect(ibex_read_parquet(path, session = session))
+    expect_equal(again$x, 2 * (11:300000))
+})
+
+test_that("ibex_read_csv() reads a gzip file", {
+    paths <- default_plugin_paths()
+    skip_if_not(any(file.exists(file.path(paths, paste0("csv", .Platform$dynlib.ext)))), "CSV plugin not on the plugin path")
+    session <- create_session(plugin_paths = paths)
+    path <- tempfile(fileext = ".csv.gz")
+    on.exit(unlink(path))
+    data <- data.frame(id = as.numeric(1:5000), s = rep(c("x", "y z"), 2500))
+    connection <- gzfile(path, "w")
+    utils::write.csv(data, connection, row.names = FALSE)
+    close(connection)
+    expect_equal(as.data.frame(dplyr::collect(ibex_read_csv(path, col_types = c(s = "str"), session = session))), data)
+    writeBin(readBin(path, "raw", file.size(path))[1:200], path)
+    expect_error(ibex_read_csv(path, session = session), "is damaged or not complete")
+})
+
 test_that("ibex_read_csv() returns a lazy table", {
     paths <- default_plugin_paths()
     skip_if_not(any(file.exists(file.path(paths, paste0("csv", .Platform$dynlib.ext)))), "CSV plugin not on the plugin path")

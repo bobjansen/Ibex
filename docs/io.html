@@ -525,11 +525,41 @@ trades[<span class="kw">filter</span> year == 2026 &amp;&amp; price &gt; 10.0, <
         </ul>
         <p>
           Opening the table reads the footer of every file, which takes a
-          millisecond or two for 200 files on a local disk. Folders on S3, folders of
-          CSV files, and writing a table divided over folders are not supported.
-          <code>examples/parquet_folder/run.sh</code> in the repository writes a
-          folder like this one and queries it.
+          millisecond or two for 200 files on a local disk. Folders on S3 are not
+          supported. <code>examples/parquet_folder/run.sh</code> in the repository
+          writes a folder like this one and queries it.
         </p>
+        <p>
+          <code>csv::read</code> takes a folder or a pattern too, for files that end in
+          <code>.csv</code> or <code>.csv.gz</code>. It reads all of them at once, so to read
+          one year, name its folder. Types are inferred from all files together, as if
+          they were one file.
+        </p>
+      </article>
+      <article class="card" style="margin-top:1rem;">
+        <h3 id="parquet-by">Divide a table over folders</h3>
+        <p>
+          Name the columns to divide by, and <code>parquet::write</code> makes a folder for
+          each of their values. Queries that filter on those columns then read only the
+          folders they need.
+        </p>
+<pre><code><span class="fn-name">parquet::write</span>(trades, <span class="str">"trades"</span>, by = [<span class="str">"year"</span>, <span class="str">"venue"</span>]);
+
+<span class="cm">// Write 2026 again. The other years stay as they are.</span>
+<span class="fn-name">parquet::write</span>(trades[<span class="kw">filter</span> year == 2026], <span class="str">"trades"</span>, by = [<span class="str">"year"</span>, <span class="str">"venue"</span>],
+               existing = <span class="str">"replace"</span>);</code></pre>
+        <ul>
+          <li><strong>Files that are there already</strong> are an error, so nothing is lost or
+            mixed by accident. <code>existing = "replace"</code> replaces the files in the
+            folders that get rows, and only those.</li>
+          <li><strong>An error leaves the folder as it was.</strong> All files are complete before
+            any is put in place.</li>
+          <li><strong>The columns</strong> can be <code>Int64</code>, <code>Date</code> or text. Text
+            that looks like a number, such as <code>"01"</code>, is read back as one.</li>
+          <li><strong>Choose columns with few values.</strong> A folder for each day is fine, one
+            for each customer is not: many small files are slow to read, and more than
+            10,000 folders are an error.</li>
+        </ul>
       </article>
       <article class="card" style="margin-top:1rem;">
         <h3>Write Parquet</h3>

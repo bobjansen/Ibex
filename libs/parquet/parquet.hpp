@@ -31,6 +31,7 @@
 
 #include <ibex/core/column.hpp>
 #include <ibex/core/time.hpp>
+#include <ibex/runtime/dataset_paths.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
@@ -103,7 +104,6 @@
 #if !defined(IBEX_PARQUET_LOCAL_ONLY)
 #include "../common/curl_api.hpp"
 #endif
-#include "dataset_paths.hpp"
 #include "dictionary_policy.hpp"
 #include "selection_check.hpp"
 #include "stats_range.hpp"
@@ -5498,9 +5498,8 @@ struct ParquetDatasetFile {
 class ParquetFolderColumn {
    public:
     /// `column.values` must be of `column.type`, or null.
-    explicit ParquetFolderColumn(ibex::parquet_dataset::FolderColumn column)
-        : column_(std::move(column)) {
-        if (column_.type != ibex::parquet_dataset::FolderType::Text) {
+    explicit ParquetFolderColumn(ibex::dataset::FolderColumn column) : column_(std::move(column)) {
+        if (column_.type != ibex::dataset::FolderType::Text) {
             return;
         }
         std::map<std::string, std::int32_t, std::less<>> known;
@@ -5530,7 +5529,7 @@ class ParquetFolderColumn {
     /// The same column for only `files`.
     [[nodiscard]] auto of_files(const ibex::runtime::Selection& files) const
         -> ParquetFolderColumn {
-        ibex::parquet_dataset::FolderColumn some{
+        ibex::dataset::FolderColumn some{
             .name = column_.name, .type = column_.type, .values = {}, .texts = {}};
         some.values.reserve(files.size());
         for (const std::size_t file : files) {
@@ -5548,7 +5547,7 @@ class ParquetFolderColumn {
     /// Add the column with, for each of `runs`, the value of its file in all its rows.
     void add_to(ibex::runtime::Table& table, const std::vector<Run>& runs,
                 const ibex::runtime::ExecutionContext& exec) const {
-        using ibex::parquet_dataset::FolderType;
+        using ibex::dataset::FolderType;
         std::vector<std::size_t> starts;
         starts.reserve(runs.size());
         std::size_t rows = 0;
@@ -5650,7 +5649,7 @@ class ParquetFolderColumn {
             .wait();
     }
 
-    ibex::parquet_dataset::FolderColumn column_;
+    ibex::dataset::FolderColumn column_;
     std::vector<std::int32_t> codes_;  ///< of a text column, by file
     ibex::Column<ibex::Categorical> labels_;
 };
@@ -6577,10 +6576,10 @@ inline auto dataset_column_stats(const std::vector<ParquetDatasetFile>& files)
 /// The columns that `folders` give beside or in place of those of `files`. A column
 /// that the files have too keeps their type, and takes its value from the folder. An
 /// error if a footer shows other values in a file.
-inline auto dataset_folder_columns(std::vector<ibex::parquet_dataset::FolderColumn> folders,
+inline auto dataset_folder_columns(std::vector<ibex::dataset::FolderColumn> folders,
                                    const std::vector<ParquetDatasetFile>& files)
     -> std::vector<ParquetFolderColumn> {
-    using ibex::parquet_dataset::FolderType;
+    using ibex::dataset::FolderType;
     const auto schema = schema_table_from_arrow(*files.front().footer->schema);
     std::vector<ParquetFolderColumn> out;
     out.reserve(folders.size());
@@ -6607,10 +6606,10 @@ inline auto dataset_folder_columns(std::vector<ibex::parquet_dataset::FolderColu
             if (text.has_value()) {
                 if (folder.type == FolderType::Text) {
                     value = *text;
-                } else if (const auto whole = ibex::parquet_dataset::detail::as_int(*text);
+                } else if (const auto whole = ibex::dataset::detail::as_int(*text);
                            folder.type == FolderType::Int && whole.has_value()) {
                     value = *whole;
-                } else if (const auto date = ibex::parquet_dataset::detail::as_date(*text);
+                } else if (const auto date = ibex::dataset::detail::as_date(*text);
                            folder.type == FolderType::Date && date.has_value()) {
                     value = *date;
                 } else {
@@ -6686,10 +6685,14 @@ inline auto make_dataset_table(ibex::runtime::Table schema, std::vector<ParquetD
     return lazy;
 }
 
-/// Open the files of a folder or a pattern (`ibex::parquet_dataset`) for deferred
+inline constexpr std::array<std::string_view, 1> kParquetEndings{".parquet"};
+inline constexpr ibex::dataset::FileKind kParquetFiles{.name = "Parquet",
+                                                       .endings = kParquetEndings};
+
+/// Open the files of a folder or a pattern (`ibex::dataset`) for deferred
 /// reading, as one table. Reads every footer: the row counts number the rows.
 inline auto read_parquet_dataset(std::string_view path) -> ibex::runtime::LazyTablePtr {
-    auto listed = ibex::parquet_dataset::list_dataset(path);
+    auto listed = ibex::dataset::list_dataset(path, kParquetFiles);
     if (!listed.has_value()) {
         throw std::runtime_error("parquet::read: " + listed.error());
     }
@@ -6744,7 +6747,7 @@ inline auto read_parquet_dataset(std::string_view path) -> ibex::runtime::LazyTa
 /// touches metadata only; a query that references 4 of 16 columns decodes 4.
 /// A folder or a pattern opens all of its files (`read_parquet_dataset`).
 inline auto read_parquet_lazy(std::string_view path) -> ibex::runtime::LazyTablePtr {
-    if (ibex::parquet_dataset::is_dataset(path)) {
+    if (ibex::dataset::is_dataset(path)) {
         return read_parquet_dataset(path);
     }
     std::string path_string{path};
@@ -6799,7 +6802,7 @@ namespace ibex::ext::parquet {
 
 inline auto read(std::string_view path) -> ibex::runtime::Table {
     std::string path_string{path};
-    if (ibex::parquet_dataset::is_dataset(path)) {
+    if (ibex::dataset::is_dataset(path)) {
         auto table = read_parquet_dataset(path)->materialize(ibex::runtime::ExecutionContext{});
         if (!table.has_value()) {
             throw std::runtime_error(table.error());
@@ -6882,7 +6885,7 @@ class ChunkedParquetSourceOperator final : public ibex::runtime::Operator {
    public:
     static auto create(std::string path) -> std::expected<ibex::runtime::OperatorPtr, std::string> {
         try {
-            if (ibex::parquet_dataset::is_dataset(path)) {
+            if (ibex::dataset::is_dataset(path)) {
                 return std::make_unique<ChunkedParquetDatasetOperator>(read_parquet_dataset(path));
             }
             auto op =

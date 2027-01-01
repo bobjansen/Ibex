@@ -1,6 +1,7 @@
 namespace csv {
 
-// Read a CSV file into a DataFrame. It may be compressed with gzip.
+// Read a CSV file into a DataFrame. It may be compressed with gzip. A folder or a
+// pattern such as "trades/year=2026/*.csv" is read as one table, as by parquet::read.
 // `nulls` lists field values read as null, each matched exactly; "<empty>"
 // stands for an empty field. The default `[]` keeps empty fields as strings.
 // `delimiter` defaults to ",".

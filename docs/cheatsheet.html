@@ -211,7 +211,8 @@ df[<span class="kw">model</span> { y ~ x, method = wls,
 
 <span class="cm">// All files below a folder; year=2026/ gives the column year.</span>
 <span class="kw">let</span> trades = <span class="fn-name">parquet::read</span>(<span class="str">"trades/"</span>);
-trades[<span class="kw">filter</span> year == 2026];</code></pre>
+trades[<span class="kw">filter</span> year == 2026];
+<span class="fn-name">parquet::write</span>(df, <span class="str">"trades"</span>, by = [<span class="str">"year"</span>]);</code></pre>
       </article>
       <article class="card">
 <pre><code><span class="kw">import</span> <span class="str">"udp"</span>;

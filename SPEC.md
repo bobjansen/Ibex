@@ -203,6 +203,9 @@ names": followed by `(` in an expression they are the paired aggregates
 `cov(x, y)` and `corr(x, y)` (Section 7.1), while the bare words remain the
 matrix clauses (`df[cov]`, `df[corr]`). No user function can take either name.
 
+`by` may also be the name of a parameter of an `extern fn`, and so of an argument:
+`parquet::write(t, "trades", by = ["year"])`. No built-in function takes it.
+
 Built-in function names are **soft-reserved**: they cannot be shadowed by user
 bindings but are not syntactic keywords. Built-ins are intentionally minimal;
 prefer `extern fn` hooks for functionality implemented in C++.
@@ -1561,7 +1564,7 @@ panic_expr      = "panic" "(" STRING_LIT ")"      (* Section 2.7 *)
 arg_list        = arg { "," arg } [ "," ] ;
 
 arg             = expr
-                | IDENT "=" expr ;    (* named argument *)
+                | ( IDENT | "by" ) "=" expr ;    (* named argument *)
 
 stream_expr     = "Stream" "{" stream_field { "," stream_field } [ "," ] "}" ;
 stream_field    = ( "source" | "sink" ) "=" expr
@@ -1685,6 +1688,7 @@ join_key        = IDENT [ "=" IDENT ] ;
 
 param_list      = param { "," param } [ "," ] ;
 param           = [ param_effect ] IDENT ":" type [ "=" expr ] ;
+                (* In an `extern fn` the name may also be "by". *)
 param_effect    = "const" | "mutable" | "consume" ;
 
 effect_decl     = "effects" "{" [ effect_spec { "," effect_spec } [ "," ] ] "}" ;
@@ -4860,9 +4864,9 @@ bundled I/O backends are:
 
 | Plugin | Reader | Writer | Format |
 |--------|--------|--------|--------|
-| `csv`  | `csv::read(path)` | `csv::write(df, path)` | RFC 4180 CSV, also compressed with gzip; optional custom delimiter, optional no-header mode |
+| `csv`  | `csv::read(path)` | `csv::write(df, path)` | RFC 4180 CSV, also compressed with gzip, and folders and patterns; optional custom delimiter, optional no-header mode |
 | `json` | `json::read(path)` | `json::write(df, path)` | JSON array-of-objects / JSON-Lines |
-| `parquet` | `parquet::read(path)` | `parquet::write(df, path)` | Apache Parquet; local files, folders and patterns, HTTPS URLs, and `s3://` object reads |
+| `parquet` | `parquet::read(path)` | `parquet::write(df, path)` | Apache Parquet; local files, folders and patterns, HTTPS URLs, and `s3://` object reads; writes a file, or a table divided over folders |
 | `args` | `args::parse(spec[, argv])` | — | Command-line argument parsing (see below) |
 | `fs` | `fs::list(dir[, pattern[, recursive]])` | — | Directory listing as a DataFrame (see below) |
 | `adbc` | `adbc::read(driver, uri, sql[, options])`, `adbc::query(db, sql[, params])` | `adbc::write(db, df, table[, mode])` | Databases through ADBC drivers (see 12.1.1) |
@@ -5018,9 +5022,45 @@ join of a folder with itself. Conditions on other columns skip row groups by the
 statistics, as in one file. In a program made by `ibex_compile`, `parquet::read`
 reads whole files, and so also whole folders.
 
-Not supported: folders on `s3://` or HTTPS, files with different columns, folders of
-CSV files, and writing a table divided over folders. `parquet::write` writes one file,
-into a folder that exists. `examples/parquet_folder` is a complete example.
+Not supported: folders on `s3://` or HTTPS, and files with different columns.
+`examples/parquet_folder` is a complete example.
+
+**Folders of CSV files.** `csv::read` takes a folder or a pattern in the same way, and
+a folder stands for its files whose names end in `.csv` or `.csv.gz`. The result is
+that of one file with the rows of all of them, so a column without a declared type gets
+one from the values of all files together: whole numbers in one and decimals in another
+are `Float64`. Files may have their columns in another order, and need the same names,
+or without a header the same number of columns. An empty file is skipped. A type
+declared by name in `schema` may also be that of a folder column. If a column is both in
+the files and in the folder names, it stays as the files have it, and it is an error if
+the two differ. `csv::read` reads all files when the table is made, also those that a
+later filter drops, so to read one year, name its folder: `csv::read("trades/year=2026/")`.
+
+**Writing folders.** With `by`, `parquet::write` divides a table over folders:
+
+```
+parquet::write(trades, "trades", by = ["year", "venue"]);
+parquet::write(trades[filter year == 2026], "trades", by = ["year", "venue"],
+               existing = "replace");
+```
+
+The rows with 2026 in `year` and `X` in `venue` go to `trades/year=2026/venue=X/`, in
+their order, and the files do not hold those two columns. `parquet::read("trades/")`
+gives the table back, with the rows in the order of the folders and the `by` columns
+last. The `by` columns can be `Int64`, `Date` or text. Null is written as
+`__HIVE_DEFAULT_PARTITION__`, and characters that a name cannot hold as `%2F` and the
+like. Types come from the names when they are read: text that is a whole number in every
+folder, such as `"01"`, is read back as `Int64`. Empty text, more than 10,000 folders, and a
+`by` that leaves no column are errors. A folder gets one file, called
+`part-0000.parquet`, or more if a query streams many rows into it.
+
+If there are files below the path already, that is an error. With
+`existing = "replace"`, the new files take the place of the Parquet files in the folders
+that get rows, and other folders stay as they are; files divided by other columns are an
+error. All files are written before any is put in place, so if the query fails, or a
+file cannot be replaced, the folder is as it was. While the files are moved, a reader
+may see some of the old and some of the new ones. The query may read the folder that it
+replaces.
 
 The bundled CSV plugin's full declaration (`import "csv";` provides it) is:
 

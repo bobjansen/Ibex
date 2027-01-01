@@ -1021,9 +1021,9 @@ hosts that use dynamic plugins.
 
 | Backend | Functions | Format |
 |--------|-----------|--------|
-| `csv`  | `csv::read`, `csv::write` | RFC 4180 CSV with type inference; reads `.csv.gz` too |
+| `csv`  | `csv::read`, `csv::write` | RFC 4180 CSV with type inference; reads `.csv.gz` and folders of files too |
 | `json` | `json::read`, `json::write` | JSON array-of-objects, JSON-Lines, single object |
-| `parquet` | `parquet::read`, `parquet::write` | Apache Parquet, including folders of files, HTTPS and `s3://` reads |
+| `parquet` | `parquet::read`, `parquet::write` | Apache Parquet; reads and writes folders of files, and reads HTTPS and `s3://` |
 | `adbc` | `adbc::read`, `adbc::connect`, `adbc::query`, `adbc::execute`, `adbc::write`, `adbc::tables`, `adbc::table_schema`, `adbc::begin`, `adbc::commit`, `adbc::rollback`, `adbc::close` | Optional ADBC/Arrow driver-manager plugin: read, write and run SQL, in transactions; list tables and columns |
 | `kafka` | `kafka::recv`, `kafka::recv_avro`, `kafka::send` | Optional Kafka streaming plugin for JSON and Schema-Registry-backed Avro |
 | `udp`  | `udp::recv`, `udp::send` | JSON-over-UDP streaming |
@@ -1049,6 +1049,9 @@ import "parquet";
 let trades = parquet::read("trades/");
 trades[filter year == 2026, select { volume = sum(size) }, by symbol];
 let one_venue = parquet::read("trades/*/venue=X/*.parquet");
+
+// Write such folders. `existing = "replace"` writes one year again.
+parquet::write(trades, "by_year", by = ["year"]);
 ```
 
 `examples/parquet_folder/run.sh` writes such a folder and queries it. The rules are in

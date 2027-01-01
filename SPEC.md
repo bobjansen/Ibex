@@ -4860,7 +4860,7 @@ bundled I/O backends are:
 
 | Plugin | Reader | Writer | Format |
 |--------|--------|--------|--------|
-| `csv`  | `csv::read(path)` | `csv::write(df, path)` | RFC 4180 CSV, optional custom delimiter, optional no-header mode |
+| `csv`  | `csv::read(path)` | `csv::write(df, path)` | RFC 4180 CSV, also compressed with gzip; optional custom delimiter, optional no-header mode |
 | `json` | `json::read(path)` | `json::write(df, path)` | JSON array-of-objects / JSON-Lines |
 | `parquet` | `parquet::read(path)` | `parquet::write(df, path)` | Apache Parquet; local files, folders and patterns, HTTPS URLs, and `s3://` object reads |
 | `args` | `args::parse(spec[, argv])` | — | Command-line argument parsing (see below) |
@@ -4938,6 +4938,12 @@ per column). The resulting schema is implementation-defined. A bare empty
 field (`a,,c`) reads as null rather than forcing an otherwise-numeric column
 to String; a column with no non-empty values, or one with a non-numeric
 value in any row, still infers as String, with empty fields kept as `""`.
+
+A file compressed with gzip, such as `trades.csv.gz`, is read like any other. Ibex
+recognises it by its first bytes, not by its name, and checks its checksum. It is
+decompressed in memory, on one core, and so it is read where it is bound also if a
+schema types every column. Files compressed in another way (zstd, bzip2, xz, zip) are
+an error that names the format.
 
 The standard CLI, REPL, and Python hosts link the first-party Parquet backend
 directly; an optional thin compatibility plugin delegates to that same backend.
@@ -5121,6 +5127,8 @@ count. A null is an empty field, and text is quoted where it has to be. A `Bool`
 is written `true` or `false`, and a `Date` `YYYY-MM-DD`. A `Timestamp` is written in UTC with a `Z`, such as
 `2026-01-05T14:30:00.5Z`, whatever zone its column carries. Declare such columns
 `date` and `timestamp` to read them back.
+If the table has one column, a null is `""`, because readers skip empty lines. The
+file is not compressed, and a path that ends in `.gz` or the like is an error.
 
 The JSON plugin supports three input formats:
 
@@ -6504,7 +6512,8 @@ Mutating equality joins also accept it when
 primitive types. That form preserves encounter order and surviving left
 grouping names. `ibex_read_parquet()` and `ibex_read_csv()` are constructors for
 local files, whose rows then never pass through R; `ibex_read_parquet()` also takes
-a folder or a pattern (section 12.1). Translation checks registered
+a folder or a pattern (section 12.1). `ibex_write_parquet()` and `ibex_write_csv()`
+write the result of a query, also without its rows in R. Translation checks registered
 R function identity so masked functions retain their local behavior.
 
 Unsupported expressions are decided at the verb boundary. `fallback = "error"`

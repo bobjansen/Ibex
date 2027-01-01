@@ -27,6 +27,8 @@
 //   extern fn csv::write(df: DataFrame, path: String) -> Int from "csv.hpp";
 //   let rows = csv::write(df, "data/out.csv");
 //
+// A file compressed with gzip is decompressed in memory, whatever its name.
+//
 // The reader maps the file (mmap on POSIX) and parses it into views over the
 // mapped bytes; only fields that contain escaped `""` sequences allocate a
 // heap string. On more than one core a large file is parsed in parallel byte
@@ -40,6 +42,7 @@
 #include <ibex/core/column.hpp>
 #include <ibex/core/time.hpp>
 #include <ibex/core/time_zone.hpp>
+#include <ibex/runtime/compression.hpp>
 #include <ibex/runtime/interpreter.hpp>
 #include <ibex/runtime/lazy_table.hpp>
 #include <ibex/runtime/operator.hpp>
@@ -289,9 +292,72 @@ inline auto csv_parse_schema(std::string_view spec) -> CsvSchemaHint {
 
 /// Owns the source buffer for a CSV read.  Uses mmap on POSIX when the input
 /// is a regular file; otherwise reads the file into a heap-allocated buffer.
+/// A gzip file, known by its first bytes, is decompressed into that buffer.
 class CsvSource {
    public:
     explicit CsvSource(const std::string& path) {
+        open(path);
+        const auto compression = ibex::runtime::compression_of({data_, size_});
+        if (!compression.has_value()) {
+            return;
+        }
+        std::vector<char> text;
+        std::string problem;
+        if (*compression == "gzip") {
+            try {
+                text = ibex::runtime::gunzip({data_, size_});
+            } catch (const std::exception& error) {
+                problem = "csv::read: '" + path + "' is a gzip file, and " + error.what();
+            }
+        } else {
+            problem = "csv::read: '" + path + "' is compressed with " + std::string{*compression} +
+                      ". Only gzip is supported; decompress the file first";
+        }
+        close();
+        if (!problem.empty()) {
+            throw std::runtime_error(problem);
+        }
+        fallback_ = std::move(text);
+        data_ = fallback_.empty() ? "" : fallback_.data();
+        size_ = fallback_.size();
+        compressed_ = true;
+    }
+
+    ~CsvSource() { close(); }
+
+    CsvSource(const CsvSource&) = delete;
+    auto operator=(const CsvSource&) -> CsvSource& = delete;
+    CsvSource(CsvSource&&) = delete;
+    auto operator=(CsvSource&&) -> CsvSource& = delete;
+
+    [[nodiscard]] auto data() const noexcept -> const char* { return data_; }
+    [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
+    /// Whether reading it again means decompressing it again.
+    [[nodiscard]] auto compressed() const noexcept -> bool { return compressed_; }
+
+    void advise_dontneed(const char* from, const char* to) const noexcept {
+#if IBEX_CSV_HAVE_MMAP
+        if (mapped_ == nullptr || from >= to) {
+            return;
+        }
+        const auto page_size = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+        auto start = reinterpret_cast<std::uintptr_t>(from);
+        auto aligned = start & ~(page_size - 1);
+        auto end_addr = reinterpret_cast<std::uintptr_t>(to);
+        auto aligned_end = end_addr & ~(page_size - 1);
+        if (aligned_end > aligned + page_size) {
+            // Keep the last page (may still be read by the next chunk).
+            ::madvise(reinterpret_cast<void*>(aligned), aligned_end - aligned - page_size,
+                      MADV_DONTNEED);
+        }
+#else
+        (void)from;
+        (void)to;
+#endif
+    }
+
+   private:
+    void open(const std::string& path) {
 #if IBEX_CSV_HAVE_MMAP
         const int fd = ::open(path.c_str(), O_RDONLY);
         if (fd >= 0) {
@@ -342,47 +408,19 @@ class CsvSource {
         }
     }
 
-    ~CsvSource() {
+    void close() noexcept {
 #if IBEX_CSV_HAVE_MMAP
         if (mapped_ != nullptr) {
             ::munmap(mapped_, size_);
+            mapped_ = nullptr;
         }
         if (fd_ >= 0) {
             ::close(fd_);
+            fd_ = -1;
         }
 #endif
     }
 
-    CsvSource(const CsvSource&) = delete;
-    auto operator=(const CsvSource&) -> CsvSource& = delete;
-    CsvSource(CsvSource&&) = delete;
-    auto operator=(CsvSource&&) -> CsvSource& = delete;
-
-    [[nodiscard]] auto data() const noexcept -> const char* { return data_; }
-    [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
-
-    void advise_dontneed(const char* from, const char* to) const noexcept {
-#if IBEX_CSV_HAVE_MMAP
-        if (mapped_ == nullptr || from >= to) {
-            return;
-        }
-        const auto page_size = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
-        auto start = reinterpret_cast<std::uintptr_t>(from);
-        auto aligned = start & ~(page_size - 1);
-        auto end_addr = reinterpret_cast<std::uintptr_t>(to);
-        auto aligned_end = end_addr & ~(page_size - 1);
-        if (aligned_end > aligned + page_size) {
-            // Keep the last page (may still be read by the next chunk).
-            ::madvise(reinterpret_cast<void*>(aligned), aligned_end - aligned - page_size,
-                      MADV_DONTNEED);
-        }
-#else
-        (void)from;
-        (void)to;
-#endif
-    }
-
-   private:
     const char* data_ = nullptr;
     std::size_t size_ = 0;
 #if IBEX_CSV_HAVE_MMAP
@@ -390,6 +428,7 @@ class CsvSource {
     void* mapped_ = nullptr;
 #endif
     std::vector<char> fallback_;
+    bool compressed_ = false;
 };
 
 /// Parse one logical row out of [pos, end).  On return `pos` is advanced past
@@ -3094,6 +3133,9 @@ inline auto csv_lazy_read(std::string_view path, const CsvReadOptions& options)
     }
     try {
         CsvSource source(path_string);
+        if (source.compressed()) {
+            return ibex::runtime::LazyTablePtr{};  // once is enough to decompress it
+        }
         const char* end = source.data() + source.size();
         CsvLayout layout;
         csv_read_layout(source.data(), end, options, layout);
@@ -3199,37 +3241,51 @@ inline auto read(std::string_view path, const ibex::Column<std::string>& nulls,
 namespace ibex::csv::detail {
 
 /// Write a single CSV field, quoting it when necessary (RFC 4180).
-inline void csv_write_field(std::ostream& out, std::string_view value) {
-    const bool needs_quoting = value.find_first_of(",\"\r\n") != std::string_view::npos;
+inline void csv_write_field(std::string& out, std::string_view value) {
+    const bool needs_quoting = std::ranges::any_of(
+        value, [](char c) { return c == ',' || c == '"' || c == '\r' || c == '\n'; });
     if (!needs_quoting) {
-        out.write(value.data(), static_cast<std::streamsize>(value.size()));
+        out.append(value);
         return;
     }
-    out.put('"');
+    out.push_back('"');
     for (char c : value) {
         if (c == '"') {
-            out.put('"');  // double the quote (RFC 4180)
+            out.push_back('"');  // double the quote (RFC 4180)
         }
-        out.put(c);
+        out.push_back(c);
     }
-    out.put('"');
+    out.push_back('"');
+}
+
+inline void csv_write_field(std::ostream& out, std::string_view value) {
+    std::string text;
+    csv_write_field(text, value);
+    out << text;
 }
 
 /// Writes `value` using the shortest decimal representation that round-trips
-/// back to the same double (std::to_chars' default float format). Plain
+/// back to the same double (std::to_chars' default float format), or an integer. Plain
 /// `out << value` truncates to the stream's default precision (6 significant
 /// digits), silently dropping precision on anything larger than ~5-6 digits
 /// (e.g. a financial sum like 3083843.06 would print as 3.08384e+06).
-inline void csv_write_double(std::ostream& out, double value) {
+template <typename T>
+void csv_write_number(std::string& out, T value) {
     std::array<char, 32> buf{};
     auto result = std::to_chars(buf.data(), buf.data() + buf.size(), value);
-    out.write(buf.data(), static_cast<std::streamsize>(result.ptr - buf.data()));
+    out.append(buf.data(), static_cast<std::size_t>(result.ptr - buf.data()));
+}
+
+inline void csv_write_double(std::ostream& out, double value) {
+    std::string text;
+    csv_write_number(text, value);
+    out << text;
 }
 
 /// Writes an instant as `YYYY-MM-DDTHH:MM:SS[.fraction]Z`: in UTC, whatever zone
 /// the column carries, and marked as such, so that no reader takes it for a local
 /// time. The fraction is as long as it needs to be, and absent when it is zero.
-inline void csv_write_timestamp(std::ostream& out, ibex::Timestamp value) {
+inline void csv_write_timestamp(std::string& out, ibex::Timestamp value) {
     // "YYYY-MM-DD HH:MM:SS.nnnnnnnnn"
     std::string text = ibex::runtime::format_timestamp(value);
     if (const auto space = text.find(' '); space != std::string::npos) {
@@ -3240,11 +3296,11 @@ inline void csv_write_timestamp(std::ostream& out, ibex::Timestamp value) {
         text.pop_back();
     }
     text.push_back('Z');
-    out << text;
+    out += text;
 }
 
 /// Write one cell of a column at row `r`, dispatching on the column variant.
-inline void csv_write_cell(std::ostream& out, const ibex::runtime::ColumnEntry& entry,
+inline void csv_write_cell(std::string& out, const ibex::runtime::ColumnEntry& entry,
                            std::size_t r) {
     if (ibex::runtime::is_null(entry, r)) {
         return;  // empty field for nulls
@@ -3253,24 +3309,24 @@ inline void csv_write_cell(std::ostream& out, const ibex::runtime::ColumnEntry& 
         [&](const auto& col) {
             using ColT = std::decay_t<decltype(col)>;
             if constexpr (std::is_same_v<ColT, ibex::Column<std::int64_t>>) {
-                out << col[r];
+                csv_write_number(out, col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<double>>) {
-                csv_write_double(out, col[r]);
+                csv_write_number(out, col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<std::string>>) {
                 csv_write_field(out, col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Categorical>>) {
                 csv_write_field(out, col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Date>>) {
-                out << ibex::runtime::format_date(col[r]);
+                out += ibex::runtime::format_date(col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<ibex::Timestamp>>) {
                 csv_write_timestamp(out, col[r]);
             } else if constexpr (std::is_same_v<ColT, ibex::Column<bool>>) {
-                out << (col[r] ? "true" : "false");
+                out += col[r] ? "true" : "false";
             } else {
                 static_assert(std::is_same_v<ColT, ibex::Column<ibex::Decimal>>);
                 // Exactly `scale` fractional digits: the text csv::read's
                 // decimal(p,s) hint parses back to the same units.
-                out << ibex::decimal::to_string(col[r].units,
+                out += ibex::decimal::to_string(col[r].units,
                                                 ibex::runtime::decimal_type_of(col).scale);
             }
         },
@@ -3284,11 +3340,19 @@ namespace ibex::ext::csv {
 /// Write `table` to a CSV file at `path`.
 ///
 /// Returns the number of data rows written (excluding the header line).
-/// Null values are written as empty fields.  String fields containing commas,
+/// Null values are written as empty fields, and as `""` if there is only one
+/// column, because readers skip empty lines.  String fields containing commas,
 /// double-quotes, or newlines are quoted per RFC 4180.  Dates and timestamps are
 /// written as ISO 8601 text, which the reader's `date` and `timestamp` types take.
 inline auto write(const ibex::runtime::Table& table, std::string_view path) -> std::int64_t {
     std::string path_str{path};
+    for (const std::string_view ending : {".gz", ".zst", ".bz2", ".xz", ".zip"}) {
+        if (path.ends_with(ending)) {
+            throw std::runtime_error("csv::write: it does not compress, so a file called '" +
+                                     path_str + "' would mislead. Leave out '" +
+                                     std::string{ending} + "'");
+        }
+    }
     if (const std::filesystem::path parent = std::filesystem::path(path_str).parent_path();
         !parent.empty()) {
         std::error_code mkdir_ec;
@@ -3303,24 +3367,48 @@ inline auto write(const ibex::runtime::Table& table, std::string_view path) -> s
     const std::size_t n_cols = cols.size();
     const std::size_t n_rows = table.rows();
 
-    // Header row
+    std::string header;
     for (std::size_t c = 0; c < n_cols; ++c) {
         if (c > 0) {
-            ofs.put(',');
+            header.push_back(',');
         }
-        ibex::csv::detail::csv_write_field(ofs, cols[c].name);
+        ibex::csv::detail::csv_write_field(header, cols[c].name);
     }
-    ofs.put('\n');
+    header.push_back('\n');
+    ofs << header;
 
-    // Data rows
-    for (std::size_t r = 0; r < n_rows; ++r) {
-        for (std::size_t c = 0; c < n_cols; ++c) {
-            if (c > 0) {
-                ofs.put(',');
+    // Workers each make the text of a block of rows, which is then written in
+    // order. A round has a few blocks per worker, so memory stays small.
+    constexpr std::size_t kBlockRows = 16'384;
+    const std::size_t workers = std::max<std::size_t>(
+        1, std::min(ibex::runtime::compute_thread_count(),
+                    n_rows <= kBlockRows ? 1 : ibex::runtime::process_worker_pool().size()));
+    std::vector<std::string> blocks(std::min(workers * 4, (n_rows + kBlockRows - 1) / kBlockRows));
+    for (std::size_t round = 0; round < n_rows && ofs; round += blocks.size() * kBlockRows) {
+        const std::size_t count =
+            std::min(blocks.size(), (n_rows - round + kBlockRows - 1) / kBlockRows);
+        ibex::csv::detail::csv_run_parallel(count, workers, [&](std::size_t b) {
+            std::string& text = blocks[b];
+            text.clear();
+            const std::size_t first = round + (b * kBlockRows);
+            const std::size_t last = std::min(first + kBlockRows, n_rows);
+            for (std::size_t r = first; r < last; ++r) {
+                const std::size_t line = text.size();
+                for (std::size_t c = 0; c < n_cols; ++c) {
+                    if (c > 0) {
+                        text.push_back(',');
+                    }
+                    ibex::csv::detail::csv_write_cell(text, cols[c], r);
+                }
+                if (n_cols == 1 && text.size() == line) {
+                    text += R"("")";  // readers skip a line without anything
+                }
+                text.push_back('\n');
             }
-            ibex::csv::detail::csv_write_cell(ofs, cols[c], r);
+        });
+        for (std::size_t b = 0; b < count; ++b) {
+            ofs.write(blocks[b].data(), static_cast<std::streamsize>(blocks[b].size()));
         }
-        ofs.put('\n');
     }
 
     ofs.flush();

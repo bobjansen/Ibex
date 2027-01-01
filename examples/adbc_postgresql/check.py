@@ -72,8 +72,8 @@ def main():
         script.write_text(source(sql), encoding="utf-8")
         run(script)
         actual = list(csv.reader(io.StringIO(result_csv.read_text(encoding="utf-8"))))
-        # A null in a single-column CSV is an empty line (csv.reader yields []).
-        if actual != [["price"], [maximum], ["-0.01"], []]:
+        # A null in a single-column CSV is `""`, because readers skip empty lines.
+        if actual != [["price"], [maximum], ["-0.01"], [""]]:
             raise RuntimeError(f"Decimal values or null did not survive: {actual!r}")
 
         # real is float32 on the wire; it must widen to Float64, not be refused.
@@ -85,7 +85,7 @@ def main():
                           encoding="utf-8")
         run(script)
         actual = list(csv.reader(io.StringIO(result_csv.read_text(encoding="utf-8"))))
-        if actual != [["real_n"], ["1.5"], ["-2.25"], []]:
+        if actual != [["real_n"], ["1.5"], ["-2.25"], [""]]:
             raise RuntimeError(f"float32 real did not widen to Float64: {actual!r}")
 
         script.write_text(source("select price from (values (null::numeric(38,2))) "
